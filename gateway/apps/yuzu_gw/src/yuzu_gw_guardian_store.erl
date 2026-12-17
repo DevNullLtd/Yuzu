@@ -279,8 +279,7 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
             Default = default_max_bytes_logged(MemoryFun, MinBytes),
             %% env_int/4 returns Default for an unset or invalid key, so only a valid
             %% explicit value escapes the clamp.
-            MaxBytes = yuzu_gw_env:env_int(guardian_hold_max_bytes, Default,
-                                           MinBytes, 1073741824),
+            MaxBytes = max_bytes_limit(Default, MinBytes),
             PerAgent = per_agent_limit(MinPerAgent),
             Ttl = yuzu_gw_env:env_int(guardian_hold_ttl_ms, ?DEFAULT_TTL_MS, 10000, 600000),
             true = ets:insert(?TABLE, {meta, Atomics, Max, MaxBytes, PerAgent, Ttl}),
@@ -294,23 +293,33 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
             ok
     end.
 
-%% The per-agent entry cap: an integer in MinPerAgent..10000, else the default. A value below the
-%% minimum (one replay tail) is refused with its own line: with it a replay round could not be
-%% admitted whole, the agent would be asked again and again, and the newest reports (the ones that
-%% never land) are the ones that matter (plan v3 hp-5, UP-18). Anything else out of range is
-%% env_int/4's generic refusal.
-per_agent_limit(MinPerAgent) ->
-    case application:get_env(yuzu_gw, guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT) of
-        Low when is_integer(Low), Low >= 1, Low < MinPerAgent ->
-            logger:warning("Invalid guardian_hold_max_per_agent value ~b: it is below the "
-                           "replay tail of ~b entries, so a replay of an agent's reports could "
-                           "never be admitted whole (expected an integer in ~b..10000); using ~b",
-                           [Low, MinPerAgent, MinPerAgent, ?DEFAULT_MAX_PER_AGENT]),
-            ?DEFAULT_MAX_PER_AGENT;
+%% The one rule for a bound that has a floor (plan v3 row 10, arch-3): a positive integer BELOW the
+%% floor is RAISED to it, with a warning that names the key, the value and the floor; the operator
+%% asked for "small", and small is the floor, never the (much larger) default. Anything else out of
+%% range, a value above the top, or not a positive integer, is env_int/4's generic refusal and the
+%% default. Used by the byte budget (8 MiB) and the per-agent cap (one replay tail, 384).
+floored_env(Key, Default, Min, Max, Why) ->
+    case application:get_env(yuzu_gw, Key) of
+        {ok, Low} when is_integer(Low), Low >= 1, Low < Min ->
+            logger:warning("Invalid ~s value ~b: it is below the minimum of ~b~s; "
+                           "using ~b", [Key, Low, Min, Why, Min]),
+            Min;
         _ ->
-            yuzu_gw_env:env_int(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT,
-                                MinPerAgent, 10000)
+            yuzu_gw_env:env_int(Key, Default, Min, Max)
     end.
+
+%% The byte budget: an integer in MinBytes..1 GiB. Below the minimum (8 MiB) it is raised to it,
+%% on any memory limit (the default is only for an unset or invalid key).
+max_bytes_limit(Default, MinBytes) ->
+    floored_env(guardian_hold_max_bytes, Default, MinBytes, 1073741824, "").
+
+%% The per-agent entry cap: an integer in MinPerAgent..10000. A value below the minimum (one replay
+%% tail) is raised to it: with less a replay round could not be admitted whole, the agent would be
+%% asked again and again, and the newest reports (the ones that never land) are the ones that
+%% matter (plan v3 hp-5, UP-18).
+per_agent_limit(MinPerAgent) ->
+    floored_env(guardian_hold_max_per_agent, ?DEFAULT_MAX_PER_AGENT, MinPerAgent, 10000,
+                " (one replay tail, so a replay of an agent's reports can be admitted whole)").
 
 %% @doc The byte budget used when the operator sets none, for a memory limit of
 %% MemoryLimit bytes (`undefined' when none is known): 256 MiB, or 0.15 of the limit

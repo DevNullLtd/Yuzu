@@ -95,10 +95,12 @@ environment_keys_are_read_test() ->
     end).
 
 values_outside_the_valid_range_fall_back_to_the_default_test() ->
-    %% 8 MiB less one byte is invalid (and so is the old lowest value, 1 MiB)
+    %% FLIPPED (plan v3 row 10, arch-3): a byte budget or a per-agent cap BELOW its minimum is
+    %% raised to that minimum (see the clamp tests), no longer replaced by the default: 8 MiB less
+    %% one byte is 8 MiB and a cap of 383 is 384. The other two keys still fall back to theirs.
     with_production_store([{guardian_hold_max, 999}, {guardian_hold_max_bytes, 8 * ?MIB - 1},
                 {guardian_hold_max_per_agent, 383}, {guardian_hold_ttl_ms, 600001}], fun() -> undefined end, fun() ->
-        ?assertEqual(#{max => 250000, max_bytes => 268435456, max_per_agent => 512,
+        ?assertEqual(#{max => 250000, max_bytes => 8 * ?MIB, max_per_agent => 384,
                        ttl_ms => 600000}, yuzu_gw_guardian_store:limits())
     end),
     with_production_store([{guardian_hold_max, 1000001}, {guardian_hold_max_bytes, 1073741825},
@@ -688,10 +690,16 @@ an_explicit_byte_budget_is_never_clamped_test() ->
         ?assertEqual(256 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
+%% FLIPPED (plan v3 row 10, arch-3): the invalid value used here was 12, a positive integer below
+%% the minimum, which now takes the minimum (8 MiB), not the clamped default. A value that is not a
+%% positive integer at all still falls back to the clamped default.
 an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
     MiB = 1048576,
-    with_production_store([{guardian_hold_max_bytes, 12}], fun() -> 1024 * MiB end, fun() ->
+    with_production_store([{guardian_hold_max_bytes, <<"12">>}], fun() -> 1024 * MiB end, fun() ->
         ?assertEqual(trunc(1024 * MiB * 0.15), maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end),
+    with_production_store([{guardian_hold_max_bytes, 12}], fun() -> 1024 * MiB end, fun() ->
+        ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
 %%--------------------------------------------------------------------
@@ -700,7 +708,7 @@ an_invalid_byte_budget_falls_back_to_the_clamped_default_test() ->
 
 %% 0.15 of a 32 MiB limit is 4.8 MiB, below the 8 MiB minimum: the budget is 8 MiB and a
 %% WARNING (not the info line of an ordinary clamp) says why. A value the operator sets
-%% below 8 MiB is invalid and falls back to this same default.
+%% below 8 MiB is raised to the minimum (an_explicit_budget_below_the_minimum_is_raised_to_it_test).
 a_limit_that_clamps_below_the_minimum_gives_8_mib_and_a_warning_test() ->
     MiB = 1048576,
     Seen = capture_logs(fun() ->
@@ -720,7 +728,7 @@ a_limit_that_clamps_below_the_minimum_gives_8_mib_and_a_warning_test() ->
     end),
     ?assertEqual([], [M || {warning, M} <- Seen2, string:find(M, "byte minimum") =/= nomatch]),
     ?assertMatch([_], [M || {info, M} <- Seen2, string:find(M, "clamped to") =/= nomatch]),
-    %% an explicit value below the minimum is invalid and takes the clamped default
+    %% an explicit value below the minimum is raised to the minimum (row 10, arch-3)
     with_production_store([{guardian_hold_max_bytes, 8 * MiB - 1}], fun() -> 32 * MiB end, fun() ->
         ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end),
@@ -730,6 +738,32 @@ a_limit_that_clamps_below_the_minimum_gives_8_mib_and_a_warning_test() ->
     end),
     with_production_store([{guardian_hold_max_bytes, 20 * MiB}], fun() -> 64 * MiB end, fun() ->
         ?assertEqual(20 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+    end).
+
+%% Plan v3 row 10 (arch-3). An explicit byte budget below the 8 MiB minimum is RAISED to it, with a
+%% warning that names the key, the value and the minimum, on any memory limit: it no longer falls
+%% back to the default (256 MiB, or 0.15 of the memory), which was up to 32 times what the operator
+%% asked for. A value that is not a positive integer is no "low" value and keeps the generic refusal
+%% and the default. The minimum itself and values above it are honoured as given.
+an_explicit_budget_below_the_minimum_is_raised_to_it_test() ->
+    MiB = 1048576,
+    [begin
+         Lines = capture_logs(fun() ->
+             with_production_store([{guardian_hold_max_bytes, Low}], Mem, fun() ->
+                 ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+             end)
+         end),
+         ?assertMatch([_], [T || {warning, T} <- Lines,
+                                 string:find(T, "guardian_hold_max_bytes") =/= nomatch,
+                                 string:find(T, integer_to_list(Low)) =/= nomatch,
+                                 string:find(T, "using 8388608") =/= nomatch])
+     end || Low <- [1, MiB, 4 * MiB, 8 * MiB - 1],
+            Mem <- [fun() -> undefined end, fun() -> 1024 * MiB end, fun() -> 32 * MiB end]],
+    [with_production_store([{guardian_hold_max_bytes, Bad}], fun() -> undefined end, fun() ->
+         ?assertEqual(268435456, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
+     end) || Bad <- [0, -1, <<"1">>, 1.0e6, 1073741825]],
+    with_production_store([{guardian_hold_max_bytes, 8 * MiB}], fun() -> undefined end, fun() ->
+        ?assertEqual(8 * MiB, maps:get(max_bytes, yuzu_gw_guardian_store:limits()))
     end).
 
 %% Run Fun with a logger handler that forwards each event's level and text to this process,
@@ -1081,25 +1115,32 @@ the_rounds_are_not_reset_by_a_delivery_test() ->
         ?assertMatch(#{rounds := 7, state := owed}, yuzu_gw_guardian_store:owed(a))
     end).
 
-%% CH-20 (plan v3 row 6; UP-18, hp-5): a per-agent cap below the replay tail is refused at
-%% start: the value is not used, the default is, and the log line names the key, the value, the
-%% tail and the default. 384 itself and the top of the range are accepted.
-the_per_agent_cap_below_the_replay_tail_is_refused_at_start_test() ->
+%% CH-20 (plan v3 row 6; UP-18, hp-5), FLIPPED by row 10 (arch-3): a per-agent cap below the replay
+%% tail cannot be used (a replay round could never be admitted whole), and it is RAISED to the tail,
+%% 384, not replaced by the default 512: the same rule as the byte budget's 8 MiB floor. The log
+%% line names the key, the value, the tail and what is used. 384 itself and the top of the range are
+%% accepted as given.
+the_per_agent_cap_below_the_replay_tail_is_raised_to_it_at_start_test() ->
     [begin
          Lines = capture_logs(fun() ->
              with_production_store([{guardian_hold_max_per_agent, Cap}], fun() -> undefined end, fun() ->
-                 ?assertEqual(512, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
+                 ?assertEqual(384, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
              end)
          end),
          Mine = [T || {warning, T} <- Lines,
                       string:find(T, "guardian_hold_max_per_agent") =/= nomatch,
                       string:find(T, integer_to_list(Cap)) =/= nomatch,
-                      string:find(T, "384") =/= nomatch],
+                      string:find(T, "384") =/= nomatch,
+                      string:find(T, "using 384") =/= nomatch],
          ?assertMatch([_], Mine)
-     end || Cap <- [16, 100, 383]],
+     end || Cap <- [1, 16, 100, 383]],
     [with_production_store([{guardian_hold_max_per_agent, Cap}], fun() -> undefined end, fun() ->
          ?assertEqual(Cap, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
      end) || Cap <- [384, 512, 10000]],
+    %% not a positive integer below the minimum: not a "low" value, the generic refusal and the default
+    [with_production_store([{guardian_hold_max_per_agent, Bad}], fun() -> undefined end, fun() ->
+         ?assertEqual(512, maps:get(max_per_agent, yuzu_gw_guardian_store:limits()))
+     end) || Bad <- [0, -5, <<"100">>, 100.0, 10001]],
     %% unset: the default, with no warning
     Quiet = capture_logs(fun() ->
         with_production_store([], fun() -> undefined end, fun() -> ok end)
