@@ -685,6 +685,28 @@ curl -s -X POST http://localhost:8080/api/v1/quarantine \
   -d '{"agent_id": "compromised-agent-id", "reason": "malware", "whitelist": "10.0.0.5"}'
 ```
 
+### Quarantining many devices at once
+
+The reconciler works through quarantine records one device at a time, so the time to contain a large
+group from records alone grows with its size and with the time of each database write. One
+`firewall.quarantine` command that names all the devices in `agent_ids` does not wait for it.
+
+Measured on 2026-12-17 with synthetic agents on one 16-core machine, while other commands were sent
+to the whole fleet:
+
+| How | Devices | Devices contained |
+|---|---|---|
+| One `firewall.quarantine` command | 1,000 | all in 0.2 s |
+| Quarantine records | 2,000 | half in 61 s, 90% in 119 s, all in 235 s |
+| Quarantine records, each database write delayed by 50 to 300 ms | 2,000 | 533 in 15 minutes |
+
+In an emergency, send the command first, then write a quarantine record for each device with the same
+whitelist. The record is still needed: without it the server does not contain the device again after
+it loses its containment, and does not block other commands to it. The answers to a large command are
+stored one after another, so check `firewall.quarantine_status` before you treat a device as not
+contained because its answer is missing. These are synthetic agents that do not change a real
+firewall; on a real device, add the time of the firewall change itself.
+
 ### The whitelist (read this before quarantining a dual-stack host)
 
 The whitelist is a comma-separated list of **bare IPv4 or IPv6 addresses, at most 32 and at most 512
