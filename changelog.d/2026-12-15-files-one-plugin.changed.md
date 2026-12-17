@@ -21,10 +21,12 @@
   SHA-256 (4 GiB and 120 seconds a file), and names each file it could not judge as a gap.
   `file_hash`, `read`, `search_content`, `replace`, `delete_lines`, `write_content` and `append`
   take an absolute `path` and `base_dir` with no `.`, `..` or doubled separator, and compare the
-  two as written (`bad_path`, `bad_base_dir`, `base_dir_outside`). They follow no link in the path
-  and refuse a file on a network mount, on a FUSE mount (`sshfs` and `fuseblk` included) or on a
-  kernel pseudo filesystem such as `/proc` or `/sys`; a file that changes while it is read in more
-  than one 1 MiB piece answers `changed`.
+  two as written (`bad_path`, `bad_base_dir`, `base_dir_outside`). The read or write opens no
+  link: a link at any component of the path is `error|link` (`/bin`, `/sbin` and `/lib` are links
+  on most Linux distributions, so name `/usr/bin/...`), while the check for the agent's own files
+  before it resolves the path, links included. They refuse a file on a network mount, on a FUSE
+  mount (`sshfs` and `fuseblk` included) or on a kernel pseudo filesystem such as `/proc` or
+  `/sys`; a file that changes while it is read in more than one 1 MiB piece answers `changed`.
   `file_hash` reads the file in the agent with bounded chunk reads on every OS (SHA-256 only,
   10 GiB, 300 seconds); on a packaged Linux agent it therefore hashes root-only files. `read` and
   `search_content` read through the same chunk reads, take at most 100 MB and 120 seconds, and
