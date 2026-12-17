@@ -14,7 +14,7 @@
 
 -define(MIB, 1048576).
 -define(KEYS, [guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent,
-               guardian_hold_ttl_ms]).
+               guardian_hold_ttl_ms, guardian_hold_peer_divisor]).
 
 %% Run Fun with a fresh table whose bounds come from Env (a proplist of the
 %% application keys); every other bound is its default.
@@ -1432,3 +1432,199 @@ a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->
         ok = yuzu_gw_guardian_store:mark_owed(a, #{session => <<"s-B">>, from => session}, 9),
         ?assertMatch(#{state := owed, session := <<"s-B">>}, yuzu_gw_guardian_store:owed(a))
     end).
+
+%%--------------------------------------------------------------------
+%% The per-peer share (plan v3 section 5, row 7; sec8-4)
+%%--------------------------------------------------------------------
+
+peer(Addr) -> #{session => <<"s">>, peer => Addr}.
+
+admit_from(Agent, Frame, Addr) ->
+    yuzu_gw_guardian_store:admit(Agent, Frame, peer(Addr), 0).
+
+%% The key: IPv4 as it is, IPv6 cut to its /64, an IPv4-mapped IPv6 address the IPv4 host it
+%% names, and no key (no bound) for everything else: the placeholder the session uses for an
+%% unknown address, an address that does not parse, a zone id, anything that is not text.
+the_peer_key_test() ->
+    K = fun yuzu_gw_guardian_store:peer_key/1,
+    ?assertEqual(K(<<"192.0.2.7">>), K(<<"192.0.2.7">>)),
+    ?assertNotEqual(K(<<"192.0.2.7">>), K(<<"192.0.2.8">>)),
+    %% IPv6: the /64 is the key
+    ?assertEqual(K(<<"2001:db8:1:2::1">>), K(<<"2001:db8:1:2:ffff:ffff:ffff:ffff">>)),
+    ?assertNotEqual(K(<<"2001:db8:1:2::1">>), K(<<"2001:db8:1:3::1">>)),
+    %% a v4-mapped address is the host it names, in either text form, so a listener that
+    %% reports it unfolded does not split the host from its IPv4 spelling
+    ?assertEqual(K(<<"192.0.2.7">>), K(<<"::ffff:192.0.2.7">>)),
+    ?assertEqual(K(<<"192.0.2.7">>), K(<<"::ffff:c000:207">>)),
+    %% an address in the mapped range is not folded into one bucket for the fleet
+    ?assertNotEqual(K(<<"::ffff:192.0.2.7">>), K(<<"::ffff:192.0.2.8">>)),
+    %% a link-local address with a zone id parses: it is its /64 (the origin never writes one)
+    ?assertEqual(K(<<"fe80::1">>), K(<<"fe80::1%eth0">>)),
+    [?assertEqual(none, K(Bad))
+     || Bad <- [<<"unknown">>, <<"invalid">>, <<>>, <<"not an address">>, <<"192.0.2.256">>,
+                <<"192.0.2.7:443">>, <<"[2001:db8::1]">>,
+                binary:copy(<<"a">>, 300), <<255, 254>>, undefined, 42, "192.0.2.7"]].
+
+%% The off switch and the setting, read once: default 4, valid 1 to 16, 1 takes no peer counters.
+the_peer_divisor_is_read_once_and_bounded_test() ->
+    with_production_store([], fun() -> undefined end, fun() ->
+        ?assertMatch(#{entries := _, bytes := _}, yuzu_gw_guardian_store:peer_limits())
+    end),
+    [begin
+         Lines = capture_logs(fun() ->
+             with_production_store([{guardian_hold_peer_divisor, Bad}], fun() -> undefined end, fun() ->
+                 ?assertEqual(yuzu_gw_guardian_store:peer_limits(), peer_limits_at_divisor(4))
+             end)
+         end),
+         ?assertMatch([_], [T || {warning, T} <- Lines,
+                                 string:find(T, "guardian_hold_peer_divisor") =/= nomatch])
+     end || Bad <- [0, 17, -1, <<"4">>, 4.0]],
+    [with_production_store([{guardian_hold_peer_divisor, D}], fun() -> undefined end, fun() ->
+         ?assertEqual(peer_limits_at_divisor(D), yuzu_gw_guardian_store:peer_limits())
+     end) || D <- [1, 2, 4, 16]],
+    %% read once: a later change of the key does not move the table in force
+    with_production_store([{guardian_hold_peer_divisor, 2}], fun() -> undefined end, fun() ->
+        Before = yuzu_gw_guardian_store:peer_limits(),
+        application:set_env(yuzu_gw, guardian_hold_peer_divisor, 16),
+        ?assertEqual(Before, yuzu_gw_guardian_store:peer_limits())
+    end).
+
+%% The arithmetic of plan v3 section 5: a peer may hold budget div Divisor bytes and
+%% max(768, cap div Divisor) entries; 1 is `off'. At the 8 MiB minimum budget and the default
+%% divisor the share is 2 MiB, so two tails (768 KiB each) fit.
+peer_limits_at_divisor(1) -> off;
+peer_limits_at_divisor(D) ->
+    #{entries => max(768, 250000 div D), bytes => max(268435456 div D, 2 * 786432)}.
+
+the_peer_share_arithmetic_test() ->
+    with_production_store([{guardian_hold_max_bytes, 8 * ?MIB}], fun() -> undefined end, fun() ->
+        ?assertEqual(#{entries => 62500, bytes => 2 * ?MIB}, yuzu_gw_guardian_store:peer_limits())
+    end),
+    with_production_store([{guardian_hold_max, 1000}], fun() -> undefined end, fun() ->
+        ?assertEqual(#{entries => 768, bytes => 64 * ?MIB}, yuzu_gw_guardian_store:peer_limits())
+    end),
+    %% never below two tails, whatever the divisor: at 8 MiB and 1/16 the share would be 512 KiB
+    with_production_store([{guardian_hold_max_bytes, 8 * ?MIB}, {guardian_hold_peer_divisor, 16}],
+                          fun() -> undefined end, fun() ->
+        ?assertMatch(#{bytes := 1572864}, yuzu_gw_guardian_store:peer_limits())
+    end).
+
+%% CH-22 (plan v3 row 7, sec8-4): a peer that enrols many agent ids cannot take more than its
+%% share of the hold. 64 identities at ONE address fill their entry share and then every frame of
+%% theirs is refused `peer_full'; 20 honest agents at other addresses are admitted throughout;
+%% nothing is evicted by any refusal; when the hog's frames go (expiry), the share and every
+%% per-agent row are given back.
+ch22_many_identities_at_one_address_hold_at_most_their_share_test() ->
+    with_production_store([{guardian_hold_max, 1000}], fun() -> undefined end, fun() ->
+        #{entries := PeerEntries} = yuzu_gw_guardian_store:peer_limits(),
+        ?assertEqual(768, PeerEntries),
+        Hogs = [<<"hog-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 64)],
+        Honest = [<<"honest-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 20)],
+        HogResults = [{H, admit_from(H, frame(N), <<"198.51.100.9">>)}
+                      || N <- lists:seq(1, 14), H <- Hogs],
+        Held = [Seq || {_, {ok, Seq}} <- HogResults],
+        Refused = lists:usort([R || {_, {error, R}} <- HogResults]),
+        ?assertEqual(768, length(Held)),
+        ?assertEqual([peer_full], Refused),
+        ?assertEqual(768, yuzu_gw_guardian_store:peer_count(yuzu_gw_guardian_store:peer_key(<<"198.51.100.9">>))),
+        %% the honest agents, each at its own address, are admitted: the node has room the hog could not take
+        HonestResults = [admit_from(A, frame(N), <<"203.0.113.", (integer_to_binary(I))/binary>>)
+                         || {I, A} <- lists:zip(lists:seq(1, 20), Honest), N <- lists:seq(1, 10)],
+        ?assertEqual([], [R || {error, R} <- HonestResults]),
+        ?assertEqual(768 + 200, maps:get(count, yuzu_gw_guardian_store:counts())),
+        %% a refusal evicted nothing
+        ?assertEqual(lists:sort(Held),
+                     lists:sort([maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan(),
+                                 lists:member(maps:get(agent, E), Hogs)])),
+        ?debugFmt("CH-22: 64 identities at one address held ~b of ~b frames (cap ~b); 20 honest agents held 200 of 200",
+                  [length(Held), length(HogResults), PeerEntries]),
+        %% expiry of the hog's frames gives the share and every agent row back
+        [yuzu_gw_guardian_store:delete(S) || S <- Held],
+        ?assertEqual(0, yuzu_gw_guardian_store:peer_count(yuzu_gw_guardian_store:peer_key(<<"198.51.100.9">>))),
+        ?assertEqual([], [H || H <- Hogs, yuzu_gw_guardian_store:agent_count(H) =/= 0]),
+        ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold,
+                                    {peer, yuzu_gw_guardian_store:peer_key(<<"198.51.100.9">>)})),
+        ?assertEqual(20, length([K || {{peer, _} = K, _, _} <- ets:tab2list(yuzu_gw_guardian_hold)])),
+        %% and the hog is admitted again
+        ?assertMatch({ok, _}, admit_from(hd(Hogs), frame(99), <<"198.51.100.9">>))
+    end).
+
+%% The bytes share is the same rule on bytes: at the 8 MiB budget the peer holds at most 2 MiB.
+a_peer_is_refused_over_its_byte_share_test() ->
+    with_production_store([{guardian_hold_max_bytes, 8 * ?MIB}, {guardian_hold_max_per_agent, 10000}],
+                          fun() -> undefined end, fun() ->
+        Big = frame_of_size(100 * 1024),
+        Results = [admit_from(<<"agent-", (integer_to_binary(I))/binary>>, Big, <<"198.51.100.9">>)
+                   || I <- lists:seq(1, 30)],
+        Ok = [S || {ok, S} <- Results],
+        ?assertEqual([peer_full], lists:usort([R || {error, R} <- Results])),
+        ?assert(length(Ok) * 100 * 1024 =< 2 * ?MIB),
+        ?assert((length(Ok) + 1) * fb(Big) > 2 * ?MIB),
+        ?assertEqual(length(Ok) * fb(Big),
+                     yuzu_gw_guardian_store:peer_bytes(yuzu_gw_guardian_store:peer_key(<<"198.51.100.9">>)))
+    end).
+
+%% A refusal leaves every counter as it found it, and the order is agent, peer, node: the first
+%% bound a frame is over is the one named.
+a_peer_refusal_changes_nothing_and_the_order_is_agent_peer_node_test() ->
+    with_production_store([{guardian_hold_max, 1000}], fun() -> undefined end, fun() ->
+        P = <<"198.51.100.9">>,
+        Key = yuzu_gw_guardian_store:peer_key(P),
+        %% fill the peer share with 2 agents of 384 and the third of 0
+        [{ok, _} = admit_from(<<"a">>, frame(N), P) || N <- lists:seq(1, 512)],
+        [{ok, _} = admit_from(<<"b">>, frame(N), P) || N <- lists:seq(1, 256)],
+        Before = {yuzu_gw_guardian_store:counts(), yuzu_gw_guardian_store:agent_count(<<"c">>),
+                  yuzu_gw_guardian_store:peer_count(Key), yuzu_gw_guardian_store:peer_bytes(Key)},
+        ?assertEqual({error, peer_full}, admit_from(<<"c">>, frame(1), P)),
+        ?assertEqual(Before, {yuzu_gw_guardian_store:counts(), yuzu_gw_guardian_store:agent_count(<<"c">>),
+                              yuzu_gw_guardian_store:peer_count(Key), yuzu_gw_guardian_store:peer_bytes(Key)}),
+        %% agent first: `a' is over its own 512 and the peer is over too: agent_full
+        ?assertEqual({error, agent_full}, admit_from(<<"a">>, frame(9999), P)),
+        ?assertEqual(Before, {yuzu_gw_guardian_store:counts(), yuzu_gw_guardian_store:agent_count(<<"c">>),
+                              yuzu_gw_guardian_store:peer_count(Key), yuzu_gw_guardian_store:peer_bytes(Key)})
+    end),
+    %% peer before node: the node is full too, the peer is named
+    with_production_store([{guardian_hold_max, 1000}], fun() -> undefined end, fun() ->
+        Q = <<"198.51.100.10">>,
+        [{ok, _} = admit_from(<<"x", (integer_to_binary(I))/binary>>, frame(N), <<"203.0.113.", (integer_to_binary(I))/binary>>)
+         || I <- lists:seq(1, 5), N <- lists:seq(1, 200)],
+        ?assertEqual(1000, maps:get(count, yuzu_gw_guardian_store:counts())),
+        %% node full: a frame of a peer under its share is queue_full, and the peer counter is rolled back
+        QKey = yuzu_gw_guardian_store:peer_key(Q),
+        ?assertEqual({error, queue_full}, admit_from(<<"p1">>, frame(1), Q)),
+        ?assertEqual(0, yuzu_gw_guardian_store:peer_count(QKey)),
+        ?assertEqual(0, yuzu_gw_guardian_store:peer_bytes(QKey))
+    end).
+
+%% An unknown peer is not bucketed: any number of frames, from any number of agents, of the
+%% placeholder address, an address that does not parse or no peer at all, are never `peer_full'
+%% (a bucket for "unknown" would put every agent behind one proxy into one share).
+an_unknown_peer_is_not_bucketed_test() ->
+    with_production_store([{guardian_hold_max, 1000}], fun() -> undefined end, fun() ->
+        Addrs = [<<"unknown">>, <<"invalid">>, <<>>, <<"not an address">>, undefined],
+        Results = [yuzu_gw_guardian_store:admit(<<"u", (integer_to_binary(I))/binary>>, frame(N),
+                                                case A of undefined -> #{session => <<"s">>}; _ -> peer(A) end, 0)
+                   || {I, A} <- lists:zip(lists:seq(1, 5), Addrs), N <- lists:seq(1, 150)],
+        ?assertEqual([], [R || {error, R} <- Results]),
+        ?assertEqual(750, maps:get(count, yuzu_gw_guardian_store:counts())),
+        ?assertEqual([], [K || {{peer, _} = K, _, _} <- ets:tab2list(yuzu_gw_guardian_hold)])
+    end).
+
+%% Divisor 1 is off: no peer counter is taken at all, and a delete frees none.
+the_peer_bound_off_takes_no_counters_test() ->
+    with_production_store([{guardian_hold_max, 1000}, {guardian_hold_peer_divisor, 1}],
+                          fun() -> undefined end, fun() ->
+        ?assertEqual(off, yuzu_gw_guardian_store:peer_limits()),
+        Seqs = [begin {ok, S} = admit_from(<<"a", (integer_to_binary(I))/binary>>, frame(N), <<"198.51.100.9">>), S end
+                || I <- lists:seq(1, 4), N <- lists:seq(1, 200)],
+        ?assertEqual(800, length(Seqs)),
+        ?assertEqual([], [K || {{peer, _} = K, _, _} <- ets:tab2list(yuzu_gw_guardian_hold)]),
+        [yuzu_gw_guardian_store:delete(S) || S <- Seqs],
+        ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts())
+    end).
+
+%% `peer_full' is a refusal at admission like agent_full: it is in the give-up table, returned and
+%% owed, never accepted. (The table's own test lists the rows; this pins the reason.)
+peer_full_is_returned_and_owed_test() ->
+    ?assertMatch(#{counter := returned, owed := true, after_acceptance := false},
+                 yuzu_gw_guardian:disposition(peer_full)).

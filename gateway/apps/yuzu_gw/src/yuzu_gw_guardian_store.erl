@@ -36,6 +36,13 @@
 %%%   eight frames (1/8 of an 8 MiB budget); from 16 MiB up the share is 1/16. Without the share the entry cap alone lets one agent
 %%%   of large frames take the whole byte budget and leave every other agent
 %%%   `bytes_full'; with it no agent holds more than 1/16 of the budget.
+%%%   A third bound is the peer's (plan v3 section 5, `peer_full'): the entries of one source
+%%%   address, the text the session stamps on the entry (never a field of a frame), may take at most
+%%%   1/guardian_hold_peer_divisor of the entry cap and of the byte budget, never less than two
+%%%   replay tails. `peer_key/1' is the bucket (IPv4 as is, IPv6 by /64, none for an unknown or
+%%%   unparseable address, which is not bounded). The order is agent, peer, node; a refusal gives
+%%%   back every earlier reservation, and `delete/1' gives the share back by the key of the entry's
+%%%   own stored peer. Divisor 1 turns it off and takes no peer counter at all.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
 %%%   found it. The bounds are reserved with atomic counters before the row is
 %%%   written, so the stored totals never exceed a bound; under concurrent
@@ -115,19 +122,21 @@
 %%%                                the lowest is one replay tail: a lower value is refused at
 %%%                                start with a warning and the default is used (plan v3 hp-5)
 %%%   guardian_hold_ttl_ms         hold time to live         600000   (10000 .. 600000)
+%%%   guardian_hold_peer_divisor   one address's share: 1/N   4        (1 .. 16; 1 = no bound)
 %%%
 %%% Table layout (an `ordered_set', so the lowest sequence number, the oldest held
 %%% entry, is `ets:first/1' and `oldest/0' reads it without copying a frame):
 %%% `{Seq, AgentId, Frame, Bytes, AdmittedMs, Attempts, InFlight, Session, Peer}' per entry (Session and Peer
 %%% are the agent's session id and peer address, stamped at admission by the session that
 %%% held the frame: a later give-up of the entry names them, plan v3 2.1), `{{agent, AgentId}, Count, Bytes}' per agent
-%%% that holds entries (both counters move in one atomic update), and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
+%%% that holds entries (both counters move in one atomic update), `{{peer, PeerKey}, Count, Bytes}' per peer
+%%% bucket that holds entries, one `{peer_cfg, Divisor}' row, and one `{meta, Atomics, Max, MaxBytes, MaxPerAgent, TtlMs}' row.
 %%% The atomics hold the node-wide entry count, the byte total and the sequence.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
+-export([peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
          ask_timeout/3, no_custody/1, delete_owed/1, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
@@ -142,6 +151,10 @@
 -define(DEFAULT_MAX, 250000).
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
 -define(DEFAULT_MAX_PER_AGENT, 512).
+%% The share one peer address may hold of the hold: 1/Divisor of the byte budget and of the entry
+%% cap (never below two replay tails), 1 = no bound (plan v3 section 5).
+-define(DEFAULT_PEER_DIVISOR, 4).
+-define(MAX_PEER_DIVISOR, 16).
 %% The lowest valid guardian_hold_max_bytes (8 MiB), and the least the default is clamped to.
 -define(MIN_MAX_BYTES, 8388608).
 %% The largest payload a frame may carry (128 KiB), the same bound and unit as the
@@ -215,7 +228,10 @@
 -opaque owed_tuple() :: tuple().
 %% `unavailable' is returned when the table does not exist (the supervisor has not
 %% created it); the caller gives it up like any other refusal (counted lost).
--type refusal() :: queue_full | bytes_full | agent_full | too_large | unavailable.
+-type refusal() :: queue_full | bytes_full | agent_full | peer_full | too_large | unavailable.
+%% The bucket of a peer address: IPv4 as it is, IPv6 cut to its /64, `none' when it has none.
+-type peer_key() :: none | {v4, {byte(), byte(), byte(), byte()}}
+                  | {v6, {0..65535, 0..65535, 0..65535, 0..65535}}.
 -type limits() :: #{max := pos_integer(), max_bytes := pos_integer(),
                     max_per_agent := pos_integer(), ttl_ms := pos_integer()}.
 
@@ -268,6 +284,11 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
             PerAgent = per_agent_limit(MinPerAgent),
             Ttl = yuzu_gw_env:env_int(guardian_hold_ttl_ms, ?DEFAULT_TTL_MS, 10000, 600000),
             true = ets:insert(?TABLE, {meta, Atomics, Max, MaxBytes, PerAgent, Ttl}),
+            %% The per-peer share's divisor, read once like every other bound (plan v3 section 5):
+            %% 1 turns the bound off, and then no peer counter is ever taken.
+            Divisor = yuzu_gw_env:env_int(guardian_hold_peer_divisor, ?DEFAULT_PEER_DIVISOR,
+                                          1, ?MAX_PEER_DIVISOR),
+            true = ets:insert(?TABLE, {peer_cfg, Divisor}),
             ok;
         _ ->
             ok
@@ -380,25 +401,38 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
             agent_release(AgentId, Bytes),
             {error, agent_full};
         false ->
-            case atomics:add_get(A, ?I_COUNT, 1) > Max of
-                true ->
-                    atomics:sub(A, ?I_COUNT, 1),
+            %% The order of the bounds is agent, peer, node: a refusal names the first one the
+            %% frame is over and gives back every reservation made before it.
+            case peer_reserve(Max, MaxBytes, maps:get(peer, Origin, undefined), Bytes) of
+                refused ->
                     agent_release(AgentId, Bytes),
-                    {error, queue_full};
+                    {error, peer_full};
+                {ok, PeerKey} ->
+                    do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs)
+            end
+    end.
+
+do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs) ->
+    case atomics:add_get(A, ?I_COUNT, 1) > Max of
+        true ->
+            atomics:sub(A, ?I_COUNT, 1),
+            peer_unreserve(PeerKey, Bytes),
+            agent_release(AgentId, Bytes),
+            {error, queue_full};
+        false ->
+            case atomics:add_get(A, ?I_BYTES, Bytes) > MaxBytes of
+                true ->
+                    atomics:sub(A, ?I_BYTES, Bytes),
+                    atomics:sub(A, ?I_COUNT, 1),
+                    peer_unreserve(PeerKey, Bytes),
+                    agent_release(AgentId, Bytes),
+                    {error, bytes_full};
                 false ->
-                    case atomics:add_get(A, ?I_BYTES, Bytes) > MaxBytes of
-                        true ->
-                            atomics:sub(A, ?I_BYTES, Bytes),
-                            atomics:sub(A, ?I_COUNT, 1),
-                            agent_release(AgentId, Bytes),
-                            {error, bytes_full};
-                        false ->
-                            Seq = atomics:add_get(A, ?I_SEQ, 1),
-                            true = ets:insert(?TABLE, {Seq, AgentId, Frame, Bytes, NowMs, 0, false,
-                                                       maps:get(session, Origin, undefined),
-                                                       maps:get(peer, Origin, undefined)}),
-                            {ok, Seq}
-                    end
+                    Seq = atomics:add_get(A, ?I_SEQ, 1),
+                    true = ets:insert(?TABLE, {Seq, AgentId, Frame, Bytes, NowMs, 0, false,
+                                               maps:get(session, Origin, undefined),
+                                               maps:get(peer, Origin, undefined)}),
+                    {ok, Seq}
             end
     end.
 
@@ -428,10 +462,14 @@ release(Seq, Attempts) when is_integer(Attempts), Attempts >= 0 ->
 -spec delete(pos_integer()) -> ok.
 delete(Seq) ->
     case ets:take(?TABLE, Seq) of
-        [{Seq, AgentId, _Frame, Bytes, _, _, _, _, _}] ->
+        [{Seq, AgentId, _Frame, Bytes, _, _, _, _, Peer}] ->
             [{meta, A, _, _, _, _}] = ets:lookup(?TABLE, meta),
             atomics:sub(A, ?I_BYTES, Bytes),
             atomics:sub(A, ?I_COUNT, 1),
+            %% The peer share is given back by the key of the peer the entry was stored with,
+            %% worked out again here: the key is a pure function of the stored text, so no
+            %% second copy of it can drift from the one admission took.
+            peer_unreserve(peer_taken(Peer), Bytes),
             agent_release(AgentId, Bytes),
             ok;
         [] ->
@@ -997,6 +1035,115 @@ expired(AdmittedMs, NowMs) ->
 %% the whole frame, whatever fields it carries.
 -spec frame_bytes(term()) -> non_neg_integer().
 frame_bytes(Frame) -> erlang:external_size(Frame).
+
+%%--------------------------------------------------------------------
+%% The per-peer share (plan v3 section 5)
+%%--------------------------------------------------------------------
+
+%% @doc The bucket of a peer address as the session stamps it on an entry (the text of the
+%% address the gateway attributes to the connection, never a field of a frame): IPv4 as it is,
+%% IPv6 cut to its /64, an IPv4-mapped IPv6 address the IPv4 host it names. `none' for anything
+%% else (the placeholder for an unknown address, text that is not an address, a zone id, a value
+%% that is not text): such an agent is not bucketed, because a bucket for "unknown" would put
+%% every agent behind one proxy into one share.
+-spec peer_key(term()) -> peer_key().
+peer_key(Peer) when is_binary(Peer), byte_size(Peer) =< 255 ->
+    try inet:parse_address(binary_to_list(Peer)) of
+        {ok, {A, B, C, D}}                          -> {v4, {A, B, C, D}};
+        {ok, {0, 0, 0, 0, 0, 16#ffff, Hi, Lo}}      -> {v4, {Hi bsr 8, Hi band 255,
+                                                             Lo bsr 8, Lo band 255}};
+        {ok, {A, B, C, D, _, _, _, _}}              -> {v6, {A, B, C, D}};
+        {error, _}                                  -> none
+    catch
+        _:_ -> none
+    end;
+peer_key(_Other) ->
+    none.
+
+%% @doc One peer's share of the hold: `#{entries, bytes}', or `off' when the bound is off
+%% (divisor 1, or no table). Entries are max(768, cap div Divisor) and bytes are the byte budget
+%% div Divisor, never below two replay tails (768 entries, 1.5 MiB), so a peer can always have two
+%% replays at once.
+-spec peer_limits() -> off | #{entries := pos_integer(), bytes := pos_integer()}.
+peer_limits() ->
+    try {ets:lookup(?TABLE, meta), ets:lookup(?TABLE, peer_cfg)} of
+        {[{meta, _, Max, MaxBytes, _, _}], [{peer_cfg, Divisor}]} -> peer_share(Max, MaxBytes, Divisor);
+        _                                                        -> off
+    catch
+        error:badarg -> off
+    end.
+
+peer_share(_Max, _MaxBytes, 1) ->
+    off;
+peer_share(Max, MaxBytes, Divisor) ->
+    Tails = 2,
+    #{entries => max(Tails * yuzu_gw_guardian_constants:tail_entries(), Max div Divisor),
+      bytes => max(Tails * yuzu_gw_guardian_constants:tail_bytes(), MaxBytes div Divisor)}.
+
+%% @doc The entries held for a peer bucket (0 for none or an empty bucket).
+-spec peer_count(peer_key()) -> non_neg_integer().
+peer_count(Key) ->
+    peer_counter(Key, 2).
+
+%% @doc The frame bytes held for a peer bucket.
+-spec peer_bytes(peer_key()) -> non_neg_integer().
+peer_bytes(Key) ->
+    peer_counter(Key, 3).
+
+peer_counter(none, _Pos) ->
+    0;
+peer_counter(Key, Pos) ->
+    try ets:lookup_element(?TABLE, {peer, Key}, Pos)
+    catch error:badarg -> 0
+    end.
+
+%% Take the peer's share for one frame: `{ok, Key}' with the counters raised (Key is `none' when
+%% the bound is off or the peer has no bucket: nothing was taken), or `refused' with every counter
+%% as it was. Raised first and checked after, like the agent's, so concurrent admissions cannot
+%% pass the bound together.
+peer_reserve(Max, MaxBytes, Peer, Bytes) ->
+    case peer_divisor() of
+        1 ->
+            {ok, none};
+        Divisor ->
+            case peer_key(Peer) of
+                none ->
+                    {ok, none};
+                Key ->
+                    #{entries := Entries, bytes := Cap} = peer_share(Max, MaxBytes, Divisor),
+                    PeerKey = {peer, Key},
+                    [N, B] = ets:update_counter(?TABLE, PeerKey, [{2, 1}, {3, Bytes}],
+                                                {PeerKey, 0, 0}),
+                    case N > Entries orelse B > Cap of
+                        true  -> peer_unreserve(Key, Bytes), refused;
+                        false -> {ok, Key}
+                    end
+            end
+    end.
+
+%% The key a stored entry holds a share under: its peer text's bucket, `none' when the bound is
+%% off (admission took nothing).
+peer_taken(Peer) ->
+    case peer_divisor() of
+        1 -> none;
+        _ -> peer_key(Peer)
+    end.
+
+peer_divisor() ->
+    try ets:lookup_element(?TABLE, peer_cfg, 2)
+    catch error:badarg -> 1
+    end.
+
+%% Give back one entry and Bytes of a peer's share; the row goes when its count is 0 at that
+%% instant (as agent_release/2 does).
+peer_unreserve(none, _Bytes) ->
+    ok;
+peer_unreserve(Key, Bytes) ->
+    PeerKey = {peer, Key},
+    case ets:update_counter(?TABLE, PeerKey, [{2, -1}, {3, -Bytes}], {PeerKey, 1, Bytes}) of
+        [0, _] -> _ = ets:select_delete(?TABLE, [{{PeerKey, 0, '_'}, [], [true]}]), ok;
+        _      -> ok
+    end.
 
 %%%===================================================================
 %%% Internal

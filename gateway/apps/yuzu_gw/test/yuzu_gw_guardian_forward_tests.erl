@@ -147,6 +147,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
        {timeout, 30, fun owed_at_the_admission_site/0}},
+      {"CH-22 (plan v3 row 7): 64 agent ids at one address hold at most the peer share; the refused are returned, owed and none lost; an agent at another address is admitted; the peer is the session's, never a frame's",
+       {timeout, 30, fun ch22_a_peer_share_through_the_session_origin/0}},
       {"a forward ended at dequeue marks owed for ttl and crashed, not for rejected",
        {timeout, 60, fun owed_at_the_retire_site/0}},
       {"attempts marks the agent owed",
@@ -1760,10 +1762,10 @@ give_up_follows_the_table() ->
     Expected = #{ttl => {returned, true}, attempts => {returned, true},
                  crashed => {returned, true}, queue_full => {returned, true},
                  bytes_full => {returned, true}, agent_full => {returned, true},
-                 poison => {returned, true}, rejected => {lost, false},
+                 peer_full => {returned, true}, poison => {returned, true}, rejected => {lost, false},
                  too_large => {lost, false}, unavailable => {lost, false}},
     ?assertEqual(lists:sort(maps:keys(Expected)), lists:sort(yuzu_gw_guardian:reasons())),
-    Agents = [agent(I) || I <- lists:seq(1, 10)],
+    Agents = [agent(I) || I <- lists:seq(1, 11)],
     with_sessions(Agents, fun() ->
         [begin
              A = agent(I),
@@ -1775,8 +1777,8 @@ give_up_follows_the_table() ->
              ?assertEqual(Owed, owed(A) =/= none),
              ?assertEqual(#{counter => Counter, owed => Owed},
                           maps:with([counter, owed], yuzu_gw_guardian:disposition(R)))
-         end || {I, R} <- lists:zip(lists:seq(1, 10), yuzu_gw_guardian:reasons())],
-        ?assertEqual(7, yuzu_gw_guardian_store:owed_count())
+         end || {I, R} <- lists:zip(lists:seq(1, 11), yuzu_gw_guardian:reasons())],
+        ?assertEqual(8, yuzu_gw_guardian_store:owed_count())
     end).
 
 %% FLIPPED (plan v3 2.2 row 1, UP-15). The marker no longer asks the registry for a session:
@@ -2066,6 +2068,41 @@ owed_at_the_recovery_site() ->
         ?assertMatch(#{state := _}, owed(agent(1))),
         release_blocked()
     end).
+
+%% CH-22 through the real admission site (plan v3 row 7, sec8-4). The peer an entry is bucketed by
+%% is the one the SESSION stamps in its origin, never a field of the frame: a frame that names
+%% another address changes nothing. 64 ids at one address send 14 frames each into a hold of 1000
+%% entries (peer share 768): 768 are held, the other 128 are returned as `peer_full' and their
+%% agents owed, none lost; an agent at a different address is still admitted.
+ch22_a_peer_share_through_the_session_origin() ->
+    block_workers(),
+    restart_upstream([]),
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max, 1000),
+    ok = ensure_small_cap_table(),
+    Hogs = [<<"hog-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 64)],
+    Origin = fun(Addr) -> #{session => <<"s">>, peer => Addr} end,
+    Frame = fun(N, Claim) -> #{plugin => <<"__guard__">>, action => <<"event">>,
+                               payload => <<N:32>>, peer => Claim, gateway_observed_peer => Claim} end,
+    [ok = yuzu_gw_upstream:forward_guardian_message(H, Frame(N, <<"203.0.113.77">>),
+                                                    Origin(<<"198.51.100.9">>))
+     || N <- lists:seq(1, 14), H <- Hogs],
+    ?assertEqual(768, c(forward_accepted)),
+    ?assertEqual(128, c(forward_returned, peer_full)),
+    ?assertEqual(0, c(forward_lost)),
+    ?assertEqual(768, yuzu_gw_guardian_store:peer_count(
+                        yuzu_gw_guardian_store:peer_key(<<"198.51.100.9">>))),
+    %% the claimed address in the frame bucketed nothing
+    ?assertEqual(0, yuzu_gw_guardian_store:peer_count(
+                      yuzu_gw_guardian_store:peer_key(<<"203.0.113.77">>))),
+    Refused = [H || H <- Hogs, owed(H) =/= none],
+    ?assert(length(Refused) >= 1),
+    %% an honest agent at another address is admitted
+    ok = yuzu_gw_upstream:forward_guardian_message(<<"honest">>, Frame(1, <<>>),
+                                                   Origin(<<"203.0.113.1">>)),
+    ?assertEqual(769, c(forward_accepted)),
+    ?assertEqual(none, owed(<<"honest">>)),
+    assert_balanced().
 
 %% FLIPPED (plan v3 row 6, UP-18): the row survives a replay that did not settle the agent, and
 %% a delivery from the agent no longer starts its backoff again. The reset let a partial admission

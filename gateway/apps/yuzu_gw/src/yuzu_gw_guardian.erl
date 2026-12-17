@@ -51,7 +51,7 @@
 %% the gateway never ends a report on its own judgment (plan v3 6, the owner's ruling), and
 %% the label is kept for diagnosis. Only a server refusal or a provable fault is lost.
 -type reason() :: ttl | attempts | crashed | queue_full | bytes_full | agent_full |
-                  poison | rejected | too_large | unavailable.
+                  peer_full | poison | rejected | too_large | unavailable.
 -type counter() :: returned | lost.
 -type disposition() :: #{counter := counter(), owed := boolean(), after_acceptance := boolean()}.
 
@@ -63,6 +63,7 @@
     {queue_full,  returned, true,  false},
     {bytes_full,  returned, true,  false},
     {agent_full,  returned, true,  false},
+    {peer_full,   returned, true,  false},
     {poison,      returned, true,  true},
     {rejected,    lost,     false, true},
     {too_large,   lost,     false, false},

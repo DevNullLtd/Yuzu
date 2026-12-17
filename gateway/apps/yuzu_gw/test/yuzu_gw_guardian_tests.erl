@@ -85,6 +85,7 @@ give_up_table_test() ->
         {queue_full,  D(returned, true,  false)},
         {bytes_full,  D(returned, true,  false)},
         {agent_full,  D(returned, true,  false)},
+        {peer_full,   D(returned, true,  false)},
         {poison,      D(returned, true,  true)},
         {rejected,    D(lost,     false, true)},
         {too_large,   D(lost,     false, false)},
@@ -105,7 +106,7 @@ what_a_replay_cannot_fix_is_never_owed_test() ->
 owed_reasons_are_all_returned_test() ->
     ?assertEqual(lists:sort(yuzu_gw_guardian:owed_reasons()),
                  lists:sort(yuzu_gw_guardian:returned_reasons())),
-    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, queue_full, bytes_full, agent_full]),
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, queue_full, bytes_full, peer_full, agent_full]),
                  lists:sort(yuzu_gw_guardian:owed_reasons())).
 
 %% The two counters' label sets partition the reasons: none in both, none in neither.
@@ -124,7 +125,7 @@ after_acceptance_split_test() ->
                  lists:sort(yuzu_gw_guardian:after_acceptance_reasons())),
     Refused = [R || R <- yuzu_gw_guardian:reasons(),
                     not lists:member(R, yuzu_gw_guardian:after_acceptance_reasons())],
-    ?assertEqual(lists:sort([queue_full, bytes_full, agent_full, too_large, unavailable]),
+    ?assertEqual(lists:sort([queue_full, bytes_full, agent_full, peer_full, too_large, unavailable]),
                  lists:sort(Refused)).
 
 %% An unknown reason is a defect of the caller, not a quietly counted one.

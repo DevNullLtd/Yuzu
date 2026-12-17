@@ -224,7 +224,7 @@ guardian_hold_series_test_() ->
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
             || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
-                     <<"bytes_full">>, <<"agent_full">>]],
+                     <<"bytes_full">>, <<"agent_full">>, <<"peer_full">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
             || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>]],
@@ -233,7 +233,7 @@ guardian_hold_series_test_() ->
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
             || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
-                     <<"bytes_full">>, <<"agent_full">>]],
+                     <<"bytes_full">>, <<"agent_full">>, <<"peer_full">>]],
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
             || R <- [<<"rejected">>, <<"too_large">>, <<"unavailable">>]],

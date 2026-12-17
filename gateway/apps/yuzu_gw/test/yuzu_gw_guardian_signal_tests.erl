@@ -79,6 +79,10 @@ guardian_signal_test_() ->
        {timeout, 120, fun s2_many_agents_replay_under_the_mark/0}},
       {"CH-20 (plan v3 row 6): at the lowest per-agent cap (one tail) a whole replay round is admitted and settles; the backoff of the rounds before it did not shrink",
        fun ch20_a_whole_round_completes_at_the_lowest_cap/0},
+      {"CH-22 (plan v3 row 7): the peer's held frames take room too, and the off switch skips the check",
+       fun a_replay_needs_room_for_the_peers_held_frames/0},
+      {"CH-22 (plan v3 row 7): a replay goes only while the agent's peer has room for another tail on top of its held frames and the tails of its asked rows",
+       fun a_replay_needs_room_in_the_peers_share/0},
       {"a frame of an agent with no replay in the air changes nothing",
        fun note_frame_is_free_for_other_agents/0},
       {"CH-15 (i): a row re-marked after the timeout pass read it keeps its round, and the timeout is not applied",
@@ -98,7 +102,7 @@ guardian_signal_test_() ->
 setup() ->
     {ok, _} = application:ensure_all_started(telemetry),
     ok = yuzu_gw_test_registry:ensure(),
-    [application:unset_env(yuzu_gw, K) || K <- [guardian_hold_max, guardian_hold_max_bytes]],
+    [application:unset_env(yuzu_gw, K) || K <- [guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent, guardian_hold_peer_divisor]],
     Test = self(),
     Owner = spawn(fun() ->
         yuzu_gw_guardian_store:delete_table(),
@@ -125,7 +129,7 @@ cleanup(#{owner := Owner, handler := Id, sessions := Sessions}) ->
     receive {'DOWN', MRef, process, Owner, _} -> ok after 5000 -> ok end,
     yuzu_gw_guardian_store:delete_table(),
     catch ets:delete(?CNT),
-    [application:unset_env(yuzu_gw, K) || K <- [guardian_hold_max, guardian_hold_max_bytes]],
+    [application:unset_env(yuzu_gw, K) || K <- [guardian_hold_max, guardian_hold_max_bytes, guardian_hold_max_per_agent, guardian_hold_peer_divisor]],
     ok.
 
 new_counters() ->
@@ -795,6 +799,56 @@ ch20_a_whole_round_completes_at_the_lowest_cap() ->
                  yuzu_gw_guardian_store:done(A, AskId, 63 * ?SEC, <<"gwg-h">>)),
     _ = S2,
     ?assertEqual(384, yuzu_gw_guardian_store:agent_count(A)).
+
+%% Plan v3 section 5 and 3.2: the peer is a third level of the replay room, after the node and
+%% the agent. With guardian_hold_max 1000 the peer share is 768 entries: two tails. Three agents
+%% at one address are owed; two are asked, the third waits (a tick, and again) until a round ends,
+%% while an agent at another address is asked at once. The count of asked rows at the peer is
+%% taken inside the tick as each ask is made.
+a_replay_needs_room_in_the_peers_share() ->
+    application:set_env(yuzu_gw, guardian_hold_max, 1000),
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    ?assertMatch(#{entries := 768}, yuzu_gw_guardian_store:peer_limits()),
+    Same = <<"198.51.100.9">>,
+    Agents = [agent(I) || I <- lists:seq(1, 4)],
+    [session(A) || A <- Agents],
+    Origin = fun(Addr) -> #{session => undefined, peer => Addr} end,
+    [ok = yuzu_gw_guardian_store:mark_owed(A, Origin(Same), I) || {I, A} <- lists:zip([1, 2, 3], lists:sublist(Agents, 3))],
+    ok = yuzu_gw_guardian_store:mark_owed(agent(4), Origin(<<"203.0.113.1">>), 4),
+    S1 = tick(61 * ?SEC, wide(), yuzu_gw_guardian_signal:new()),
+    ?assertEqual([{agent(1), replay, false}, {agent(2), replay, false}, {agent(4), replay, false}],
+                 lists:sort([R || {_, replay, _} = R <- signals()])),
+    ?assertEqual(owed, state_of(agent(3))),
+    S2 = tick(62 * ?SEC, wide(), S1),
+    ?assertEqual([], [R || {_, replay, _} = R <- signals()]),
+    %% a round at the peer ends: its tail is free, the third agent is asked
+    #{ask_id := Ask1} = owed(agent(1)),
+    {ok, _} = yuzu_gw_guardian_store:done(agent(1), Ask1, 63 * ?SEC, <<"gwg-h">>),
+    S3 = tick(63 * ?SEC, wide(), S2),
+    ?assertEqual([{agent(3), replay, false}], [R || {_, replay, _} = R <- signals()]),
+    _ = S3.
+
+%% The peer's own held frames take room too: 300 held leave 768 - 300 = 468, which is one tail and
+%% not two. With the bound off (divisor 1) the peer is not looked at and every agent is asked.
+a_replay_needs_room_for_the_peers_held_frames() ->
+    [begin
+         application:set_env(yuzu_gw, guardian_hold_max, 1000),
+         application:set_env(yuzu_gw, guardian_hold_peer_divisor, Divisor),
+         yuzu_gw_guardian_store:delete_table(),
+         ok = yuzu_gw_guardian_store:ensure_table(),
+         Same = <<"198.51.100.9">>,
+         Origin = #{session => undefined, peer => Same},
+         [session(agent(I)) || I <- [1, 2]],
+         [{ok, _} = yuzu_gw_guardian_store:admit(<<"other">>, #{plugin => <<"__guard__">>, payload => <<N:32>>},
+                                                 Origin, 0) || N <- lists:seq(1, 300)],
+         [ok = yuzu_gw_guardian_store:mark_owed(agent(I), Origin, I) || I <- [1, 2]],
+         tick(61 * ?SEC, wide(), yuzu_gw_guardian_signal:new()),
+         ?assertEqual({Divisor, Expected},
+                      {Divisor, length([R || {_, replay, _} = R <- signals()])})
+     end || {Divisor, Expected} <- [{4, 1}, {1, 2}]],
+    application:unset_env(yuzu_gw, guardian_hold_peer_divisor),
+    application:unset_env(yuzu_gw, guardian_hold_max).
 
 %% Many agents owed at once, the server back: every one replays and sends its frames,
 %% the hold never passes half of its bounds counting the reservations, no frame is

@@ -271,16 +271,21 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} =
     case min(Cap, min(ByEntries, ByBytes)) of
         Room when Room >= 1 ->
             Limits = yuzu_gw_guardian_store:limits(),
-            %% More candidates than room: an agent whose own frames are still draining is
-            %% skipped for this tick and the next one in line takes its place.
-            {Left, Sig1} = lists:foldl(fun(_Agent, {0, Acc}) -> {0, Acc};
-                                       (Agent, {Left, Acc}) ->
-                                            case replay_one(Now, Agent, Limits, Acc) of
-                                                {asked, Acc1} -> {Left - 1, Acc1};
-                                                {not_asked, Acc1} -> {Left, Acc1}
-                                            end
-                                    end, {Room, Sig},
-                                    yuzu_gw_guardian_store:owed_ready(Now, ?REPLAYS_PER_TICK)),
+            %% The peer is the third level of the room (plan v3 section 5): its limits and the
+            %% tails its asked rows already reserve, counted once and raised as each ask is made.
+            PeerCtx0 = peer_context(),
+            %% More candidates than room: an agent whose own frames are still draining, or whose
+            %% peer has no room for another tail, is skipped for this tick and the next one in
+            %% line takes its place.
+            {Left, Sig1, _PeerCtx} =
+                lists:foldl(fun(_Agent, {0, Acc, Ctx}) -> {0, Acc, Ctx};
+                               (Agent, {Left, Acc, Ctx}) ->
+                                    case replay_one(Now, Agent, Limits, Ctx, Acc) of
+                                        {asked, Acc1, Ctx1} -> {Left - 1, Acc1, Ctx1};
+                                        {not_asked, Acc1}   -> {Left, Acc1, Ctx}
+                                    end
+                            end, {Room, Sig, PeerCtx0},
+                            yuzu_gw_guardian_store:owed_ready(Now, ?REPLAYS_PER_TICK)),
             %% The probe clock starts only with a replay that went: a probe that found no room or no
             %% session starts none.
             case Gate of
@@ -291,10 +296,12 @@ replay(Now, #{held := Held, bytes := Bytes, max := Max, max_bytes := MaxBytes} =
             Sig
     end.
 
-replay_one(Now, Agent, Limits, #sig{frames = Frames} = Sig) ->
+replay_one(Now, Agent, Limits, PeerCtx, #sig{frames = Frames} = Sig) ->
     %% Whether the agent has a session is asked BEFORE the row moves: a miss changes nothing
     %% here (the hold phase of the tick keeps the absence clock and decides the row's end).
-    case agent_has_room(Agent, Limits) andalso yuzu_gw_registry:lookup_local_session(Agent) of
+    PeerKey = peer_key_of(Agent),
+    case agent_has_room(Agent, Limits) andalso peer_has_room(PeerKey, PeerCtx)
+         andalso yuzu_gw_registry:lookup_local_session(Agent) of
         {ok, _Session} ->
             Id = new_id(),
             case yuzu_gw_guardian_store:ask(Agent, Id, Now) of
@@ -303,7 +310,8 @@ replay_one(Now, Agent, Limits, #sig{frames = Frames} = Sig) ->
                                                        RowSession) of
                         ok ->
                             {asked, Sig#sig{frames = Frames#{Agent => Now},
-                                            absent = maps:remove(Agent, Sig#sig.absent)}};
+                                            absent = maps:remove(Agent, Sig#sig.absent)},
+                             peer_asked(PeerKey, PeerCtx)};
                         {error, no_session} ->
                             %% The session went between the two reads: the replay did not go,
                             %% so it is not a round (the row is as it was but for the stamp).
@@ -316,6 +324,48 @@ replay_one(Now, Agent, Limits, #sig{frames = Frames} = Sig) ->
         _NoRoomOrNoSession ->
             {not_asked, Sig}
     end.
+
+%% The peer level of the replay room (plan v3 section 5): `off' (no peer bound) or the peer's
+%% limits with the count of asked rows per peer bucket. An agent whose peer has no bucket (an
+%% unknown address) has no peer room to check.
+peer_context() ->
+    case yuzu_gw_guardian_store:peer_limits() of
+        off ->
+            off;
+        Limits ->
+            Counts = lists:foldl(
+                       fun({_Agent, #{peer := Peer}}, Acc) ->
+                               case yuzu_gw_guardian_store:peer_key(Peer) of
+                                   none -> Acc;
+                                   Key  -> maps:update_with(Key, fun(N) -> N + 1 end, 1, Acc)
+                               end;
+                          (_, Acc) -> Acc
+                       end, #{}, yuzu_gw_guardian_store:asked_rows()),
+            {Limits, Counts}
+    end.
+
+%% The bucket of the agent's owed row (the peer the row was made for).
+peer_key_of(Agent) ->
+    case yuzu_gw_guardian_store:owed(Agent) of
+        #{peer := Peer} -> yuzu_gw_guardian_store:peer_key(Peer);
+        _               -> none
+    end.
+
+%% Whether the peer's held frames and the tails its asked rows reserve, plus one more tail, fit
+%% in its share. Held entries are read live: an agent of the peer still draining lowers the room.
+peer_has_room(_Key, off) ->
+    true;
+peer_has_room(none, _Ctx) ->
+    true;
+peer_has_room(Key, {#{entries := Entries, bytes := Bytes}, Counts}) ->
+    Tails = maps:get(Key, Counts, 0) + 1,
+    yuzu_gw_guardian_store:peer_count(Key) + Tails * ?RESERVE_ENTRIES =< Entries
+        andalso yuzu_gw_guardian_store:peer_bytes(Key) + Tails * ?RESERVE_BYTES =< Bytes.
+
+peer_asked(_Key, off)  -> off;
+peer_asked(none, Ctx)  -> Ctx;
+peer_asked(Key, {Limits, Counts}) ->
+    {Limits, maps:update_with(Key, fun(N) -> N + 1 end, 1, Counts)}.
 
 %% The agent's own bounds (plan v3 3.2): a full tail on top of what it already holds fits in
 %% its entry cap and in its byte share. An agent still draining its own frames waits a tick.

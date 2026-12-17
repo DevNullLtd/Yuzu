@@ -2648,7 +2648,7 @@ read "What can still be lost" below before you rely on it.
   counters, `yuzu_gw_guardian_forward_returned_total{reason}` and
   `yuzu_gw_guardian_forward_lost_total{reason}`. **Returned** means the gateway has handed the
   report back to its agent: `ttl`, `attempts`, `poison` and `crashed` end an event the gateway had accepted,
-  and `queue_full`, `bytes_full` and `agent_full` refuse one at arrival. An agent build that keeps its
+  and `queue_full`, `bytes_full`, `agent_full` and `peer_full` refuse one at arrival. An agent build that keeps its
   own copy of its recent Guardian reports can send a returned report again; an agent build that does
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
@@ -2824,7 +2824,7 @@ read "What can still be lost" below before you rely on it.
   count raised by one) and counts each in `yuzu_gw_guardian_forward_recovered_total`. A frame that crashes the process
   on every attempt ends as `returned{reason="crashed"}` after its attempt limit, not as a crash loop.
 - **Full store.** An event that does not fit is refused and counted returned (`queue_full`,
-  `bytes_full` or `agent_full`) at the moment of arrival. A held event is never evicted to make room.
+  `bytes_full`, `agent_full` or `peer_full`) at the moment of arrival. A held event is never evicted to make room.
   `agent_full` means this agent holds as many events as `guardian_hold_max_per_agent` or as many
   bytes as its share of `guardian_hold_max_bytes` (1/16 of it, and never less than 1 MiB, which is eight
   frames of the largest size), so no agent can take more than 1/16 of a budget of 16 MiB or more
@@ -2832,6 +2832,24 @@ read "What can still be lost" below before you rely on it.
   The share binds only large frames: an agent's 512 events of ordinary size (a few hundred bytes to a
   few KiB) are far under 1 MiB. Sixteen agents that each hold large reports can still fill a byte
   budget between them; then new events are refused as `bytes_full` until some are delivered.
+- **Per-address share.** One source address may hold at most `guardian_hold_peer_divisor` (default
+  4) parts of the hold: 1/4 of the byte budget and of the entry cap, and never less than two replay
+  tails (768 entries, 1.5 MiB), so one address can always have two replays at once. The address is
+  the one the gateway already attributes to the agent's session (see "Client addresses behind a
+  proxy"), never a value in a frame. IPv4 is used as it is, IPv6 is cut to its /64 and an IPv4-mapped
+  IPv6 address counts as the IPv4 host. An agent whose address is unknown (no usable address from a
+  trusted proxy, or text that is not an address) is not counted against any address, because a
+  share for "unknown" would put every agent behind one proxy into one bucket. A frame over the share
+  is refused as `peer_full`, counted returned and the agent is owed a replay; nothing held is
+  evicted. The order of the bounds is agent, address, node. A replay also needs room for its tail in
+  the address's share, counting the tails of the replays already out for that address. The cost:
+  an office of agents behind one NAT address shares one quarter of the hold, so in an outage it
+  reaches `peer_full` sooner and recovers about half as fast as a fleet with its own addresses; the
+  same holds for every agent when a layer 4 balancer hides the real addresses (a listener in
+  `transport` mode behind it). Configure the listener's origin so real addresses are seen, or set
+  the divisor to 1 and accept that one address can then take the whole hold. A rise of
+  `returned{reason="peer_full"}` with nearly all sessions at one address is the sign. This bounds a
+  hostile peer, it does not stop one that controls many addresses and many enrolled devices.
 - **Frame size cap.** The whole report is capped at 128 KiB. A frame is refused at the moment of
   arrival, counted lost with reason `too_large`, and never held or accepted (retrying it would only be
   refused again), when its `payload` (the serialized Guardian event) is over 128 KiB (131,072 bytes) or
@@ -2874,6 +2892,7 @@ its range is logged and replaced by the default:
 | `guardian_hold_max_bytes` | 256 MiB, or 0.15 of the gateway's memory limit when that is smaller, never below 8 MiB (see "Byte budget on a small container") | 8 MiB to 1 GiB | Bytes held for the whole node, counted as the encoded size of each stored frame (every field the agent sent, not the payload alone). This is not resident memory: see "Memory". One agent may hold at most 1/16 of it (never less than 1 MiB), whatever its entry count: an agent past that share is refused as `agent_full` |
 | `guardian_hold_max_per_agent` | 512 | 384 to 10,000 | Held events for one agent (an agent also has the byte share described above; either bound refuses as `agent_full`) |
 | `guardian_hold_ttl_ms` | 600,000 (10 minutes) | 10,000 to 600,000 | How long an event may stay held before it ends as `returned{reason="ttl"}` |
+| `guardian_hold_peer_divisor` | 4 | 1 to 16 | The share of the hold one source address may take: 1/this of the byte budget and of the entry cap, never less than two replay tails (768 entries, 1.5 MiB). `1` turns the bound off. A frame over the share is refused as `peer_full`. See "Per-address share" below. Read once at start |
 | `guardian_forward_max_inflight` | 50 | 1 to 50 | Forwards in flight; it can only lower the limit, so the 61 streams set aside for the lanes that take no permit do not change |
 
 The defaults are estimates from an assumed event size of about 1 KiB, not a fleet measurement.
@@ -2930,7 +2949,7 @@ written by the VM, and whether it contains the held frames has not been checked.
 The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
 + `held` + the events returned with reason `ttl`, `attempts`, `poison` or `crashed` + the events lost with
 reason `rejected` (the reasons that end an event after it was accepted, on whichever
-counter each is). The reasons `queue_full`, `bytes_full`, `agent_full` (returned), `too_large` and
+counter each is). The reasons `queue_full`, `bytes_full`, `agent_full`, `peer_full` (returned), `too_large` and
 `unavailable` (lost) are refusals at admission: counted, never accepted, so leave them out of that
 sum. The `held` gauges are sampled once a second.
 The Guardian lane counts as saturated in the backpressure series only at the compile-time limit of 50

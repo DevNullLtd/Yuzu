@@ -105,7 +105,7 @@
 %%%   Counters: every end other than delivery is a give-up, counted by
 %%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
 %%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, crashed, and the refusals
-%%%   queue_full, bytes_full, agent_full: the agent keeps its own copy and sends it again) or
+%%%   queue_full, bytes_full, agent_full, peer_full: the agent keeps its own copy and sends it again) or
 %%%   `lost' (rejected, too_large, unavailable). accepted (admitted) =
 %%%   delivered + held + the give-ups after acceptance (ttl, attempts, poison, crashed
 %%%   returned; rejected lost). A refused admission is counted too but was never accepted.
@@ -1209,7 +1209,7 @@ reregister_session(RegisterReq, SessionId, Opts) when is_binary(SessionId), Sess
 %% the supervisor, in the CALLING process) and the upstream is woken with a cast
 %% that carries the sequence number, never the frame. An admitted frame is counted
 %% accepted and stays held until it is delivered or given up (see "Guardian
-%% forwards: the hold"); a refusal (too_large, queue_full, bytes_full, agent_full, or
+%% forwards: the hold"); a refusal (too_large, queue_full, bytes_full, agent_full, peer_full, or
 %% unavailable when the table does not exist) is counted at once, on the counter its
 %% reason has in the give-up table (yuzu_gw_guardian), and never evicts a held entry. AgentId is gateway-asserted by the caller (the agent's
 %% bound stream identity) and is NEVER taken from the forwarded frame.

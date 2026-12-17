@@ -372,7 +372,7 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 %% will send it again) or `forward_lost` (reason rejected: gone) or is still
 %% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
 %% admission is counted too, but was never accepted: queue_full, bytes_full and
-%% agent_full as `forward_returned`, too_large and unavailable as `forward_lost`. Which
+%% agent_full, peer_full as `forward_returned`, too_large and unavailable as `forward_lost`. Which
 %% reason is on which counter is the give-up table in yuzu_gw_guardian, the one source
 %% of both label sets below. `forward_retried` counts sends that failed and were held
 %% again. `forward_recovered` counts held forwards indexed again after a restart of
@@ -1131,8 +1131,9 @@ metric_specs() ->
                    "failed try: the gateway's inference that the report itself is the "
                    "problem, never a loss by itself) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
-                   "ended an accepted forward; and queue_full, bytes_full and agent_full "
-                   "(one agent's entries or its share of the bytes), refusals at "
+                   "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
+                   "(one agent's entries or its share of the bytes; one source address's share "
+                   "of the hold), refusals at "
                    "admission that were never accepted. Only an agent that keeps its own "
                    "copy sends the report again. Not a loss by itself"}]},
         {counter, [
