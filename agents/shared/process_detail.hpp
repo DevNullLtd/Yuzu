@@ -24,9 +24,11 @@
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
  * controlling terminal, real and effective uid, name). handles is the number of open descriptors,
  * counted from the descriptor list and never taken from the table's allocated size. arch comes from
- * the CPU type. session_id, integrity_rid, elevated and owner_sid are `unsupported`. A caller that
- * is not root is refused for other accounts' processes, so those rows are all permission_denied. A
- * zombie answers "no such process" to the task read and is counted in `exited`, not listed.
+ * the CPU type. session_id, integrity_rid, elevated and owner_sid are `unsupported`. When the first
+ * rusage read or the task read answers "no such process" or is refused, the BSD info record is
+ * asked: it gives name, parent, uids, state, terminal and start time, so a zombie is listed (its
+ * task fields `exited`) and another account's process is named where the OS answers. A row neither
+ * read answers carries the refusal in every field.
  *
  * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
  * limited handle reads for integrity, elevation, owner_sid (the SID of the process token's user; no
@@ -34,7 +36,8 @@
  *
  * Identity: Linux reads stat first and again last and compares the start times and the names (an
  * execve keeps pid and start time); macOS puts its reads between two rusage calls and compares the
- * monotonic start stamps. A closing read that fails is never reported as torn: gone
+ * monotonic start stamps, or, where rusage does not answer, between two BSD info reads and compares
+ * their start times. A closing read that fails is never reported as torn: gone
  * drops the row, anything else keeps it with that cause in every field. Only two readable start
  * times are compared, and a different one drops the row. A row whose identity could not be read
  * carries that read's cause in every field, those otherwise `unsupported` included.
@@ -737,14 +740,19 @@ struct MacRusage {
     std::uint64_t start_abstime{0}, phys_footprint{0}, diskio_read{0}, diskio_written{0};
 };
 
-/// The task and BSD info. No member holds the descriptor table's size: it is the allocated size of
+/// The BSD info record. No member holds the descriptor table's size: it is the allocated size of
 /// the table, not the number of open descriptors.
-struct MacTaskAll {
+struct MacBsd {
     int err{0};
     std::uint32_t ppid{0}, uid{0}, ruid{0}, status{0}, tdev{0};
-    std::uint64_t start_sec{0}, start_usec{0}, resident{0}, total_user{0}, total_system{0};
-    std::int32_t threadnum{0};
+    std::uint64_t start_sec{0}, start_usec{0};
     std::string name;
+};
+
+/// The task and BSD info, in one read.
+struct MacTaskAll : MacBsd {
+    std::uint64_t resident{0}, total_user{0}, total_system{0};
+    std::int32_t threadnum{0};
 };
 
 /// The descriptor list, counted and never read. `count` == `capacity` means the list filled its
@@ -773,6 +781,9 @@ struct MacProcSource {
     std::function<MacTaskAll(std::uint32_t pid)> taskall;
     std::function<MacFdList(std::uint32_t pid)> fds;
     std::function<MacArch(std::uint32_t pid)> arch;
+    std::function<MacBsd(std::uint32_t pid)> bsd = [](std::uint32_t) {
+        return MacBsd{.err = ENOTSUP};
+    };
 };
 
 /// mach_timebase_info: CPU times are in mach absolute time units.
@@ -826,57 +837,107 @@ inline ProcArch macos_proc_arch(std::int32_t cputype) {
     }
 }
 
-/// One macOS row, every read between two rusage calls.
+namespace detail {
+
+/// The row fields a BSD info record gives.
+inline void set_bsd_fields(const MacBsd& info, ProcessDetail& row) {
+    row.name = proc_perf::sanitize_comm(info.name);
+    row.ppid = info.ppid;
+    const std::uint64_t start_ms = proc_perf::detail::sat_add(
+        proc_perf::detail::sat_mul(info.start_sec, 1000), info.start_usec / 1000);
+    if (start_ms <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        row.start_unix_ms = static_cast<std::int64_t>(start_ms);
+    row.state = macos_proc_state(info.status);
+    row.controlling_tty = info.tdev == kMacNoDevice ? std::uint64_t{0} : std::uint64_t{info.tdev};
+    row.real_uid = info.ruid;
+    row.effective_uid = info.uid;
+}
+
+} // namespace detail
+
+/// One macOS row. Every read lies between two rusage calls or, where the first rusage call does not
+/// answer, between two BSD info reads.
 inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& source,
                                      const MacHostFacts& host, ProcessDetail& row,
                                      ProcAccessTally& tally) {
     const MacRusage first = source.rusage(pid);
-    if (first.err != 0)
-        return settle_unidentified(pid, classify_macos_errno(first.err), row, tally);
-    const MacTaskAll task = source.taskall(pid);
-    if (task.err == ESRCH)
-        return RowOutcome::exited; // a zombie: rusage still answers it, the task read does not
+    std::optional<MacBsd> bsd;
+    MacTaskAll task;
+    if (first.err == 0) {
+        task = source.taskall(pid);
+        if (task.err == ESRCH || task.err == EPERM) // a zombie, or another account's process
+            if (MacBsd answer = source.bsd(pid); answer.err == 0)
+                bsd = std::move(answer);
+        if (task.err == ESRCH && !bsd)
+            return RowOutcome::exited;
+    } else {
+        if (first.err == ESRCH || first.err == EPERM) {
+            MacBsd answer = source.bsd(pid);
+            if (answer.err == ESRCH)
+                return RowOutcome::exited;
+            if (answer.err == 0)
+                bsd = std::move(answer);
+        }
+        if (!bsd)
+            return settle_unidentified(pid, classify_macos_errno(first.err), row, tally);
+        task.err = first.err; // no task read without a stamp: its fields share that answer
+    }
     // Each refusal is counted straight after its read: the closing read can end the row.
     tally.note(task.err);
     const MacFdList fds = source.fds(pid);
     tally.note(fds.err);
     const MacArch arch = source.arch(pid);
     tally.note(arch.err);
-    const MacRusage last = source.rusage(pid);
-    if (last.err != 0)
-        return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
-    if (last.start_abstime != first.start_abstime)
-        return RowOutcome::torn;
+    if (first.err == 0) {
+        const MacRusage last = source.rusage(pid);
+        if (last.err != 0)
+            return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
+        if (last.start_abstime != first.start_abstime)
+            return RowOutcome::torn;
+    } else {
+        const MacBsd last = source.bsd(pid);
+        if (last.err != 0)
+            return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
+        if (last.start_sec != bsd->start_sec || last.start_usec != bsd->start_usec)
+            return RowOutcome::torn;
+    }
 
     row = ProcessDetail{};
     row.pid = pid;
-    row.start_token = first.start_abstime;
-    row.private_bytes = first.phys_footprint;
-    row.io_read_bytes = first.diskio_read;
-    row.io_write_bytes = first.diskio_written;
+    if (first.err == 0) {
+        row.start_token = first.start_abstime;
+        row.private_bytes = first.phys_footprint;
+        row.io_read_bytes = first.diskio_read;
+        row.io_write_bytes = first.diskio_written;
+    } else {
+        const std::unexpected cause{classify_macos_errno(first.err)};
+        row.start_token = cause;
+        row.private_bytes = cause;
+        row.io_read_bytes = cause;
+        row.io_write_bytes = cause;
+    }
     row.session_id = std::unexpected(FieldCause::unsupported);
     row.integrity_rid = std::unexpected(FieldCause::unsupported);
     row.elevated = std::unexpected(FieldCause::unsupported);
     row.owner_sid = std::unexpected(FieldCause::unsupported);
 
     if (task.err != 0) {
-        const FieldCause cause = classify_macos_errno(task.err);
-        row.ppid = std::unexpected(cause);
-        row.start_unix_ms = std::unexpected(cause);
-        row.cpu_time_100ns = std::unexpected(cause);
-        row.resident_bytes = std::unexpected(cause);
-        row.threads = std::unexpected(cause);
-        row.state = std::unexpected(cause);
-        row.controlling_tty = std::unexpected(cause);
-        row.real_uid = std::unexpected(cause);
-        row.effective_uid = std::unexpected(cause);
+        const std::unexpected cause{classify_macos_errno(task.err)};
+        row.cpu_time_100ns = cause;
+        row.resident_bytes = cause;
+        row.threads = cause;
+        if (bsd) {
+            detail::set_bsd_fields(*bsd, row);
+        } else {
+            row.ppid = cause;
+            row.start_unix_ms = cause;
+            row.state = cause;
+            row.controlling_tty = cause;
+            row.real_uid = cause;
+            row.effective_uid = cause;
+        }
     } else {
-        row.name = proc_perf::sanitize_comm(task.name);
-        row.ppid = task.ppid;
-        const std::uint64_t start_ms = proc_perf::detail::sat_add(
-            proc_perf::detail::sat_mul(task.start_sec, 1000), task.start_usec / 1000);
-        if (start_ms <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-            row.start_unix_ms = static_cast<std::int64_t>(start_ms);
+        detail::set_bsd_fields(task, row);
         if (host.timebase_denom != 0)
             row.cpu_time_100ns =
                 proc_perf::detail::sat_mul(
@@ -886,11 +947,6 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
         row.resident_bytes = task.resident;
         if (task.threadnum >= 0)
             row.threads = static_cast<std::uint32_t>(task.threadnum);
-        row.state = macos_proc_state(task.status);
-        row.controlling_tty =
-            task.tdev == kMacNoDevice ? std::uint64_t{0} : std::uint64_t{task.tdev};
-        row.real_uid = task.ruid;
-        row.effective_uid = task.uid;
     }
 
     if (fds.err != 0) {
