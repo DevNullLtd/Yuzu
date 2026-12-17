@@ -1887,6 +1887,7 @@ init_state(ClusterId) ->
         gq              = yuzu_gw_guardian_queue:new(),
         gwin_max        = GuardianLimit,
         gwin            = GuardianLimit,
+        ginval          = yuzu_gw_guardian_brake:new(brake_max()),
         cluster_id      = ClusterId,
         unacked_base_ms = UnackedBase,
         unacked_max_ms  = UnackedMax,
@@ -4629,11 +4630,16 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
     case classify_guardian_result(Result) of
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
+            %% the report's fingerprint is read before its entry is deleted, and only when some
+            %% report has a return count to clear (a delivery must not copy a frame out of the hold)
+            Fp = delivered_fingerprint(Seq, State#state.ginval),
             State1 = guardian_leave(AgentId, Seq, delivered, State),
+            Mem = State1#state.ginval,
+            Mem1 = yuzu_gw_guardian_brake:answer_delivered(AgentId, Fp, Now, Mem),
+            note_brake_unrecorded(Mem, Mem1),
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv),
-                         ginval = yuzu_gw_guardian_brake:answer_delivered(AgentId, Now,
-                                                                          State1#state.ginval)};
+                         ginval = Mem1};
         {retire, rejected} ->
             log_guardian_failure(AgentId, Result),
             guardian_rejected(AgentId, Seq, Result, Now, State);
@@ -4643,18 +4649,40 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
                            guardian_endpoint_local(Reason, Info, State), State)
     end.
 
+%% The brake holds at most the larger of its default and the hold's own entry cap, so a node
+%% configured for more agents than the default still holds an answer of each.
+brake_max() ->
+    max(yuzu_gw_guardian_constants:invalid_tracked_max(),
+        maps:get(max, yuzu_gw_guardian_store:limits())).
+
+delivered_fingerprint(Seq, Mem) ->
+    case yuzu_gw_guardian_brake:returns_tracked(Mem) of
+        0 -> undefined;
+        _ -> yuzu_gw_guardian_store:frame_fingerprint(Seq)
+    end.
+
+%% An answer the brake could not record is counted, by kind.
+note_brake_unrecorded(Before, After) ->
+    #{rejected := R0, delivered := D0} = yuzu_gw_guardian_brake:unrecorded(Before),
+    #{rejected := R1, delivered := D1} = yuzu_gw_guardian_brake:unrecorded(After),
+    [telemetry:execute([yuzu, gw, guardian, brake_unrecorded], #{count => N}, #{kind => Kind})
+     || {Kind, N} <- [{rejected, R1 - R0}, {delivered, D1 - D0}], N > 0],
+    ok.
+
 %% A report the server rejected as invalid (plan v3 section 8 decision 4, with the owner's brake of
 %% 2026-12-17). A local encode error is the report's own: lost{rejected}, never part of the
 %% brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake is ON (yuzu_gw_guardian_brake:
 %% among the agents that answered in the last minute, at least three and a quarter of them have
 %% INVALID_ARGUMENT as their latest answer): then the report is returned and its agent owed (reason
-%% `server_rejecting', at most three times in a row for one agent), so a server that rejects valid
+%% `server_rejecting', one report at most three times), so a server that rejects valid
 %% reports retires none of them, and the replay gate is a probe while it stays ON. The reports lost
 %% before it was ON were each refused on their own and are counted lost{rejected}: the verdict is
 %% not held back.
 guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}}, Now,
                   #state{ginval = Mem} = State) ->
-    {Reason, Mem1} = yuzu_gw_guardian_brake:answer_invalid(AgentId, Now, Mem),
+    Fp = yuzu_gw_guardian_store:frame_fingerprint(Seq),
+    {Reason, Mem1} = yuzu_gw_guardian_brake:answer_invalid(AgentId, Fp, Now, Mem),
+    note_brake_unrecorded(Mem, Mem1),
     State1 = State#state{ginval = Mem1},
     case Reason of
         server_rejecting ->

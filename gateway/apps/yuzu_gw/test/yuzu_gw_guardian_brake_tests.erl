@@ -9,24 +9,33 @@
 -define(W, 60000).
 
 %% The verdicts of Agents' INVALID_ARGUMENT answers, one per agent in order, at Now.
+%% (each answer is a different report: a fresh fingerprint)
 inval(Agents, Now, Mem) ->
-    lists:mapfoldl(fun(A, M) -> yuzu_gw_guardian_brake:answer_invalid(A, Now, M) end, Mem, Agents).
+    lists:mapfoldl(fun(A, M) -> yuzu_gw_guardian_brake:answer_invalid(A, fp(), Now, M) end, Mem, Agents).
 
 deliver(Agents, Now, Mem) ->
-    lists:foldl(fun(A, M) -> yuzu_gw_guardian_brake:answer_delivered(A, Now, M) end, Mem, Agents).
+    lists:foldl(fun(A, M) -> yuzu_gw_guardian_brake:answer_delivered(A, fp(), Now, M) end, Mem, Agents).
+
+fp() -> erlang:unique_integer([positive]).
+
+%% The same report, again.
+inval_report(Agent, Fp, Now, Mem) -> yuzu_gw_guardian_brake:answer_invalid(Agent, Fp, Now, Mem).
+deliver_report(Agent, Fp, Now, Mem) -> yuzu_gw_guardian_brake:answer_delivered(Agent, Fp, Now, Mem).
 
 on(Now, Mem) -> yuzu_gw_guardian_brake:active(Now, Mem).
 
 ids(Prefix, From, To) -> [{Prefix, I} || I <- lists:seq(From, To)].
 
 new() -> yuzu_gw_guardian_brake:new().
+new(Max) -> yuzu_gw_guardian_brake:new(Max).
 
 constants_test() ->
     ?assertEqual(3, yuzu_gw_guardian_constants:invalid_burst_agents()),
     ?assertEqual(60000, yuzu_gw_guardian_constants:invalid_burst_ms()),
     ?assertEqual({1, 4}, yuzu_gw_guardian_constants:invalid_burst_fraction()),
-    ?assertEqual(3, yuzu_gw_guardian_constants:invalid_returns_per_agent()),
-    ?assertEqual(10000, yuzu_gw_guardian_constants:invalid_tracked_max()).
+    ?assertEqual(3, yuzu_gw_guardian_constants:invalid_returns_per_report()),
+    ?assertEqual(3600000, yuzu_gw_guardian_constants:invalid_return_memory_ms()),
+    ?assertEqual(250000, yuzu_gw_guardian_constants:invalid_tracked_max()).
 
 %% Nothing answered: OFF.
 a_new_brake_is_off_test() ->
@@ -122,26 +131,108 @@ the_latest_answer_wins_test() ->
     ?assertEqual([server_rejecting], V),
     ?assert(on(20, M2)).
 
-%% The per-agent cap: while ON one agent is returned three times in a row and then lost; the others
-%% are unaffected; a delivery resets its count.
-the_per_agent_cap_test() ->
+%% The per-REPORT cap: while ON one report is returned three times and the fourth is lost; another
+%% report of the same agent, and the same fingerprint of another agent, are counted apart.
+the_per_report_cap_test() ->
     {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    %% a1 and a2 were lost before it was ON, a3 was the first return
-    {V, M1} = inval([{a, 4}, {a, 4}, {a, 4}, {a, 4}, {a, 4}], 100, M0),
+    {V, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, [100, 200, 300, 400, 500]),
     ?assertEqual([server_rejecting, server_rejecting, server_rejecting, rejected, rejected], V),
-    {V2, M2} = inval([{a, 5}, {a, 3}, {a, 3}, {a, 3}], 200, M1),
-    ?assertEqual([server_rejecting, server_rejecting, server_rejecting, rejected], V2),
-    %% a4 delivers, rejects again: counted from zero
-    {V3, _} = inval([{a, 4}], 300, deliver([{a, 4}], 250, M2)),
-    ?assertEqual([server_rejecting], V3).
+    %% another report of a4, and report 7 of another agent: their own counts
+    {V2, _} = lists:mapfoldl(fun({A, F}, M) -> inval_report(A, F, 600, M) end, M1, [{{a, 4}, 8}, {{a, 5}, 7}]),
+    ?assertEqual([server_rejecting, server_rejecting], V2).
 
-%% A returned count does not outlive its entry: a quiet window forgets it.
-the_cap_count_ages_out_with_its_entry_test() ->
+%% Nothing in the answer window resets a report's count: one agent alternating a delivery of other
+%% reports with the rejected one cannot loop it past the cap, and neither can its rejection answers
+%% flipping the agent in and out of the window.
+alternating_answers_cannot_loop_a_report_test() ->
     {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    {_, M1} = inval([{a, 4}, {a, 4}, {a, 4}, {a, 4}], 100, M0),
-    {V, _} = inval(ids(b, 1, 3) ++ [{a, 4}], 5 * ?W, M1),
-    ?assertEqual([rejected, rejected, server_rejecting, server_rejecting], V).
+    Step = fun(T, {Acc, M}) ->
+               {V, M1} = inval_report({a, 4}, 7, T, M),
+               M2 = deliver_report({a, 4}, 1000 + T, T + 1, M1),   %% another report delivered
+               {Acc ++ [V], M2}
+           end,
+    {Verdicts, _} = lists:foldl(Step, {[], M0}, [100, 200, 300, 400, 500, 600]),
+    ?assertEqual([server_rejecting, server_rejecting, server_rejecting, rejected, rejected, rejected],
+                 Verdicts).
 
+%% Only that report being delivered clears its count.
+the_report_delivered_clears_its_count_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, new()),
+    {_, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, [100, 200, 300]),
+    {V1, M2} = inval_report({a, 4}, 7, 400, M1),
+    ?assertEqual(rejected, V1),
+    M3 = deliver_report({a, 4}, 7, 500, M2),
+    {V2, _} = inval_report({a, 4}, 7, 600, M3),
+    ?assertEqual(server_rejecting, V2).
+
+%% A count is kept for an hour without the report: then it starts again, so a report is returned
+%% at most three times an hour.
+a_count_ages_out_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, new()),
+    {_, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, [100, 200, 300]),
+    {V, _} = inval_report({a, 4}, 7, 2 * 3600000, M1),
+    %% an hour or two on, the window has forgotten the burst too: one rejection alone is lost
+    ?assertEqual(rejected, V),
+    {_, M2} = inval(ids(b, 1, 3), 2 * 3600000 + 1, M1),
+    {V2, _} = inval_report({a, 4}, 7, 2 * 3600000 + 2, M2),
+    ?assertEqual(server_rejecting, V2).
+
+%% A report that cannot be counted (no fingerprint, or the count map full) is lost, never returned
+%% without a count; the counts of known reports go on.
+an_uncountable_report_is_lost_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, new(3)),
+    {V0, _} = yuzu_gw_guardian_brake:answer_invalid({a, 1}, undefined, 10, M0),
+    ?assertEqual(rejected, V0),
+    %% three reports' counts fit, and the trip itself counted one: two more
+    {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10 + F, M) end, M0, [1, 2]),
+    ?assertEqual([server_rejecting, server_rejecting], Vs),
+    {V3, M2} = inval_report({a, 1}, 4, 20, M1),
+    ?assertEqual(rejected, V3),
+    {V4, _} = inval_report({a, 1}, 1, 21, M2),
+    ?assertEqual(server_rejecting, V4),
+    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M2)).
+
+%% THE WINDOW IS FULL (Max 100) OF DELIVERED ANSWERS: a flood of new rejecting identities cannot be
+%% recorded (no rejected entry to evict, no delivered one is ever evicted), so it cannot turn the
+%% brake ON, and each unrecorded answer is counted.
+a_flood_into_a_full_window_cannot_turn_it_on_test() ->
+    M0 = deliver(ids(g, 1, 100), 0, new(100)),
+    {V, M1} = inval(ids(f, 1, 1000), 1, M0),
+    ?assertEqual(lists:duplicate(1000, rejected), V),
+    ?assertNot(on(1, M1)),
+    ?assertEqual(100, yuzu_gw_guardian_brake:tracked(M1)),
+    ?assertEqual(#{rejected => 1000, delivered => 0}, yuzu_gw_guardian_brake:unrecorded(M1)),
+    {DC1, DP1} = maps:get(del, M1),
+    ?assertEqual(100, map_size(DC1) + map_size(DP1)),
+    %% a NEW delivery is not recorded either, and is counted
+    M2 = deliver([{new, 1}], 2, M1),
+    ?assertEqual(#{rejected => 1000, delivered => 1}, yuzu_gw_guardian_brake:unrecorded(M2)).
+
+%% With some rejected entries in a full window the flood evicts them, oldest generation first, and
+%% still never a delivered one: the rejecting count cannot pass what was there.
+a_flood_evicts_only_rejected_entries_test() ->
+    M0 = deliver(ids(g, 1, 90), 0, new(100)),
+    {_, M1} = inval(ids(r, 1, 10), 1, M0),
+    ?assertNot(on(1, M1)),
+    {_, M2} = inval(ids(f, 1, 500), 2, M1),
+    ?assertNot(on(2, M2)),
+    ?assertEqual(100, yuzu_gw_guardian_brake:tracked(M2)),
+    {DC, DP} = maps:get(del, M2),
+    ?assertEqual(90, map_size(DC) + map_size(DP)),
+    ?assertEqual(#{rejected => 0, delivered => 0}, yuzu_gw_guardian_brake:unrecorded(M2)).
+
+%% The older generation of rejected entries goes first.
+eviction_takes_the_older_generation_first_test() ->
+    {_, M0} = inval(ids(old, 1, 3), 0, new(6)),
+    %% a generation on: those three are the previous one
+    {_, M1} = inval(ids(new, 1, 3), ?W div 2, M0),
+    ?assertEqual(6, yuzu_gw_guardian_brake:tracked(M1)),
+    {_, M2} = inval([{fresh, 1}], ?W div 2 + 1, M1),
+    {RC, RP} = maps:get(rej, M2),
+    ?assert(maps:is_key({fresh, 1}, RC)),
+    ?assertEqual(6, map_size(RC) + map_size(RP)),
+    ?assertEqual(2, map_size(RP)),
+    ?assertEqual(4, map_size(RC)).
 %% Entries age out by monotonic time: three agents inside half a window are a burst, three spread
 %% over more than a window are not.
 the_window_test() ->
@@ -156,16 +247,13 @@ the_window_test() ->
     {V3, _} = inval([{c, 1}], ?W + 1, N2),
     ?assertEqual([rejected], V3).
 
-%% The map is bounded: far more distinct agents than the maximum leave at most the maximum (and the
-%% one being added) held, and the brake still reads the agents that are held.
-the_map_is_bounded_test() ->
-    Max = yuzu_gw_guardian_constants:invalid_tracked_max(),
-    M0 = deliver(ids(g, 1, 3 * Max), 0, new()),
-    ?assert(yuzu_gw_guardian_brake:tracked(M0) =< Max + 1),
-    {_, M1} = inval(ids(r, 1, 3 * Max), 1, M0),
-    ?assert(yuzu_gw_guardian_brake:tracked(M1) =< Max + 1),
-    ?assert(on(1, M1)),
+
+%% The window is bounded however many agents answer, with the rejected ones evicted for room.
+the_window_is_bounded_test() ->
+    M0 = deliver(ids(g, 1, 50), 0, new(100)),
+    {_, M1} = inval(ids(r, 1, 5000), 1, M0),
+    ?assert(yuzu_gw_guardian_brake:tracked(M1) =< 100),
     %% an agent already held is updated in place, never counted twice
     N = yuzu_gw_guardian_brake:tracked(M1),
-    {_, M2} = inval([{r, 3 * Max}], 2, M1),
+    {_, M2} = inval([{g, 1}], 2, M1),
     ?assertEqual(N, yuzu_gw_guardian_brake:tracked(M2)).

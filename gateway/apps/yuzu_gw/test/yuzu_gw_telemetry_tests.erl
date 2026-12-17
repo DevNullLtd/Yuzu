@@ -256,6 +256,9 @@ guardian_hold_series_test_() ->
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_signal_not_sent_total, [R]))
             || R <- [<<"no_session">>, <<"not_streaming">>]],
+           [?assertNotEqual(undefined,
+                            prometheus_counter:value(yuzu_gw_guardian_brake_unrecorded_total, [K]))
+            || K <- [<<"rejected">>, <<"delivered">>]],
            ?assertNotEqual(undefined,
                            prometheus_counter:value(yuzu_gw_guardian_signal_replies_dropped_total, [])),
            C = fun(N, L) -> prometheus_counter:value(N, L) end,
@@ -278,6 +281,12 @@ guardian_hold_series_test_() ->
            telemetry:execute([yuzu, gw, guardian, signal_not_sent], #{count => 1},
                              #{reason => no_session}),
            ?assertEqual(N0 + 1, C(yuzu_gw_guardian_signal_not_sent_total, [<<"no_session">>])),
+           B0 = C(yuzu_gw_guardian_brake_unrecorded_total, [<<"delivered">>]),
+           U1 = case C(yuzu_gw_guardian_brake_unrecorded_total, [<<"unknown">>]) of undefined -> 0; V1 -> V1 end,
+           telemetry:execute([yuzu, gw, guardian, brake_unrecorded], #{count => 2}, #{kind => delivered}),
+           telemetry:execute([yuzu, gw, guardian, brake_unrecorded], #{count => 1}, #{kind => <<"rm -rf">>}),
+           ?assertEqual(B0 + 2, C(yuzu_gw_guardian_brake_unrecorded_total, [<<"delivered">>])),
+           ?assertEqual(U1 + 1, C(yuzu_gw_guardian_brake_unrecorded_total, [<<"unknown">>])),
            D0 = C(yuzu_gw_guardian_signal_replies_dropped_total, []),
            telemetry:execute([yuzu, gw, guardian, signal_reply_dropped], #{count => 1}, #{}),
            ?assertEqual(D0 + 1, C(yuzu_gw_guardian_signal_replies_dropped_total, [])),

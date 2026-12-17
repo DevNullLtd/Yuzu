@@ -24,8 +24,9 @@
 %%% | invalid_burst_agents         | 3       | agents whose latest answer is INVALID_ARGUMENT: a server fault, at least |
 %%% | invalid_burst_ms             | 60000   | the window the latest answers are taken over          |
 %%% | invalid_burst_fraction       | {1, 4}  | and at least a quarter of the agents answered in it   |
-%%% | invalid_returns_per_agent    | 3       | returns in a row of one agent's reports while ON      |
-%%% | invalid_tracked_max          | 10000   | agents the brake holds an answer of                   |
+%%% | invalid_returns_per_report   | 3       | returns of ONE report while the brake is ON           |
+%%% | invalid_return_memory_ms     | 3600000 | how long a report's return count is kept              |
+%%% | invalid_tracked_max          | 250000  | agents the brake holds an answer of (and report counts) |
 %%%
 %%% A FAILURE reply to a signal proves the agent keeps no copy only when its output starts with
 %%% one of `no_copy_failure_prefixes': the texts the agent writes when it does not know the
@@ -42,7 +43,7 @@
          hold_ttl_ms/0, min_per_agent_entries/0, backoff_base_ms/0, backoff_max_ms/0,
          id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
          invalid_burst_agents/0, invalid_burst_ms/0, invalid_burst_fraction/0,
-         invalid_returns_per_agent/0, invalid_tracked_max/0]).
+         invalid_returns_per_report/0, invalid_return_memory_ms/0, invalid_tracked_max/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
 -spec report_cap_bytes() -> pos_integer().
@@ -117,13 +118,24 @@ invalid_burst_ms() -> 60000.
 -spec invalid_burst_fraction() -> {pos_integer(), pos_integer()}.
 invalid_burst_fraction() -> {1, 4}.
 
-%% @doc While the brake is ON, one agent's reports come back as server_rejecting at most this many
-%% times in a row (a delivery or a quiet window resets it); the next is lost{rejected}, so a report
-%% the server keeps rejecting cannot loop for ever.
--spec invalid_returns_per_agent() -> pos_integer().
-invalid_returns_per_agent() -> 3.
+%% @doc While the brake is ON, one REPORT (an agent and a fingerprint of its frame, which the
+%% agent's replay sends again unchanged) comes back as server_rejecting at most this many times; the
+%% next is lost{rejected}, so a report the server keeps rejecting cannot loop for ever. The count is
+%% kept apart from the answer window: no answer resets it, only that report being delivered, or
+%% invalid_return_memory_ms without it.
+-spec invalid_returns_per_report() -> pos_integer().
+invalid_returns_per_report() -> 3.
 
-%% @doc How many agents the brake holds an answer of at most. Past it the oldest generation is
-%% dropped, so the brake's memory is bounded against many identities.
+%% @doc How long a report's return count is kept (monotonic ms): an hour, so a loop that comes round
+%% every few minutes is counted and a report the server rejected long ago starts afresh.
+-spec invalid_return_memory_ms() -> pos_integer().
+invalid_return_memory_ms() -> 3600000.
+
+%% @doc How many agents the brake holds an answer of at most, and how many reports it counts
+%% returns of: 250000, the default of the hold's own entry cap, so a real fleet (at most one agent
+%% per held entry) does not reach it; the upstream process raises it to the hold's configured cap
+%% when that is larger (up to 1000000). Measured at about 120 bytes per entry, key binary included
+%% (a 48-byte agent id), so about 30 MB when full at the default and 120 MB at the most. When it is
+%% full a new answer evicts a rejected entry, never a delivered one, or is not recorded.
 -spec invalid_tracked_max() -> pos_integer().
-invalid_tracked_max() -> 10000.
+invalid_tracked_max() -> 250000.

@@ -65,6 +65,7 @@
     [yuzu, gw, guardian, signal_sent],
     [yuzu, gw, guardian, signal_not_sent],
     [yuzu, gw, guardian, signal_reply_dropped],
+    [yuzu, gw, guardian, brake_unrecorded],
     [yuzu, gw, guardian, signal_unanswered],
     [yuzu, gw, guardian, owed_dropped],
     [yuzu, gw, guardian, hold_acked],
@@ -456,6 +457,12 @@ handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config
     prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
                            N);
+
+%% The INVALID_ARGUMENT brake's window was full of delivered answers and an answer could not be
+%% recorded (yuzu_gw_guardian_brake), by the kind of answer.
+handle_event([yuzu, gw, guardian, brake_unrecorded], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_brake_unrecorded_total,
+                           [closed(maps:get(kind, Meta, unknown), guardian_brake_unrecorded_kinds())], N);
 
 handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
@@ -890,6 +897,7 @@ guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming].
+guardian_brake_unrecorded_kinds() -> [rejected, delivered].
 guardian_owed_dropped_reasons() -> [absent, stale_session].
 guardian_replay_answers() -> [done, unclean, busy].
 
@@ -1203,6 +1211,13 @@ metric_specs() ->
             {help, "The signals counted in yuzu_gw_guardian_signal_sent_total that the "
                    "gateway had already sent to that agent in the same owed period: a "
                    "second or later hold, a replay sent again after the agent was silent"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_brake_unrecorded_total},
+            {labels, [kind]},
+            {help, "Guardian forward answers the INVALID_ARGUMENT brake could not record because "
+                   "its window was full of delivered answers (none is ever evicted), by kind: "
+                   "rejected or delivered. Not 0 means the node answers more agents in a minute "
+                   "than the brake holds"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_not_sent_total},
             {labels, [reason]},
@@ -2112,6 +2127,8 @@ seed_metrics() ->
     [prometheus_counter:inc(C, [atom_to_binary(S, utf8)], 0)
      || C <- [yuzu_gw_guardian_signal_sent_total, yuzu_gw_guardian_signal_resent_total],
         S <- guardian_signals()],
+    [prometheus_counter:inc(yuzu_gw_guardian_brake_unrecorded_total, [atom_to_binary(K, utf8)], 0)
+     || K <- guardian_brake_unrecorded_kinds()],
     [prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_signal_not_sent_reasons()],
     [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)

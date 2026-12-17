@@ -13,126 +13,199 @@
 %%% healthy deliver they cannot hold it; a server that rejects most agents keeps it ON for as long as
 %%% it does, and it goes OFF when they deliver or fall silent for a window.
 %%%
-%%% While it is ON an INVALID_ARGUMENT report is `server_rejecting' (returned, the agent owed), but
-%%% an agent's reports are returned at most `invalid_returns_per_agent' times in a row (its count
-%%% rides on its entry, and a delivery resets it); the next is `rejected' (lost), so no loop can last
-%%% beyond that, hostile or not.
+%%% THE CAP, per REPORT: while it is ON an INVALID_ARGUMENT report is `server_rejecting' (returned,
+%%% its agent owed), but one report (the agent and a fingerprint of its frame, which the agent's
+%%% replay sends again unchanged) is returned at most `invalid_returns_per_report' times; the next is
+%%% `rejected' (lost). The count lives apart from the window, so no answer of any agent resets it: only
+%%% that report being delivered (or `invalid_return_memory_ms' without it) does, so alternating
+%%% deliveries and rejections cannot loop one report. A returned report that cannot be counted
+%%% because the count map is full is lost, never returned without a count.
 %%%
-%%% The entries are two generations of half a window each: an entry lives for between half a window
-%%% and one window, never more, and a generation rotates when it is half a window old, so an answer
-%%% is a map write and the counts are kept, never recounted. The map holds at most
-%%% `invalid_tracked_max' agents (one more at the instant of an insert): past it the oldest
-%%% generation is dropped. A flood of identities can push healthy agents out of the window early,
-%%% which only makes the fraction easier for the flood to reach: bounded memory is the price. It is
-%%% memory only; a restart forgets it.
+%%% THE WINDOW'S MEMORY: answers are two generations of half a window on a fixed grid, an answer is
+%%% counted for between half a window and a window and never longer. Rejecting and delivering agents
+%%% are kept apart. The window holds at most `Max' agents (default `invalid_tracked_max'). When it is
+%%% full a NEW agent's answer evicts a REJECTED entry, the older generation first (within a
+%%% generation one, whichever the map yields first); a delivered entry is never evicted, because
+%%% evicting one would lower the denominator and let a flood of new rejecting identities turn the
+%%% brake ON. With no rejected entry to evict the answer is not recorded and is counted in
+%%% unrecorded/1. It is memory only; a restart forgets it.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_brake).
 
--export([new/0, answer_invalid/3, answer_delivered/3, active/2, tracked/1]).
+-export([new/0, new/1, answer_invalid/4, answer_delivered/4, active/2, tracked/1, unrecorded/1,
+         report_fingerprint/1, returns_tracked/1]).
 -export_type([mem/0]).
 
--type answer() :: delivered | {rejected, Returns :: non_neg_integer()}.
--type mem() :: #{gen := undefined | integer(),   %% when the current generation began
-                 cur := #{term() => answer()},
-                 prev := #{term() => answer()},  %% disjoint from `cur'
-                 rc := non_neg_integer(),        %% rejecting agents in `cur'
-                 rp := non_neg_integer()}.       %% rejecting agents in `prev'
+-type gens() :: {Cur :: #{term() => term()}, Prev :: #{term() => term()}}.
+-type mem() :: #{max := pos_integer(),
+                 gen := undefined | integer(),   %% when the current generation began
+                 rej := gens(),                  %% agents whose latest answer is INVALID_ARGUMENT
+                 del := gens(),                  %% agents whose latest answer is a delivery
+                 rgen := undefined | integer(),  %% the same for the per-report returns
+                 rets := gens(),                 %% {Agent, Fingerprint} => returns so far
+                 unrec := #{rejected := non_neg_integer(), delivered := non_neg_integer()}}.
 
 -spec new() -> mem().
-new() ->
-    #{gen => undefined, cur => #{}, prev => #{}, rc => 0, rp => 0}.
+new() -> new(yuzu_gw_guardian_constants:invalid_tracked_max()).
+
+%% @doc A brake that holds at most Max agents' answers (and as many reports' return counts).
+-spec new(pos_integer()) -> mem().
+new(Max) ->
+    #{max => Max, gen => undefined, rej => {#{}, #{}}, del => {#{}, #{}},
+      rgen => undefined, rets => {#{}, #{}}, unrec => #{rejected => 0, delivered => 0}}.
+
+%% @doc The fingerprint of a report's frame: what a replay sends again unchanged.
+-spec report_fingerprint(term()) -> non_neg_integer().
+report_fingerprint(Frame) -> erlang:phash2(Frame, 4294967296).
 
 %% @doc Whether the brake is ON at Now (monotonic ms): the replay gate is a probe while it is.
 -spec active(integer(), mem()) -> boolean().
 active(Now, Mem) ->
     on(rotate(Now, Mem)).
 
-%% @doc How many agents the brake holds an answer of.
+%% @doc How many agents the window holds an answer of.
 -spec tracked(mem()) -> non_neg_integer().
-tracked(#{cur := Cur, prev := Prev}) ->
-    map_size(Cur) + map_size(Prev).
+tracked(#{rej := Rej, del := Del}) ->
+    size_gens(Rej) + size_gens(Del).
 
-%% @doc AgentId's forward was answered INVALID_ARGUMENT at Now: the report is `rejected' (lost) or
-%% `server_rejecting' (returned and its agent owed).
--spec answer_invalid(term(), integer(), mem()) -> {rejected | server_rejecting, mem()}.
-answer_invalid(AgentId, Now, Mem0) ->
-    Mem = rotate(Now, Mem0),
-    Returns = case find(AgentId, Mem) of
-                  {ok, {rejected, N}} -> N;
-                  _                   -> 0
-              end,
-    Mem1 = put(AgentId, {rejected, Returns}, Mem),
-    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
-    case on(Mem1) andalso Returns < Cap of
-        true  -> {server_rejecting, put(AgentId, {rejected, Returns + 1}, Mem1)};
-        false -> {rejected, Mem1}
+%% @doc How many reports have a return count.
+-spec returns_tracked(mem()) -> non_neg_integer().
+returns_tracked(#{rets := Rets}) ->
+    size_gens(Rets).
+
+%% @doc The answers that could not be recorded because the window was full and held no rejected
+%% entry to evict, by the kind of answer.
+-spec unrecorded(mem()) -> #{rejected := non_neg_integer(), delivered := non_neg_integer()}.
+unrecorded(#{unrec := Unrec}) -> Unrec.
+
+%% @doc AgentId's forward of the report with fingerprint Fp was answered INVALID_ARGUMENT at Now:
+%% the report is `rejected' (lost) or `server_rejecting' (returned and its agent owed).
+-spec answer_invalid(term(), non_neg_integer() | undefined, integer(), mem()) ->
+          {rejected | server_rejecting, mem()}.
+answer_invalid(AgentId, Fp, Now, Mem0) ->
+    Mem1 = record(AgentId, rejected, rotate(Now, Mem0)),
+    case on(Mem1) of
+        false -> {rejected, Mem1};
+        true  -> return_report({AgentId, Fp}, Now, Mem1)
     end.
 
-%% @doc AgentId's forward was delivered at Now: it is no longer a rejecting agent.
--spec answer_delivered(term(), integer(), mem()) -> mem().
-answer_delivered(AgentId, Now, Mem) ->
-    put(AgentId, delivered, rotate(Now, Mem)).
+%% @doc AgentId's forward of the report with fingerprint Fp was delivered at Now: the agent is no
+%% longer a rejecting one, and that report's return count is done with.
+-spec answer_delivered(term(), non_neg_integer() | undefined, integer(), mem()) -> mem().
+answer_delivered(AgentId, Fp, Now, Mem0) ->
+    forget_report({AgentId, Fp}, record(AgentId, delivered, rotate(Now, Mem0))).
 
 %% ON: the rejecting agents are the minimum and the fraction of those that answered.
-on(#{rc := Rc, rp := Rp} = Mem) ->
-    R = Rc + Rp,
+on(#{rej := Rej} = Mem) ->
+    R = size_gens(Rej),
     {Num, Den} = yuzu_gw_guardian_constants:invalid_burst_fraction(),
     R >= yuzu_gw_guardian_constants:invalid_burst_agents() andalso R * Den >= tracked(Mem) * Num.
 
-find(AgentId, #{cur := Cur, prev := Prev}) ->
-    case maps:find(AgentId, Cur) of
-        {ok, _} = Found -> Found;
-        error           -> maps:find(AgentId, Prev)
-    end.
+%%--------------------------------------------------------------------
+%% The window
+%%--------------------------------------------------------------------
 
-%% The latest answer of AgentId, in the current generation; the counts follow.
-put(AgentId, Answer, Mem0) ->
-    Mem1 = take(AgentId, make_room(AgentId, Mem0)),
-    #{cur := Cur, rc := Rc} = Mem1,
-    Mem1#{cur := Cur#{AgentId => Answer}, rc := Rc + rejecting(Answer)}.
-
-%% Remove AgentId from both generations; the counts follow.
-take(AgentId, #{cur := Cur, prev := Prev, rc := Rc, rp := Rp} = Mem) ->
-    case maps:take(AgentId, Cur) of
-        {Old, Cur1} ->
-            Mem#{cur := Cur1, rc := Rc - rejecting(Old)};
-        error ->
-            case maps:take(AgentId, Prev) of
-                {Old, Prev1} -> Mem#{prev := Prev1, rp := Rp - rejecting(Old)};
-                error        -> Mem
+%% The latest answer of AgentId; the other kind's entry is removed. A NEW agent in a full window
+%% evicts a rejected entry, or is not recorded.
+record(AgentId, Kind, #{rej := Rej, del := Del, max := Max, unrec := Unrec} = Mem) ->
+    Known = in_gens(AgentId, Rej) orelse in_gens(AgentId, Del),
+    case Known orelse tracked(Mem) < Max of
+        true ->
+            put_agent(AgentId, Kind, Mem);
+        false ->
+            case evict_rejected(Mem) of
+                {ok, Mem1} -> put_agent(AgentId, Kind, Mem1);
+                none       -> Mem#{unrec := Unrec#{Kind := maps:get(Kind, Unrec) + 1}}
             end
     end.
 
-rejecting({rejected, _}) -> 1;
-rejecting(_)             -> 0.
+put_agent(AgentId, rejected, #{rej := Rej, del := Del} = Mem) ->
+    Mem#{rej := add_gen(AgentId, Rej), del := drop_gen(AgentId, Del)};
+put_agent(AgentId, delivered, #{rej := Rej, del := Del} = Mem) ->
+    Mem#{rej := drop_gen(AgentId, Rej), del := add_gen(AgentId, Del)}.
 
-%% At the cap, a NEW agent drops the oldest generation (and the current one moves back if that was
-%% not enough), so the map stays bounded.
-make_room(AgentId, Mem) ->
-    Max = yuzu_gw_guardian_constants:invalid_tracked_max(),
-    case tracked(Mem) >= Max andalso find(AgentId, Mem) =:= error of
-        false -> Mem;
-        true  ->
-            Mem1 = Mem#{prev := #{}, rp := 0},
-            case tracked(Mem1) >= Max of
-                true  -> shift(Mem1);
-                false -> Mem1
-            end
+%% One rejected entry, the older generation first.
+evict_rejected(#{rej := {Cur, Prev}} = Mem) ->
+    case {first_key(Prev), first_key(Cur)} of
+        {{ok, K}, _}         -> {ok, Mem#{rej := {Cur, maps:remove(K, Prev)}}};
+        {none, {ok, K}}      -> {ok, Mem#{rej := {maps:remove(K, Cur), Prev}}};
+        {none, none}         -> none
+    end.
+
+first_key(Map) ->
+    case maps:next(maps:iterator(Map)) of
+        {K, _V, _Next} -> {ok, K};
+        none           -> none
     end.
 
 %% A generation that is half a window old moves to the previous one, on a fixed grid of half windows
 %% (a rotation seen late still moves the boundary by exactly half a window, so an entry is never
 %% older than a window); with nothing rotated for a whole window nothing is left.
 rotate(Now, #{gen := undefined} = Mem) ->
-    Mem#{gen := Now};
+    rotate_rets(Now, Mem#{gen := Now});
 rotate(Now, #{gen := Gen} = Mem) ->
     Half = yuzu_gw_guardian_constants:invalid_burst_ms() div 2,
+    Mem1 = if
+               Now - Gen >= 2 * Half -> Mem#{gen := Now, rej := {#{}, #{}}, del := {#{}, #{}}};
+               Now - Gen >= Half     -> shift(Mem#{gen := Gen + Half});
+               true                  -> Mem
+           end,
+    rotate_rets(Now, Mem1).
+
+shift(#{rej := {RC, _}, del := {DC, _}} = Mem) ->
+    Mem#{rej := {#{}, RC}, del := {#{}, DC}}.
+
+%%--------------------------------------------------------------------
+%% The returns of one report
+%%--------------------------------------------------------------------
+
+%% While ON: the report's count is below the cap and can be recorded, it is returned; otherwise lost.
+return_report({_Agent, undefined}, _Now, Mem) ->
+    {rejected, Mem};
+return_report(Key, _Now, #{rets := Rets, max := Max} = Mem) ->
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_report(),
+    N = case find_gen(Key, Rets) of
+            {ok, N0} -> N0;
+            error    -> 0
+        end,
+    case N < Cap andalso (N > 0 orelse size_gens(Rets) < Max) of
+        true  -> {server_rejecting, Mem#{rets := set_gen(Key, N + 1, Rets)}};
+        false -> {rejected, Mem}
+    end.
+
+forget_report({_Agent, undefined}, Mem) ->
+    Mem;
+forget_report(Key, #{rets := Rets} = Mem) ->
+    Mem#{rets := drop_gen(Key, Rets)}.
+
+%% The return counts live for `invalid_return_memory_ms', in two generations of half of it.
+rotate_rets(Now, #{rgen := undefined} = Mem) ->
+    Mem#{rgen := Now};
+rotate_rets(Now, #{rgen := Gen, rets := {Cur, _}} = Mem) ->
+    Half = yuzu_gw_guardian_constants:invalid_return_memory_ms() div 2,
     if
-        Now - Gen >= 2 * Half -> Mem#{gen := Now, cur := #{}, prev := #{}, rc := 0, rp := 0};
-        Now - Gen >= Half     -> shift(Mem#{gen := Gen + Half});
+        Now - Gen >= 2 * Half -> Mem#{rgen := Now, rets := {#{}, #{}}};
+        Now - Gen >= Half     -> Mem#{rgen := Gen + Half, rets := {#{}, Cur}};
         true                  -> Mem
     end.
 
-shift(#{cur := Cur, rc := Rc} = Mem) ->
-    Mem#{cur := #{}, prev := Cur, rc := 0, rp := Rc}.
+%%--------------------------------------------------------------------
+%% Two generations of a map; a key lives in one of them
+%%--------------------------------------------------------------------
+
+add_gen(Key, {Cur, Prev}) -> {Cur#{Key => true}, maps:remove(Key, Prev)}.
+
+set_gen(Key, Value, {Cur, Prev}) -> {Cur#{Key => Value}, maps:remove(Key, Prev)}.
+
+drop_gen(Key, {Cur, Prev}) -> {maps:remove(Key, Cur), maps:remove(Key, Prev)}.
+
+in_gens(Key, {Cur, Prev}) -> maps:is_key(Key, Cur) orelse maps:is_key(Key, Prev).
+
+find_gen(Key, {Cur, Prev}) ->
+    case maps:find(Key, Cur) of
+        {ok, _} = Found -> Found;
+        error           -> maps:find(Key, Prev)
+    end.
+
+size_gens({Cur, Prev}) -> map_size(Cur) + map_size(Prev).
