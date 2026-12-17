@@ -103,14 +103,6 @@ fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
             .busy = d.busy};
 }
 
-/// A creator's authority as a tick came to know it: definite answers only. An answer that could
-/// not be determined is never stored here; `Pass::authority_unavailable` holds the pass instead.
-struct Authority {
-    /// The creator's administrator role, asked at the first job of this creator that runs on it
-    /// (a job under an approval never asks).
-    std::optional<bool> administrator;
-};
-
 } // namespace
 
 std::size_t results_fit(std::span<const FileSearchJobStore::ResultsEntry> entries,
@@ -151,9 +143,11 @@ struct FileSearchJobRunner::Pass {
     bool halted{false};
     /// An authority that could not answer holds this job and every later one this tick.
     bool authority_unavailable{false};
-    /// Each creator's authority, asked once per tick however many of its jobs are active. It
-    /// lives for one tick, so a revocation is seen at the next.
-    std::unordered_map<std::string, Authority> authority;
+    /// Each creator's administrator role, asked at the first job of that creator that runs on it
+    /// (a job under an approval never asks) and once per tick. Definite answers only: an answer
+    /// that could not be determined is not stored, `authority_unavailable` holds the pass instead.
+    /// It lives for one tick, so a revocation is seen at the next.
+    std::unordered_map<std::string, std::optional<bool>> administrator;
 };
 
 std::optional<ChunkRead> read_slice_chunks(const ResponseStore& store,
@@ -639,19 +633,19 @@ bool FileSearchJobRunner::turn(FileSearchJobStore::JobRow& job, Pass& pass) {
     guarded(job.job_id, [&] {
         if (pass.authority_unavailable)
             return; // held: an authority that could not answer is not asked again this tick
-        Authority& authority = pass.authority[job.created_by];
         if (job.approval_id.empty()) {
             // A job that runs on its creator's role: the administrator check is asked once per
             // creator per tick.
-            if (!authority.administrator) {
+            auto& administrator = pass.administrator[job.created_by];
+            if (!administrator) {
                 const auto admin = d_.admin_for(job.created_by);
                 if (!admin) {
                     pass.authority_unavailable = true;
                     return;
                 }
-                authority.administrator = *admin;
+                administrator = *admin;
             }
-            if (!*authority.administrator) {
+            if (!*administrator) {
                 finish(job, "failed", "creator_not_administrator", pass.now);
                 ended = true;
                 return;
