@@ -65,6 +65,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -635,13 +636,14 @@ FdCount count_fd_names(DIR* fds, std::size_t cap, const std::function<bool()>& o
     return out;
 }
 
-/// The source over an open /proc/<pid> directory: every read is relative to that descriptor and
-/// follows no link, so a recycled pid or a planted link cannot redirect it.
-inline LinuxProcSource bind_proc_dir(
-    int pid_dirfd, std::function<bool()> out_of_time = [] { return false; }) {
-    LinuxProcSource source;
-    source.read = [pid_dirfd](const char* name, std::size_t cap) {
-        FileRead file = read_file_no_follow_at(pid_dirfd, name, cap);
+/// The reads of an open /proc directory, a process's or one thread's: every read is relative to
+/// that descriptor and follows no link, so a recycled pid or a planted link cannot redirect it.
+/// `owner` keeps the descriptor open as long as the source lives; it is null when the caller does.
+inline LinuxThreadSource bind_proc_reads(int dirfd, std::shared_ptr<const DirOpen> owner,
+                                         std::function<bool()> out_of_time) {
+    LinuxThreadSource source;
+    source.read = [dirfd, owner](const char* name, std::size_t cap) {
+        FileRead file = read_file_no_follow_at(dirfd, name, cap);
         // Anything else (a link, a non-regular file) is `other`, which has no value.
         const auto error = file.error == ReadError::none        ? RawRead::Err::none
                            : file.error == ReadError::oversized ? RawRead::Err::oversized
@@ -649,8 +651,8 @@ inline LinuxProcSource bind_proc_dir(
                                                                 : RawRead::Err::other;
         return RawRead{error, file.err, std::move(file.data)};
     };
-    source.count_fds = [pid_dirfd, out_of_time = std::move(out_of_time)] {
-        const DirOpen fds = open_dir_no_follow_at(pid_dirfd, "fd");
+    source.count_fds = [dirfd, owner, out_of_time = std::move(out_of_time)] {
+        const DirOpen fds = open_dir_no_follow_at(dirfd, "fd");
         if (!fds.opened())
             return FdCount{.err = fds.err};
         // Linux 6.2 and later report the number of open descriptors as the directory's size.
@@ -658,6 +660,40 @@ inline LinuxProcSource bind_proc_dir(
         if (::fstat(fds.dir.fd(), &st) == 0 && st.st_size > 0)
             return FdCount{.count = static_cast<std::uint64_t>(st.st_size)};
         return count_fd_names(fds.dir.get(), kFdCountCap, out_of_time);
+    };
+    return source;
+}
+
+/// The source over an open /proc/<pid> directory.
+inline LinuxProcSource bind_proc_dir(
+    int pid_dirfd, std::function<bool()> out_of_time = [] { return false; }) {
+    LinuxProcSource source;
+    static_cast<LinuxThreadSource&>(source) = bind_proc_reads(pid_dirfd, nullptr, out_of_time);
+    source.live_thread = [pid_dirfd, out_of_time = std::move(out_of_time)] {
+        std::optional<LinuxThreadSource> found;
+        const DirOpen task = open_dir_no_follow_at(pid_dirfd, "task");
+        if (!task.opened())
+            return found;
+        // At most 64 threads are looked at: a process with more dead ones keeps `unsupported`.
+        (void)walk_dir_capped(task.dir.get(), 64, [&](const dirent* entry) {
+            if (!proc_perf::detail::parse_number<std::uint32_t>(entry->d_name))
+                return true;
+            auto dir = std::make_shared<const DirOpen>(
+                open_dir_no_follow_at(task.dir.fd(), entry->d_name));
+            if (!dir->opened())
+                return true;
+            const int fd = dir->dir.fd();
+            LinuxThreadSource thread = bind_proc_reads(fd, std::move(dir), out_of_time);
+            const RawRead read = thread.read("stat", kStatCap);
+            const auto stat = read.error == RawRead::Err::none
+                                  ? proc_perf::parse_linux_pid_stat_fields(read.data)
+                                  : std::nullopt;
+            if (!stat || linux_exiting(*stat) || stat->state == 'X' || stat->state == 'x')
+                return true;
+            found = std::move(thread);
+            return false;
+        });
+        return found;
     };
     return source;
 }

@@ -860,4 +860,48 @@ TEST_CASE("bind_proc_dir: a planted link is refused", "[process_detail][agent]")
     CHECK(cause(row.private_bytes) == FieldCause::unreadable);
 }
 
+TEST_CASE("bind_proc_dir: a zombie leader is answered by a thread found under task/",
+          "[process_detail][agent]") {
+    namespace fs = std::filesystem;
+    const std::string leader = replaced(replaced(kStat, ") S ", ") Z "), " 2048 ", " 0 ");
+    yuzu::test::TempDir tmp{"yuzu_test_pd_task_"};
+    const auto proc_dir = [](const fs::path& dir, const std::string& stat,
+                             const std::string& status) {
+        fs::create_directories(dir / "fd" / "0");
+        write_file(dir / "stat", stat);
+        write_file(dir / "status", status);
+        write_file(dir / "io", kIo);
+    };
+    const fs::path pid = tmp.path / "pid";
+    proc_dir(pid, leader, "Uid:\t1000\t1001\t1000\t1000\n");
+    proc_dir(pid / "task" / "4242", leader, "");
+    fs::create_directories(pid / "task" / "not-a-thread");
+    proc_dir(pid / "task" / "4243", kStat, kStatus);
+
+    const auto read = [&] {
+        const auto dir = yuzu::shared::open_dir_no_follow(pid.string());
+        REQUIRE(dir.opened());
+        ProcessDetail row;
+        ProcAccessTally tally;
+        REQUIRE(yuzu::shared::assemble_linux_row(4242, yuzu::shared::bind_proc_dir(dir.dir.fd()),
+                                                 kHost, row, tally) == RowOutcome::row);
+        return row;
+    };
+    const ProcessDetail live = read();
+    CHECK(got(live.resident_bytes) == 2048u * 4096u);
+    CHECK(got(live.private_bytes) == 512u * 1024u);
+    CHECK(live.handles.has_value()); // the number is the temp filesystem's own
+
+    // No thread that runs.
+    write_file(pid / "task" / "4243" / "stat", leader);
+    CHECK(cause(read().resident_bytes) == FieldCause::unsupported);
+
+    // A task/ that is a link is not walked.
+    write_file(pid / "task" / "4243" / "stat", kStat);
+    fs::rename(pid / "task", tmp.path / "elsewhere");
+    fs::create_directory_symlink(tmp.path / "elsewhere", pid / "task");
+    CHECK(cause(read().resident_bytes) == FieldCause::unsupported);
+    CHECK(cause(read().private_bytes) == FieldCause::unsupported);
+}
+
 #endif // !defined(_WIN32)

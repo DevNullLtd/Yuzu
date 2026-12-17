@@ -90,6 +90,11 @@ LIBPROC_CALL = {
         rf"proc_pid_rusage\s*\(\s*{PID_ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
 }
 LINUX_BANS = re.compile(r"\b(ifstream|fopen|readlink)\b")
+# A thread is reached from the held /proc/<pid> descriptor, task/ first, neither hop by path.
+TASK_LITERAL = re.compile(r'"task"')
+TASK_ROUTE = re.compile(r'\bopen_dir_no_follow_at\s*\(\s*pid_dirfd\s*,\s*"task"\s*\)')
+TID_ROUTE = re.compile(
+    r"\bopen_dir_no_follow_at\s*\(\s*task\.dir\.fd\(\)\s*,\s*entry->d_name\s*\)")
 # A literal that is one of these /proc entries, or a path that ends in one.
 LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem)"')
 OWN_WALK = re.compile(r"\b(readdir|fdopendir|closedir)\b")
@@ -179,6 +184,12 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
+
+    detail_code = lexh.lex(shared[SHARED[1]])
+    if len(TASK_LITERAL.findall(detail_code)) != 1 or not TASK_ROUTE.search(detail_code):
+        out.append(f"{SHARED[1]}: task/ is not opened no-follow from the held pid descriptor")
+    if not TID_ROUTE.search(detail_code):
+        out.append(f"{SHARED[1]}: a thread is not opened no-follow from the held task/ descriptor")
 
     included = set(INCLUDE.findall(lexh.lex(public)))
     if included != PUBLIC_INCLUDES:
@@ -325,6 +336,13 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
              "plugin header"),
             ("open in a header", win, add("OpenProcess(0, FALSE, pid);"),
              "OpenProcess must appear exactly 0"),
+            ("task/ opened by path", detail,
+             swap('open_dir_no_follow_at(pid_dirfd, "task")', 'open_dir_no_follow("task")'),
+             "task/ is not opened"),
+            ("a second task/ name", detail, add('auto p = base + "task";'), "task/ is not opened"),
+            ("a thread opened by path", detail,
+             swap("open_dir_no_follow_at(task.dir.fd(), entry->d_name)",
+                  "open_dir_no_follow(entry->d_name)"), "a thread is not opened"),
             ("another Rtl name in a header", win,
              add('resolve("RtlAdjustPrivilege");'), "names RtlAdjustPrivilege"),
             ("token query in a header", win,
