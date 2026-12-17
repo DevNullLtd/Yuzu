@@ -87,13 +87,6 @@ struct ProcessInfo {
     std::optional<std::uint64_t> start_ticks; // Linux: /proc/<pid>/stat starttime at enumeration
 };
 
-std::string to_lower(std::string_view sv) {
-    std::string result{sv};
-    std::transform(result.begin(), result.end(), result.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return result;
-}
-
 #ifdef _WIN32
 std::vector<ProcessInfo> enumerate_processes() {
     std::vector<ProcessInfo> procs;
@@ -514,8 +507,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         /* .action      = */ "query",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration", nullptr},
-        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
+         "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
+         "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
     },
@@ -729,29 +728,32 @@ private:
     }
 
     int do_query(yuzu::CommandContext& ctx, yuzu::Params params) {
-        if (!filters_or_refuse(ctx, params, yuzu::processes::kQueryFilters))
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kQueryFilters);
+        if (!filters)
             return 1;
-        auto name_filter = params.get("name");
-        if (name_filter.empty()) {
+        if (!filters->name) {
             ctx.write_output("error|missing required parameter: name");
             return 1;
         }
 
-        auto filter_lower = to_lower(name_filter);
         auto procs = enumerate_processes();
-        std::vector<const ProcessInfo*> matches;
-
+        std::vector<const ProcessInfo*> matched;
+        std::size_t unevaluated = 0;
         for (const auto& p : procs) {
-            auto name_lower = to_lower(p.name);
-            if (name_lower.find(filter_lower) != std::string::npos) {
-                matches.push_back(&p);
-            }
+            const auto verdict = yuzu::processes::matches(*filters, listed_subject(p));
+            if (verdict == yuzu::processes::FilterVerdict::unevaluated)
+                ++unevaluated;
+            else if (verdict == yuzu::processes::FilterVerdict::yes)
+                matched.push_back(&p);
         }
 
-        ctx.write_output(std::format("found|{}", matches.empty() ? "false" : "true"));
-        for (const auto* p : matches) {
+        const auto answer = yuzu::processes::query_answer(matched.size(), unevaluated);
+        ctx.write_output(answer.row);
+        if (answer.rc != 0)
+            return answer.rc;
+        for (const auto* p : matched)
             ctx.write_output(yuzu::processes::format_query_row(p->pid, p->name));
-        }
+        report_unevaluated(ctx, {}, unevaluated); // `query` reads no image path
         return 0;
     }
 };
