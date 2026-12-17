@@ -441,10 +441,10 @@ listen(#{name := Name} = Entry, Routes) ->
 
 up(Name, Entry, Ref, Tls, Sup, Extra) ->
     Mon = erlang:monitor(process, Sup),
-    logger:info("gateway grpc listener ~p up on port ~p (tls=~p, ktls=~p, auth_fun=~p, origin=~p)",
-                [Name, ranch:get_port(Ref), Tls =/= undefined, maps:is_key(ktls, Extra),
-                 maps:is_key(auth_fun, Entry),
-                 maps:get(mode, maps:get(origin, Entry, #{mode => transport}))]),
+    logger:info("gateway grpc listener ~p up on port ~p (tls=~p, auth_fun=~p, origin=~p, ktls=~p)",
+                [Name, ranch:get_port(Ref), Tls =/= undefined, maps:is_key(auth_fun, Entry),
+                 maps:get(mode, maps:get(origin, Entry, #{mode => transport})),
+                 maps:is_key(ktls, Extra)]),
     {ok, Extra#{ref => Ref, sup => Sup, mon => Mon}}.
 
 %% cowboy:start_clear/3 with yuzu_gw_ktls_transport in place of ranch_tcp, and
