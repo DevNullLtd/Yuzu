@@ -191,14 +191,6 @@ UnitLeg os_make_leg(const Unit& unit) {
             return piece;
         });
     };
-    out.reserved_entry = [](const std::string& dir, const fsw::DirEntry& entry, const ReservedCheck& reserved) {
-        const std::string path = fsw::walk_detail::join(dir, entry.name);
-        bool is = true;
-        const std::function<void()> ask = [&] { is = !reserved || reserved(path); };
-        const auto around = around_lookup_hook();
-        around ? around(ask) : ask();
-        return is;
-    };
     out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
         *cell = FileExtents{};
         cell->state = ExtentsState::failed; // stays so when the leg never reached the extent reader

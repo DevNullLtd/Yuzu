@@ -22,8 +22,6 @@
  *   UnitLeg::digest   the SHA-256 of a matched file, asked only when the search carries a digest: the reserved
  *                  refusal first, then agent core's bounded chunk read (yuzu::agent::read_file_content_chunk,
  *                  called once in each OS shell). No content leaves the leg.
- *   UnitLeg::reserved_entry  whether the reserved check refuses a name match, asked only when the search hides
- *                  reserved names (search_dir), before anything else is asked about the entry.
  *
  * WORKER LIFETIME. The callable handed to the runner outlives the call that made it when it times out, so
  * it owns every byte it touches (values and shared_ptrs, never a reference to the caller's state) and
@@ -83,10 +81,9 @@ struct DigestFacts {
 inline constexpr std::uint64_t kSearchDigestMaxBytes = std::uint64_t{4} << 30;
 inline constexpr std::chrono::seconds kSearchDigestLimit{120};
 
-/// One unit's filesystem: the walk's listing seam, the per-match facts, the version read, the digest, the reserved
-/// check of a match and the root check. All are required: the driver calls them without a null check (`version` only
-/// when the search carries a version or product filter, `digest` only when it carries a digest, `reserved_entry` only
-/// when it hides reserved names). `facts`, `version` and `digest`
+/// One unit's filesystem: the walk's listing seam, the per-match facts, the version read, the digest and the
+/// root check. All five are required: the driver calls them without a null check (`version` only when the search
+/// carries a version or product filter, `digest` only when it carries a digest). `facts`, `version` and `digest`
 /// receive the LISTED entry, so a leg sees its own `leg_hint` and decides from the listing before it opens
 /// anything; `version` and `digest` also get the identity the listing gave the file, and `digest` ends its read
 /// between chunks when `stop` says so.
@@ -97,8 +94,6 @@ struct UnitLeg {
     std::function<DigestFacts(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id,
                               const ReservedCheck& reserved, const std::function<bool()>& stop)>
         digest;
-    std::function<bool(const std::string& dir, const fsw::DirEntry& entry, const ReservedCheck& reserved)>
-        reserved_entry;
     std::function<fsw::RootState(const std::string& path)> root_state;
 };
 
