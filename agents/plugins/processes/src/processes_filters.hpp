@@ -180,6 +180,16 @@ inline FilterVerdict owner_is(const std::string& user, const Subject& subject, N
     return out;
 }
 
+/// The result provenance of a listing: an image path that was refused, processes a filter could
+/// not be checked against, both, or nothing.
+[[nodiscard]] constexpr std::string_view listing_provenance(bool exe_unreadable,
+                                                            std::size_t unevaluated) {
+    if (unevaluated == 0)
+        return exe_unreadable ? "processes:exe_unreadable" : "";
+    return exe_unreadable ? "processes:exe_unreadable,filter_unevaluated"
+                          : "processes:filter_unevaluated";
+}
+
 /// One row of list_hashed or list_tree, judged: the image path and hash it is written with.
 struct HashedRow {
     FilterVerdict verdict{FilterVerdict::no};

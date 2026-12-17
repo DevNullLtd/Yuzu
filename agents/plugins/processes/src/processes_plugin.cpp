@@ -430,8 +430,7 @@ void report_unevaluated(yuzu::CommandContext& ctx, const yuzu::shared::ProcAcces
     if (unevaluated == 0)
         return;
     ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                          tally.constrained() ? "processes:exe_unreadable,filter_unevaluated"
-                                              : "processes:filter_unevaluated");
+                          yuzu::processes::listing_provenance(tally.constrained(), unevaluated));
 }
 
 // ABI4 capability declarations (#2204). All four actions call the same

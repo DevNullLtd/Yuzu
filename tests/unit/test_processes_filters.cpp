@@ -198,6 +198,14 @@ TEST_CASE("processes filters: min_age includes its boundary second", "[processes
     CHECK(pf::matches(f, shell()) == pf::matches(f, shell()));
 }
 
+TEST_CASE("processes filters: a listing's provenance names what it could not read",
+          "[processes][agent]") {
+    CHECK(pf::listing_provenance(false, 0).empty());
+    CHECK(pf::listing_provenance(true, 0) == "processes:exe_unreadable");
+    CHECK(pf::listing_provenance(false, 3) == "processes:filter_unevaluated");
+    CHECK(pf::listing_provenance(true, 3) == "processes:exe_unreadable,filter_unevaluated");
+}
+
 namespace {
 
 /// Three callables that record their calls and answer as told.
