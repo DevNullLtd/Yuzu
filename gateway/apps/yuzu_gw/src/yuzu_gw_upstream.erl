@@ -71,12 +71,15 @@
 %%%     OK with acknowledged=false, or the field absent     held again; counted
 %%%       (the decoder reads an absent field as false, so only a test double can
 %%%       reach the classifier with no field; every server success path must set it)
-%%%     a request fault (is_request_fault/1) or a local
-%%%       encode error                                      lost, reason rejected
+%%%     INVALID_ARGUMENT (status 3) or a local encode
+%%%       error                                             lost, reason rejected
+%%%       (ONLY these: see "The server contract (PR 3)" below)
 %%%     transport failure (refused, lost connection,
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
-%%%       error (INTERNAL, UNKNOWN...), or acknowledged=false  held again; after 8 such
+%%%       error (INTERNAL, UNKNOWN, and NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION and
+%%%       OUT_OF_RANGE, which this call is never to answer),
+%%%       or acknowledged=false                             held again; after 8 such
 %%%       tries returned (attempts); a try counts only while some upstream call (a heartbeat,
 %%%       a notify, a registration or a forward) succeeded in the last 30 s AND either
 %%%       another agent's forward was delivered after this entry's first failed try or
@@ -89,6 +92,22 @@
 %%%                                                           charged: no endpoint known)
 %%%   Every worker is linked to this process, so none outlives it: a kill of this
 %%%   process takes them down, and a restart then recovers their entries.
+%%%
+%%% The server contract (PR 3), which this classifier leans on (plan v3 section 8):
+%%%   1. A failure that might pass later (a pool timeout, the database down, a lock) is answered
+%%%      `acknowledged = false'. The gateway retries, then returns the report.
+%%%   2. A report the server can never store (a NUL in a text field, a malformed event) is
+%%%      answered INVALID_ARGUMENT, and the server counts it. The gateway counts lost{rejected}.
+%%%      This is the one terminal for a truly bad report, and it is the server's statement, not
+%%%      the gateway's guess.
+%%%   3. A redelivered duplicate is acknowledged. Never ALREADY_EXISTS.
+%%%   4. NOT_FOUND, FAILED_PRECONDITION, ALREADY_EXISTS and OUT_OF_RANGE are never answered on
+%%%      this call.
+%%%   Because of 4 the gateway retires ONLY on INVALID_ARGUMENT and on a local encode error: a
+%%%   server mistake on line 4 is a counted retry, so it returns the report instead of losing it.
+%%%   The breaker's own five-status macro (?IS_REQUEST_FAULT) is a different question (does this
+%%%   answer say the endpoint is unhealthy?) and is unchanged. A change to the set is pinned by
+%%%   classification_of_every_status in the forward tests.
 %%%   An entry older than guardian_hold_ttl_ms ends as returned (ttl), at dequeue and by
 %%%   a sweep (which skips an entry still in flight, and goes on past it), so an
 %%%   outage does not keep the table full of expired events. The once a second tick
@@ -4550,13 +4569,14 @@ spawn_guardian(AgentId, Seq, Attempts, Frame, Ticket, Tried,
 
 %% How a Guardian forward's result decides its entry (the module doc's table):
 %%   delivered              the server took it
-%%   {retire, rejected}     it will never be accepted: the server says the request is
-%%                          wrong, or it cannot be encoded
+%%   {retire, rejected}     it will never be accepted: the server says INVALID_ARGUMENT (the
+%%                          one status that is its statement that the report can never be
+%%                          stored), or it cannot be encoded
 %%   {retry, Reason, Kind}  held again; Reason labels yuzu_gw_guardian_forward_retried_total,
 %%                          Kind says whether the try counts toward the attempt limit:
-%%                          `counted' (the server answered an error that is not a request
-%%                          fault, said acknowledged=false, or did not answer in time: a
-%%                          frame it never takes) or `uncounted' (a transport failure or
+%%                          `counted' (the server answered an error that is not
+%%                          INVALID_ARGUMENT, said acknowledged=false, or did not answer in
+%%                          time: a frame it never takes) or `uncounted' (a transport failure or
 %%                          a local refusal, which says nothing about the entry)
 -spec classify_guardian_result(rpc_result()) ->
           delivered | {retire, rejected} |
@@ -4572,7 +4592,12 @@ classify_guardian_result({error, too_many_streams}) ->
     {retry, stream_limit, uncounted};
 classify_guardian_result({error, {connection_lost, _}}) ->
     {retry, transport, uncounted};
-classify_guardian_result({error, {Status, _Message}}) when ?IS_REQUEST_FAULT(Status) ->
+classify_guardian_result({error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _Message}}) ->
+    %% The one terminal (plan v3 section 8): the server's own statement that this report can
+    %% never be stored. The other four request-fault statuses (NOT_FOUND, ALREADY_EXISTS,
+    %% FAILED_PRECONDITION, OUT_OF_RANGE) fall to the counted retry below: the contract never
+    %% answers them on this call, so one that arrives is a server mistake, which must return the
+    %% report and not lose it.
     {retire, rejected};
 classify_guardian_result({error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, _}}) ->
     {retry, timeout, counted};

@@ -215,6 +215,10 @@ guardian_forward_test_() ->
        {timeout, 120, fun ch13_e_a_half_open_breaker/0}},
       {"CH-13 (f): two failing agents on a quiet node, 300 owed: the probe's own delivery opens the gate",
        {timeout, 120, fun ch13_f_the_probe_opens_the_gate/0}},
+      {"CH-21 (plan v3 row 8): the classifier output for every gRPC status 0 to 16; only INVALID_ARGUMENT and a local encode error retire a report",
+       fun classification_of_every_status/0},
+      {"plan v3 row 8: a server that answers NOT_FOUND on the call loses nothing",
+       {timeout, 30, fun a_server_mistake_on_the_contract_returns_the_report/0}},
       {"reserved_streams stays 61", fun reserved_streams_is_61/0},
       {"the classification of every result shape", fun classification/0}
      ]}.
@@ -2496,8 +2500,13 @@ classification() ->
     ?assertEqual(delivered, C({ok, not_a_map})),
     ?assertEqual({retry, unacknowledged, counted}, C({ok, #{acknowledged => false}})),
     ?assertEqual({retire, rejected}, C({local_error, {error, request_too_large}})),
-    [?assertEqual({retire, rejected}, C({error, {S, <<"m">>}})) ||
-        S <- [<<"3">>, <<"5">>, <<"6">>, <<"9">>, <<"11">>]],
+    %% FLIPPED (plan v3 row 8, section 8 decision 4): only INVALID_ARGUMENT is the server saying a
+    %% report can never be stored. NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION and OUT_OF_RANGE
+    %% are never answered on this call by contract, so one that arrives is a server mistake, and a
+    %% mistake must return the report, not lose it: a counted retry.
+    ?assertEqual({retire, rejected}, C({error, {<<"3">>, <<"m">>}})),
+    [?assertEqual({retry, status, counted}, C({error, {S, <<"m">>}})) ||
+        S <- [<<"5">>, <<"6">>, <<"9">>, <<"11">>]],
     ?assertEqual({retry, timeout, counted}, C({error, {<<"4">>, <<"m">>}})),
     ?assertEqual({retry, transport, uncounted}, C({error, {<<"14">>, <<"m">>}})),
     ?assertEqual({retry, stream_limit, uncounted}, C({error, {<<"8">>, <<"m">>}})),
@@ -2509,6 +2518,64 @@ classification() ->
     [?assertEqual({retry, status, counted}, C({error, {S, <<"m">>}})) ||
         S <- [<<"2">>, <<"13">>, <<"12">>, <<"7">>, <<"15">>, <<"16">>, <<"10">>]],
     ?assertEqual({retry, transport, uncounted}, C({error, some_unknown_shape})).
+
+%% CH-21 (plan v3 row 8; UP-21, UP-28): the classifier pinned for every gRPC status 0 to 16, as
+%% written out here and not read from the macro. Exactly one status retires a report as lost:
+%% INVALID_ARGUMENT (3), the server's own statement that this report can never be stored, plus
+%% a local encode error. Every other status, and every shape the list does not know, is a
+%% delivery or a retry: a change to this table is a decision, not a refactor. The breaker's
+%% five-status macro is a different question and is unchanged (its own tests pin it).
+classification_of_every_status() ->
+    C = fun(S) -> yuzu_gw_upstream:classify_guardian_result({error, {integer_to_binary(S), <<"m">>}}) end,
+    Expected = #{0 => {retry, status, counted},         %% OK is not an error answer: not delivered by an error tuple
+                 1 => {retry, status, counted},         %% CANCELLED
+                 2 => {retry, status, counted},         %% UNKNOWN
+                 3 => {retire, rejected},               %% INVALID_ARGUMENT: the one terminal
+                 4 => {retry, timeout, counted},        %% DEADLINE_EXCEEDED
+                 5 => {retry, status, counted},         %% NOT_FOUND
+                 6 => {retry, status, counted},         %% ALREADY_EXISTS
+                 7 => {retry, status, counted},         %% PERMISSION_DENIED
+                 8 => {retry, stream_limit, uncounted}, %% RESOURCE_EXHAUSTED
+                 9 => {retry, status, counted},         %% FAILED_PRECONDITION
+                 10 => {retry, status, counted},        %% ABORTED
+                 11 => {retry, status, counted},        %% OUT_OF_RANGE
+                 12 => {retry, status, counted},        %% UNIMPLEMENTED
+                 13 => {retry, status, counted},        %% INTERNAL
+                 14 => {retry, transport, uncounted},   %% UNAVAILABLE
+                 15 => {retry, status, counted},        %% DATA_LOSS
+                 16 => {retry, status, counted}},       %% UNAUTHENTICATED
+    ?assertEqual(Expected, maps:from_list([{S, C(S)} || S <- lists:seq(0, 16)])),
+    Retired = [S || S <- lists:seq(0, 16), case C(S) of {retire, _} -> true; _ -> false end],
+    ?assertEqual([3], Retired),
+    %% the local encode error is the other terminal; nothing else a worker can return is
+    ?assertEqual({retire, rejected},
+                 yuzu_gw_upstream:classify_guardian_result({local_error, {error, request_too_large}})),
+    Shapes = [{ok, #{acknowledged => true}}, {ok, #{acknowledged => false}}, {ok, #{}},
+              {error, circuit_open}, {error, too_many_streams}, {error, {connection_lost, self()}},
+              {error, {internal, <<"x">>}}, {error, {internal, <<"timeout">>}},
+              {error, some_unknown_shape}, {error, {not_a_status, <<"m">>}}, timeout, undefined,
+              {error, {<<"99">>, <<"m">>}}, {error, {<<"-1">>, <<"m">>}}, {error, {<<>>, <<>>}}],
+    ?assertEqual([], [R || R <- Shapes,
+                           case yuzu_gw_upstream:classify_guardian_result(R) of
+                               {retire, _} -> true;
+                               _           -> false
+                           end]).
+
+%% A server that answers NOT_FOUND on the Guardian call (a contract mistake) loses nothing: the
+%% report is retried, counted, and ends returned and owed after the limit, never lost.
+a_server_mistake_on_the_contract_returns_the_report() ->
+    Agents = [agent(I) || I <- lists:seq(1, 2)],
+    with_sessions(Agents, fun() ->
+        high_threshold(),
+        behave(fun(_N, _A, _F) -> {error, {<<"5">>, <<"not found">>}, #{}} end),
+        fwd(agent(1), 1),
+        await(fun() -> c(forward_retried, status) >= 1 end),
+        ?assertEqual(0, c(forward_lost)),
+        ?assertEqual(0, c(forward_lost, rejected)),
+        expedite(),
+        await(fun() -> c(forward_returned) >= 1 orelse c(forward_retried, status) >= 3 end),
+        ?assertEqual(0, c(forward_lost))
+    end).
 
 %%%===================================================================
 %%% CH-12 and CH-13 (plan v3 section 10 row 5; g5-chaos CH-12, CH-13 as adjusted)

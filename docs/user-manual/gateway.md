@@ -2652,7 +2652,7 @@ read "What can still be lost" below before you rely on it.
   own copy of its recent Guardian reports can send a returned report again; an agent build that does
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
-  same report again cannot work: `rejected` (the server says the request is wrong),
+  same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, or the gateway cannot encode it),
   `too_large` (over the 128 KiB cap) and `unavailable` (the hold table does not exist: a defect).
   `poison` (after the eighth counted try, see "Limits on retrying") is returned, not lost: it is the
   gateway's own inference that the report is the problem, and the gateway does not end a report on
@@ -2777,13 +2777,16 @@ read "What can still be lost" below before you rely on it.
   starve the others.
 - **Retry.** A call that fails, times out, is refused for a stream limit, or is answered with an
   `acknowledged` field of `false` is retried after a delay per agent that starts at 500 ms and doubles
-  to 15 s, each delay multiplied by a random factor between 0.5 and 1.0. An answer that says the
-  request itself is bad, and a request the gateway cannot encode, are not retried: they end as
-  `lost{reason="rejected"}`. An answer that omits `acknowledged` reads as `false` and is retried; a
+  to 15 s, each delay multiplied by a random factor between 0.5 and 1.0. An answer of
+  `INVALID_ARGUMENT` (the server saying the report can never be stored), and a request the gateway
+  cannot encode, are not retried: they end as `lost{reason="rejected"}`. No other status ends a report
+  at once: `NOT_FOUND`, `ALREADY_EXISTS`, `FAILED_PRECONDITION` and `OUT_OF_RANGE` are never to be
+  answered on this call, so one that arrives is a server mistake and is retried like any answered
+  error, so the report is returned and not lost. An answer that omits `acknowledged` reads as `false` and is retried; a
   server that stores a forward must answer `acknowledged=true`.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
-  timeout, an `acknowledged=false` answer, or an error status that is not a request fault (for example
+  timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT` (for example
   `INTERNAL`), the event ends instead of holding its agent's queue until the TTL, in a minute or two at the
   default timeout, and which counter it lands on depends on the evidence. If every counted try after
   the first had another agent's Guardian forward delivered after this event's first failed try, the
