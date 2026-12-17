@@ -5,6 +5,8 @@ Pinned in source text:
   * in agent core an account is looked up by id in account_name_read.cpp, plus the frozen uses of
     process_enum.cpp and linux_login_sessions.cpp;
   * the processes plugin names no account lookup and neither reader's test seam;
+  * the exported read_account_names takes the ids and a deadline: no default argument, no
+    std::function and no overload (ADR-3008 D5);
   * the lookup TU makes one bounded read, on its own slot, with the caller's deadline; each OS call
     is given its own buffer and that buffer's size; a passwd lookup is made once per id, with a
     buffer at its ceiling; no SID is parsed by the OS.
@@ -27,6 +29,11 @@ lex = functools.lru_cache(maxsize=None)(lexh.lex)
 CORE = "agents/core/"
 PLUGIN = "agents/plugins/processes/"
 TU = "agents/core/src/account_name_read.cpp"
+PUBLIC = "agents/core/include/yuzu/agent/account_name_read.hpp"
+# The one export, whole: a default argument or a std::function parameter breaks the match.
+SIGNATURE = re.compile(
+    r"\bYUZU_EXPORT\s+AccountNameRead\s+read_account_names\s*\(\s*const\s+std::vector<std::string>&"
+    r"\s*ids\s*,\s*std::chrono::milliseconds\s+deadline\s*\)\s*;")
 BY_ID = re.compile(r"\b(LookupAccountSid\w*|getpwuid_r)\b")
 # The code uses allowed per file; comments and string literals are not counted.
 FROZEN = {
@@ -92,6 +99,10 @@ def findings(files: dict[str, str]) -> list[str]:
                 out.append(f"{path}: names {m.group(1)}")
             for m in SEAM_INCLUDE.finditer(lex(src)):
                 out.append(f"{path}: includes {m.group(0)}")
+    public = lex(files.get(PUBLIC, ""))
+    if (len(SIGNATURE.findall(public)) != 1
+            or len(re.findall(r"\bread_account_names\s*\(", public)) != 1):
+        out.append(f"{PUBLIC}: the exported read_account_names is not (ids, deadline) alone")
     tu = lex(files.get(TU, ""))
     for what, pattern in PINS.items():
         count = len(re.findall(pattern, tu))
@@ -177,6 +188,14 @@ def self_check(files: dict[str, str]) -> list[str]:
          "checked before the outputs are read"),
         ("the OS parses the SID", added(TU, "auto p = &ConvertStringSidToSidW;"),
          "names ConvertStringSidToSidW"),
+        ("a default argument on the export",
+         swapped(PUBLIC, "std::chrono::milliseconds deadline);",
+                 "std::chrono::milliseconds deadline = kAccountNameDeadline);"),
+         "is not (ids, deadline) alone"),
+        ("a std::function parameter on the export",
+         swapped(PUBLIC, "std::chrono::milliseconds deadline);",
+                 "std::chrono::milliseconds deadline,\nconst std::function<bool()>& out_of_time);"),
+         "is not (ids, deadline) alone"),
     ]
     out = []
     for what, mutated, expected in mutants:
