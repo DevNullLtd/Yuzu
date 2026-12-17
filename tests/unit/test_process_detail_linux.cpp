@@ -361,6 +361,13 @@ TEST_CASE("assemble: differing start ticks are torn", "[process_detail][agent]")
     CHECK(assemble(fake).outcome == RowOutcome::torn);
 }
 
+TEST_CASE("assemble: a name that changed between the stat reads is torn",
+          "[process_detail][agent]") {
+    FakeProc fake;
+    fake.reads["stat"] = {ok(kStat), ok(replaced(kStat, "(bash)", "(sleep)"))};
+    CHECK(assemble(fake).outcome == RowOutcome::torn);
+}
+
 TEST_CASE("assemble: an oversized or linked status marks uid and private only",
           "[process_detail][agent]") {
     const std::vector<std::pair<RawRead::Err, FieldCause>> cases{

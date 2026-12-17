@@ -31,8 +31,9 @@
  * limited handle reads for integrity, elevation, owner_sid (the SID of the process token's user; no
  * account name is looked up) and arch. state, controlling_tty and the uids are `unsupported`.
  *
- * Identity: Linux reads stat first and again last; macOS puts its reads between two rusage calls and
- * compares the monotonic start stamps. A closing read that fails is never reported as torn: gone
+ * Identity: Linux reads stat first and again last and compares the start times and the names (an
+ * execve keeps pid and start time); macOS puts its reads between two rusage calls and compares the
+ * monotonic start stamps. A closing read that fails is never reported as torn: gone
  * drops the row, anything else keeps it with that cause in every field. Only two readable start
  * times are compared, and a different one drops the row. A row whose identity could not be read
  * carries that read's cause in every field, those otherwise `unsupported` included.
@@ -520,7 +521,9 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
     const auto after = parse_stat_start_ticks(last.data);
     if (!closing || !after)
         return settle_unidentified(pid, FieldCause::unreadable, row, tally);
-    if (!same_process(before, after))
+    // An execve keeps the pid and the start time, so reads on either side of one describe two
+    // programs: the name is the second check. An execve that keeps the name is not detected.
+    if (!same_process(before, after) || parsed->name != closing->name)
         return RowOutcome::torn;
     // Memory and descriptors are released by an exit: the exiting flag is set before that, state Z
     // only after. With other threads running, the leader's own files say nothing about the process,
