@@ -213,10 +213,10 @@ change: a notification POST now answers `202` instead of `204`).
   session's id cannot be replayed from a non-elevated one. The session id
   (128-bit, returned only in the `initialize` response header) is still a
   bearer-like value and should be protected like a credential. Stream
-  liveness is principal-level: the class is checked when the stream attaches
-  and is not re-derived from the live credential afterwards (the per-tick
-  credential recheck compares the principal only, and the per-tick session
-  check compares the class captured at attach). Sessions are
+  liveness follows the attach credential: the class is checked when the stream
+  attaches, the per-tick credential recheck answers for the credential the stream
+  was opened with, and the per-tick session check compares the class captured at
+  attach. Sessions are
   in-memory per server replica, so a server restart drops them
   (re-initialize). During a rolling upgrade, a replica not yet upgraded does not
   enforce the class binding, the service-scope deny or the tier requirement;

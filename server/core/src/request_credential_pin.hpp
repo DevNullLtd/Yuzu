@@ -18,9 +18,10 @@
 /// opens and ends one per dispatch. Outside a scope nothing is pinned or refused, so a held-open
 /// response provider (which httplib runs after post-routing) and a background thread are not
 /// covered. The three SSE execution streams compare the attach credential on each recheck
-/// themselves (`stream_attach.hpp`). A resolution made on another thread during a request is not covered either. The pin is not keyed
-/// on the `httplib::Request` address: a copy of the request resolved on the same thread is held to
-/// the same credential.
+/// themselves (`stream_attach.hpp`), and the two MCP stream pumps open a scope pinned to it for
+/// each recheck (`mcp::revalidate_attached`). A resolution made on another thread during a request
+/// is not covered either. The pin is not keyed on the `httplib::Request` address: a copy of the
+/// request resolved on the same thread is held to the same credential.
 
 #include "stream_attach.hpp"
 
@@ -123,7 +124,7 @@ inline void begin_request() noexcept {
     return current().refused_other;
 }
 
-/// One request's scope, for a driver that is not the httplib pipeline.
+/// One request-credential scope, for code that runs outside the pre-routing and post-routing pair.
 struct RequestScope {
     RequestScope() noexcept { begin_request(); }
     ~RequestScope() { end_request(); }

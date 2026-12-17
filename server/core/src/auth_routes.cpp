@@ -766,7 +766,8 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
     // version returned kRevoked as soon as a cookie failed, which killed (every 3 s,
     // in a reconnect loop) a perfectly good token-authenticated stream that happened
     // to also carry a stale cookie from a browser jar or a cookie-injecting proxy.
-    // It failed closed, but it was still wrong.
+    // It failed closed, but it was still wrong. A caller that pins the request to one credential
+    // (the MCP stream pumps, `mcp::revalidate_attached`) narrows this to that credential.
 
     // 1. Session cookie. `validate_session` answers from the cache of the durable session
     //    store, whose generation it polls at most once per second (and distrusts past 30 s of
@@ -822,6 +823,10 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
     bool store_unavailable = false;
     for (const auto& raw : candidates) {
         if (raw.empty() || raw.size() > auth::kMaxApiTokenLength || !api_token_store_)
+            continue;
+        // Inside a pinned scope, a token other than the pinned one is skipped without a store
+        // read: its lookup, failed or not, has no say in the answer.
+        if (!request_pin::admits_token(api_token_store_->token_id_of(raw)))
             continue;
         const auto checked = api_token_store_->validate_token_checked(
             raw, reads_durable_row(mode) ? ApiTokenStore::TokenReadMode::kAuthoritative

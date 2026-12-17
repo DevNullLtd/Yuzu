@@ -29248,11 +29248,13 @@ McpServer::HandlerFn McpServer::build_handler(
                                 req_copy->body.shrink_to_fit();
 
                                 auto revalidate = [req_copy, principal = session->username,
+                                                   admitted = *session,
                                                    revalidate_fn]() -> mcp::StreamRevalidate {
                                     if (!revalidate_fn) {
                                         return mcp::StreamRevalidate::kValid; // test seam
                                     }
-                                    return revalidate_fn(*req_copy, principal);
+                                    return mcp::revalidate_attached(revalidate_fn, admitted,
+                                                                    *req_copy, principal);
                                 };
                                 // Also the TTL slide: a live streamed POST keeps its
                                 // session alive exactly as a GET tick does.
@@ -39046,8 +39048,8 @@ McpServer::HandlerFn McpServer::build_get_handler(AuthFn auth_fn, AuditFn audit_
             .id = session->username,
             .role = auth::role_to_string(auth::effective_role(*session)),
             .cls = session->is_engine() ? std::string("engine") : std::string{}};
-        handle_get_tail(req, res, binding_for(*session), *sessions, stream_budget, revalidate_fn,
-                        metrics, audit_fn, per_principal_cap, std::move(actor),
+        handle_get_tail(req, res, binding_for(*session), *session, *sessions, stream_budget,
+                        revalidate_fn, metrics, audit_fn, per_principal_cap, std::move(actor),
                         principal_audit_fn);
     };
 }
