@@ -9,11 +9,13 @@
 
 #include <yuzu/agent/process_detail_read.hpp>
 
+#include "process_detail_read_seam.hpp"
 #include "win_bounded_run.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -328,17 +330,34 @@ sh::ProcessDetailList read_all() {
 
 #endif
 
-} // namespace
-
 // The driver is instantiated here so every byte the detached thread runs is agent-core text. The
-// worker captures nothing, so nothing of the caller's frame is touched after it returns.
-ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
+// worker owns the reader it is handed, so nothing of the caller's frame is touched after it
+// returns. A reader that throws answers a completed read that is not a listing: fault exception.
+ProcessDetailRead run(std::chrono::milliseconds deadline,
+                      std::function<sh::ProcessDetailList()> reader) {
     return win::detail::run_bounded_read<ProcessDetailRead>(
-        g_process_detail_slot, deadline, "process_detail", [] {
+        g_process_detail_slot, deadline, "process_detail", [owned = std::move(reader)] {
             ProcessDetailRead out;
-            out.list = read_all();
+            try {
+                out.list = owned();
+            } catch (...) {
+                out.list = {};
+                out.list.fault = sh::ListFault::exception;
+            }
             return out;
         });
+}
+
+} // namespace
+
+ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
+    return run(deadline, [] { return read_all(); });
+}
+
+ProcessDetailRead
+read_process_details_for_test(std::chrono::milliseconds deadline,
+                              const std::function<sh::ProcessDetailList()>& reader) {
+    return run(deadline, reader);
 }
 
 } // namespace yuzu::agent

@@ -11,11 +11,17 @@
 #include <yuzu/agent/process_detail_read.hpp>
 #include <yuzu/agent/scoped_fd.hpp>
 
+#include "process_detail_read_seam.hpp" // agents/core/src
+
+#include "test_helpers.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #ifdef _WIN32
@@ -33,6 +39,7 @@ using yuzu::agent::BoundedStatus;
 using yuzu::agent::kProcessDetailDeadline;
 using yuzu::agent::ProcessDetailRead;
 using yuzu::agent::read_process_details;
+using yuzu::agent::read_process_details_for_test;
 namespace sh = yuzu::shared;
 
 namespace {
@@ -98,6 +105,75 @@ TEST_CASE("read_process_details with a spent deadline lists nothing and keeps it
     CHECK_FALSE(spent.list.listed);
     CHECK(spent.list.rows.empty());
     CHECK(read_process_details(kProcessDetailDeadline).status == BoundedStatus::Completed);
+}
+
+TEST_CASE("a reader that throws is a completed read with fault exception and no rows",
+          "[process_detail][bounded_os_call][agent]") {
+    const auto read = read_process_details_for_test(
+        kProcessDetailDeadline,
+        []() -> sh::ProcessDetailList { throw std::runtime_error("reader"); });
+    CHECK(read.status == BoundedStatus::Completed);
+    CHECK_FALSE(read.list.listed);
+    CHECK(read.list.fault == sh::ListFault::exception);
+    CHECK(read.list.rows.empty());
+}
+
+TEST_CASE("a reader that stalls times out, the slot is then abandoned, and recovers on return",
+          "[process_detail][bounded_os_call][agent]") {
+    auto gate = std::make_shared<std::promise<void>>();
+    const std::shared_future<void> opened = gate->get_future().share();
+    bool released = false;
+    const auto release = [&] {
+        if (!released) {
+            released = true;
+            gate->set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release};
+    const std::function<sh::ProcessDetailList()> stalled = [opened] {
+        opened.wait();
+        return sh::ProcessDetailList{};
+    };
+    CHECK(read_process_details_for_test(50ms, stalled).status == BoundedStatus::TimedOut);
+    CHECK(read_process_details_for_test(1h, stalled).status == BoundedStatus::Abandoned);
+    release();
+    // The worker releases the production slot itself; later cases need it free.
+    CHECK(yuzu::test::spin_until([] {
+        return read_process_details_for_test(1h, [] { return sh::ProcessDetailList{}; }).status ==
+               BoundedStatus::Completed;
+    }));
+}
+
+TEST_CASE("a read beside a healthy one is Busy when its own deadline ends first",
+          "[process_detail][bounded_os_call][agent]") {
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto gate = std::make_shared<std::promise<void>>();
+    const std::shared_future<void> opened = gate->get_future().share();
+    bool released = false;
+    const auto release = [&] {
+        if (!released) {
+            released = true;
+            gate->set_value();
+        }
+    };
+    auto first = std::async(std::launch::async, [entered, opened] {
+        return read_process_details_for_test(1h, [entered, opened] {
+            entered->set_value();
+            opened.wait();
+            sh::ProcessDetailList list;
+            list.listed = true;
+            return list;
+        });
+    });
+    yuzu::test::ScopeExit opener{release}; // runs before `first`'s destructor waits on the read
+    REQUIRE(entered_f.wait_for(30s) == std::future_status::ready);
+    CHECK(read_process_details_for_test(50ms, [] { return sh::ProcessDetailList{}; }).status ==
+          BoundedStatus::Busy);
+    release();
+    const auto healthy = first.get();
+    CHECK(healthy.status == BoundedStatus::Completed);
+    CHECK(healthy.list.listed);
 }
 
 TEST_CASE("the real listing holds this process",
