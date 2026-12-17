@@ -1590,7 +1590,7 @@ SoftwareInventoryStore::apply_installed_software_v3(std::string_view agent_id, V
     };
     std::vector<Prepared> prep(n);
     const auto is_component = [&](std::size_t i) {
-        return report.sections[i].facet == kComponentInventoryFacet;
+        return report.sections[i].facet == kComponentsFacet;
     };
     bool any_work = false;  // some section is not refused
     bool any_write = false; // some section is not refused, not a delta and not a collision
@@ -1900,7 +1900,7 @@ SoftwareInventoryStore::apply_installed_software_v3(std::string_view agent_id, V
             return put_applied_state(sec, p.section_hash) ? Step::kApplied : Step::kFail;
         };
 
-        // A component_inventory full or delta section, already inside its savepoint. Components
+        // A components full or delta section, already inside its savepoint. Components
         // are current-state: a row a section drops is hard-deleted, no history row.
         const auto apply_components = [&](std::size_t i) -> Step {
             const auto& sec = report.sections[i];
@@ -3461,7 +3461,7 @@ SoftwareInventoryStore::query_components(const SoftwareComponentQuery& q) {
         "FROM software_inventory_store.software_components c "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = c.agent_id AND fs.facet = '" +
-        std::string(kComponentInventoryFacet) + "' WHERE 1=1";
+        std::string(kComponentsFacet) + "' WHERE 1=1";
     std::vector<std::string> params;
     int p = 0;
     if (!q.agent_id.empty()) {
@@ -3718,7 +3718,7 @@ std::optional<SoftwareTotals> SoftwareInventoryStore::component_totals(
         ") <> 'current') FROM software_inventory_store.software_components c "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = c.agent_id AND fs.facet = '" +
-        std::string(kComponentInventoryFacet) + "' WHERE c.name = $1";
+        std::string(kComponentsFacet) + "' WHERE c.name = $1";
     std::vector<std::string> params{std::string(name)};
     int p = 1;
     if (!kind.empty()) {
@@ -3793,7 +3793,7 @@ bool SoftwareInventoryStore::refresh_component_rollup(const std::function<bool()
             return false;
         // One row per (kind, name). Every figure is an exact count within its own group -
         // nothing is summed. devices_unconfirmed: distinct devices whose row status is not
-        // `current` (the shared kRowStatusCaseSql; a missing component_inventory state row is
+        // `current` (the shared kRowStatusCaseSql; a missing components state row is
         // unconfirmed).
         if (!cmd("INSERT INTO software_inventory_store.component_rollup (kind, name, "
                  "instances, devices, devices_unconfirmed) "
@@ -3804,7 +3804,7 @@ bool SoftwareInventoryStore::refresh_component_rollup(const std::function<bool()
                  "FROM software_inventory_store.software_components c "
                  "LEFT JOIN software_inventory_store.software_facet_state fs "
                  "ON fs.agent_id = c.agent_id AND fs.facet = '" +
-                 std::string(kComponentInventoryFacet) +
+                 std::string(kComponentsFacet) +
                  "' GROUP BY c.kind, c.name"))
             return false;
         if (abort_requested())
@@ -4005,11 +4005,11 @@ SoftwareInventoryStore::query_hosts(const SoftwareHostQuery& q) {
         params.push_back(pg::to_text_array(ids));
     }
     if (q.component_incomplete) {
-        // No component_inventory row reads `current` (a missing row, a status-only or partial
+        // No components row reads `current` (a missing row, a status-only or partial
         // section, a disabled collector), or, with a kind, the current row marks that kind.
         sql += " AND NOT EXISTS (SELECT 1 FROM software_inventory_store.software_facet_state fs "
                "WHERE fs.agent_id = inventory_state.agent_id AND fs.facet = '" +
-               std::string(kComponentInventoryFacet) + "' AND (" + std::string(kRowStatusCaseSql) +
+               std::string(kComponentsFacet) + "' AND (" + std::string(kRowStatusCaseSql) +
                ") = 'current'";
         if (!q.component_kind.empty()) {
             sql += " AND position(',' || $" + std::to_string(++p) +

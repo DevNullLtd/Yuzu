@@ -125,8 +125,47 @@ class FileSearchDefinitionParameters(unittest.TestCase):
                    "\\\\?\\VOLUME{0f1e2d3c-1111-2222-3333-44445555aabb}\\",
                    "\\\\?\\vOlUmE{0f1e2d3c-1111-2222-3333-44445555aabb}\\dir"):
             self.assertTrue(root.search(ok), ok)
-        for bad in ("", "home", "./x", "../x", " /x", "C:", "C:x", "\\foo", "relative\\dir"):
+        # the all-volumes token and the label spelling of the rows (a volume with no letter included)
+        for ok in ("*", "/C:", "/C:/Windows", "/c:/dir", "/Volume{0f1e2d3c-1111-2222-3333-44445555aabb}/dir"):
+            self.assertTrue(root.search(ok), ok)
+        for bad in ("", "home", "./x", "../x", " /x", "C:", "C:x", "\\foo", "relative\\dir",
+                    "**", "*x", "x*", "* ", "*/"):
             self.assertFalse(root.search(bad), bad)
+
+    def test_the_all_volumes_root_is_the_token_the_agent_reads_and_its_limits_are_stated(self):
+        token = re.search(r'kAllVolumesRoot\s*=\s*"([^"]+)"', (SHARED / "file_search_volume_plan.hpp")
+                          .read_text(encoding="utf-8"))
+        self.assertTrue(token, "kAllVolumesRoot not found in file_search_volume_plan.hpp")
+        self.assertEqual(token.group(1), "*")
+        root = " ".join(self._params()["properties"]["root"]["description"].split())
+        description = " ".join(_definition()["metadata"]["description"].split())
+        budget = re.search(r"kVolumeDiscoveryDeadline\{([0-9']+)\}",
+                           (PLUGIN_SRC / "file_search_win.cpp").read_text(encoding="utf-8"))
+        self.assertTrue(budget, "kVolumeDiscoveryDeadline not found in file_search_win.cpp")
+        seconds = int(budget.group(1).replace("'", "")) // 1000
+        for text in (root, description):
+            self.assertIn(f"{seconds} second budget", text)
+            self.assertIn("mount_table_unreadable", text)
+        for phrase in ("* alone", "volume_unreadable", "snapshot", "firmlinks_only", "overlay mounted at /"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, description)
+
+    def test_the_product_filter_is_a_pattern_with_the_agents_bounds(self):
+        text = " ".join(self._params()["properties"]["product"]["description"].split())
+        stars = _int_constant(SHARED / "file_search_query.hpp", "kMaxStars")
+        over = _int_constant(SHARED / "binary_version.hpp", "kMaxProductNameBytes")
+        self.assertIn(f"At most {stars} *", text)
+        self.assertIn(f"over {over} bytes", text)
+        self.assertIn("version_unreadable", text)
+        self.assertNotIn("for equality", text)  # a pattern, not an equality test
+
+    def test_the_volume_reasons_named_are_the_coverage_tokens(self):
+        coverage = (SHARED / "file_search_coverage.hpp").read_text(encoding="utf-8")
+        reasons = _definition()["spec"]["result"]["columns"][4]["description"]
+        for token in ("volume_unreadable", "snapshot", "firmlinks_only"):
+            with self.subTest(token=token):
+                self.assertIn(f'return "{token}";', coverage)
+                self.assertIn(token, reasons)
 
     def test_root_description_names_the_root_tokens(self):
         text = " ".join(self._params()["properties"]["root"]["description"].split())

@@ -94,7 +94,7 @@ struct BackgroundJobDecl {
     std::string_view mechanism;     ///< why the class holds (the recorded rationale)
 };
 
-/// The exhaustive inventory (58 passes). Verified against the source sweep
+/// The exhaustive inventory (59 passes). Verified against the source sweep
 /// 2026-09-07 per the SWEEP METHODOLOGY above (plus the WS-4 4.2a addition of
 /// `gateway_route_store.reap_stale_routes`, 2026-09-11, the HA WS-8 addition
 /// of `pg_reachability_probe.tick`, 2026-09-24, and the #4982 Part B addition
@@ -110,7 +110,8 @@ struct BackgroundJobDecl {
 /// `pg_collation_recheck.tick`, the WP01 addition of `reregistration_audit.flush_summary`, and the
 /// #2673 addition of `execution_tracker.sweep_response_deadlines`, and the device removal feed's
 /// addition of `device_inventory_store.run_retention_prune_removals`, and the addition of
-/// `file_search_job.tick`); keep the count
+/// `file_search_job.tick`, and the file search job rows' retention prune
+/// `file_search_job_store.run_retention_prune`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -220,6 +221,11 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      BackgroundJobClass::ReplicaSafe,
      "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (device removal feed, 90 days); "
      "piggybacks the preflight thread"},
+    {"file_search_job_store.run_retention_prune", "preflight_runner_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (file search job rows, 90 days); "
+     "the stamped column is the runner's wall clock, a recorded split of clock domains like the "
+     "software change ledger prune; piggybacks the preflight thread"},
 
     // ---- policy_eval_thread_ (10s tick) — tick() SPLITS into two passes (PR #4134) ----
     {"policy_evaluator.collect_ready", "policy_eval_thread_", BackgroundJobClass::ReplicaSafe,

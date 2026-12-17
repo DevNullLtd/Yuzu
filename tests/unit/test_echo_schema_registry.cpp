@@ -373,7 +373,7 @@ TEST_CASE("Echo schema: usage tables are excluded from the echo.sql allowlist (#
     CHECK(is_queryable_table("echo_cursor"));
 }
 
-TEST_CASE("Echo schema: netqual Windows is kSupportedConstrained via estats (ADR-0020)",
+TEST_CASE("Echo schema: netqual Windows is kSupportedConstrained via estats (ADR-3017)",
           "[echo][schema][netqual]") {
     const auto& sources = capture_sources();
     auto it = std::find_if(sources.begin(), sources.end(),
@@ -504,6 +504,20 @@ TEST_CASE("Echo schema: mapdrive graduated to constrained on macOS (getfsstat, "
     REQUIRE(os_it != it->os_support.end());
     CHECK(os_it->status == OsSupportStatus::kSupportedConstrained);
     CHECK(os_it->capture_method == "getfsstat");
+}
+
+TEST_CASE("Echo schema: mapdrive is constrained on Windows (service logon session, "
+          "per-profile hive history)",
+          "[echo][schema][mapdrive]") {
+    const auto& sources = capture_sources();
+    auto it = std::find_if(sources.begin(), sources.end(),
+                           [](const CaptureSourceDef& s) { return s.name == "mapdrive"; });
+    REQUIRE(it != sources.end());
+    auto os_it = std::find_if(it->os_support.begin(), it->os_support.end(),
+                              [](const auto& os) { return os.os == "windows"; });
+    REQUIRE(os_it != it->os_support.end());
+    CHECK(os_it->status == OsSupportStatus::kSupportedConstrained);
+    CHECK(os_it->capture_method == "wnet");
 }
 
 // ── #2204 unification: OsSupportStatus <-> the ABI4 descriptor enum ────────

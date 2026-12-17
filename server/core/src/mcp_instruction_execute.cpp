@@ -7,6 +7,8 @@
 #include "mcp_jsonrpc.hpp" // kInvalidParams / kInternalError / kPermissionDenied / kTierDenied
 
 #include <format>
+#include <optional>
+#include <string>
 
 namespace yuzu::server::mcp::instruction_definition {
 
@@ -186,6 +188,21 @@ Rendered render_outcome(const Outcome& o, const std::string& cid) {
         return render_pending(*p, o.audit_dropped);
     Rendered out;
     if (const auto* z = std::get_if<ZeroReach>(&o.result)) {
+        // The status stays `dispatch_denied` for every denial; a refusal that is not a permission
+        // verdict (ADR-3011: an unknown secret reference, a failed secret read) also names its own
+        // `reason`, takes the shared remediation in its message, and a failed read is retryable.
+        bool retry = zero_reach_retryable(z->cause);
+        std::string message = z->message;
+        std::optional<std::string> reason;
+        if (z->cause == ZeroReachCause::Denied && z->denial) {
+            const auto d = zero_reach_denial(z->denial->reason);
+            retry = d.retryable;
+            if (d.cls != DispatchDenialClass::kPermissionDenied) {
+                reason = std::string(d.token);
+                if (!z->remediation.empty())
+                    message += ". " + z->remediation;
+            }
+        }
         nlohmann::json j{{"status", std::string(zero_reach_token(z->cause))},
                          {"command_id", z->command_id},
                          {"execution_id", z->execution_id},
@@ -193,12 +210,13 @@ Rendered render_outcome(const Outcome& o, const std::string& cid) {
                          {"definition_id", z->definition_id},
                          {"plugin", z->plugin},
                          {"action", z->action},
-                         {"message", z->message},
-                         {"retry_after_ms", zero_reach_retryable(z->cause) ? nlohmann::json(5000)
-                                                                           : nlohmann::json(nullptr)},
+                         {"message", message},
+                         {"retry_after_ms", retry ? nlohmann::json(5000) : nlohmann::json(nullptr)},
                          {"agents_quarantined", z->agents_quarantined},
                          {"agents_unknown_plugin", z->agents_unknown_plugin},
                          {"agents_kill_switched_os", z->agents_kill_switched_os}};
+        if (reason)
+            j["reason"] = *reason;
         if (o.audit_dropped)
             j["audit_persisted"] = false;
         out.payload_json = j.dump();

@@ -7,12 +7,14 @@
 #include "../command_capability.hpp"
 
 /// @file plugin_action_catalogue_printing.hpp
-/// One fragment of the command capability catalogue: `printing`'s three
+/// One fragment of the command capability catalogue: `printing`'s four
 /// actions (`agents/plugins/printing/src/printing_plugin.cpp`). Classified
 /// by READING the implementation, per this package's spec.
 ///
-/// `printers`/`jobs` are ReadOnly/None — neither opens a mutating handle nor
-/// issues a mutating IPP request on any platform; grouped under the
+/// `printers`/`jobs`/`printer_connections` are ReadOnly/None — none opens a
+/// mutating handle nor issues a mutating IPP request on any platform;
+/// `printer_connections` runs in the signed-in user's session and has no
+/// stored-row tier; grouped under the
 /// existing `Inventory` securable, the same read-only-fact-collection
 /// precedent `power_health`'s three read actions use
 /// (`plugin_action_catalogue_power_health.hpp`).
@@ -63,7 +65,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 3> kPluginActionCataloguePrinting{{
+inline constexpr std::array<CommandCapability, 4> kPluginActionCataloguePrinting{{
     {
         .plugin = "printing",
         .action = "printers",
@@ -78,6 +80,17 @@ inline constexpr std::array<CommandCapability, 3> kPluginActionCataloguePrinting
     {
         .plugin = "printing",
         .action = "jobs",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "printing",
+        .action = "printer_connections",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",

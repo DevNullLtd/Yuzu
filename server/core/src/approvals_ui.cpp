@@ -74,6 +74,7 @@ constexpr std::string_view kBody = R"HTM(</style>
 <div>Pending requests are expired 7 days after submission, when the next request is submitted; until then they stay listed.</div>
 <div>Approving records a decision and audits it. It does not run the instruction itself.</div>
 <div data-f="n-params">The parameter values are not stored with this request. A reviewer decides on the instruction and scope only.</div>
+<div data-f="n-withheld" hidden>The request this approval is bound to is stored, but it is not shown to you. Reviewers who can approve see it.</div>
 <div data-f="n-mcp" hidden>The requesting agent must re-call the tool with this approval id for it to run.</div>
 </div>
 </section>

@@ -31,6 +31,8 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -357,6 +359,182 @@ TEST_CASE("resolve_scope_aliases: rewrites owner aliases, leaves ids/non-owners"
     SECTION("an alias inside a quoted literal is never rewritten") {
         const std::string e = "hostname == \"from_result_set:alice-suspects\"";
         CHECK(resolve_scope_aliases(e, "alice", &store) == e);
+    }
+}
+
+// Quoted-literal escape handling (#8419). The scanners skip a quoted literal
+// with the engine's read_string escape rule: a backslash followed by the ACTIVE
+// quote or a backslash is an escaped pair; any other backslash is literal. The
+// resolver copies the raw span verbatim (backslashes included).
+TEST_CASE("scope text scanners: escaped quotes in literals follow the engine's escape rule",
+          "[pg][scope][result_set][authz]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    CreateRequest cr;
+    cr.owner_principal = "alice";
+    cr.name = "alice-suspects";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto set = store.create_materialized(cr, {"agent-win"});
+    REQUIRE(set.has_value());
+    const std::string canonical = "from_result_set:" + set->id;
+    const std::string alias_ref = "from_result_set:alice-suspects";
+    const std::string ghost_ref = "from_result_set:rs_ghost";
+
+    // Resolver: `outside` = the expression text with the ref OUTSIDE any literal,
+    // `inside` = the same shape with the ref INSIDE the literal.
+    auto rewritten = [&](const std::string& e, const std::string& expect_rewritten) {
+        auto r = resolve_scope_aliases(e, "alice", &store);
+        REQUIRE(r.has_value());
+        CHECK(*r == expect_rewritten);
+    };
+    auto unchanged = [&](const std::string& e) { rewritten(e, e); };
+    auto flagged = [&](const std::string& e, size_t n) {
+        auto f = scope_refs_failing_owner_check(e, "alice", &store);
+        REQUIRE(f.has_value());
+        CHECK(f->size() == n);
+        if (n == 1)
+            CHECK((*f)[0] == "rs_ghost");
+    };
+
+    SECTION("issue #8419: an escaped quote does not end the literal, the later ref is rewritten") {
+        const std::string pre = "hostname == \"a\\\" x\" AND ";
+        REQUIRE(yuzu::scope::parse(pre + alias_ref).has_value());
+        rewritten(pre + alias_ref, pre + canonical);
+        flagged(pre + ghost_ref, 1);
+    }
+    SECTION("a ref inside a literal that contains an escaped quote is NOT rewritten or flagged") {
+        const std::string e = "hostname == \"a\\\" " + alias_ref + "\"";
+        REQUIRE(yuzu::scope::parse(e).has_value()); // one string literal
+        unchanged(e);
+        flagged("hostname == \"a\\\" " + ghost_ref + "\"", 0);
+    }
+    SECTION("a backslash before a non-escape char is literal: C:\\temp") {
+        const std::string pre = "hostname == \"C:\\temp\" AND ";
+        REQUIRE(yuzu::scope::parse(pre + alias_ref).has_value());
+        rewritten(pre + alias_ref, pre + canonical);
+        flagged(pre + ghost_ref, 1);
+    }
+    SECTION("trailing backslash before the closing quote: the engine reads \\\" as an escape") {
+        // Deliberate: the engine treats `\"` as an escape, so `"C:\dir\"` has no
+        // closing quote and the literal runs to the end of the input (the engine
+        // reports `unterminated string`). The scanners agree: nothing after it is
+        // outside a literal. Do not "fix" this.
+        const std::string e = "hostname == \"C:\\dir\\\" AND " + alias_ref;
+        CHECK_FALSE(yuzu::scope::parse(e).has_value());
+        unchanged(e);
+        flagged("hostname == \"C:\\dir\\\" AND " + ghost_ref, 0);
+    }
+    SECTION("a backslash before the OTHER quote type is not an escape") {
+        const std::string dq = "hostname == \"a\\' b\" AND ";
+        REQUIRE(yuzu::scope::parse(dq + alias_ref).has_value());
+        rewritten(dq + alias_ref, dq + canonical);
+        flagged(dq + ghost_ref, 1);
+        const std::string sq = "hostname == 'a\\\" b' AND ";
+        REQUIRE(yuzu::scope::parse(sq + alias_ref).has_value());
+        rewritten(sq + alias_ref, sq + canonical);
+        flagged(sq + ghost_ref, 1);
+    }
+    SECTION("single quote as the active quote honours \\' and \\\\") {
+        const std::string pre = "hostname == 'a\\' x' AND ";
+        REQUIRE(yuzu::scope::parse(pre + alias_ref).has_value());
+        rewritten(pre + alias_ref, pre + canonical);
+        flagged(pre + ghost_ref, 1);
+        const std::string inside = "hostname == 'a\\' " + alias_ref + "'";
+        REQUIRE(yuzu::scope::parse(inside).has_value());
+        unchanged(inside);
+        flagged("hostname == 'a\\' " + ghost_ref + "'", 0);
+        const std::string pair = "hostname == 'a\\\\' AND ";
+        REQUIRE(yuzu::scope::parse(pair + alias_ref).has_value());
+        rewritten(pair + alias_ref, pair + canonical);
+    }
+    SECTION("runs of backslashes before a quote: pairs, then an optional escape") {
+        // Two backslashes = one escaped pair, so the quote CLOSES the literal.
+        const std::string even = "hostname == \"a\\\\\" AND ";
+        REQUIRE(yuzu::scope::parse(even + alias_ref).has_value());
+        rewritten(even + alias_ref, even + canonical);
+        flagged(even + ghost_ref, 1);
+        // Three backslashes = a pair plus an escaped quote: the literal runs on.
+        const std::string odd_outside = "hostname == \"a\\\\\\\" x\" AND ";
+        REQUIRE(yuzu::scope::parse(odd_outside + alias_ref).has_value());
+        rewritten(odd_outside + alias_ref, odd_outside + canonical);
+        const std::string odd_inside = "hostname == \"a\\\\\\\" " + alias_ref + "\"";
+        REQUIRE(yuzu::scope::parse(odd_inside).has_value());
+        unchanged(odd_inside);
+        flagged("hostname == \"a\\\\\\\" " + ghost_ref + "\"", 0);
+    }
+    SECTION("a lone trailing backslash and an unterminated literal are bounded") {
+        // The ref precedes the literal; the scanners must stop at the end of the
+        // input without reading past it (the escape check requires a following
+        // character, and the helper returns expr.size() when unterminated).
+        const std::string trailing = " AND hostname == \"abc\\";
+        rewritten(alias_ref + trailing, canonical + trailing);
+        flagged(ghost_ref + trailing, 1);
+        const std::string trailing_pair = " AND hostname == \"abc\\\\";
+        rewritten(alias_ref + trailing_pair, canonical + trailing_pair);
+        const std::string unterminated = " AND hostname == \"abc " + alias_ref;
+        rewritten(alias_ref + unterminated, canonical + unterminated);
+        flagged(ghost_ref + " AND hostname == \"abc " + ghost_ref, 1);
+        // A lone quote as the very last character.
+        const std::string lone_quote = " AND hostname == \"";
+        rewritten(alias_ref + lone_quote, canonical + lone_quote);
+    }
+    SECTION("exact-size heap buffers: no read past the end (ASan-observable)") {
+        // Longer than the SSO threshold and held in an exact-size allocation, so a
+        // one-byte over-read lands in the redzone instead of a NUL terminator.
+        auto exact = [&](const std::string& s) {
+            auto buf = std::make_unique<char[]>(s.size());
+            std::memcpy(buf.get(), s.data(), s.size());
+            return std::pair{std::move(buf), s.size()};
+        };
+        const std::string trailing = alias_ref + " AND hostname == \"abc\\";
+        const std::string unterminated = alias_ref + " AND hostname == \"abcdefgh";
+        const std::string lone_quote = alias_ref + " AND hostname == \"";
+        const std::string ghost_trailing = ghost_ref + " AND hostname == \"abc\\";
+        for (const auto* c : {&trailing, &unterminated, &lone_quote}) {
+            REQUIRE(c->size() > 16);
+            auto [buf, n] = exact(*c);
+            auto r = resolve_scope_aliases(std::string_view{buf.get(), n}, "alice", &store);
+            REQUIRE(r.has_value());
+            CHECK(*r == canonical + c->substr(alias_ref.size()));
+        }
+        auto [gbuf, gn] = exact(ghost_trailing);
+        auto f = scope_refs_failing_owner_check(std::string_view{gbuf.get(), gn}, "alice", &store);
+        REQUIRE(f.has_value());
+        REQUIRE(f->size() == 1);
+        CHECK((*f)[0] == "rs_ghost");
+    }
+    SECTION("1 MiB adversarial literals: both scanners return, output is sane") {
+        constexpr size_t kMiB = 1024 * 1024;
+        // The leading owned ref keeps the scanners from short-circuiting; it is an
+        // rs_ id, so the resolver leaves it as-is and the owner check passes.
+        const std::string head = canonical + " AND hostname == ";
+        std::string alt;
+        for (size_t i = 0; i < kMiB; ++i)
+            alt += (i % 2 == 0) ? '"' : '\'';
+        std::string esc_quotes = "\"";
+        while (esc_quotes.size() < kMiB)
+            esc_quotes += "\\\"";
+        // The backslash run opens with a quote so it is a literal, not bare text.
+        for (const std::string& junk : {"\"" + std::string(kMiB, '\\'), alt, esc_quotes}) {
+            const std::string e = head + junk;
+            auto r = resolve_scope_aliases(e, "alice", &store);
+            REQUIRE(r.has_value());
+            CHECK(*r == e);
+            auto f = scope_refs_failing_owner_check(e, "alice", &store);
+            REQUIRE(f.has_value());
+            CHECK(f->empty());
+        }
+    }
+    SECTION("an expression with escapes and no rewritable alias is byte-identical") {
+        const std::string e = "hostname == \"a\\\\\" AND ostype == \"C:\\temp\" AND NOT hostname == "
+                              "\"q\\\" " + ghost_ref + "\"";
+        unchanged(e);
+        flagged(e, 0);
     }
 }
 

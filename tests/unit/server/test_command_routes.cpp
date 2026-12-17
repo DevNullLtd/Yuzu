@@ -176,6 +176,8 @@ struct CommandHarness {
 
     // -- classification --
     bool classify_deny = false;
+    // ADR-3011: refuse the build with this reason (a secret denial), after classification.
+    std::optional<DispatchDenialReason> build_deny_reason;
 
     // -- containment --
     bool containment_fail_closed = false;
@@ -283,6 +285,9 @@ struct CommandHarness {
             if (classify_deny)
                 return std::unexpected(
                     DispatchDenial{DispatchDenialReason::Unclassified, "", yuzu::server::authz::Operation::Read});
+            if (build_deny_reason)
+                return std::unexpected(DispatchDenial{*build_deny_reason, "PluginSecret",
+                                                      yuzu::server::authz::Operation::Read});
             agent_pb::CommandRequest cmd;
             cmd.set_command_id(command_id);
             cmd.set_plugin(plugin);
@@ -609,6 +614,45 @@ TEST_CASE("/api/command: a throwing audit sink on the classification denial stil
     REQUIRE(res);
     CHECK(res->status == 400);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+}
+
+// ADR-3011: a build-time secret refusal is worded by the shared describe_dispatch_denial with its
+// machine-readable reason, never as the generic `permission denied: <securable>:<operation>`.
+TEST_CASE("/api/command: a secret that is not configured answers 400 with its reason, never "
+          "'permission denied'",
+          "[command_routes][dispatch_secrets]") {
+    CommandHarness h;
+    h.build_deny_reason = DispatchDenialReason::SecretNotConfigured;
+    auto res = h.sink.Post("/api/command",
+                           R"({"plugin":"example","action":"secret_check","agent_ids":["dev-A"],)"
+                           R"("params":{"secret_ref":"nope"}})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    const std::string msg = j["error"]["message"];
+    CHECK(msg.find("permission denied") == std::string::npos);
+    CHECK(msg.find("example.secret_check") != std::string::npos);
+    CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
+    CHECK(res->body.find("permission denied") == std::string::npos);
+    CHECK(h.send_to_ids_called.empty());
+}
+
+TEST_CASE("/api/command: a secret that could not be read answers the internal class with a retry "
+          "remediation and its reason",
+          "[command_routes][dispatch_secrets]") {
+    CommandHarness h;
+    h.build_deny_reason = DispatchDenialReason::SecretUnavailable;
+    auto res = h.sink.Post("/api/command",
+                           R"({"plugin":"example","action":"secret_check","agent_ids":["dev-A"],)"
+                           R"("params":{"secret_ref":"it_a"}})");
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["reason"] == "secret_unavailable");
+    CHECK(j["error"]["remediation"].get<std::string>().find("retry") != std::string::npos);
+    CHECK(res->body.find("permission denied") == std::string::npos);
+    CHECK(h.send_to_ids_called.empty());
 }
 
 // ───────────────────── Fix #6: throwing audit on success path ──────────────

@@ -198,6 +198,7 @@ constexpr DefaultAllow kDefaultIsCorrectFor[] = {
 
     // compliance_routes.cpp (8)
     {"POST", R"body_cap_path(/api/policy-fragments)body_cap_path", "Accepts a raw/JSON-wrapped yaml_source body, but PolicyStore::create_fragment itself rejects anything over 1 MiB (policy_store.cpp:212) -- strictly below the 4 MiB default, so this pre-routing gate never rejects a body the handler would still admit."},
+    {"POST", R"body_cap_path(/api/policy-fragments/([^/]+)/reapprove)body_cap_path", "WP06 F4 re-approve of a stored fragment's authorised-pair snapshot: the handler reads no request body (the pairs come from the instruction store through the authoriser, never from the request), so the default cap is never reached."},
     {"POST", R"body_cap_path(/api/policies)body_cap_path", "Same shape as /api/policy-fragments: PolicyStore::create_policy enforces its own 1 MiB cap (policy_store.cpp:615), below the 4 MiB default."},
     {"POST", R"body_cap_path(/api/policies/([^/]+)/enable)body_cap_path", "Policy-fragment lifecycle op (enable/disable/invalidate/evaluate/remediate): small JSON body (policy id + flags), no bulk content."},
     {"POST", R"body_cap_path(/api/policies/([^/]+)/disable)body_cap_path", "Policy-fragment lifecycle op (enable/disable/invalidate/evaluate/remediate): small JSON body (policy id + flags), no bulk content."},
@@ -293,6 +294,8 @@ constexpr DefaultAllow kDefaultIsCorrectFor[] = {
     {"DELETE", R"body_cap_path(/api/v1/upload-grants/([a-f0-9]+))body_cap_path", "Revoke carries no body at all; the default cap is irrelevant to a bodyless DELETE and a dedicated row would publish a class no code path can meaningfully reach."},
     {"POST", R"body_cap_path(/api/v1/guaranteed-state/push)body_cap_path", "REST management/config JSON body: ids, flags, small structured payloads (management groups, engine principals, tokens, tags, access reviews, inventory queries, result-set derivation, device tokens, software packages/deployments, license, guaranteed-state push, DEX live-snapshot trigger)."},
     {"POST", R"body_cap_path(/api/v1/dex/devices/([^/]+)/live)body_cap_path", "REST management/config JSON body: ids, flags, small structured payloads (management groups, engine principals, tokens, tags, access reviews, inventory queries, result-set derivation, device tokens, software packages/deployments, license, guaranteed-state push, DEX live-snapshot trigger)."},
+    {"POST", R"body_cap_path(/api/v1/dex/devices/([^/]+)/perf-live)body_cap_path", "Read trigger for the device performance query: no request body is read, the only input is the device id in the path."},
+    {"POST", R"body_cap_path(/api/v1/dex/devices/([^/]+)/procperf-live)body_cap_path", "Read trigger for the device per-application query: no request body is read, the only input is the device id in the path."},
 
     // settings_routes.cpp (29)
     {"POST", R"body_cap_path(/api/settings/dex-alerts/routing)body_cap_path", "Admin settings JSON/form body: config toggles, ids, small structured payloads."},

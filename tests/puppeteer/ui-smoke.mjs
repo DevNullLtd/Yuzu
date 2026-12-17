@@ -3,13 +3,14 @@
 //   1. NAV CRAWL  every shell nav route answers 200 with the CSP header and no page errors,
 //                 and the discovered set matches EXPECTED (nav drift fails both ways).
 //   2. OVERFLOW   submit controls stay inside their form/dialog and the viewport (#5576).
-//   3. SCENARIOS  ten scenarios: six that each force their own precondition (#6076, add user,
+//   3. SCENARIOS  eleven scenarios: six that each force their own precondition (#6076, add user,
 //                 #5840, #6074, #6749, #7584f), with writes answered by a request stub so nothing
 //                 is written to the server; the DEX Apps tab (AP-3.2): a live keyboard half, then a
 //                 committed golden page served through a GET stub; a held Apps response superseded
 //                 by Overview (dex-pane-sync); the DEX controls operated from the keyboard
 //                 (dex-keyboard); and the Find software panel on /software (SAM-18): live
-//                 searches, then Load more through a GET stub.
+//                 searches, then Load more through a GET stub; and the Hardware record Overview lens
+//                 (hardware-record): a committed golden page served through a GET stub.
 // One line per check; exit 1 when any check fails.
 //
 // `--selftest` needs no stack and no login: it proves the crawl, overflow and Apps-expander checks
@@ -282,6 +283,7 @@ async function scenarioPki(page) {
 const at = (what, p) => p.catch((e) => { throw new Error(what + ': ' + (e && e.message ? e.message : e)); });
 
 const APPS_GOLDEN = new URL('../unit/server/golden/dex/apps__versions.html', import.meta.url);
+const HARDWARE_GOLDEN = new URL('../unit/server/golden/hardware/record_overview__windows_full.html', import.meta.url);
 
 async function openAppsTab(page) {
   await at('open /dex', visit(page, '/dex'));
@@ -767,6 +769,49 @@ async function scenarioFindSoftware(page) {
     w.errors().length === 0, JSON.stringify(w.errors()));
 }
 
+// The Hardware record's Overview lens under the real shell and CSP. The device is not one the
+// server knows, so the fragment is a committed golden served through a GET stub: the page under
+// test is the production markup for a full Windows-style record. Every section carries its status
+// as words, the page does not overflow sideways at either viewport, and the stored-data entry
+// point is the last element after the sections.
+async function scenarioHardwareRecord(page) {
+  const w = watch(page);
+  const agent = 'smoke-agent';
+  const rule = await stub(page, { method: 'GET', path: '/fragments/hardware/ci', search: 'id=' + agent,
+    status: 200, contentType: 'text/html', body: readFileSync(HARDWARE_GOLDEN, 'utf8') });
+  await visit(page, '/hardware/ci?id=' + agent);
+  await page.waitForSelector('#hw-stored-data', { timeout: WAIT_MS });
+  check('hardware-record: the stub answered the record request, so the page under test is the golden',
+    rule.calls.length >= 1, 'stub calls: ' + rule.calls.length);
+  const seen = await page.evaluate(() => {
+    const secs = [...document.querySelectorAll('[data-hw-section]')];
+    const stored = document.getElementById('hw-stored-data');
+    return {
+      count: secs.length,
+      unlabelled: secs.filter((e) => !(e.querySelector('.hw-pill') || {}).textContent).map((e) => e.dataset.hwSection),
+      dimm: (document.querySelector('[data-hw-section="dimm"] .hw-pill') || {}).textContent,
+      cpuRows: document.querySelectorAll('[data-hw-section="cpu"] tbody tr').length,
+      san: document.body.textContent.includes('SAN: not part of the device record in this build'),
+      storedAfterSections: secs.every((e) => !!(e.compareDocumentPosition(stored) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      storedIsLast: !stored.nextElementSibling,
+    };
+  });
+  check('hardware-record: every section shows a status word and the sections precede the stored-data entry point',
+    seen.count === 10 && seen.unlabelled.length === 0 && seen.dimm === 'Constrained' && seen.cpuRows === 1 &&
+    seen.san && seen.storedAfterSections && seen.storedIsLast, JSON.stringify(seen));
+  for (const [label, viewport] of [['desktop', DESKTOP], ['narrow', NARROW]]) {
+    await page.setViewport(viewport);
+    const over = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth,
+      client: document.documentElement.clientWidth }));
+    check('hardware-record: no horizontal page overflow at the ' + label + ' viewport',
+      over.scroll <= over.client, JSON.stringify(over));
+  }
+  await page.setViewport(DESKTOP);
+  await quiesce(page);
+  check('hardware-record: no page error and no CSP violation', w.errors().length === 0, JSON.stringify(w.errors()));
+  clearStubs(page);
+}
+
 // #7584f: the release dialog's confirm sends DELETE /api/v1/quarantine/{id}; on the server's 200
 // (released) or 202 (releasing) the page re-reads the containment fragment (yuzu-estate.js
 // refresh()), so it shows the state the server now holds. The lens fragment is not served for an
@@ -976,6 +1021,7 @@ async function main() {
       ['dex-pane-sync', scenarioDexPaneSync],
       ['dex-keyboard', scenarioDexKeyboard],
       ['find-software', scenarioFindSoftware],
+      ['hardware-record', scenarioHardwareRecord],
     ];
     for (const [name, fn] of scenarios) {
       const p = await browser.newPage();

@@ -24,6 +24,55 @@
 
 using namespace yuzu::agent;
 
+TEST_CASE("registry_support: strict REG_DWORD parse", "[guard][registry][parse]") {
+    using registry_support::parse_registry_dword;
+    CHECK(parse_registry_dword("0") == 0u);
+    CHECK(parse_registry_dword("5") == 5u);
+    CHECK(parse_registry_dword("4294967295") == 4294967295u);
+    CHECK_FALSE(parse_registry_dword("0x10").has_value());
+    CHECK_FALSE(parse_registry_dword("007").has_value()); // read-back is canonical: would never match
+    CHECK_FALSE(parse_registry_dword("00").has_value());
+    CHECK_FALSE(parse_registry_dword("5 ").has_value());
+    CHECK_FALSE(parse_registry_dword(" 5").has_value());
+    CHECK_FALSE(parse_registry_dword("").has_value());
+    CHECK_FALSE(parse_registry_dword("-1").has_value());
+    CHECK_FALSE(parse_registry_dword("+5").has_value());
+    CHECK_FALSE(parse_registry_dword("4294967296").has_value());
+}
+
+TEST_CASE("registry_support: strict REG_QWORD parse", "[guard][registry][parse]") {
+    using registry_support::parse_registry_qword;
+    CHECK(parse_registry_qword("0") == 0u);
+    CHECK(parse_registry_qword("5") == 5u);
+    CHECK(parse_registry_qword("18446744073709551615") == 18446744073709551615ull);
+    CHECK_FALSE(parse_registry_qword("0x10").has_value());
+    CHECK_FALSE(parse_registry_qword("5 ").has_value());
+    CHECK_FALSE(parse_registry_qword(" 5").has_value());
+    CHECK_FALSE(parse_registry_qword("").has_value());
+    CHECK_FALSE(parse_registry_qword("-1").has_value());
+    CHECK_FALSE(parse_registry_qword("18446744073709551616").has_value());
+}
+
+TEST_CASE("registry_support: expected_is_writable matches what write_registry_value accepts",
+          "[guard][registry][parse]") {
+    using registry_support::expected_is_writable;
+    CHECK(expected_is_writable("REG_DWORD", "4"));
+    CHECK(expected_is_writable("REG_DWORD", "4294967295"));
+    CHECK_FALSE(expected_is_writable("REG_DWORD", "0x10"));
+    CHECK_FALSE(expected_is_writable("REG_DWORD", ""));
+    CHECK_FALSE(expected_is_writable("REG_DWORD", "4294967296"));
+    CHECK(expected_is_writable("REG_QWORD", "18446744073709551615"));
+    CHECK_FALSE(expected_is_writable("REG_QWORD", "0x10"));
+    CHECK_FALSE(expected_is_writable("REG_QWORD", "18446744073709551616"));
+    // Text types take any text; every other type string is refused by write_registry_value().
+    CHECK(expected_is_writable("REG_SZ", "0x10"));
+    CHECK(expected_is_writable("REG_EXPAND_SZ", ""));
+    CHECK_FALSE(expected_is_writable("REG_MULTI_SZ", "anything"));
+    CHECK_FALSE(expected_is_writable("REG_BINARY", "00"));
+    CHECK_FALSE(expected_is_writable("REG_FOO", "1"));
+    CHECK_FALSE(expected_is_writable("", "1"));
+}
+
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -474,6 +523,38 @@ TEST_CASE("RegistryGuard enforce key-restore: recreates a deleted key + value (C
     CHECK(d.remediation_attempted);
     CHECK(d.remediation_success);
     CHECK(d.remediation_action == "registry-create");
+
+    guard.stop();
+}
+
+// NOTE: written without a Windows compiler available; not yet built or run.
+TEST_CASE("RegistryGuard enforce: unwritable DWORD expected does NOT create the absent key",
+          "[guardian][guard][registry][enforce][restore]") {
+    TempEnforceKey key; // never created: the target key is absent
+
+    RegistryGuard::Config cfg;
+    cfg.rule_id = "restore-malformed";
+    cfg.hive = "HKCU";
+    cfg.key = key.key_a;
+    cfg.value_name = "Flag";
+    cfg.value_type = "REG_DWORD";
+    cfg.expected = "0x10"; // not a plain decimal: write_registry_value refuses it
+    cfg.enforce = true;
+
+    DriftCollector col;
+    RegistryGuard guard(std::move(cfg), [&col](const RegistryDrift& d) { col(d); });
+    REQUIRE(guard.start());
+    using namespace std::chrono_literals;
+    REQUIRE(col.wait_detected_after(0, "<absent>", 5s));
+
+    auto d = col.find_detected("<absent>");
+    CHECK(d.remediation_attempted);
+    CHECK_FALSE(d.remediation_success);
+
+    HKEY k{};
+    const LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, key.key_w.c_str(), 0, KEY_READ, &k);
+    if (rc == ERROR_SUCCESS) RegCloseKey(k);
+    CHECK(rc == ERROR_FILE_NOT_FOUND); // the key chain was not created
 
     guard.stop();
 }

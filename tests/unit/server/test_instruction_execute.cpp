@@ -2925,6 +2925,72 @@ TEST_CASE("REST execute: zero reach maps to 400 (invalid_scope) or 503 with an h
     }
 }
 
+TEST_CASE("execute: a build-time denial is worded by its class on the core, the REST twin and the "
+          "MCP twin, never as one permanent permission verdict (GOV-B1, ADR-3011)",
+          "[instruction_execute][rest][zero_reach][dispatch_secrets]") {
+    struct Case {
+        DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retry;
+        bool shared_text; // not a permission verdict: the shared message and remediation
+    };
+    const Case cases[] = {
+        {DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false, true},
+        {DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true, true},
+        {DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false, true},
+        // The permission class keeps today's answer.
+        {DispatchDenialReason::Forbidden, 403, "dispatch_denied", false, false},
+    };
+    for (const auto& c : cases) {
+        INFO(c.token);
+        ConfinedDispatchOutcome o;
+        o.sent = 0;
+        o.command_id = "cmd-z";
+        o.denied = DispatchDenial{c.reason, "PluginSecret", authz::Operation::Read};
+
+        // The core: the denial rides on the outcome, the audit row names the right token.
+        Rig r;
+        r.defs["d"] = make_def("d");
+        r.stub_outcome = o;
+        auto out = run(r.request("d", json::object(), make_caller("u", true)), r.ports(), r.audit());
+        const auto* z = as_zero(out);
+        REQUIRE(z);
+        CHECK(z->cause == ZeroReachCause::Denied);
+        REQUIRE(z->denial);
+        CHECK(z->denial->reason == c.reason);
+        CHECK(z->remediation.empty() == !c.shared_text);
+        CHECK((z->message.find("chokepoint") == std::string::npos) == c.shared_text);
+        REQUIRE_FALSE(r.audits.empty());
+        CHECK(r.audits.back().detail.find(std::string("reason=") + c.token) != std::string::npos);
+
+        // The MCP twin: the status stays dispatch_denied; a non-permission denial names its reason,
+        // carries the remediation in the message, and only a failed read is retryable.
+        const auto rendered = yuzu::server::mcp::instruction_definition::render_outcome(out, "cid");
+        REQUIRE_FALSE(rendered.is_error);
+        const auto m = json::parse(rendered.payload_json);
+        CHECK(m["status"] == "dispatch_denied");
+        CHECK(m.contains("reason") == c.shared_text);
+        if (c.shared_text) {
+            CHECK(m["reason"] == c.token);
+            CHECK(m["message"].get<std::string>().find(z->remediation) != std::string::npos);
+        }
+        CHECK(m["retry_after_ms"].is_null() == !c.retry);
+
+        // The REST twin: the class decides the status, the token and the retry hint.
+        RouteRig rr;
+        rr.core.defs["d"] = make_def("d");
+        rr.core.stub_outcome = o;
+        auto res = rr.post("d", "{}");
+        REQUIRE(res);
+        CHECK(res->status == c.status);
+        const auto j = json::parse(res->body);
+        CHECK(j["error"]["reason"] == c.token);
+        CHECK(j["error"]["retry_after_ms"].is_null() == !c.retry);
+        CHECK(j["error"].contains("remediation") == c.shared_text);
+    }
+}
+
 TEST_CASE("REST execute: a dropped best-effort audit sets Sec-Audit-Failed on a 200",
           "[instruction_execute][rest][audit]") {
     RouteRig r;
@@ -3347,4 +3413,66 @@ TEST_CASE("execute: a params key with a NUL or control byte is refused param_key
                     {{"route", "instruction_execute"}, {"reason", "param_key_invalid"}}) +
               r.counter("yuzu_server_dispatch_target_rejected_total",
                         {{"route", "mcp"}, {"reason", "param_key_invalid"}}) >= 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A literal typed into a secret-reference field is stored nowhere (ADR-3011).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+constexpr std::array<CommandCapability, 1> kSecretRefRows{CommandCapability{
+    .plugin = "testplug",
+    .action = "secret_scan",
+    .dispatch_class = DispatchClass::ReadOnly,
+    .mutability = Mutability::None,
+    .securable = "Infrastructure",
+    .operation = authz::Operation::Read,
+    .risk_tier = authz::RiskTier::Low,
+    .system_reserved = false,
+    .execute_gate = ExecuteGate::AdminOrApproval,
+    .param_escalation_key = "secret_ref",
+    .param_escalation_securable = "PluginSecret",
+    .secret_param = "secret_ref",
+}};
+} // namespace
+
+TEST_CASE("execute: a malformed secret reference is refused before the approval, the audit row and "
+          "the execution row, and the literal is stored nowhere",
+          "[instruction_execute][security]") {
+    constexpr const char* kLiteral = "Hunter2 Sentinel-LITERAL";
+    Rig r;
+    r.caps = CommandCapabilityRegistry{std::span<const CommandCapability>(kSecretRefRows)};
+    r.defs["d"] = make_def("d", "secret_scan", "always"); // "always": the approval step would run
+    auto out = run(r.request("d", json{{"params", json{{"secret_ref", kLiteral}}}},
+                             make_caller("root", true)),
+                   r.ports(), r.audit());
+    const auto* ref = as_refusal(out);
+    REQUIRE(ref);
+    CHECK(ref->kind == RefusalKind::kDispatchDenied);
+    REQUIRE(ref->denial);
+    CHECK(ref->denial->reason == DispatchDenialReason::SecretNotConfigured);
+    CHECK(r.calls.empty());     // nothing dispatched
+    CHECK(r.approvals.empty()); // no approval ticket
+    CHECK(r.rows.empty());      // create_execution never called
+    CHECK(r.counter("yuzu_server_dispatch_denied_total", {{"reason", "secret_not_configured"}}) == 1);
+    REQUIRE(r.audits.size() == 1);
+    CHECK(r.audits[0].result == "denied"); // no `requested` row
+    CHECK(ref->message.find("Hunter2") == std::string::npos);
+    CHECK(ref->message.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(ref->remediation.find("Hunter2") == std::string::npos);
+    for (const auto& a : r.audits)
+        CHECK(a.detail.find("Hunter2") == std::string::npos);
+}
+
+TEST_CASE("execute: a well-formed secret reference still creates the row and dispatches",
+          "[instruction_execute]") {
+    Rig r;
+    r.caps = CommandCapabilityRegistry{std::span<const CommandCapability>(kSecretRefRows)};
+    r.defs["d"] = make_def("d", "secret_scan");
+    auto out = run(r.request("d", json{{"params", json{{"secret_ref", "it_ks"}}}},
+                             make_caller("root", true)),
+                   r.ports(), r.audit());
+    REQUIRE(as_dispatched(out));
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0].parameter_values.find("it_ks") != std::string::npos);
 }

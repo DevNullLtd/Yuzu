@@ -1,11 +1,12 @@
 #pragma once
 
-// The Guardian spark-type, assertion-type and pairing tables, split out of guardian_push_builder.hpp
-// so the AGENT test suite can bind them to the agent's own parser without pulling in the server's
-// store and proto headers. This header is deliberately dependency-light (<array>, <string_view>
-// only) and must stay that way: tests/unit/test_guardian_spark_pairs_crosscheck.cpp includes it by
-// relative path from the agent test target. guardian_push_builder.hpp includes it, so every
-// existing user of these names keeps compiling unchanged.
+// The Guardian spark-type, assertion-type and pairing tables, split out of
+// guardian_push_builder.hpp so the AGENT test suite can bind them to the agent's own parser without
+// pulling in the server's store and proto headers. This header is deliberately dependency-light
+// (<array>, <string_view> only) and must stay that way:
+// tests/unit/test_guardian_spark_pairs_crosscheck.cpp includes it by relative path from the agent
+// test target. guardian_push_builder.hpp includes it, so every existing user of these names keeps
+// compiling unchanged.
 
 #include <array>
 #include <string_view>
@@ -22,16 +23,14 @@ namespace yuzu::server::guardian {
 // can no longer drift out of sync silently.
 //
 // What that cross-check does NOT bind (governance Gate 8 re-review,
-// architect + consistency-auditor): guardian_push_builder.hpp's guardian_guard_supported_on_platform
-// if-chain is a set of STRING LITERALS, not a lookup over this array —
-// adding a 4th entry here and to the schema catalog, with no corresponding
-// branch in that function, leaves the cross-check green while the actual
-// platform-support decision silently falls through to the Windows-only
-// default. test_guardian_push_builder.cpp's platform test pins this array's
-// entries against that function's literal branches directly (an
-// unrecognised entry there fails loudly); update BOTH tests, and this
-// function's branch, when adding a spark type — the schema-registry side is
-// guardian_schema_registry.cpp's build_catalog().
+// architect + consistency-auditor): guardian_push_builder.hpp's
+// guardian_guard_supported_on_platform if-chain is a set of STRING LITERALS, not a lookup over this
+// array — adding a 4th entry here and to the schema catalog, with no corresponding branch in that
+// function, leaves the cross-check green while the actual platform-support decision silently falls
+// through to the Windows-only default. test_guardian_push_builder.cpp's platform test pins this
+// array's entries against that function's literal branches directly (an unrecognised entry there
+// fails loudly); update BOTH tests, and this function's branch, when adding a spark type — the
+// schema-registry side is guardian_schema_registry.cpp's build_catalog().
 inline constexpr std::array<std::string_view, 3> kKnownGuardSparkTypes = {
     "registry-change", "file-change", "service-status-change"};
 
@@ -39,10 +38,10 @@ inline constexpr std::array<std::string_view, 3> kKnownGuardSparkTypes = {
 // the schema catalog (guardian_schema_registry.cpp's build_catalog()), the types
 // validate_assertion_params (guardian_rule_spec.cpp) gives params checks to. The empty-rule-set
 // guard (`push_row_has_armable_spec`) counts a row only when its assertion type is one of these
-// AND it fits the row's spark type (`kKnownGuardPairs` below). Authoring rejects an unknown
-// assertion type only inside the `service-` family (guardian_rule_spec.cpp); any other unknown
-// type is left to the agent, which marks it errored, so a typo'd one reaches a push and arms
-// nothing. test_guardian_resilience_schema.cpp's CROSS-CHECK test binds this array to the
+// AND it fits the row's spark type (`kKnownGuardPairs` below). Authoring (`derive_rule_spec`)
+// refuses a spark or assertion type outside these arrays (SG-5), so a typo'd one is a 400 and is
+// never stored; a row stored before that change can still carry one, and arms nothing.
+// test_guardian_resilience_schema.cpp's CROSS-CHECK test binds this array to the
 // catalog's "assertion"-kind entries, and its two `service-<state>` entries to
 // supported_service_states(), so a type added to the catalog without an entry here fails that
 // test. Update this array, the catalog and validate_assertion_params together when adding an
@@ -57,10 +56,11 @@ struct GuardSparkAssertionPair {
     std::string_view assertion_type;
 };
 
-// The spark and assertion types an agent arms TOGETHER. Authoring does not check that an
-// assertion belongs to its spark (the schema catalog records no pairing either), and an agent
-// arms nothing for a mismatched pair, so the empty-rule-set guard (`push_row_has_armable_spec`)
-// requires the row's pair to be in this table (exact, case-sensitive). The table is the
+// The spark and assertion types an agent arms TOGETHER. Authoring (`derive_rule_spec`) refuses a
+// pair outside this table (SG-5; the schema catalog records no pairing), because an agent arms
+// nothing for a mismatched pair; a row stored before that change can still hold one, so the
+// empty-rule-set guard (`push_row_has_armable_spec`) also requires the row's pair to be in this
+// table (exact, case-sensitive). The table is the
 // INTERSECTION of what the agent's two arming backends accept, and today the two agree:
 //   - legacy guards, agents/core/src/guardian_engine.cpp `start_guard_for_rule_locked`:
 //     file-change takes file-exists or file-hash-equals, service-status-change takes
@@ -75,8 +75,8 @@ struct GuardSparkAssertionPair {
 // agent's Spark-bridge parser: it runs every spark type x assertion type through it and requires
 // the agent to accept the pair if and only if it is a row here. That test does NOT
 // reach the legacy engine's strings (`start_guard_for_rule_locked` arms real OS guards and is not
-// run by it), so the legacy side is bound only through that Spark-bridge test and by reading. Adding a
-// spark or assertion type means a row here too.
+// run by it), so the legacy side is bound only through that Spark-bridge test and by reading.
+// Adding a spark or assertion type means a row here too.
 inline constexpr std::array<GuardSparkAssertionPair, 5> kKnownGuardPairs = {{
     {"registry-change", "registry-value-equals"},
     {"file-change", "file-exists"},

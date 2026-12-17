@@ -38,6 +38,7 @@
 
 -export([start_link/0]).
 -export([compute_scheduler_util/2, normal_schedulers/2, sampled_processes/0]).
+-export([sample_upstream_endpoints/0]).  %% for testing
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -138,6 +139,8 @@ handle_info(tick, #state{interval = Interval, prev_sched = PrevSched} = State) -
                         limit => erlang:system_info(port_limit),
                         fd_limit => fd_limit()}, #{}),
 
+    sample_upstream_endpoints(),
+
     Probes = sample_processes(State#state.processes, State#state.probes),
     sample_listeners(listener_entries(State#state.listeners)),
 
@@ -167,6 +170,28 @@ code_change(_OldVsn, State, _Extra) ->
 %%%===================================================================
 %%% Internal
 %%%===================================================================
+
+%% Whether each upstream endpoint has a connection up, and how many are usable
+%% (#5648). The connections are the channel's, whose changes are not events the
+%% upstream process sees, so they are sampled. With the upstream process NOT running
+%% nothing is usable and no endpoint has a connection this gateway can use: that is
+%% reported as 0 (a gauge left at its last value would read 1 while /readyz is 503).
+sample_upstream_endpoints() ->
+    try yuzu_gw_upstream:endpoint_states() of
+        States ->
+            [telemetry:execute([yuzu, gw, upstream, endpoint_connection],
+                               #{up => case Connected of true -> 1; _ -> 0 end},
+                               #{endpoint => Label})
+             || #{endpoint := Label, connected := Connected} <- States],
+            telemetry:execute([yuzu, gw, upstream, usable_endpoints],
+                              #{count => length([U || #{usable := U} <- States, U])}, #{})
+    catch
+        _:_ ->
+            Labels = try yuzu_gw_upstream:endpoint_labels() catch _:_ -> [] end,
+            [telemetry:execute([yuzu, gw, upstream, endpoint_connection], #{up => 0},
+                               #{endpoint => Label}) || Label <- Labels],
+            telemetry:execute([yuzu, gw, upstream, usable_endpoints], #{count => 0}, #{})
+    end.
 
 emit_scheduler_util(PrevSched) ->
     case erlang:statistics(scheduler_wall_time_all) of

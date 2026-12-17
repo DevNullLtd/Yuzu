@@ -26,6 +26,14 @@ option('require_gateway', type: 'boolean', value: false,
                   + 'tests were registered (scripts/ci/assert-gateway-tests.py), because a '
                   + 'non-default option stored in a persistent CI build dir breaks '
                   + 'reconfigures from older branches (#4841).')
+option('macos_session_peer_identity', type: 'string', value: '',
+       description: 'macOS only: the helper the agent daemon accepts as its user-session helper. '
+                  + 'A 10-character Apple Team ID (upper-case letters and digits) accepts only the '
+                  + 'Developer ID signed helper of that team (release builds). The word adhoc '
+                  + 'accepts a helper signed with the identifier com.yuzu.session-helper by any '
+                  + 'means (development and CI builds only; a release build never passes it). '
+                  + 'Empty (the default) refuses every helper, so the interaction actions that '
+                  + 'need the user session answer not_reachable.')
 # Sanitizers, LTO: use Meson built-ins instead of custom options:
 #   -Db_lto=true                       Link-time optimisation
 #   -Db_sanitize=address,undefined     AddressSanitizer + UBSan

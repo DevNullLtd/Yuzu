@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Lexical gate for the full-listing process detail reader (agent core).
+
+The reader looks at EVERY process on the host, so what it may do is pinned in source text:
+  * Windows: one OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION only, on the listed pid, one
+    OpenProcessToken with TOKEN_QUERY on that handle, and three token queries (integrity level,
+    elevation, user), each on that token; what `token` is bound to and which answer the owner SID
+    comes from are pinned; no current-process or thread token, no impersonation, no account lookup,
+    no privilege, no memory, thread, terminate or image-path call, nothing opens a file;
+  * macOS: libproc reads only, each call naming an allow-listed flavour; no task port, no Mach VM,
+    no path call; a descriptor is counted, never described, and the descriptor table's size is never
+    read;
+  * Linux: /proc is walked through enumerate_proc_pids and read through the no-follow, descriptor
+    relative route; no exe, cmdline, environ, maps or mem;
+  * the core TU calls no Nt*/Zw* function and no sysctl, and makes one bounded read, on its own slot,
+    with the caller's deadline;
+  * the public header includes exactly the four headers named here and keeps std::function, default
+    arguments and test seams out;
+  * neither agent core nor the shared headers include a plugin header.
+
+Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
+planted mutant in self_check(), so a check that stops matching fails the gate.
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import cpp_lex_helper as lexh  # noqa: E402
+
+TU = "agents/core/src/process_detail_read.cpp"
+PUBLIC = "agents/core/include/yuzu/agent/process_detail_read.hpp"
+SHARED = ("agents/shared/proc_perf.hpp", "agents/shared/process_detail.hpp",
+          "agents/shared/process_detail_win.hpp")
+
+PROCESS_RIGHT = re.compile(r"\bPROCESS_\w+")
+# One type name rather than a right: GetProcessInformation's information class, which the
+# architecture of an ARM64 host's process needs.
+PROCESS_NAME_ALLOWED = {"PROCESS_QUERY_LIMITED_INFORMATION", "PROCESS_INFORMATION_CLASS"}
+OPEN_PROCESS = re.compile(r"\bOpenProcess\b")
+OPEN_PROCESS_CALL = re.compile(
+    r"\bOpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,\s*pid\s*\)")
+OPEN_TOKEN = re.compile(r"\bOpenProcessToken\b")
+OPEN_TOKEN_CALL = re.compile(
+    r"\bOpenProcessToken\s*\(\s*process\.get\(\)\s*,\s*TOKEN_QUERY\s*,")
+TOKEN_NAME = re.compile(r"\bTOKEN_\w+")
+TOKEN_ALLOWED = {"TOKEN_QUERY", "TOKEN_MANDATORY_LABEL", "TOKEN_ELEVATION", "TOKEN_USER"}
+# The information classes read from a token, each by one call on the listed process's own token.
+TOKEN_CLASS = re.compile(r"\bToken[A-Z]\w*")
+TOKEN_CLASS_ALLOWED = {"TokenIntegrityLevel", "TokenElevation", "TokenIsElevated", "TokenUser"}
+TOKEN_READ = re.compile(r"\bGetTokenInformation\b")
+TOKEN_READ_CALL = re.compile(r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s*(\w+)\s*,")
+TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel", "TokenUser"]
+# What the call shapes above cannot see: what `token` is bound to, and where the owner SID is from.
+TOKEN_BINDING = re.compile(r"\btoken\s*\{\s*opened\s*\?\s*raw_token\s*:\s*nullptr\s*\}")
+OWNER_SID = re.compile(r"\bTOKEN_USER\s*\*\s*>\s*\(\s*token_user\s*\)\s*->\s*User\.Sid\b")
+BANS = re.compile(
+    r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
+    r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
+    r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
+    r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
+    r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|"
+    r"GetCurrent\w*Token|OpenThreadToken|SetThreadToken|Impersonate\w+|"
+    r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
+    r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
+    r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
+# The core TU only: the Windows header names the ntdll listing call by design.
+TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl|sysctlbyname|KERN_PROC\w*)\b")
+MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
+MACH_ALLOWED = {"mach/mach_time.h", "mach/machine.h"}
+PROC_PID = re.compile(r"\bPROC_PID\w*")
+PROC_PID_ALLOWED = {"PROC_PIDTASKALLINFO", "PROC_PIDARCHINFO", "PROC_PIDLISTFDS",
+                    "PROC_PIDLISTFD_SIZE"}
+RUSAGE = re.compile(r"\bRUSAGE_INFO_\w+")
+RUSAGE_ALLOWED = {"RUSAGE_INFO_V2"}
+# Every use of a libproc read is a call whose second argument is an allowed flavour, so a number, a
+# variable or a bare reference to the function is a finding.
+LIBPROC_NAME = re.compile(r"\b(proc_pidinfo|proc_pid_rusage)\b")
+PID_ARGUMENT = r"(?:static_cast\s*<\s*int\s*>\s*\(\s*\w+\s*\)|\w+)"
+LIBPROC_CALL = {
+    "proc_pidinfo": re.compile(
+        rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*"
+        r"(?:PROC_PIDTASKALLINFO|PROC_PIDARCHINFO|PROC_PIDLISTFDS)\s*,"),
+    "proc_pid_rusage": re.compile(
+        rf"proc_pid_rusage\s*\(\s*{PID_ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
+}
+LINUX_BANS = re.compile(r"\b(ifstream|fopen|readlink)\b")
+# A literal that is one of these /proc entries, or a path that ends in one.
+LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem)"')
+OWN_WALK = re.compile(r"\b(readdir|fdopendir|closedir)\b")
+INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
+HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
+DEFAULT_ARGUMENT = re.compile(r"\bread_process_details\s*\([^;{]*=")
+NEEDED = ("OpenProcess", "proc_pidinfo", "proc_listallpids", "run_bounded_read")
+PUBLIC_INCLUDES = {"chrono", "process_detail.hpp", "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
+BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
+BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
+                               r"g_process_detail_slot\s*,\s*deadline\s*,")
+SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*=")
+
+
+def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
+    """One message per violation. The arguments are source texts; comments are not matched."""
+    out = []
+    sources = {TU: tu, PUBLIC: public, **shared}
+    for name, src in sources.items():
+        code = lexh.lex(src)
+        ident = lexh.lex(src, keep_strings=False)
+        for m in BANS.finditer(ident):
+            out.append(f"{name}: names {m.group(1)}")
+        for m in MACH_INCLUDE.finditer(code):
+            if m.group(1) not in MACH_ALLOWED:
+                out.append(f"{name}: includes <{m.group(1)}>")
+        for m in PROC_PID.finditer(ident):
+            if m.group(0) not in PROC_PID_ALLOWED:
+                out.append(f"{name}: libproc flavour {m.group(0)} is not on the allow-list")
+        for m in RUSAGE.finditer(ident):
+            if m.group(0) not in RUSAGE_ALLOWED:
+                out.append(f"{name}: rusage flavour {m.group(0)} is not on the allow-list")
+        for m in LIBPROC_NAME.finditer(ident):
+            if not LIBPROC_CALL[m.group(1)].match(ident, m.start()):
+                out.append(f"{name}: {m.group(1)} is not called with an allowed flavour")
+        for m in LINUX_BANS.finditer(ident):
+            out.append(f"{name}: names {m.group(1)} (/proc is read descriptor-relative only)")
+        for m in LINUX_LITERALS.finditer(code):
+            out.append(f'{name}: names the /proc entry "{m.group(1)}"')
+        for m in PROCESS_RIGHT.finditer(ident):
+            if m.group(0) not in PROCESS_NAME_ALLOWED:
+                out.append(f"{name}: names the process right {m.group(0)}")
+        for m in TOKEN_NAME.finditer(ident):
+            if m.group(0) not in TOKEN_ALLOWED:
+                out.append(f"{name}: names the token right {m.group(0)}")
+        for m in TOKEN_CLASS.finditer(ident):
+            if m.group(0) not in TOKEN_CLASS_ALLOWED:
+                out.append(f"{name}: names the token class {m.group(0)}")
+        reads = len(TOKEN_CLASSES_READ) if name == TU else 0
+        if len(TOKEN_READ.findall(ident)) != reads:
+            out.append(f"{name}: GetTokenInformation must appear exactly {reads} time(s)")
+        elif reads and sorted(TOKEN_READ_CALL.findall(ident)) != TOKEN_CLASSES_READ:
+            out.append(f"{name}: GetTokenInformation does not read each class once from token.get()")
+        for m in INCLUDE.finditer(code):
+            path = m.group(1)
+            if "plugins/" in path or path.rsplit("/", 1)[-1].startswith("echo_"):
+                out.append(f"{name}: includes a plugin header ({path})")
+        want = 1 if name == TU else 0
+        for what, any_use, good_call in (("OpenProcess", OPEN_PROCESS, OPEN_PROCESS_CALL),
+                                         ("OpenProcessToken", OPEN_TOKEN, OPEN_TOKEN_CALL)):
+            if len(any_use.findall(ident)) != want:
+                out.append(f"{name}: {what} must appear exactly {want} time(s)")
+            elif want and not good_call.search(ident):
+                out.append(
+                    f"{name}: {what} is not called with the limited right on the listed process")
+
+    ident = lexh.lex(tu, keep_strings=False)
+    if not re.search(r"\b(read_file_no_follow_at|bind_proc_dir)\b", ident):
+        out.append(f"{TU}: reads /proc without the no-follow descriptor-relative route")
+    if not re.search(r"\benumerate_proc_pids\b", ident):
+        out.append(f"{TU}: does not walk /proc through enumerate_proc_pids")
+    for m in OWN_WALK.finditer(ident):
+        out.append(f"{TU}: walks a directory itself ({m.group(1)})")
+    for m in TU_BANS.finditer(ident):
+        out.append(f"{TU}: names {m.group(1)}")
+    if not TOKEN_BINDING.search(ident):
+        out.append(f"{TU}: `token` is not bound to the opened token handle")
+    if not OWNER_SID.search(ident):
+        out.append(f"{TU}: the owner SID is not read from the TokenUser answer")
+    if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
+        out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if len(SLOT_DEFINITION.findall(ident)) != 1:
+        out.append(f"{TU}: g_process_detail_slot is not defined exactly once")
+    for needed in NEEDED:
+        if not re.search(rf"\b{needed}\b", ident):
+            out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
+
+    included = set(INCLUDE.findall(lexh.lex(public)))
+    if included != PUBLIC_INCLUDES:
+        out.append(f"{PUBLIC}: includes {sorted(included)}, not exactly {sorted(PUBLIC_INCLUDES)}")
+    for m in HEADER_BANS.finditer(lexh.lex(public, keep_strings=False)):
+        out.append(f"{PUBLIC}: names {m.group(1)}")
+    if DEFAULT_ARGUMENT.search(lexh.lex(public, keep_strings=False)):
+        out.append(f"{PUBLIC}: read_process_details has a default argument")
+    return out
+
+
+def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
+    """Every planted mutant must be flagged by the check it is planted for."""
+    win = SHARED[2]
+    detail = SHARED[1]
+
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str):
+        def apply(src: str) -> str:
+            if old not in src:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src.replace(old, new)
+        return apply
+
+    tu_mutants = [
+        ("a second open", add("OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);"),
+         "OpenProcess must appear exactly 1"),
+        ("a wider open", swap("PROCESS_QUERY_LIMITED_INFORMATION", "PROCESS_ALL_ACCESS"),
+         "process right PROCESS_ALL_ACCESS"),
+        ("a wider right named beside the class", add("DWORD r = PROCESS_QUERY_INFORMATION;"),
+         "process right PROCESS_QUERY_INFORMATION"),
+        ("a combined open right",
+         swap("PROCESS_QUERY_LIMITED_INFORMATION, FALSE",
+              "PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE"),
+         "OpenProcess is not called with the limited right"),
+        ("a second token open", add("OpenProcessToken(h, TOKEN_QUERY, &t);"),
+         "OpenProcessToken must appear exactly 1"),
+        ("a wider token right", swap("TOKEN_QUERY", "TOKEN_DUPLICATE"),
+         "token right TOKEN_DUPLICATE"),
+        ("an extra ptrace flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"),
+         "PROC_PIDVNODEPATHINFO"),
+        ("a descriptor flavour", add("int f = PROC_PIDFDVNODEINFO;"), "PROC_PIDFDVNODEINFO"),
+        ("another rusage flavour", swap("RUSAGE_INFO_V2", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
+        ("a /mem literal", add('open("/proc/1/mem", 0);'), 'entry "mem"'),
+        ("a /proc path to environ", add('open("/proc/1/environ", 0);'), 'entry "environ"'),
+        ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
+        ("a path readlink", add("readlink(p, b, n);"), "names readlink"),
+        ("the cmdline entry", add('read(fd, "cmdline");'), 'entry "cmdline"'),
+        ("an own walk", add("while (readdir(d)) {}"), "walks a directory itself (readdir)"),
+        ("a plugin include", add('#include "../../plugins/echo/src/echo_proc_perf.hpp"'),
+         "plugin header"),
+        ("no pid walk", swap("enumerate_proc_pids", "list_pids"), "enumerate_proc_pids"),
+        ("no descriptor-relative route", swap("bind_proc_dir", "bind_path"), "no-follow"),
+        ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
+        ("a numeric libproc flavour", add("proc_pidinfo(1, 9, 0, 0, 0);"), "allowed flavour"),
+        ("a variable libproc flavour", add("proc_pidinfo(1, flavour, 0, 0, 0);"),
+         "allowed flavour"),
+        ("a bare libproc reference", add("auto* fn = &proc_pidinfo;"), "allowed flavour"),
+        ("a numeric rusage flavour", add("proc_pid_rusage(1, 2, &info);"), "allowed flavour"),
+        ("a token right joined by a number",
+         swap("TOKEN_QUERY, &raw_token", "TOKEN_QUERY | 0x0002, &raw_token"),
+         "OpenProcessToken is not called with the limited right"),
+        ("a fourth token query",
+         add("GetTokenInformation(token.get(), TokenElevation, &e, sizeof e, &size);"),
+         "GetTokenInformation must appear exactly 3"),
+        ("the token owner in place of its user",
+         swap("token.get(), TokenUser", "token.get(), TokenOwner"), "token class TokenOwner"),
+        ("another token class", swap("TokenElevation, &elevation", "TokenGroups, &elevation"),
+         "token class TokenGroups"),
+        ("a variable token class",
+         swap("token.get(), TokenElevation", "token.get(), wanted"), "each class once"),
+        ("one class queried twice",
+         swap("token.get(), TokenElevation", "token.get(), TokenIntegrityLevel"),
+         "each class once"),
+        ("a query of this process's token",
+         swap("token.get(), TokenElevation", "GetCurrentProcessToken(), TokenElevation"),
+         "each class once"),
+        ("a token open on this process",
+         swap("OpenProcessToken(process.get()", "OpenProcessToken(GetCurrentProcess()"),
+         "OpenProcessToken is not called with the limited right"),
+        ("the token bound to this process's token",
+         swap("opened ? raw_token : nullptr", "GetCurrentProcessToken()"), "`token` is not bound"),
+        ("the token bound to the thread's effective token",
+         swap("opened ? raw_token : nullptr", "GetCurrentThreadEffectiveToken()"),
+         "names GetCurrentThreadEffectiveToken"),
+        ("the raw handle set to this process's token",
+         swap("HANDLE raw_token = nullptr;", "HANDLE raw_token = GetCurrentProcessToken();"),
+         "names GetCurrentProcessToken"),
+        ("another pid opened", swap("FALSE, pid)", "FALSE, self_pid)"),
+         "OpenProcess is not called with the limited right"),
+        ("the owner SID taken from the label",
+         swap("TOKEN_USER*>(token_user)->User.Sid",
+              "TOKEN_MANDATORY_LABEL*>(label)->Label.Sid"), "owner SID is not read"),
+        ("a constant deadline",
+         swap("g_process_detail_slot, deadline,",
+              "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),
+        ("another slot",
+         swap("g_process_detail_slot, deadline,", "g_other_slot, deadline,"), "one bounded read"),
+        ("a second slot definition",
+         add("SingleFlightSlot& g_process_detail_slot = other;"), "defined exactly once"),
+    ]
+    tu_mutants += [(f"core TU names {n}", add(f"{n}(x);"), f"names {n}") for n in (
+        "NtReadVirtualMemory", "ZwReadVirtualMemory", "sysctl", "sysctlbyname", "KERN_PROCARGS2")]
+    tu_mutants += [(f"banned {n}", add(f"{n}(x);"), f"names {n}") for n in (
+        "AdjustTokenPrivileges", "LookupPrivilegeValueW", "SeDebugPrivilege", "SE_DEBUG_NAME",
+        "DuplicateHandle", "ReadProcessMemory", "VirtualQueryEx", "OpenThread",
+        "CreateRemoteThreadEx", "TerminateProcess", "QueryFullProcessImageNameW",
+        "GetProcessImageFileNameW", "GetModuleFileNameExW", "CreateFileW",
+        "K32EnumProcesses", "EnumProcessModules", "EnumProcesses", "task_for_pid", "task_read_for_pid",
+        "task_inspect_for_pid", "task_name_for_pid", "processor_set_tasks", "task_threads",
+        "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
+        "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles", "LookupAccountSidW",
+        "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
+        "SetThreadToken", "ImpersonateLoggedOnUser")]
+
+    errs = []
+    got = findings(tu, public, shared)
+    if got:
+        errs.append(f"self-check: the real sources are not clean: {got}")
+    for name, mutate, expected in tu_mutants:
+        if not any(expected in f for f in findings(mutate(tu), public, shared)):
+            errs.append(f"self-check: did not flag the mutant: {name}")
+    for name, mutate, expected in (
+            ("driver include", add("#include <yuzu/agent/bounded_single_flight.hpp>"),
+             "not exactly"),
+            ("another read header", add("#include <yuzu/agent/proc_snapshot_read.hpp>"),
+             "not exactly"),
+            ("std::function", add("std::function<void()> hook;"), "std::function"),
+            ("default argument",
+             swap("(std::chrono::milliseconds deadline);",
+                  "(std::chrono::milliseconds deadline = kProcessDetailDeadline);"),
+             "default argument"),
+            ("test seam", add("void read_process_details_for_test();"), "_for_test")):
+        if not any(expected in f for f in findings(tu, mutate(public), shared)):
+            errs.append(f"self-check: did not flag the header mutant: {name}")
+    for name, path, mutate, expected in (
+            ("table size in a header", detail, add("int n = info.pbi_nfiles;"), "pbi_nfiles"),
+            ("plugin include in a header", detail, add('#include "echo_proc_perf.hpp"'),
+             "plugin header"),
+            ("open in a header", win, add("OpenProcess(0, FALSE, pid);"),
+             "OpenProcess must appear exactly 0"),
+            ("token query in a header", win,
+             add("GetTokenInformation(t, TokenElevation, &e, sizeof e, &n);"),
+             "GetTokenInformation must appear exactly 0")):
+        mutated = dict(shared, **{path: mutate(shared[path])})
+        if not any(expected in f for f in findings(tu, public, mutated)):
+            errs.append(f"self-check: did not flag the shared mutant: {name}")
+    return errs
+
+
+def main() -> int:
+    missing = [p for p in (TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    if missing:
+        print(f"FAIL: not found, the gate would pass vacuously: {missing}")
+        return 1
+
+    def read(path: str) -> str:
+        return (ROOT / path).read_text(encoding="utf-8", errors="replace")
+
+    tu, public = read(TU), read(PUBLIC)
+    shared = {p: read(p) for p in SHARED}
+    errs = findings(tu, public, shared) or self_check(tu, public, shared)
+    for e in errs:
+        print("FAIL:", e)
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

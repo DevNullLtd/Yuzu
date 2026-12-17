@@ -1,38 +1,35 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-10-03 · euid 0 · leg-hash 440c7ee170cd
+captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 7b82b6fe771d
 == action=adapters
-adapter|tunl0|-|0|down
-adapter|gre0|-|0|down
-adapter|gretap0|00:00:00:00:00:00|0|down
-adapter|erspan0|00:00:00:00:00:00|0|down
-adapter|ip_vti0|-|0|down
-adapter|ip6_vti0|-|0|down
-adapter|sit0|-|0|down
-adapter|ip6tnl0|-|0|down
-adapter|ip6gre0|-|0|down
-adapter|eth0|00:00:5e:00:53:01|10000|up
-[result_status] UNDECLARED / UNKNOWN /
+adapter|eth0|00:00:5e:00:53:01|0|up
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=ip_addresses
-ip|eth0|172.17.0.3|16|172.17.0.1
-[result_status] UNDECLARED / UNKNOWN /
+ip|eth0|192.0.2.10|30|192.0.2.1
+ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.1
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=dns_servers
-dns|system|192.168.65.7|IPv4
-[result_status] UNDECLARED / UNKNOWN /
+dns|system|192.0.2.53|IPv4
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=proxy
 proxy_type|none
-[result_status] UNDECLARED / UNKNOWN /
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=dns_cache
 dns_cache|not_available|no systemd-resolved
 [result_status] UNAVAILABLE / PARTIAL / network_config:no_resolver_cache_tool
 
 == action=arp
-[result_status] UNDECLARED / UNKNOWN /
+[result_status] UNDECLARED / UNKNOWN / 
 
 == action=routes
-route|ipv4|0.0.0.0|0|172.17.0.1|eth0|0|main|unicast|boot
-route|ipv4|172.17.0.0|16|-|eth0|0|main|unicast|kernel
-[result_status] OK / FULL /
+route|ipv4|0.0.0.0|0|192.0.2.1|eth0|0|main|unicast|boot
+route|ipv4|192.0.2.0|30|-|eth0|0|main|unicast|kernel
+route|ipv6|fe80::|64|-|eth0|256|main|unicast|kernel
+[result_status] OK / FULL / 
+
+== action=mapped_drives
+drive|unsupported|mapped drives are read on Windows only
+[result_status] UNDECLARED / UNKNOWN / 
 

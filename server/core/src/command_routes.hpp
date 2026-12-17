@@ -98,6 +98,10 @@ struct Deps {
     /// #5294: same signature/shape as the plugin-absence sibling, for ids
     /// withheld by a per-OS kill switch.
     AuditUnknownPluginFn audit_kill_switched_os_dispatch_fn;
+    /// ADR-3011 D4: same signature/shape, for targets the send path refused a delivered secret to
+    /// (`ClassifiedCommand::secret_refusals`): ONE aggregate `command.dispatch_withheld` row,
+    /// reason `secret_route_refused`. Called only when the tally is non-zero.
+    AuditUnknownPluginFn audit_secret_route_refused_fn;
     /// #5294: (principal, principal_role, command_id, plugin) -- the one
     /// aggregate audit row for a dispatch refused because presence was
     /// unreadable while a per-OS switch is OFF.

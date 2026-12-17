@@ -6,7 +6,9 @@
 /// and plugin scope"). Honesty: a degraded read renders a banner, never an empty
 /// table (ADR-0016 §7).
 
+#include "device_ci_kinds.hpp" // kDeviceCiSections (the section tables' column order)
 #include "device_data_render.hpp"
+#include "device_routes.hpp" // device_column_label (one header per column across the dashboard tables)
 #include "hardware_routes.hpp"
 #include "offline_endpoint_types.hpp" // kOfflineRosterRowCap (the partial-list notice)
 
@@ -17,7 +19,12 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <expected>
+#include <optional>
+#include <ranges>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -183,8 +190,11 @@ std::string hw_style() {
   .ci-sec h4{padding:12px 16px;border-bottom:1px solid var(--line);color:var(--ink);font-size:14px;font-weight:600}
   .ci-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(400px,100%),1fr));margin-bottom:-1px}
   .ci-grid>div,.ci-row{display:flex;justify-content:space-between;gap:16px;padding:9px 16px;border-bottom:1px solid var(--line);color:var(--ink);font-size:13.5px;text-align:right}
+  .ci-grid>div{overflow-wrap:anywhere}
   .ci-sec>.ci-row{border-bottom:0}
   .ci-lab{flex:none;color:var(--mut);text-align:left}
+  .ci-sec h4 .hw-pill{margin-left:8px;vertical-align:middle}
+  .ci-note{padding:9px 16px;color:var(--mut);font-size:13px}
   .hw-tools{padding:10px 16px;border-bottom:1px solid var(--line)}
   .hw-panel>form.hw-hdr{margin:0;padding:12px 16px;border-bottom:1px solid var(--line)}
   .hw-selbar{display:none;position:sticky;top:0;z-index:2;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line2);background:var(--raise)}
@@ -605,9 +615,262 @@ std::string render_hardware_roster_unreadable(const std::string& agent_id) {
            "' cannot be looked up &mdash; this is not \"not found\". Retry shortly.</div></div>";
 }
 
+// ── Record page: Identity group rows and one table per stored section ──────────────────────────
+// Everything below renders `hardware_ci_scalars_json` / `served_ci_sections`, the same model
+// REST serves, so the page and the API agree on every status, reason, source and cell. A
+// JSON null is the grey dash; any string is escaped verbatim (a reported `unknown` is a value).
+namespace {
+
+std::string json_cell(const nlohmann::json& v) {
+    if (v.is_null())
+        return "<span class=\"inv-grey\">&mdash;</span>";
+    return esc(v.is_string() ? v.get<std::string>() : v.dump());
+}
+
+const std::string* json_str(const nlohmann::json& j, const char* key) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get_ptr<const std::string*>() : nullptr;
+}
+
+bool is_blank(std::string_view s) { return s.find_first_not_of(" \t\r\n") == std::string_view::npos; }
+
+// A `;` joined reason, one token per element (the agent, the ingest path and the model join with
+// `;`). Plugin status-row tokens are comma-joined, so a comma-joined group stays one token here.
+std::vector<std::string> reason_tokens(const std::string& reason) {
+    std::vector<std::string> out;
+    for (const auto part : std::views::split(std::string_view(reason), ';')) {
+        std::string_view t(part.begin(), part.end());
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.remove_prefix(1);
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.remove_suffix(1);
+        if (!t.empty())
+            out.emplace_back(t);
+    }
+    return out;
+}
+
+// What the page knows of one served section when it words a reason token.
+struct SectionFacts {
+    SectionFault fault{SectionFault::None};
+    const DeviceCiSectionDef* def{nullptr}; // the registry entry (null for a kind the registry lacks)
+    std::string_view status;                // the served status
+    std::size_t rows{0};                    // the rows served
+};
+
+// One reason token in words (HTML). A token this page does not know is shown verbatim. The reason
+// is stored text an agent can write, so a server token is worded only where this section's own
+// verdict backs it: an integrity token when it is the token of the section's typed fault, and
+// `server_cap:<n>` when the section has the shape a real ingest cap leaves. On any other section the
+// token reads as the unrecognised text it is.
+std::string reason_word(const std::string& t, const SectionFacts& f) {
+    if (t == section_fault_token(f.fault)) {
+        switch (f.fault) {
+        case SectionFault::RowCount:
+            return "The stored rows do not match the row count recorded when the section was written";
+        case SectionFault::Content:
+            return "The stored rows do not match the content digest recorded when the section was written";
+        case SectionFault::Unverifiable:
+            return "The server could not compute the digest needed to verify the stored rows";
+        case SectionFault::None:
+            break;
+        }
+    }
+    if (t == "agent:plugin_not_loaded")
+        return "The hardware plugin is not loaded on the agent";
+    if (t == "agent:action_absent")
+        return "The agent does not provide this collection action";
+    if (t == "agent:truncated")
+        return "The collector's output exceeded the agent's capture limit, so the agent read none of it";
+    if (t == "agent:mount_points_redacted")
+        return "Mount points under protected locations are redacted by the agent";
+    constexpr std::string_view kPlanned = ":planned";
+    if (t.ends_with(kPlanned)) {
+        const std::string os = t.substr(0, t.size() - kPlanned.size());
+        if (os == "windows" || os == "linux" || os == "macos")
+            return "Collection on " + os_label(os) + " is planned and not implemented in this build";
+    }
+    constexpr std::string_view kRc = "agent:rc=";
+    if (t.starts_with(kRc) && is_numeric_dec(t.substr(kRc.size())))
+        return "The agent's collector exited with code " + t.substr(kRc.size());
+    // `agent_cap:<kept>/<total>` (sync_source_device_ci.hpp): the agent's own row limit.
+    constexpr std::string_view kAgentCap = "agent_cap:";
+    if (t.starts_with(kAgentCap)) {
+        const std::string counts = t.substr(kAgentCap.size());
+        const auto slash = counts.find('/');
+        if (slash != std::string::npos && is_numeric_dec(counts.substr(0, slash)) &&
+            is_numeric_dec(counts.substr(slash + 1)))
+            return "The agent kept the first " + counts.substr(0, slash) + " of " + counts.substr(slash + 1) +
+                   " rows";
+    }
+    // An ingest cap keeps exactly `row_cap` rows of a table-backed kind and serves it `constrained`.
+    // The residual is stated: an agent that sends exactly `row_cap` rows and this token gets the
+    // wording, the outcome it can cause for real by sending one row more.
+    if (t.starts_with(kSectionServerCapPrefix) && f.def && f.def->table && f.status == "constrained") {
+        const std::string cap = std::to_string(f.def->row_cap);
+        if (t.substr(kSectionServerCapPrefix.size()) == cap && f.rows == static_cast<std::size_t>(f.def->row_cap))
+            return "The server stored at most " + cap + " rows";
+    }
+    return "<code>" + esc(t) + "</code>";
+}
+
+// What one served section shows: a status pill, an optional note, and whether its rows are shown.
+struct SectionView {
+    std::string pill;
+    std::string note;
+    bool rows{false}; // status ok or constrained and the model did not withhold the rows
+};
+
+// `e` is one served entry and `fault` its typed verdict (`served_ci_sections`): whether the rows are
+// withheld, and whether the digest could not be checked, is the fault, never the reason text.
+SectionView section_view(const nlohmann::json& e, SectionFault fault) {
+    const std::string* status = json_str(e, "status");
+    const std::string* reason = json_str(e, "reason");
+    const bool withheld = section_rows_withheld(fault);
+    const bool unverified = fault == SectionFault::Unverifiable;
+    const std::string* kind = json_str(e, "kind");
+    const auto reg = kind ? device_ci_section_index(*kind) : std::nullopt;
+    const SectionFacts facts{fault, reg ? &kDeviceCiSections[*reg] : nullptr,
+                             status ? std::string_view(*status) : std::string_view{}, e.at("rows").size()};
+    std::string words;
+    if (reason)
+        for (const std::string& t : reason_tokens(*reason))
+            words += (words.empty() ? "" : "; ") + reason_word(t, facts);
+    const auto pill = [](const char* cls, const char* text) {
+        return std::string("<span class=\"hw-pill ") + cls + "\">" + text + "</span>";
+    };
+    SectionView v;
+    std::string lead;
+    if (!status || is_blank(*status)) {
+        v.pill = pill("", "Status not reported");
+    } else if (*status == "ok" || *status == "constrained") {
+        if (withheld) {
+            v.pill = pill("bad", "Rows withheld");
+        } else {
+            v.pill = *status == "ok" ? pill("ok", "OK") : pill("warn", "Constrained");
+            v.rows = true;
+            if (unverified)
+                lead = "Integrity not verified";
+        }
+    } else if (*status == "unavailable") {
+        v.pill = pill("warn", "Unavailable");
+    } else if (*status == "permission_denied") {
+        v.pill = pill("bad", "Permission denied");
+    } else {
+        v.pill = pill("bad", "Unrecognised status");
+        lead = "<code>" + esc(*status) + "</code>";
+    }
+    v.note = lead;
+    if (!words.empty())
+        v.note += (lead.empty() ? "" : ". ") + words;
+    return v;
+}
+
+// The index of `kind` in the served sections (its entry and its fault share the index).
+std::optional<std::size_t> find_section(const ServedCiSections& served, std::string_view kind) {
+    for (std::size_t i = 0; i < served.json.size(); ++i) {
+        const std::string* k = json_str(served.json[i], "kind");
+        if (k && *k == kind)
+            return i;
+    }
+    return std::nullopt;
+}
+
+std::string_view section_heading(std::string_view kind) {
+    if (kind == "cpu") return "Processors";
+    if (kind == "dimm") return "Memory";
+    if (kind == "disk") return "Disks";
+    if (kind == "swap") return "Swap";
+    if (kind == "volume") return "Volumes";
+    if (kind == "partition") return "Partitions";
+    if (kind == "topology") return "Storage topology";
+    if (kind == "fc_hba") return "Fibre Channel adapters";
+    if (kind == "iscsi") return "iSCSI sessions";
+    return kind;
+}
+
+// The Identity grid: the v2 identity scalars, then one row per status-only group (chassis,
+// baseboard, machine id) with its status, its source and its reason in words.
+std::string render_identity_grid(const nlohmann::json& scalars, const ServedCiSections& served) {
+    const auto field = [&](const char* label, const char* key) {
+        return std::string("<div><span class=\"ci-lab\">") + label + "</span>" + json_cell(scalars.at(key)) +
+               "</div>";
+    };
+    std::string h = "<div class=\"ci-sec\"><h4>Identity</h4><div class=\"ci-grid\">";
+    h += field("Chassis type", "chassis_type");
+    h += field("Chassis serial", "chassis_serial");
+    h += field("Asset tag", "chassis_asset_tag");
+    h += field("Board vendor", "board_vendor");
+    h += field("Board product", "board_product");
+    h += field("Board serial", "board_serial");
+    h += field("Machine ID hash", "machine_id_hash");
+    h += field("Machine ID algorithm", "machine_id_algorithm");
+    h += "</div>";
+    static constexpr std::pair<std::string_view, const char*> kGroups[] = {
+        {"chassis", "Chassis"}, {"baseboard", "Baseboard"}, {"machine_id", "Machine ID"}};
+    for (const auto& [kind, label] : kGroups) {
+        const auto at = find_section(served, kind);
+        if (!at)
+            continue;
+        const nlohmann::json& e = served.json[*at];
+        const SectionView v = section_view(e, served.faults[*at]);
+        h += std::string("<div class=\"ci-row\" data-hw-section=\"") + std::string(kind) +
+             "\"><span class=\"ci-lab\">" + label + "</span><span>" + v.pill + " source " +
+             json_cell(e.at("source")) + (v.note.empty() ? "" : ". " + v.note) + "</span></div>";
+    }
+    h += "</div>";
+    return h;
+}
+
+// One table per stored kind in registry order, then the SAN gap line. `ci_sections` is the
+// detail's three-state field: not read renders nothing, a failed read one banner.
+std::string render_sections_block(const std::optional<std::expected<std::vector<DeviceCiSection>, CiReadError>>& read,
+                                  const ServedCiSections& served) {
+    if (!read)
+        return "";
+    if (!*read)
+        return "<div class=\"gp-banner hw-degrade\"><b>Stored sections could not be read.</b> The section "
+               "tables are not shown; this is not &quot;no rows&quot;. Retry shortly.</div>";
+    std::string h;
+    if (served.json.empty())
+        h += "<div class=\"ci-note\">No stored sections for this device.</div>";
+    for (const auto& def : kDeviceCiSections) {
+        const auto at = def.table ? find_section(served, def.section) : std::nullopt;
+        if (!at)
+            continue;
+        const nlohmann::json& e = served.json[*at];
+        const SectionView v = section_view(e, served.faults[*at]);
+        h += std::string("<div class=\"ci-sec\" data-hw-section=\"") + def.section + "\"><h4>" +
+             esc(std::string(section_heading(def.section))) + v.pill + "</h4>";
+        if (!v.note.empty())
+            h += "<div class=\"ci-note\">" + v.note + "</div>";
+        if (v.rows && e.at("rows").empty()) {
+            h += "<div class=\"ci-note\">No rows reported</div>";
+        } else if (v.rows) {
+            const auto cols = ci_columns(def);
+            h += "<div class=\"hw-scroll\"><table class=\"hw-tbl\"><thead><tr>";
+            for (const auto col : cols)
+                h += "<th>" + esc(device_column_label(std::string(col))) + "</th>";
+            h += "</tr></thead><tbody>";
+            for (const auto& row : e.at("rows")) {
+                h += "<tr>";
+                for (const auto col : cols) {
+                    const auto cell = row.find(std::string(col));
+                    h += "<td>" + (cell == row.end() ? json_cell(nullptr) : json_cell(*cell)) + "</td>";
+                }
+                h += "</tr>";
+            }
+            h += "</tbody></table></div>";
+        }
+        h += "</div>";
+    }
+    h += "<div class=\"ci-sec\"><div class=\"ci-note\">SAN: not part of the device record in this build</div></div>";
+    return h;
+}
+
+} // namespace
+
 std::string render_hardware_lens_body(const std::string& agent_id, const HardwareCiDetail& detail,
                                       const std::string& lens, std::int64_t now_secs,
-                                      const HwCiAffordances& aff) {
+                                      const HwCiAffordances& aff, DigestFn digest) {
     const bool online = detail.identity && detail.identity->online;
     std::string h;
     if (lens == "software") {
@@ -717,6 +980,12 @@ std::string render_hardware_lens_body(const std::string& agent_id, const Hardwar
             h += field("BIOS version", r.bios_version);
             h += field("BIOS date", r.bios_date);
             h += "</div></div>";
+
+            const ServedCiSections served = detail.ci_sections && *detail.ci_sections
+                                                ? served_ci_sections(r, **detail.ci_sections, digest)
+                                                : ServedCiSections{};
+            h += render_identity_grid(hardware_ci_scalars_json(r), served);
+            h += render_sections_block(detail.ci_sections, served);
 
             h += "<div class=\"ci-sec\"><h4>Network</h4><div class=\"ci-grid\">";
             h += field("Primary MAC", r.primary_mac);

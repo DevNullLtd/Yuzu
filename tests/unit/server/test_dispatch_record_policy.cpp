@@ -320,3 +320,64 @@ TEST_CASE("dispatch record: no tracker wired trips the latch and counts every wr
     CHECK(f.degrades() == 5.0);
     f.svc.set_execution_tracker(f.tracker.get()); // restored for the destructor's contract
 }
+
+// #9163: an owner-conflict refusal (the id is already recorded for a DIFFERENT non-empty owner) is
+// not a store outage. It must not trip the fan-out latch, must not count as a write degrade (the
+// "check PostgreSQL health" signal), and must leave the next target's record to be written. It is
+// still an unrecorded dispatch for the new execution (the outbox horizon counts it) and the stored
+// record is left exactly as it was.
+TEST_CASE("dispatch record: an owner-conflict refusal neither trips the latch nor counts as a degrade (#9163)",
+          "[pg][server][dispatch_record][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, dispatch_record_tpl);
+    Fixture f(db.dsn());
+    const std::string shared_id = Fixture::id_of("conflict", 0);
+    const std::string other_id = Fixture::id_of("conflict", 1);
+
+    // The first writer owns the id.
+    f.svc.record_command_dispatch(shared_id, kPlugin, "sql", "exec-first", nullptr, "alice");
+    REQUIRE(f.recorded(shared_id));
+    CHECK(f.degrades() == 0.0);
+    const auto before = f.tracker->current_dispatch_position();
+    REQUIRE(before.has_value());
+
+    // A latched loop whose first write is refused by the conflict guard, then a healthy target.
+    {
+        DispatchRecordLatch latch{"conflict loop"};
+        f.svc.record_command_dispatch(shared_id, kPlugin, "sql", "exec-second", &latch, "bob");
+        CHECK_FALSE(latch.tripped());
+        CHECK(latch.skipped() == 0);
+        f.svc.record_command_dispatch(other_id, kPlugin, "sql", "exec-other", &latch, "bob");
+        CHECK_FALSE(latch.tripped());
+        CHECK(latch.skipped() == 0);
+    }
+
+    // Not a store degrade: the write-degrade counter did not move, and the second target's record
+    // was written (the latch did not skip it).
+    CHECK(f.degrades() == 0.0);
+    const auto other = f.tracker->lookup_command_record(other_id);
+    REQUIRE(other.has_value());
+    CHECK(other->owner_key == "bob");
+    CHECK(other->execution_id == "exec-other");
+
+    // The refused write changed nothing: the first writer's owner and execution id stand.
+    const auto kept = f.tracker->lookup_command_record(shared_id);
+    REQUIRE(kept.has_value());
+    CHECK(kept->owner_key == "alice");
+    CHECK(kept->execution_id == "exec-first");
+
+    // It is still an unrecorded dispatch for the new execution; the healthy write moved the shared
+    // sequence once, and the refused one is counted in the unrecorded term only.
+    const auto after = f.tracker->current_dispatch_position();
+    REQUIRE(after.has_value());
+    CHECK(after->unrecorded - before->unrecorded == 1);
+
+    // A genuine outage afterwards still counts and still trips the latch (the guard is narrow).
+    {
+        auto held = f.exhaust();
+        DispatchRecordLatch latch{"outage loop"};
+        f.svc.record_command_dispatch(Fixture::id_of("conflict", 2), kPlugin, "sql", "e3", &latch,
+                                      "bob");
+        CHECK(latch.tripped());
+    }
+    CHECK(f.degrades() == 1.0);
+}

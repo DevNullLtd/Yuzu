@@ -27,14 +27,16 @@
 // count it against them. Its replacement `yuzu.started_at` is static and not modelled.
 //
 // Per-beat movers. Some STATE keys are counters or gauges that move on nearly every beat: the
-// raw DEX sequence counter `yuzu.dex_observed`, and members of the Guardian journal family
+// raw DEX sequence counter `yuzu.dex_observed`, the clock-offset pair `yuzu.clock_offset_ms` and
+// `yuzu.clock_uncert_ms` (a windowed estimate that moves by a few milliseconds a beat; ADR-0076
+// "Interaction with ADR-0073" owes it a deadband), and members of the Guardian journal family
 // `yuzu.guardian_journal_*` (its live gauges and activity counters; the family also holds failure
 // counters that are normally zero). One such key makes `f` about 1 by construction, whatever the
 // facts do. So the agent runs a SECOND meter that prices
 // those keys as interval keys (sent every beat, never a change) and logs it beside the first, as
 // `ex_movers_*`: the owner can then see both "the state as emitted today" and "the state if
-// `yuzu.dex_observed` and the WHOLE journal family were reclassified" (open point 22). Moving a
-// key between the two maps does not change `full` (both map fields have one-byte tags), so the
+// `yuzu.dex_observed`, the clock pair and the WHOLE journal family were reclassified" (open
+// point 22). Moving a key between the two maps does not change `full` (both map fields have one-byte tags), so the
 // second meter logs no `full` figure of its own.
 //
 // What the figures are NOT (read them as steady-state lower bounds for delta and delta4_full5):
@@ -84,20 +86,23 @@ inline constexpr std::uint64_t kSummaryEveryBeats = 120;
 /// The retired key D1 removes in slice 5.
 inline constexpr std::string_view kRetiredUptimeKey = "yuzu.uptime_s";
 
-/// The keys the second meter reclassifies: the raw DEX sequence counter, and the Guardian
-/// journal family as a whole (some members move every beat; every exactly listed STATE key whose
-/// name, after the `yuzu.` namespace, starts with `guardian_journal_`). Fixed names from the class
+/// The keys the second meter reclassifies: the raw DEX sequence counter, the clock-offset pair
+/// (clock_offset.hpp), and the Guardian journal family as a whole (some members move every beat;
+/// every exactly listed STATE key whose name, after the `yuzu.` namespace, starts with `guardian_journal_`). Fixed names from the class
 /// table, never a value. The journal family is matched by its stem after the namespace, so the
 /// class table gate (tests/test_status_tag_classes_complete.py), which reads every `yuzu.`-prefixed
 /// literal under agents/core as an emitted key or key prefix, does not mistake this read-only
 /// matcher for an emitter; the family itself is bounded by kStateKeys.
 inline constexpr std::string_view kPerBeatMoverKey = "yuzu.dex_observed";
+inline constexpr std::string_view kPerBeatMoverClockOffset = "yuzu.clock_offset_ms";
+inline constexpr std::string_view kPerBeatMoverClockUncert = "yuzu.clock_uncert_ms";
 inline constexpr std::string_view kPerBeatMoverStem = "guardian_journal_";
 /// Length of the `yuzu.` namespace every listed key starts with.
 inline constexpr std::size_t kTagNamespaceSize = kPerBeatMoverKey.find('.') + 1;
 
 [[nodiscard]] constexpr bool is_per_beat_mover(std::string_view key) noexcept {
-    if (key == kPerBeatMoverKey)
+    if (key == kPerBeatMoverKey || key == kPerBeatMoverClockOffset ||
+        key == kPerBeatMoverClockUncert)
         return true;
     // The size guard makes substr() safe; is_exact_state_key() bounds the family to kStateKeys.
     return key.size() > kTagNamespaceSize && yuzu::status_tags::is_exact_state_key(key) &&

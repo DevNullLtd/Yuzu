@@ -37,6 +37,20 @@ enum class BoundedStatus {
     return "deadline_exceeded"; // an unlisted status fails closed
 }
 
+/// True when `provenance` ends in ':' and one of the cause tokens above: what
+/// forward_bounded_failure writes. A bare cause, a cause that is not the last segment and a token
+/// that merely ends in a cause (`wmi_deadline_exceeded`) are not.
+[[nodiscard]] constexpr bool carries_bounded_cause(std::string_view provenance) noexcept {
+    for (const BoundedStatus s :
+         {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned}) {
+        const std::string_view cause = bounded_cause(s);
+        if (provenance.size() > cause.size() && provenance.ends_with(cause) &&
+            provenance[provenance.size() - cause.size() - 1] == ':')
+            return true;
+    }
+    return false;
+}
+
 /// Reports a call that did not complete as CONSTRAINED + PARTIAL, provenance
 /// `<source_prefix>:<cause>`. Returns true when a status was set.
 inline bool forward_bounded_failure(yuzu::CommandContext& ctx, BoundedStatus status,

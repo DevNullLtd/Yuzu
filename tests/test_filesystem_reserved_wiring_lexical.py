@@ -41,6 +41,10 @@ def main() -> int:
     src = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else SRC
     code = strip_comments(src.read_text())
     b = body(code, "bool path_is_reserved_unguarded(")
+    # #8731: the per-call re-resolution is the lifted function `refresh_reserved_list`, shared by this
+    # decision and by the per-walk cache; its body is pinned here, where `refresh` used to be a lambda.
+    rb = body(code, "bool refresh_reserved_list(")
+    flat_rb = re.sub(r"\s+", " ", rb)
     problems = []
 
     def need(needle, why):
@@ -54,14 +58,17 @@ def main() -> int:
     need("path_from_bytes(d)", "the reserved Set is UTF-8: rebuild paths with path_from_bytes, never fs::path{std::string}")
     # Whole-statement pins for the five sites that rebuild the UTF-8 reserved Set, and for the inverse itself.
     flat_b = re.sub(r"\s+", " ", b)
-    for stmt in ("fs::path cur = path_from_bytes(v[i]);",
-                 "const auto id = identity_of(canon, path_from_bytes(f));",
+    for stmt in ("const auto id = identity_of(canon, path_from_bytes(f));",
                  "fs::exists(path_from_bytes(d), e4)",
                  "fs::recursive_directory_iterator it{path_from_bytes(d), fs::directory_options::none, e4}",
                  "const auto id = identity_of(a, path_from_bytes(d));",
                  "if (yuzu::filesystem::reserved::is_agent_stdio_file(canon)) return true;"):
         if stmt not in flat_b:
             problems.append(f"the reserved decision lost the statement: {stmt}")
+    if "fs::path cur = path_from_bytes(v[i]);" not in flat_rb:
+        problems.append("refresh_reserved_list lost the statement: fs::path cur = path_from_bytes(v[i]);")
+    if re.search(r"fs::path\s*[({]\s*(?:std::string\s*[({]\s*)?v\[i\]\b", rb) or re.search(r"fs::path\{v\[i\]\}", rb):
+        problems.append("refresh_reserved_list rebuilds a reserved path with a narrow constructor")
     if not re.search(r"fs::path path_from_bytes\(const std::string& s\) \{ #ifdef _WIN32 return fs::path\{yuzu::win::to_wide\(s\)\}; #else return fs::path\{s\}; #endif \}", re.sub(r"\s+", " ", code)):
         problems.append("path_from_bytes is not exactly to_wide on Windows and the narrow path on POSIX")
     if re.search(r"fs::path\s*[({]\s*(?:std::string\s*[({]\s*)?(?:f|d|v\[i\])\b", b):
@@ -73,8 +80,8 @@ def main() -> int:
     need("#ifdef __APPLE__", "the /.vol/ refusal is macOS only")
     need("is_apple_vol_path(path_bytes(p.lexically_normal()))", "literal /.vol/")
     need("is_apple_vol_path(cs)", "canonical /.vol/")
-    need("refresh(snapshot.files)", "per-decision re-resolution of reserved files")
-    need("refresh(snapshot.dirs)", "per-decision re-resolution of reserved dirs")
+    need("refresh_reserved_list(snapshot.files)", "per-decision re-resolution of reserved files")
+    need("refresh_reserved_list(snapshot.dirs)", "per-decision re-resolution of reserved dirs")
     if "contains_nul(path_bytes(p))" in b and "g_reserved_mu" in b:
         if b.index("contains_nul(path_bytes(p))") > b.index("g_reserved_mu"):
             problems.append("the NUL refusal must precede the reserved-set snapshot")
@@ -89,7 +96,7 @@ def main() -> int:
         + r"is_dev_fd_path\(path_bytes\(p\.lexically_normal\(\)\)\)\) return true;",
         "vol": r"#ifdef __APPLE__ if \(" + R + r"is_apple_vol_path\(path_bytes\(p\.lexically_normal\(\)\)\) \|\| "
         + R + r"is_apple_vol_path\(cs\)\) return true;",
-        "refresh": r"if \(!refresh\(snapshot\.files\) \|\| !refresh\(snapshot\.dirs\)\) return true;",
+        "refresh": r"if \(!refresh_reserved_list\(snapshot\.files\) \|\| !refresh_reserved_list\(snapshot\.dirs\)\) return true;",
         # FAIL CLOSED on a link chain the system cannot resolve (MSVC ERROR_CANT_RESOLVE_FILENAME 1921 has no
         # errc mapping): only absent / unsearchable skips an entry, every other error refuses.
         "eloop": r"if \(rec\) \{ if \(absent_error\(rec\) \|\| rec == std::errc::permission_denied \|\| "
@@ -99,9 +106,12 @@ def main() -> int:
                     r"path_bytes\(p\)\)\) return true; #endif",
         "unresolved": r"if \(ok && !resolved\) return false;",
     }
+    # eloop and unresolved now live in refresh_reserved_list's body.
     for name, rx in pins.items():
-        if not re.search(rx, flat):
+        target = flat_rb if name in ("eloop", "unresolved") else flat
+        if not re.search(rx, target):
             problems.append(f"whole-statement pin {name!r} not found (condition weakened or removed)")
+    check_walk_cache_wiring(code, flat, problems)
     # path_bytes must be EXACTLY the non-throwing shared converter, validate_path / validate_path_or_parent
     # must turn any throw into a refusal, and do_exists must tell a throw apart from "does not exist".
     flat_code = re.sub(r"\s+", " ", code)
@@ -131,6 +141,46 @@ def main() -> int:
         return 1
     print("filesystem reserved-path wiring lexical gate: OK")
     return 0
+
+
+def check_walk_cache_wiring(code: str, flat: str, problems: list) -> None:
+    """#8731: the per-walk cache. Nothing at runtime proves the plugin USES it (a dropped argument
+    leaves every behavioural test green and silently restores the per-entry cost), and its cached
+    decision must stay fail-closed. BEST-EFFORT: lexical."""
+    flat_code = re.sub(r"\s+", " ", code)
+    if "if (const auto cached = decide_cached(*wc, canon, cs, snapshot)) {" not in flat or "return *cached;" not in flat:
+        problems.append("path_is_reserved_unguarded no longer asks decide_cached(*wc, canon, cs, snapshot) before the full decision")
+    sites = re.findall(r"yuzu::filesystem::reserved::WalkCache reserved_walk; fbh::WalkEnv env; env\.is_refused = "
+                       r"\[&reserved_walk\]\(const fs::path& p\) \{ return path_is_reserved\(p, &reserved_walk\); \};",
+                       re.sub(r"//[^\n]*", "", flat_code))
+    if len(sites) != 2:
+        problems.append(f"expected exactly 2 walk sites that declare a WalkCache before env and wire it into is_refused, found {len(sites)}")
+    if flat_code.count("env.is_refused =") != 2:
+        problems.append("a walk wires env.is_refused somewhere other than the two pinned sites")
+    if "bool path_is_reserved(const fs::path& p, yuzu::filesystem::reserved::WalkCache* wc = nullptr) { try { return path_is_reserved_unguarded(p, wc); } catch (...) { return true; } }" not in flat_code:
+        problems.append("path_is_reserved is not exactly the try/catch(...)-refuses wrapper that forwards the cache")
+    if "wc.link_index(*r, rsv::list_reserved_dir)" not in flat_code:
+        problems.append("decide_cached no longer builds the hard-link index with the shared rsv::list_reserved_dir")
+    if "bool list_reserved_dir(" in flat_code:
+        problems.append("the plugin defines its own list_reserved_dir again: extend the shared one in filesystem_reserved_walk_cache.hpp")
+    db = re.sub(r"\s+", " ", body(code, "std::optional<bool> decide_cached("))
+    for needle, why in (("if (r->refused) return true;", "a resolver failure refuses"),
+                        ("if (r->resolved.empty()) return std::nullopt;", "an empty set falls back to the full decision"),
+                        ("if (rsv::is_agent_reserved_path(r->resolved, cs)) return true;", "the string rule"),
+                        ("if (e3 && !absent_error(e3)) return true;", "an unreadable candidate refuses"),
+                        ("if (cand.kind == rsv::StatKind::Error) return true;", "a candidate stat error refuses"),
+                        ("if (idx->refuse) return true;", "a refusing hard-link scan refuses"),
+                        ("if (ar.kind == rsv::StatKind::Error) return true;", "an ancestor stat error refuses"),
+                        ("may_be_hard_link = e3 || links > 1;", "a link count that cannot be read counts as a possible hard link"),
+                        ("if (id && *id == cand.id) return true;", "the candidate is compared with every reserved FILE identity"),
+                        ("if (cand.kind == rsv::StatKind::Present && idx->contains(cand.id)) return true;", "the candidate is compared with the hard-link index"),
+                        ("!r->dir_ids.empty()", "the ancestor loop runs only when a reserved dir exists (as the full decision does)"),
+                        ("if (id && *id == ar.id) return true;", "each ancestor is compared with every reserved DIR identity"),
+                        ("if (!r) return std::nullopt;", "no usable cache entry falls back to the full decision")):
+        if needle not in db:
+            problems.append(f"decide_cached lost its fail-closed statement ({why}): {needle}")
+    if "constexpr std::size_t kMaxScan = yuzu::filesystem::reserved::kMaxLinkScanEntries;" not in flat_code:
+        problems.append("the inline hard-link scan cap is no longer the shared kMaxLinkScanEntries")
 
 
 def in_order(text: str, first: str, second: str) -> bool:

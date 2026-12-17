@@ -1,6 +1,6 @@
 /**
- * test_component_fs_posix.cpp -- tests for what the POSIX leg of the component_inventory plugin walks
- * (agents/plugins/component_inventory/src/component_fs_posix.cpp, component_legs.hpp): the candidate roots,
+ * test_component_fs_posix.cpp -- tests for what the POSIX leg of the components plugin walks
+ * (agents/plugins/components/src/component_fs_posix.cpp, component_legs.hpp): the candidate roots,
  * the mount-table planning, the link refusal on a root and the scan and sweep targets. The filesystem
  * itself (PosixFs, the mount-table streams, classify_dirent, the search leg) is tested in
  * test_fs_walk_posix.cpp. Real syscalls against a real temporary tree only: no process spawn, no sleeps,
@@ -10,15 +10,17 @@
  * directory is itself reached through a link on macOS (/var -> /private/var), and a leg that follows
  * no link would otherwise refuse the test's own root.
  *
- * The mount table is driven through read_mountinfo_stream and scan_targets(candidates, reader) with
- * scripted reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised
- * through the same code the live /proc reader runs, not just as a boolean handed to plan_targets. The
+ * The mount table is driven through the plugin's own composition (network_mounts_in: the shared reader kept to
+ * the network types, reduced and answered whole or not at all) and scan_targets(candidates, reader) with
+ * scripted reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised through the same code
+ * the live /proc reader runs, not just as a boolean handed to plan_targets. A table with a line the
+ * parser refuses is pinned in test_mount_table_read.cpp. The
  * candidate roots are injected too: the cases open directories of their own temporary tree and never
  * the host's real machine roots (only candidate_roots() itself is read, for its list).
  *
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
- *  - returning what read_mountinfo_stream has accumulated when a read fails (instead of nullopt) fails
- *    the part-way-failure cases: the scan would plan against a table missing the network mounts.
+ *  - returning what the reader has accumulated when a read fails (instead of nullopt) fails the
+ *    part-way-failure cases: the scan would plan against a table missing the network mounts.
  *  - dropping the S_ISLNK probe from the failing hop makes a linked root read as merely missing and
  *    fails the roots_link_skipped counts.
  *  - adding, dropping or renaming a machine root in candidate_roots() fails the exact-set case.
@@ -29,6 +31,7 @@
 
 #include "test_helpers.hpp"
 
+#include "component_fixture_tree.hpp"
 #include "component_legs.hpp"
 #include "component_walk.hpp"
 
@@ -59,7 +62,7 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
-using namespace yuzu::component_inventory;
+using namespace yuzu::components;
 using namespace std::chrono_literals;
 using Type = DirEntry::Type;
 
@@ -98,14 +101,21 @@ const std::string kLocalMount = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
     };
 }
 
+// The production composition of component_fs_posix.cpp's read_network_mounts over a scripted table: the shared reader
+// kept to the network types, reduced to its network mounts, and answered only when whole.
+[[nodiscard]] std::optional<std::vector<std::string>> network_mounts_in(const ReadChunk& rc) {
+    namespace fsw = yuzu::shared::fs_walk;
+    return fsw::whole_mounts(fsw::network_mounts_of(fsw::read_mount_entries_stream(rc, fsw::keeps_network_mount)));
+}
+
 [[nodiscard]] MountTableReader table_of(ReadChunk rc) {
-    return [rc = std::move(rc)] { return read_mountinfo_stream(rc); };
+    return [rc = std::move(rc)] { return network_mounts_in(rc); };
 }
 
 } // namespace
 
 TEST_CASE("component_legs: candidate_roots are absolute, unslashed machine roots",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // The machine allowlist of installed_software_v3.cpp keeps /opt, /usr, /Applications, /Library.
     const auto roots = candidate_roots();
     CHECK_FALSE(roots.empty());
@@ -121,7 +131,7 @@ TEST_CASE("component_legs: candidate_roots are absolute, unslashed machine roots
 }
 
 TEST_CASE("component_legs: candidate_roots is exactly the documented machine-root set for this OS",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // The machine-scope boundary of ADR-0028 Decision 1, copied by hand into the README, the user
     // manual, the privilege model, the definition and the descriptor: a root added or dropped here
     // must change this list and those documents together.
@@ -137,7 +147,7 @@ TEST_CASE("component_legs: candidate_roots is exactly the documented machine-roo
 }
 
 TEST_CASE("component_legs: plan_targets drops a root on or under a network mount",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     SECTION("a root ON a network mount is dropped and counted") {
         const auto t = plan_targets({"/opt", "/usr/lib/jvm"}, {"/opt"}, true);
         CHECK(t.roots == std::vector<std::string>{"/usr/lib/jvm"});
@@ -171,6 +181,15 @@ TEST_CASE("component_legs: plan_targets drops a root on or under a network mount
         CHECK(t.roots == std::vector<std::string>{"/opt"});
         CHECK(t.network_mounts == std::vector<std::string>{"/opt/share"});
     }
+    SECTION("normalise_mounts strips trailing slashes, keeps / and order, drops the empty (#8484)") {
+        CHECK(normalise_mounts({"/mnt/nfs/", "", "/", "//", "/opt/share", "/mnt/nfs"}) ==
+              std::vector<std::string>{"/mnt/nfs", "/", "/", "/opt/share", "/mnt/nfs"});
+        CHECK(normalise_mounts({}).empty());
+        // The planned list is what the listing leg is built from, so a slashed mount guards its subtree there too.
+        const auto t = plan_targets({"/mnt"}, normalise_mounts({"/mnt/nfs/"}), true);
+        CHECK(t.network_mounts == std::vector<std::string>{"/mnt/nfs"});
+        CHECK(plan_targets({"/mnt/nfs/java"}, {"/mnt/nfs/"}, true).roots_network_skipped == 1);
+    }
     SECTION("a network-mounted / drops every root") {
         const auto t = plan_targets({"/opt", "/usr/lib/jvm"}, {"/"}, true);
         CHECK(t.roots.empty());
@@ -185,7 +204,7 @@ TEST_CASE("component_legs: plan_targets drops a root on or under a network mount
 }
 
 TEST_CASE("component_legs: an unreadable mount table yields no roots and says so",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // MUTATION: treating table_ok == false as "no mounts" would walk with no guard at all.
     const auto t = plan_targets({"/opt", "/usr/lib/jvm"}, {"/opt"}, false);
     CHECK(t.mount_table_unreadable);
@@ -196,7 +215,7 @@ TEST_CASE("component_legs: an unreadable mount table yields no roots and says so
 }
 
 TEST_CASE("component_legs: scan_targets over a table that fails part-way yields no roots and touches nothing",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     REQUIRE(fs::create_directories(tree.root / "app"));
     const std::vector<std::string> cands{(tree.root / "app").string()};
@@ -227,7 +246,7 @@ TEST_CASE("component_legs: scan_targets over a table that fails part-way yields 
 }
 
 TEST_CASE("component_legs: scan_targets drops a candidate root on a mount named by the stream, unopened",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     REQUIRE(fs::create_directories(tree.root / "local"));
     REQUIRE(fs::create_directories(tree.root / "shared" / "sub"));
@@ -246,7 +265,7 @@ TEST_CASE("component_legs: scan_targets drops a candidate root on a mount named 
 }
 
 TEST_CASE("component_legs: a root reached through a link at any component is dropped and counted",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "real" / "lib"));
     fs::create_directory_symlink(t.root / "real", t.root / "linked");           // intermediate component
@@ -267,7 +286,7 @@ TEST_CASE("component_legs: a root reached through a link at any component is dro
 }
 
 TEST_CASE("component_legs: a root that cannot be opened for another reason stays, so the walk reports it",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     if (::geteuid() == 0)
         SKIP("root bypasses mode bits");
     Tree t;
@@ -286,8 +305,139 @@ TEST_CASE("component_legs: a root that cannot be opened for another reason stays
     CHECK(listing.error);
 }
 
+TEST_CASE("component_legs: an operator root on or under a network mount is refused, one above it keeps the mount",
+          "[runtime][components][legs][operator_root]") {
+    const std::vector<std::string> network{"/mnt/nfs/", "/srv/data/share"};
+    for (const char* root : {"/mnt/nfs", "/mnt/nfs/x/y"}) {
+        const auto t = plan_operator_targets(root, network, {}, true);
+        CHECK(t.roots.empty());
+        CHECK(t.root_cause == RootCause::refused);
+        CHECK(t.roots_network_skipped == 0); // the one root asked for is a cause, not a skipped root
+    }
+    const auto above = plan_operator_targets("/srv/data", network, {}, true);
+    REQUIRE(above.roots.size() == 1);
+    CHECK_FALSE(above.root_cause);
+    CHECK(above.network_mounts == std::vector<std::string>{"/srv/data/share"});
+    // a prefix of a path component is no mount of it
+    CHECK(plan_operator_targets("/mnt/nfs2", network, {}, true).roots.size() == 1);
+}
+
+TEST_CASE("component_legs: the local mounts strictly below an operator root are named, none at or beside it",
+          "[runtime][components][legs][operator_root]") {
+    const auto t = plan_operator_targets("/data/app", {}, {"/data/app/", "/data/app/vol/", "/data/app/vol", "/data/other", "/data"},
+                                         true);
+    REQUIRE(t.roots == std::vector<std::string>{"/data/app"});
+    CHECK(t.local_mounts_below == std::vector<std::string>{"/data/app/vol"});
+    CHECK(t.network_mounts.empty());
+}
+
+TEST_CASE("component_legs: an unreadable mount table plans no operator root and says so",
+          "[runtime][components][legs][operator_root]") {
+    const auto t = plan_operator_targets("/data/app", {"/data/app/x"}, {}, false);
+    CHECK(t.roots.empty());
+    CHECK(t.mount_table_unreadable);
+    CHECK_FALSE(t.root_cause);
+}
+
+TEST_CASE("component_legs: an operator root is judged on the disk before anything under it is opened",
+          "[runtime][components][legs][operator_root]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "real" / "app"));
+    fs::create_directory_symlink(t.root / "real", t.root / "linked");
+    fs::create_directory_symlink(t.root / "real" / "app", t.root / "leaf_link");
+    write_file(t.root / "file", "x");
+
+    const auto judged = [&](const fs::path& p) {
+        auto targets = plan_operator_targets(p.string(), {}, {}, true);
+        std::vector<std::string> opened;
+        check_operator_root(targets, [&opened](const std::string& path) { opened.push_back(path); });
+        return std::pair{std::move(targets), std::move(opened)};
+    };
+
+    const auto [plain, plain_log] = judged(t.root / "real" / "app");
+    CHECK_FALSE(plain.root_cause);
+    CHECK(plain.roots.size() == 1);
+    struct stat st {};
+    REQUIRE(::stat((t.root / "real" / "app").c_str(), &st) == 0);
+    CHECK(plain.only_device == static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev)));
+    CHECK(plain.only_device != 0);
+
+    const std::pair<fs::path, RootCause> refused[] = {{t.root / "missing", RootCause::not_found},
+                                                      {t.root / "file", RootCause::not_directory},
+                                                      {t.root / "leaf_link", RootCause::link},
+                                                      {t.root / "linked" / "app", RootCause::link}};
+    for (const auto& [path, cause] : refused) {
+        INFO(path.string());
+        const auto [targets, log] = judged(path);
+        CHECK(targets.root_cause == cause);
+        CHECK(targets.roots.empty());
+        CHECK(targets.only_device == 0);
+    }
+}
+
+TEST_CASE("component_legs: an operator root whose device cannot be read is refused, never walked with no device pin",
+          "[runtime][components][legs][operator_root]") {
+    auto unread = plan_operator_targets("/data/app", {}, {}, true);
+    REQUIRE(unread.roots.size() == 1);
+    pin_operator_root(unread, 0);
+    CHECK(unread.roots.empty());
+    REQUIRE(unread.root_cause.has_value());
+    CHECK(*unread.root_cause == RootCause::unreadable);
+    CHECK(unread.only_device == 0);
+
+    auto read = plan_operator_targets("/data/app", {}, {}, true);
+    pin_operator_root(read, 42);
+    CHECK(read.roots == std::vector<std::string>{"/data/app"});
+    CHECK_FALSE(read.root_cause.has_value());
+    CHECK(read.only_device == 42);
+}
+
+TEST_CASE("component_legs: an operator root under a pseudo filesystem path is refused",
+          "[runtime][components][legs][operator_root]") {
+    auto targets = plan_operator_targets("/dev", {}, {}, true);
+    check_operator_root(targets);
+    CHECK(targets.root_cause == RootCause::refused);
+    CHECK(targets.roots.empty());
+}
+
+TEST_CASE("component_legs: the operator leg refuses a mount below the root before any open, and a foreign device before any name",
+          "[runtime][components][legs][operator_root]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "app" / "vol"));
+    REQUIRE(fs::create_directories(t.root / "app" / "lib"));
+    write_file(t.root / "app" / "vol" / "hidden.jar", "H");
+    write_file(t.root / "app" / "lib" / "x.jar", "X");
+    const std::string root = (t.root / "app").string();
+
+    auto targets = plan_operator_targets(root, {}, {root + "/vol"}, true);
+    check_operator_root(targets);
+    REQUIRE_FALSE(targets.root_cause);
+    std::vector<std::string> opened;
+    const auto ops = make_fs_ops(targets, [&opened](const std::string& p) { opened.push_back(p); });
+
+    const auto top = ops.list(root, 100);
+    REQUIRE_FALSE(top.error);
+    const auto vol = std::ranges::find(top.entries, "vol", &DirEntry::name);
+    REQUIRE(vol != top.entries.end());
+    CHECK(vol->type == Type::network_mount); // refused by path: never statted or opened
+    CHECK(std::ranges::none_of(opened, [&](const std::string& p) { return p == root + "/vol"; }));
+
+    // The pin: the same directory under another device number answers other_device and lists no name.
+    Targets pinned;
+    pinned.roots = {root};
+    pinned.only_device = targets.only_device + 1;
+    const auto foreign = make_fs_ops(pinned).list(root + "/lib", 100);
+    CHECK(foreign.error);
+    CHECK(foreign.cause == ListError::other_device);
+    CHECK(foreign.entries.empty());
+    pinned.only_device = targets.only_device;
+    const auto same = make_fs_ops(pinned).list(root + "/lib", 100);
+    CHECK_FALSE(same.error);
+    CHECK(same.entries.size() == 1);
+}
+
 TEST_CASE("component_fs_posix: the walk over the real leg skips links and mounts and reaches the jars",
-          "[runtime][component_inventory][fs_posix]") {
+          "[runtime][components][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "app" / "lib"));
     REQUIRE(fs::create_directories(t.root / "app" / "mnt"));
@@ -311,7 +461,7 @@ TEST_CASE("component_fs_posix: the walk over the real leg skips links and mounts
 }
 
 TEST_CASE("component_legs: sweep_targets reads the mount table once and plans each kind as scan_targets would alone",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     for (const char* d : {"shared/nfs_a", "own/nfs_b", "py"})
         REQUIRE(fs::create_directories(tree.root / d));
@@ -327,7 +477,7 @@ TEST_CASE("component_legs: sweep_targets reads the mount table once and plans ea
     int reads = 0;
     const auto t = sweep_targets(candidates, [&] {
         ++reads;
-        return read_mountinfo_stream(serve(table, 4096));
+        return network_mounts_in(serve(table, 4096));
     });
 
     CHECK(reads == 1);
@@ -347,7 +497,7 @@ TEST_CASE("component_legs: sweep_targets reads the mount table once and plans ea
 }
 
 TEST_CASE("component_legs: a sweep root on a network mount or behind a link is counted for its own kinds only",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     REQUIRE(fs::create_directories(tree.root / "real"));
     REQUIRE(fs::create_directories(tree.root / "remote"));
@@ -371,7 +521,7 @@ TEST_CASE("component_legs: a sweep root on a network mount or behind a link is c
 }
 
 TEST_CASE("component_legs: an unreadable mount table gives the sweep no roots for any kind and says so",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     Tree tree;
     const std::vector<std::string> roots{tree.root.string()};
     std::vector<std::string> log;
@@ -388,7 +538,7 @@ TEST_CASE("component_legs: an unreadable mount table gives the sweep no roots fo
 }
 
 TEST_CASE("component_legs: no kind's root list nests, and the sweep order names every top-level root",
-          "[runtime][component_inventory][legs]") {
+          "[runtime][components][legs]") {
     // A lister that answers every parent with two interpreter directories.
     const ChildLister pythons = [](const std::string&) -> std::optional<std::vector<std::string>> {
         return std::vector<std::string>{"python3", "python3.12"};

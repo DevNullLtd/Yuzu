@@ -22,7 +22,7 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | Source | What it carries | Where it runs | Caps (agent side) | Server store |
 |---|---|---|---|---|
 | `installed_software` | The machine's installed software: eleven software facets and the component facet, reported as one section each (below) | Linux, macOS, Windows; each facet's OS coverage is in the next table | 20,000 rows per facet, 20,000 components, 3 MiB and 32 sections per report; 24 hours, in a 01:00 to 05:00 local window | `software_inventory_store` (rows, facet state, change history, components) |
-| `device_ci` | The device's stable hardware and OS identity as one record (serial, system UUID, BIOS, CPU, memory, disks, primary MAC, OS) with typed sections for CPUs, DIMMs, disks, volumes and more; no volatile figures | Linux, macOS, Windows; the four identity plugins must be loaded (`disk_actions` is optional) | 96 KiB per report; 24 hours, at the agent's stable moment of the day | `device_inventory_store` (table `device_ci`, plus one table of sections) |
+| `device_ci` | The device's stable hardware and OS identity as one record (serial, system UUID, BIOS, CPU, memory, disks, primary MAC, OS) with typed sections for CPUs, DIMMs, disks, volumes and more; no volatile figures | Linux, macOS, Windows; the four identity plugins must be loaded (`disk_actions` and `san_inventory` are optional) | 96 KiB per report; 24 hours, at the agent's stable moment of the day | `device_inventory_store` (table `device_ci`, plus one table of sections) |
 | `app_usage` | Per-executable run counts, total seconds, first and last seen and a distinct-user count over a 30-day window, read from Echo's usage fold | Where the `app_usage` plugin and Echo's usage source run | 5,000 executables, 512 KiB per report; 24 hours | `app_usage_store` |
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
@@ -53,7 +53,7 @@ below):
 | `runtimes.dotnet` | .NET runtimes and SDKs | .NET runtimes and SDKs | .NET runtimes, SDKs and Framework | 60 s |
 | `runtimes.jvm` | Java JDKs and JREs | Java JDKs and JREs | Java JDKs and JREs | 60 s |
 | `hardware.drivers_inventory` | loaded kernel modules | not collected (`unsupported`) | PnP signed drivers | 120 s |
-| `component_inventory` | Java archives, native libraries, Python distributions and Node packages found inside applications: one dispatch of `sweep` | all four kinds | Java archives and native libraries (Python and Node are not read yet) | 60 s for the whole walk |
+| `components` | Java archives, native libraries, Python distributions and Node packages found inside applications: one dispatch of `sweep` | all four kinds | Java archives and native libraries (Python and Node are not read yet) | 60 s for each slice, at most 8 slices and 6 minutes for the collection |
 
 The mechanism behind each cell is in the [OS capability matrix](../os-capability-matrix.md), the
 fields each row carries are in [Installed-software inventory](inventory.md), and the component
@@ -147,19 +147,65 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-The other four sources are not collected on workers: their plugins are called in process on the
-sync thread, and each is bounded by its own caps in the table of sources (a blob over its cap skips
-the cycle) and, on Windows, by the 5-second bounds on the domain and adapter reads of `device_ci`.
-A collection that has to be skipped is retried one interval later.
+**`device_ci` sections.** The nine optional section actions of `device_ci` each run on a detached
+worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
+single-flight flags as the installed-software actions:
 
-**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit is left to
-finish inside its plugin. At shutdown the agent waits up to 3 seconds for such workers, then exits
-with code 3 rather than unload a plugin under one (the log carries a critical `collector worker(s)
-still inside a plugin` line). A stop that lands while a source is still waiting out its limit
-ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit happens before the
-service reports stopped, so the Service Control Manager's recovery action restarts the agent after
-60 seconds even when an operator asked for the stop (bounded to three restarts a day; a later stop
-with no worker inside a plugin stops cleanly).
+| Section action | Plugin | Where it runs | Limit |
+|---|---|---|---|
+| `chassis`, `baseboard`, `swap`, `machine_id` | `hardware` | Worker | 60 seconds |
+| `volumes`, `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
+| `fc_hba` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+| `iscsi` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+
+On Windows the `volumes` action makes its OS calls on a separate bounded worker in the agent core,
+under a 15-second deadline for the whole walk of the host's volumes.
+
+A section that does not answer ends the `device_ci` collection for that day: its action did not
+return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
+it (`busy`), no worker could be started (`rejected`), or, on Windows, the volume read did not
+complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:call_in_progress` or
+`windows:volumes:abandoned_call_pending`), or, on a Mac, a `diskutil` call for `partitions` or
+`topology` passed its deadline or was cancelled (its answer ends
+`macos:diskutil_list:deadline_exceeded` or `macos:diskutil_apfs_list:deadline_exceeded`). The agent
+logs a warning that names the action and the
+cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`),
+sends no device inventory report
+and runs no later section, so the record the server holds is kept: the server replaces a device's
+stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
+it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
+alone when the record is unchanged. A skipped collection is retried one interval later. A plugin
+that never returns keeps `device_ci` skipping until it returns or the agent is restarted. A section
+whose action answers with a failure, a truncation or an absent plugin is sent as a section status
+(`unavailable` with its reason), and the rest of the record is unaffected.
+
+The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
+`hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
+and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
+section. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+actions and the operator-triggered dispatch do not take it.
+
+The other three sources and the fifteen required `device_ci` actions are not collected on workers:
+their plugins are called in process on the sync thread, and each is bounded by its own caps in the
+table of sources (a blob over its cap skips the cycle) and, on Windows, by the 5-second bounds on
+the domain and adapter reads of `device_ci`. A collection that has to be skipped is retried one
+interval later.
+
+**Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
+`device_ci` collection in progress. A section that does not answer ends the collection after its own
+60-second limit; when every section answers just inside its limit the wait is at most 540 seconds.
+These figures come on top of the installed-software collection: the
+`hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
+pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
+
+**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of either
+source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such
+workers, then exits with code 3 rather than unload a plugin under one (the log carries a critical
+`collector worker(s) still inside a plugin` line). A stop that lands while a source is still
+waiting out its limit ends in the 20-second shutdown watchdog (exit code 4). On Windows that exit
+happens before the service reports stopped, so the Service Control Manager's recovery action
+restarts the agent after 60 seconds even when an operator asked for the stop (bounded to three
+restarts a day; a later stop with no worker inside a plugin stops cleanly).
 
 ## Collection settings
 
@@ -171,7 +217,8 @@ a switch per collector and a priority), written through
 ([REST API](rest-api.md#software-collection-settings)). Settings are managed by
 fleet administrators (the global `ManagementGroup:Write` grant, or the
 administrator role while RBAC enforcement is off); group-scoped delegation is
-not part of this build.
+not part of this build. Deleting a group also removes its document and its change
+history (see [Collection settings the delete removes](management-groups.md#collection-settings-the-delete-removes)).
 
 A device belongs to many groups, so the server resolves one document for it:
 each group the device belongs to is a branch (a group that is an ancestor of
@@ -246,9 +293,9 @@ the agent still reports the version it really applied. For the six collectors on
 the plugin-wide, all-OS kill switch is carried: a switch set for one operating system
 or one action does not stop that collector's daily collection. A kill switch also
 has an operating-system dimension, and only the all-OS switch is ever carried. The
-`component_inventory` plugin is the exception for actions: its plugin-wide switch,
+`components` plugin is the exception for actions: its plugin-wide switch,
 its `sweep` switch and the switch of each component kind are carried as extra
-`plugin.component_inventory`, `plugin.component_inventory_<scan|python|node|native>` lines, one per
+`plugin.components`, `plugin.components_<java|python|node|native>` lines, one per
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
 switches and no component switch.
@@ -314,24 +361,26 @@ Three rules matter for collection:
 
 ## Components in the daily sync
 
-The `component_inventory` plugin finds software that no package manager owns: Java archives and
+The `components` plugin finds software that no package manager owns: Java archives and
 the libraries nested in them, versioned native libraries (ELF `.so`, Mach-O `.dylib`, PE `.dll`)
 shipped inside applications, installed Python distributions and installed Node packages. The four
-on-demand actions (`scan`, `native`, `python`, `node`) answer an operator who asks. The daily sync
+on-demand actions (`java`, `native`, `python`, `node`) answer an operator who asks. The daily sync
 sends the same rows to the server on its own, as one more section of the installed-software
 report, from a fifth action, `sweep`. Rows, kinds and what each reads are described in
-[Installed-software inventory](inventory.md#java-components-component_inventory); this section is
+[Installed-software inventory](inventory.md#java-components-components); this section is
 how they are collected for the sync, the bounds that hold, what a limit does, who is listed as
 incomplete and how to switch the collection off.
 
 ### What one collection does
 
-- **One walk for all kinds.** Once per collection the sync calls `sweep` once, with the `kinds` it
-  is allowed to read. The walk lists each directory once and reads each candidate as it finds it,
-  with the same reader as the on-demand action of that kind; there is no second copy of a reader.
-  The plugin answers one `sweep` status row, one status row per requested kind and the component
-  rows.
-- **One section.** The answer becomes the `component_inventory` section. A device sends the full
+- **One pass for all kinds.** A collection is a pass of `sweep` slices, with the `kinds` the sync
+  is allowed to read. Each slice lists a directory at most once and reads each candidate as it finds
+  it, with the same reader as the on-demand action of that kind; there is no second copy of a reader.
+  A slice answers one `sweep` status row, one status row per requested kind, the component rows and
+  the pass rows (`gap`, `gaps_dropped`, `coverage` and, while work remains, `cursor`). The sync passes
+  each slice the `cursor` the one before handed back, and holds it in memory between two calls only:
+  it is never logged, cached or stored.
+- **One section.** The answer becomes the `components` section. A device sends the full
   list the first time and after a request for the whole section, and a delta of what changed
   after that; a device whose list and token did not change sends nothing. Component rows are
   software inventory under `Inventory:Read`, the same tier as installed software, and appear in
@@ -345,31 +394,43 @@ incomplete and how to switch the collection off.
   walked and no per-user data is sent. A row whose path is not under a machine root is dropped
   before it is sent (see "What is redacted or never sent").
 
-### Bounds, per collection cycle
+### Bounds, per slice and per collection
 
-One `sweep` call is one cycle, and every bound below is **per cycle**, not per kind and not per
-day. The sync runs one cycle per collection (once a day, plus Sync now); it does not run four
-walks, one per kind.
+One `sweep` call is one slice, and a collection is the slices of one pass. The slice bounds are per
+slice, not per kind and not per day; the sync does not run four walks, one per kind.
 
 | Bound | Value | Applies to | When it is reached |
 |---|---|---|---|
-| Time | 45 s, one deadline taken once after the roots are planned (`SweepLimits`) | all kinds together | the walk ends, `budget_time`, the token carries `lim=1` |
-| Directory entries | 400,000, one counter (`SweepLimits`) | all kinds together | the walk ends, `budget_entries`, `lim=1` |
-| Hard stop | 60 s (the sync thread's limit on the `sweep` call) | the whole call | the section is `timeout`; nothing is deleted |
-| One directory listing | at most 50,000 entries read (`max_dir_entries`) | each directory | `dir_truncated`; the walk goes on |
+| Time | 43 seconds of walking inside a 45 second slice, one deadline taken before the roots are planned (`SweepLimits`, `kWalkWall`) | all kinds together | the slice ends at its position and hands back a cursor |
+| Directory entries | 2,000,000, one counter, counted from the call (`SweepLimits`) | all kinds together | the slice ends at its position, as for time |
+| Hard stop | 60 s (the sync thread's limit on one `sweep` call) | one slice | the section is `timeout`; nothing is deleted |
+| Slices and time of a collection | at most 8 slices and 6 minutes | the pass | the pass ends unfinished: `<kind>=part` for every kind with a reader, and `lim=1` |
+| One directory listing | 50,000 names a page (`max_dir_entries`) | each directory | a larger directory is read page by page; where it cannot be paged, `dir_truncated` and the walk goes on |
 | Depth | 32 levels from each kind's own root; 8 for Python; at most 8 nested `node_modules` | per kind | `depth`; the other kinds go on |
 | Rows per application folder | 3,000 | per kind, root and folder | `anchor_rows`; the walk goes on |
 | Rows per kind | 20,000 (5,000 for native) | per kind | `section_rows`; the kind closes, the others go on |
-| Rows and row text of the cycle | 20,000 rows and 3 MiB of row text, with the floor below | all kinds together | `section_rows` for the kind whose row did not fit |
+| Rows and row text of a slice | 20,000 rows and 3 MiB of row text, with the floor below | all kinds together | `section_rows` for the kind whose row did not fit |
 | One section | at most 20,000 rows and the report's byte budget (the 3 MiB report less its header and status records) | the section | the tail is cut (`cut=rows` or `cut=bytes`) |
 
-- **The 45 seconds are checked between operations.** No directory listing, file open or file read
-  starts after the deadline and a candidate still being read when it passes gives no row, but one
-  blocked call is not interrupted. The hard stop of 60 seconds is the sync thread's own wait; a
-  call that passes it is `timeout` and the walk is left to finish.
-- **An on-demand action is a separate walk of one kind.** `scan`, `native`, `python` and `node`
-  each have their own 45 seconds and 400,000 directory entries per call; they do not share the
-  cycle's budget and do not change it.
+- **The 43 seconds are checked between operations.** No directory listing, file open or file read
+  starts after the deadline; a candidate still being read when it passes gives no row and is
+  offered again by the next slice. One blocked call is not interrupted. The hard stop of 60
+  seconds is the sync thread's own wait; a call that passes it is `timeout` and the walk is left
+  to finish.
+- **A slice that reaches a bound goes on.** The slice answers with its position (`slice_end`) and
+  the sync calls again with the cursor. A kind's rows, its rows per application folder and its
+  first cause are carried across the slices of a pass, so the last slice reports the pass.
+- **A slice the device refuses ends the collection.** While another walk holds the plugin the
+  call answers `walk_in_progress`, and while the device is busy it answers `device_busy`; each is
+  one status row and searched nothing. The same `device_busy` answers a slice the device's load
+  ended after it began: that answer carries its rows and a cursor, the collection keeps the rows
+  and ends unfinished. A token the plugin cannot use for the next slice (the mounts or roots
+  changed between two slices) answers `bad_cursor`, which also ends the pass unfinished. A refusal
+  of the first slice is a status-only section (see "When a walk stops at a limit"); a refusal of a
+  later slice ends the pass unfinished.
+- **An on-demand action is a separate walk of one kind.** `java`, `native`, `python` and `node`
+  each have their own 43 seconds and 2,000,000 directory entries per slice, and an operator carries
+  a pass with `cursor`; they do not share the collection's budget and do not change it.
 - **No oversize.** A cycle's rows are bounded by the rows above and the section's cut, so the
   component facet never answers `oversize`.
 - **Not measured.** How long a cycle takes on a real host, how many entries it examines and how
@@ -391,8 +452,11 @@ with `section_rows`. Fewer kinds walked leave a dense kind more: with n kinds wa
 
 A kind whose walk did not finish is **partial**, and the sync says so. The token of the section
 carries `<kind>=part` for it (and `cut=rows` or `cut=bytes` when the section itself was cut), and
-`lim=1` when the shared time or entry budget ended the walk. The rule has three parts and no
-softer form:
+`lim=1` when the pass ended unfinished: it was still going at the collection's 8-slice or 6-minute
+bound, or its next slice was refused, or the plugin gave it up. A pass whose kinds all finished but
+whose `coverage` row says `partial`, or that named a `gap` the kind rows do not own, marks every kind
+that has a reader `=part`, because the answer does not say which kind lost the place. The rule has
+three parts and no softer form:
 
 - **The list is what the last walk reached.** A partial kind sends the rows it reached, none
   included.
@@ -400,13 +464,15 @@ softer form:
   reach this time are **removed** from that device's list, and **all of a kind's rows when it
   reached none**. They return when a later walk reaches them. The agent holds acknowledged hashes
   only and cannot vouch for a row it did not read, so it does not keep the row. One shared budget
-  for all kinds makes this more frequent on large hosts.
+  for all kinds makes this more frequent on large hosts. An unfinished pass is the same: the rows of the
+  slices it ran are sent and the rest are removed.
 - **The device reads `unconfirmed`.** A device whose section is partial reads `unconfirmed`, not
   `current`, on every read: in the software list, the component search, the hosts list and the
   exports. It is listed by the coverage filter (below). **Absence from a component search is not
   proof for such a device**: the component may be on the host and unreached.
 
-A status-only section, in contrast, deletes nothing: a timed-out call, a non-zero exit, truncated
+A status-only section, in contrast, deletes nothing: a refusal of the first slice (`walk_in_progress`,
+`device_busy`; nothing was searched), a timed-out call, a non-zero exit, truncated
 output, a malformed answer, an unreadable mount table (nothing was walked) or an answer that
 declares no completeness keeps the rows the server holds and they read `unconfirmed` (see the
 tokens below). Only a walk that ran and reported what it reached can remove rows.
@@ -438,7 +504,7 @@ device normally holds them by its second collection (see the limit below).
 
 A component section that carries no rows is status-only, and the token says why. The
 status-only forms are `constrained` (`rc=<n>`, `truncated`, `malformed`, `unknown`, or the cause
-of a sweep that walked nothing such as `mount_table_unreadable`), `timeout` (`timeout`, `busy`,
+of a sweep that walked nothing such as `mount_table_unreadable`, `walk_in_progress` or `device_busy`), `timeout` (`timeout`, `busy`,
 `rejected`), `not_collected` (`not_loaded`, `unsupported`, `awaiting_settings`) and `disabled` (`switched_off`).
 `awaiting_settings` is the first-collection hold above. A row-bearing section carries a token of
 its own, built from these words, in this order:
@@ -448,7 +514,7 @@ its own, built from these words, in this order:
 | `<kind>=part` | That kind's walk did not finish, a row of it was dropped by the parser (#9130), or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
 | `<kind>=off` | That kind is switched off (see "How to opt out"): it is not walked and its rows are not in the list. Not a partial marker |
 | `<kind>=na` | That kind has no reader on this OS (`python=na,node=na` on Windows). Not a partial marker |
-| `lim=1` | The shared 45-second or 400,000-entry budget ended the walk. Not a partial marker on its own; the kinds that still had work are `=part` |
+| `lim=1` | The pass ended unfinished: the plugin gave it up, or it was still going at the collection's 8-slice or 6-minute bound, or its next slice was refused (`walk_in_progress`, `device_busy`, `bad_cursor`) or ended by the device's load. Not a partial marker on its own; every kind that has a reader is `=part` |
 | `cut=rows` | The section was cut at 20,000 rows. A partial marker |
 | `cut=bytes` | The section was cut to fit the report's byte budget. A partial marker |
 
@@ -474,7 +540,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```
 
 Page with `next_cursor`; a cursor is bound to the filter. Each listed device carries its
-`component_inventory` facet with its `status` and `token`, which says which of the cases above it
+`components` facet with its `status` and `token`, which says which of the cases above it
 is. With `component_kind`, a device whose section is otherwise current is also listed when its
 token marks that kind, so a Windows device (`python=na,node=na`) is listed for `python` and
 `node` and a device with a kind switched off is listed for that kind: a listed device may simply
@@ -494,8 +560,8 @@ and Node are not collected yet. A Windows device's section carries `python=na,no
 ### How to opt out
 
 Every component collection is **on by default**, and each of these switches turns it off. The
-daily collection follows the kill switches of the `component_inventory` plugin
-(`PUT /api/v1/plugin-config/component_inventory/kill-switch` with `enabled` false in the body;
+daily collection follows the kill switches of the `components` plugin
+(`PUT /api/v1/plugin-config/components/kill-switch` with `enabled` false in the body;
 add `?action=<action>` for one action). They reach the agents as extra lines of the collection-settings document (see
 "How saved settings reach machines"), within about a minute of the change plus one heartbeat.
 
@@ -504,7 +570,7 @@ add `?action=<action>` for one action). They reach the agents as extra lines of 
   (`switched_off`), nothing is walked, and the stored rows are kept and read `disabled`.
 - **The daily collection alone.** A switch on the `sweep` action does the same for the daily
   collection and leaves the four on-demand actions as they are.
-- **One kind.** A switch on `scan` (Java archives), `python`, `node` or `native` stops that kind
+- **One kind.** A switch on `java` (Java archives), `python`, `node` or `native` stops that kind
   in the daily collection: it is not walked, the token carries `<kind>=off`, and that kind's rows
   leave the device's list at its next report. A native-only opt-out is
   `{"enabled": false}` with `?action=native`. If every kind is off the facet sends `disabled`.
@@ -524,13 +590,13 @@ walking the kind (see [Upgrading](upgrading.md)).
 ### Cost, the gauge and the alert
 
 - **Cost of the last cycle.** The plugin publishes two heartbeat tags,
-  `yuzu.plugin.component_inventory.cycle_entries` (directory entries examined) and
-  `yuzu.plugin.component_inventory.cycle_ms` (milliseconds), for the last cycle that answered.
-  `scan` publishes six more of its own; the other actions publish none, and these are all the keys a
+  `yuzu.plugin.components.cycle_entries` (directory entries examined) and
+  `yuzu.plugin.components.cycle_ms` (milliseconds), for the last cycle that answered.
+  `java` publishes six more of its own; the other actions publish none, and these are all the keys a
   plugin may publish.
 - **The gauge.** `yuzu_software_facet_devices_at_limit{facet}` counts the devices whose `full` or
-  `delta` section of the facet carries `lim=1`: a cycle that ended at the 45-second or
-  400,000-entry limit. It is set with the other facet gauges and is 0 for the facets that never
+  `delta` section of the facet carries `lim=1`: a collection that ended unfinished, at its
+  8-slice or 6-minute limit or at a slice the device refused. It is set with the other facet gauges and is 0 for the facets that never
   carry the marker.
 - **The alert.** `YuzuInventoryComponentCycleAtLimit` (warning, 24-hour hold) fires when more than
   5% of the devices that sent component rows ended their last cycle at a limit, with at least 20
@@ -543,20 +609,20 @@ walking the kind (see [Upgrading](upgrading.md)).
 
 Alert `YuzuInventoryComponentCycleAtLimit` (warning).
 
-**What fired.** For the `component_inventory` facet, more than 5% of the devices whose last section was
-`full` or `delta` ended their last collection at the 45-second or 400,000-entry limit,
+**What fired.** For the `components` facet, more than 5% of the devices whose last section was
+`full` or `delta` ended their last collection unfinished, at its 8-slice or 6-minute limit or at a slice the device refused,
 with at least 20 such devices, for 24 hours. Each replica judges the share and the 20-device floor
 on its own snapshot of the fleet.
 
 **Check first.**
 
 1. List the devices with the hosts filter above (`component_coverage=incomplete`) and read each
-   device's `token`: `lim=1` with a `=part` kind is a walk the budget ended; `cut=` is a section cut
+   device's `token`: `lim=1` with a `=part` kind is a pass that ended unfinished; `cut=` is a section cut
    at the row or byte limit.
 2. Are they one OS, one kind or one application tree? A Mac with very large applications under
-   `/Applications` reaches the entry budget before the later roots; read the answer as the part
+   `/Applications` takes more slices to reach the later roots; read the answer as the part
    of the host reached.
-3. Read `yuzu.plugin.component_inventory.cycle_entries` and `.cycle_ms` of a few devices to see
+3. Read `yuzu.plugin.components.cycle_entries` and `.cycle_ms` of a few devices to see
    how far from the limit the others are.
 
 **Fix.** The limits are fixed in the agent and change only with an agent release. If the share
@@ -585,8 +651,8 @@ on a few at-limit devices to see which walk is largest.
   machine root is dropped, and the agent logs how many. `anchor_app` is one folder name, never a
   path. Every text field of a component row comes from the host's files and is attacker-plantable:
   it is clamped to the field limit on the wire and must stay escaped wherever it is shown.
-- **Mount points.** `device_ci` replaces a volume or partition mount point under a user profile or
-  under `/Volumes` with `[redacted]`.
+- **Mount points.** `device_ci` replaces a volume or partition mount point under a user profile,
+  under `/Volumes`, or under `/media` or `/run/media` with `[redacted]`.
 - **Licences.** `software_licensing` replaces the per-user reference with a keyed hash by default;
   the key never leaves the agent.
 
@@ -596,7 +662,7 @@ The `device_ci` source collects the machine's stable hardware and OS identity as
 
 It is collected via the existing `hardware` (incl. a new `system` action for
 serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
-**excludes volatile telemetry** — free disk space, uptime, IP addresses —
+**excludes volatile telemetry** — free disk space, uptime, the device's own IP addresses —
 deliberately: those change between cycles and would flip the content hash every
 sync, defeating the hash-skip protocol.
 
@@ -606,10 +672,12 @@ sync, defeating the hash-skip protocol.
   read that stays hung or keeps failing keeps it from updating.
 - **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
   are device-persistent identifiers — treat as potentially personal data where a
-  device is person-assigned. The same **`--inventory-disable`** flag suppresses
+  device is person-assigned. The `fc_hba` and `iscsi` sections declare Fibre Channel port and
+  node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
+  read for them in this build. The same **`--inventory-disable`** flag suppresses
   `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
-  or partition mount point under a user profile or under `/Volumes` is replaced with
-  `[redacted]` before it is sent. That removes one route to a personal name and is not a
+  or partition mount point under a user profile, under `/Volumes`, or under `/media` or
+  `/run/media` is replaced with `[redacted]` before it is sent. That removes one route to a personal name and is not a
   consent mechanism; other folder mounts, free text in the other columns, and the device
   name, domain and OU are sent as the machine reports them.
 - **Pipes in firmware text.** The `hardware` plugin writes a literal `|` in a CPU model or a
@@ -626,14 +694,12 @@ sync, defeating the hash-skip protocol.
   `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
   levels means "not collected", not "the device has none". A reason of the form
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
-  means the installed plugin predates the section; `agent:plugin_not_loaded` means the
-  disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
-  Windows volume probe was not run, because it has no deadline and the daily sync must not
-  block on a wedged drive, so the Windows `volume` section is `unavailable` with no rows;
-  `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. The Windows reason
-  is expected on every Windows host and needs no action; the operator-triggered `volumes` action
-  still works there. To see how many devices report each state, query
+  means the loaded plugin does not have the action; `agent:plugin_not_loaded` means the plugin
+  that serves the section (`disk_actions` or `san_inventory`) is not loaded on that host;
+  `agent:mount_points_redacted` means at least one mount point under a user profile, under
+  `/Volumes`, or under `/media` or `/run/media` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
+  read that does not complete is not a section state: the agent skips that day's collection and the
+  stored record stands. To see how many devices report each state, query
   `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
   A reason ending `agent_cap:<kept>/<total>`
   means the agent kept only the first `kept` of `total` rows (it caps each list to
@@ -642,7 +708,7 @@ sync, defeating the hash-skip protocol.
   independently: one section being unavailable never stops the others, or the base device
   fields, from being reported.
 
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections now report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux and macOS still report `<os>:planned` for the four. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares the new keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
+On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); on Linux the same four sections report data (from `/sys/class/dmi/id` or the SMBIOS table, `/proc/swaps` and `/etc/machine-id`), and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns. A Linux section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `linux:dmi:serial_denied`, `linux:dmi:absent`, `linux:swap:malformed_rows`, `linux:swap:unrecognised` or `linux:machine_id:invalid`. A Mac reports `swap`, and reads `unavailable` for `chassis` and `baseboard` (`macos:public_smbios_api:absent`) and `machine_id` (`macos:os_machine_id:absent`). A Mac's `dimm` section is always `constrained` with `macos:per_dimm_api:absent` (macOS has no per-DIMM source; the one row is the memory total), which is the expected answer; any other reason token means the total, type or manufacturer could not be read. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares these keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
 
 
 ## App usage inventory (`app_usage`)
@@ -694,7 +760,7 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
 | What | Where |
 |---|---|
 | Per-source ingest outcomes and apply time | `yuzu_inventory_ingest_total{source,outcome}`, `yuzu_inventory_ingest_duration_seconds{source,phase}` |
-| Per-section outcomes of the installed-software report | `yuzu_inventory_section_ingest_total{facet,outcome}` (the `component_inventory` facet included) |
+| Per-section outcomes of the installed-software report | `yuzu_inventory_section_ingest_total{facet,outcome}` (the `components` facet included) |
 | Devices by section status; the share at a limit | `yuzu_software_facet_devices{facet,status}`, `yuzu_software_facet_devices_at_limit{facet}` |
 | Collection time | `yuzu_software_facet_duration_ms{facet,quantile}`: it covers every measured section, status-only ones included (a section whose status is `full`, `delta`, `constrained`, `timeout` or `oversize` on an enabled facet), and it is each device's last **sent** section: a device whose facet did not change sends nothing, so its figure is that of the day it last sent one, not refreshed daily |
 | Settings delivery | `yuzu_server_inventory_settings_push_total` and the two related counters, alert `YuzuInventorySettingsPushLoop` |
@@ -705,7 +771,7 @@ Definitions, labels and the alerts are in [Metrics](metrics.md). Symptoms, cause
 quiet or failing sync (a plugin not loaded, a section stuck `constrained` or `timeout`, a refused
 section, a `need_full` spike, a Mac's Homebrew software marked unconfirmed) are under
 "Troubleshooting" in [Installed-software inventory](inventory.md#troubleshooting). For a device
-that shows no components: check its `component_inventory` facet on
+that shows no components: check its `components` facet on
 `GET /api/v1/inventory/software/hosts/{agent_id}`. `not_collected` with `awaiting_settings` is the
 first-collection hold and with `not_loaded` the plugin is not loaded; `disabled` is a switch; `constrained` or `timeout` names the cause in its
 token; a `full` section with `=part` is a partial walk.
@@ -735,6 +801,7 @@ Every number in this document, with the named constant it comes from, where the 
 | 7 days, the full resend of the other sources | `SyncScheduler::kFullFloor` | `agents/core/src/sync_scheduler.hpp` |
 | 0 to 86,400 seconds, `delay_max_s` | `kSyncNowMaxDelaySeconds` | `agents/core/src/sync_now_decision.hpp` |
 | 10 minutes, a collected facet is reused | `kPassCooldown` | `agents/core/src/sync_source_installed_software.hpp` |
+| 60 seconds, the limit of a `device_ci` section action | `kDeviceCiSectionLimit` | `agents/core/src/sync_source_device_ci.hpp` |
 | 120 seconds and 60 seconds, the worker limits | `kSlowActionLimit`; `InventoryAction::time_limit` (default 60) | `agents/core/src/sync_source_installed_software.cpp` |
 | 3 seconds, the shutdown wait; exit code 3 | `kOrphanDrainGrace`; `hard_exit(3)` | `agents/core/src/hard_exit.hpp`; `agents/core/src/agent.cpp` |
 | 20 seconds, the shutdown watchdog; exit code 4 | `kShutdownDeadlineGrace`; `hard_exit(4)` | `agents/core/src/agent.cpp` |
@@ -750,19 +817,20 @@ Every number in this document, with the named constant it comes from, where the 
 | 30 days, the `app_usage` window | `kDefaultDays` | `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
 | 10,000 records and 1 MiB, the `software_licensing` report | `kMaxRecords`, `kMaxBlobBytes` | `agents/core/src/sync_source_software_licensing.cpp` |
-| 45 seconds, one cycle | `SweepLimits::max_wall` | `agents/plugins/component_inventory/src/component_sweep.hpp` |
-| 400,000 directory entries, one cycle | `SweepLimits::max_entries` | `agents/plugins/component_inventory/src/component_sweep.hpp` |
-| 50,000 entries read from one directory | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/component_inventory/src/component_sweep.hpp`, `component_walk.hpp` |
-| 20,000 rows, one cycle and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/component_inventory/src/component_sweep.hpp`, `component_walk.hpp` |
-| 3 MiB of row text, one cycle | `SweepLimits::max_output_bytes` | `agents/plugins/component_inventory/src/component_sweep.hpp` |
-| A sixteenth of each budget kept for every walked kind; with n kinds walked one dense kind gets at most (17 - n)/16: 13/16 with four kinds walked (16,250 rows and 2.4375 MiB), 15/16 with two | `SharedBudget::floor` (`cap / 16`), `SharedBudget::pool` (`cap - walked * floor`) | `agents/plugins/component_inventory/src/component_sweep.hpp` |
+| 45 seconds, one slice (43 seconds of walking, 2 seconds to build the answer) | `kSliceWall`, `kWalkWall`, `kAnswerReserve` | `agents/plugins/components/src/component_slice.hpp` |
+| 2,000,000 directory entries, one slice | `SweepLimits::max_entries` | `agents/plugins/components/src/component_sweep.hpp` |
+| 8 slices and 6 minutes, one collection | `kComponentMaxSlices`, `kComponentPassWall` | `agents/core/src/sync_source_installed_software.cpp` |
+| 50,000 names read from one directory page | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
+| 20,000 rows, one slice and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
+| 3 MiB of row text, one slice | `SweepLimits::max_output_bytes` | `agents/plugins/components/src/component_sweep.hpp` |
+| A sixteenth of each budget kept for every walked kind; with n kinds walked one dense kind gets at most (17 - n)/16: 13/16 with four kinds walked (16,250 rows and 2.4375 MiB), 15/16 with two | `SharedBudget::floor` (`cap / 16`), `SharedBudget::pool` (`cap - walked * floor`) | `agents/plugins/components/src/component_sweep.hpp` |
 | 60 seconds, the hard stop of the sweep call | `kComponentLimit` | `agents/core/src/sync_source_installed_software.cpp` |
-| 32 levels of depth | `WalkLimits::max_depth` | `agents/plugins/component_inventory/src/component_walk.hpp` |
-| 8 levels of depth for Python | `python_limits()` | `agents/plugins/component_inventory/src/component_pkg_scan.hpp` |
-| At most 8 nested `node_modules` | `kMaxNodeNesting` | `agents/plugins/component_inventory/src/component_node_parsers.hpp` |
-| 3,000 rows per application folder | `WalkLimits::max_rows_per_anchor` | `agents/plugins/component_inventory/src/component_walk.hpp` |
-| 5,000 rows for native | `native_limits()` | `agents/plugins/component_inventory/src/component_native_scan.hpp` |
+| 32 levels of depth | `WalkLimits::max_depth` | `agents/plugins/components/src/component_walk.hpp` |
+| 8 levels of depth for Python | `python_limits()` | `agents/plugins/components/src/component_pkg_scan.hpp` |
+| At most 8 nested `node_modules` | `kMaxNodeNesting` | `agents/plugins/components/src/component_node_parsers.hpp` |
+| 3,000 rows per application folder | `WalkLimits::max_rows_per_anchor` | `agents/plugins/components/src/component_walk.hpp` |
+| 5,000 rows for native | `native_limits()` | `agents/plugins/components/src/component_native_scan.hpp` |
 | `budget_time`, `budget_entries`, `lim=1` | `kComponentBudgetTime`, `kComponentBudgetEntries` | `agents/core/src/sync_source_installed_software.hpp` |
-| `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.component_inventory.*` | `agents/plugins/component_inventory/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
+| `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.components.*` | `agents/plugins/components/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 8 heartbeat keys a plugin may publish | `kPluginHeartbeatMaxKeys` | `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 5%, 20 devices, 24 hours, the alert | `> 0.05`, `>= 20`, `for: 24h` of `YuzuInventoryComponentCycleAtLimit` | `docs/prometheus/yuzu-alerts.yml` |

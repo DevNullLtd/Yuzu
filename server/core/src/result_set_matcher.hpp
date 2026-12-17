@@ -214,7 +214,8 @@ inline constexpr std::string_view kStaleSourceMessage =
 /// Count the rows in an echo `echo.sql` response `output`. The echo plugin emits
 /// a `__schema__|col|col` header line, one `|`-joined line per row, then a
 /// `__total__|N` trailer (see agents/plugins/echo do_sql). Returns N from the
-/// trailer when present; otherwise counts data lines. An `error|...` output
+/// trailer when present and well-formed (all digits, non-negative, fits an int);
+/// otherwise counts data lines. An `error|...` output
 /// (the echo failure shape) returns 0. Exposed for direct testing.
 int echo_row_count(std::string_view output);
 

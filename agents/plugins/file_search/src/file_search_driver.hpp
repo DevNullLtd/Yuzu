@@ -9,8 +9,9 @@
  *      boundary is called) and refuse invalid GovernorLimits before a governor is built;
  *   2. take the single-flight slot (a second call answers `busy` at once, touching nothing);
  *   3. drop abandoned workers that have returned; two still blocked in a volume answer `busy`;
- *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable), plan the
- *      volumes and check the cursor against the plan (a changed unit set ends the search with
+ *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable; none read
+ *      while the stop flag is set answers `failed`, cancelled), plan the
+ *      volumes (the trees of the plan, in order: the cursor index counts them) and check the cursor against the plan (a changed unit set ends the search with
  *      mount_table_changed, and the same mounts under the other source with the retryable
  *      source_changed);
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
@@ -54,14 +55,16 @@
  * block (volume, gap, gaps_dropped, volumes_dropped, coverage rows), the cursor row when one is issued, and
  * last the one `search` trailer. An invalid or busy answer is the trailer alone (busy: the slot is taken or two
  * workers blocked in volumes are recorded, or the device is busy, `search|busy|device_busy`, retried with the
- * same cursor). An empty answer is therefore never confusable with a failed or partial one: the trailer says
+ * same cursor; a busy or failed first step of an approved search also carries one start-token `cursor` row,
+ * file_search_start.hpp). An empty answer is therefore never confusable with a failed or partial one: the trailer says
  * which, and the coverage row says whether it is complete. The coverage row also says which load signals read
  * busy and which could not be read: what the slice's worker reported, or none and all where no worker result
  * exists.
  *
  * THE VERDICT lives in the coverage row, cumulative across slices through the cursor's prior_gaps, and
  * reads partial for anything not searched: a refused mount (counted once, on the first slice, and again only
- * if the refused set changes), a stalled volume, a gap, a dropped volume, an unfinished search.
+ * if the refused set changes), a stalled volume, a gap, a dropped volume (counted in prior_gaps once, so it holds
+ * after the table shrinks), an unfinished search.
  */
 #pragma once
 
@@ -232,35 +235,45 @@ struct DoneOnExit {
     }
 };
 
+/// Why a blockable query gave no value: it is blocked in the system (this one timed out, or an earlier one has not
+/// returned), or no worker could be had to ask it.
+enum class QueryFailure { blocked, not_asked };
+
 /// The ONE rule of a query that can block in the system (the Windows volume reader), over an injected bounded
 /// runner so a portable test drives it. While a query for `volume` (the spelling the caller asked under) is
-/// recorded as blocked in `blocked`, nothing is asked and the answer is nullopt: each retry would leave one
+/// recorded as blocked in `blocked`, nothing is asked and the answer is `blocked`: each retry would leave one
 /// more thread behind. Otherwise `query` runs through `run` wrapped so its done flag is set when it returns,
 /// even by exception; a timeout records that flag (a flag already set records nothing: the query finished,
-/// or threw, before the record), and only a completed run yields the value.
+/// or threw, before the record), and only a completed run yields the value. A timeout answers `blocked` even when
+/// the query has returned since: its outcome was a timeout, not a worker that could not be had.
 template <typename Result>
-[[nodiscard]] std::optional<Result> bounded_blockable_query(BlockedQueries& blocked, const std::string& volume,
+[[nodiscard]] std::expected<Result, QueryFailure> bounded_blockable_query(BlockedQueries& blocked, const std::string& volume,
                                                             std::chrono::milliseconds timeout,
                                                             const BoundedRunner<Result>& run,
                                                             std::function<Result()> query) {
     if (blocked.blocked(volume))
-        return std::nullopt;
+        return std::unexpected(QueryFailure::blocked);
     const DoneFlag done = make_done_flag();
     RunOutcome<Result> ran = run(timeout, [done, query = std::move(query)]() -> Result {
         const DoneOnExit finished{done};
         return query();
     });
-    if (ran.status == RunStatus::timed_out)
+    if (ran.status == RunStatus::timed_out) {
         blocked.add(volume, done);
-    if (ran.status != RunStatus::completed)
-        return std::nullopt;
-    return std::move(ran.value);
+        return std::unexpected(QueryFailure::blocked);
+    }
+    if (ran.status != RunStatus::completed || !ran.value)
+        return std::unexpected(QueryFailure::not_asked);
+    return std::move(*ran.value);
 }
 
 struct DirTally {
     std::size_t matches{0};
     bool capped{false};
 };
+
+// A declared product name that was kept fits the matcher's name cap, so product_matches always answers.
+static_assert(yuzu::shared::binary_version::kMaxProductNameBytes <= fsr::kMaxCanonicalNameBytes);
 
 /// What one file's header read means for a search that carries a version or product filter.
 enum class VersionVerdict {
@@ -271,7 +284,9 @@ enum class VersionVerdict {
 
 /// ONE rule for the whole filter. A recognised binary that parsed is judged field by field: each filter that is
 /// set is tested against its own field, and a field the file does not declare fails that filter only. A file that
-/// is no binary is a clean non-match. Anything else, and a read that did not complete, is `unreadable`.
+/// is no binary is a clean non-match. Anything else, and a read that did not complete, is `unreadable`. So is a
+/// product name too long to have been kept (`product_name_over`) under a product filter: a pattern with a `*` may
+/// match it, so it is a gap, never a miss. The product filter is a pattern over the ASCII-folded declared name.
 [[nodiscard]] inline VersionVerdict judge_version(const std::optional<fsr::VersionFilter>& want_version,
                                                   const std::string& want_product, const VersionFacts& v) {
     namespace bv = yuzu::shared::binary_version;
@@ -283,9 +298,12 @@ enum class VersionVerdict {
         return VersionVerdict::unreadable;
     if (want_version && (v.facts.version.empty() || !want_version->matches(v.facts.version)))
         return VersionVerdict::skip;
-    if (!want_product.empty() &&
-        (v.facts.product_name.empty() || fsr::fold_ascii(v.facts.product_name) != want_product))
-        return VersionVerdict::skip;
+    if (!want_product.empty()) {
+        if (v.facts.product_name_over)
+            return VersionVerdict::unreadable;
+        if (v.facts.product_name.empty() || !fsr::product_matches(want_product, v.facts.product_name))
+            return VersionVerdict::skip;
+    }
     return VersionVerdict::report;
 }
 
@@ -392,6 +410,19 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return dir;
         };
 
+        // The folder the walk's depth gap would name for a name in `dir`: the ancestor of `dir` one level deeper than the
+        // walk enters (a walk of the volume stops at the first folder past kMaxPositionDepth and names it), or `dir`
+        // itself when it is that folder. Every name beneath one such folder gives the same gap, whatever its depth.
+        const auto boundary_folder = [&](const std::string& dir) {
+            std::size_t at = in.unit.mount_point.size();
+            for (std::size_t level = 0; level <= fsr::kMaxPositionDepth; ++level) {
+                at = dir.find('/', at + 1);
+                if (at == std::string::npos)
+                    return dir;
+            }
+            return dir.substr(0, at);
+        };
+
         // One matched name to its rows, the one code both sources use, in the two steps NtfsEmit names so that a
         // file's names are counted all or none. `make_name` reads the name's facts and builds its rows and counts
         // nothing: what counting it does (the folder's tally, a gap) waits in `made_per_dir` and `effects`, and its
@@ -426,7 +457,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             if (from_records && static_cast<std::size_t>(std::count(
                                     dir.begin() + static_cast<std::ptrdiff_t>(in.unit.mount_point.size()), dir.end(),
                                     '/')) > fsr::kMaxPositionDepth)
-                return refuse_folder(dir, fsr::GapCause::depth);
+                return refuse_folder(boundary_folder(dir), fsr::GapCause::depth);
             const std::string full = fsw::walk_detail::join(dir, e.name);
             if (per_dir[dir].matches + made_per_dir[dir] >= kMaxMatchesPerDirectory) {
                 effects.push_back([&, dir] {
@@ -496,7 +527,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             const std::size_t bytes = row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1) +
                                       (version_row.empty() ? 0 : version_row.size() + 1);
             const std::size_t lines = 1 + (extents_row.empty() ? 0 : 1) + (version_row.empty() ? 0 : 1);
-            // only the NTFS source gets here: the walk stops on rows_full first
+            // only the NTFS source gets here: the walk stops on stop_requested first
             if (!budget.fits(made_bytes + bytes, made_lines + lines))
                 return Emitted::no_room;
             made_bytes += bytes;
@@ -535,7 +566,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         // device has stayed busy and once the slice is given up on; the walker asks it before every entry and
         // every listing.
         const std::size_t reserve_rows = filtering ? 3 : 2;
-        const std::function<bool()> rows_full = [&] {
+        const std::function<bool()> stop_requested = [&] {
             return !budget.fits(reserve_rows * kMaxMatchRowBytes, 0) || (in.stop && in.stop()) || gov.yield_due() ||
                    in.given_up->load();
         };
@@ -544,12 +575,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             const NtfsOps reads = in.make_ntfs_ops ? in.make_ntfs_ops(in.unit) : NtfsOps{};
             NtfsEnumResult found =
                 enumerate_ntfs(reads, in.unit.mount_point, in.resume, in.walk, gov.deadline(), consider, emit,
-                               rows_full, [&gov] { gov.pace(); }, in.now, in.sleep);
+                               stop_requested, [&gov] { gov.pace(); }, in.now, in.sleep);
             out.walk = std::move(found.walk);
             out.source_end = found.end;
         } else {
             out.walk = fsw::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
-                                        fsw::kMaxOrderedRetainedBytes, rows_full);
+                                        fsw::kMaxOrderedRetainedBytes, stop_requested);
         }
         out.cancelled = in.stop && in.stop();
         out.load = load.report();
@@ -646,6 +677,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
     // 4. the mount table, the plan, the cursor against the plan
     const auto table = b.read_mounts ? b.read_mounts(req.query.root) : std::nullopt;
+    if (!table && b.stop_requested && b.stop_requested()) // the reader ended on the stop flag: not a read fault
+        return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
+                        fsr::to_token(fsr::Reason::cancelled), {}, 0);
     if (!table || table->malformed > 0)
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
@@ -660,12 +694,16 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                                                        : fsr::Reason::mount_table_changed;
         return conclude(seed_envelope(inner, plan), {}, Status::failed, fsr::to_token(why), {}, 0);
     }
-    if (outer && outer->index >= plan.units.size())
+    const std::vector<const Unit*> tree_list = trees(plan); // what the cursor index counts
+    if (outer && outer->index >= tree_list.size())
         return bare(Status::invalid, to_token(RequestError::bad_cursor));
 
     const std::size_t index = outer ? outer->index : 0;
     const bool emit_refused = !outer || outer->refused_hash != plan.refused_hash;
     const std::size_t refused_counted = emit_refused ? plan.refused.size() : 0;
+    // A volume the plan could not list is never searched. The running count carries that, once, so a later slice
+    // whose plan lists every volume (a refused mount went away) still reads partial.
+    const std::size_t dropped_counted = inner.prior_gaps == 0 ? plan.volumes_dropped : 0;
 
     fsr::CoverageEnvelope env = seed_envelope(inner, plan);
     const auto add_refused_rows = [&] {
@@ -675,12 +713,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     };
 
     // Nothing to walk: every mount in scope was refused (or none could be planned). Never complete.
-    if (plan.units.empty()) {
+    if (tree_list.empty()) {
         add_refused_rows();
         return conclude(env, {}, Status::ok, fsr::to_token(fsr::Reason::none), {}, 0);
     }
-    const Unit& unit = plan.units[index];
-    const bool last_unit = index + 1 >= plan.units.size();
+    const Unit& unit = *tree_list[index];
+    const bool last_unit = index + 1 >= tree_list.size();
     const Lineage lineage{qh, inner.sequence, inner.generation};
 
     fsr::VolumeCoverage vol;
@@ -724,10 +762,10 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // unstable): said, never silent, each with the reason on the `search` row. An end whose previous cursor
     // stands, a cancel, a changed mount table and a refused cursor do not call it.
     const auto not_searched_rest = [&](std::size_t from, fsr::Reason why) {
-        for (std::size_t i = from; i < plan.units.size(); ++i) {
+        for (std::size_t i = from; i < tree_list.size(); ++i) {
             fsr::VolumeCoverage v;
-            v.mount_point = plan.units[i].mount_point;
-            v.fstype = plan.units[i].fstype;
+            v.mount_point = tree_list[i]->mount_point;
+            v.fstype = tree_list[i]->fstype;
             v.state = fsr::VolumeState::not_searched;
             v.reason = why;
             env.volumes.push_back(std::move(v));
@@ -740,7 +778,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         vol.reason = fsr::Reason::stalled;
         emit_vol();
         counters.stalled = 1;
-        const NextCursor next = next_cursor_for(true, {}, false, 1 + refused_counted);
+        const NextCursor next = next_cursor_for(true, {}, false, 1 + refused_counted + dropped_counted);
         if (!next) {
             if (next.error().rest)
                 not_searched_rest(index + 1, *next.error().rest);
@@ -771,7 +809,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .now = b.now,
                    .sleep = b.sleep,
                    .stop = b.stop_requested,
-                   .check_root = !outer,
+                   .check_root = !outer && req.query.root != fsr::kAllVolumesRoot, // each unit's own walk opens its root
                    .os = b.os,
                    .done = done,
                    .given_up = given_up};
@@ -846,7 +884,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     const bool complete = res.stop == fsw::Stop::complete;
     const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
     out.load.yielded = yielded;                       // a walk that completed did not end early
-    const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted;
+    const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted + dropped_counted;
 
     if (w.cancelled) { // the agent is shutting down: nothing is carried, nothing is retried
         vol.state = fsr::VolumeState::partial;

@@ -28,8 +28,9 @@ trap "rm -rf $TOPDIR" EXIT
 
 mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
-# Copy sources — handle both flat layout and meson build layout
-for bin in yuzu-server yuzu-agent; do
+# Copy sources — handle both flat layout and meson build layout. yuzu-session-helper is the agent's
+# user-session helper (docs/user-session-bridge.md, "Linux"); like the other two it is required.
+for bin in yuzu-server yuzu-agent yuzu-session-helper; do
     if [[ -f "$BIN_DIR/$bin" ]]; then
         cp "$BIN_DIR/$bin" "$TOPDIR/SOURCES/"
     else
@@ -41,6 +42,9 @@ done
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-server.service" "$TOPDIR/SOURCES/"
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-agent.service" "$TOPDIR/SOURCES/"
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-agent-dmi-snapshot.sh" "$TOPDIR/SOURCES/"
+# The user units that start the session helper in each user's own systemd manager
+cp "$SCRIPT_DIR/../../../deploy/systemd/user/yuzu-session-helper.path" "$TOPDIR/SOURCES/"
+cp "$SCRIPT_DIR/../../../deploy/systemd/user/yuzu-session-helper.service" "$TOPDIR/SOURCES/"
 # Read-only firewall snapshot broker (ADR-3007): socket unit, per-connection service unit, script
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-fw-snapshot.socket" "$TOPDIR/SOURCES/"
 cp "$SCRIPT_DIR/../../../deploy/systemd/yuzu-fw-snapshot@.service" "$TOPDIR/SOURCES/"

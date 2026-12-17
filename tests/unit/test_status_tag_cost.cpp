@@ -7,6 +7,7 @@
 // `map<string,string> status_tags = 3` is the same map shape StatusTags will carry), so the
 // estimates are encodings, not guesses.
 
+#include "clock_offset.hpp"
 #include "status_tag_cost.hpp"
 
 #include "agent.pb.h"
@@ -292,6 +293,11 @@ TEST_CASE("TagCostMeter: per-beat movers count as interval in the ex-movers mete
           "[status_tags][cost]") {
     CHECK(tc::is_per_beat_mover("yuzu.dex_observed"));
     CHECK(tc::is_per_beat_mover("yuzu.guardian_journal_bytes"));
+    // The clock-offset pair moves by a few ms a beat; the jump tags change only on a jump.
+    CHECK(tc::is_per_beat_mover(yuzu::agent::clockoff::kClockTagOffsetMs));
+    CHECK(tc::is_per_beat_mover(yuzu::agent::clockoff::kClockTagUncertMs));
+    CHECK_FALSE(tc::is_per_beat_mover(yuzu::agent::clockoff::kClockTagJumps));
+    CHECK_FALSE(tc::is_per_beat_mover(yuzu::agent::clockoff::kClockTagLastJumpMs));
     CHECK_FALSE(tc::is_per_beat_mover("yuzu.guardian_journal"));
     CHECK_FALSE(tc::is_per_beat_mover("yuzu.healthy"));
     // Bounded by the class table: an unlisted key with the stem is not a mover.
@@ -305,6 +311,8 @@ TEST_CASE("TagCostMeter: per-beat movers count as interval in the ex-movers mete
     for (int beat = 0; beat < 41; ++beat) {
         tags["yuzu.dex_observed"] = std::to_string(beat);
         tags["yuzu.guardian_journal_bytes"] = std::to_string(beat * 100);
+        tags[yuzu::agent::clockoff::kClockTagOffsetMs] = std::to_string(-beat);
+        tags[yuzu::agent::clockoff::kClockTagUncertMs] = std::to_string(10 + beat);
         if (beat == 20)
             tags["yuzu.healthy"] = "0"; // one real change
         (void)all.observe(tags);

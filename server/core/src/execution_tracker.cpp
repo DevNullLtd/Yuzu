@@ -13,6 +13,7 @@
 #include "secure_random.hpp"
 
 #include <yuzu/audit_retention_rules.hpp>
+#include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
 
 #include <libpq-fe.h>
@@ -69,7 +70,7 @@ constexpr const char* kReadDegradeMetric = "yuzu_server_execution_tracker_read_d
 
 constexpr std::array kReadDegradeMethods{ // CTAD: the compiler counts, so no trailing null slot
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children",     "get_coverage",  "overlay_server_outcomes"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes", "get_targets"};
 constexpr const char* kMethodQueryExecutions = kReadDegradeMethods[0];
 constexpr const char* kMethodGetExecution = kReadDegradeMethods[1];
 constexpr const char* kMethodGetAgentStatuses = kReadDegradeMethods[2];
@@ -77,6 +78,7 @@ constexpr const char* kMethodGetAgentStatusesForExecutions = kReadDegradeMethods
 constexpr const char* kMethodGetChildren = kReadDegradeMethods[4];
 constexpr const char* kMethodGetCoverage = kReadDegradeMethods[5];
 constexpr const char* kMethodOverlayServerOutcomes = kReadDegradeMethods[6];
+constexpr const char* kMethodGetTargets = kReadDegradeMethods[7];
 
 constexpr std::array kReadDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                          "query_error"};
@@ -674,6 +676,14 @@ const std::vector<pg::PgMigration>& migrations() {
         // metadata-only ADD COLUMN, no table rewrite.
         {12,
          "ALTER TABLE command_execution ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT '';"},
+        // v13 (#9163): the OWNER the server recorded for the dispatch, beside the plugin (v6) and
+        // the action (v12): the opaque `execution_owner_key` of the operator session that
+        // dispatched it. Rows written before this migration, and every dispatch recorded without an
+        // owner (system, scheduler, hand-built callers), read '', which owns nothing: a reader
+        // that binds a poll to an owner never admits it. Constant default: a metadata-only ADD
+        // COLUMN, no table rewrite.
+        {13,
+         "ALTER TABLE command_execution ADD COLUMN IF NOT EXISTS owner_key TEXT NOT NULL DEFAULT '';"},
     };
     return kMigrations;
 }
@@ -1025,10 +1035,10 @@ void ExecutionTracker::seed_read_degrade_metrics(yuzu::MetricsRegistry& metrics)
     // HELP text is 7-bit ASCII (scripts/ci/check-metrics-help-ascii.sh).
     metrics.describe(
         kReadDegradeMetric,
-        "ExecutionTracker reads (the six _checked readers and overlay_server_outcomes) that "
+        "ExecutionTracker reads (the seven _checked readers and overlay_server_outcomes) that "
         "returned a degraded answer instead of data, by method (query_executions|get_execution|"
         "get_agent_statuses|get_agent_statuses_for_executions|get_children|get_coverage|"
-        "overlay_server_outcomes) and reason: store_not_open (the "
+        "overlay_server_outcomes|get_targets) and reason: store_not_open (the "
         "tracker never opened; a running server refuses to boot in that state, so this stays 0), "
         "pool_acquire_timeout (no connection lease was obtained: pool saturated, database "
         "unreachable or in connect backoff, or shutdown), query_error (a lease was held and "
@@ -1445,6 +1455,113 @@ ExecutionTracker::get_children_checked(const std::string& parent_id,
         spdlog::warn("ExecutionTracker::get_children_checked degraded: statement-timeout/"
                      "query failure");
         note_read_degrade(metrics_, kMethodGetChildren, kReasonQueryError);
+        return std::nullopt;
+    }
+    return out;
+}
+
+std::optional<ExecutionTargetPage>
+ExecutionTracker::get_targets_checked(const std::string& execution_id,
+                                      const ExecutionTargetQuery& q,
+                                      const ExecutionScope& scope) const {
+    if (!open_) {
+        note_read_degrade(metrics_, kMethodGetTargets, kReasonStoreNotOpen);
+        return std::nullopt;
+    }
+    const int limit = std::clamp(q.limit, 1, kExecutionTargetPageMax);
+    // Every value is bound; only the column names and placeholder numbers are spelled here. The
+    // visible-agent test sits BEFORE the LIMIT (the same rule ADR-0017 INV-3 sets for the list
+    // reads), so a confined page is full of visible rows. The primary key
+    // (execution_id, agent_id) serves the equality, the keyset bound and the order.
+    std::string sql = "SELECT agent_id, disposition, outcome, resolved_at, last_signal_at FROM "
+                      "execution_tracker.execution_target WHERE execution_id = $1";
+    std::vector<std::string> params{execution_id};
+    int idx = 2;
+    if (q.after_agent_id) {
+        sql += " AND agent_id > $" + std::to_string(idx++);
+        params.push_back(*q.after_agent_id);
+    }
+    const auto add_any = [&](const char* column, const std::vector<std::string>& values) {
+        const std::vector<std::string_view> views(values.begin(), values.end());
+        sql += std::string(" AND ") + column + " = ANY($" + std::to_string(idx++) + "::text[])";
+        params.push_back(pg::to_text_array(views));
+    };
+    if (scope)
+        add_any("agent_id", scope->visible_agents);
+    if (!q.dispositions.empty())
+        add_any("disposition", q.dispositions);
+    if (!q.outcomes.empty())
+        add_any("outcome", q.outcomes);
+    // One row past the limit tells "more rows" from "exactly a full page"; it is trimmed below.
+    sql += " ORDER BY agent_id LIMIT $" + std::to_string(idx++);
+    params.push_back(std::to_string(limit + 1));
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        spdlog::warn("ExecutionTracker::get_targets_checked degraded: pool exhausted");
+        note_read_degrade(metrics_, kMethodGetTargets, kReasonPoolTimeout);
+        return std::nullopt;
+    }
+    std::optional<ExecutionTargetPage> out;
+    const bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
+        // Must be the first statement of the transaction: the page and the run's list fields
+        // below then read ONE snapshot, so a record that commits between them cannot show as
+        // "recorded, complete, no rows".
+        pg::PgResult iso{PQexec(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")};
+        if (iso.status() != PGRES_COMMAND_OK)
+            return false;
+        pg::PgResult t = pg::exec_params(
+            c, (std::string("SET LOCAL statement_timeout = '") + kChildrenStatementTimeout + "'")
+                  .c_str(),
+            std::vector<std::string>{});
+        if (t.status() != PGRES_COMMAND_OK)
+            return false;
+        pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
+        if (res.status() != PGRES_TUPLES_OK)
+            return false;
+        ExecutionTargetPage page;
+        const int rows = PQntuples(res.get());
+        page.has_more = rows > limit;
+        const int take = page.has_more ? limit : rows;
+        page.rows.reserve(static_cast<std::size_t>(take));
+        for (int i = 0; i < take; ++i)
+            page.rows.push_back({col_str(res.get(), i, 0), col_str(res.get(), i, 1),
+                                 col_str(res.get(), i, 2), to_i64(col(res.get(), i, 3)),
+                                 to_i64(col(res.get(), i, 4))});
+        // The run's list fields and whether the caller can see any target of it, ignoring the
+        // filters and the keyset bound. Same transaction as the page: one lease, one snapshot
+        // boundary, one statement timeout. An open attempt (a send whose list is not saved yet,
+        // or one that threw before saving) reads as incomplete, as the coverage block reads it
+        // as unrecorded.
+        std::string meta_sql =
+            "SELECT e.target_population, e.targets_state, "
+            "e.targets_incomplete OR e.attempt_open, EXISTS ("
+            "SELECT 1 FROM execution_tracker.execution_target t WHERE t.execution_id = e.id";
+        std::vector<std::string> meta_params{execution_id};
+        if (scope) {
+            const std::vector<std::string_view> visible(scope->visible_agents.begin(),
+                                                        scope->visible_agents.end());
+            meta_sql += " AND t.agent_id = ANY($2::text[])";
+            meta_params.push_back(pg::to_text_array(visible));
+        }
+        meta_sql += ") FROM execution_tracker.executions e WHERE e.id = $1";
+        pg::PgResult meta = pg::exec_params(c, meta_sql.c_str(), meta_params);
+        if (meta.status() != PGRES_TUPLES_OK)
+            return false;
+        page.visible_any = !scope;
+        if (PQntuples(meta.get()) == 1) {
+            page.population = col_str(meta.get(), 0, 0);
+            page.targets_state = col_str(meta.get(), 0, 1);
+            page.targets_incomplete = col_str(meta.get(), 0, 2) == "t";
+            page.visible_any = !scope || col_str(meta.get(), 0, 3) == "t";
+        }
+        out = std::move(page);
+        return true;
+    });
+    if (!committed) {
+        spdlog::warn("ExecutionTracker::get_targets_checked degraded: statement-timeout/"
+                     "query failure");
+        note_read_degrade(metrics_, kMethodGetTargets, kReasonQueryError);
         return std::nullopt;
     }
     return out;
@@ -3057,7 +3174,10 @@ std::optional<std::int64_t> parse_reap_i64(const std::string& val) {
 bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
                                                const std::string& plugin, const std::string& action,
                                                const std::string& execution_id,
-                                               std::optional<std::chrono::milliseconds> lease_timeout) {
+                                               std::optional<std::chrono::milliseconds> lease_timeout,
+                                               const std::string& owner_key, bool* owner_conflict) {
+    if (owner_conflict)
+        *owner_conflict = false;
     if (!open_)
         return false;
     // A record without a plugin is not a provenance record (the reader treats one as absent), and
@@ -3100,8 +3220,16 @@ bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
     // sweep runs, silently dropping the exact provenance this table exists to carry. Matches
     // session_store's DB-clock-authority precedent (#3715).
     //
-    // ON CONFLICT: the PLUGIN and the ACTION are deliberately NOT updated (first writer wins; see
-    // the declaration).
+    // ON CONFLICT: the PLUGIN, the ACTION and the OWNER are deliberately NOT updated (first writer
+    // wins; see the declaration).
+    //
+    // Owner conflict (#9163): the DO UPDATE carries a WHERE that refuses the update when the stored
+    // owner and the incoming owner are BOTH non-empty and DIFFERENT. A refused update touches
+    // nothing (not created_at, not execution_id) and returns no row, which is how this function
+    // tells a conflict from a write. It is ONE statement on purpose: ON CONFLICT DO UPDATE locks
+    // the conflicting row and evaluates the WHERE against its latest committed version, so two
+    // racing writers cannot both pass the guard. A pre-read of the owner in a separate statement
+    // would leave a window between the read and the write. RETURNING makes the result TUPLES_OK.
     //
     // #3678: the same statement advances `dispatch_seq` (no extra round trip on this synchronous
     // pre-RPC path). It is consumed on a conflicting re-record too, which only over-counts: a
@@ -3110,15 +3238,32 @@ bool ExecutionTracker::record_command_dispatch(const std::string& command_id,
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO execution_tracker.command_execution "
-        "(command_id, plugin, action, execution_id, created_at) "
-        "SELECT $1::text, $2::text, $3::text, $4::text, extract(epoch FROM now())::bigint "
+        "(command_id, plugin, action, execution_id, owner_key, created_at) "
+        "SELECT $1::text, $2::text, $3::text, $4::text, $5::text, "
+        "extract(epoch FROM now())::bigint "
         "FROM (SELECT nextval('execution_tracker.dispatch_seq')) AS seq WHERE true "
         "ON CONFLICT (command_id) DO UPDATE SET "
         "execution_id = CASE WHEN EXCLUDED.execution_id = '' "
         "THEN execution_tracker.command_execution.execution_id ELSE EXCLUDED.execution_id END, "
-        "created_at = EXCLUDED.created_at",
-        std::vector<std::string>{command_id, plugin, action, execution_id});
-    if (res.status() != PGRES_COMMAND_OK) {
+        "created_at = EXCLUDED.created_at "
+        "WHERE execution_tracker.command_execution.owner_key = '' OR EXCLUDED.owner_key = '' "
+        "OR execution_tracker.command_execution.owner_key = EXCLUDED.owner_key "
+        "RETURNING 1",
+        std::vector<std::string>{command_id, plugin, action, execution_id, owner_key});
+    if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 0) {
+        // The guard refused the update: the id is already recorded for a different owner. Nothing
+        // was changed. The owner string is never logged (it is a username).
+        if (owner_conflict)
+            *owner_conflict = true;
+        if (record_failure_throttle.should_warn("record_command_dispatch_owner_conflict"))
+            spdlog::error("ExecutionTracker::record_command_dispatch: command_id={} is already "
+                          "recorded for a different owner; the record was left unchanged and this "
+                          "write was refused (first of a series; at most one log per 60 s per "
+                          "cause)",
+                          ::yuzu::log_id_token(command_id));
+        return false;
+    }
+    if (res.status() != PGRES_TUPLES_OK) {
         if (record_failure_throttle.should_warn("record_command_dispatch_write_failed"))
             spdlog::error("ExecutionTracker::record_command_dispatch: write failed for "
                           "command_id={} - this command's responses will be labelled unverified "
@@ -3168,7 +3313,7 @@ ExecutionTracker::lookup_command_record(const std::string& command_id,
     }
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT plugin, execution_id, action FROM execution_tracker.command_execution "
+        "SELECT plugin, execution_id, action, owner_key FROM execution_tracker.command_execution "
         "WHERE command_id = $1",
         std::vector<std::string>{command_id});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -3179,7 +3324,7 @@ ExecutionTracker::lookup_command_record(const std::string& command_id,
     if (PQntuples(res.get()) == 0)
         return std::nullopt; // genuine miss -- a forged or never-issued id, or a reaped record
     return CommandRecord{col_str(res.get(), 0, 0), col_str(res.get(), 0, 1),
-                         col_str(res.get(), 0, 2)};
+                         col_str(res.get(), 0, 2), col_str(res.get(), 0, 3)};
 }
 
 std::expected<CommandExecutionReapOutcome, std::string>
@@ -4559,27 +4704,41 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
             metrics_->counter("yuzu_exec_outbox_poll_horizon_rewind_total").increment();
     }
 
-    const int n = PQntuples(res.get());
+    // Copy the rows out and give the connection back BEFORE publishing. A publish runs
+    // every subscriber of the run on this thread, so holding the lease across the loop kept
+    // one pooled connection out of use for as long as any of them took.
+    struct Pending {
+        std::string execution_id, event_type, data, wxid;
+        bool is_terminal = false;
+    };
+    std::vector<Pending> pending;
+    {
+        const int n = PQntuples(res.get());
+        pending.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            if (PQgetisnull(res.get(), i, 0))
+                continue; // empty-window sentinel (LEFT JOIN, no matching outbox row)
+            pending.push_back({col_str(res.get(), i, 1), col_str(res.get(), i, 2),
+                               col_str(res.get(), i, 3), col_str(res.get(), i, 5),
+                               std::string(col(res.get(), i, 4)) == "t"});
+        }
+    }
+    res = pg::PgResult{};
+    lease.reset();
+
     std::string first_wxid, last_wxid;
     int published = 0;
-    for (int i = 0; i < n; ++i) {
-        if (PQgetisnull(res.get(), i, 0))
-            continue; // empty-window sentinel (LEFT JOIN, no matching outbox row)
-        const std::string execution_id = col_str(res.get(), i, 1);
-        const std::string event_type = col_str(res.get(), i, 2);
-        const std::string data = col_str(res.get(), i, 3);
-        const bool is_terminal = std::string(col(res.get(), i, 4)) == "t";
-        const std::string wxid = col_str(res.get(), i, 5);
+    for (const auto& row : pending) {
         if (published == 0)
-            first_wxid = wxid;
-        last_wxid = wxid;
+            first_wxid = row.wxid;
+        last_wxid = row.wxid;
         // Re-publish onto the LOCAL bus with a per-channel counter id (HA WS-2a-2
         // Option A) — NOT the durable event_id. The durable id (col 0) drives
         // this poll's ORDER BY only; the live bus id stays the reconnect-safe
         // local counter (see the bus publish body). Resuming a subscriber on
         // another replica is the later durable-replay concern, not this live
         // re-publish.
-        event_bus_->publish(execution_id, event_type, data, is_terminal);
+        event_bus_->publish(row.execution_id, row.event_type, row.data, row.is_terminal);
         note_published();
         ++published;
     }
@@ -4631,9 +4790,6 @@ constexpr auto kDeadlineSweepBudget = std::chrono::seconds(10);
 constexpr std::int64_t kCorrelationRetentionSecs = 24 * 60 * 60;
 /// Bound on remembered lost status writes (agents, across runs).
 constexpr std::size_t kMaxLostReplies = 10000;
-/// An id too long for the key, or containing NUL, is stored as a placeholder so it cannot fail
-/// the whole record.
-constexpr std::size_t kMaxTargetIdBytes = 512;
 /// Bound on runs remembered as failing to sweep.
 constexpr std::size_t kMaxFailedSweeps = 1000;
 
@@ -4671,7 +4827,10 @@ bool ExecutionTracker::record_dispatch_targets(const std::string& execution_id,
     for (const auto& t : targets) {
         std::string_view key = t.agent_id;
         if (key.size() > kMaxTargetIdBytes || key.find('\0') != std::string_view::npos) {
-            placeholders.push_back("invalid-id:" + std::to_string(placeholders.size()));
+            // The placeholder holds a space and angle brackets, which no enrolled agent id can
+            // (`auth::is_valid_new_agent_id`), so a device enrolled under any name can never
+            // match a stand-in row and be admitted on it.
+            placeholders.push_back("<invalid id " + std::to_string(placeholders.size()) + ">");
             key = placeholders.back();
         }
         auto [it, inserted] = unique.emplace(key, t.disposition);

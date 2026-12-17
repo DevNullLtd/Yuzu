@@ -20,15 +20,22 @@
 #include "authz_topology_floor.hpp"
 
 #include "api_token_store.hpp"
+#include "approval_model.hpp"
+#include "approval_probe_mapping.hpp"
+#include "approval_routes.hpp"
 #include "audit_store.hpp"
 #include "dashboard_api_routes.hpp"
 #include "engine_principal_store.hpp"
 #include "forensics_visibility.hpp"
+#include "instruction_authority.hpp"
 #include "management_group_store.hpp"
+#include "mcp_server.hpp"
 #include "oidc_provider.hpp"
 #include "rbac_store.hpp"
 #include "rest_api_v1.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg
+#include "test_approval_manager_pg_helper.hpp" // ApprovalManagerPg (read-tier surfaces, #4654)
+#include "test_forensics_tier_fixture.hpp" // forensics_plugin_set (the catalogue-derived set)
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
 #include "test_rbac_store_pg_helper.hpp" // PG-backed RbacStore (ADR-0041)
 #include "test_route_sink.hpp"
@@ -1481,6 +1488,122 @@ TEST_CASE("forensics visibility: a degraded or unwired input is Unknown, a defin
     }
 }
 
+// ── #9402: the real resolver composed with the authoring decision for a policy check on a restricted
+// action. The decision takes the resolver's own answer, so these cases pin the production
+// composition: every caller class, and a degraded or unwired input, never read as allowed.
+namespace {
+
+std::optional<InstructionAuthority> restricted_check_refusal(const ForensicsVisibilityDeps& deps,
+                                                            const httplib::Request& req,
+                                                            std::string_view plugin = "certificates") {
+    return restricted_verdict_refusal(&yuzu::server::test::forensics_plugin_set(), plugin, "discover",
+                                      [&] { return resolve_forensics_visible(deps, req); });
+}
+
+void check_forensics_read_required(const std::optional<InstructionAuthority>& r) {
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->ok);
+    CHECK(r->status == 403);
+    CHECK(r->denial_reason == kForensicsReadRequiredReason);
+}
+
+void check_authorization_unavailable(const std::optional<InstructionAuthority>& r) {
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->ok);
+    CHECK(r->status == 503);
+    CHECK(r->denial_reason.empty());
+}
+
+} // namespace
+
+TEST_CASE("restricted check authoring: RBAC off - an ordinary user is refused, an administrator is allowed (#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(false);
+    auto user = rig.cookie_request("author1", auth::Role::user);
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), user));
+    auto admin = rig.cookie_request("author2", auth::Role::admin);
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), admin));
+}
+
+TEST_CASE("restricted check authoring: RBAC on - Viewer and a group-scoped grant are refused, an analyst and "
+          "an administrator are allowed (#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+
+    auto viewer = rig.cookie_request("author3", auth::Role::user);
+    REQUIRE(rig.rbac.assign_role({"user", "author3", "Viewer"}).has_value());
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), viewer));
+
+    auto analyst = rig.cookie_request("author4", auth::Role::user);
+    REQUIRE(rig.rbac.assign_role({"user", "author4", "ForensicsAnalyst"}).has_value());
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), analyst));
+
+    auto admin = rig.cookie_request("author5", auth::Role::admin);
+    REQUIRE(rig.rbac.assign_role({"user", "author5", "Administrator"}).has_value());
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), admin));
+
+    // A scoped Forensics grant is not the global one: there is no scoped Forensics read tier.
+    auto scoped = rig.cookie_request("author6", auth::Role::user);
+    REQUIRE(rig.mgmt.assign_role({rig.group_id, "user", "author6", "ForensicsScoped"}).has_value());
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), scoped));
+}
+
+TEST_CASE("restricted check authoring: a service-scoped token minted by an administrator is refused (#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics][service_scope]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.auth_mgr.upsert_user("minter2", "password1234", auth::Role::admin));
+    REQUIRE(rig.rbac.assign_role({"user", "minter2", "Administrator"}).has_value());
+    auto svc = rig.api_tokens->create_token("svc", "minter2", forensics_vis_now() + 3600, "billing");
+    REQUIRE(svc.has_value());
+    check_forensics_read_required(restricted_check_refusal(rig.deps(), rig.bearer_request(*svc)));
+    auto plain = rig.api_tokens->create_token("plain", "minter2", forensics_vis_now() + 3600);
+    REQUIRE(plain.has_value());
+    CHECK_FALSE(restricted_check_refusal(rig.deps(), rig.bearer_request(*plain)));
+}
+
+TEST_CASE("restricted check authoring: an unavailable or unwired resolver is refused with 503, never allowed "
+          "(#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    auto admin = rig.cookie_request("author7", auth::Role::admin);
+    REQUIRE(rig.rbac.assign_role({"user", "author7", "Administrator"}).has_value());
+
+    SECTION("auth routes not wired") {
+        ForensicsVisibilityDeps d = rig.deps();
+        d.auth_routes = nullptr;
+        check_authorization_unavailable(restricted_check_refusal(d, admin));
+    }
+    SECTION("the authorization store is not open") {
+        yuzu::server::pg::PgPool bad_pool{{.conninfo = kUnopenableConninfo, .size = 1}};
+        RbacStore bad_rbac(bad_pool);
+        REQUIRE_FALSE(bad_rbac.is_open());
+        AuthRoutes bad_ar(rig.cfg, rig.auth_mgr, &bad_rbac, rig.api_tokens.get(),
+                          /*audit_store=*/nullptr, &rig.mgmt, /*tag_store=*/nullptr,
+                          /*analytics_store=*/nullptr, rig.oidc_mu, rig.oidc_provider);
+        const ForensicsVisibilityDeps d{.auth_routes = &bad_ar, .metrics = &rig.metrics};
+        check_authorization_unavailable(restricted_check_refusal(d, admin));
+    }
+}
+
+TEST_CASE("restricted check authoring: an ordinary plugin is allowed for an ordinary user and asks nothing "
+          "(#9402)",
+          "[pg][auth_routes][authz_topology_floor][forensics]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(false);
+    auto user = rig.cookie_request("author8", auth::Role::user);
+    int asked = 0;
+    CHECK_FALSE(restricted_verdict_refusal(&yuzu::server::test::forensics_plugin_set(),
+                                           yuzu::server::test::kOrdinaryPlugin, "run", [&] {
+                                               ++asked;
+                                               return resolve_forensics_visible(rig.deps(), user);
+                                           }));
+    CHECK(asked == 0);
+}
+
 // ── Unavailable is not denied (#4990, typed RBAC outcome) ───────────────────────────────
 namespace {
 
@@ -2264,4 +2387,1082 @@ TEST_CASE("forensics visibility: an engine principal cannot be granted a Forensi
     REQUIRE(raw.has_value());
     auto req = rig.bearer_request(*raw);
     CHECK(is_present_empty(resolve_forensics_visible(rig.deps(), req)));
+}
+
+// ── The approval read-tier probe (#4654, owner ruling R6, 2026-12-12) ─────────────────────
+//
+// `probe_permission_for_read_tier` is `probe_permission_unavailable_aware`'s decision path with the
+// response discarded and EVERY audit row withheld, for every credential class. Existing probes
+// keep their rows for token callers: the contrast assertions below pin that `probe_permission`
+// still does.
+TEST_CASE("AuthRoutes: probe_permission_for_read_tier answers allowed, denied or unavailable and "
+          "writes no audit row for any credential class",
+          "[pg][auth_routes][authz_topology_floor][approval][read_tier]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "opr", "Operator"}).has_value()); // holds Approval:Approve
+    REQUIRE(rig.rbac.assign_role({"user", "vic", "Viewer"}).has_value());   // does not
+    auto opr = rig.cookie_request("opr", auth::Role::user);
+    auto vic = rig.cookie_request("vic", auth::Role::user);
+
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    INFO("[read_tier] audit db status (blank == ok): " << audit_db.error());
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    const AuditQuery denial_rows{.action = "auth.permission_required", .limit = 50};
+    auto rows = [&]() {
+        auto r = audit.query(denial_rows);
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+    const auto now = forensics_vis_now() + 3600;
+
+    SECTION("a cookie session: allowed, and a denial leaves no row") {
+        DegradedReplica d(rig, &audit);
+        CHECK(d.ar.probe_permission_for_read_tier(opr, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kAllowed);
+        CHECK(d.ar.probe_permission_for_read_tier(vic, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+        // The suppression does not outlive the call: the loud gate still records its denial.
+        httplib::Response res;
+        CHECK_FALSE(d.ar.require_permission(vic, res, "Approval", "Approve"));
+        CHECK(rows() == 1);
+    }
+
+    SECTION("an ordinary API token: a denial leaves no row, while probe_permission still does") {
+        DegradedReplica d(rig, &audit);
+        auto raw = rig.api_tokens->create_token("t-vic", "vic", now);
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        CHECK(d.ar.probe_permission_for_read_tier(bearer, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+        // Unchanged behaviour of the existing probe: a token caller keeps its denial row.
+        httplib::Response res;
+        CHECK_FALSE(d.ar.probe_permission(bearer, res, "Approval", "Approve"));
+        CHECK(rows() == 1);
+        // And an allowed token caller is allowed.
+        auto raw_ok = rig.api_tokens->create_token("t-opr", "opr", now);
+        REQUIRE(raw_ok.has_value());
+        CHECK(d.ar.probe_permission_for_read_tier(rig.bearer_request(*raw_ok), "Approval",
+                                                  "Approve") == AuthRoutes::TierProbe::kAllowed);
+        CHECK(rows() == 1);
+    }
+
+    SECTION("a readonly MCP token whose owner holds Approval:Approve is denied, with no row") {
+        DegradedReplica d(rig, &audit);
+        auto raw = rig.api_tokens->create_token("mcp-ro", "opr", now, "", "readonly");
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        // The owner's own cookie session is allowed: the answer follows the credential.
+        REQUIRE(d.ar.probe_permission_for_read_tier(opr, "Approval", "Approve") ==
+                AuthRoutes::TierProbe::kAllowed);
+        CHECK(d.ar.probe_permission_for_read_tier(bearer, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+        httplib::Response res;
+        CHECK_FALSE(d.ar.probe_permission(bearer, res, "Approval", "Approve"));
+        CHECK(rows() == 1); // the existing probe keeps the MCP token's row
+    }
+
+    SECTION("an engine principal: denied, with no row") {
+        DegradedReplica d(rig, &audit);
+        REQUIRE(rig.auth_mgr.upsert_user("owner-rt", "password1234", auth::Role::admin));
+        REQUIRE(rig.engines->create("Read Tier Engine", "owner-rt", "read tier test", "internal",
+                                    "admin", "engine:rt")
+                    .has_value());
+        auto raw = rig.api_tokens->create_token("engine-rt", "engine:rt", now, "", "readonly",
+                                                "engine");
+        REQUIRE(raw.has_value());
+        CHECK(d.ar.probe_permission_for_read_tier(rig.bearer_request(*raw), "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+        CHECK(rows() == 0);
+    }
+
+    SECTION("an RBAC store that cannot be read is unavailable, not denied, and writes no row") {
+        DegradedReplica d(rig, &audit);
+        RoleReadFault fault(rig.rbac_bundle.dsn());
+        fault.arm();
+        CHECK(d.ar.probe_permission_for_read_tier(opr, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+        // A token session takes the same path.
+        auto raw = rig.api_tokens->create_token("t-unavail", "opr", now);
+        REQUIRE(raw.has_value());
+        CHECK(d.ar.probe_permission_for_read_tier(rig.bearer_request(*raw), "Approval",
+                                                  "Approve") == AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+    }
+
+    SECTION("no credential at all cannot be confirmed: unavailable, not denied, with no row") {
+        // The probe's own session lookup found no session (401). Every real caller has already
+        // authenticated, so this is "could not confirm", never "lacks the permission" (adb-1).
+        DegradedReplica d(rig, &audit);
+        httplib::Request anonymous;
+        CHECK(d.ar.probe_permission_for_read_tier(anonymous, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+    }
+
+    SECTION("a cookie session that ends after the route resolved it is unavailable, not denied") {
+        DegradedReplica d(rig, &audit);
+        auto ends = rig.cookie_request("opr", auth::Role::user);
+        REQUIRE(d.ar.resolve_session(ends).has_value()); // the route's own lookup succeeds
+        CHECK(d.ar.probe_permission_for_read_tier(ends, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kAllowed);
+        const std::string cookie = ends.get_header_value("Cookie");
+        const std::string prefix = "yuzu_session=";
+        REQUIRE(cookie.rfind(prefix, 0) == 0);
+        REQUIRE(rig.auth_mgr.invalidate_session(cookie.substr(prefix.size())));
+        CHECK_FALSE(d.ar.resolve_session(ends).has_value()); // premise: the credential is dead
+        CHECK(d.ar.probe_permission_for_read_tier(ends, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(d.ar.probe_permission_for_read_tier(ends, "Approval", "Read") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+        // A live credential for a principal without the grant is still a definitive refusal.
+        CHECK(d.ar.probe_permission_for_read_tier(vic, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kDenied);
+    }
+
+    SECTION("an API token that is revoked after the route resolved it is unavailable, not denied") {
+        DegradedReplica d(rig, &audit);
+        auto raw = rig.api_tokens->create_token("t-gone", "opr", now);
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        REQUIRE(d.ar.resolve_session(bearer).has_value());
+        auto listed = rig.api_tokens->list_tokens("opr");
+        REQUIRE(listed.has_value());
+        const auto it = std::find_if(listed->begin(), listed->end(), [](const auto& t) {
+            return t.name == "t-gone";
+        });
+        REQUIRE(it != listed->end());
+        REQUIRE(rig.api_tokens->revoke_token(it->token_id).value_or(false));
+        CHECK_FALSE(d.ar.resolve_session(bearer).has_value()); // premise: the credential is dead
+        CHECK(d.ar.probe_permission_for_read_tier(bearer, "Approval", "Approve") ==
+              AuthRoutes::TierProbe::kUnavailable);
+        CHECK(rows() == 0);
+    }
+}
+
+// ── The approval read tier through the REAL probe, per credential class (#4654) ────────────
+//
+// The surfaces' own tests stub the Approval:Approve answer. These cases wire the production
+// shape instead (`probe_permission_for_read_tier` behind the legacy list and the MCP list) so
+// the credential, not the account behind it, picks the tier, and so a tier answer leaves no
+// `auth.permission_required` row for any credential class.
+namespace {
+
+struct ApprovalTierSurfaces {
+    ForensicsVisRig& rig;
+    DegradedReplica d;
+    yuzu::test::ApprovalManagerPg approvals;
+    std::string own_id;   // submitted by "opr"
+    std::string other_id; // submitted by "submitter1"
+    std::vector<std::string> audit_details; // approval.read rows from either surface
+    // Every audit call from every surface as "action|result|detail" (owner admission, #4654 R8).
+    std::vector<std::string> all_audit;
+    yuzu::server::test::TestRouteSink sink;
+    yuzu::server::test::TestRouteSink v1_sink;
+    RestApiV1 api;
+    // build_handler binds these by reference and reads them live: they must outlive the handler.
+    bool mcp_read_only{false};
+    bool mcp_disabled{false};
+    yuzu::server::mcp::McpServer mcp;
+    yuzu::server::mcp::McpServer::HandlerFn mcp_handler;
+
+    static std::string mint(ApprovalManager& mgr, const std::string& submitter) {
+        auto id = mgr.submit_bound("guardian.deploy.r1", submitter, "ostype = 'windows'",
+                                   ApprovalOrigin::kGuardianDeploy,
+                                   BoundRequest{R"({"definition":{"name":"Block RDP"},)"
+                                                R"("targets":["host-1","host-2"]})",
+                                                {"designer1"}});
+        REQUIRE(id.has_value());
+        return *id;
+    }
+
+    /// `owner_admission` wires the PRODUCTION gate (`require_permission`) and the owner-admission
+    /// probe (#4654 R8) instead of the always-grant gate the read-tier cases use.
+    ApprovalTierSurfaces(ForensicsVisRig& r, AuditStore* audit, bool owner_admission = false,
+                         bool seed_tickets = true)
+        : rig(r), d(r, audit) {
+        if (seed_tickets) {
+            own_id = mint(*approvals, "opr");
+            other_id = mint(*approvals, "submitter1");
+        }
+
+        auto gate = [this, owner_admission](const httplib::Request& req, httplib::Response& res,
+                                            const std::string& type, const std::string& op) {
+            return !owner_admission || d.ar.require_permission(req, res, type, op);
+        };
+        approval::Deps deps;
+        deps.approval_manager = approvals.get();
+        deps.perm_fn = gate;
+        deps.resolve_session_fn = [this](const httplib::Request& req) {
+            return d.ar.resolve_session(req);
+        };
+        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string&, const std::string&,
+                               const std::string& detail) {
+            all_audit.push_back(action + "|" + result + "|" + detail);
+            if (action == "approval.read")
+                audit_details.push_back(detail);
+            return true;
+        };
+        deps.tier_fn = tier_fn();
+        if (owner_admission)
+            deps.read_probe_fn = read_probe_fn();
+        approval::register_approval_routes(sink, deps);
+
+        auto auth_fn = [this](const httplib::Request& req,
+                              httplib::Response&) -> std::optional<auth::Session> {
+            return d.ar.resolve_session(req);
+        };
+        auto perm_fn = gate;
+        auto audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string&, const std::string&,
+                               const std::string& detail) {
+            all_audit.push_back(action + "|" + result + "|" + detail);
+            if (detail.rfind("surface=list", 0) == 0 && result == "success")
+                audit_details.push_back(detail);
+            return true;
+        };
+        auto agents_fn = []() -> nlohmann::json { return nlohmann::json::array(); };
+        api.set_approval_tier_fn(tier_fn());
+        if (owner_admission) {
+            api.set_approval_read_probe_fn(read_probe_fn());
+            mcp.set_approval_read_probe_fn(read_probe_fn());
+        }
+        api.register_routes(v1_sink, auth_fn, perm_fn, audit_fn,
+                            /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
+                            /*quarantine_store=*/nullptr, /*response_store=*/nullptr,
+                            /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
+                            /*schedule_engine=*/nullptr, /*approval_manager=*/approvals.get(),
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr);
+        mcp.set_approval_tier_fn(tier_fn());
+        mcp_handler = mcp.build_handler(
+            std::move(auth_fn), std::move(perm_fn), std::move(audit_fn), std::move(agents_fn),
+            /*rbac_store=*/&rig.rbac,
+            /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
+            /*response_store=*/nullptr, /*audit_store=*/nullptr, /*tag_store=*/nullptr,
+            /*inventory_store=*/nullptr, /*policy_store=*/nullptr, /*mgmt_store=*/nullptr,
+            /*approval_manager=*/approvals.get(), /*schedule_engine=*/nullptr,
+            mcp_read_only, mcp_disabled);
+    }
+
+    /// Runs, once per probe and BEFORE the real probe, when set: the route has already resolved the
+    /// caller's session by then, so ending the credential here is "route session valid, probe
+    /// lookup refused" (#4654 adb-4, CH-1).
+    std::function<void(const httplib::Request&)> before_probe;
+
+    /// The production wiring of server.cpp's `approval_tier_fn`: the real probe, through the same
+    /// `tier_authority_from_probe` mapping server.cpp calls.
+    ApprovalTierFn tier_fn() {
+        return [this](const httplib::Request& req) -> std::optional<TierAuthority> {
+            if (before_probe)
+                before_probe(req);
+            return tier_authority_from_probe(
+                d.ar.probe_permission_for_read_tier(req, "Approval", "Approve"));
+        };
+    }
+
+    /// The production owner-admission probe (server.cpp's `approval_read_probe_fn`), same mapping.
+    ApprovalReadProbeFn read_probe_fn() {
+        return [this](const httplib::Request& req) -> ApprovalReadProbe {
+            if (before_probe)
+                before_probe(req);
+            return read_probe_from_probe(
+                d.ar.probe_permission_for_read_tier(req, "Approval", "Read"));
+        };
+    }
+
+    static std::unordered_map<std::string, std::string> creds(const httplib::Request& cred) {
+        std::unordered_map<std::string, std::string> headers;
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                headers[name] = cred.get_header_value(name);
+        return headers;
+    }
+
+    /// One MCP tools/call as `cred`, answered raw (the owner cases assert status and body).
+    httplib::Response mcp_call(const httplib::Request& cred, const std::string& tool,
+                               const std::string& arguments = "{}") {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = "/mcp/v1/";
+        req.body = R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":")" + tool +
+                   R"(","arguments":)" + arguments + "}}";
+        req.set_header("Content-Type", "application/json");
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                req.set_header(name, cred.get_header_value(name));
+        httplib::Response res;
+        res.status = 200;
+        mcp_handler(req, res);
+        return res;
+    }
+
+    /// The ids of a row array, whatever the tier.
+    static std::set<std::string> ids_of(const nlohmann::json& rows) {
+        std::set<std::string> out;
+        REQUIRE(rows.is_array());
+        for (const auto& row : rows)
+            out.insert(row["id"].get<std::string>());
+        return out;
+    }
+
+    /// True if any audit call on any surface carried this fragment.
+    bool audited(const std::string& fragment) const {
+        return std::any_of(all_audit.begin(), all_audit.end(), [&](const std::string& a) {
+            return a.find(fragment) != std::string::npos;
+        });
+    }
+
+    /// The set of ids shown IN FULL (a `request` member), per surface, for one credential.
+    std::set<std::string> full_ids(const nlohmann::json& rows) {
+        std::set<std::string> out;
+        REQUIRE(rows.is_array());
+        for (const auto& row : rows) {
+            REQUIRE(row.contains("id"));
+            if (row.contains("request"))
+                out.insert(row["id"].get<std::string>());
+            else
+                CHECK(row["redacted"] == true);
+        }
+        return out;
+    }
+
+    std::set<std::string> legacy_full(const httplib::Request& cred) {
+        std::unordered_map<std::string, std::string> headers;
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                headers[name] = cred.get_header_value(name);
+        auto res = sink.Get("/api/approvals", headers);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return full_ids(nlohmann::json::parse(res->body)["approvals"]);
+    }
+
+    std::set<std::string> v1_full(const httplib::Request& cred) {
+        std::unordered_map<std::string, std::string> headers;
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                headers[name] = cred.get_header_value(name);
+        auto res = v1_sink.Get("/api/v1/approvals", headers);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return full_ids(nlohmann::json::parse(res->body)["data"]);
+    }
+
+    std::set<std::string> mcp_full(const httplib::Request& cred) {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = "/mcp/v1/";
+        req.body = R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"list_pending_approvals","arguments":{"status":"pending"}}})";
+        req.set_header("Content-Type", "application/json");
+        for (const char* name : {"Cookie", "Authorization"})
+            if (cred.has_header(name))
+                req.set_header(name, cred.get_header_value(name));
+        httplib::Response res;
+        res.status = 200;
+        mcp_handler(req, res);
+        auto body = nlohmann::json::parse(res.body);
+        INFO("MCP answer: " << res.body);
+        REQUIRE(body.contains("result"));
+        return full_ids(body["result"]["structuredContent"]["approvals"]);
+    }
+};
+
+} // namespace
+
+TEST_CASE("read tier: the tier follows the CREDENTIAL, on the legacy list, v1 list and MCP list, and a tier "
+          "answer writes no denial row",
+          "[pg][auth_routes][authz_topology_floor][approval][read_tier]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "opr", "Operator"}).has_value()); // holds Approval:Approve
+    REQUIRE(rig.rbac.assign_role({"user", "vic", "Viewer"}).has_value());   // does not
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    const AuditQuery denial_rows{.action = "auth.permission_required", .limit = 50};
+    auto denials = [&]() {
+        auto r = audit.query(denial_rows);
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+    const auto now = forensics_vis_now() + 3600;
+    // The replica caches the RBAC enabled flag when it is built, so each section settles the flag
+    // BEFORE it builds the surfaces.
+    std::optional<ApprovalTierSurfaces> surfaces;
+    auto make = [&]() -> ApprovalTierSurfaces& {
+        surfaces.emplace(rig, &audit);
+        return *surfaces;
+    };
+    const std::set<std::string> none;
+
+    SECTION("a cookie session whose role holds Approval:Approve: everything in full") {
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        auto opr = rig.cookie_request("opr", auth::Role::user);
+        CHECK(s.legacy_full(opr) == both);
+        CHECK(s.v1_full(opr) == both);
+        CHECK(s.mcp_full(opr) == both);
+    }
+    SECTION("a cookie session without Approval:Approve: only the ticket it submitted in full") {
+        auto& s = make();
+        const auto vic_id = ApprovalTierSurfaces::mint(*s.approvals, "vic");
+        auto vic = rig.cookie_request("vic", auth::Role::user);
+        const std::set<std::string> mine{vic_id};
+        CHECK(s.legacy_full(vic) == mine);
+        CHECK(s.v1_full(vic) == mine);
+        CHECK(s.mcp_full(vic) == mine);
+    }
+    SECTION("a readonly MCP token of an Operator owner: another's ticket reduced, its own full") {
+        auto& s = make();
+        const std::set<std::string> own_only{s.own_id};
+        auto raw = rig.api_tokens->create_token("mcp-ro", "opr", now, "", "readonly");
+        REQUIRE(raw.has_value());
+        auto bearer = rig.bearer_request(*raw);
+        CHECK(s.mcp_full(bearer) == own_only);
+    }
+    SECTION("an operator-tier MCP token of an Operator owner: another's ticket reduced, own full") {
+        auto& s = make();
+        const std::set<std::string> own_only{s.own_id};
+        auto raw = rig.api_tokens->create_token("mcp-op", "opr", now, "", "operator");
+        REQUIRE(raw.has_value());
+        CHECK(s.mcp_full(rig.bearer_request(*raw)) == own_only);
+    }
+    SECTION("a supervised MCP token of an Operator owner: everything in full") {
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        auto raw = rig.api_tokens->create_token("mcp-sup", "opr", now, "", "supervised");
+        REQUIRE(raw.has_value());
+        CHECK(s.mcp_full(rig.bearer_request(*raw)) == both);
+    }
+    SECTION("an ordinary API token follows its owner's grant") {
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        auto raw = rig.api_tokens->create_token("t-opr", "opr", now);
+        REQUIRE(raw.has_value());
+        CHECK(s.legacy_full(rig.bearer_request(*raw)) == both);
+        CHECK(s.v1_full(rig.bearer_request(*raw)) == both);
+        auto raw_vic = rig.api_tokens->create_token("t-vic", "vic", now);
+        REQUIRE(raw_vic.has_value());
+        CHECK(s.legacy_full(rig.bearer_request(*raw_vic)) == none);
+        CHECK(s.v1_full(rig.bearer_request(*raw_vic)) == none);
+    }
+    SECTION("RBAC off: an admin sees full rows, a non-admin only the ticket it submitted") {
+        rig.rbac.set_rbac_enabled(false);
+        auto& s = make();
+        const std::set<std::string> both{s.own_id, s.other_id};
+        const std::set<std::string> own_only{s.own_id};
+        auto admin = rig.cookie_request("admin1", auth::Role::admin);
+        CHECK(s.legacy_full(admin) == both);
+        CHECK(s.v1_full(admin) == both);
+        CHECK(s.mcp_full(admin) == both);
+        // "opr" is a plain user with RBAC off: reduced except its own ticket.
+        auto opr = rig.cookie_request("opr", auth::Role::user);
+        CHECK(s.legacy_full(opr) == own_only);
+        CHECK(s.v1_full(opr) == own_only);
+        CHECK(s.mcp_full(opr) == own_only);
+    }
+
+    // No credential class, allowed or denied, left a denial row (owner ruling R6).
+    CHECK(denials() == 0);
+}
+
+// ── Owner admission through the REAL gate and probe (#4654 R8/R8a) ─────────────────────────
+//
+// A submitter who does not hold Approval:Read reads only their OWN tickets, on the legacy list and
+// count, the v1 list, count and detail, and the two MCP tools. A service-scoped token and an
+// engine principal never do, in either RBAC state; an RBAC store that cannot be read is a 503.
+// The surfaces' own tests stub the probe and the gate; these wire the production pair
+// (`require_permission` + `probe_permission_for_read_tier`) over a real RbacStore.
+TEST_CASE("owner admission: a user with no Approval:Read reads only their own tickets on every "
+          "surface, and every refusal leaves the standard denial row",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    auto denials = [&]() {
+        auto r = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 200});
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+
+    // "nora" has no role at all under RBAC on.
+    auto nora = rig.cookie_request("nora", auth::Role::user);
+    ApprovalTierSurfaces s(rig, &audit, /*owner_admission=*/true);
+    const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+    const auto mine2 = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+    // Premise: she is definitively refused Approval:Read (not unavailable).
+    REQUIRE(s.d.ar.probe_permission_for_read_tier(nora, "Approval", "Read") ==
+            AuthRoutes::TierProbe::kDenied);
+    const std::set<std::string> own{mine, mine2};
+    const auto creds = ApprovalTierSurfaces::creds(nora);
+
+    SECTION("lists answer exactly her own tickets, in full, with admission=owner") {
+        auto legacy = s.sink.Get("/api/approvals", creds);
+        REQUIRE(legacy);
+        REQUIRE(legacy->status == 200);
+        const auto lbody = nlohmann::json::parse(legacy->body);
+        const auto lrows = lbody["approvals"];
+        CHECK(ApprovalTierSurfaces::ids_of(lrows) == own);
+        CHECK(s.full_ids(lrows) == own); // every one in full
+        REQUIRE(lbody.contains("admission"));
+        CHECK(lbody["admission"] == "owner"); // #4654 arch-1: the owner marker, top level
+        auto v1 = s.v1_sink.Get("/api/v1/approvals", creds);
+        REQUIRE(v1);
+        REQUIRE(v1->status == 200);
+        const auto v1body = nlohmann::json::parse(v1->body);
+        CHECK(ApprovalTierSurfaces::ids_of(v1body["data"]) == own);
+        REQUIRE(v1body.contains("admission"));
+        CHECK(v1body["admission"] == "owner");
+        auto mcp = s.mcp_call(nora, "list_pending_approvals", R"({"status":"pending"})");
+        REQUIRE(mcp.status == 200);
+        const auto mbody = nlohmann::json::parse(mcp.body);
+        REQUIRE(mbody.contains("result"));
+        CHECK(ApprovalTierSurfaces::ids_of(mbody["result"]["structuredContent"]["approvals"]) == own);
+        REQUIRE(mbody.contains("result"));
+        REQUIRE(mbody["result"].contains("structuredContent"));
+        REQUIRE(mbody["result"]["structuredContent"].contains("admission"));
+        CHECK(mbody["result"]["structuredContent"]["admission"] == "owner");
+        // content[].text stays the bare approvals array, so the marker is not there (it has no
+        // object to live in); structuredContent is the channel that carries it.
+        CHECK(nlohmann::json::parse(mbody["result"]["content"][0]["text"].get<std::string>())
+                  .is_array());
+        CHECK(s.audited("approval.read|success|surface=legacy_list count=2 full=2 reduced=0 admission=owner"));
+        CHECK(s.audited("approval.read|success|surface=list count=2 full=2 reduced=0 admission=owner"));
+        CHECK(s.audited("mcp.list_pending_approvals|success|surface=list count=2 full=2 reduced=0 admission=owner"));
+        CHECK(denials() == 0); // owner admission is not a refused attempt
+    }
+    SECTION("counts answer her own pending count") {
+        auto legacy = s.sink.Get("/api/approvals/pending/count", creds);
+        REQUIRE(legacy);
+        REQUIRE(legacy->status == 200);
+        const auto lbody = nlohmann::json::parse(legacy->body);
+        CHECK(lbody["count"] == 2); // the fleet has 4
+        REQUIRE(lbody.contains("admission"));
+        CHECK(lbody["admission"] == "owner");
+        auto v1 = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
+        REQUIRE(v1);
+        REQUIRE(v1->status == 200);
+        const auto v1body = nlohmann::json::parse(v1->body);
+        CHECK(v1body["data"]["count"] == 2);
+        REQUIRE(v1body.contains("admission"));
+        CHECK(v1body["admission"] == "owner");
+        auto mcp = s.mcp_call(nora, "get_pending_approval_count");
+        REQUIRE(mcp.status == 200);
+        const auto mbody = nlohmann::json::parse(mcp.body);
+        CHECK(mbody["result"]["structuredContent"]["count"] == 2);
+        REQUIRE(mbody.contains("result"));
+        REQUIRE(mbody["result"].contains("structuredContent"));
+        REQUIRE(mbody["result"]["structuredContent"].contains("admission"));
+        CHECK(mbody["result"]["structuredContent"]["admission"] == "owner");
+        // The text channel of the count is the same object, so it carries the marker too.
+        const auto text = nlohmann::json::parse(mbody["result"]["content"][0]["text"].get<std::string>());
+        REQUIRE(text.contains("admission"));
+        CHECK(text["admission"] == "owner");
+        CHECK(s.audited("approval.read|success|surface=count count=2 admission=owner"));
+        CHECK(s.audited("mcp.get_pending_approval_count|success|surface=count count=2 admission=owner"));
+        CHECK(denials() == 0);
+    }
+    SECTION("the single-ticket route serves her own ticket and refuses anyone else's and a missing id") {
+        auto own_res = s.v1_sink.Get("/api/v1/approvals/" + mine, creds);
+        REQUIRE(own_res);
+        REQUIRE(own_res->status == 200);
+        const auto row = nlohmann::json::parse(own_res->body)["data"];
+        CHECK(row["id"] == mine);
+        CHECK(row.contains("request")); // full
+        CHECK(nlohmann::json::parse(own_res->body)["admission"] == "owner");
+        CHECK(s.audited("approval.read|success|status=pending tier=full admission=owner"));
+        CHECK(denials() == 0);
+
+        auto theirs = s.v1_sink.Get("/api/v1/approvals/" + s.other_id, creds);
+        REQUIRE(theirs);
+        CHECK(theirs->status == 403);
+        CHECK(theirs->body.find("host-1") == std::string::npos);
+        CHECK(denials() == 1); // the standard auth.permission_required row
+        auto missing = s.v1_sink.Get("/api/v1/approvals/0123456789abcdef0123456789abcdef", creds);
+        REQUIRE(missing);
+        CHECK(missing->status == 403); // never 404: indistinguishable from another caller's id
+        CHECK(denials() == 2);
+    }
+    SECTION("a submitted_by naming someone else is refused with the standard denial row") {
+        auto legacy = s.sink.Get("/api/approvals?submitted_by=submitter1", creds);
+        REQUIRE(legacy);
+        CHECK(legacy->status == 403);
+        auto v1 = s.v1_sink.Get("/api/v1/approvals?submitted_by=submitter1", creds);
+        REQUIRE(v1);
+        CHECK(v1->status == 403);
+        auto mcp = s.mcp_call(nora, "list_pending_approvals", R"({"submitted_by":"submitter1"})");
+        CHECK(mcp.status == 403);
+        CHECK(denials() == 3);
+        CHECK(s.all_audit.empty()); // no approval.read row for a refusal
+    }
+}
+
+// #4654 qe-1 (ruling R8a): a caller WITHOUT Approval:Read who has submitted NOTHING is not refused:
+// every surface answers 200 with an empty list or a count of 0, marked admission:"owner", plus a
+// success audit row. Pinned so changing it (a 403, say) is a deliberate decision.
+TEST_CASE("owner admission: a caller with no Approval:Read and no tickets gets an empty or zero "
+          "answer marked admission owner on every surface, never a refusal",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+
+    auto nora = rig.cookie_request("nora", auth::Role::user); // no role: no Approval:Read
+    // The fleet is NOT empty (two tickets by others); nora has submitted none.
+    ApprovalTierSurfaces s(rig, &audit, /*owner_admission=*/true, /*seed_tickets=*/true);
+    REQUIRE(s.d.ar.probe_permission_for_read_tier(nora, "Approval", "Read") ==
+            AuthRoutes::TierProbe::kDenied);
+    const auto creds = ApprovalTierSurfaces::creds(nora);
+
+    auto legacy_list = s.sink.Get("/api/approvals", creds);
+    REQUIRE(legacy_list);
+    REQUIRE(legacy_list->status == 200);
+    const auto ll = nlohmann::json::parse(legacy_list->body);
+    CHECK(ll["approvals"].is_array());
+    CHECK(ll["approvals"].empty());
+    REQUIRE(ll.contains("admission"));
+    CHECK(ll["admission"] == "owner");
+
+    auto legacy_count = s.sink.Get("/api/approvals/pending/count", creds);
+    REQUIRE(legacy_count);
+    REQUIRE(legacy_count->status == 200);
+    const auto lc = nlohmann::json::parse(legacy_count->body);
+    CHECK(lc["count"] == 0); // the fleet has 2
+    REQUIRE(lc.contains("admission"));
+    CHECK(lc["admission"] == "owner");
+
+    auto v1_list = s.v1_sink.Get("/api/v1/approvals", creds);
+    REQUIRE(v1_list);
+    REQUIRE(v1_list->status == 200);
+    const auto vl = nlohmann::json::parse(v1_list->body);
+    CHECK(vl["data"].is_array());
+    CHECK(vl["data"].empty());
+    CHECK(vl["pagination"]["total"] == 0);
+    REQUIRE(vl.contains("admission"));
+    CHECK(vl["admission"] == "owner");
+
+    auto v1_count = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
+    REQUIRE(v1_count);
+    REQUIRE(v1_count->status == 200);
+    const auto vc = nlohmann::json::parse(v1_count->body);
+    CHECK(vc["data"]["count"] == 0);
+    REQUIRE(vc.contains("admission"));
+    CHECK(vc["admission"] == "owner");
+
+    auto mcp_list = s.mcp_call(nora, "list_pending_approvals", R"({"status":"pending"})");
+    REQUIRE(mcp_list.status == 200);
+    const auto ml = nlohmann::json::parse(mcp_list.body);
+    REQUIRE(ml.contains("result"));
+    CHECK(ml["result"]["structuredContent"]["approvals"].empty());
+    REQUIRE(ml.contains("result"));
+    REQUIRE(ml["result"].contains("structuredContent"));
+    REQUIRE(ml["result"]["structuredContent"].contains("admission"));
+    CHECK(ml["result"]["structuredContent"]["admission"] == "owner");
+
+    auto mcp_count = s.mcp_call(nora, "get_pending_approval_count");
+    REQUIRE(mcp_count.status == 200);
+    const auto mc = nlohmann::json::parse(mcp_count.body);
+    REQUIRE(mc.contains("result"));
+    CHECK(mc["result"]["structuredContent"]["count"] == 0);
+    REQUIRE(mc.contains("result"));
+    REQUIRE(mc["result"].contains("structuredContent"));
+    REQUIRE(mc["result"]["structuredContent"].contains("admission"));
+    CHECK(mc["result"]["structuredContent"]["admission"] == "owner");
+
+    // The reads are audited as ordinary owner reads, and nothing was refused.
+    CHECK(s.audited("approval.read|success|surface=legacy_list count=0 full=0 reduced=0 admission=owner"));
+    CHECK(s.audited("approval.read|success|surface=list count=0 full=0 reduced=0 admission=owner"));
+    CHECK(s.audited("approval.read|success|surface=count count=0 admission=owner"));
+    CHECK(s.audited("mcp.list_pending_approvals|success|surface=list count=0 full=0 reduced=0 admission=owner"));
+    CHECK(s.audited("mcp.get_pending_approval_count|success|surface=count count=0 admission=owner"));
+    auto denial = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 50});
+    REQUIRE(denial.has_value());
+    CHECK(denial->empty());
+}
+
+// #4654 qe-3 (ruling 2026-12-12): an ordinary, non-service-scoped user API token or MCP token whose
+// OWNER lacks Approval:Read reads its owner's own tickets, through the real gate and the real
+// probe. This is the access-widening arm of owner admission, so it is pinned with an executing
+// test: the token's session is its owner's, and nothing else is shown.
+TEST_CASE("owner admission: an ordinary API token and an ordinary MCP token whose owner lacks "
+          "Approval:Read read only their owner's tickets, marked admission owner",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    const auto now = forensics_vis_now() + 3600;
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+    REQUIRE(audit_db.available());
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore audit(audit_pool);
+    REQUIRE(audit.is_open());
+    (void)rig.cookie_request("nora", auth::Role::user); // the account exists; it holds no role
+
+    ApprovalTierSurfaces s(rig, &audit, /*owner_admission=*/true); // two tickets by others
+    const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+    const auto mine2 = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+    const std::set<std::string> own{mine, mine2};
+
+    auto plain = rig.api_tokens->create_token("t-nora", "nora", now);
+    REQUIRE(plain.has_value());
+    auto mcp_ro = rig.api_tokens->create_token("t-nora-mcp", "nora", now, "", "readonly");
+    REQUIRE(mcp_ro.has_value());
+    auto denied_row_count = [&]() {
+        auto r = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 200});
+        REQUIRE(r.has_value());
+        return r->size();
+    };
+
+    SECTION("a plain API token, on the legacy routes, v1 and MCP") {
+        const auto bearer = rig.bearer_request(*plain);
+        // Premise: the credential resolves to nora and is refused Approval:Read, definitively.
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(bearer, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kDenied);
+        const auto creds = ApprovalTierSurfaces::creds(bearer);
+
+        auto legacy = s.sink.Get("/api/approvals", creds);
+        REQUIRE(legacy);
+        REQUIRE(legacy->status == 200);
+        const auto lb = nlohmann::json::parse(legacy->body);
+        CHECK(ApprovalTierSurfaces::ids_of(lb["approvals"]) == own);
+        REQUIRE(lb.contains("admission"));
+        CHECK(lb["admission"] == "owner");
+        auto legacy_count = s.sink.Get("/api/approvals/pending/count", creds);
+        REQUIRE(legacy_count);
+        REQUIRE(legacy_count->status == 200);
+        CHECK(nlohmann::json::parse(legacy_count->body)["count"] == 2);
+
+        auto v1 = s.v1_sink.Get("/api/v1/approvals", creds);
+        REQUIRE(v1);
+        REQUIRE(v1->status == 200);
+        const auto vb = nlohmann::json::parse(v1->body);
+        CHECK(ApprovalTierSurfaces::ids_of(vb["data"]) == own);
+        REQUIRE(vb.contains("admission"));
+        CHECK(vb["admission"] == "owner");
+        auto v1_count = s.v1_sink.Get("/api/v1/approvals/pending/count", creds);
+        REQUIRE(v1_count);
+        REQUIRE(v1_count->status == 200);
+        CHECK(nlohmann::json::parse(v1_count->body)["data"]["count"] == 2);
+        auto detail = s.v1_sink.Get("/api/v1/approvals/" + mine, creds);
+        REQUIRE(detail);
+        REQUIRE(detail->status == 200);
+        const auto db = nlohmann::json::parse(detail->body);
+        CHECK(db["data"]["id"] == mine);
+        CHECK(db["data"].contains("request")); // full, by the submitter rule
+        REQUIRE(db.contains("admission"));
+        CHECK(db["admission"] == "owner");
+
+        auto mcp = s.mcp_call(bearer, "list_pending_approvals", R"({"status":"pending"})");
+        REQUIRE(mcp.status == 200);
+        const auto mb = nlohmann::json::parse(mcp.body);
+        REQUIRE(mb.contains("result"));
+        CHECK(ApprovalTierSurfaces::ids_of(mb["result"]["structuredContent"]["approvals"]) == own);
+
+        // Another person's ticket stays refused with the standard gate denial.
+        auto theirs = s.v1_sink.Get("/api/v1/approvals/" + s.other_id, creds);
+        REQUIRE(theirs);
+        CHECK(theirs->status == 403);
+        CHECK(theirs->body.find("host-1") == std::string::npos);
+        CHECK(denied_row_count() == 1); // only that one refusal; the owner reads left no row
+    }
+    SECTION("a readonly-tier MCP token reads the same own-only view") {
+        const auto bearer = rig.bearer_request(*mcp_ro);
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(bearer, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kDenied);
+        auto list = s.mcp_call(bearer, "list_pending_approvals", R"({"status":"pending"})");
+        REQUIRE(list.status == 200);
+        const auto lb = nlohmann::json::parse(list.body);
+        REQUIRE(lb.contains("result"));
+        CHECK(ApprovalTierSurfaces::ids_of(lb["result"]["structuredContent"]["approvals"]) == own);
+        REQUIRE(lb.contains("result"));
+        REQUIRE(lb["result"].contains("structuredContent"));
+        REQUIRE(lb["result"]["structuredContent"].contains("admission"));
+        CHECK(lb["result"]["structuredContent"]["admission"] == "owner");
+        auto count = s.mcp_call(bearer, "get_pending_approval_count");
+        REQUIRE(count.status == 200);
+        const auto cb = nlohmann::json::parse(count.body);
+        REQUIRE(cb.contains("result"));
+        CHECK(cb["result"]["structuredContent"]["count"] == 2);
+        REQUIRE(cb.contains("result"));
+        REQUIRE(cb["result"].contains("structuredContent"));
+        REQUIRE(cb["result"]["structuredContent"].contains("admission"));
+        CHECK(cb["result"]["structuredContent"]["admission"] == "owner");
+        CHECK(denied_row_count() == 0);
+    }
+}
+
+TEST_CASE("owner admission: a grant removed after submitting drops the caller to owner mode; a "
+          "caller who holds Approval:Read is served exactly as before",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "olga", "Operator"}).has_value());
+    auto olga = rig.cookie_request("olga", auth::Role::user);
+    {
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(olga, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kAllowed);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "olga");
+        auto res = s.sink.Get("/api/approvals", ApprovalTierSurfaces::creds(olga));
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const auto rows = nlohmann::json::parse(res->body)["approvals"];
+        CHECK(ApprovalTierSurfaces::ids_of(rows) == std::set<std::string>{s.own_id, s.other_id, mine});
+        CHECK_FALSE(s.audited("admission=owner"));
+        // An Approval:Read holder's answer never carries the owner marker, on any surface
+        // (#4654 arch-1), so a client can tell the queue from its own tickets.
+        const auto creds = ApprovalTierSurfaces::creds(olga);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("admission"));
+        for (const std::string path : {"/api/approvals/pending/count"}) {
+            auto r = s.sink.Get(path, creds);
+            REQUIRE(r);
+            REQUIRE(r->status == 200);
+            CHECK_FALSE(nlohmann::json::parse(r->body).contains("admission"));
+        }
+        for (const std::string& path : std::vector<std::string>{
+                 "/api/v1/approvals", "/api/v1/approvals/pending/count", "/api/v1/approvals/" + mine}) {
+            auto r = s.v1_sink.Get(path, creds);
+            REQUIRE(r);
+            REQUIRE(r->status == 200);
+            CHECK_FALSE(nlohmann::json::parse(r->body).contains("admission"));
+        }
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto r = s.mcp_call(olga, tool);
+            REQUIRE(r.status == 200);
+            const auto b = nlohmann::json::parse(r.body);
+            REQUIRE(b.contains("result")); // an errored call must not pass vacuously
+            REQUIRE(b["result"].contains("structuredContent"));
+            CHECK_FALSE(b["result"]["structuredContent"].contains("admission"));
+        }
+    }
+    REQUIRE(rig.rbac.unassign_role("user", "olga", "Operator").has_value());
+    {
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(olga, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kDenied);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "olga");
+        auto res = s.sink.Get("/api/approvals", ApprovalTierSurfaces::creds(olga));
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK(ApprovalTierSurfaces::ids_of(nlohmann::json::parse(res->body)["approvals"]) ==
+              std::set<std::string>{mine});
+        CHECK(nlohmann::json::parse(res->body)["admission"] == "owner");
+        CHECK(s.audited("admission=owner"));
+    }
+}
+
+TEST_CASE("owner admission: a service-scoped token or an engine principal is refused on every "
+          "surface in both RBAC states, though the minting account submitted the ticket",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    const auto now = forensics_vis_now() + 3600;
+    for (const bool rbac_on : {true, false}) {
+        ForensicsVisRig rig;
+        rig.rbac.set_rbac_enabled(rbac_on);
+        INFO("RBAC " << (rbac_on ? "on" : "off"));
+        // "minter" holds no Approval:Read under RBAC on, and is an ordinary non-admin user.
+        (void)rig.cookie_request("minter", auth::Role::user);
+        REQUIRE(rig.auth_mgr.upsert_user("owner-rt", "password1234", auth::Role::admin));
+        REQUIRE(rig.engines->create("Owner Admission Engine", "owner-rt", "owner admission test",
+                                    "internal", "admin", "engine:oa")
+                    .has_value());
+        auto svc = rig.api_tokens->create_token("svc", "minter", now, "billing");
+        REQUIRE(svc.has_value());
+        auto svc_mcp = rig.api_tokens->create_token("svc-mcp", "minter", now, "billing", "operator");
+        REQUIRE(svc_mcp.has_value());
+        auto eng = rig.api_tokens->create_token("eng", "engine:oa", now, "", "readonly", "engine");
+        REQUIRE(eng.has_value());
+
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "minter");
+
+        for (const auto& [label, bearer] :
+             {std::pair<const char*, httplib::Request>{"service-scoped", rig.bearer_request(*svc)},
+              {"engine", rig.bearer_request(*eng)}}) {
+            INFO(label);
+            const auto creds = ApprovalTierSurfaces::creds(bearer);
+            for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+                auto res = s.sink.Get(path, creds);
+                REQUIRE(res);
+                CHECK(res->status == 403);
+                CHECK(res->body.find(mine) == std::string::npos);
+            }
+            for (const std::string& path : std::vector<std::string>{
+                     "/api/v1/approvals", "/api/v1/approvals/pending/count",
+                     "/api/v1/approvals/" + mine}) {
+                auto res = s.v1_sink.Get(path, creds);
+                REQUIRE(res);
+                CHECK(res->status == 403);
+                CHECK(res->body.find(mine) == std::string::npos);
+            }
+        }
+        // MCP: the service-scoped token with an operator tier, on both tools.
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto res = s.mcp_call(rig.bearer_request(*svc_mcp), tool);
+            INFO(tool << " -> " << res.status << " " << res.body);
+            // Refused either by the tool's service-scope class (a JSON-RPC error) or by the gate (403).
+            CHECK((res.status == 403 || nlohmann::json::parse(res.body).contains("error")));
+            CHECK_FALSE(nlohmann::json::parse(res.body).contains("result"));
+            CHECK(res.body.find(mine) == std::string::npos);
+        }
+        CHECK_FALSE(s.audited("admission=owner"));
+        CHECK_FALSE(s.audited("approval.read|success"));
+    }
+}
+
+// #4654 adb-1, adb-4, CH-1: the route authenticates the caller, then the probe looks the session up
+// AGAIN. When that second lookup finds nothing (a session or token that ended in between, or a
+// degraded SessionStore) the answer is "could not confirm": 503 on every surface, never an
+// owner-mode 200 for a holder of Approval:Read, never reduced rows for an approver. The hook ends
+// the caller's credential through the production path (`invalidate_session`) after the route's own
+// lookup and before the real probe, so the real `probe_permission_for_read_tier` is what answers.
+TEST_CASE("read tier and owner admission: a session the probe cannot confirm is a 503 on every "
+          "surface, never an owner-mode or reduced answer",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission][read_tier]") {
+    ForensicsVisRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.rbac.assign_role({"user", "olga", "Operator"}).has_value()); // Read + Approve
+    // "nora" has no role at all: without the fix she would be served as the owner.
+    for (const std::string who : {"olga", "nora"}) {
+        INFO("caller " << who);
+        // Declared BEFORE `s`: `s.before_probe` holds a reference to `ended`, so `ended` must
+        // outlive `s` (#4654 cpps-4).
+        int ended = 0;
+        auto end_session = [&](const httplib::Request& req) {
+            const std::string cookie = req.get_header_value("Cookie");
+            const std::string prefix = "yuzu_session=";
+            REQUIRE(cookie.rfind(prefix, 0) == 0);
+            if (rig.auth_mgr.invalidate_session(cookie.substr(prefix.size())))
+                ++ended;
+        };
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, who);
+        // A fresh, valid session per request: the hook kills the one it is handed.
+        auto fresh = [&]() {
+            return ApprovalTierSurfaces::creds(rig.cookie_request(who, auth::Role::user));
+        };
+
+        // Premise: with no fault the same caller is served.
+        {
+            auto ok = s.sink.Get("/api/approvals", fresh());
+            REQUIRE(ok);
+            REQUIRE(ok->status == 200);
+        }
+        s.all_audit.clear(); // the premise request audited its own success; only the faults follow
+        s.before_probe = end_session;
+
+        for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+            INFO("legacy " << path);
+            const int before = ended;
+            auto res = s.sink.Get(path, fresh());
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(mine) == std::string::npos);
+            CHECK(ended > before); // positive control: the fault fired
+        }
+        for (const std::string& path : std::vector<std::string>{
+                 "/api/v1/approvals", "/api/v1/approvals/pending/count",
+                 "/api/v1/approvals/" + mine}) {
+            INFO("v1 " << path);
+            const int before = ended;
+            auto res = s.v1_sink.Get(path, fresh());
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(mine) == std::string::npos);
+            CHECK(ended > before);
+        }
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            INFO("mcp " << tool);
+            const int before = ended;
+            auto res = s.mcp_call(rig.cookie_request(who, auth::Role::user), tool);
+            CHECK(res.body.find(mine) == std::string::npos);
+            // The specific refusal (an internal error, message `approval read tier unavailable`;
+            // mcp_server.cpp), not any error (#4654 g8-qe-1).
+            const auto body = nlohmann::json::parse(res.body);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == -32603);
+            CHECK(body["error"]["message"] == "approval read tier unavailable");
+            CHECK(ended > before);
+        }
+        CHECK_FALSE(s.audited("admission=owner"));
+        CHECK_FALSE(s.audited("approval.read|success"));
+    }
+}
+
+TEST_CASE("owner admission: an RBAC store that cannot be read is a 503 with no rows and no owner "
+          "admission; with RBAC off a non-admin already holds Read and is not in owner mode",
+          "[pg][auth_routes][authz_topology_floor][approval][owner_admission]") {
+    ForensicsVisRig rig;
+    SECTION("RBAC unavailable") {
+        rig.rbac.set_rbac_enabled(true);
+        auto nora = rig.cookie_request("nora", auth::Role::user);
+        yuzu::test::PostgresTestDb audit_db{authz_floor_audit_tpl};
+        REQUIRE(audit_db.available());
+        yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+        AuditStore audit(audit_pool);
+        REQUIRE(audit.is_open());
+        ApprovalTierSurfaces s(rig, &audit, /*owner_admission=*/true);
+        const auto mine = ApprovalTierSurfaces::mint(*s.approvals, "nora");
+        RoleReadFault fault(rig.rbac_bundle.dsn());
+        fault.arm();
+        const auto creds = ApprovalTierSurfaces::creds(nora);
+        for (const std::string path : {"/api/approvals", "/api/approvals/pending/count"}) {
+            auto res = s.sink.Get(path, creds);
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(mine) == std::string::npos);
+        }
+        for (const std::string& path : std::vector<std::string>{
+                 "/api/v1/approvals", "/api/v1/approvals/pending/count",
+                 "/api/v1/approvals/" + mine}) {
+            auto res = s.v1_sink.Get(path, creds);
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK(res->body.find(mine) == std::string::npos);
+        }
+        for (const char* tool : {"list_pending_approvals", "get_pending_approval_count"}) {
+            auto res = s.mcp_call(nora, tool);
+            CHECK(res.body.find(mine) == std::string::npos);
+            CHECK(nlohmann::json::parse(res.body).contains("error"));
+        }
+        CHECK_FALSE(s.audited("admission=owner"));
+        CHECK_FALSE(s.audited("approval.read|success"));
+        // Every REST refusal writes the failure row (#4654 adb-2): the five REST routes asked above.
+        for (const char* surface : {"legacy_list", "legacy_count", "list", "count", "detail"})
+            CHECK(s.audited(std::string("approval.read|failure|read tier unavailable; surface=") +
+                            surface));
+        auto rows = audit.query(AuditQuery{.action = "auth.permission_required", .limit = 50});
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty());
+    }
+    SECTION("RBAC off: a non-admin holds Approval:Read by the legacy rule") {
+        rig.rbac.set_rbac_enabled(false);
+        auto opr = rig.cookie_request("opr", auth::Role::user);
+        ApprovalTierSurfaces s(rig, nullptr, /*owner_admission=*/true);
+        REQUIRE(s.d.ar.probe_permission_for_read_tier(opr, "Approval", "Read") ==
+                AuthRoutes::TierProbe::kAllowed);
+        auto res = s.sink.Get("/api/approvals", ApprovalTierSurfaces::creds(opr));
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK(ApprovalTierSurfaces::ids_of(nlohmann::json::parse(res->body)["approvals"]) ==
+              std::set<std::string>{s.own_id, s.other_id}); // the whole queue
+        CHECK_FALSE(s.audited("admission=owner"));
+    }
 }

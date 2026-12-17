@@ -375,7 +375,7 @@ int echo_row_count(std::string_view output) {
             tail = tail.substr(0, nl);
         int n = 0;
         auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), n);
-        if (ec == std::errc{})
+        if (ec == std::errc{} && ptr == tail.data() + tail.size() && n >= 0)
             return n;
     }
     // Fallback: count data lines (exclude schema/total/blank).

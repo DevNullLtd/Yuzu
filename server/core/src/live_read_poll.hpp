@@ -29,7 +29,12 @@
 ///   - ANY row with status >= 2 is a failure, even when partial output is also present (a failed
 ///     command must not answer a false success). The production read supplies decision facts
 ///     computed over all stored rows before the row limit and the byte cut, so a failing row that
-///     later chunks pushed out of the bounded read still answers the failure;
+///     later chunks pushed out of the bounded read still answers the failure. Its text is, first
+///     hit wins: the newest failing row's own text (the facts' `failed_detail` when facts are
+///     supplied, else the latest failing row read); else the first
+///     non-empty `error|` line (an empty `error|` line is skipped) searched in this order: the
+///     true head chunk when the cut dropped the oldest rows, then the terminal (status >= 2)
+///     rows' output, then every row's output in ingest order, then (no cut) the head chunk;
 ///   - an answer is decided ONLY once a terminal row exists, meaning ANY stored row with
 ///     status >= 1. Output that has arrived without a terminal row is a partial answer and is
 ///     NOT decided: the loop reads again. Two ingest shapes both end in a terminal row: the
@@ -130,7 +135,8 @@ struct LiveRowsVerdict {
 /// `facts`, when the store supplied them, are decision facts over EVERY permitted row of the
 /// command, not only the rows in `rows` (which the row limit and the byte cut may have thinned):
 ///   - a failure anywhere (`any_failed`) is a failure, and its text is `failed_detail`, the newest
-///     failing row's, so a failing row the cut dropped still answers. The facts have no per-row
+///     failing row's, so a failing row the cut dropped still answers; when that text is empty the
+///     `error|` line rule above (the head chunk first on a cut) supplies it. The facts have no per-row
 ///     check: they must come from a read whose WHERE pins `agent_id`;
 ///   - a terminal row anywhere (`any_terminal`) is a terminal row;
 ///   - when `rows_cut` (the store left the OLDEST rows out), the `error|` test reads the true head

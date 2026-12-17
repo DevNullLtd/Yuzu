@@ -26,9 +26,11 @@
 /// The fix is CALLER-KEYED, not tracker-wide. A loop declares a `DispatchRecordLatch` and passes
 /// its address down to the record write:
 ///   1. the write uses `kFanOutRecordLeaseTimeout` instead of the tracker's ordinary budget;
-///   2. the first failed write TRIPS the latch, and every later write in the SAME loop is skipped
-///      (the dispatch still goes out; the skipped record is counted as a degrade exactly like a
-///      failed one and its responses are labelled `~unverified`).
+///   2. the first failed or timed-out write TRIPS the latch (an owner-conflict refusal is neither:
+///      it is not a store outage, so it does not trip the latch and is not counted as a degrade),
+///      and every later write in the SAME loop is skipped (the dispatch still goes out; the
+///      skipped record is counted as a degrade exactly like a failed one and its responses are
+///      labelled `~unverified`).
 /// So an outage costs the loop one short wait, not N. A tracker-wide breaker was rejected on
 /// purpose: it would store every ordinary response `~unverified` for as long as it stayed open,
 /// including the responses of operator dispatches that never asked for a short wait.

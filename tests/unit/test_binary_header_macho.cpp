@@ -16,9 +16,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -969,6 +973,554 @@ TEST_CASE("macho: a deterministic 20,000-mutation sweep never crosses the file, 
                 REQUIRE(s.offset + s.size <= p.bytes.size());
                 REQUIRE(s.load_command_count <= MachoLimits{}.max_load_commands);
             }
+        }
+    }
+}
+
+// ---- locate_macho_signatures --------------------------------------------------------------------------------
+
+namespace {
+
+using LocResult = std::expected<std::vector<MachoSignature>, ParseError>;
+
+// The locators take the read budget by value, as read_macho does: the Reader owns the counters.
+static_assert(std::is_same_v<decltype(locate_macho_signatures),
+                             LocResult(const Source&, const MachoLimits&, ReadBudget)>);
+
+constexpr std::uint32_t kCsSlotCodeDirectory = 0;      // CSSLOT_CODEDIRECTORY
+constexpr std::uint32_t kCsSlotCms = 0x10000;          // CSSLOT_SIGNATURESLOT
+constexpr std::uint32_t kCsMagicSuper = 0xFADE0CC0;    // CSMAGIC_EMBEDDED_SIGNATURE
+constexpr std::uint32_t kCsMagicWrapper = 0xFADE0B01;  // CSMAGIC_BLOBWRAPPER
+constexpr std::uint32_t kCsMagicCodeDirectory = 0xFADE0C02;
+
+Bytes lc_code_signature(std::endian o, std::uint32_t dataoff, std::uint32_t datasize) {
+    Bytes p;
+    put(p, dataoff, 4, o);
+    put(p, datasize, 4, o);
+    return cmd_padded(o, 0x1D, p); // LC_CODE_SIGNATURE
+}
+
+// A code-signing blob: magic, length (the field as given when overridden), body. Big-endian.
+Bytes blob_of(std::uint32_t magic, const Bytes& body, std::optional<std::uint32_t> length = std::nullopt) {
+    Bytes b;
+    put(b, magic, 4, std::endian::big);
+    put(b, length.value_or(static_cast<std::uint32_t>(8 + body.size())), 4, std::endian::big);
+    return b + body;
+}
+
+Bytes cms_wrapper(const Bytes& cms, std::optional<std::uint32_t> length = std::nullopt) {
+    return blob_of(kCsMagicWrapper, cms, length);
+}
+
+struct Slot {
+    std::uint32_t type{0};
+    Bytes blob;
+    std::optional<std::uint32_t> offset; // overrides the index entry's offset
+};
+
+struct SuperSpec {
+    std::vector<Slot> slots;
+    std::optional<std::uint32_t> count;  // overrides the header's count
+    std::optional<std::uint32_t> length; // overrides the header's length
+    std::uint32_t magic{kCsMagicSuper};
+};
+
+Bytes superblob(const SuperSpec& sp) {
+    const std::size_t index_end = 12 + 8 * sp.slots.size();
+    Bytes blobs;
+    std::vector<std::uint32_t> at;
+    for (const auto& slot : sp.slots) {
+        at.push_back(static_cast<std::uint32_t>(index_end + blobs.size()));
+        blobs += slot.blob;
+    }
+    Bytes b;
+    put(b, sp.magic, 4, std::endian::big);
+    put(b, sp.length.value_or(static_cast<std::uint32_t>(index_end + blobs.size())), 4, std::endian::big);
+    put(b, sp.count.value_or(static_cast<std::uint32_t>(sp.slots.size())), 4, std::endian::big);
+    for (std::size_t i = 0; i < sp.slots.size(); ++i) {
+        put(b, sp.slots[i].type, 4, std::endian::big);
+        put(b, sp.slots[i].offset.value_or(at[i]), 4, std::endian::big);
+    }
+    return b + blobs;
+}
+
+Bytes code_directory_stub() { return blob_of(kCsMagicCodeDirectory, Bytes(24, 'd')); }
+
+// What a signed binary carries: a code directory and the CMS wrapper around `cms`.
+SuperSpec signed_super(const Bytes& cms) {
+    SuperSpec sp;
+    sp.slots = {{kCsSlotCodeDirectory, code_directory_stub(), std::nullopt},
+                {kCsSlotCms, cms_wrapper(cms), std::nullopt}};
+    return sp;
+}
+
+ThinSpec lean(std::uint32_t cpu = kArm64) {
+    ThinSpec s;
+    s.cpu = cpu;
+    s.cmds = {lc_uuid(s.order, 0x20)};
+    return s;
+}
+
+ThinSpec lean32be() {
+    ThinSpec s;
+    s.is64 = false;
+    s.order = std::endian::big;
+    s.cpu = kPpc;
+    s.cmds = {lc_uuid(s.order, 0x20)};
+    return s;
+}
+
+// A thin image whose LC_CODE_SIGNATURE names `sig`, placed on a 16-byte boundary after the load
+// commands. `dataoff` and `datasize` override what the command says; `later` follows the command.
+Bytes signed_thin(ThinSpec s, const Bytes& sig, std::optional<std::uint32_t> dataoff = std::nullopt,
+                  std::optional<std::uint32_t> datasize = std::nullopt, const std::vector<Bytes>& later = {}) {
+    const std::size_t hdr = s.is64 ? 32 : 28;
+    const std::size_t at_cmd = s.cmds.size();
+    s.cmds.push_back(lc_code_signature(s.order, 0, 0)); // a placeholder of the command's final size
+    for (const auto& c : later)
+        s.cmds.push_back(c);
+    std::size_t area = 0;
+    for (const auto& c : s.cmds)
+        area += c.size();
+    const std::size_t at = (hdr + area + 15) / 16 * 16;
+    s.cmds[at_cmd] = lc_code_signature(s.order, dataoff.value_or(static_cast<std::uint32_t>(at)),
+                                       datasize.value_or(static_cast<std::uint32_t>(sig.size())));
+    Bytes img = thin(s);
+    img.resize(at, '\0');
+    return img + sig;
+}
+
+LocResult locate(const Bytes& b, const MachoLimits& lim = {}, ReadBudget budget = {}) {
+    const std::span<const std::byte> sp(reinterpret_cast<const std::byte*>(b.data()), b.size());
+    return locate_macho_signatures(span_source(sp), lim, budget);
+}
+
+// The one range the call returned is exactly `cms`, found in the image where it was placed.
+void require_one_range(const Bytes& img, const LocResult& r, const Bytes& cms) {
+    REQUIRE(r.has_value());
+    REQUIRE(r->size() == 1);
+    CHECK((*r)[0].size == cms.size());
+    REQUIRE((*r)[0].offset <= img.size());
+    REQUIRE((*r)[0].size <= img.size() - (*r)[0].offset);
+    CHECK(img.substr(static_cast<std::size_t>((*r)[0].offset), static_cast<std::size_t>((*r)[0].size)) == cms);
+    CHECK((*r)[0].offset == img.find(cms)); // the body is unique in the image
+}
+
+void require_error(const Bytes& img, ParseError want) {
+    Probe p(img);
+    const auto r = locate_macho_signatures(p.source());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == want);
+    CHECK_FALSE(p.beyond_visible());
+}
+
+const Bytes kCmsA = "CMS-SIGNED-DATA-ALPHA-0123456789";
+const Bytes kCmsB = "CMS-SIGNED-DATA-BRAVO-9876543210-longer";
+
+} // namespace
+
+TEST_CASE("macho: locate_macho_signatures returns the CMS range of a thin image, whatever its byte order",
+          "[binary_header][macho][signatures]") {
+    for (const bool be : {false, true}) {
+        INFO("big-endian 32-bit slice: " << be);
+        const Bytes img = signed_thin(be ? lean32be() : lean(), superblob(signed_super(kCmsA)));
+        require_one_range(img, locate(img), kCmsA);
+        // read_macho skips LC_CODE_SIGNATURE by its size and still reads the other commands.
+        const auto info = parse(img);
+        REQUIRE(info.has_value());
+        REQUIRE(info->slices.size() == 1);
+        CHECK(info->slices[0].load_command_count == 2);
+        CHECK(info->slices[0].uuid.has_value());
+    }
+}
+
+TEST_CASE("macho: locate_macho_signatures returns one range per signed slice of a universal image",
+          "[binary_header][macho][signatures]") {
+    for (const bool is64 : {false, true}) {
+        INFO("fat_arch_64: " << is64);
+        const Bytes a = signed_thin(lean(kArm64), superblob(signed_super(kCmsA)));
+        const Bytes b = signed_thin(lean(kX8664), superblob(signed_super(kCmsB)));
+        const Bytes img = fat(is64, {{kArm64, a}, {kX8664, b}});
+        const auto r = locate(img);
+        REQUIRE(r.has_value());
+        REQUIRE(r->size() == 2);
+        const auto info = parse(img);
+        REQUIRE(info.has_value());
+        REQUIRE(info->slices.size() == 2);
+        const std::vector<const Bytes*> want = {&kCmsA, &kCmsB};
+        for (std::size_t i = 0; i < 2; ++i) {
+            INFO("slice " << i);
+            CHECK((*r)[i].size == want[i]->size());
+            CHECK((*r)[i].offset == img.find(*want[i]));
+            // each range lies inside its own slice
+            CHECK((*r)[i].offset >= info->slices[i].offset);
+            CHECK((*r)[i].offset + (*r)[i].size <= info->slices[i].offset + info->slices[i].size);
+        }
+    }
+    {
+        // A slice without a signature adds nothing; the other slice's range is unchanged.
+        const Bytes img = fat(false, {{kArm64, thin(lean(kArm64))},
+                                      {kX8664, signed_thin(lean(kX8664), superblob(signed_super(kCmsB)))}});
+        require_one_range(img, locate(img), kCmsB);
+    }
+}
+
+TEST_CASE("macho: locate_macho_signatures reports no range, and no error, when there is no CMS signature",
+          "[binary_header][macho][signatures]") {
+    const auto none = [](const char* name, const Bytes& img) {
+        INFO(name);
+        const auto r = locate(img);
+        REQUIRE(r.has_value());
+        CHECK(r->empty());
+    };
+    none("no LC_CODE_SIGNATURE", thin(lean()));
+    {
+        // The ad hoc form: the signature slot holds a wrapper of the 8-byte header alone.
+        none("empty CMS wrapper (ad hoc)", signed_thin(lean(), superblob(signed_super(Bytes{}))));
+    }
+    {
+        SuperSpec sp;
+        sp.slots = {{kCsSlotCodeDirectory, code_directory_stub(), std::nullopt}};
+        none("no signature slot", signed_thin(lean(), superblob(sp)));
+    }
+    {
+        SuperSpec sp; // a SuperBlob with no index entries
+        none("SuperBlob of zero blobs", signed_thin(lean(), superblob(sp)));
+    }
+    none("command with datasize 0", signed_thin(lean(), superblob(signed_super(kCmsA)), std::nullopt, 0));
+}
+
+TEST_CASE("macho: locate_macho_signatures takes the first signature slot and the first command",
+          "[binary_header][macho][signatures]") {
+    {
+        SuperSpec sp;
+        sp.slots = {{kCsSlotCms, cms_wrapper(kCmsA), std::nullopt}, {kCsSlotCms, cms_wrapper(kCmsB), std::nullopt}};
+        const Bytes img = signed_thin(lean(), superblob(sp));
+        require_one_range(img, locate(img), kCmsA);
+    }
+    {
+        // A second LC_CODE_SIGNATURE, naming nothing readable, is never looked at.
+        const Bytes img = signed_thin(lean(), superblob(signed_super(kCmsA)), std::nullopt, std::nullopt,
+                                      {lc_code_signature(std::endian::little, 0xFFFFFF00u, 64)});
+        require_one_range(img, locate(img), kCmsA);
+    }
+}
+
+TEST_CASE("macho: locate_macho_signatures bounds the SuperBlob index before it reads it",
+          "[binary_header][macho][signatures]") {
+    const auto with_count = [](std::size_t n) {
+        SuperSpec sp;
+        for (std::size_t i = 0; i + 1 < n; ++i)
+            sp.slots.push_back({kCsSlotCodeDirectory + 1 + static_cast<std::uint32_t>(i), code_directory_stub(),
+                                std::nullopt});
+        sp.slots.push_back({kCsSlotCms, cms_wrapper(kCmsA), std::nullopt});
+        return signed_thin(lean(), superblob(sp));
+    };
+    const MachoLimits def;
+    REQUIRE(def.max_superblob_count == 64);
+    require_one_range(with_count(64), locate(with_count(64)), kCmsA); // exactly the bound
+    {
+        const Bytes img = with_count(65);
+        Probe p(img);
+        const auto r = locate_macho_signatures(p.source());
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ParseError::limit_exceeded);
+        CHECK(p.calls == 3); // head, load commands, SuperBlob header: the index is never read
+    }
+    {
+        // A count the file cannot hold is refused on the count alone.
+        auto sp = signed_super(kCmsA);
+        sp.count = 0xFFFFFFFFu;
+        const Bytes img = signed_thin(lean(), superblob(sp));
+        Probe p(img);
+        const auto r = locate_macho_signatures(p.source());
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ParseError::limit_exceeded);
+        CHECK(p.calls == 3);
+    }
+    {
+        MachoLimits two;
+        two.max_superblob_count = 2;
+        SuperSpec sp = signed_super(kCmsA);
+        sp.slots.push_back({7, code_directory_stub(), std::nullopt});
+        const Bytes img = signed_thin(lean(), superblob(sp));
+        const auto r = locate(img, two);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ParseError::limit_exceeded);
+        CHECK(locate(signed_thin(lean(), superblob(signed_super(kCmsA))), two).has_value());
+    }
+}
+
+TEST_CASE("macho: locate_macho_signatures refuses a SuperBlob that does not hold what it names",
+          "[binary_header][macho][signatures]") {
+    const Bytes super = superblob(signed_super(kCmsA));
+    const std::uint32_t total = static_cast<std::uint32_t>(super.size());
+    const auto sig_img = [](const SuperSpec& sp) { return signed_thin(lean(), superblob(sp)); };
+
+    // A blob offset outside the signature data, in the CMS slot or in any other slot.
+    for (const std::uint32_t off : {total, total - 7, 0xFFFFFFFFu, 0xFFFFFFF8u}) {
+        INFO("CMS slot offset " << off);
+        auto sp = signed_super(kCmsA);
+        sp.slots[1].offset = off;
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    {
+        auto sp = signed_super(kCmsA);
+        sp.slots[0].offset = total; // the code directory's index entry is wrong, the CMS one is fine
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    // The wrapper itself.
+    {
+        auto sp = signed_super(kCmsA);
+        sp.slots[1].blob = blob_of(kCsMagicCodeDirectory, kCmsA); // not a wrapper
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    for (const std::uint32_t len : {0u, 7u}) {
+        auto sp = signed_super(kCmsA);
+        sp.slots[1].blob = cms_wrapper(kCmsA, len);
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    {
+        auto sp = signed_super(kCmsA);
+        sp.slots[1].blob = cms_wrapper(kCmsA, static_cast<std::uint32_t>(8 + kCmsA.size() + 1)); // one byte past the SuperBlob
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    // The SuperBlob.
+    {
+        auto sp = signed_super(kCmsA);
+        sp.magic = 0xFADE0CC1; // a detached signature, not an embedded one
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    {
+        auto sp = signed_super(kCmsA);
+        sp.length = total + 1; // longer than the command's data
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    {
+        auto sp = signed_super(kCmsA);
+        sp.length = 12 + 8; // shorter than its own index
+        require_error(sig_img(sp), ParseError::malformed);
+    }
+    // The command's data.
+    for (const std::uint32_t size : {1u, 11u}) {
+        require_error(signed_thin(lean(), super, std::nullopt, size), ParseError::malformed);
+    }
+    require_error(signed_thin(lean(), super, std::nullopt, total + 1), ParseError::truncated);
+    require_error(signed_thin(lean(), super, 0xFFFFFFFFu, total), ParseError::truncated);
+    require_error(signed_thin(lean(), super, 0xFFFFFFFFu, 0xFFFFFFFFu), ParseError::truncated);
+}
+
+TEST_CASE("macho: locate_macho_signatures refuses a malformed LC_CODE_SIGNATURE that read_macho skips",
+          "[binary_header][macho][signatures]") {
+    {
+        // A command of 8 bytes: too small for dataoff and datasize.
+        ThinSpec s = lean();
+        s.cmds.push_back(cmd_raw(s.order, 0x1D, 8, Bytes{}));
+        const Bytes img = thin(s);
+        REQUIRE(parse(img).has_value()); // read_macho skips it by its size
+        require_error(img, ParseError::malformed);
+    }
+    {
+        // A command size of zero is refused by both.
+        ThinSpec s = lean();
+        s.cmds.push_back(cmd_raw(s.order, 0x1D, 0, Bytes(8, '\0')));
+        const Bytes img = thin(s);
+        const auto info = parse(img);
+        REQUIRE_FALSE(info.has_value());
+        CHECK(info.error() == ParseError::malformed);
+        require_error(img, ParseError::malformed);
+    }
+}
+
+TEST_CASE("macho: locate_macho_signatures fails the call when a slice fails", "[binary_header][macho][signatures]") {
+    const Bytes a = signed_thin(lean(kArm64), superblob(signed_super(kCmsA)));
+    const Bytes b = signed_thin(lean(kX8664), superblob(signed_super(kCmsB)));
+    const Bytes img = fat(false, {{kArm64, a}, {kX8664, b}});
+    REQUIRE(locate(img).has_value());
+    // The last slice runs one byte past the file: read_macho keeps the first slice and marks the second,
+    // the locator does not report one slice's range as the whole answer.
+    const Bytes cut = img.substr(0, img.size() - 1);
+    const auto info = parse(cut);
+    REQUIRE(info.has_value());
+    REQUIRE(info->slices.size() == 2);
+    CHECK_FALSE(info->slices[0].error.has_value());
+    REQUIRE(info->slices[1].error.has_value());
+    require_error(cut, *info->slices[1].error);
+    CHECK(*info->slices[1].error == ParseError::truncated);
+}
+
+TEST_CASE("macho: locate_macho_signatures keeps the format errors of read_macho", "[binary_header][macho][signatures]") {
+    require_error(Bytes("not a mach-o file"), ParseError::not_this_format);
+    require_error(Bytes("ab"), ParseError::not_this_format);
+    require_error(signed_thin(lean(), superblob(signed_super(kCmsA))).substr(0, 20), ParseError::truncated);
+}
+
+TEST_CASE("macho: locate_macho_signatures reads the slice headers and its own blobs inside one budget",
+          "[binary_header][macho][signatures]") {
+    const Bytes img = signed_thin(lean(), superblob(signed_super(kCmsA)));
+    Probe count(img);
+    REQUIRE(locate_macho_signatures(count.source()).has_value());
+    // head, load commands, SuperBlob header, BlobIndex, wrapper header
+    CHECK(count.calls == 5);
+    CHECK_FALSE(count.beyond_visible());
+
+    // The budget is the caller's value, never shared: one object works twice, and one read fewer than
+    // the walk needs stops it at limit_exceeded each time.
+    const ReadBudget exact{1 << 20, 5};
+    const ReadBudget short_by_one{1 << 20, 4};
+    CHECK(locate(img, {}, exact).has_value());
+    CHECK(locate(img, {}, exact).has_value());
+    for (int round = 0; round < 2; ++round) {
+        const auto r = locate(img, {}, short_by_one);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == ParseError::limit_exceeded);
+    }
+    // Bytes count against the same budget as the slice reads.
+    const auto few_bytes = locate(img, {}, ReadBudget{count.total - 1, 4096});
+    REQUIRE_FALSE(few_bytes.has_value());
+    CHECK(few_bytes.error() == ParseError::limit_exceeded);
+}
+
+TEST_CASE("macho: locate_macho_signatures surfaces read_at nullopt at any call index as io",
+          "[binary_header][macho][signatures]") {
+    const std::vector<std::pair<const char*, Bytes>> images = {
+        {"thin", signed_thin(lean(), superblob(signed_super(kCmsA)))},
+        {"universal",
+         fat(false, {{kArm64, signed_thin(lean(kArm64), superblob(signed_super(kCmsA)))},
+                     {kX8664, signed_thin(lean(kX8664), superblob(signed_super(kCmsB)))}})}};
+    for (const auto& [name, img] : images) {
+        INFO(name);
+        Probe count(img);
+        REQUIRE(locate_macho_signatures(count.source()).has_value());
+        REQUIRE(count.calls >= 5);
+        for (std::size_t k = 0; k < count.calls; ++k) {
+            INFO("failing call " << k);
+            Probe p(img);
+            p.fail_at = k;
+            const auto r = locate_macho_signatures(p.source());
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == ParseError::io);
+        }
+    }
+}
+
+namespace {
+
+// A Source over `bytes` (borrowed) whose read number `at`, counting from 0, throws.
+Source throwing_source(const Bytes& bytes, std::size_t at, bool bad_alloc) {
+    const std::span<const std::byte> sp(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size());
+    const Source inner = span_source(sp);
+    const auto calls = std::make_shared<std::size_t>(0);
+    return Source{[inner, at, bad_alloc, calls](std::uint64_t off, std::size_t len) -> std::optional<std::string> {
+                      if ((*calls)++ == at) {
+                          if (bad_alloc)
+                              throw std::bad_alloc();
+                          throw std::runtime_error("read_at");
+                      }
+                      return inner.read_at(off, len);
+                  },
+                  inner.size};
+}
+
+} // namespace
+
+TEST_CASE("macho: locate_macho_signatures contains a Source that throws, at any call index, as io",
+          "[binary_header][macho][signatures]") {
+    const std::vector<std::pair<const char*, Bytes>> images = {
+        {"thin", signed_thin(lean(), superblob(signed_super(kCmsA)))},
+        {"universal",
+         fat(false, {{kArm64, signed_thin(lean(kArm64), superblob(signed_super(kCmsA)))},
+                     {kX8664, signed_thin(lean(kX8664), superblob(signed_super(kCmsB)))}})}};
+    for (const auto& [name, img] : images) {
+        INFO(name);
+        Probe count(img);
+        REQUIRE(locate_macho_signatures(count.source()).has_value());
+        for (const bool bad_alloc : {false, true}) {
+            for (std::size_t k = 0; k < count.calls; ++k) {
+                INFO("throwing call " << k << (bad_alloc ? " (bad_alloc)" : " (runtime_error)"));
+                LocResult r;
+                REQUIRE_NOTHROW(r = locate_macho_signatures(throwing_source(img, k, bad_alloc)));
+                REQUIRE_FALSE(r.has_value());
+                CHECK(r.error() == ParseError::io);
+            }
+        }
+        // The control: a call past the last read never throws, and the call reads what the file holds.
+        LocResult ok;
+        REQUIRE_NOTHROW(ok = locate_macho_signatures(throwing_source(img, count.calls, false)));
+        REQUIRE(ok.has_value());
+        CHECK_FALSE(ok->empty());
+    }
+}
+
+namespace {
+
+std::vector<std::pair<std::string, Bytes>> signed_sweep_images() {
+    return {{"thin64", signed_thin(lean(), superblob(signed_super(kCmsA)))},
+            {"thin32be", signed_thin(lean32be(), superblob(signed_super(kCmsB)))},
+            {"fat",
+             fat(false, {{kArm64, signed_thin(lean(kArm64), superblob(signed_super(kCmsA)))},
+                         {kX8664, signed_thin(lean(kX8664), superblob(signed_super(kCmsB)))}})}};
+}
+
+} // namespace
+
+TEST_CASE("macho: locate_macho_signatures truncation sweep", "[binary_header][macho][signatures]") {
+    const ReadBudget budget;
+    for (const auto& [name, bytes] : signed_sweep_images()) {
+        INFO(name);
+        std::size_t over_prefix = 0, over_budget = 0, accepted_prefix = 0;
+        Probe p(bytes);
+        for (std::size_t len = 0; len < bytes.size(); ++len) {
+            p.reset();
+            p.visible = len;
+            const auto r = locate_macho_signatures(p.source());
+            if (r.has_value())
+                ++accepted_prefix; // the signature is the last thing in the image, so a prefix cuts it
+            if (p.beyond_visible())
+                ++over_prefix;
+            if (p.total > budget.max_bytes || p.calls > budget.max_reads)
+                ++over_budget;
+        }
+        CHECK(over_prefix == 0);
+        CHECK(over_budget == 0);
+        CHECK(accepted_prefix == 0);
+        Probe whole(bytes);
+        const auto r = locate_macho_signatures(whole.source());
+        REQUIRE(r.has_value());
+        CHECK(r->size() == (name == "fat" ? 2u : 1u));
+    }
+}
+
+TEST_CASE("macho: locate_macho_signatures mutation sweep never crosses the file or the budget",
+          "[binary_header][macho][signatures]") {
+    const auto bases = signed_sweep_images();
+    const ReadBudget budget{};
+    std::uint64_t rng = 0xD1B54A32D192ED03ull;
+    constexpr std::array<std::uint8_t, 6> kInteresting = {0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF};
+    for (int iter = 0; iter < 20000; ++iter) {
+        Probe p;
+        p.bytes = bases[bhtest::xorshift(rng) % bases.size()].second;
+        const std::size_t edits = 1 + bhtest::xorshift(rng) % 4;
+        for (std::size_t e = 0; e < edits; ++e) {
+            const std::size_t at = bhtest::xorshift(rng) % p.bytes.size();
+            const std::uint64_t v = bhtest::xorshift(rng);
+            p.bytes[at] = static_cast<char>(v % 3 == 0 ? kInteresting[(v >> 8) % kInteresting.size()]
+                                                       : static_cast<std::uint8_t>(v >> 16));
+        }
+        if (bhtest::xorshift(rng) % 8 == 0)
+            p.bytes.resize(bhtest::xorshift(rng) % p.bytes.size());
+        const auto r = locate_macho_signatures(p.source());
+        const bool ok = !p.beyond_visible() && p.calls <= budget.max_reads && p.total <= budget.max_bytes;
+        if (!ok) {
+            INFO("iteration " << iter);
+            REQUIRE(ok);
+        }
+        if (!r)
+            continue;
+        REQUIRE(r->size() <= MachoLimits{}.max_fat_archs);
+        for (const auto& sig : *r) {
+            REQUIRE(sig.offset <= p.bytes.size());
+            REQUIRE(sig.size <= p.bytes.size() - sig.offset);
         }
     }
 }

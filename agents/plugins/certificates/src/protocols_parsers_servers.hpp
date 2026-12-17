@@ -2,7 +2,7 @@
 
 // protocols_parsers_servers.hpp -- pure parsers for the common servers' TLS settings and certificate
 // bindings: nginx and Apache configuration (nested blocks, include), IIS applicationHost.config
-// (libxml2), and the Windows HTTP.sys, RDP, WinRM and SQL Server registry records. Strings and
+// (libxml2), and the Windows HTTP.sys, RDP and SQL Server registry records. Strings and
 // registry records in, rows out through the Emitter; no I/O, no retained row list beyond one
 // server block's pending certificate bindings (each already built and bounded).
 //
@@ -142,8 +142,19 @@ public:
         if (c == '"' || c == '\'') {
             ++i_;
             while (i_ < t_.size() && t_[i_] != c) {
-                if (t_[i_] == '\\' && i_ + 1 < t_.size())
-                    ++i_;
+                if (t_[i_] == '\\' && i_ + 1 < t_.size()) {
+                    // nginx's own rule (ngx_conf_read_token): a backslash is dropped before a quote or a backslash
+                    // and \t \r \n are the control characters; before any other character it stays, as written
+                    // (a regex such as "~^(?<y>\d{4})" keeps its \d)
+                    const char e = t_[i_ + 1];
+                    if (e == '"' || e == '\'' || e == '\\') {
+                        ++i_;
+                    } else if (e == 't' || e == 'r' || e == 'n') {
+                        tok.text += e == 't' ? '\t' : e == 'r' ? '\r' : '\n';
+                        i_ += 2;
+                        continue;
+                    }
+                }
                 if (t_[i_] == '\n')
                     ++line_;
                 tok.text += t_[i_++];
@@ -399,8 +410,11 @@ struct ApacheState {
 
 namespace detail {
 
-/// Apache argument splitting: whitespace separated, double or single quotes group.
-inline std::vector<std::string> apache_args(std::string_view s) {
+/// Apache argument splitting: whitespace separated, double or single quotes group. Inside a quote a backslash
+/// is dropped only before a backslash or the active quote (Apache's substring_conf); before any other character
+/// it stays, as written. nullopt when a quote is never closed: the rest of the line would be one swallowed
+/// argument, so the caller drops the line and ends the source partial.
+inline std::optional<std::vector<std::string>> apache_args(std::string_view s) {
     std::vector<std::string> out;
     std::size_t i = 0;
     while (i < s.size()) {
@@ -412,12 +426,13 @@ inline std::vector<std::string> apache_args(std::string_view s) {
         if (s[i] == '"' || s[i] == '\'') {
             const char q = s[i++];
             while (i < s.size() && s[i] != q) {
-                if (s[i] == '\\' && i + 1 < s.size())
+                if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '\\' || s[i + 1] == q))
                     ++i;
                 a += s[i++];
             }
-            if (i < s.size())
-                ++i;
+            if (i >= s.size())
+                return std::nullopt;
+            ++i; // the closing quote
         } else {
             while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0)
                 a += s[i++];
@@ -474,8 +489,12 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 sec.ordinal = ++st.vhosts_opened;
             if (sp != std::string_view::npos) {
                 const auto a = detail::apache_args(inner.substr(sp));
-                if (!a.empty())
-                    sec.endpoint = a[0];
+                if (!a) { // an unterminated quote in the section line: the line is dropped, the source is partial
+                    out.end().partial(reason::malformed_config);
+                    return true;
+                }
+                if (!a->empty())
+                    sec.endpoint = (*a)[0];
             }
             if (!detail::may_open(st.sections.size(), sec.name, out.end()) || !detail::name_fits(sec.endpoint, out.end()))
                 return false; // an Apache section (or its endpoint) too deep or too long to keep ends the source
@@ -484,7 +503,12 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         }
         const auto sp = line.find_first_of(" \t");
         const auto name = lower_ascii(sp == std::string_view::npos ? line : line.substr(0, sp));
-        const auto args = sp == std::string_view::npos ? std::vector<std::string>{} : detail::apache_args(line.substr(sp));
+        auto parsed_args = detail::apache_args(sp == std::string_view::npos ? std::string_view{} : line.substr(sp));
+        if (!parsed_args) { // an unterminated quote: the line is dropped, never a row from the swallowed rest
+            out.end().partial(reason::malformed_config);
+            return true;
+        }
+        const auto args = std::move(*parsed_args);
         auto* vh = detail::apache_vhost(st);
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
@@ -535,7 +559,7 @@ inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter&
 }
 
 // ---------------------------------------------------------------------------
-// Windows registry records: HTTP.sys, RDP, WinRM, SQL Server
+// Windows registry records: HTTP.sys, RDP, SQL Server
 // ---------------------------------------------------------------------------
 
 /// What the IIS join needs of an HTTP.sys binding: its endpoint (the child name), certificate hash
@@ -547,6 +571,7 @@ struct HttpSysRecord {
     std::string app_id;
     bool hash_invalid = false; ///< SslCertHash is there but is not a SHA-1 (wrong type, size or digits)
     bool unreadable = false;   ///< its key, or one of its values, could not be read: no certificate is claimed
+    std::uint32_t key_error = 0; ///< the error its key answered when it was refused (else 0)
 };
 
 /// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`. A record deleted
@@ -562,6 +587,7 @@ struct HttpSysRecord {
         r.endpoint = k.child;
         if (state == detail::ChildState::refused) {
             r.unreadable = true;
+            r.key_error = k.win_error;
             out.push_back(std::move(r));
             continue;
         }
@@ -583,17 +609,21 @@ struct HttpSysRecord {
 
 namespace detail {
 inline Binding sha1_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const std::string& sha1,
-                            Use use = Use::presented) {
-    return make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
-                        sha1.empty() ? "-" : sha1, use);
+                            Use use = Use::presented, std::string store = {}) {
+    auto b = make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
+                          sha1.empty() ? "-" : sha1, use);
+    b.store = std::move(store);
+    return b;
 }
 
 /// A binding for a registry-held thumbprint: a SHA-1 is a sha1 reference, an absent hash is ref_kind none (no
 /// certificate is configured), and a value that is not a SHA-1 is ref_kind none with resolve unsupported_ref.
 /// An unreadable hash has NO binding: the caller notes it and emits nothing (a no-certificate binding would
 /// claim there is none).
-inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const RegSha1& h) {
-    auto b = sha1_binding(f, role, std::move(scope), std::move(endpoint), h.state == RegState::value ? h.hex : std::string{});
+inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const RegSha1& h,
+                            std::string store = {}) {
+    auto b = sha1_binding(f, role, std::move(scope), std::move(endpoint), h.state == RegState::value ? h.hex : std::string{},
+                          Use::presented, std::move(store));
     if (h.state == RegState::invalid)
         b.resolve = Resolve::unsupported_ref;
     return b;
@@ -601,18 +631,18 @@ inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std:
 } // namespace detail
 
 /// HTTP.sys certificate bindings: one binding row per record; scope `store=<name>;appid=<hex>`
-/// (the action's resolver reads the store from the scope). A record that could not be read has no row and
+/// (the action's resolver reads the store from Binding::store, which this parser sets from the record). A record that could not be read has no row and
 /// makes the source inaccessible; one whose hash is not a SHA-1 is a binding with ref_kind none and resolve
 /// unsupported_ref.
 inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> records, Emitter& out) {
     for (const auto& r : records) {
         if (r.unreadable) {
-            out.end().note(CoverageState::inaccessible, reason::unreadable);
+            out.end().note(CoverageState::inaccessible, detail::refusal_reason(r.key_error));
             continue;
         }
         auto b = detail::sha1_binding(f, Role::server, "store=" + (r.store.empty() ? "-" : r.store) + ";appid=" +
                                                            (r.app_id.empty() ? "-" : r.app_id),
-                                      r.endpoint, r.sha1);
+                                      r.endpoint, r.sha1, Use::presented, r.store);
         if (r.hash_invalid)
             b.resolve = Resolve::unsupported_ref;
         if (!out.emit(std::move(b)))
@@ -659,40 +689,7 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
         return true; // RDP generates its own certificate
     FileCtx where = f;
     where.path = f.path + "\\SSLCertificateSHA1Hash";
-    return out.emit(detail::hash_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", hash));
-}
-
-/// WinRM listeners: each child of `...\WSMAN\Listener` is one listener named `<address>+<transport>`
-/// (`*+HTTPS`). UNVERIFIED (kUnverifiedSources): the value name `CertificateThumbprint` is from
-/// documentation and still needs its spike on a Windows host. A listener deleted since it was listed is not
-/// there; a refused one keeps its name-derived `transport` row but has no binding, and the source is
-/// inaccessible; an https listener with no thumbprint is a binding with ref_kind none.
-inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent::win::RegKeyValues> children,
-                                  Emitter& out) {
-    for (const auto& k : children) {
-        const auto state = detail::child_state(k);
-        if (state == detail::ChildState::gone)
-            continue;
-        const auto plus = k.child.rfind('+');
-        const auto transport = plus == std::string::npos ? std::string{} : lower_ascii(k.child.substr(plus + 1));
-        FileCtx where = f;
-        where.path = f.path + "\\" + k.child;
-        const std::string scope = "listener=" + k.child;
-        if (!out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "transport",
-                                   transport.empty() ? "unknown" : transport)))
-            return false;
-        if (transport != "https")
-            continue;
-        const auto hash = state == detail::ChildState::refused ? detail::RegSha1{detail::RegState::unreadable, {}}
-                                                               : detail::reg_sha1(k, "CertificateThumbprint");
-        if (hash.state == detail::RegState::unreadable) {
-            out.end().note(CoverageState::inaccessible, reason::unreadable);
-            continue;
-        }
-        if (!out.emit(detail::hash_binding(where, Role::server, "store=My;" + scope, k.child, hash)))
-            return false;
-    }
-    return true;
+    return out.emit(detail::hash_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", hash, "Remote Desktop"));
 }
 
 /// An instance key under `SOFTWARE\Microsoft\Microsoft SQL Server` that may be put into a registry
@@ -879,10 +876,11 @@ inline bool parse_iis_application_host(std::string_view xml, const FileCtx& f, s
                 "site=" + name + ";store=" + (rec && !rec->store.empty() ? rec->store : std::string("-")) +
                 (key_used.empty() ? "" : ";httpsys=" + key_used);
             if (rec != nullptr && rec->unreadable) { // the record that holds the certificate could not be read
-                out.end().note(CoverageState::inaccessible, reason::unreadable);
+                out.end().note(CoverageState::inaccessible, detail::refusal_reason(rec->key_error)); // as win.httpsys does
                 continue;
             }
-            auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{});
+            auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{}, Use::presented,
+                                            rec ? rec->store : std::string{});
             if (rec != nullptr && rec->hash_invalid)
                 row.resolve = Resolve::unsupported_ref;
             row.locator = locator_of(f, static_cast<std::size_t>(xmlGetLineNo(b)));

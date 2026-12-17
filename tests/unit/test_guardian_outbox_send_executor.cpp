@@ -598,7 +598,14 @@ TEST_CASE("#3953 item 2: a send crossing the threshold DURING one bounded wait i
 
 TEST_CASE("#3953 item 2: a mismatched orphan stalled past the threshold is counted too",
           "[spark][guardian][send_executor][chaos]") {
-    GuardianOutboxSendExecutor exec{50ms};
+    // Threshold is 300ms, not 50ms (#9746): B's own send is trivial, but B is launched on a
+    // fresh detached thread and its launch-to-completion time is judged against the same
+    // threshold. On a loaded Windows runner a thread start of 50ms or more can count B as a
+    // second stall and make the final `send_stall_count() == 1` read 2 (seen in the follow-up
+    // test below, which now avoids launching B; this test needs B's Sent result, so it keeps
+    // the launch and takes the margin). 300ms is the margin the same-entry stall test above
+    // already uses for a similar jitter reason.
+    GuardianOutboxSendExecutor exec{300ms};
     StallingSend send_a;
     auto entry_a = lifecycle_entry("event-a");
     auto entry_b = lifecycle_entry("event-b");
@@ -645,6 +652,11 @@ TEST_CASE("#3953 item 2 follow-up: an orphan that crosses the stall threshold on
     // rather than only reading a stall_logged flag that a "still running" poll never
     // had the chance to set (governance Gate 6 sre finding: on today's code this
     // orphan is silently, unboundedly undercounted).
+    // The reclaiming offer() below is made with launch_permitted=false (#9746): it reclaims A and
+    // counts A's stall, then declines to start B. If B were launched it would run on a fresh
+    // detached thread and its own launch-to-completion time would be judged against the same
+    // threshold, so a loaded Windows runner (thread start of 50ms or more) counted B as a second
+    // stall and `send_stall_count() == 1` read 2. With no B there is nothing to count but A.
     GuardianOutboxSendExecutor exec{50ms};
     StallingSend send_a;
     auto entry_a = lifecycle_entry("event-a");
@@ -663,11 +675,15 @@ TEST_CASE("#3953 item 2 follow-up: an orphan that crosses the stall threshold on
     REQUIRE(spin_until([&] { return exec.active_worker_count() == 0; }, 3s));
 
     // The FIRST offer() call for a different entry now reaches the reclaim branch
-    // directly - A is a mismatched orphan that is already done.
-    auto reclaimed =
-        exec.offer(entry_b, [](const OutboxEntry&) { return SendResult::Sent; }, 200ms);
+    // directly - A is a mismatched orphan that is already done. launch_permitted=false: the
+    // reclaim still runs (and counts A), but B is not launched (see the note above).
+    GuardianOutboxSendExecutor::OfferTrace trace;
+    auto reclaimed = exec.offer(entry_b, [](const OutboxEntry&) { return SendResult::Sent; }, 200ms,
+                                /*launch_permitted=*/false, &trace);
     REQUIRE(reclaimed.has_value());
-    CHECK(*reclaimed == SendResult::Sent);
+    CHECK(*reclaimed == SendResult::Retain);
+    CHECK(trace.launch_denied); // the reclaim ran, then the NEW launch was denied
+    CHECK_FALSE(exec.has_in_flight_send()); // A's slot was reclaimed
     CHECK(exec.send_stall_count() == 1);
     CHECK(spin_until([&] { return exec.active_worker_count() == 0; }));
 }
