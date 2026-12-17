@@ -337,6 +337,103 @@ TEST_CASE("render_results: a files search row shows its declared columns and a s
     CHECK(contains(contents, "<td title=\"12|alpha\">12|alpha</td>"));
 }
 
+TEST_CASE("/fragments/results: a View's filter on a files search definition selects rows by "
+          "declared column",
+          "[pg][server][dashboard][render_results]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_instr, dashboard_cols_instr_tpl);
+    PgPool instr_pool{{.conninfo = db_instr.dsn(), .size = 2}};
+    InstructionStore is{instr_pool};
+    REQUIRE(is.is_open());
+    InstructionDefinition def;
+    def.name = "Search files";
+    def.version = "1.0.0";
+    def.plugin = "files";
+    def.action = "search";
+    def.type = "question";
+    def.description = "Search the device for files.";
+    def.enabled = true;
+    def.result_schema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"field_1","type":"string"},{"name":"field_2","type":"string"}]})";
+    const auto view = [](const std::string& id, const std::string& value) {
+        return R"({"id":")" + id +
+               R"(","name":"v","filters":[{"column":"field_2","op":"equals","value":")" + value +
+               R"("}]})";
+    };
+    def.response_templates_spec = "[" + view("files-only", "file") + "," +
+                                  view("too-long", std::string(kMaxFacetValueBytes + 1, 'z')) + "]";
+    const auto definition_id = is.create_definition(def);
+    REQUIRE(definition_id.has_value());
+
+    // Stored as `files` rows: the facet index holds a key and the rest of the line, no column 2.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    StoredResponse r;
+    r.instruction_id = "cmd-files-view";
+    r.received_at_ms = 1000;
+    r.status = 0;
+    r.plugin = "files";
+    r.agent_id = "agent-1";
+    r.output = "match|/srv/a.pdf|file";
+    rs.store(r);
+    r.agent_id = "agent-2";
+    r.output = "match|/srv/reports|directory";
+    rs.store(r);
+
+    yuzu::MetricsRegistry metrics;
+    DashboardRoutes::AuthFn auth_fn =
+        [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "testuser";
+        s.role = auth::Role::admin;
+        return s;
+    };
+    DashboardRoutes::PermFn perm_fn = [](const httplib::Request&, httplib::Response&,
+                                         const std::string&, const std::string&) { return true; };
+    DashboardRoutes::AuditFn audit_fn = [](const httplib::Request&, const std::string&,
+                                           const std::string&, const std::string&,
+                                           const std::string&, const std::string&) { return true; };
+    struct SinkHarness {
+        DashboardRoutes routes;
+        yuzu::server::test::TestRouteSink sink;
+    } h;
+    yuzu::server::test::wire_forensics_permissive(h.routes); // #4990: not a tier case
+    h.routes.set_fleet_read_fn(
+        [](const httplib::Request&, httplib::Response&, const std::string&, const std::string&)
+            -> yuzu::server::authz::FleetReadGate { return {true, std::nullopt}; });
+    h.routes.register_routes(h.sink, auth_fn, perm_fn, audit_fn, &rs, /*mgmt_group_store=*/nullptr,
+                             /*registry=*/nullptr, /*tag_store=*/nullptr, /*event_bus=*/nullptr,
+                             /*agents_json_fn=*/[] { return std::string{"[]"}; },
+                             DashboardRoutes::DispatchFn{}, DashboardRoutes::CallerFn{},
+                             DashboardRoutes::ResolveFn{}, &metrics, &is,
+                             /*visible_set_fn=*/{});
+
+    const auto get = [&](const std::string& query) {
+        auto res = h.sink.Get("/fragments/results?command_id=cmd-files-view&plugin=files"
+                              "&definition_id=" +
+                              *definition_id + query);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        return res->body;
+    };
+
+    const auto viewed = get("&template_id=files-only");
+    CHECK(contains(viewed, "<td title=\"/srv/a.pdf\">/srv/a.pdf</td>"));
+    CHECK_FALSE(contains(viewed, "/srv/reports"));
+    CHECK(contains(viewed, "1 result across 1 agent"));
+    // The group routes read the filter bar's Key and Value, so they could not apply this filter.
+    CHECK_FALSE(contains(viewed, "btn-create-group"));
+
+    CHECK(contains(get("&template_id=files-only&view_filters=off"), "2 results across 2 agents"));
+    CHECK(contains(get("&template_id=files-only&f_key=match"), "2 results across 2 agents"));
+
+    // Matched on the stored line, so the facet index's value bound does not apply.
+    const auto too_long = get("&template_id=too-long");
+    CHECK(contains(too_long, "No results match your filters"));
+    CHECK_FALSE(contains(too_long, "data-filter-too-long"));
+}
+
 TEST_CASE("render_results: no definition_id falls back to columns_for_plugin "
           "unchanged (regression pin for every other plugin/action)",
           "[pg][server][dashboard][render_results]") {

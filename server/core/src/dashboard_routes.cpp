@@ -651,7 +651,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                                            definition_id, template_id,
                                            visible_columns, gate.scope,
                                            background_refresh ? nullptr : &served,
-                                           background_refresh);
+                                           background_refresh,
+                                           /*view_filters=*/!filters_explicit && !filters.empty());
                 // #5669: every operator-driven results response empties the Create Group slot --
                 // the form it holds was built for the previous filters. The background refresh
                 // carries the same live filters the table shows, so it leaves the form alone.
@@ -3259,7 +3260,8 @@ std::string DashboardRoutes::render_results(
     const std::vector<std::string>& visible_columns,
     const authz::VisibleSet& scope,
     ForensicsServed* served,
-    bool rows_omitted) {
+    bool rows_omitted,
+    bool view_filters) {
 
     if (!response_store_) {
         return "<tbody id=\"results-tbody\"><tr><td class=\"empty-state\">"
@@ -3296,16 +3298,32 @@ std::string DashboardRoutes::render_results(
         return false;
     };
 
+    // A definition that declares a row discriminator is shown by its declared columns, and a View's
+    // filter counts those columns. The facet index holds the plugin's split, so there the View's
+    // filters are matched on each stored line and the index is asked nothing (`index_filters`).
+    // The filter bar's filters and the Search term stay on the plugin's split.
+    // ponytail: the per-line match reads what an unfiltered read reads, so it sees at most the row
+    // and byte cap and reports partial beyond it; an index split by the dispatched action lifts that.
+    bool row_discriminator = false;
+    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
+        if (auto def = instruction_store_->get_definition(definition_id); def && *def)
+            row_discriminator =
+                rs_matcher::result_schema_has_row_discriminator((*def)->result_schema);
+    }
+    const bool match_declared = row_discriminator && view_filters && !filters.empty();
+    const std::vector<FacetFilter> no_filters;
+    const auto& index_filters = match_declared ? no_filters : filters;
+
     // Phase 1: determine which responses match the filters (shared read, see
     // load_matching_responses). #2691: `store_degraded` keeps a failed read distinguishable from a
     // genuine zero-match answer through to the tbody empty-state and #result-summary below.
-    auto loaded = load_matching_responses(command_id, tier, filters);
+    auto loaded = load_matching_responses(command_id, tier, index_filters);
     std::vector<StoredResponse> responses = std::move(loaded.responses);
     bool store_degraded = loaded.store_degraded;
     // #4644 (row 6a): the read was cut by the row or byte cap, so the render says "partial".
     const bool result_truncated = loaded.result_truncated;
     int64_t total_agent_count = 0;
-    if (filters.empty()) {
+    if (index_filters.empty()) {
         total_agent_count = distinct_agent_count(responses);
     } else {
         // The agents behind the column filters, from the facet index. Only the table's summary
@@ -3313,7 +3331,7 @@ std::string DashboardRoutes::render_results(
         // degraded count also hides the "Create Group" button, the safer default for a
         // write-adjacent action on an uncertain count. Left unscoped, like facet_response_ids
         // (superseded by the #1712 in-handler recompute below).
-        auto count_opt = response_store_->facet_agent_count(command_id, tier, filters);
+        auto count_opt = response_store_->facet_agent_count(command_id, tier, index_filters);
         store_degraded = store_degraded || !count_opt.has_value();
         total_agent_count = count_opt.value_or(0);
     }
@@ -3353,16 +3371,6 @@ std::string DashboardRoutes::render_results(
     for (const auto& f : filters)
         filter_stored_values.push_back(facet_filter_stored_form(f.value));
 
-    // A definition that declares a row discriminator is shown by its declared columns. The column
-    // filters and the Search term stay on the plugin's split, the one the facet index is built
-    // with at ingest, so a filter selects the same rows in both.
-    bool row_discriminator = false;
-    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
-        if (auto def = instruction_store_->get_definition(definition_id); def && *def)
-            row_discriminator =
-                rs_matcher::result_schema_has_row_discriminator((*def)->result_schema);
-    }
-
     for (std::size_t resp_idx = 0; resp_idx < responses.size(); ++resp_idx) {
         const auto& resp = responses[resp_idx];
         auto agent_name = registry_ ? registry_->display_name(resp.agent_id)
@@ -3371,8 +3379,19 @@ std::string DashboardRoutes::render_results(
         for (const auto& line : lines) {
             auto fields = split_fields(plugin, line);
 
-            if (!result_line_matches(fields, agent_name, filters, filter_stored_values, text_query))
+            if (!result_line_matches(fields, agent_name, index_filters, filter_stored_values,
+                                     text_query))
                 continue;
+            if (match_declared) {
+                // A line that has no such column does not match.
+                const auto cells = split_all_pipes(line);
+                if (!std::ranges::all_of(filters,
+                                         [&](const FacetFilter& f) {
+                                             return f.col_idx < static_cast<int>(cells.size());
+                                         }) ||
+                    !result_line_matches(cells, agent_name, filters, filter_stored_values, {}))
+                    continue;
+            }
 
             ResultLine rl;
             rl.agent_name = agent_name;
@@ -3382,9 +3401,9 @@ std::string DashboardRoutes::render_results(
         }
     }
 
-    // #5700: with a Search term the count is the agents behind the lines that survived it, so the
-    // summary and the Create Group button describe the same set the table shows.
-    if (!text_query.empty()) {
+    // #5700: with a Search term (or a View filter matched per line) the count is the agents behind
+    // the lines that survived it, so the summary describes the same set the table shows.
+    if (!text_query.empty() || match_declared) {
         std::unordered_set<std::string> seen;
         for (const auto& rl : all_lines)
             seen.insert(responses[rl.response_idx].agent_id);
@@ -3596,8 +3615,11 @@ std::string DashboardRoutes::render_results(
         // DIFFERENT securable, unrelated to this caller's Response:Read confinement. Both do
         // intersect their agent set with the caller's visible scope (ADR-0017 "Doc honesty"/#3489),
         // but when scope is engaged the button is withheld rather than offering an entry point
-        // whose count is then scoped down by a route gated on another securable.
-        if ((!filters.empty() || !text_query.empty()) && total_agent_count > 0 && !scope) {
+        // whose count is then scoped down by a route gated on another securable. It is withheld
+        // for a View filter matched per line too: both group routes read the filter bar's
+        // columns, so they would not apply it.
+        if ((!filters.empty() || !text_query.empty()) && total_agent_count > 0 && !scope &&
+            !match_declared) {
             // Build filter params for the create-group-form URL
             std::string filter_params;
             for (const auto& f : filters) {
@@ -3627,9 +3649,10 @@ std::string DashboardRoutes::render_results(
                 "truncated: the 10,000-row / 50 MiB read cap was reached, so these rows "
                 "and counts are partial</span>";
     }
-    // #5623: static text only, never the filter value. Applies to a request filter and to a
-    // saved-view default alike (both arrive here in `filters`); no result or count changes.
-    if (any_filter_value_too_long(filters)) {
+    // #5623: static text only, never the filter value. Applies to every filter the facet index
+    // answers: a request filter, and a saved-view default unless it is matched per line. No
+    // result or count changes.
+    if (any_filter_value_too_long(index_filters)) {
         html += " <span class=\"result-degrade-banner\" data-filter-too-long=\"true\">"
                 "A filter value is longer than " + std::to_string(kMaxFacetValueBytes) +
                 " bytes. Newly stored responses do not index values that long, so this "
