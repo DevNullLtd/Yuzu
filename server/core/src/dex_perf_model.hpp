@@ -27,10 +27,13 @@
 /// omission. A Cohort is a read-side analytical grouping over an
 /// operator-chosen tag key (CONTEXT.md "Cohort") — no authorization meaning.
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu {
@@ -251,6 +254,28 @@ std::vector<DexPerfDeviceRow> dex_perf_device_list(const DexPerfSnapshot& snap, 
 //    (#2146) so the dashboard fragments and a future REST/MCP twin share ONE copy of
 //    the canned SQL and the defensive parsers ──────────────────────────────────
 
+/// How a per-device Echo read's output parsed. The plain parsers below return an empty vector
+/// for every one of these but kOk, so a caller that must tell a device error from "no history"
+/// uses the `_ex` parsers, which keep this state beside the rows.
+enum class DexEchoParseState {
+    kOk,          ///< the `__schema__|...` line was found and had every column the read needs
+    kDeviceError, ///< the agent answered `error|<text>`, before or after the schema line
+    kBadShape,    ///< a schema line without every needed column: refused, never guessed at
+    kNoSchema,    ///< neither an `error|` line nor a schema line (empty or foreign output)
+};
+
+/// The parse facts that are not rows. `device_error` is the agent's text after `error|`, cut to
+/// 200 bytes on a UTF-8 boundary (raw agent bytes: JSON output must clean it again).
+struct DexEchoParseInfo {
+    DexEchoParseState state{DexEchoParseState::kNoSchema};
+    /// The parser stopped at its row cap or its skipped-line cap with non-trailer data still unread.
+    bool row_cap_hit{false};
+    /// Lines the parser dropped: a torn row, a row with a rejected or forged cell, an over-long line,
+    /// or any output before the schema line. The `__total__|N` trailer is not counted.
+    std::int64_t skipped_rows{0};
+    std::string device_error; ///< kDeviceError only
+};
+
 /// One parsed hourly perf point out of the device's Echo edge warehouse
 /// (`$Perf_Hourly` — see agents/plugins/echo perf tier, BRD A1).
 struct DexPerfPoint {
@@ -289,6 +314,20 @@ std::string dex_procperf_sql();
 /// payload or a missing schema line.
 std::vector<DexPerfPoint> parse_dex_perf_output(const std::string& output);
 
+/// parse_dex_perf_output() plus the parse facts. Same rows, same order, same caps: the plain
+/// function is `.rows` of this one. Rows with one `hour_ts` keep the order the device sent them in.
+/// Bounded work on any input: a line over 4096 bytes is counted and skipped without being split, and
+/// the parser stops once 10000 lines have been skipped (`row_cap_hit` says data was left unread).
+/// An `error|<text>` line is a device error wherever it sits, unless it is wide enough AND every
+/// required cell passes the row validation (a complete data row whose first cell happens to read
+/// `error`); a line that starts `error|` and does not parse as a row is never a skipped row. A
+/// device error leaves `rows` empty.
+struct DexPerfParse {
+    std::vector<DexPerfPoint> rows;
+    DexEchoParseInfo info;
+};
+DexPerfParse parse_dex_perf_output_ex(const std::string& output);
+
 // ── F2a PR2: device drill perf extensions (relocated from dex_routes.hpp,
 //    #4626 Concern B — dex_perf_ui.cpp needs this pure struct without pulling
 //    in the httplib-coupled route header) ──────────────────────────────────
@@ -312,5 +351,129 @@ struct DexProcPerfRow {
 /// empty on `error|…`). cpu percentages clamp to 0..100 (a lie, not an
 /// outlier); working-set bytes above 1 PiB are rejected as forged.
 std::vector<DexProcPerfRow> parse_dex_procperf_output(const std::string& output);
+
+/// parse_dex_procperf_output() plus the parse facts (the plain function is `.rows` of this one).
+struct DexProcPerfParse {
+    std::vector<DexProcPerfRow> rows;
+    DexEchoParseInfo info;
+};
+DexProcPerfParse parse_dex_procperf_output_ex(const std::string& output);
+
+// ── JSON result builders for the per-device perf and procperf reads ──────────────────
+//    The one serializer REST (POST /api/v1/dex/devices/{id}/perf-live and /procperf-live)
+//    and the MCP tools (get_dex_device_perf_live, get_dex_device_procperf_live) share, so the
+//    two surfaces cannot drift. Pure: no I/O, no server types.
+//
+// What the caller supplies besides the parse outcome: the agent's typed plugin result status
+// and whether its own surface cut the device output (MCP's byte cap). Neither read takes a
+// window parameter and the JSON carries no window field: the perf read is always the device's
+// last 48 hourly rollups, and the procperf read always covers the FIXED LAST 24 HOURS
+// (dex_procperf_sql_at uses `now - 86400`), aggregated per application and cut to the top 25 by
+// CPU. A surface states that fixed lookback in its own description.
+
+/// Facts about the answer that are not in the parsed output.
+struct DexEchoReadFacts {
+    /// The typed plugin result status token: "undeclared" | "ok" | "constrained" | "unavailable" |
+    /// "permission_denied" (`to_token(LiveResultStatus)`). Echoed verbatim when it is one of
+    /// those, otherwise reported as "undeclared": the field is a closed set on the wire.
+    std::string_view plugin_result_status{"undeclared"};
+    /// The calling surface cut the device output before it reached the parser (a byte cap). The
+    /// rows are then a prefix of the answer and `truncated` is true whatever the parser saw.
+    bool output_truncated{false};
+    /// The caller already knows the device answered `error|<text>`. Forces status "device_error"
+    /// with `device_error_text` (UTF-8 cleaned and cut to 200 bytes) and no rows. NO production
+    /// surface sets this today: the REST and MCP handlers answer the shared poll's device error
+    /// themselves (a 502, a tool error) before they call a builder, so only the unit tests
+    /// exercise it. It is kept, and tested, for a caller that learns of the failure without text
+    /// to parse; delete it if none appears.
+    bool device_error{false};
+    std::string_view device_error_text{};
+};
+
+/// Fixed limits of the two reads, in the JSON as `query_limit` (rows the SQL asks for) and
+/// `row_cap` (rows the parser keeps).
+inline constexpr int kDexPerfQueryLimit = 48;
+inline constexpr int kDexPerfRowCap = 200;
+inline constexpr int kDexProcPerfQueryLimit = 25;
+inline constexpr int kDexProcPerfRowCap = 100;
+
+/// The `status` field of both reads, one token each:
+///   "ok"            at least one row parsed
+///   "no_history"    the device answered with a valid schema and no usable row; a device that has
+///                   collected nothing yet, or whose rollup tier is empty, reads this way
+///   "device_error"  the agent answered `error|<text>`; `device_error` carries the text. Rows are
+///                   empty and this is NOT "no history"
+///   "unreadable"    output the parser refused (wrong schema, or no schema line under an ok or
+///                   undeclared plugin status): not "no history"
+///   "unavailable"   no row, and the agent's typed plugin status is constrained, unavailable or
+///                   permission_denied, so an empty list is not evidence of anything. This includes
+///                   an answer with no schema line at all, which is how a degraded read looks
+/// `skipped_rows` counts rows dropped as torn or forged, whatever the status.
+
+/// The perf read body (`data` of both surfaces). Shape (nlohmann::json dumps keys sorted; the
+/// order below is for reading):
+///   read                  "perf"
+///   status                see above
+///   plugin_result_status  "undeclared" | "ok" | "constrained" | "unavailable" | "permission_denied"
+///   points                array, ascending by `hour_ts`, each object:
+///                           hour_ts          integer, epoch seconds of the hour bucket
+///                           cpu_avg_pct      number 0..100, CPU busy average over the hour
+///                           mem_avg_pct      number 0..100, physical memory used, hour average
+///                           disk_latency_ms  number 0..1000, the worse of the read and write
+///                                            average per-IO service time, milliseconds
+///   count                 integer, points.size()
+///   query_limit           integer, 48: the SQL's hourly row limit
+///   row_cap               integer, 200: the parser's row cap
+///   truncated             bool: the parser hit its row cap with data left, or the surface cut the
+///                         output (`DexEchoReadFacts::output_truncated`)
+///   skipped_rows          integer, lines dropped as torn or forged
+///   device_error          string (agent text, cleaned by dex_clean_device_text, at most 200 bytes) or null
+/// Always a JSON object, never throws on agent bytes.
+[[nodiscard]] nlohmann::json dex_device_perf_json(const DexPerfParse& parsed,
+                                                  const DexEchoReadFacts& facts);
+
+/// Device-supplied text made safe for a reader of an API answer (an app name, a device error): invalid
+/// UTF-8 is replaced with U+FFFD, then these are DROPPED: the C0 controls (so also CR, LF and TAB),
+/// DEL, the C1 controls (U+0080..U+009F), the direction-steering characters U+061C, U+200E, U+200F,
+/// U+202A..U+202E and U+2066..U+2069, and the invisible format characters U+200B..U+200D,
+/// U+2028, U+2029, U+2060..U+2064, U+FEFF and the Tag block U+E0000..U+E007F. The result is cut to at most `max_bytes` on a character
+/// boundary. Pure; `dex_device_perf_json` and `dex_device_procperf_json` apply it to every device
+/// string they emit, and the REST and MCP surfaces apply it to the device text in an error message.
+[[nodiscard]] std::string dex_clean_device_text(std::string_view s, std::size_t max_bytes);
+
+/// The verdict on a body built by `dex_device_perf_json` or `dex_device_procperf_json`, shared by the
+/// REST and MCP surfaces so a failed read is answered as a failure on both and never as a 200 or a
+/// tool success. `failed` is true for status `device_error` (the agent answered an `error|` line,
+/// wherever it sat in the output) and `unreadable` (a wrong schema, or no schema line).
+/// `device_error` is true only for the first of those, and `device_text` is then the cleaned agent
+/// text (at most 200 bytes, possibly empty); for `unreadable` it stays empty. Any other status, or a
+/// value that is not a body of this shape, is not a failure.
+struct DexEchoReadVerdict {
+    bool failed{false};
+    bool device_error{false};
+    std::string device_text;
+};
+[[nodiscard]] DexEchoReadVerdict dex_echo_read_verdict(const nlohmann::json& body);
+
+/// The procperf read body. Same envelope as perf, covering the fixed last 24 hours with no window
+/// field, with these differences:
+///   read                  "procperf"
+///   apps                  array in the device's order (CPU average descending), each object:
+///                           name                    string, image name (agent bytes, cleaned by
+///                                                   dex_clean_device_text, at most 256 bytes); never
+///                                                   a command line. A row whose cleaned name is empty
+///                                                   is dropped and counted in `skipped_rows`
+///                           samples                 integer, rollup samples behind the row
+///                           instances_max           integer, most concurrent instances seen
+///                           cpu_avg_pct             number 0..100, sample-weighted CPU share of
+///                                                   total capacity
+///                           cpu_max_pct             number 0..100
+///                           working_set_avg_bytes   number, bytes
+///                           working_set_max_bytes   number, bytes
+///                           hours                   integer, distinct hourly rollups it appeared in
+///   count                 integer, apps.size()
+///   query_limit           integer, 25; row_cap integer, 100
+[[nodiscard]] nlohmann::json dex_device_procperf_json(const DexProcPerfParse& parsed,
+                                                      const DexEchoReadFacts& facts);
 
 } // namespace yuzu::server

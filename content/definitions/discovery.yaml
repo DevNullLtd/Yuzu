@@ -27,7 +27,14 @@ metadata:
     down to 2 usable hosts) — a wider prefix is refused rather than
     scanned. On Linux the ICMP half additionally needs
     net.ipv4.ping_group_range to admit the agent's gid, or the scan
-    degrades to ARP-only results with a CONSTRAINED/PARTIAL status.
+    degrades to ARP-only results with a CONSTRAINED/PARTIAL status. Every
+    host address of the subnet is judged: a loopback address is skipped
+    unless the agent runs with --allow-loopback-destinations, and a
+    link-local, cloud-metadata, unspecified, multicast or reserved address
+    is always skipped (never probed, read from ARP or reverse-resolved).
+    Skipped hosts make the status CONSTRAINED/PARTIAL with the token
+    "scan:destination_refused" and one "status|warning|..." line; a subnet
+    of only skipped hosts is the single line "status|error|destination_refused".
   tags: [discovery, network, scan, inventory]
 
 spec:

@@ -523,6 +523,9 @@ std::expected<KvStore, KvStoreError> KvStore::open(const std::filesystem::path& 
     // Whether THIS open moved a kv_store.db aside (Windows only); handed to the store below.
     bool moved_aside = false;
 #ifdef _WIN32
+    // ":memory:" is not a file: SQLite makes none for that name, so there is nothing to secure or
+    // to move aside, and the passes below would create one (CreateFileW with OPEN_ALWAYS).
+    const bool in_memory = db_path == ":memory:";
     // Create or re-secure kv_store.db, -wal, -shm and -journal BEFORE SQLite touches them, and move
     // a main file that is not ours aside (see secure_or_recover_kv_db_files). The same `dacl`
     // serves the end-of-open pass below.
@@ -534,7 +537,7 @@ std::expected<KvStore, KvStoreError> KvStore::open(const std::filesystem::path& 
                      "directory's inherited ACL, and the owner and hard-link checks are skipped",
                      dacl.build_error());
     }
-    {
+    if (!in_memory) {
         auto secured = secure_or_recover_kv_db_files(db_path, dacl);
         if (secured.refusal)
             return std::unexpected(KvStoreError{std::move(*secured.refusal)}); // no connection yet
@@ -645,7 +648,7 @@ std::expected<KvStore, KvStoreError> KvStore::open(const std::filesystem::path& 
     // same as echo.db); the recorded limit of that window is closed only by the directory's own
     // ACL (#5257). It never moves the main file: the connection is open on it. A main file that
     // answers access denied fails the open here.
-    {
+    if (!in_memory) {
         const auto secured = secure_kv_db_files(db_path, dacl);
         if (secured.refusal)
             return std::unexpected(KvStoreError{*secured.refusal});

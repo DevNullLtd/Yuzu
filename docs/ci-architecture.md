@@ -873,6 +873,29 @@ registered allowlist (if it is a legitimate, reviewed acquisition
 path) or removing the raw spawn in favour of the sanctioned subprocess
 runner.
 
+### Required "CHANGELOG order" check and its shards (`docs-lint.yml`, #8380)
+
+"CHANGELOG order", one of the required checks in both rulesets, is the `changelog-order` aggregator
+job in `docs-lint.yml`. It runs no gate itself: its gates run in four parallel shards
+(`docs-lint-changelog-docs`, `docs-lint-wiring-tripwires`, `docs-lint-wiring-selftests`,
+`docs-lint-release-packaging`), and the aggregator (`if: always()`) goes green only when the exact
+set of four shards it expects all finished `success`. A failed, skipped or cancelled shard, including
+one cancelled at its own limit, reds the required check; the error line names the shard. Only the
+aggregator's name is required, so a shard can be renamed, added or re-cut without a ruleset change,
+as long as `needs:` and the aggregator's expected-shard set change together.
+
+Every shard has `timeout-minutes: 10` as a backstop. The real margin is the load: each shard is
+kept to about half its limit on a normal run. Before #8380 the shards had 5 minutes, and the
+wiring-tripwires shard, which ran 3 to 5+ minutes, was cancelled at that limit on about one run in six
+in early December 2026; 6ca9b445f9 then raised that shard alone to 8 minutes. #8380 moved
+six of its heaviest gates, with their self-tests (which mutate the real sources in memory), into
+`docs-lint-wiring-selftests`, which checks out shallow because none of its steps reads git history.
+Measured on the green runs of 2026-12-06 to 12-08, the medians are about 147 s (changelog-docs),
+136 s (wiring-tripwires), 132 s (wiring-selftests) and 172 s (release-packaging), the two wiring
+figures estimated from each run's measured step times. When a shard's typical run passes about
+5 minutes, move steps or add a shard rather than raising the limit again; the workflow's `BUDGET`
+comment above the shards says how to measure per-step times.
+
 ### Plugin README gates (`docs` suite + `docs-lint.yml`, `docs/plugin-readme-standard.md`)
 
 Two gates keep each plugin's `agents/plugins/<name>/README.md` honest. The
@@ -967,13 +990,26 @@ self-test still gates on the required `Linux gcc-15 debug` leg without depending
 job. A red self-test job means a frozen set no longer matches or a mutation went undetected; it is
 fixed by reviewing the edit, not by re-running the job.
 
+### Token issuance tripwire and self-test (`docs` suite + `docs-lint.yml`)
+
+`tests/test_token_issuance_tripwire.py` is a best-effort lexical check, not a control-flow proof,
+that production API-token issuance goes through the checked `create_token_for` /
+`rotate_token_for` forms with `IssuanceCaller::from_session_fields`, that the issuance gate is
+wired and asserted at the serve point, and that the bearer recheck runs under the principal
+advisory lock; an alias or a rename can slip past it. It runs as a step of the
+`docs-lint-wiring-tripwires` job. Its `--selftest` (about 25 seconds of CPU) mutates the server sources
+in memory and requires every mutation to be caught; it is its own advisory job,
+`token-issuance-selftest` (check name "Token issuance tripwire self-test"), for the same run-time
+reason as the owner-key self-test above. Both runs are also registered in `tests/meson.build`
+(suite `docs`), so the self-test still gates on the required `Linux gcc-15 debug` leg.
+
 ### ClusterFuzzLite (`cflite-pr.yml` + `cflite-batch.yml`)
 
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
-`server/core/src/` and `agents/shared/`, the component_inventory ZIP reader, ordered walker and native-library adapter under
-`agents/plugins/component_inventory/src/`, and the file_search sources under
+`server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
+ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
@@ -1680,8 +1716,8 @@ file (a `.sigstore` when it verifies this run's list) and fails the job when it 
 refusal is decided before anything is deleted, and a failed download stops the job rather than
 counting as incomplete. If the attach job fails, the Release run is red, so Pre-release QA does not
 start (it runs only on a successful Release run), and the report exists only as the 90-day artifact,
-which is shorter than a SOC 2 Type II observation window (except when the only failure is a higher
-attempt stopped while tagging: the files are attached first, then the job fails):
+which is shorter than a SOC 2 Type II observation window (except in the two cases below where the
+files are attached first and then the job fails):
 
 - **A transient failure, or an interrupted upload** (a network error, a cosign or GitHub outage, a
   cancel during `gh release upload`): "Re-run failed jobs" re-runs the attach job (and any other job
@@ -1692,8 +1728,9 @@ attempt stopped while tagging: the files are attached first, then the job fails)
   this attempt's name with other content means something other than this job wrote it; do not
   delete it to make the job pass. Investigate it as a release-integrity incident with the owner.
 - **A higher attempt stopped while tagging** (`stopped while moving the bundle's tag`): the record is
-  attached, then the job fails, because `:X.Y.Z` may name either attempt's digest. "Re-run failed
-  jobs" re-runs the bundle job; once an attempt ends `tagged`, this job passes. When the bundle
+  attached, then the job fails, because `:X.Y.Z` may name either attempt's digest. When the bundle
+  job is red or cancelled, "Re-run failed jobs" re-runs it; once an attempt ends `tagged`, this job
+  passes. When the bundle job is green, the next bullet applies instead. When the bundle
   job's re-run cannot pass (its gate refuses for a reason that needs a commit), this state is
   terminal for the release: do not keep re-running. Resolve `:X.Y.Z` (`docker buildx imagetools
   inspect ghcr.io/<owner>/yuzu-agent-bundle-chisel:X.Y.Z --format '{{.Manifest.Digest}}'`) and
@@ -1704,6 +1741,28 @@ attempt stopped while tagging: the files are attached first, then the job fails)
   uploaded shows its tag move only there); found nowhere, or no tag at all, it is an incident to
   investigate with the owner. The same check applies whenever the run is red around the bundle,
   because an attempt whose evidence never uploaded can have moved the tag (residuals above).
+- **A green bundle job that did not tag** (`did not end 'tagged'`): the job reads
+  `needs.docker-publish-agent-bundle.result`, and when it is `success` but the latest attempt's
+  journal does not end `tagged`, the record is attached and then the job fails (#9727). That
+  attempt's Tag step was skipped or its failure was hidden, so without this the release would go
+  green with no bundle image from that attempt (with `published=none`, no bundle image at all). The
+  check is decided before the previous bullet's: a green job whose hidden failure stopped at
+  `tagging` gets this refusal, never the advice to re-run the bundle job. It is a workflow defect,
+  not a transient failure: a re-run runs the same workflow, so the defect that skipped or hid the
+  tag move repeats, and re-running a bundle job that succeeded is forbidden (the re-run table
+  above). The same message also appears when this job's download missed the green attempt's record
+  (the residual at the end of this bullet), so re-run this job once first: it adds missing assets
+  and replaces only incomplete uploads. If it refuses the same way, treat it as terminal for the
+  release and resolve `:X.Y.Z` as in the previous bullet; fix the workflow on `dev`. With
+  `published=none` and no tag, this version ships without the agent-bundle image: follow "When the agent bundle's gate fails, never re-tag" below (say so in the
+  release notes or announcement, cut the next patch release to deliver it). The Release run stays
+  red, so Pre-release QA does not start, and a hand dispatch of `pre-release.yml` stops at the
+  missing bundle tag before it scans the six published images (#9806). A bundle result other than
+  `success`, `failure` or `cancelled` attaches nothing. The check takes the green attempt to be the
+  highest one the job downloaded; a partial listing that leaves it out (artifact listing can lag a
+  finalized upload) makes the job read an older attempt, so it can then pass while `:X.Y.Z` names
+  the green attempt's digest, or refuse with this message for a green attempt that did tag (a
+  residual, not yet closed: #10086).
 
 Do not attach the report by hand: a hand upload has no signed checksum list. If the bundle job never
 uploaded a report there is nothing to attach; its job log is the record. The report globs
@@ -1743,17 +1802,65 @@ a persistent local cache, so each of those steps reads the `YUZU_PACKAGE_REFRESH
 which the workflow sets to `<run_id>-<run_attempt>`: every run attempt takes current packages,
 and the scan build and the push build of one attempt share the layer. That writes new blobs into
 the cache on every attempt; `cache-prune.yml` removes the ones no cache index references (see
-"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a
-lexical tripwire over every workflow job: it flags a job whose steps match a push marker (the
-`push:` input, `docker`/`podman`/`buildah`/`nerdctl` push or manifest push, one through a
-variable named for the tool, `--push` or `--push=true`, an `--output`/`-o`/`outputs:` of
-`type=registry` or `push=true`, a registry copy or retag with `imagetools create`, crane, skopeo,
-oras, regctl or `cosign copy`), following local composite actions, local reusable workflows and
-the repository scripts a job names, and counting a remote reusable workflow as a push; it fails
-unless the job is a gated release job or listed as not a release image. It reads text, so it
-cannot see a push assembled at run time (an `eval`, a command read from a file) or inside a remote
-action. It also pins the gate-before-push order, `--release`, the evidence upload and its status
+"Cache pruning + weekly maintenance"). `tests/test_image_vuln_gate.py` (`docs` suite) is a lexical
+tripwire over every workflow job. It flags a job whose steps match a push marker: the `push:` input;
+a `docker`, `podman`, `buildah` or `nerdctl` push, manifest push or compose push, with global flags
+before the subcommand (a value containing a space is not matched), or one through a variable named
+for the tool; a `docker-compose` or `podman-compose` push; `--push` or `--push=true`; an
+`--output`/`-o`/`outputs:` of `type=registry` or `push=true`; or a registry copy or retag with
+`imagetools create`, crane, skopeo, oras, regctl or `cosign copy`. It follows local composite
+actions, local reusable workflows and the repository scripts a job names, counts a remote reusable
+workflow as a push, and fails unless the job is a gated release job or listed as not a release
+image. It also pins the gate-before-push order, `--release`, the evidence upload and its status
 function, `--error-on=any` and the refresh argument.
+
+Five further rules hold whatever the lists say. A job whose own text names a registry retag tool
+(crane, skopeo, oras, regctl, `imagetools` other than `inspect`, or `cosign copy`) fails even if it
+is a gated release job or is listed as not a release image, and a gated job's own text may push only
+once (a script or action it runs is not counted): release tags move only through
+`image-publish.sh tag`. Every workflow must set top-level `permissions:`. Every job whose token gets
+`packages: write` must be a gated release job or listed as not a release image, so the workflow
+token's registry write cannot reach an unlisted job; this is a step towards #8224, whose runtime
+guard on registry write credentials, and stricter rule that only gated jobs hold `packages: write`,
+are still open. The fifth rule (#9727, `tests/test_image_publish.py`, `TagStepCannotBeSkipped`) is
+that an accidental edit cannot let a gated job report success while its tag move was skipped or
+its failure excused. It is a lexical check of the workflow text:
+
+- exactly one step of the job runs `image-publish.sh tag` (the Tag step);
+- the Tag step carries only `name`, `id`, `env`, `run` and `timeout-minutes` (so no `if:`,
+  `continue-on-error`, `shell:` or `working-directory:`);
+- its run ends with an unindented `exec scripts/ci/image-publish.sh tag ...` line, has no control
+  flow before that line, and has no `||`, no `trap` and no `set` that turns an option off with
+  `+o` or with a `+` flag set containing `e` (`set +e`, `set +Ee`, `set -x +e`);
+- the job carries no job-level `if:`, `continue-on-error` or `defaults:`, and the workflow sets no
+  `defaults:`;
+- no `env` of the Tag step, the job or the workflow sets `BASH_ENV` or `ENV` (a file bash sources
+  before the run).
+
+A disguised script still passes it, for example an unterminated heredoc or quote, a trailing line
+continuation, a function or alias shadowing `exec`, or a `BASH_ENV` an earlier step writes to
+`$GITHUB_ENV`, as the limits below say of every check here.
+
+At run time the release job's artifact check refuses an image before the release whose journals
+have no `tagged` attempt, and `attach-bundle-gate-report` refuses a green bundle job whose latest
+downloaded attempt did not end `tagged` (a download that misses the green attempt is a residual,
+#10086: the attach bullet on it above). The six images before the release have only the first of these: a
+green re-run of one of them whose Tag step did not run, above an earlier attempt that did tag,
+passes the release check, which then names the earlier attempt (whose digest the tags still name).
+
+The checks read text, so some things are not seen: a push assembled at run time (an `eval`, a
+command read from a file) or inside a remote action; a tag call or retag tool reached through a
+variable, a wrapper script or an action (an unlisted job that pushes through a local script or
+action is still caught by the push markers); a flag value containing a space (a `$(...)` one
+included) or a line continuation before `push`; a tool name in quotes, with an extension
+(`docker.exe`) or found by `command -v`; a workflow whose `jobs:` key is quoted; a `packages: write`
+grant spelled through a YAML alias, tag or folded scalar; an ordinary push of a release tag from a
+job listed as not a release image (that listing's rationale is the review point); and a raw registry
+API write (curl or `gh api` to a manifests URL) or a marketplace action's push, which with the
+workflow token needs `packages: write` and so must be listed, but with another credential, such as a
+personal access token, a registry login by OIDC or a GitHub App token, is not seen. This applies the
+owner ruling on #9273, made for the metadata-action flavor lint: lexical checks like these target
+accidental edits, not disguised scripts.
 
 **Trivy.** The script downloads Trivy `0.70.0` and checks it against a sha256 pinned in the
 script (the release's checksums file and tarball were verified with `cosign verify-blob` when
@@ -2191,6 +2298,11 @@ than the tag under test (#5150). The other jobs check the following:
 - **install-windows**: two install/uninstall passes. With `/NOTLS` the service
   must start and stay Running. With the default TLS posture the agent must
   fail closed because no CA is pinned. The uninstall wait is bounded (#5145).
+  The job also requires `yuzu-session-helper.exe` to be installed and the
+  scheduled task `YuzuSessionHelper` to be registered with no triggers and the
+  helper as its action (the installer ignores the exit code of
+  `--register-session-task`, so this is the only place a failed registration
+  shows).
 - **install-macos**: the `.pkg` is present and installs, `--version` runs, the
   launchd plist is in place, and at least 5 plugins are installed.
 - **artifact-verify**: checks the archive contents and ELF hardening (a
@@ -2722,12 +2834,12 @@ label still fails loud.
 cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
 Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
 root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
-`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are three exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are five exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because an account without those privileges cannot load a scratch hive. On PR #9660's CI run 47676308782 (head 8a85db83ed, Windows MSVC debug) W20b, W20a and W9c ran for real, so the CI leg's account holds both privileges and CI does prove those three cases there; the skip stays correct for a runner whose account lacks the privileges, and how often it happens on the shared pool is unmeasured (#9657). The rig also runs them, under an elevated Administrator and under NT AUTHORITY\SYSTEM; the SYSTEM run is rig-only and is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that a tally case reports as the count so far (the order of the cases is random by default and no shard passes `--order`, so that case is not last; Catch2's own skipped total is the complete figure) (a case that only loses its exact-count checks WARNs and continues; that is not a skip; the A-6a cases judge the window quiet only if the mechanism saw no chain signal since it was built, so a signal during set-up, whose verification can land inside the window, also takes that path and is not a failure), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -2756,13 +2868,17 @@ so a leaf it left behind (a killed run) is expected to refuse `Get-Item`, `Remov
 first. The recipe above still applies: the deny covers read only, so open the key with `DELETE` access and call
 `NtDeleteKey`; its sibling directly under `bam` carries the default DACL.
 
-**Spark Linux Service case (`YUZU_REQUIRE_SPARK_DBUS_TESTS`, #5719 item 5; a Linux-leg concern, not part of the Windows test phase above).** The Linux Service case in
-`test_spark_mechanism.cpp` needs a `dbus-daemon` binary on `PATH` (it starts a private one on a per-process salted
-socket and drives a child process against it). Where the daemon is missing, or the socket path is too long for
-`sockaddr_un`, the case SKIPs; with `YUZU_REQUIRE_SPARK_DBUS_TESTS` set to anything non-empty other than `0` the same
+**Spark Linux Service cases (`YUZU_REQUIRE_SPARK_DBUS_TESTS`, #5719 item 5 and #8985; a Linux-leg concern, not part of the Windows test phase above).** The Linux Service cases in
+`test_spark_mechanism.cpp` need a `dbus-daemon` binary on `PATH`. They are the #5719 deaf-watch case and, from #8985,
+the private-bus `pollfail`, `busloss`, `reopen` (two cases) and `restart` cases (tags `[8985][pollfail]`,
+`[8985][busloss]`, `[8985][reopen]`, `[8985][restart]`); each starts a private daemon on a per-process salted
+socket and drives a hidden child process of the test binary against it. The direct Linux `[8985]` cases (stall,
+dead-thread, test-control cases) need a system bus instead: they SKIP when the mechanism reads boot-inert, under the
+same variable. Where the daemon is missing, or the socket path is too long for
+`sockaddr_un`, the cases SKIP; with `YUZU_REQUIRE_SPARK_DBUS_TESTS` set to anything non-empty other than `0` the same
 condition FAILs instead (the same contract as `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS` above). No workflow sets it
-today and no workflow installs `dbus-daemon`, so whether a leg runs the case depends on its runner image, and where
-the daemon is missing the case skips silently; installing the daemon and setting the variable on a leg that is
+today and no workflow installs `dbus-daemon`, so whether a leg runs the cases depends on its runner image, and where
+the daemon is missing they skip silently; installing the daemon and setting the variable on a leg that is
 meant to have it is tracked in #7901.
 
 **Leaked ETW sessions (#7175).** The echo plugin's registry source starts a system-wide real-time ETW session named
@@ -3879,14 +3995,14 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
   (that is the first invocation, 105 entries when this was measured, before agent shard D
   (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two, and agent
-  shard E and the File parent-watch floor lexical gate (#7877 F2, suite `agent`) two more; the second
+  shard E and the File parent-watch floor lexical gate (#7877 F2, suite `agent`) two more, and agent shard F (#7877 R3 A-9) one more; the second
   prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A, B, D and E 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D, E and F 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -3895,7 +4011,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark, and shards D (#8852) and E (#7877 F2) have the same 240 s and 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2) and F (#7877 R3 A-9) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -3912,9 +4028,9 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A, B, D and E, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D, E and F, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, so
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, and agent shard F, #7877 R3 A-9, one more, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
@@ -4676,7 +4792,7 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 | `instructions runner hardening` | `WindowsConsoleBreak` (win32) next to about two thousand lines of POSIX tests |
 | `gateway wrapper guard selftest` | exercises the real wrapper subprocess, native exit/status handling and diagnostic captures on each OS, including Windows pipe decoding |
 | `contract evidence selftest` | exercises subprocess deadlines, child cleanup and native-path evidence handling; Windows task-tree termination and POSIX signals need separate observations |
-| `local test runner platform selftest 1 of 3` to `3 of 3` | three shards of one case set (each runs every third case); drives bash with native fixture paths (MSYS2 `cygpath` on Windows), UTF-8 output and the per-OS supported target selection |
+| `local test runner platform selftest 1 of 6` to `6 of 6` | six shards of one case set, assigned by measured cost (`SHARD_COST` and `assign_shards` in `tests/test_run_tests_platform.py`; a new case needs a table entry or every shard fails); drives bash with native fixture paths (MSYS2 `cygpath` on Windows), UTF-8 output and the per-OS supported target selection |
 | `windows sdk contract` | exercises the MSYS2 bash setup contract on win32 |
 | `Windows toolchain contract` | registered only where `pwsh` is installed (not the Linux image) |
 | `build_examples=false gating smoke test` | selects the per-OS vcpkg triplet with `uname -s` and configures a real build on each leg |
@@ -4946,7 +5062,7 @@ credential failure when `psql` is available (path 4), and nothing found
 probe alone produces a `::warning` and still exports the conventional
 DSN (credential **unverified** — wrong credentials then surface as
 downstream `[pg]` test failures; install `psql` on the runner's PATH,
-e.g. `C:\Program Files\PostgreSQL\18\bin` on the `yuzu-weetam-windows` runners, to
+e.g. `C:\pgsql\bin` on the `yuzu-weetam-windows` runners, to
 get the authenticated gate instead). Locally the tests still skip when
 `YUZU_TEST_POSTGRES_DSN` is unset; when it is set but unreachable they
 fail rather than skip.
@@ -5065,8 +5181,16 @@ legs. The janitor self-discovers the per-agent topology from #2094/#2114 —
 every running `yuzu-ci-postgres(-<n>)` container on the docker boxes, and in
 DSN mode the machine DSN's base port plus the next three per-agent ports
 (dark higher ports are the normal pre-cutover state and skip silently); a
-degraded sweep (psql missing, cluster dark, a pass query failing) exits
-nonzero so the weekly run goes red rather than rotting silently.
+degraded sweep (psql missing, cluster dark, a pass query failing, a
+listed name the bash charset guard refuses, or a failed pass-A FORCE drop)
+exits nonzero so the weekly run
+goes red rather than rotting silently, as does a failed superuser check
+(it would otherwise skip pass B on a green run). In DSN and native mode
+psql is taken from PATH,
+then `C:\pgsql\bin` (Wee Tam's zip install), then the newest major under
+`C:\Program Files\PostgreSQL`, and its CRLF output is stripped before the
+names are read (#8231: until then the Windows sweep found no psql, and
+would have dropped only one name per pass).
 Epoch-named databases age by the same >6 h/server-clock rule; names
 the epoch sweeper can never parse (pre-epoch format `yuzu_test_<salt>_<n>`,
 implausible clock stamps) are dropped only when the datdir's `PG_VERSION`
@@ -5235,9 +5359,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is five entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D and E 240 s;
+240 s budget) is six entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E and F 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5252,7 +5376,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D and E, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5260,9 +5384,10 @@ directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 the 2026-10-04 re-balance; A's did not; D did not exist yet).
 Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
 (#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
-walk-level cases), 84 of them at the last rig run (91 once the File cases merged from dev joined, not yet measured), mostly Windows-only but compiled on every
+walk-level cases), 100 of them on the current tree (84 when D was first measured, before the File cases merged from dev
+and the Registry chain work), mostly Windows-only but compiled on every
 platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
-holds there. They took about 105 s of case time on the Windows rig, 44% of D's 240 s, against 189 s
+holds there. They take 117 to 118 s on the Windows rig, 49% of D's 240 s (it was about 105 s, 44%, at 84 cases), against 189 s
 for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
 `flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
 about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
@@ -5274,28 +5399,131 @@ floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so
 `tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
 on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
 parent-watch mechanism cases of `test_spark_mechanism.cpp`. The Windows figure is the whole
-`[f2sentinel]` selection, cross-platform pure cases included (38 of the 84 cases; the 38 are the
-whole of E on Linux): 84 cases in 66 s standalone on
+`[f2sentinel]` selection, cross-platform pure cases included. It is 89 cases on the current tree
+(38 cross-platform pure cases, the whole of E on Linux, plus 51 Windows mechanism cases), counted
+on the current tree (the count at commit 8a85db83ed still holds at a65ef1ea76, because the case added since, W10h, carries `[r3chain]` and not `[f2sentinel]`): the 38 from `yuzu_agent_tests --list-tests '[f2sentinel]'` on a Linux
+build, the 51 as the `TEST_CASE` headers in `test_spark_mechanism.cpp` that carry the tag (the same
+count run at 05790d14ab gives 84, 38 plus 46). The timing is older than the count: 84 cases in 66 s
+standalone on
 the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
-measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). Re-measure it whenever a case
+measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). The 89-case selection has not been timed standalone: the 66 s figure is the standalone one, taken at 84 cases, and the 77.6 s figure for E in the concurrent whole-suite runs below is a different arrangement, taken on the final tree of that round without a case count. Re-measure it whenever a case
 is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
-given a longer timeout. No contention figure was measured for any agent shard: the only
+given a longer timeout. E also runs the `[cert_bounds]` cases (the certificates plugin's costliest
+bound and hostile-input cases, cross-platform, about 20 s on the Windows MSVC debug leg), which
+count toward the same budget; the E counts and times here are for `[f2sentinel]` alone. No contention figure was measured for any agent shard: the only
 contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
 E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s), that assumes
 the agent shards degrade like the server suite, not a measurement.
+Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
+cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
+does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
+`test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
+cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
+and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
+only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
+Windows rig with 134 cases before the chain cases and grew to 163 s (176 cases) as they joined it,
+which is why F exists; with them out D is 100 cases and 117 to 118 s (98 passed, 2 skipped), which
+is 49% of D's 240 s timeout: the 120 s figure is the 50% budget convention applied to that
+timeout, and the timeout is deliberately not raised.
+
+Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
+more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
+cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
+concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
+`YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
+all 44 of 44 passing: F took 117.4, 116.5 and 117.4 s; D 117.5, 117.6 and 117.4 s; E 77.6 s in all
+three; A about 102 s; B about 123 s; C 393 to 404 s. On the tree before the governance round 4
+changes, six runs gave F 103.5, 103.9, 104.3, 104.5, 106.2 and 118.4 s, so F's wall time moves by
+about 13 s between runs and trees on this rig. F was 85 to 88 s with 87 cases before the governance
+rounds added twelve. Run alone, one at a time, F took 117 to 119 s in five runs, so on this rig four concurrent shards
+cost F nothing measurable (a ratio of about 1.0): its time is mostly fixed waits, and the 2.1x
+estimate below is therefore a worst case taken from another suite, not an observation of F. Three
+runs were slower (146.8 s concurrent, 149 s and 150 s serial); both serial ones failed in the
+hive-unload case W20b, which then ran with the sampled check off and asserted a recovery the
+mechanism does not promise (a root-sheltered watch after a hive reload is recovered by the sampled
+check only; the case now runs it on at a 1 s interval, see the chain row of docs/spark-flip-gate.md).
+At 99 cases F was under the 120 s budget by about 3 s in the other rig runs. With the three later cases (102)
+one concurrent whole-suite run on the same rig took F 120.30 s, 0.3 s over the budget (the same run: A 116.0 s,
+B 133.1 s, C 467.7 s, D 117.6 s, E 77.6 s; 46 of 46 passed). The only REAL CI sample, run 47676308782
+(head 8a85db83ed, Windows MSVC debug, 99 cases), took F 120.83 s, which is over the budget at the
+smaller case count; the 102 and 105-case totals are in no CI sample. The figures, each with its case
+count: rig 117 s at 99 cases, rig 120.30 s at 102 cases (one run), CI 120.83 s at 99 cases. Against its 240 s
+timeout 120 s is 50%, the same margin D has. At the 2.1x contention factor this document uses for
+the server suite (an estimate carried over, not a measurement of the agent shards), 104 s becomes
+about 220 s of the 240 s and 117 s becomes about 245 s, past the timeout, so F's budget under
+contention from other jobs is thin.
+F stays ONE shard. A split into two concurrent chain shards was built and reverted in the same
+change: the Windows chain cases write under the shared node `HKCU\Software`, and two shards doing so
+at the same time broke each other's exact-count checks (exact-count and quiet-window checks saw a
+sibling shard's write, in whole-suite concurrent runs on the rig).
+PR-B TRIGGER, a named precondition of PR-B: split F when a typical passing run exceeds 120 s, or
+before PR-B adds cases. The earlier wording, "when any run exceeds 120 s", had already fired by its
+own record: one passing concurrent run took 146.8 s and two serial runs took 149 s and 150 s (both
+failed in W20b, before that case was fixed), against 116.5 to 119 s for every other passing run. The
+146.8 s run is a single unexplained outlier; the rule is set on the typical run and the outlier is
+recorded here, not hidden. The typical passing rig run was about 117 s at 99 cases and 120.30 s at 102
+cases (one run), and the only CI sample is 120.83 s at 99 cases, so the trigger has already fired on
+the only CI sample and the split is owed before PR-B (#9657). A split must keep the cases that write under `HKCU\Software` in one shard, or give each
+shard its own sub-key, so that the concurrent shards no longer share that node.
+At 105 cases (commit a115c5c8af, one Windows rig, author-reported, four concurrent whole-suite runs of
+`meson test --suite agent --num-processes 4`) F took 120.38, 120.17, 120.18 and 121.19 s, that is 0.17 to 1.19 s over the
+120 s budget in every run, so the trigger above has fired on the rig as well as on the CI sample. Two of those four runs
+failed in F, in an exact-count quiet-window check of the A-6a cases; three whole-suite runs of the previous tested
+commit (a65ef1ea76) had none. The cause of those two failures is not established (the test was hardened afterwards);
+nothing here shows F's wall time contributed to them. F's time stays mostly fixed waits and not a function of the
+other shards (see the ratio above).
+At 105 cases again, on the final code commit of the next round (51586ab6a9, the A-6a cases now judge a quiet window
+against the creation of the mechanism; one Windows rig, author-reported, four concurrent whole-suite runs of the same
+command), F took 122.39, 122.51, 122.43 and 122.95 s, that is 2.4 to 3.0 s over the 120 s budget in every run, and
+all four whole-suite runs were clean (the A-6a failures of the earlier four did not recur). It is a small sample: it
+does not establish that the failures are fixed. F ran 122.39 to 122.95 s here against 120.17 to 121.19 s in the previous
+burst at the same case count; the cause of the difference is not established. The trigger above has fired on the rig in
+this burst as well.
+The rig figures are single-rig and author-run; the one CI sample (run 47676308782) is marked as
+such. The budget for each shard is at most 120 s, and past that the shard is split, never given a
+longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
-is unsharded and unchanged. `component_inventory windows host walk` (Windows only, suite `agent`,
-300 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
-walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
+is unsharded and unchanged. `components windows host walk` (Windows only, suite `agent`,
+300 s) is a separate entry too: it runs the one hidden `[.][components_host_walk]` case, which
+walks the host's real Program Files three times (`java`, `native` and `sweep`, one slice of 45 s at most each) and has no room in a shard.
+`agent spark registry sweeper scale (#10013)` (Windows only, suite `agent`, 60 s) is a separate
+entry too: it runs the four hidden `[10013]` Registry sweeper cases (257 and 256 idle watches, the zero-progress pass,
+and the pass count of a full rotation at 500 watches), which arm real registry keys. The `[.]` tag hides them from every
+shard, and agent shards B and D have little headroom for the seconds they cost, so they run here alone (the same
+reasoning as the comment above the entry in `tests/meson.build`). All four cases took 7.3 s wall together (257 idle
+1.63 s, the 256 control 1.63 s, the zero-progress case 1.67 s, the full rotation at 500 watches 2.27 s) on one Windows rig (author-reported, release build, 3 of 3 runs, 2026-12-10, at merged
+tip `3eb0b9925a`; the evidence is local to the author and uncommitted), about 12 percent of the 60 s timeout, so inside
+the 50 percent budget rule; at the 6x I/O amplification that rule's headroom is for, about 44 s, still under 60 s. The
+figure is from an otherwise idle rig, not a CI runner. An earlier run on 2026-12-09, on the test code of `505a539b90`
+(before the RAII scratch-key owner, the `passes > pre` guard and the fourth case), took about 5 s for the first three.
+The four cases compiled and ran on that rig and have still never run on a CI Windows leg. On the unfixed
+`spark_registry.cpp` the 257, zero-progress and rotation cases failed and the 256 control passed (28.5 s wall for the
+entry), so the fails-on-unfixed property is observed on that rig for those three cases. The 60 s timeout was chosen
+against an earlier estimate and is kept; whether to raise it is the owner's decision, and it is not a guarantee. The
+cases' own deadlines (30 s to arm, up to 10 s of settling in each of the 257 and 256 cases, and for the 500 case
+10 + 5 + 10 s per nudge, two nudges, 80 s with its arming) can add up to more than 60 s, so a pathologically slow
+runner can hit the meson timeout before a named check fails. The scratch tree of the killed process is then leaked (no
+janitor covers the `SparkB1_*` keys). Both are tracked in #10096. The entry is parallel: the cases run with the
+periodic path verification off, so the ancestor event chain is off too and key churn elsewhere under
+`HKCU\Software` cannot wake the sweeper during the cases' quiet windows. The reverse direction is not proven either:
+the entry creates and deletes up to 500 child keys under `HKCU\Software\Yuzu\SparkB1_<tag>_<pid>_<salt>_<n>` (salted per process) while other shards create
+`SparkB1_` siblings concurrently. The shard F chain cases root their own salted trees at `HKCU\Software\<salted>` and watch
+their ancestors without the subtree flag, so by reading the code this churn, two levels below `HKCU\Software`, is not a
+direct-child change of the node every chain shares (the exception is the first creation of `HKCU\Software\Yuzu`). The
+notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
+a new class of exposure, but the entry has not been run concurrently with the other shards.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards D and E, which are carved first, E before D: every
+tags (except the dedicated shards D, E and F, which are carved first, in the order E, F, D: every
 other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
-tags it has, and shards A, B and C carry `~[7877]`, so a `[7877]` case without
-`[f2sentinel]` runs in D whatever other tags it has), shard C is the AND-NOT
+tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
+`[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
+`[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT
 complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`

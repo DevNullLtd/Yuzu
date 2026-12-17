@@ -650,7 +650,9 @@ std::string slice_controls(const DexAppsUsageControls& c, const std::string& win
     h += ">";
     h += "<span class=\"dx-lbl sp\">Management group</span>";
     if (c.groups.empty())
-        return h + "<span class=\"dx-none\">none defined</span></div>";
+        return h + (c.groups_unreadable
+                        ? "<span class=\"dx-none\">could not be read just now</span></div>"
+                        : "<span class=\"dx-none\">none defined</span></div>");
     // The group select: its URL names the slice but never group, which htmx appends.
     h += "<select class=\"dx-ctl\" name=\"group\" aria-label=\"Management group\" hx-get=\"" +
          usage_base_url(window, keep, "group") + "\" hx-trigger=\"change\"";

@@ -33,9 +33,9 @@ inline void register_guardian_reconcile_options(CLI::App& app, Config& cfg) {
     app.add_option("--guardian-reconcile-budget-ms-per-s", cfg.guardian_reconcile_budget_ms_per_s,
                    "Guardian heartbeat-reconcile admission budget: milliseconds of reconcile wall "
                    "time replenished per wall second, per server replica (default: 500). Each "
-                   "admitted re-push is charged its measured wall time; when the balance is "
-                   "exhausted further reconciles are shed (agents retry on their next "
-                   "heartbeat). Must be greater than 0.")
+                   "admitted re-push is charged its measured wall time, less the time inside "
+                   "the send to its agent; when the balance is exhausted further reconciles are "
+                   "shed (agents retry on their next heartbeat). Must be greater than 0.")
         ->default_val(500.0)
         ->check(CLI::PositiveNumber)
         ->envname("YUZU_GUARDIAN_RECONCILE_BUDGET_MS_PER_S");

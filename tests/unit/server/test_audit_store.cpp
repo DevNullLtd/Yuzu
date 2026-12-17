@@ -18,6 +18,7 @@
  */
 
 #include "audit_store.hpp"
+#include "rbac_assignable_principal.hpp"
 #include <yuzu/audit_retention_rules.hpp>
 
 #include "pg/pg_exec.hpp"
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1411,4 +1413,52 @@ TEST_CASE("AuditStore #2360: classify pins the anomaly precedence with no databa
                     .prev_unusable = true}) == Anomaly::BadState); // BadState outranks all
     CHECK(classify({.has_expired = false, .would_wipe = false, .big_step = false,
                     .prev_unusable = false}) == Anomaly::None);
+}
+
+// ── The audit target of an over-length principal id (A2 assign/unassign) ─────
+//
+// `target_id` sits under the btree `idx_audit_target_ts(target_type, target_id, timestamp)`, which
+// refuses a key of about 2.7 KB AFTER compression. The DELETE path form accepts a stored plain id
+// of any length up to the request-target cap, so the audit row of its removal must carry a bounded
+// target (`rbac_audit_target`). This is the one test that drives the real index: the REST/MCP
+// harness sinks are in memory and cannot see the refusal, and an id of one repeated character
+// compresses far below the limit, so the id here is random text from the path-form character class.
+
+TEST_CASE("AuditStore: a long random principal id is refused as a raw target_id and stored as "
+          "its rbac_audit_target",
+          "[pg][audit_store][db][audit][rbac][a2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auditstore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AuditStore store(pool);
+    REQUIRE(store.is_open());
+
+    static constexpr std::string_view kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    std::mt19937 rng(0x5eed1234u); // fixed seed: the same incompressible id every run
+    std::uniform_int_distribution<size_t> pick(0, kAlphabet.size() - 1);
+    std::string id;
+    for (size_t i = 0; i < 8000; ++i)
+        id.push_back(kAlphabet[pick(rng)]);
+
+    AuditEvent ev;
+    ev.principal = "admin";
+    ev.action = "rbac.role.unassigned";
+    ev.target_type = "User";
+    ev.detail = "Operator; removed=true";
+    ev.result = "success";
+
+    // The defect: the unbounded target does not fit the index, so the audit write fails.
+    ev.target_id = ::yuzu::log_token(id);
+    CHECK_FALSE(store.log(ev));
+
+    // The fix: the bounded target is stored, and a query by it finds the row.
+    ev.target_id = rbac_audit_target(id);
+    REQUIRE(ev.target_id.size() < 300);
+    CHECK(store.log(ev));
+    AuditQuery q;
+    q.action = "rbac.role.unassigned";
+    q.target_id = ev.target_id;
+    auto rows = store.query(q);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 1);
 }

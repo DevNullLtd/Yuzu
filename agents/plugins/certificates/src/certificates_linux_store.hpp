@@ -32,7 +32,7 @@
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include "certificates_macos_parsers.hpp"
-#include "certificates_x509.hpp"
+#include "cert_x509.hpp"
 
 namespace yuzu::certificates_linux {
 

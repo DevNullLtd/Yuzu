@@ -292,6 +292,14 @@ worth preserving, this route's body is topology end to end, so there is nothing
 to withhold — the correct answer is a second required permission, not a
 probe.
 
+**Update (#7858).** The `ITServiceOwner` arm described above has been removed.
+The route requires `ManagementGroup:Read` and `UserManagement:Read`, a role held
+on the group does not admit the caller, and a leftover group-scoped
+`ITServiceOwner` row confers nothing. The same applies to the later mentions in
+this record: no `get_group_roles` call site in `rest_api_v1.cpp` tests whether
+the caller is an `ITServiceOwner`, and on this route a `UserManagement:Read`
+denial (the subject of section 10) is a real refusal of the request, not probe noise.
+
 **The enumeration, now done and recorded so the next change does not re-derive
 it.** Surfaces that emit authorization topology, and the securable each is gated
 on today:

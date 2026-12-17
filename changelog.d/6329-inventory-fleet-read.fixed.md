@@ -1,0 +1,1 @@
+- **The Result sets list no longer spills outside its panel.** The list panel is wider and its columns wrap, so all six columns stay inside it.

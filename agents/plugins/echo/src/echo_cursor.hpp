@@ -120,7 +120,7 @@
 //     `<name>_lookback_seconds` config key -- default 604800 (7 days), and
 //     0 = FORWARD-ONLY (no pre-enablement history is ever read). This is the
 //     same operator-facing privacy control already shipped for netconn
-//     (ADR-0020, netconn_lookback_seconds, echo_netconn.hpp) -- power and
+//     (ADR-3017, netconn_lookback_seconds, echo_netconn.hpp) -- power and
 //     removable follow the identical shape rather than inventing a second
 //     one.
 //

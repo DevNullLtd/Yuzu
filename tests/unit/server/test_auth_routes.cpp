@@ -18,6 +18,7 @@
 #include "audit_store.hpp"
 #include "dashboard_api_routes.hpp"
 #include "test_route_sink.hpp"
+#include "request_credential_pin.hpp"
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
 #include "test_tag_store_pg_helper.hpp" // TagStorePg — ADR-0050 PG port
@@ -386,6 +387,31 @@ TEST_CASE("AuthRoutes::emit_event — analytics event records principal from "
     CHECK(found);
 }
 
+TEST_CASE("AuthRoutes::emit_event names the request's first actor once its credential stops "
+          "resolving",
+          "[pg][auth_routes][analytics][7815]") {
+    AuthRoutesFixture fix;
+    auto cookie = fix.auth_mgr.authenticate("test_user", "test_password");
+    REQUIRE(cookie.has_value());
+    auto req = request_with_header("Cookie", "yuzu_session=" + *cookie);
+
+    const yuzu::server::request_pin::RequestScope scope;
+    REQUIRE(fix.ar->resolve_session(req).has_value());
+    REQUIRE(fix.auth_mgr.invalidate_session(*cookie));
+    REQUIRE_FALSE(fix.ar->resolve_session(req).has_value());
+    fix.ar->emit_event("test.gone.event", req);
+
+    auto events = fix.analytics->query_recent(10);
+    REQUIRE(events.has_value());
+    bool found = false;
+    for (const auto& e : *events)
+        if (e.event_type == "test.gone.event") {
+            CHECK(e.principal == "test_user");
+            found = true;
+        }
+    CHECK(found);
+}
+
 TEST_CASE("AuthRoutes::emit_event — analytics session_id is the cookie digest",
           "[pg][auth_routes][analytics]") {
     AuthRoutesFixture fix;
@@ -486,6 +512,22 @@ TEST_CASE("AuthRoutes::resolve_session — a non-scoped token from an admin stil
     CHECK(session->role == auth::Role::admin);
     // Negative control: an uncapped session must never increment the counter.
     CHECK(fix.counter("yuzu_auth_service_token_role_capped_total") == 0.0);
+}
+
+TEST_CASE("AuthRoutes::resolve_session: a token session carries its own token id "
+          "(the token issuance caller identity)",
+          "[pg][auth_routes][token][issuance]") {
+    AuthRoutesFixture fix;
+    auto raw = fix.mint_token();
+    auto row = fix.api_tokens->validate_token(raw);
+    REQUIRE(row.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + raw);
+
+    auto session = fix.ar->resolve_session(req);
+    REQUIRE(session.has_value());
+    CHECK(session->auth_source == "api_token");
+    CHECK(session->api_token_id == row->token_id);
+    CHECK_FALSE(session->api_token_id.empty());
 }
 
 TEST_CASE("AuthRoutes::resolve_session — a service-scoped token from a plain "

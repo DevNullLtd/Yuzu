@@ -77,8 +77,9 @@ constexpr std::string_view kResponses[] = {"query_responses", "aggregate_respons
 // #2146 batch B: cancel_execution and record_execution_rerun join the family - same securable
 // pair (Execution:Execute) as dispatch, but tracker-record-only: neither sends anything to a device.
 constexpr std::string_view kExecutionsAudit[] = {"get_execution_status", "get_execution_children",
-                                                 "list_executions", "query_audit_log",
-                                                 "cancel_execution", "record_execution_rerun"};
+                                                 "get_execution_targets", "list_executions",
+                                                 "query_audit_log", "cancel_execution",
+                                                 "record_execution_rerun"};
 constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_tables",
                                            "get_agent_inventory", "query_installed_software",
                                            "query_software_licenses", "get_agent_app_usage",
@@ -143,13 +144,20 @@ constexpr std::string_view kDexPerf[] = {"get_dex_perf_fleet",   "get_dex_perf_c
                                          "list_dex_app_perf_devices",
                                          "get_dex_group_app_perf",   "get_dex_tag_app_perf",
                                          "compare_app_perf_versions",
-                                         "get_dex_device_app_perf"};
+                                         "get_dex_device_app_perf",
+                                         "get_dex_device_perf_live",
+                                         "get_dex_device_procperf_live"};
 constexpr std::string_view kNetwork[] = {"get_network_fleet", "list_network_devices",
                                         "list_discovered_devices"};
 constexpr std::string_view kExecution[] = {"execute_instruction", "execute_instruction_definition",
                                            "execute_bundle", "get_bundle_result",
                                            "sync_hardware_software",
-                                           "get_software_sync_status"}; // SAM-21
+                                           "get_software_sync_status", // SAM-21
+                                           "create_file_search_job", "get_file_search_job",
+                                           "cancel_file_search_job", "get_file_search_job_results",
+                                           // #2146: the read that names what a device can be
+                                           // asked to run; it dispatches nothing.
+                                           "list_device_actions"};
 constexpr std::string_view kRemediation[] = {"quarantine_device", "list_quarantined_devices"};
 // gap-matrix #10 (ADR-1005 A5 parity): issue_code_signing_cert joins the
 // family — same Security securable domain, same "Certificates" mental model.
@@ -231,6 +239,8 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // raise_guardian_policy_generation (recovery of a restored policy-generation
 // counter) joins this family: it acts on the same live rule-set state the push
 // tool distributes, and get_guardian_policy_generation is its read-only twin.
+// list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
+// raw census; the census can differ from the dashboard percentage.
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
@@ -238,7 +248,8 @@ constexpr std::string_view kGuardian[] = {
     "get_guardian_rule",           "update_guardian_rule",
     "delete_guardian_rule",        "push_guardian_rules",
     "get_guardian_agent_status",   "get_guardian_device_compliance",
-    "raise_guardian_policy_generation", "get_guardian_policy_generation"};
+    "raise_guardian_policy_generation", "get_guardian_policy_generation",
+    "list_guardian_baselines",      "get_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the
@@ -403,7 +414,10 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
      "supervised-tier writes, reset also approval-gated), and fleet application usage "
      "(get_dex_apps_usage: Forensics:Read as well, audited before the read)",
      kDexSignals},
-    {"DEX performance", "fleet, cohort, device, and per-app performance over time", kDexPerf},
+    {"DEX performance",
+     "fleet, cohort, device, and per-app performance over time; two members "
+     "(get_dex_device_perf_live, get_dex_device_procperf_live) dispatch a command to one device and wait for its answer",
+     kDexPerf},
     {"Network quality", "fleet and per-device network-quality posture, and hosts found by "
                       "discovery scans",
      kNetwork},

@@ -156,9 +156,9 @@ independent PostgreSQL verdict budget in 1.13. [Instruction Engine design](Instr
 | | 9.7 | [#262](https://github.com/DevNullLtd/Yuzu/issues/262) | CSV / File Upload Connector | **Deferred** — see Phase 9 body note |
 | | 9.8 | [#263](https://github.com/DevNullLtd/Yuzu/issues/263) | Inventory Consolidation & Normalization | **Closed — not planned** (NOT_PLANNED, 2026-07-14) — consolidation/dedup absent; software title normalisation now ships server-side (`SoftwareNormalizationJob`, title dimension, alias pack, curation queue — #6965, #7094) but cross-SOURCE consolidation/dedup is still absent (no connectors), see body note |
 | **10** | 10.1 | [#264](https://github.com/DevNullLtd/Yuzu/issues/264) | Software Catalog Store | **Done** (#264 closed NOT_PLANNED, 2026-07-14, delivered differently) — `ProductRegistryStore` now has production writers and readers: the seed alias pack loads at boot (`server.cpp`, `load_pack_if_empty`), the hourly `SoftwareNormalizationJob` + `SoftwareTitleDimension` resolve titles against it (#6965), curation-queue / curate / reject / replace-pack REST routes (#7094), and the `/api/v1/sle/*` read routes; fuzzy matching and auto-birth are deliberately off (`kAutoBirthEnabled`); product tags (10.4) remain unbuilt, see body note |
-| | 10.2 | [#265](https://github.com/DevNullLtd/Yuzu/issues/265) | Software Usage Tracking | **Partial** (#265 closed NOT_PLANNED, 2026-07-14) — machine-scope usage evidence shipped: the `app_usage` agent plugin + ADR-0016 daily-sync source (#4469), the server store/ingestion and Forensics-gated read surface `GET /api/v1/forensics/agents/{id}/app-usage` + MCP `get_agent_app_usage` (#4460), and the Echo `usage` source (#4269); the Used/Rarely/Unused categorisation, fleet aggregation and reclamation dashboard remain unbuilt (SAM UCE module, ADR-0024 Decision D15), see body note |
-| | 10.3 | [#266](https://github.com/DevNullLtd/Yuzu/issues/266) | License Entitlements & Compliance | **Closed — not planned** (NOT_PLANNED, 2026-07-14) — ADR-0024 places the entitlement plane in the **SAM UCE module** (Decision D12, distinct from ADR-1005's vulnerability UCE); not built in-server — licence DISCOVERY ships agent-side (`license_scan` plugin; macOS `Info.plist` + entitlement certificates in-process, #6616); the entitlement plane is still unbuilt |
-| | 10.4 | [#267](https://github.com/DevNullLtd/Yuzu/issues/267) | Software Tags | **Closed — not planned** (NOT_PLANNED, 2026-07-14) — no server-side software-tags code found; NOT UCE-scoped (ADR-0024 Decision 15 keeps product tags core), just not yet built (tracked as a future `product_tags` migration, "PR4") |
+| | 10.2 | [#265](https://github.com/DevNullLtd/Yuzu/issues/265) | Software Usage Tracking | **Partial** (#265 closed NOT_PLANNED, 2026-07-14) — machine-scope usage evidence shipped: the `app_usage` agent plugin + ADR-0016 daily-sync source (#4469), the server store/ingestion and Forensics-gated read surface `GET /api/v1/forensics/agents/{id}/app-usage` + MCP `get_agent_app_usage` (#4460), and the Echo `usage` source (#4269); the Used/Rarely/Unused categorisation, fleet aggregation and reclamation dashboard remain unbuilt (SAM UCE module, ADR-3018 Decision D15), see body note |
+| | 10.3 | [#266](https://github.com/DevNullLtd/Yuzu/issues/266) | License Entitlements & Compliance | **Closed — not planned** (NOT_PLANNED, 2026-07-14) — ADR-3018 places the entitlement plane in the **SAM UCE module** (Decision D12, distinct from ADR-1005's vulnerability UCE); not built in-server — licence DISCOVERY ships agent-side (`license_scan` plugin; macOS `Info.plist` + entitlement certificates in-process, #6616); the entitlement plane is still unbuilt |
+| | 10.4 | [#267](https://github.com/DevNullLtd/Yuzu/issues/267) | Software Tags | **Closed — not planned** (NOT_PLANNED, 2026-07-14) — no server-side software-tags code found; NOT UCE-scoped (ADR-3018 Decision 15 keeps product tags core), just not yet built (tracked as a future `product_tags` migration, "PR4") |
 | **11** | 11.1 | [#268](https://github.com/DevNullLtd/Yuzu/issues/268) | Consumer Application Registration | **Closed — not planned** (NOT_PLANNED, 2026-07-14) — the auth/token substance was absorbed into ADR-1005 engine principals (`EnginePrincipalStore`, delivered); the push/consumer-deploy fanout this issue described was never built, see body note |
 | | 11.2 | [#269](https://github.com/DevNullLtd/Yuzu/issues/269) | Event Source Management | Open |
 | | 11.3 | [#270](https://github.com/DevNullLtd/Yuzu/issues/270) | PowerShell Module | Open |
@@ -1234,7 +1234,7 @@ Import inventory data from structured files:
 **Files:** New `server/core/src/connectors/file_upload_connector.cpp`
 
 ### Issue 9.8: Inventory Consolidation & Normalization
-**Capability:** new | **Scope:** Server | **Status:** **Closed — not planned** (#263 closed NOT_PLANNED, 2026-07-14) — **not delivered as this issue's cleanup pipeline**: consolidation/dedup absent — `server/core/src/software_catalog_rollup.{hpp,cpp}` is a rollup view, not a cross-source consolidation pipeline, and contains no deduplication or consolidation-reporting logic. Normalization primitives *do* exist, just not in service of this issue's scope: `server/core/src/product_normalize.{hpp,cpp}` is deterministic title/vendor normalization for the ADR-0024 SLE catalog matcher (Decision 6), not the multi-source cross-connector consolidation this issue sketched (verified 2026-09-10). **Since (2026-11-14):** software title normalisation ships server-side (`SoftwareNormalizationJob`, title dimension, alias pack, curation queue — #6965, #7094); cross-SOURCE consolidation/dedup is still absent (no connectors)
+**Capability:** new | **Scope:** Server | **Status:** **Closed — not planned** (#263 closed NOT_PLANNED, 2026-07-14) — **not delivered as this issue's cleanup pipeline**: consolidation/dedup absent — `server/core/src/software_catalog_rollup.{hpp,cpp}` is a rollup view, not a cross-source consolidation pipeline, and contains no deduplication or consolidation-reporting logic. Normalization primitives *do* exist, just not in service of this issue's scope: `server/core/src/product_normalize.{hpp,cpp}` is deterministic title/vendor normalization for the ADR-3018 SLE catalog matcher (Decision 6), not the multi-source cross-connector consolidation this issue sketched (verified 2026-09-10). **Since (2026-11-14):** software title normalisation ships server-side (`SoftwareNormalizationJob`, title dimension, alias pack, curation queue — #6965, #7094); cross-SOURCE consolidation/dedup is still absent (no connectors)
 **Depends on:** 9.2 (moot — 9.1–9.7 are deferred, see Phase 9 banner, and 9.8 was closed not-planned rather than shipped)
 
 Multi-source inventory cleanup pipeline (never built):
@@ -1252,11 +1252,11 @@ Multi-source inventory cleanup pipeline (never built):
 
 *Normalized software identification for license management and compliance reporting.*
 
-> **Superseded by ADR-0024 (2026-07-06, status: proposed).** This phase's design is superseded by
-> `docs/adr/0024-software-licensing-entitlements.md` ("Software Licensing &
+> **Superseded by ADR-3018 (2026-07-06, status: proposed).** This phase's design is superseded by
+> `docs/adr/3018-software-licensing-entitlements.md` ("Software Licensing &
 > Entitlements", capability §27 — renamed by the same ADR). **Note the two use-case-engine (UCE)
 > modules in play across this roadmap are distinct** — ADR-1005 Phase 7 re-homes the **vulnerability
-> UCE** (NVD/CVE matching); ADR-0024 re-scopes part of its own design to a separate **SAM UCE**
+> UCE** (NVD/CVE matching); ADR-3018 re-scopes part of its own design to a separate **SAM UCE**
 > (Software Asset Management) module. Neither is the other. Against that ADR: only **licence
 > discovery** (a new agent `license_scan` plugin on the ADR-0016 daily-sync framework) and the
 > **product registry** (the SQLite `CatalogStore` sketch becomes the born-on-Postgres
@@ -1267,8 +1267,8 @@ Multi-source inventory cleanup pipeline (never built):
 > (Decision D15) are re-scoped to the **SAM UCE module** and are **not built in-server** — 10.2/10.3
 > below did not ship as designed and their GitHub issues closed NOT_PLANNED; machine-scope usage
 > *evidence* has since shipped as `app_usage` (10.2 is **Partial**, see below).
-> **Software tags are a separate case, not UCE-scoped**: ADR-0024 Decision 15 explicitly states
-> "product tags on `ProductRegistryStore` stay core" (`docs/adr/0024-software-licensing-entitlements.md:530`)
+> **Software tags are a separate case, not UCE-scoped**: ADR-3018 Decision 15 explicitly states
+> "product tags on `ProductRegistryStore` stay core" (`docs/adr/3018-software-licensing-entitlements.md:530`)
 > — the design keeps them **in-server**, but the implementation (a `product_tags` migration) hasn't
 > landed yet (`product_registry_store.cpp` marks it "PR4 — do NOT add it here"); 10.4/#267 closed
 > NOT_PLANNED because the issue's own REST-surface sketch wasn't built, not because tags were ruled
@@ -1276,7 +1276,7 @@ Multi-source inventory cleanup pipeline (never built):
 > retained for traceability (10.1–10.4 ↔ #264–#267).
 
 ### Issue 10.1: Software Catalog Store
-**Capability:** new | **Scope:** Server | **Status:** **Done** (#264 closed NOT_PLANNED, 2026-07-14, delivered differently; re-verified 2026-11-14) — `ProductRegistryStore` (born-on-Postgres, per ADR-0024's product-registry-stays-core decision, see banner above) now has production writers and readers: the seed alias pack is loaded at boot (`server.cpp`, `load_pack_if_empty`), the hourly `SoftwareNormalizationJob` and `SoftwareTitleDimension` resolve inventory titles against it (#6965), the curation queue has list / curate / reject / replace-pack REST routes (#7094), and the `/api/v1/sle/*` routes read it. Fuzzy matching and auto-birth are deliberately off (`kAutoBirthEnabled`, behind a `static_assert`); the `product_tags` migration (10.4, "PR4", `product_registry_store.cpp`) is still the next schema version.
+**Capability:** new | **Scope:** Server | **Status:** **Done** (#264 closed NOT_PLANNED, 2026-07-14, delivered differently; re-verified 2026-11-14) — `ProductRegistryStore` (born-on-Postgres, per ADR-3018's product-registry-stays-core decision, see banner above) now has production writers and readers: the seed alias pack is loaded at boot (`server.cpp`, `load_pack_if_empty`), the hourly `SoftwareNormalizationJob` and `SoftwareTitleDimension` resolve inventory titles against it (#6965), the curation queue has list / curate / reject / replace-pack REST routes (#7094), and the `/api/v1/sle/*` routes read it. Fuzzy matching and auto-birth are deliberately off (`kAutoBirthEnabled`, behind a `static_assert`); the `product_tags` migration (10.4, "PR4", `product_registry_store.cpp`) is still the next schema version.
 **Depends on:** 9.8 (moot — see 9.8's own Closed-not-planned status)
 
 Canonical software registry:
@@ -1289,7 +1289,7 @@ Canonical software registry:
 **Files (as shipped):** `server/core/src/product_registry_store.{hpp,cpp}`, `software_title_dimension.{hpp,cpp}`, `software_normalization_job.{hpp,cpp}`, `software_normalization_pack.{hpp,cpp}`, alias pack under `content/software-normalization/` — not the sketched `catalog_store.cpp`/`entitlement_store.cpp`, which don't exist.
 
 ### Issue 10.2: Software Usage Tracking
-**Capability:** new | **Scope:** Agent + Server | **Status:** **Partial** (#265 closed NOT_PLANNED, 2026-07-14; re-verified 2026-11-14) — machine-scope usage evidence shipped as `app_usage`, not `software_usage`: the `app_usage` agent plugin + ADR-0016 daily-sync source (#4469), the server store/ingestion and Forensics-gated read surface `GET /api/v1/forensics/agents/{id}/app-usage` + MCP `get_agent_app_usage` (#4460), and the Echo `usage` source (#4269). The Used/Rarely/Unused categorisation, fleet-wide per-title aggregation and the reclamation dashboard are not built — ADR-0024 places reclamation in the **SAM UCE module** (Decision D15, distinct from ADR-1005 Phase 7's *vulnerability* UCE).
+**Capability:** new | **Scope:** Agent + Server | **Status:** **Partial** (#265 closed NOT_PLANNED, 2026-07-14; re-verified 2026-11-14) — machine-scope usage evidence shipped as `app_usage`, not `software_usage`: the `app_usage` agent plugin + ADR-0016 daily-sync source (#4469), the server store/ingestion and Forensics-gated read surface `GET /api/v1/forensics/agents/{id}/app-usage` + MCP `get_agent_app_usage` (#4460), and the Echo `usage` source (#4269). The Used/Rarely/Unused categorisation, fleet-wide per-title aggregation and the reclamation dashboard are not built — ADR-3018 places reclamation in the **SAM UCE module** (Decision D15, distinct from ADR-1005 Phase 7's *vulnerability* UCE).
 **Depends on:** 10.1
 
 Agent-side application usage metering (original sketch; the agent half shipped differently as `app_usage`):
@@ -1303,7 +1303,7 @@ Agent-side application usage metering (original sketch; the agent half shipped d
 **Files (as shipped):** `agents/plugins/app_usage/`, `server/core/src/app_usage_{store,ingestion,read_model,routes}.{hpp,cpp}` — the sketched `agents/plugins/software_usage/` and `catalog_store.cpp` do not exist.
 
 ### Issue 10.3: License Entitlements & Compliance
-**Capability:** new | **Scope:** Server | **Status:** **Closed — not planned** (#266 closed NOT_PLANNED, 2026-07-14) — **not delivered**: ADR-0024 places the entitlement plane (`SoftwareEntitlementStore`, Decision D12) in the **SAM UCE module** (distinct from ADR-1005 Phase 7's *vulnerability* UCE); no `entitlement_store.cpp` or entitlement REST surface exists in-server (verified 2026-09-07); licence *discovery* ships agent-side in the `license_scan` plugin (macOS `Info.plist` + entitlement certificates in-process, #6616)
+**Capability:** new | **Scope:** Server | **Status:** **Closed — not planned** (#266 closed NOT_PLANNED, 2026-07-14) — **not delivered**: ADR-3018 places the entitlement plane (`SoftwareEntitlementStore`, Decision D12) in the **SAM UCE module** (distinct from ADR-1005 Phase 7's *vulnerability* UCE); no `entitlement_store.cpp` or entitlement REST surface exists in-server (verified 2026-09-07); licence *discovery* ships agent-side in the `license_scan` plugin (macOS `Info.plist` + entitlement certificates in-process, #6616)
 **Depends on:** 10.1
 
 License compliance calculation (never built in-server):
@@ -1316,7 +1316,7 @@ License compliance calculation (never built in-server):
 **Files:** New `server/core/src/entitlement_store.cpp`, `server/core/src/rest_api_v1.cpp` — the store doesn't exist.
 
 ### Issue 10.4: Software Tags
-**Capability:** new | **Scope:** Server | **Status:** **Closed — not planned** (#267 closed NOT_PLANNED, 2026-07-14) — **not delivered, but NOT UCE-scoped either**: ADR-0024 Decision 15 explicitly keeps "product tags on `ProductRegistryStore`" **core** (`docs/adr/0024-software-licensing-entitlements.md:530`); the gap is purely that the implementation hasn't landed — `product_registry_store.cpp:43` marks the `product_tags` migration "PR4 — do NOT add it here" (verified 2026-09-07)
+**Capability:** new | **Scope:** Server | **Status:** **Closed — not planned** (#267 closed NOT_PLANNED, 2026-07-14) — **not delivered, but NOT UCE-scoped either**: ADR-3018 Decision 15 explicitly keeps "product tags on `ProductRegistryStore`" **core** (`docs/adr/3018-software-licensing-entitlements.md:530`); the gap is purely that the implementation hasn't landed — `product_registry_store.cpp:43` marks the `product_tags` migration "PR4 — do NOT add it here" (verified 2026-09-07)
 **Depends on:** 10.1
 
 Server-side tags on software catalog entries (design decided core-scoped, implementation not yet built):
@@ -1457,7 +1457,7 @@ New action in `filesystem` plugin: `hash_directory`.
 
 Extend `interaction` plugin: `survey` action.
 - Multi-question form: text input, single-choice, multi-choice, rating scale
-- Windows: WinForms-style dialog. Linux: zenity --forms. macOS: osascript
+- Windows: WinForms-style dialog. Linux: zenity --forms. macOS: a native form in the user-session helper
 - Unique survey name prevents repeat display. Response validity period.
 - Returns: structured JSON response with question_id → answer mapping
 
@@ -1532,7 +1532,7 @@ Server-side resource registry for versioned binary blobs:
 ### Issue 13.1: 2FA for Instruction Approval (TOTP)
 **Capability:** new | **Scope:** Server | **Status:** Open (stale — delivery evidence; issue still open: TOTP + MFA step-up landed generally and gates instruction approve and reject, and #6061 (closed 2026-10-19) and #6079 (closed COMPLETED 2026-11-09, PR #6664) require an interactive session and an enrolled factor with a fresh proof; the `totp_code` parameter this issue asked for is not wired, the code is entered at the step-up prompt)
 
-TOTP (`totp.{hpp,cpp}`) and a general step-up MFA framework (`mfa_step_up.{hpp,cpp}`) shipped as part of the auth-and-authz workstream - the step-up check is enforced centrally on 42 named REST/dashboard routes (the three JIT-elevation routes keep their own handler gate) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`, and MCP tools are not step-up gated. MFA step-up now gates `POST /api/approvals/{id}/approve` and `POST /api/approvals/{id}/reject` among those routes. This issue's specific ask, a `totp_code` request parameter on instruction approval, is not wired; the step-up check reads the session's MFA proof instead. Original sketch:
+TOTP (`totp.{hpp,cpp}`) and a general step-up MFA framework (`mfa_step_up.{hpp,cpp}`) shipped as part of the auth-and-authz workstream - the step-up check is enforced centrally on 43 named REST/dashboard routes (the three JIT-elevation routes keep their own handler gate) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`, and MCP tools are not step-up gated. MFA step-up now gates `POST /api/approvals/{id}/approve` and `POST /api/approvals/{id}/reject` among those routes. This issue's specific ask, a `totp_code` request parameter on instruction approval, is not wired; the step-up check reads the session's MFA proof instead. Original sketch:
 
 TOTP (RFC 6238) second factor on instruction approval:
 - Per-user TOTP secret stored encrypted in auth store
@@ -2088,7 +2088,7 @@ Phase 9 (Connector Framework) — DEFERRED, see Phase 9 body banner
                                     `software_catalog_rollup.{hpp,cpp}` is a separate, narrower rollup
                                     that does not substitute for this scope
 
-Phase 10 (Software Catalog) — under ADR-0024 "Software Licensing & Entitlements" (SLE);
+Phase 10 (Software Catalog) — under ADR-3018 "Software Licensing & Entitlements" (SLE);
   1/4 Done — 10.1 Done, 10.2 Partial, 10.3–10.4 closed NOT_PLANNED with no delivery
   ├── 10.1 Catalog Store ──────── DONE (delivered differently) — `ProductRegistryStore` (born-on-Postgres)
   │                                 with production writer/reader: seed alias pack, hourly
@@ -2097,10 +2097,10 @@ Phase 10 (Software Catalog) — under ADR-0024 "Software Licensing & Entitlement
   ├── 10.2 Usage Tracking ─────── PARTIAL (#265 closed NOT_PLANNED): machine-scope evidence ships as
   │                                 `app_usage` (#4469, #4460); categorisation/reclamation re-scoped to
   │                                 the SAM UCE module (Decision D15), not built
-  ├── 10.3 Entitlements ───────── CLOSED — NOT PLANNED (#266, no delivery): ADR-0024 re-scopes this to
+  ├── 10.3 Entitlements ───────── CLOSED — NOT PLANNED (#266, no delivery): ADR-3018 re-scopes this to
   │                                 the SAM UCE module (Decision D12); no in-server entitlement store
   │                                 (licence discovery ships agent-side, `license_scan`)
-  └── 10.4 Software Tags ──────── CLOSED — NOT PLANNED (#267, no delivery) — NOT UCE-scoped: ADR-0024
+  └── 10.4 Software Tags ──────── CLOSED — NOT PLANNED (#267, no delivery) — NOT UCE-scoped: ADR-3018
                                     Decision 15 keeps product tags core, just not yet built (tracked as
                                     a future `product_tags` migration)
 
@@ -2147,7 +2147,7 @@ Postgres substrate migration (ADR-0006, ADR-0007, ADR-0008, ADR-0010, ADR-0012, 
   └── DONE — server storage substrate is PostgreSQL; only `server/core/src/nvd_db.cpp` remains SQLite,
       scheduled for deletion under ADR-1005 Phase 7 (below)
 
-Software Licensing & Entitlements (ADR-0024, status: proposed) — supersedes the Phase 10 sketch above;
+Software Licensing & Entitlements (ADR-3018, status: proposed) — supersedes the Phase 10 sketch above;
   spans TWO placements, not one — see the Phase 9/10 block above for the per-issue breakdown
   ├── In-server placement (DELIVERED): `ProductRegistryStore` (#264/10.1) with the software title
   │     normalisation layer as its production writer/reader (#6965, #7094); product tags

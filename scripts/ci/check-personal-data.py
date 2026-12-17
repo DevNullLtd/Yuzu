@@ -67,10 +67,11 @@ import ipaddress
 import json
 import os
 import re
-import subprocess
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bounded_git  # noqa: E402  (bounded, config-safe git calls, #9637)
 BASELINE_REL = "scripts/ci/personal-data-baseline.json"
 
 MARKER_RE = re.compile(r"personal-data-ok:\s*(\S.*)")
@@ -167,7 +168,7 @@ B64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 HINTS = {
     "home-path": "use a placeholder account such as /home/jsmith/ or C:\\Users\\jsmith\\",
     "windows-sid": "use the placeholder S-1-5-21-1111111111-2222222222-3333333333",
-    "tailnet-ip": "use a 100.64.0.x placeholder (100.64.0.0/24) or 100.100.100.100",
+    "tailnet-ip": "use a 100.64.0.x placeholder (100.64.0.0/24), 100.100.100.100 or the public cloud-metadata 100.100.100.200",
     "mac-address": "use a documentation MAC 00:00:5e:00:53:xx or a locally administered 02:xx:..",
     "private-key": "never commit a private key; generate it at test time",
     "personal-email": "use user@example.com or an example.org / .test address",
@@ -225,7 +226,11 @@ def tailnet_v4_synthetic(ip: str) -> bool:
         a = ipaddress.IPv4Address(ip)
     except ValueError:
         return True
-    return a in ipaddress.IPv4Network("100.64.0.0/24") or ip == "100.100.100.100"
+    # 100.100.100.100 is the Tailscale MagicDNS resolver; 100.100.100.200 is the Alibaba Cloud
+    # instance-metadata endpoint (public, documented, and refused by the outbound destination
+    # guard). Neither identifies a person or a tailnet node. Neighbours stay flagged.
+    return (a in ipaddress.IPv4Network("100.64.0.0/24")
+            or ip in ("100.100.100.100", "100.100.100.200"))
 
 
 def tailnet_v6_synthetic(ip: str) -> bool:
@@ -347,8 +352,10 @@ def scan_file(path: str, data: bytes, hits: list):
 
 def tracked_entries(root: str):
     """[(mode, object id, path)] from the index (`git ls-files -s`)."""
-    out = subprocess.run(["git", "-C", root, "ls-files", "-s", "-z"], check=True,
-                         capture_output=True).stdout
+    # run_repo_git, not bounded_git.ls_files: `-s` output is not ls_files' one-path-per-entry
+    # form, and this scan reads each entry's index blob, never the work tree, so a
+    # skip-worktree entry is scanned like any other.
+    out = bounded_git.run_repo_git(root, "ls-files", "-s", "-z")
     entries = []
     for rec in out.decode("utf-8", "surrogateescape").split("\0"):
         if rec:
@@ -360,10 +367,10 @@ def tracked_entries(root: str):
 
 def blob_sizes(root: str, oids):
     """{oid: size or None (missing)} via one `git cat-file --batch-check`."""
-    res = subprocess.run(["git", "-C", root, "cat-file", "--batch-check"], check=True,
-                         capture_output=True, input="".join(o + "\n" for o in oids).encode())
+    out = bounded_git.run_repo_git(root, "cat-file", "--batch-check",
+                                   input="".join(o + "\n" for o in oids).encode())
     sizes = {}
-    for ln in res.stdout.decode().splitlines():
+    for ln in out.decode().splitlines():
         parts = ln.split(" ")
         sizes[parts[0]] = int(parts[2]) if len(parts) == 3 and parts[1] != "missing" else None
     return sizes
@@ -372,9 +379,9 @@ def blob_sizes(root: str, oids):
 def read_blobs(root: str, oids):
     """Yield (oid, bytes) in bounded batches (<= ~64 MiB per `cat-file --batch`)."""
     def batch(group, sizes):
-        res = subprocess.run(["git", "-C", root, "cat-file", "--batch"], check=True,
-                             capture_output=True, input="".join(o + "\n" for o in group).encode())
-        buf, pos = res.stdout, 0
+        buf = bounded_git.run_repo_git(root, "cat-file", "--batch",
+                                       input="".join(o + "\n" for o in group).encode())
+        pos = 0
         for oid in group:
             nl = buf.index(b"\n", pos)
             size = int(buf[pos:nl].split(b" ")[2])
@@ -426,26 +433,29 @@ def renamed_paths(root: str, mb: str):
     """{old path: new path} for files git detects as renamed between mb and HEAD.
     Only git-detected renames qualify (default -M, 50% similarity); a move git cannot pair stays a
     new entry, which fails closed. -l5000 raises git's exhaustive-rename-detection limit; past it git
-    skips inexact detection (and warns on stderr, which is left visible in the CI log)."""
-    out = subprocess.run(["git", "-C", root, "diff", "-z", "-M", "-l5000", "--name-status",
-                          "--diff-filter=R", mb, "HEAD", "--"], check=True,
-                         stdout=subprocess.PIPE).stdout.decode("utf-8", "surrogateescape").split("\0")
+    skips inexact detection (and warns on stderr, which is passed on to this script's stderr so it
+    stays visible in the CI log)."""
+    raw, err = bounded_git.run_repo_git(root, "diff", "-z", "-M", "-l5000", "--name-status", "--diff-filter=R",
+                                        mb, "HEAD", "--", with_stderr=True)
+    if err.strip():
+        sys.stderr.write(err.decode("utf-8", "replace"))
+    out = raw.decode("utf-8", "surrogateescape").split("\0")
     return dict(zip(out[1::3], out[2::3]))  # -z renames: "R<score>", old, new
 
 
 def ratchet(root: str, base: str, counts_now):
     """Shrink-only check of the baseline vs its merge-base version.
-    -> (problem lines, notice or None). Raises CalledProcessError if the base
-    ref cannot be resolved (fail closed in CI)."""
-    mb = subprocess.run(["git", "-C", root, "merge-base", base, "HEAD"], check=True,
-                        capture_output=True, text=True).stdout.strip()
-    show = subprocess.run(["git", "-C", root, "show", f"{mb}:{BASELINE_REL}"],
-                          capture_output=True)
-    if show.returncode != 0:
+    -> (problem lines, notice or None). Raises RuntimeError if the base
+    ref cannot be resolved or git fails (fail closed in CI)."""
+    mb = bounded_git.run_repo_git(root, "merge-base", base, "HEAD").decode().strip()
+    # ls-tree lists nothing (and exits 0) when the baseline is absent at the merge-base, so
+    # absence is told apart from a git failure, which raises.
+    if not bounded_git.run_repo_git(root, "ls-tree", "-z", "--full-tree", mb, "--", BASELINE_REL).strip(b"\0"):
         return [], f"ratchet skipped: {BASELINE_REL} does not exist at the merge-base"
+    show = bounded_git.run_repo_git(root, "show", f"{mb}:{BASELINE_REL}")
     renamed = renamed_paths(root, mb)
     old = {(renamed.get(e["path"], e["path"]), e["detector"]): int(e["max_hits"])
-           for e in json.loads(show.stdout.decode("utf-8")).get("entries", [])}
+           for e in json.loads(show.decode("utf-8")).get("entries", [])}
     problems = []
     for (p, d), n in sorted(load_baseline(root).items()):
         if n > old.get((p, d), 0):
@@ -502,7 +512,7 @@ def main(argv=None) -> int:
     root = os.path.abspath(args.root)
     try:
         hits, skipped = scan_repo(root)
-    except (subprocess.CalledProcessError, OSError) as e:
+    except (RuntimeError, OSError) as e:
         print(f"check-personal-data: cannot list tracked files: {e}", file=sys.stderr)
         return 2
     print("check-personal-data: scanned content of tracked files; skipped: "
@@ -537,7 +547,7 @@ def main(argv=None) -> int:
     if args.ratchet:
         try:
             problems, notice = ratchet(root, args.base, counts)
-        except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError,
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError,
                 AttributeError) as e:
             print(f"check-personal-data: cannot evaluate the baseline ratchet vs {args.base}: {e}",
                   file=sys.stderr)

@@ -70,15 +70,22 @@ tus=(
     agents/plugins/runtimes/src/runtimes_linux.cpp # empty on Windows: checks the portable half of the Linux walk header
     agents/plugins/middleware/src/middleware_win.cpp
     agents/plugins/middleware/src/middleware_linux.cpp # empty on Windows: checks the portable half
-    agents/plugins/component_inventory/src/component_inventory_plugin.cpp # the Windows branch of execute and the portable scan headers
-    agents/plugins/component_inventory/src/component_fs_win.cpp
+    agents/plugins/components/src/components_plugin.cpp # the Windows branch of execute and the portable scan headers
+    agents/plugins/components/src/component_fs_win.cpp
     agents/plugins/process_introspect/src/process_introspect_plugin.cpp # the Windows descriptor and dispatch; checks the portable parsers and seam headers
     agents/plugins/process_introspect/src/process_introspect_windows.cpp
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
+    agents/core/src/process_detail_read.cpp # the Windows process listing: snapshot walk and the limited-handle facts
+    agents/core/src/open_descriptor_read.cpp # the bounded read that forwards to the Windows listing, and the portable descriptor model
+    agents/core/src/open_descriptor_read_win.cpp # the Windows handle listing: the snapshot, the process open and the probe job
     agents/plugins/file_search/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
     agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
+    agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report
+    agents/plugins/certificates/src/protocols_reader.cpp # the bounded content read every protocols shell binds
+    agents/core/src/win_cert_store_read.cpp # the Windows system-store reads: the page walk and the find by SHA-1 thumbprint
     agents/plugins/file_search/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
     agents/core/src/confined_fs_win.cpp # the handle-relative primitive the Windows leg stands on (ReparseDirs, open_file_attributes_at, the id class)
+    agents/core/src/file_content_read.cpp # the bounded file content read: the shared Windows leg's attribute-only probe, data open and ranged ReadFile
     agents/core/src/dism_bounded_call.cpp
     agents/core/src/battery_read.cpp # the Windows battery read power_health and the load check share
     agents/core/src/device_load_read.cpp # the Windows branch of the device load reading
@@ -99,6 +106,7 @@ tus=(
      agents/plugins/license_scan/src/licensing_win.cpp agents/plugins/registry/src/registry_plugin.cpp agents/plugins/registry/src/registry_win.cpp agents/plugins/installed_apps/src/installed_apps_plugin.cpp agents/plugins/echo/src/echo_mapdrive_collector.cpp agents/plugins/users/src/users_plugin.cpp
     agents/plugins/ioc/src/ioc_plugin.cpp # DnsCacheTableOwner / once-per-command resolver-cache read (WP12)
     agents/plugins/network_config/src/network_config_plugin.cpp # do_dns_cache's Windows block (WP12)
+    agents/plugins/echo/src/echo_proc_perf.cpp # the Windows process snapshot read and the version resolver
 )
 [ "$#" -gt 0 ] && tus+=("$@")
 
@@ -149,11 +157,9 @@ for tu in "${tus[@]}"; do
         fi
         extra_inc+=(-I "$nlohmann_include")
     fi
-    # file_search compiles the walker of component_inventory into itself (one recorded lateral
-    # include, see agents/plugins/file_search/meson.build), so its portable headers include
-    # component_walk.hpp from that directory; its shell includes agent core's device_load_read.hpp.
+    # file_search's shell includes agent core's device_load_read.hpp (its walker is agents/shared/fs_walk*.hpp).
     case "$tu" in
-        agents/plugins/file_search/*) extra_inc+=(-I agents/plugins/component_inventory/src -I agents/core/src) ;;
+        agents/plugins/file_search/*) extra_inc+=(-I agents/core/src) ;;
     esac
     if grep -lq "libxml/parser.h" "$src_dir"/*.hpp "$src_dir"/*.cpp 2>/dev/null; then
         if [ -z "$libxml2_include" ]; then

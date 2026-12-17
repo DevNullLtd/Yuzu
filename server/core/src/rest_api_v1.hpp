@@ -10,6 +10,8 @@
 #include "api_token_store.hpp"
 #include "agent_registry.hpp" // #6065 PR-Q: DispatchDenial -- AuthorizeDispatchFn's error type (as mcp_server.hpp)
 #include "approval_manager.hpp"
+#include "approval_read_admission.hpp" // ApprovalReadProbeFn (#4654 R8)
+#include "approval_read_tier.hpp" // ApprovalTierFn (#4654)
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // ListReadGate — ADR-0017 list-read gate result type
 #include "authz_model.hpp"
@@ -71,6 +73,9 @@
 // declaration-order inaccuracy and the doc was corrected to cite the
 // explicit shutdown sequence.
 namespace yuzu::server {
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 class ExecutionEventBus;
 // Name-anchored per-device Guardian status route borrows the BaselineStore.
 // Forward-declared (used only as a pointer in register_routes); the .cpp includes
@@ -87,6 +92,7 @@ class SoftwareInventoryStore;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
 class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
+class CollectionSettingsOrphanOwner; // #7274, borrowed (reaps a deleted group's collection settings)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -343,7 +349,6 @@ public:
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
-    using ServiceGroupFn = std::function<void(const std::string& service_value)>;
     using TagPushFn = std::function<void(const std::string& agent_id, const std::string& key)>;
     /// Guardian rule push fan-out (contract step 3 / G12): resolve the scope →
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
@@ -509,7 +514,7 @@ public:
         QuarantineStore* quarantine_store, ResponseStore* response_store,
         InstructionStore* instruction_store, ExecutionTracker* execution_tracker,
         ScheduleEngine* schedule_engine, ApprovalManager* approval_manager, TagStore* tag_store,
-        AuditStore* audit_store, ServiceGroupFn service_group_fn = {}, TagPushFn tag_push_fn = {},
+        AuditStore* audit_store, TagPushFn tag_push_fn = {},
         InventoryStore* inventory_store = nullptr, ProductPackStore* product_pack_store = nullptr,
         SoftwareDeploymentStore* sw_deploy_store = nullptr,
         DeviceTokenStore* device_token_store = nullptr, LicenseStore* license_store = nullptr,
@@ -641,7 +646,12 @@ public:
         // #6065 PR-Q: see AuthorizeDispatchFn's doc comment above. Trailing optional
         // dep; `{}` makes POST and DELETE /api/v1/quarantine FAIL CLOSED (500) -- an unwired
         // chokepoint is misconfiguration, not "no gate".
-        AuthorizeDispatchFn authorize_dispatch_fn = {});
+        AuthorizeDispatchFn authorize_dispatch_fn = {},
+        // #7815: the stream authority seam of GET /api/v1/events (recheck, close audit, clock,
+        // cadence). Trailing optional dep; MUST be wired from server.cpp. Null makes the route
+        // answer 503 at attach: an unwired seam is a misconfiguration, never "no recheck".
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api =
+            nullptr);
 
     /// Sink-based overload — used by tests to register routes against an
     /// in-process TestRouteSink so dispatch happens without httplib::Server's
@@ -667,7 +677,7 @@ public:
         QuarantineStore* quarantine_store, ResponseStore* response_store,
         InstructionStore* instruction_store, ExecutionTracker* execution_tracker,
         ScheduleEngine* schedule_engine, ApprovalManager* approval_manager, TagStore* tag_store,
-        AuditStore* audit_store, ServiceGroupFn service_group_fn = {}, TagPushFn tag_push_fn = {},
+        AuditStore* audit_store, TagPushFn tag_push_fn = {},
         InventoryStore* inventory_store = nullptr, ProductPackStore* product_pack_store = nullptr,
         SoftwareDeploymentStore* sw_deploy_store = nullptr,
         DeviceTokenStore* device_token_store = nullptr, LicenseStore* license_store = nullptr,
@@ -745,7 +755,12 @@ public:
         // #6065 PR-Q: see AuthorizeDispatchFn's doc comment above. Trailing optional
         // dep; `{}` makes POST and DELETE /api/v1/quarantine FAIL CLOSED (500) -- an unwired
         // chokepoint is misconfiguration, not "no gate".
-        AuthorizeDispatchFn authorize_dispatch_fn = {});
+        AuthorizeDispatchFn authorize_dispatch_fn = {},
+        // #7815: the stream authority seam of GET /api/v1/events (recheck, close audit, clock,
+        // cadence). Trailing optional dep; MUST be wired from server.cpp. Null makes the route
+        // answer 503 at attach: an unwired seam is a misconfiguration, never "no recheck".
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api =
+            nullptr);
 
     /// PR 4.3 — engine-principal lifecycle store backing
     /// `/api/v1/engine-principals`, threaded post-construction. (During the
@@ -765,6 +780,14 @@ public:
         access_review_grant_owner_ = owner;
     }
 
+    /// #7274 - the cross-store owner that reaps a deleted management group's collection settings
+    /// and history. The group-delete route calls its post-delete pass AFTER the audit rows, only
+    /// for a delete confirmed committed. Borrowed; MUST outlive this object and be set BEFORE
+    /// `register_routes()`. Unset (nullptr) = no reap on this surface; the next restart reaps.
+    void set_collection_settings_orphan_owner(CollectionSettingsOrphanOwner* owner) {
+        collection_settings_orphan_owner_ = owner;
+    }
+
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`.
@@ -782,6 +805,21 @@ public:
     /// `register_routes()`. Unset resolves to present-empty at the use site.
     void set_forensics_visibility_fn(ForensicsVisibilityFn fn) {
         forensics_visibility_fn_ = std::move(fn);
+    }
+
+    /// #4654 - the request-level `Approval:Approve` answer behind the approval READ TIER of
+    /// GET /api/v1/approvals and GET /api/v1/approvals/{id} (`approval_read_tier.hpp`). MUST be
+    /// called BEFORE `register_routes()` (captured by value). Unset is NOT permissive and NOT
+    /// restrictive: both routes answer 503, never a silently full or reduced row.
+    void set_approval_tier_fn(ApprovalTierFn fn) { approval_tier_fn_ = std::move(fn); }
+
+    /// #4654 R8/R8a - the non-auditing `Approval:Read` answer behind OWNER ADMISSION on the two
+    /// approval reads, the pending count and the single-ticket route
+    /// (`approval_read_admission.hpp`). MUST be called BEFORE `register_routes()` (captured by
+    /// value). Unset turns owner admission OFF for these routes: they behave as they did before it
+    /// existed, and it never admits anyone.
+    void set_approval_read_probe_fn(ApprovalReadProbeFn fn) {
+        approval_read_probe_fn_ = std::move(fn);
     }
 
     /// #4981 PR-2 — see `ScopeEvaluateFn`'s doc comment above. MUST be called
@@ -928,7 +966,8 @@ public:
 
     /// True while the server is draining or stopping (`ServerImpl::draining_` or
     /// `stop_requested_`, the same predicate MCP's `set_draining_fn` reads). The per-device live
-    /// read and the quarantine release-confirm wait refuse a NEW wait while it holds: a live read
+    /// read, the quarantine release-confirm wait and the two DEX reads (perf-live, procperf-live)
+    /// refuse a NEW wait while it holds: a live read
     /// holds an HTTP worker for up to the poll budget, and the shutdown drain waits only for the
     /// reads it counted. Unset (tests, a deployment with no drain) = never draining. MUST be
     /// called BEFORE `register_routes()` (captured by value).
@@ -949,9 +988,12 @@ private:
     std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
     const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
+    CollectionSettingsOrphanOwner* collection_settings_orphan_owner_{nullptr}; // #7274, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
+    ApprovalTierFn approval_tier_fn_;                       // #4654 - see set_approval_tier_fn
+    ApprovalReadProbeFn approval_read_probe_fn_;            // #4654 R8 - see set_approval_read_probe_fn
     PasswordChangeDeps password_deps_;
     std::vector<std::string> csrf_trusted_origins_;
     ScopeEvaluateFn scope_evaluate_fn_;

@@ -41,10 +41,11 @@ Wired into tests/meson.build (suite: docs), mirroring test_changelog_order.py.
 
 import pathlib
 import re
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 
 CLAUDE_MD_CHAR_CAP = 48_000
 
@@ -116,11 +117,9 @@ _BASENAMES: set[str] = set()
 def _tracked_basenames() -> set[str]:
     """Basenames of every tracked file, for resolving bare-filename citations."""
     if not _BASENAMES:
-        out = subprocess.run(
-            ["git", "-C", str(ROOT), "ls-files"],
-            capture_output=True, text=True, check=True,
-        ).stdout
-        _BASENAMES.update(pathlib.PurePosixPath(p).name for p in out.splitlines())
+        # Names only, never read from the work tree, so a skip-worktree entry counts like any other.
+        _BASENAMES.update(pathlib.PurePosixPath(p).name
+                          for p in bounded_git.ls_files(ROOT, reads=lambda _rel: False))
     return _BASENAMES
 
 

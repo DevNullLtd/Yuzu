@@ -11,9 +11,13 @@
 /// null-vs-value contract for the new fields, and the POST .../sync route matrix.
 
 #include "hardware_routes.hpp"
+#include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
+#include "execution_tracker.hpp"      // the REAL dispatch-record store (end-to-end owner tests)
 #include "hardware_section_integrity.hpp"
+#include "live_outcome.hpp"
 #include "offline_endpoint_types.hpp"
 #include "pg/pg_pool.hpp"
+#include "poll_record_degrade_metric.hpp" // the real degrade callback, so the counter is asserted
 #include "response_store.hpp"
 #include "test_fake_ci_keyset_store.hpp"
 #include "test_forensics_tier_fixture.hpp"
@@ -30,6 +34,7 @@
 #include <cstdio>
 #include <expected>
 #include <functional>
+#include <map>
 #include <algorithm>
 #include <optional>
 #include <set>
@@ -102,6 +107,9 @@ struct HwHarness {
     bool ci_watermark_unwired = false;
 
     HardwareCiDetail ci_detail; // configurable per test; default = degraded (the struct's own default)
+    /// When set, a `CiRead::WithSections` call returns this instead of `ci_detail`: the two reads of
+    /// one request can then differ, as they can in production (the second read is a later snapshot).
+    std::optional<HardwareCiDetail> ci_detail_with_sections;
     std::vector<CiRead> ci_reads; // the `CiRead` argument of every ci_detail_fn call, in order
     yuzu::MetricsRegistry metrics; // the integrity counter the fake ci_detail_fn below feeds
 
@@ -138,6 +146,49 @@ struct HwHarness {
     // #4990: the caller's Forensics visibility for the Actions-lens result poll (admin by default).
     yuzu::server::test::ForensicsCaller forensics;
 
+    // -- The server's dispatch records the Actions-lens result poll binds to (#9163). --
+    /// The polling session: `session_user` is its username (the record owner a dispatch by this
+    /// operator stores), `service_scoped` makes it a service-scoped token (which owns nothing).
+    std::string session_user = "alice";
+    bool service_scoped = false;
+    /// command id -> the record the server wrote when `/api/command` dispatched it.
+    std::unordered_map<std::string, CommandRecord> records;
+    /// Command ids whose record lookup reports this degrade reason (and returns no record).
+    std::unordered_map<std::string, std::string> record_degrade;
+    std::vector<std::string> record_lookup_log; ///< every id handed to the record lookup, in order
+    int response_reads = 0;                     ///< every stored-row read (the responses seam)
+    /// When set, the record lookup is this function instead of the `records` map (the end-to-end
+    /// tests hand it the REAL `ExecutionTracker::lookup_command_record`, as server.cpp does).
+    CommandRecordLookupFn record_lookup_override;
+    /// Record that `owner` dispatched `command_id` (`<plugin>-<hex>`): the plugin is the prefix, the
+    /// action is operator-chosen so any value serves. Defaults to the polling session's operator.
+    void dispatched(const std::string& command_id, const std::string& owner = "alice") {
+        records[command_id] = CommandRecord{.plugin = command_id.substr(0, command_id.rfind('-')),
+                                            .execution_id = "",
+                                            .action = "list",
+                                            .owner_key = owner};
+    }
+    /// Sum of the degraded-record counter over every `surface`/`reason` series.
+    double poll_degrades() {
+        double n = 0;
+        for (const auto surface : live::kPollRecordDegradeSurfaces)
+            for (const auto reason : live::kRecordLookupDegradeReasons)
+                n += metrics
+                         .counter(live::kPollRecordLookupDegradedMetric,
+                                  {{"surface", std::string(surface)},
+                                   {"reason", std::string(reason)}})
+                         .value();
+        return n;
+    }
+    double poll_degrades(const char* surface, const char* reason) {
+        return metrics
+            .counter(live::kPollRecordLookupDegradedMetric,
+                     {{"surface", surface}, {"reason", reason}})
+            .value();
+    }
+    /// Which of the three poll-binding seams is left unwired (decided at construction).
+    enum class Unwire { None, RecordFn, OwnerClosure };
+
     // When non-empty, `audit_should_fail` fails ONLY this audit action (the row is still recorded).
     std::string audit_fail_only;
 
@@ -164,14 +215,19 @@ struct HwHarness {
                        bool quarantine_list_wired_ctor = false,
                        bool containment_ui_ctor = kContainmentUi,
                        ResponseStore* response_store = nullptr, bool unwire_ci_page_ctor = false,
-                       bool unwire_ci_gate_ctor = false, bool unwire_ci_watermark_ctor = false) {
+                       bool unwire_ci_gate_ctor = false, bool unwire_ci_watermark_ctor = false,
+                       Unwire unwire_poll_bind = Unwire::None) {
         ci_page_unwired = unwire_ci_page_ctor;
         ci_watermark_unwired = unwire_ci_watermark_ctor;
         quarantine_list_wired = quarantine_list_wired_ctor;
         unwire_sync_dispatch = unwire_sync_dispatch_ctor;
         unwire_agent_version_fn = unwire_agent_version_fn_ctor;
-        auto auth = [](const httplib::Request&, httplib::Response&) {
-            return std::optional<auth::Session>(auth::Session{});
+        auto auth = [this](const httplib::Request&, httplib::Response&) {
+            auth::Session sess;
+            sess.username = session_user;
+            if (service_scoped)
+                sess.token_scope_service = "svc";
+            return std::optional<auth::Session>(sess);
         };
         auto scoped_perm = [this](const httplib::Request&, httplib::Response& res,
                                   const std::string& type, const std::string& op,
@@ -217,7 +273,11 @@ struct HwHarness {
         };
         HardwareRoutes::CiDetailFn ci_fn = [this](const std::string& id, CiRead ci_read) {
             ci_reads.push_back(ci_read);
-            HardwareCiDetail detail = ci_detail;
+            HardwareCiDetail detail =
+                ci_read == CiRead::WithSections && ci_detail_with_sections ? *ci_detail_with_sections : ci_detail;
+            // Production leaves the sections NOT READ for a record-only call.
+            if (ci_read == CiRead::RecordOnly)
+                detail.ci_sections.reset();
             // Mirrors the hw_ci_detail_fn closure in server.cpp (the real one is pinned lexically
             // by test_hw_ci_detail_wiring_lexical.cpp): count after the sections read, for
             // WithSections only, and only for a READ list.
@@ -303,9 +363,10 @@ struct HwHarness {
             static const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
             return registry.knows_plugin(plugin);
         };
-        deps.responses_fn = [response_store](const std::string& command_id,
+        deps.responses_fn = [this, response_store](const std::string& command_id,
                                              const ResponseTierFilter& tier,
                                              const std::string& agent_id) {
+            ++response_reads;
             std::vector<DexAgentResponse> out;
             if (!response_store)
                 return out;
@@ -316,6 +377,29 @@ struct HwHarness {
                 out.push_back({r.agent_id, r.status, r.output, r.error_detail, r.plugin});
             return out;
         };
+        // The three poll-binding seams, wired as server.cpp wires them: the record lookup, ONE
+        // owner-admits closure built from the real owner key (empty for a service-scoped session or
+        // an empty username), and the real degrade counter.
+        if (unwire_poll_bind != Unwire::RecordFn)
+            deps.command_record_fn = [this](const std::string& id,
+                                            std::string* degrade) -> std::optional<CommandRecord> {
+                record_lookup_log.push_back(id);
+                if (record_lookup_override)
+                    return record_lookup_override(id, degrade);
+                if (const auto d = record_degrade.find(id); d != record_degrade.end()) {
+                    if (degrade)
+                        *degrade = d->second;
+                    return std::nullopt;
+                }
+                if (const auto it = records.find(id); it != records.end())
+                    return it->second;
+                return std::nullopt;
+            };
+        if (unwire_poll_bind != Unwire::OwnerClosure)
+            deps.record_owner_admits_fn = [](const auth::Session& s, const CommandRecord& r) {
+                return execution_owner_key(s).owns(r);
+            };
+        deps.poll_record_degrade_fn = live::make_poll_record_degrade_fn(&metrics);
         deps.actions_fn = [this](const std::string&) -> std::optional<std::vector<HwPluginActions>> {
             return actions_plugins;
         };
@@ -1552,6 +1636,8 @@ TEST_CASE("result poll: a Forensics-plugin reply is rendered only for a caller w
     put_hw_response(rs, "hardware-bbbb2222", "agent-1", "hardware", "TOKEN-HW-ORDINARY");
 
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("browser_inventory-aaaa1111"); // the server's records for the two ids polled
+    h.dispatched("hardware-bbbb2222");
 
     SECTION("a caller without Forensics:Read gets a permission notice, never the output") {
         h.forensics.viewer();
@@ -1605,7 +1691,7 @@ TEST_CASE("result poll: a caller who lacks the Forensics read proof gets a permi
         CHECK(contains(res->body, "data-forensics-read-required"));
         CHECK(contains(res->body, "Forensics:Read"));
         // The poll ends here: not pending (no further hx-get), and never the timeout text.
-        CHECK_FALSE(contains(res->body, "Timed out"));
+        CHECK_FALSE(contains(res->body, "No result is shown for this command"));
         CHECK_FALSE(contains(res->body, "Waiting"));
         CHECK_FALSE(contains(res->body, "hx-get"));
     }
@@ -1617,7 +1703,7 @@ TEST_CASE("result poll: a caller who lacks the Forensics read proof gets a permi
     CHECK_FALSE(contains(ordinary->body, "data-forensics-read-required"));
     auto timeout = h.sink.Get(poll_url("agent-1", "hardware-abc123", "hardware") + "&n=40");
     REQUIRE(timeout);
-    CHECK(contains(timeout->body, "Timed out"));
+    CHECK(contains(timeout->body, "No result is shown for this command"));
 
     // A holder is polled normally (pending until a reply lands); a subset (unsupported, fails
     // closed) is refused for every device, its own included.
@@ -1642,7 +1728,8 @@ TEST_CASE("result poll: a grant withdrawn between two polls of the same command 
           "[hardware][route][security][forensics]") {
     // The route re-resolves the caller's Forensics visibility on EVERY poll, so a holder who is
     // still waiting (pending, polling on) and then loses the grant gets the notice on the very next
-    // poll, including at the attempt count where an ordinary poll would turn into "Timed out".
+    // poll, including at the attempt count where an ordinary poll would turn into the timeout
+    // note ("No result is shown for this command").
     HwHarness h;
     const auto url = poll_url("agent-1", "browser_inventory-aaaa1111", "browser_inventory");
 
@@ -1658,7 +1745,7 @@ TEST_CASE("result poll: a grant withdrawn between two polls of the same command 
         auto after = h.sink.Get(url + attempt);
         REQUIRE(after);
         CHECK(contains(after->body, "data-forensics-read-required"));
-        CHECK_FALSE(contains(after->body, "Timed out"));
+        CHECK_FALSE(contains(after->body, "No result is shown for this command"));
         CHECK_FALSE(contains(after->body, "hx-get")); // the poll ends: nothing re-arms it
     }
 }
@@ -1675,6 +1762,8 @@ TEST_CASE("result poll: an Unknown Forensics decision ends a Forensics poll with
                     "TOKEN-HW-FORENSICS");
     put_hw_response(rs, "hardware-bbbb2222", "agent-1", "hardware", "TOKEN-HW-ORDINARY");
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("browser_inventory-aaaa1111");
+    h.dispatched("hardware-bbbb2222");
     h.forensics.unknown();
 
     for (const char* attempt : {"", "&n=40"}) {
@@ -1689,7 +1778,7 @@ TEST_CASE("result poll: an Unknown Forensics decision ends a Forensics poll with
         CHECK(contains(res->body, "execution results"));
         CHECK_FALSE(contains(res->body, "Try again"));
         CHECK_FALSE(contains(res->body, "try again"));
-        CHECK_FALSE(contains(res->body, "Timed out"));
+        CHECK_FALSE(contains(res->body, "No result is shown for this command"));
         CHECK_FALSE(contains(res->body, "Waiting"));
         CHECK_FALSE(contains(res->body, "hx-get"));
         CHECK_FALSE(contains(res->body, "TOKEN-HW-"));
@@ -1719,6 +1808,9 @@ TEST_CASE("result poll: the Forensics resolver runs once per poll of a Forensics
     // is not its command id's plugin; the filter still excludes it for a caller without the tier.
     put_hw_response(rs, "hardware-cccc3333", "agent-1", "browser_inventory", "TOKEN-HW-MISFILED");
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("hardware-bbbb2222");
+    h.dispatched("hardware-cccc3333"); // bound, so the misfiled row below is excluded by the tier filter
+    h.dispatched("browser_inventory-aaaa1111");
     h.forensics.viewer();
 
     for (int i = 0; i < 5; ++i) {
@@ -1785,6 +1877,9 @@ TEST_CASE("result poll: response.forensics.read is recorded only when a Forensic
     rs.store(failed);
 
     HwHarness h(false, false, false, kContainmentUi, &rs);
+    for (const char* id : {"browser_inventory-aaaa1111", "browser_inventory-ffff6666",
+                           "browser_inventory-9999aaaa", "hardware-bbbb2222"})
+        h.dispatched(id);
     const auto forensics_url = poll_url("agent-1", "browser_inventory-aaaa1111", "browser_inventory");
 
     SECTION("a caller served nothing (no Forensics:Read) leaves no verb row") {
@@ -1862,6 +1957,292 @@ TEST_CASE("result poll: response.forensics.read is recorded only when a Forensic
         CHECK(contains(ord->body, "TOKEN-HW-ORDINARY"));
         CHECK(ord->get_header_value("Sec-Audit-Failed").empty());
     }
+}
+
+// ───────────────── Actions-lens result poll: owner binding (#9163) ──────────────────────────────
+//
+// The poll reads stored rows only when the server's dispatch record for the command id names the
+// plugin the id derives AND is owned by the polling session. Any other answer renders what a
+// command with no rows yet renders. Hardware actions are dispatched by /api/command, so the record
+// owner is the operator who pressed Run; HardwareRoutes has no run arm of its own.
+
+namespace {
+// What a poll for a command with NO rows yet renders: the reference an unbound poll must equal, at
+// the same attempt (the pending card, or the timeout from the 40th attempt on).
+std::string unbound_reference(const std::string& url) {
+    HwHarness none; // no record for any id
+    auto r = none.sink.Get(url);
+    REQUIRE(r);
+    return r->body;
+}
+constexpr const char* kHwOwnerToken = "TOKEN-HW-OWNER-BIND";
+} // namespace
+
+TEST_CASE("hardware owner bind: the owning operator still renders a non-echo plugin's reply",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    put_hw_response(rs, "hardware-aaaa1111", "agent-1", "hardware", kHwOwnerToken);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("hardware-aaaa1111"); // alice dispatched it, alice polls
+    auto r = h.sink.Get(poll_url("agent-1", "hardware-aaaa1111", "hardware"));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(contains(r->body, kHwOwnerToken));
+    CHECK(h.response_reads == 1);
+    CHECK(h.poll_degrades() == 0);
+    CHECK(h.record_lookup_log == std::vector<std::string>{"hardware-aaaa1111"});
+}
+
+TEST_CASE("hardware owner bind: another operator's command id renders pending and reads no stored row",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    put_hw_response(rs, "hardware-aaaa1111", "agent-1", "hardware", kHwOwnerToken);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.dispatched("hardware-aaaa1111", "bob"); // bob dispatched it; alice polls
+    for (const char* attempt : {"", "&n=39", "&n=40"}) {
+        INFO(attempt);
+        const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware") + attempt;
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK_FALSE(contains(r->body, kHwOwnerToken));
+        CHECK(r->body == unbound_reference(url)); // no new text: the card a command with no rows gets
+    }
+    CHECK(h.response_reads == 0);
+    CHECK(h.poll_degrades() == 0); // a refusal is never counted
+    // Control: bob, the operator who dispatched it, does read it.
+    h.session_user = "bob";
+    auto bob = h.sink.Get(poll_url("agent-1", "hardware-aaaa1111", "hardware"));
+    REQUIRE(bob);
+    CHECK(contains(bob->body, kHwOwnerToken));
+    CHECK(h.response_reads == 1);
+}
+
+TEST_CASE("hardware owner bind: a record whose plugin is not the id-derived plugin binds nothing",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    put_hw_response(rs, "hardware-aaaa1111", "agent-1", "hardware", kHwOwnerToken);
+    put_hw_response(rs, "echo-bbbb2222", "agent-1", "echo", kHwOwnerToken);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    // The any-plugin-by-id read: alice dispatched some OTHER plugin's command under this id, or
+    // holds an id minted for a different plugin and presents it under this one's name.
+    h.dispatched("hardware-aaaa1111");
+    h.records["hardware-aaaa1111"].plugin = "echo";
+    h.dispatched("echo-bbbb2222");
+    h.records["echo-bbbb2222"].plugin = "hardware";
+    for (const auto& [id, plugin] : {std::pair<std::string, std::string>{"hardware-aaaa1111", "hardware"},
+                                     {"echo-bbbb2222", "echo"}}) {
+        INFO(id);
+        const auto url = poll_url("agent-1", id, plugin);
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK_FALSE(contains(r->body, kHwOwnerToken));
+        CHECK(r->body == unbound_reference(url));
+    }
+    CHECK(h.response_reads == 0);
+    CHECK(h.poll_degrades() == 0);
+}
+
+TEST_CASE("hardware owner bind: an empty-owner (legacy) record, a miss and a service-scoped session "
+          "all render pending and count nothing",
+          "[hardware][route][owner_bind]") {
+    const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware");
+    SECTION("a record naming no owner owns nothing") {
+        HwHarness h;
+        h.dispatched("hardware-aaaa1111", "");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a record miss") {
+        HwHarness h;
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a service-scoped session shares its minter's username but owns nothing") {
+        HwHarness h;
+        h.dispatched("hardware-aaaa1111"); // owned by alice, the token's minter
+        h.service_scoped = true;
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("an empty username owns nothing, even against an empty-owner record") {
+        HwHarness h;
+        h.session_user.clear();
+        h.dispatched("hardware-aaaa1111", "");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+    }
+}
+
+TEST_CASE("hardware owner bind: a degraded record read renders pending and is counted once, on hardware_ci",
+          "[hardware][route][owner_bind]") {
+    HwHarness h;
+    h.dispatched("hardware-aaaa1111");
+    h.record_degrade["hardware-aaaa1111"] = "query_failed";
+    const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware");
+    auto r = h.sink.Get(url);
+    REQUIRE(r);
+    CHECK(r->body == unbound_reference(url));
+    CHECK(h.poll_degrades("hardware_ci", "query_failed") == 1);
+    CHECK(h.poll_degrades() == 1);
+    CHECK(h.response_reads == 0);
+    // A reason outside the closed set lands on `other`, never as a label value.
+    h.record_degrade["hardware-aaaa1111"] = "totally new reason text";
+    (void)h.sink.Get(url);
+    CHECK(h.poll_degrades("hardware_ci", "other") == 1);
+    CHECK(h.poll_degrades() == 2);
+}
+
+TEST_CASE("hardware owner bind: an unwired record lookup or owner closure fails closed",
+          "[hardware][route][owner_bind]") {
+    const auto url = poll_url("agent-1", "hardware-aaaa1111", "hardware");
+    for (const auto which : {HwHarness::Unwire::RecordFn, HwHarness::Unwire::OwnerClosure}) {
+        HwHarness h(false, false, false, kContainmentUi, nullptr, false, false, false, which);
+        h.dispatched("hardware-aaaa1111");
+        auto r = h.sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->body == unbound_reference(url));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+        // Fail-closed is decided before the lookup: an unwired closure never reaches the record.
+        CHECK(h.record_lookup_log.empty());
+    }
+}
+
+TEST_CASE("hardware owner bind: a malformed command id does no record lookup",
+          "[hardware][route][owner_bind]") {
+    HwHarness h;
+    for (const char* bad : {"hardware-ab%00cd", "hardware-ab%20cd", "hardware-ab%C3%28cd", "hardware-ab.cd"}) {
+        INFO(bad);
+        auto r = h.sink.Get(poll_url("agent-1", bad, "hardware"));
+        REQUIRE(r);
+        CHECK(r->status == 200); // the derived plugin is valid, so it is a pending card, not a 400
+        CHECK(h.record_lookup_log.empty());
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0); // a malformed id never manufactures a degraded signal
+    }
+}
+
+// End to end through the REAL stores: the record is written by the real `ExecutionTracker` with the
+// owner string the production stamp site computes (`record_owner_of(execution_owner_key(session))`),
+// the poll reads it back through the real `lookup_command_record` (the closure server.cpp wires),
+// and the owner closure is the one server.cpp builds. WHAT THIS DOES NOT PROVE: that
+// `ServerImpl::derive_dispatch_caller` stamps that string and `build_classified_command` passes it
+// to the record call; that stays pinned lexically (tests/test_record_owner_read_site_lexical.py and
+// tests/test_poll_owner_binding_wiring_lexical.py).
+namespace {
+yuzu::test::PgTestTemplate hw_owner_e2e_tpl{"hw_owner_e2e", [](const std::string& dsn) {
+    yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+    ResponseStore store{pool};
+    ExecutionTracker tracker{pool};
+    if (!store.is_open() || !tracker.is_open())
+        throw std::runtime_error("hardware owner e2e template: a store failed to migrate");
+}};
+
+/// A body with the command id masked, so the polls of two DIFFERENT ids can be compared byte for byte.
+std::string mask_id(std::string body, const std::string& id) {
+    for (std::size_t at = body.find(id); at != std::string::npos; at = body.find(id, at))
+        body.replace(at, id.size(), "<ID>");
+    return body;
+}
+} // namespace
+
+TEST_CASE("hardware owner bind end to end: alice's recorded command renders for alice only, and "
+          "another operator's poll cannot tell it from a command that does not exist",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_owner_e2e_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    ExecutionTracker tracker{pool};
+    REQUIRE(rs.is_open());
+    REQUIRE(tracker.is_open());
+    const std::string populated = "hardware-aaaa1111";
+    const std::string missing = "hardware-ffff9999"; // no record, no row
+    put_hw_response(rs, populated, "agent-1", "hardware", kHwOwnerToken);
+
+    auth::Session alice_session;
+    alice_session.username = "alice";
+    REQUIRE(tracker.record_command_dispatch(populated, "hardware", "list", "", std::nullopt,
+                                            record_owner_of(execution_owner_key(alice_session))));
+
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.record_lookup_override = [&tracker](const std::string& id, std::string* degrade) {
+        return tracker.lookup_command_record(id, degrade);
+    };
+
+    SECTION("alice, the dispatching operator, renders the stored reply") {
+        auto r = h.sink.Get(poll_url("agent-1", populated, "hardware"));
+        REQUIRE(r);
+        CHECK(contains(r->body, kHwOwnerToken));
+        CHECK(h.response_reads == 1);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("bob renders the pending card, reads no stored row, and the card equals a missing id's") {
+        h.session_user = "bob";
+        for (const char* attempt : {"", "&n=39", "&n=40"}) {
+            INFO(attempt);
+            auto real = h.sink.Get(poll_url("agent-1", populated, "hardware") + attempt);
+            auto none = h.sink.Get(poll_url("agent-1", missing, "hardware") + attempt);
+            REQUIRE(real);
+            REQUIRE(none);
+            CHECK_FALSE(contains(real->body, kHwOwnerToken));
+            CHECK(real->status == none->status);
+            CHECK(mask_id(real->body, populated) == mask_id(none->body, missing));
+        }
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+    SECTION("a service-scoped session minted by alice owns nothing") {
+        h.service_scoped = true; // username stays alice, the minting account
+        auto r = h.sink.Get(poll_url("agent-1", populated, "hardware"));
+        REQUIRE(r);
+        CHECK_FALSE(contains(r->body, kHwOwnerToken));
+        CHECK(h.response_reads == 0);
+        CHECK(h.poll_degrades() == 0);
+    }
+}
+
+TEST_CASE("hardware owner bind: the __sync__- poll is not bound to a record",
+          "[pg][hardware][route][owner_bind]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, hw_responsestore_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    REQUIRE(rs.is_open());
+    StoredResponse ok;
+    ok.instruction_id = "__sync__-eeee5555";
+    ok.agent_id = "agent-1";
+    ok.status = 2;
+    ok.plugin = "hardware";
+    ok.output = "TOKEN-SYNC-UNBOUND";
+    rs.store(ok);
+    HwHarness h(false, false, false, kContainmentUi, &rs);
+    h.forensics.admin();
+    // A fixed system command: no dispatch record, and none is looked up (design ruling 5).
+    auto res = h.sink.Get("/fragments/hardware/ci?id=agent-1&lens=overview&await_since=1&lens_only=1"
+                          "&command_id=__sync__-eeee5555");
+    REQUIRE(res);
+    CHECK(contains(res->body, "TOKEN-SYNC-UNBOUND"));
+    CHECK(h.record_lookup_log.empty());
 }
 
 TEST_CASE("sync await poll: a Forensics-plugin reply stored under a sync command id is never "
@@ -2069,11 +2450,11 @@ TEST_CASE("route: GET /api/v1/hardware/{id} — scope 404 precedes the sections 
     CHECK(h.audits.empty());
 }
 
-// Only the REST record route asks for the sections: the dashboard fragment, its sync-now poll and
-// the actions lens never render them and must not pay for the extra read. A counting fake records
-// the `CiRead` argument of every call. Kills: passing WithSections from a dashboard call site, or
-// RecordOnly from the REST route.
-TEST_CASE("route: only the REST record asks for sections - the dashboard and actions lens do not",
+// The REST record route and the dashboard's overview lens ask for the sections; every other lens,
+// a sync-now poll tick and the actions lens never render them and must not pay for the extra read.
+// A counting fake records the `CiRead` argument of every call. Kills: passing WithSections from a
+// non-overview call site, or RecordOnly from the REST route or the overview lens.
+TEST_CASE("route: the REST record and the overview lens ask for sections - other lenses and poll ticks do not",
           "[hardware][route][rest][sections]") {
     HwHarness h;
     h.ci_detail = v2_record_detail();
@@ -2081,22 +2462,300 @@ TEST_CASE("route: only the REST record asks for sections - the dashboard and act
 
     REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
     REQUIRE(h.ci_reads.size() == 1);
-    CHECK(h.ci_reads.back() == CiRead::RecordOnly);
+    CHECK(h.ci_reads.back() == CiRead::WithSections);
 
-    // the 1-2 s sync-now poll is the same fragment route
-    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000"));
+    // no lens parameter is the overview lens
+    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x"));
     REQUIRE(h.ci_reads.size() == 2);
+    CHECK(h.ci_reads.back() == CiRead::WithSections);
+
+    // the 1-2 s sync-now poll is the same fragment route; a record that is not newer is one
+    // record-only read and renders no sections
+    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000"));
+    REQUIRE(h.ci_reads.size() == 3);
     CHECK(h.ci_reads.back() == CiRead::RecordOnly);
 
     auto actions = h.sink.Get("/fragments/hardware/ci/actions?id=agent-x");
     REQUIRE(actions);
-    REQUIRE(h.ci_reads.size() == 3);
+    REQUIRE(h.ci_reads.size() == 4);
     CHECK(h.ci_reads.back() == CiRead::RecordOnly);
 
     auto rest = h.sink.Get("/api/v1/hardware/agent-x");
     REQUIRE(rest);
-    REQUIRE(h.ci_reads.size() == 4);
+    REQUIRE(h.ci_reads.size() == 5);
     CHECK(h.ci_reads.back() == CiRead::WithSections);
+}
+
+TEST_CASE("route: software, tags, dex, guardian, live and actions lenses read the record only",
+          "[hardware][route][sections]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    std::size_t n = 0;
+    for (const char* lens : {"software", "tags", "dex", "guardian", "live", "actions"}) {
+        REQUIRE(h.sink.Get(std::string("/fragments/hardware/ci?id=agent-x&lens=") + lens));
+        REQUIRE(h.ci_reads.size() == ++n);
+        INFO(lens);
+        CHECK(h.ci_reads.back() == CiRead::RecordOnly);
+    }
+}
+
+TEST_CASE("route: a sync-now poll tick reads the sections once, only when the record is newer",
+          "[hardware][route][sections]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    (**h.ci_detail.ci).last_seen = 2000;
+    const std::string poll = "/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=";
+
+    auto stale = h.sink.Get(poll + "5000"); // the record (2000) is not newer than 5000
+    REQUIRE(stale);
+    REQUIRE(h.ci_reads.size() == 1);
+    CHECK(h.ci_reads.back() == CiRead::RecordOnly);
+    CHECK_FALSE(contains(stale->body, "data-hw-section"));
+
+    auto fresh = h.sink.Get(poll + "1000"); // the record (2000) is newer than 1000
+    REQUIRE(fresh);
+    REQUIRE(h.ci_reads.size() == 3);
+    CHECK(h.ci_reads[1] == CiRead::RecordOnly);
+    CHECK(h.ci_reads[2] == CiRead::WithSections);
+    CHECK(contains(fresh->body, "data-hw-section=\"cpu\""));
+}
+
+using SectionsRead = std::expected<std::vector<DeviceCiSection>, CiReadError>;
+
+// A failed read of the stored sections is a failed audit row on every surface that reads them: REST
+// and MCP withhold the record, the overview lens renders it with the banner. The record read
+// itself succeeded, so the state still says found.
+TEST_CASE("route: a failed sections read on the overview lens audits failure and shows the banner",
+          "[hardware][route][sections][audit]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(page->status == 200);
+    CHECK(contains(page->body, "Stored sections could not be read"));
+    CHECK_FALSE(contains(page->body, "data-hw-section"));
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0] == "inventory.device.ci|failure");
+    CHECK(h.audit_details[0] == "hardware CI lens=overview state=found sections=unreadable");
+    // The healthy read is a success row with no token.
+    HwHarness ok;
+    ok.ci_detail = v2_record_detail();
+    REQUIRE(ok.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
+    REQUIRE(ok.audits.size() == 1);
+    CHECK(ok.audits[0] == "inventory.device.ci|success");
+    CHECK(ok.audit_details[0] == "hardware CI lens=overview state=found");
+}
+
+// A sync-now tick whose record proves newer renders the page, so its audit row and affordances are
+// taken from the read that carries the sections. Kills: the row written from the record-only read
+// before the sections read happens.
+TEST_CASE("route: a newer sync-now tick audits the read it renders, including a failed sections read",
+          "[hardware][route][sections][audit]") {
+    const std::string poll = "/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000&n=3";
+    {
+        HwHarness h; // the record read succeeds, the sections read fails
+        h.ci_detail = v2_record_detail();
+        (**h.ci_detail.ci).last_seen = 2000;
+        h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.ci_reads.size() == 2);
+        CHECK(h.ci_reads[0] == CiRead::RecordOnly);
+        CHECK(h.ci_reads[1] == CiRead::WithSections);
+        CHECK(contains(page->body, "Stored sections could not be read"));
+        CHECK_FALSE(contains(page->body, "await_since")); // the poll ends: this is the rendered page
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|failure");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found sections=unreadable await=3");
+    }
+    {
+        HwHarness h; // the record-only read is degraded, the sections read is healthy: the row follows it
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.identity_degraded = true;
+        (**h.ci_detail.ci).last_seen = 2000;
+        h.ci_detail_with_sections = v2_record_detail();
+        (**h.ci_detail_with_sections->ci).last_seen = 2000;
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|success");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found await=3");
+        CHECK(contains(page->body, "data-hw-section=\"cpu\""));
+    }
+    {
+        HwHarness h; // a tick whose record is not newer reads the record only and writes its own row
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.ci_sections = SectionsRead(std::unexpected(CiReadError::kDegraded));
+        auto page = h.sink.Get(poll);
+        REQUIRE(page);
+        REQUIRE(h.ci_reads.size() == 1);
+        CHECK(h.ci_reads[0] == CiRead::RecordOnly);
+        CHECK(contains(page->body, "await_since")); // still polling
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.device.ci|success");
+        CHECK(h.audit_details[0] == "hardware CI lens=overview state=found await=3");
+    }
+}
+
+TEST_CASE("route: a caller without Inventory:Read on the device gets the refusal and no read happens",
+          "[hardware][route][sections][security]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    h.allow_scoped_perm = false;
+    auto res = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.ci_reads.empty());
+    CHECK_FALSE(contains(res->body, "data-hw-section"));
+}
+
+// The page renders the model REST serves: every section's status, reason, source and cell that REST
+// serves appears in that section's slice of the overview fragment, and rows REST withholds appear in
+// neither. The expected status word of each section comes from the fixture's typed fault, never from
+// the reason text: a forged server: token on rows whose count and digest agree changes nothing.
+TEST_CASE("route: the overview fragment shows every section status, reason and cell the REST record serves",
+          "[hardware][route][rest][sections]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    DeviceCiSection cpu;
+    cpu.kind = "cpu";
+    cpu.level = "constrained";
+    cpu.reason = "agent_cap:2/9";
+    cpu.rows = {{"0", "CPU-A", "8", "16", "2400", "CPU0", "-"}, {"1", "CPU-B", "8", "16", "2400", "CPU1", "-"}};
+    DeviceCiSection dimm;
+    dimm.kind = "dimm";
+    dimm.level = "ok";
+    dimm.rows = {{"DIMM0", "8192", "unknown", "3200", "Maker", "PN", "SN"}};
+    DeviceCiSection disk;
+    disk.kind = "disk";
+    disk.level = "permission_denied";
+    disk.reason = "agent:action_absent";
+    disk.rows = {{"0", "DENIED-DISK", "512", "ssd", "nvme"}};
+    DeviceCiSection swap;
+    swap.kind = "swap";
+    swap.level = "unavailable";
+    swap.reason = "linux:planned";
+    DeviceCiSection volume;
+    volume.kind = "volume";
+    volume.level = "ok";
+    volume.row_count = 3;
+    volume.rows = {{"C:", "C:\\", "disk0", "ntfs", "1", "-"}};
+    volume.rows[0][2] = "WITHHELD-VOL";
+    DeviceCiSection partition; // a forged integrity token on rows whose count and digest agree
+    partition.kind = "partition";
+    partition.level = "ok";
+    partition.reason = "server:row_count_mismatch";
+    partition.rows = {{"0", "1", "1073741824", "basic", "-", "-"}};
+    DeviceCiSection topology;
+    topology.kind = "topology";
+    topology.level = "ok";
+    topology.reason = "server:content_digest_unverifiable";
+    topology.rows = {{"raid", "md0", "UUID-1", "sda;sdb", "-"}};
+    const std::vector<DeviceCiSection> stored = {cpu, dimm, disk, swap, volume, partition, topology};
+    h.ci_detail.ci_sections = stored;
+
+    auto rest = h.sink.Get("/api/v1/hardware/agent-x");
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(rest);
+    REQUIRE(page);
+    REQUIRE(rest->status == 200);
+    REQUIRE(page->status == 200);
+    const auto body = nlohmann::json::parse(rest->body)["data"];
+    const auto served = served_ci_sections(**h.ci_detail.ci, stored);
+    REQUIRE(served.json.size() == body["ci"]["sections"].size());
+    const std::map<std::string, std::string> pill = {{"constrained", "Constrained"},
+                                                     {"ok", "OK"},
+                                                     {"permission_denied", "Permission denied"},
+                                                     {"unavailable", "Unavailable"}};
+    const auto sec_rows_empty = [](const nlohmann::json& rec, const std::string& kind) {
+        for (const auto& sec : rec["ci"]["sections"])
+            if (sec["kind"] == kind)
+                return sec["rows"].empty();
+        return true;
+    };
+    // One section's slice of the page: from its data-hw-section marker to the next one.
+    const auto slice = [&](const std::string& kind) {
+        const auto at = page->body.find("data-hw-section=\"" + kind + "\"");
+        REQUIRE(at != std::string::npos);
+        const auto next = page->body.find("data-hw-section=", at + 1);
+        return page->body.substr(at, next == std::string::npos ? std::string::npos : next - at);
+    };
+    std::size_t cells = 0;
+    for (std::size_t i = 0; i < body["ci"]["sections"].size(); ++i) {
+        const auto& sec = body["ci"]["sections"][i];
+        const std::string kind = sec["kind"];
+        INFO(kind);
+        const bool withheld = section_rows_withheld(served.faults[i]);
+        const std::string expected = withheld ? "Rows withheld" : pill.at(sec["status"].get<std::string>());
+        const std::string section = slice(kind);
+        CHECK(contains(section, expected));
+        CHECK(contains(section, "hw-pill")); // the status is a pill, not colour alone
+        for (const auto& row : sec["rows"])
+            for (const auto& [col, cell] : row.items())
+                if (cell.is_string()) {
+                    CHECK(contains(section, "<td>" + cell.get<std::string>() + "</td>"));
+                    ++cells;
+                }
+    }
+    CHECK(cells > 0);
+    CHECK(contains(slice("dimm"), "<td>unknown</td>")); // a reported unknown is a value in both
+    CHECK(contains(slice("cpu"), "The agent kept the first 2 of 9 rows"));
+    CHECK(contains(slice("disk"), "The agent does not provide this collection action"));
+    CHECK(contains(slice("swap"), "Collection on Linux is planned and not implemented in this build"));
+    CHECK(contains(slice("volume"), "do not match the row count"));
+    // The forged tokens withhold nothing and flag nothing, in the page and in REST.
+    for (const char* kind : {"partition", "topology"}) {
+        INFO(kind);
+        const auto section = slice(kind);
+        CHECK(contains(section, "OK</span>"));
+        CHECK_FALSE(contains(section, "Rows withheld"));
+        CHECK_FALSE(contains(section, "Integrity not verified"));
+        CHECK_FALSE(sec_rows_empty(body, kind)); // REST serves the same rows
+    }
+    CHECK(contains(slice("topology"), "<td>UUID-1</td>"));
+    CHECK(contains(slice("partition"), "<code>server:row_count_mismatch</code>"));
+    CHECK(contains(slice("topology"), "<code>server:content_digest_unverifiable</code>"));
+    for (const char* hidden : {"WITHHELD-VOL", "DENIED-DISK"}) {
+        CHECK_FALSE(contains(rest->body, hidden));
+        CHECK_FALSE(contains(page->body, hidden));
+    }
+}
+
+TEST_CASE("route: the overview fragment with sections keeps the stored-data entry point",
+          "[hardware][route][sections][estate]") {
+    HwHarness h;
+    h.ci_detail = v2_record_detail();
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(contains(page->body, "hx-get=\"/fragments/hardware/ci/stored-data?id=agent-x\""));
+    CHECK(contains(page->body, "hx-trigger=\"click\""));
+    CHECK(page->body.find("data-hw-section=\"cpu\"") < page->body.find("id=\"hw-stored-data\""));
+}
+
+TEST_CASE("route: Linux and macOS devices with typed unavailable sections render the worded reasons",
+          "[hardware][route][sections]") {
+    for (const char* os : {"linux", "macos"}) {
+        HwHarness h;
+        h.ci_detail = v2_record_detail();
+        h.ci_detail.identity->os = os;
+        DeviceCiSection swap;
+        swap.kind = "swap";
+        swap.level = "unavailable";
+        swap.reason = std::string(os) + ":planned";
+        DeviceCiSection chassis;
+        chassis.kind = "chassis";
+        chassis.level = "unavailable";
+        chassis.reason = swap.reason;
+        h.ci_detail.ci_sections = std::vector<DeviceCiSection>{chassis, swap};
+        auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+        REQUIRE(page);
+        INFO(os);
+        CHECK(contains(page->body, std::string("Collection on ") + (std::string(os) == "linux" ? "Linux" : "macOS") +
+                                       " is planned and not implemented in this build"));
+        CHECK(contains(page->body, "Unavailable"));
+        CHECK_FALSE(contains(page->body, "No rows reported"));
+    }
 }
 
 // Section rows are agent-supplied bytes. A byte that is not valid UTF-8 must not throw out of the
@@ -2533,7 +3192,8 @@ TEST_CASE("tags lens: controls are data-act, carry no inline handler, and name t
     CHECK(contains(html, "data-act=\"tag-add\""));
     // The hint lists the real categories including the closed environment set.
     CHECK(contains(html, "environment (Dev, UAT or Production, exact case)"));
-    CHECK(contains(html, "management group if it does not exist"));
+    CHECK(contains(html, "Setting it creates no management group."));
+    CHECK_FALSE(contains(html, "management group if it does not exist"));
     // The Remove sentence rides only on the service row.
     const auto svc = html.find("data-key=\"service\"");
     const auto own = html.find("data-key=\"owner\"");
@@ -2652,16 +3312,16 @@ TEST_CASE("software lens header: count and last synced, never-synced told apart 
     CHECK(contains(synced, "hx-trigger=\"click\""));
 }
 
-// #7159: only the sections-reading record route moves the integrity counter. The dashboard
-// fragment, the sync-now poll and the actions lens ask for the record only, so they never reach the
-// count even for a record whose sections are faulted. What this proves: the routes pass the right
-// `CiRead` (WithSections only for the REST record, RecordOnly for the three dashboard surfaces).
-// It does NOT prove the real closure counts only on WithSections - the fake ci_detail_fn below
-// mirrors that rule; the real one is pinned lexically (test_hw_ci_detail_wiring_lexical.cpp).
-// Kills: a dashboard route asking for CiRead::WithSections, or the REST record asking for
-// RecordOnly.
+// #7159: only a sections-reading call moves the integrity counter: the REST record and the overview
+// lens page. Other lenses, a poll tick whose record is not newer and the actions lens ask for the
+// record only, so they never reach the count even for a record whose sections are faulted. What this
+// proves: the routes pass the right `CiRead`. It does NOT prove the real closure counts only on
+// WithSections - the fake ci_detail_fn below mirrors that rule; the real one is pinned lexically
+// (test_hw_ci_detail_wiring_lexical.cpp).
+// Kills: a non-overview route asking for CiRead::WithSections, or the REST record or the overview
+// lens asking for RecordOnly.
 TEST_CASE(
-    "route: only the REST record moves the section integrity counter; the dashboard never does",
+    "route: the REST record and the overview lens move the section integrity counter; other reads never do",
     "[hardware][route][rest][sections][metrics]") {
     HwHarness h;
     h.ci_detail = v2_record_detail();
@@ -2679,11 +3339,16 @@ TEST_CASE(
             .value();
     };
 
-    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview"));
+    REQUIRE(h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=software"));
     REQUIRE(
         h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview&lens_only=1&await_since=1000"));
     REQUIRE(h.sink.Get("/fragments/hardware/ci/actions?id=agent-x"));
     CHECK(count() == 0.0);
+
+    auto page = h.sink.Get("/fragments/hardware/ci?id=agent-x&lens=overview");
+    REQUIRE(page);
+    CHECK(contains(page->body, "Rows withheld"));
+    CHECK(count() == 1.0);
 
     auto rest = h.sink.Get("/api/v1/hardware/agent-x");
     REQUIRE(rest);
@@ -2692,7 +3357,7 @@ TEST_CASE(
           std::string(section_fault_token(SectionFault::RowCount)));
     // The one row that remains is withheld from the body (#7165).
     CHECK(nlohmann::json::parse(rest->body)["data"]["ci"]["sections"][0]["rows"].empty());
-    CHECK(count() == 1.0);
+    CHECK(count() == 2.0);
 }
 
 // Kills: a route that reaches its ci_detail_fn before the scope check: the fake records every

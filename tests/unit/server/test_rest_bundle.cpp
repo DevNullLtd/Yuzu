@@ -77,6 +77,10 @@ struct BundleHarness {
     /// #4990: when set, the audit write for THIS verb fails (returns false); others persist.
     std::string fail_audit_verb;
     std::string principal = "alice";
+    /// #7815: when >= 0, only the first `auth_live_calls` look-ups counted in `auth_calls` resolve
+    /// (401 after that): a credential that stops resolving part-way through a request.
+    int auth_live_calls = -1;
+    int auth_calls = 0;
     bool is_admin = true;
     /// #9162: non-empty makes the harness session a service-scoped API token.
     std::string token_scope_service;
@@ -91,6 +95,9 @@ struct BundleHarness {
     /// step whose `plugin.action` equals `deny_step` is refused Forbidden (a missing grant or the
     /// ceiling); `wire_authorizer=false` leaves it unwired (the route then fails CLOSED).
     std::string deny_step;
+    /// A step whose `plugin.action` equals this declares `secret_ref` as its secret parameter
+    /// (ADR-3011): the dry run returns that row, so the route can judge the reference.
+    std::string secret_ref_step;
     bool wire_authorizer = true; ///< set by the constructor (routes are registered there)
     std::vector<std::string> authorized; ///< every `plugin.action` the authorizer was asked about
     int dispatch_sent = 1;
@@ -121,7 +128,12 @@ struct BundleHarness {
         REQUIRE(store.is_open());
 
         auto auth_fn = [this](const httplib::Request&,
-                              httplib::Response&) -> std::optional<auth::Session> {
+                              httplib::Response& res) -> std::optional<auth::Session> {
+            ++auth_calls;
+            if (auth_live_calls >= 0 && auth_calls > auth_live_calls) {
+                res.status = 401;
+                return std::nullopt;
+            }
             auth::Session s;
             s.username = principal;
             s.role = is_admin ? auth::Role::admin : auth::Role::user;
@@ -170,7 +182,7 @@ struct BundleHarness {
                             /*quarantine_store=*/nullptr, store.is_open() ? &store : nullptr,
                             /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
                             /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr,
-                            /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,
@@ -209,7 +221,7 @@ struct BundleHarness {
                                           return std::unexpected(yuzu::server::detail::DispatchDenial{
                                               yuzu::server::detail::DispatchDenialReason::Forbidden,
                                               "UserManagement", yuzu::server::authz::Operation::Read});
-                                      return yuzu::server::CommandCapability{
+                                      yuzu::server::CommandCapability cap{
                                           .plugin = "unused",
                                           .action = "unused",
                                           .dispatch_class = yuzu::server::DispatchClass::ReadOnly,
@@ -219,6 +231,10 @@ struct BundleHarness {
                                           .risk_tier = yuzu::server::authz::RiskTier::Low,
                                           .system_reserved = false,
                                           .execute_gate = yuzu::server::ExecuteGate::None};
+                                      if (!secret_ref_step.empty() &&
+                                          authorized.back() == secret_ref_step)
+                                          cap.secret_param = "secret_ref";
+                                      return cap;
                                   }}
                                 : RestApiV1::AuthorizeDispatchFn{});
     }
@@ -426,6 +442,36 @@ TEST_CASE("POST /api/v1/bundles refuses the WHOLE bundle when the dry run refuse
         CHECK(status == 500);
         CHECK(unwired.calls.empty());
     }
+}
+
+// The REST twin of the MCP execute_bundle check (ADR-3011): a value typed into a step's
+// secret-reference field is refused with the whole bundle, before any step is sent or recorded.
+TEST_CASE("POST /api/v1/bundles refuses the whole bundle when a step's secret reference is "
+          "malformed: nothing is sent and the value is stored nowhere",
+          "[pg][bundle][rest][dispatch_secrets][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BundleHarness h(pool);
+    h.secret_ref_step = "users.logged_on";
+    int status = 0;
+    auto j = h.post("/api/v1/bundles",
+                    R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"},)"
+                    R"({"plugin":"users","action":"logged_on","params":{"secret_ref":"Hunter2 Sentinel-LITERAL"}}]})",
+                    status);
+    CHECK(status == 400);
+    CHECK(h.calls.empty()); // the first, admitted step was NOT sent either
+    CHECK(j["error"]["reason"] == "secret_not_configured");
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].verb == "bundle.dispatch");
+    CHECK(h.audits[0].result == "denied");
+    CHECK(h.audits[0].detail.find("reason=secret_not_configured users:logged_on") !=
+          std::string::npos);
+    CHECK(h.metrics.counter("yuzu_server_dispatch_denied_total",
+                            {{"reason", "secret_not_configured"}}).value() == 1.0);
+    for (const auto& a : h.audits)
+        CHECK(a.detail.find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(j.dump().find("Sentinel-LITERAL") == std::string::npos);
+    CHECK(j.dump().find("Hunter2") == std::string::npos);
 }
 
 TEST_CASE("POST /api/v1/bundles holds a service-scoped token to the ITServiceOwner ceiling through the REAL chokepoint (#9162)",
@@ -1023,4 +1069,32 @@ TEST_CASE("POST /api/v1/bundles: a step params key with a NUL or control byte is
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "bundle"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+// #7815: both bundle routes resolve the caller again for the principal they dispatch or collate
+// as; when that yields nothing they stop, and never carry on as an empty principal.
+TEST_CASE("bundle routes stop when the caller no longer resolves", "[pg][bundle][rest][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BundleHarness h(pool);
+    const char* body = R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"}]})";
+    int status = 0;
+    const auto exec_id =
+        h.post("/api/v1/bundles", body, status)["data"]["bundle_id"].get<std::string>();
+    REQUIRE(status == 202);
+    h.calls.clear();
+
+    h.auth_calls = 0;
+    h.auth_live_calls =
+        1; // the POST route's first look-up resolves; the one it dispatches as does not
+    (void)h.post("/api/v1/bundles", body, status);
+    CHECK(h.auth_calls == 2);
+    CHECK(status == 401);
+    CHECK(h.calls.empty());
+
+    h.auth_calls = 0;
+    h.auth_live_calls = 0;
+    (void)h.get("/api/v1/bundles/" + exec_id, status);
+    CHECK(h.auth_calls == 1);
+    CHECK(status == 401);
 }

@@ -22,6 +22,7 @@
 #include <cctype>
 #include <chrono>
 #include <format>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,11 +31,15 @@
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess / probe_tool_path
 
 #include <host_arg.hpp>  // yuzu::shared::is_safe_host_arg
+#include <outbound_destination.hpp> // #8277: resolve-once, judge-all destination guard
 #include <sudo_argv.hpp> // yuzu::shared::sudo_wrap
 
 #include "network_actions_parsers.hpp" // yuzu::network_actions::resolver_flush_flag / decide_dns_flush
 
 namespace {
+
+// The endpoint-wide loopback opt-in (`agent.allow_loopback_destinations`), read ONCE in init().
+std::atomic<bool> g_allow_loopback{false};
 
 // Per-call wall-clock bound for these actions: flush_dns and ping are both
 // quick, single-shot commands (a cache flush -- including its privileged
@@ -107,7 +112,12 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
-    yuzu::Result<void> init(yuzu::PluginContext& /*ctx*/) override { return {}; }
+    yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
+        g_allow_loopback.store(yuzu::shared::outbound::loopback_opt_in(
+                                   ctx.get_config("agent.allow_loopback_destinations")),
+                               std::memory_order_relaxed);
+        return {};
+    }
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
@@ -261,6 +271,39 @@ public:
                 }
             }
 
+            // #8277: resolve ONCE, judge EVERY answer, and hand ping the vetted NUMERIC address
+            // (never the name: the tool would resolve it again). A refusal is a closed token with
+            // no address and no probe.
+            namespace ob = yuzu::shared::outbound;
+            const auto vetted = ob::vet_destination(
+                std::string(host), ob::DestinationPolicy::never_probeable_tier(
+                                       g_allow_loopback.load(std::memory_order_relaxed)));
+            if (vetted.status != ob::DestStatus::ok) {
+                ctx.write_output(std::format("error|{}", ob::cause_token(vetted.status)));
+                return 1;
+            }
+            std::vector<yuzu::network_actions::PingCandidate> candidates;
+            for (const auto& a : vetted.addrs) {
+                char buf[INET6_ADDRSTRLEN]{};
+                if (a.family == AF_INET)
+                    ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(&a.addr)->sin_addr,
+                                buf, sizeof(buf));
+                else
+                    ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6*>(&a.addr)->sin6_addr,
+                                buf, sizeof(buf));
+                candidates.push_back({buf, a.family != AF_INET});
+            }
+#ifdef __APPLE__
+            constexpr bool kPingIpv4Only = true; // /sbin/ping has no IPv6 (ping6 is separate)
+#else
+            constexpr bool kPingIpv4Only = false;
+#endif
+            const auto target = yuzu::network_actions::choose_ping_target(candidates, kPingIpv4Only);
+            if (!target.ok) {
+                ctx.write_output(std::format("error|{}", target.token));
+                return 1;
+            }
+
             // network_actions/ping#1 — the system ping tool, not the shared
             // IcmpSession (icmp_probe.hpp): this action's contract is "run
             // the system ping tool", and unlike IcmpSession, system ping is
@@ -282,7 +325,7 @@ public:
 #else
                         "-c",
 #endif
-                        std::string(count), std::string(host)};
+                        std::string(count), target.address};
             }
             auto res = yuzu::agent::run_bounded_subprocess(
                 argv, yuzu::agent::SubprocessOptions{.deadline = kNetworkActionsCmdDeadline});

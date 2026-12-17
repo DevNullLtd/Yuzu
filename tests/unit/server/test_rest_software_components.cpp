@@ -113,7 +113,7 @@ struct CompHarness {
             /*response_store=*/nullptr, /*instruction_store=*/nullptr,
             /*execution_tracker=*/nullptr, /*schedule_engine=*/nullptr,
             /*approval_manager=*/nullptr, /*tag_store=*/nullptr,
-            /*audit_store=*/nullptr, /*service_group_fn=*/{}, /*tag_push_fn=*/{},
+            /*audit_store=*/nullptr, /*tag_push_fn=*/{},
             /*inventory_store=*/nullptr, /*product_pack_store=*/nullptr,
             /*sw_deploy_store=*/nullptr, /*device_token_store=*/nullptr,
             /*license_store=*/nullptr, /*guaranteed_state_store=*/nullptr,
@@ -142,7 +142,7 @@ struct CompHarness {
 };
 
 constexpr const char* kPath = "/api/v1/inventory/software/components";
-constexpr const char* kFacet = "component_inventory";
+constexpr const char* kFacet = "components";
 
 V3Component comp(const std::string& name, const std::string& path, const std::string& version,
                  const std::string& kind = "jar") {

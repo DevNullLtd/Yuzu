@@ -284,12 +284,13 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // #2146 batch C added the seven instruction-definition / instruction-set authoring writes,
     // all exempt kContentAuthoring; SAM-35 added set_software_collection_settings, exempt
     // kCollectionSettings; SAM-29 added the five lifecycle-rule and curation writes, all exempt, each
-    // with its REST twin's reason).
-    CHECK(std::size(kMcpStepUpPolicy) == 89);
+    // with its REST twin's reason; the file search job create and cancel are exempt,
+    // kExecutionDispatch and kCancelsRecord).
+    CHECK(std::size(kMcpStepUpPolicy) == 91);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)
         exempt += (e.cls == StepUpClass::kExempt) ? 1 : 0;
-    CHECK(exempt == 38);
+    CHECK(exempt == 40);
 }
 
 TEST_CASE("mcp step-up policy: the SAM-29 writes are exempt with their REST twin's reason and pattern",

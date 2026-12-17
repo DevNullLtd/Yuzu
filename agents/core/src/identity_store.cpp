@@ -1,22 +1,13 @@
 #include <yuzu/agent/identity_store.hpp>
 
-#include <sqlite3.h>
+#include "crypto_random.hpp"
 
-#ifdef _WIN32
-// clang-format off
-#include <windows.h>  // must precede bcrypt.h (defines NTSTATUS)
-// clang-format on
-#include <bcrypt.h>
-#pragma comment(lib, "bcrypt.lib")
-#else
-#include <openssl/rand.h>
-#endif
+#include <sqlite3.h>
 
 #include <array>
 #include <cstdlib>
 #include <format>
 #include <memory>
-#include <stdexcept>
 
 namespace yuzu::agent {
 
@@ -30,20 +21,6 @@ struct SqliteStmtDeleter {
 };
 using SqliteDb = std::unique_ptr<sqlite3, SqliteDbDeleter>;
 using SqliteStmt = std::unique_ptr<sqlite3_stmt, SqliteStmtDeleter>;
-
-void crypto_random_bytes(uint8_t* buf, size_t n) {
-#ifdef _WIN32
-    auto status =
-        BCryptGenRandom(nullptr, buf, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    if (!BCRYPT_SUCCESS(status)) {
-        throw std::runtime_error("BCryptGenRandom failed");
-    }
-#else
-    if (RAND_bytes(buf, static_cast<int>(n)) != 1) {
-        throw std::runtime_error("RAND_bytes failed");
-    }
-#endif
-}
 
 std::string generate_uuid_v4() {
     uint8_t bytes[16];

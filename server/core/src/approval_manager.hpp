@@ -88,6 +88,14 @@ enum class ApprovalOrigin {
     /// so the consume commits or rolls back with the deploy itself. Its definition
     /// ids live under the reserved `guardian.` prefix (reserved_definition_id.hpp).
     kGuardianDeploy,
+    /// A file search job's approval (definition id `file_search_job.create`). Always an UNBOUND
+    /// ticket (`requires_bound_request` is false): it is spent once, by the surface, in the
+    /// request that creates the job, and then covers every slice of that one job's dispatches for
+    /// `approval_continuation::kCoverSeconds`, or until the approval's own lifetime ends,
+    /// whichever comes first (`covers_continuation`, asked by the job runner). It binds one
+    /// subject (the search, the device count and a digest of the device ids), not one request.
+    /// Never redeemable as, or by, any other surface.
+    kFileSearchJob,
     /// A stored value this build does not know — a row written by a newer
     /// binary, or a corrupted column. DISTINCT from kUnspecified because they
     /// are different FACTS ("declared nothing" vs. "this build cannot
@@ -539,7 +547,8 @@ struct ConsumeError {
     /// cases, so an empty `sqlstate` DOES take the transient arm if that
     /// `kStoreError` ever reaches `approval_store_error_body` (see
     /// `consume_ticket`'s guard-clause comment for why this is harmless
-    /// today — the sole production caller never triggers them).
+    /// today — neither production caller, the MCP recall or the file search job route,
+    /// triggers them: each pre-validates the id and names a non-empty `consumed_by`).
     std::string sqlstate;
     /// True ONLY when the #2442 cross-surface/cross-submitter binding check's
     /// own read (`get_checked` inside `consume_ticket`) is the thing that
@@ -791,6 +800,16 @@ public:
     /// identical to a real "zero pending approvals" state.
     std::expected<int, StoreReadError> pending_count_checked() const;
 
+    /// Count of `pending` approvals submitted by one principal, expired-but-not-yet-swept rows
+    /// INCLUDED: the same predicate as `pending_count_checked()` (the fleet count) narrowed by
+    /// submitter, so an owner's count and the fleet count agree on what "pending" means. A SQL
+    /// `COUNT(*)` with no row cap. A store fault is an error, never 0; an empty `submitted_by` is
+    /// an error too (the store reads an empty name as "no filter"), so a caller can never turn it
+    /// into the fleet count. Do not use this for the per-principal admission cap: that is
+    /// `pending_count_for_checked()`, which deliberately excludes stale rows.
+    std::expected<int, StoreReadError>
+    pending_count_by_submitter_checked(const std::string& submitted_by) const;
+
     /// Count of UNEXPIRED PENDING approvals submitted by one principal, with a store fault kept
     /// apart from a genuine zero (an empty `submitted_by` is a genuine 0). Backs the per-principal
     /// sub-cap (governance sec8-MEDIUM-1) at both cap sites (REST/MCP instruction execute, the MCP
@@ -856,8 +875,9 @@ public:
     /// is refused learns nothing about WHICH condition failed. An empty argument or an origin that
     /// names no concrete surface is `false` too. A store failure is an error, never `false`, so the
     /// caller can answer it as it answers any other store fault on the lookup (fail closed, retry).
-    /// One production caller, the MCP C8 cover arm; a second caller is a security decision (the
-    /// #1398 routed row).
+    /// Two production callers: the MCP C8 cover arm, and the file search job runner's cover
+    /// (`file_search_job_approval_covers`, for a job's tick: owner ruling 2026-12-07); a third
+    /// caller is a security decision (the #1398 routed row).
     [[nodiscard]] std::expected<bool, StoreReadError>
     covers_continuation(const std::string& id, const std::string& principal,
                         ApprovalOrigin expected_origin, const std::string& definition_id,

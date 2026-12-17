@@ -444,6 +444,8 @@ dispatch_and_poll asset_tags get
 dispatch_and_poll asset_tags changes
 echo ""
 
+# The loopback targets below (and `wol check` further down) need the UAT agent started with
+# --allow-loopback-destinations (scripts/start-UAT.sh, scripts/win-start-UAT.sh pass it; #8277).
 # ── Group 27: Network Actions ─────────────────────────────────────────
 echo -e "${BOLD}[Network Actions]${NC}"
 dispatch_and_poll network_actions ping '{"host":"127.0.0.1"}'

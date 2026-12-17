@@ -3,6 +3,7 @@
 
 #include "software_collection_settings_api.hpp"
 
+#include "collection_settings_orphan_owner.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth
 #include "web_utils.hpp"   // audit_token
 
@@ -330,6 +331,15 @@ Reply put(const Stores& s, const std::string& group_id, const std::string& body,
         return finish(Reply{.kind = Kind::Forbidden, .message = "forbidden"});
     }
 
+    // After a write that may have landed (success, or a COMMIT that did not confirm), remove the
+    // rows of a group that is no longer there: the group can be deleted between the read above and
+    // this write. Best effort, after the outcome row; it never changes the reply or the audit rows
+    // (the owner never throws), and a failure is the owner's own log line and counter.
+    const auto cleanup_after_put = [&] {
+        if (s.orphan_owner != nullptr)
+            (void)s.orphan_owner->reap_group(group_id);
+    };
+
     const auto put_result =
         s.store->put(group_id, parsed.settings, parsed.expected_version, username);
     if (put_result) {
@@ -340,6 +350,7 @@ Reply put(const Stores& s, const std::string& group_id, const std::string& body,
                                          : std::nullopt) +
                     " after=" + cs::canonical_text(put_result->stored.settings, true, ';') +
                     " version=" + put_result->stored.version);
+        cleanup_after_put();
         json data = document_json(put_result->stored);
         data["previous_version"] =
             put_result->previous ? json(put_result->previous->version) : json(nullptr);
@@ -364,6 +375,7 @@ Reply put(const Stores& s, const std::string& group_id, const std::string& body,
         return finish(bad_request(e.message));
     case SettingsError::Kind::OutcomeUnknown:
         outcome("failure", "outcome unknown; the write may have landed; verify with GET");
+        cleanup_after_put();
         return finish(Reply{.kind = Kind::Unavailable,
                             .message = "outcome unknown; GET the document to verify",
                             .retry_after_ms = 2000,

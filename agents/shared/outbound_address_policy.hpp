@@ -176,6 +176,39 @@ enum class AddressClass : std::uint8_t {
            c == AddressClass::Reserved || c == AddressClass::CloudMetadata;
 }
 
+/// Which addresses an agent plugin that connects to a CALLER-NAMED destination accepts (the
+/// netprobe, network_actions.ping, wol.check, content_dist.stage and discovery sinks; #8277).
+/// A REQUIRED argument with no default and default-unconstructible, so a new caller states its
+/// tier instead of inheriting one. The tier is `never_probeable`: unspecified, link-local
+/// (169.254.169.254 among them), the other cloud metadata addresses, multicast and reserved are
+/// refused under every policy, with NO switch; RFC 1918, carrier-grade NAT and unique-local stay
+/// allowed (an internal receiver, probe target or distribution point is routine). Loopback is
+/// refused unless the agent's operator set the endpoint-wide `agent.allow_loopback_destinations`
+/// flag, which the caller reads ONCE from the plugin config and passes in here, never per call and
+/// never from a request parameter. `http_client` (public addresses only, `vet_addresses`) and
+/// `windows_updates` (`never_probeable`, `address_never_probeable`) keep their own rules.
+class DestinationPolicy {
+  public:
+    [[nodiscard]] static constexpr DestinationPolicy never_probeable_tier(bool allow_loopback) noexcept {
+        return DestinationPolicy{allow_loopback};
+    }
+    [[nodiscard]] constexpr bool allow_loopback() const noexcept { return allow_loopback_; }
+
+  private:
+    constexpr explicit DestinationPolicy(bool allow_loopback) noexcept
+        : allow_loopback_(allow_loopback) {}
+    bool allow_loopback_;
+};
+
+/// The ONE per-class rule of `DestinationPolicy` (built on `never_probeable`, so the two cannot
+/// drift): loopback follows the policy flag, every other never-probeable class is refused, the rest
+/// is accepted.
+[[nodiscard]] constexpr bool judge(const DestinationPolicy& policy, AddressClass c) noexcept {
+    if (c == AddressClass::Loopback)
+        return policy.allow_loopback();
+    return !never_probeable(c);
+}
+
 /// One resolved address as raw bytes (an IPv4 address occupies bytes 0..3). The OS resolver glue
 /// fills these from getaddrinfo; the vetting below stays pure.
 struct ResolvedAddress {
@@ -243,6 +276,19 @@ connect_order(const std::vector<ResolvedAddress>& answers) {
         if (a.is_v6)
             out.push_back(a);
     return out;
+}
+
+/// Judge a resolver answer under `policy`: EVERY address must be accepted (a name that answers one
+/// accepted and one refused address is refused, not "use the accepted one"), an empty answer is
+/// `resolution_failed`. Same shape and rule as `vet_addresses`, with the policy's class rule.
+[[nodiscard]] inline VetResult vet_addresses_under(const DestinationPolicy& policy,
+                                                    const std::vector<ResolvedAddress>& answers) noexcept {
+    if (answers.empty())
+        return {VetStatus::resolution_failed, 0};
+    for (const auto& a : answers)
+        if (!judge(policy, classify(a)))
+            return {VetStatus::refused, 0};
+    return {VetStatus::ok, 0};
 }
 
 } // namespace yuzu::shared::outbound

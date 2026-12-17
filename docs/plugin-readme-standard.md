@@ -57,6 +57,16 @@ Tone: concise plain English readable at senior-executive level, present tense, n
 | `readme` | path | `agents/plugins/<name>/README.md` |
 | `leg_hash` | computed | the 12-hex digest of rule 6, so a consumer can tell which legs a sample stamp was taken against |
 
+## A plugin that consumes a secret
+
+A plugin whose action reads a secret (`yuzu_ctx_get_secret`, ADR-3011) says so in its README, in three places, so an operator can configure it and a reviewer can check it:
+
+- **Where the data goes** names every secret KEY the plugin reads (the keys an operator configures under `PUT /api/v1/plugin-config/<plugin>/<key>/secret`), or states that the key is whatever the caller's reference parameter names, in the plugin's own namespace.
+- **Inputs** (the definition's parameters) names the action and the one parameter that carries the secret KEY. The parameter holds a reference, never a value: a value must not be accepted as a parameter, because parameters are stored with the execution, shown to operators and written to audit rows.
+- **Sensitivity** states that the value is never logged, stored, returned in a row or put in a cursor, and what the action reports instead (the reference example reports only `present|<length>`). A value derived from a secret (a length, a hash) is itself sensitive: the reference action reports a length only because its secrets are test values, so a plugin that reports anything derived from a real secret says why that is safe. A secret-taking action that also accepts a destination parameter (a host, a URL, a path) to which the secret, or anything derived from it, could be sent must say so here and get a security review, because the dispatch gate judges who runs a stored definition, not who wrote it (ADR-3011, second-plugin checklist item 7).
+
+The checklist for the plugin code and the catalogue row is in `docs/adr/3011-agent-secret-delivery.md` ("Second-plugin checklist"); the reference consumer is `agents/plugins/example` (`secret_check`).
+
 ## Capturing on each OS
 
 Every capture is the built `plugin-capture` binary run on the OS it stamps (`tools/plugin-capture/`, target `plugin-capture`, built with `-Dbuild_agent=true`, the default). It measures the OS version and the privilege itself; pass `--os-version`/`--privilege` only to override.

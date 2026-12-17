@@ -29,7 +29,7 @@ class MetricsRegistry; // sdk/include/yuzu/metrics.hpp
 
 namespace yuzu::server::software_plugin_health {
 
-/// Text before the first '.', or the whole facet when it has none (component_inventory).
+/// Text before the first '.', or the whole facet when it has none (components).
 [[nodiscard]] std::string plugin_of(std::string_view facet);
 
 /// `{facets:[...], as_of, omitted}`. `hostnames` maps agent_id -> hostname for the `slowest`

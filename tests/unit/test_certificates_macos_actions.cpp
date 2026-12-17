@@ -49,7 +49,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_macos_parsers.hpp> // secitem_failure_reason / secitem_provenance
-#include <certificates_x509.hpp>          // yuzu::certificates_x509::parse_der_cert
+#include <cert_x509.hpp>                  // yuzu::certificates_x509::parse_der_cert
 #include <macos_console_user.hpp>         // yuzu::macos::is_valid_username / system_keychain_path
 
 #include <yuzu/agent/keychain_read.hpp>   // yuzu::agent::read_keychain_bounded

@@ -15,8 +15,10 @@
  * KEY_READ. It takes any non-empty subkey and any value names and checks them against no list of
  * keys; it gives a plugin nothing the plugin cannot already do with the Reg*W calls. The policy is
  * therefore the CALLER's: the subkey and value names are compile-time constants in the calling
- * plugin, never operator input, parameter text or data read from the host. A consumer that needs a
- * host-derived path brings its own validation and review.
+ * plugin, never operator input or parameter text. A consumer that needs a host-derived name brings
+ * its own validation and review: the one today is the SQL Server instance name the certificates
+ * `protocols` reader takes from the host's own listing, checked by `valid_sql_instance_key`
+ * (ADR-3008 D5).
  *
  * A name holding a NUL would be cut at the Win32 call and read something else, so it is refused
  * with win_error 87: in the subkey or a value name the whole request, in a child name that child.

@@ -16,11 +16,15 @@
 
 #include <network_fstype.hpp>
 #include <sha256.hpp>
+#if !defined(_WIN32)
+#include <mount_table_read.hpp>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -917,7 +921,7 @@ TEST_CASE("find_by_hash mounts: a mount point under the walk is skipped before a
     CHECK(w.out.matches == 2);
     CHECK(w.out.c.visited == 4); // nfs, local, local/ok.txt, other.txt
     const auto under_nfs = [&](const fs::path& p) {
-        return fbh::is_under_mount(p.string(), env.network_mounts);
+        return yuzu::shared::under_network_mount(p.string(), env.network_mounts);
     };
     CHECK(std::none_of(probe.hashed.begin(), probe.hashed.end(), under_nfs));
     CHECK(std::none_of(probe.entered.begin(), probe.entered.end(), under_nfs));
@@ -952,6 +956,38 @@ TEST_CASE("find_by_hash mount list: a failed table read is an empty, incomplete 
     CHECK(none.mounts.empty());
     CHECK(none.complete);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("find_by_hash mount list: a table with a row that does not parse is an empty, incomplete list, the rest of it the same mounts",
+          "[find_by_hash][mount_table]") {
+    // The production composition of filesystem_plugin.cpp's find_by_hash_network_mounts over a table text served in one read:
+    // the shared reader kept to the listed network types, reduced to its network mounts, then mount_list_from.
+    const auto list_of = [](std::string table) {
+        namespace fsw = yuzu::shared::fs_walk;
+        auto read = fsw::network_mounts_of(fsw::read_mount_entries_stream(
+            [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+                const std::size_t n = std::min(len, table.size() - pos);
+                std::memcpy(buf, table.data() + pos, n);
+                pos += n;
+                return static_cast<ssize_t>(n);
+            },
+            fsw::keeps_network_mount));
+        return fbh::mount_list_from(read.complete, std::move(read.mounts));
+    };
+    const std::string table =
+        "36 25 0:32 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
+        "37 25 8:1 / /mnt/local rw,relatime shared:2 - ext4 /dev/sda1 rw\n"
+        "38 25 0:40 / /mnt/with\\040space rw - cifs //srv/share rw\n";
+    const auto clean = list_of(table);
+    CHECK(clean.mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/with space"});
+    CHECK(clean.complete);
+    for (const std::string& broken : {table + "no separator here\n", "no separator here\n" + table}) {
+        const auto refused = list_of(broken);
+        CHECK(refused.mounts.empty()); // the mounts of the rows that did parse are discarded: the table is not trusted
+        CHECK_FALSE(refused.complete);
+    }
+}
+#endif
 
 TEST_CASE("find_by_hash WalkEnv::set_mounts adopts both the list and the completeness",
           "[find_by_hash]") {
@@ -1016,40 +1052,6 @@ TEST_CASE("find_by_hash format_outcome_rows: the guard-off row precedes the trai
     CHECK(rows[0] == "network_mount_guard|unavailable");
     CHECK(rows[1] == fbh::format_trailer(o));
     CHECK(rows[2] == "matches_found|2");
-}
-
-TEST_CASE("find_by_hash is_under_mount: path-boundary matching", "[find_by_hash]") {
-    const std::vector<std::string> nfs{"/mnt/nfs"};
-    CHECK(fbh::is_under_mount("/mnt/nfs", nfs));
-    CHECK(fbh::is_under_mount("/mnt/nfs/x/y", nfs));
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nfsx", nfs));
-    CHECK_FALSE(fbh::is_under_mount("/mnt", nfs));
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nf", nfs));
-    CHECK(fbh::is_under_mount("/anything/at/all", {"/"}));
-    CHECK(fbh::is_under_mount("/mnt/nfs/x", {"/mnt/nfs/"})); // a trailing slash on the mount
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nfs", {""}));      // an empty entry names nothing
-    CHECK_FALSE(fbh::is_under_mount("/mnt/nfs", {}));
-}
-
-TEST_CASE("find_by_hash add_data_volume_aliases: both macOS spellings of a mount are refused",
-          "[find_by_hash]") {
-    // getmntinfo lists a mount the system creates as /System/Volumes/Data/<path>; the operator
-    // types /<path>, and a firmlink is not a symlink, so only a second spelling catches it.
-    std::vector<std::string> home{"/System/Volumes/Data/home"};
-    fbh::add_data_volume_aliases(home);
-    CHECK(fbh::is_under_mount("/home/x", home));
-    CHECK(fbh::is_under_mount("/System/Volumes/Data/home/x", home));
-    CHECK_FALSE(fbh::is_under_mount("/homes", home));
-
-    std::vector<std::string> users{"/Users/shared"};
-    fbh::add_data_volume_aliases(users);
-    CHECK(fbh::is_under_mount("/System/Volumes/Data/Users/shared/x", users));
-    CHECK(fbh::is_under_mount("/Users/shared", users));
-
-    // "/" and the Data volume's own root gain no alias (an alias of "/" would cover the volume).
-    std::vector<std::string> roots{"/", "/System/Volumes/Data"};
-    fbh::add_data_volume_aliases(roots);
-    CHECK(roots.size() == 2);
 }
 
 #ifndef _WIN32

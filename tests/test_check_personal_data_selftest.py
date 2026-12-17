@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "scripts", "ci", "check-personal-data.py")
@@ -144,6 +145,11 @@ class T(unittest.TestCase):
         self.hit("b.txt", TN6 + "\n", "tailnet-ip")
     def test_tailnet_placeholders(self):
         self.clean("a.txt", "100.64.0.7 100.100.100.100 100.128.0.1 100.63.1.1 fd7a:115c:a1e0::5 fd7a:115c:a1e0::2a\n")
+        # 100.100.100.200 is the public Alibaba Cloud metadata endpoint: allowed alone, and its
+        # neighbours stay flagged (the allowance is one address, not the /24).
+        self.clean("a.txt", "metadata 100.100.100.200 is refused\n")
+        self.hit("a.txt", "100.100.100." + "201\n", "tailnet-ip")  # built at run time: the self-test file itself is scanned
+        self.hit("a.txt", "100.100.100." + "199\n", "tailnet-ip")
 
     # mac-address
     def test_mac_in_scope_only(self):
@@ -395,6 +401,20 @@ class T(unittest.TestCase):
         rc, out = self.r.run("--ratchet", "--base", "basebr")
         self.assertEqual(rc, 0, out)
         self.assertIn("ratchet skipped", out)
+    def test_ratchet_git_failure_at_the_merge_base_is_error(self):
+        # A git failure reading the baseline at the merge-base is exit 2, never "ratchet
+        # skipped": only an ls-tree that lists nothing means the baseline is absent (#9637).
+        self._ratchet_repo(1, 1)
+        real = cpd.bounded_git.run_repo_git
+        for failing in ("ls-tree", "show"):
+            def run(root, *args, _failing=failing, **kw):
+                if args[0] == _failing:
+                    raise RuntimeError(f"git {_failing} failed (test)")
+                return real(root, *args, **kw)
+            with self.subTest(failing=failing), mock.patch.object(cpd.bounded_git, "run_repo_git", side_effect=run):
+                rc, out = self.r.run("--ratchet", "--base", "basebr")
+            self.assertEqual(rc, 2, out)
+            self.assertNotIn("ratchet skipped", out)
     def test_ratchet_unresolvable_base_is_error(self):
         self._ratchet_repo(1, 1)
         rc, _ = self.r.run("--ratchet", "--base", "no-such-ref")

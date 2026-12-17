@@ -2,11 +2,13 @@
 
 #include "authz_model.hpp"               // authz::to_string(Operation)
 #include "dispatch_denial_text.hpp"      // describe_dispatch_denial
+#include "dispatch_secrets.hpp"          // secret_reference_refusal
 #include "dispatch_destructive_gate.hpp" // evaluate_destructive_targeting / confine_destructive_targets
 #include "dispatch_send_progress.hpp"    // SendProgress / SendProgressScope
 #include "http_route_sink.hpp"
 #include "mcp_input_bounds.hpp"     // kExecInstr* bounds + check_exec_instruction_shape
 #include "mcp_jsonrpc.hpp"          // mcp::json_exceeds_depth / kMcpMaxJsonDepth (#2437 depth guard)
+#include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial / ensure_correlation_id
 #include "rest_audit.hpp"           // detail::emit_behavioral_audit
 #include "sensitive_instruction_params.hpp" // redact_sensitive_instruction_params
@@ -127,6 +129,32 @@ void count_dispatch_threw(yuzu::MetricsRegistry* metrics) {
     };
 }
 
+/// The 401 and the `denied` row for a request that carried a second account's credential.
+void refuse_principal_changed(const Deps& d, const auth::Session& first, const std::string& other,
+                              const httplib::Request& req, httplib::Response& res,
+                              const std::string& cid) {
+    res.status = 401;
+    res.set_content(error_body(res, 401, "the authenticated principal changed during the request",
+                               "principal_changed", {.remediation = "retry the request"}),
+                    "application/json");
+    const auto audit_first = bind_audit(d, first);
+    (void)detail::emit_behavioral_audit(
+        audit_first, req, res, "command.dispatch", "denied", "command", "",
+        "reason=principal_changed now=" + audit_token(other) + " correlation_id=" + cid);
+}
+
+/// For a gate or a second lookup that answered 401 because the request pin refused another
+/// account's credential (`request_credential_pin.hpp`): the same answer as the comparison in
+/// `handle_post` would have given.
+void refuse_pinned_out_principal(const Deps& d, const auth::Session& first,
+                                 const httplib::Request& req, httplib::Response& res) {
+    const std::string& other = request_pin::refused_principal();
+    if (res.status != 401 || other.empty())
+        return;
+    refuse_principal_changed(d, first, other, req, res,
+                             ::yuzu::log_token(detail::ensure_correlation_id(res)));
+}
+
 /// Everything after the gate. `first` is the session the route authenticated at entry.
 void handle_post(const Deps& d, const auth::Session& first, const httplib::Request& req,
                  httplib::Response& res) {
@@ -139,19 +167,13 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
     // resolve to two principals was gated as one and would be attributed to, and dispatched as, the
     // other.
     auto resolved = d.auth_fn(req, res);
-    if (!resolved)
+    if (!resolved) {
+        refuse_pinned_out_principal(d, first, req, res);
         return;
+    }
     const auth::Session& session = *resolved;
     if (session.username != first.username) {
-        res.status = 401;
-        res.set_content(error_body(res, 401, "the authenticated principal changed during the request",
-                                   "principal_changed", {.remediation = "retry the request"}),
-                        "application/json");
-        const auto audit_first = bind_audit(d, first);
-        (void)detail::emit_behavioral_audit(
-            audit_first, req, res, "command.dispatch", "denied", "command", "",
-            "reason=principal_changed now=" + audit_token(session.username) +
-                " correlation_id=" + cid);
+        refuse_principal_changed(d, first, session.username, req, res, cid);
         return;
     }
     const Deps::AuditFn audit = bind_audit(d, session);
@@ -277,8 +299,8 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
 
     // The dispatch chokepoint's dry run (classify + authorize + kill switch), so a denial is a
     // discriminated refusal rather than an ambiguous zero-reach.
-    if (const auto decision = d.authorize_dispatch_fn(caller, plugin, action); !decision) {
-        const auto& denial = decision.error();
+    const auto decision = d.authorize_dispatch_fn(caller, plugin, action);
+    const auto refuse_denial = [&](const detail::DispatchDenial& denial) {
         const std::string_view reason = detail::to_string(denial.reason);
         auto text = describe_dispatch_denial(denial.reason, plugin, action, denial,
                                              DenialSurface::kRest);
@@ -305,6 +327,16 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
         // No `.permission`: a chokepoint denial (approval, identity, kill switch) is not cured by
         // granting one securable, so the field would claim a false self-remediation.
         refuse(status, reason, text.message, text.remediation);
+    };
+    if (!decision) {
+        refuse_denial(decision.error());
+        return;
+    }
+    // A value typed into the row's secret-reference field is stored nowhere unless it is a
+    // well-formed reference: judged here, before the `requested` row, the execution row or any
+    // detail that carries the parameters. The refusal names the parameter's class, never the value.
+    if (const auto refused = detail::secret_reference_refusal(*decision, params)) {
+        refuse_denial(*refused);
         return;
     }
 
@@ -567,7 +599,9 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
     if (outcome.sent == 0) {
         cancel_execution();
         const auto cause = classify_zero_reach(outcome, yuzu::protective::is_protective_action(plugin, action));
-        const auto reply = zero_reach_reply(cause, outcome.scope_parse_error.value_or(std::string{}));
+        const auto reply = zero_reach_reply(cause, outcome.scope_parse_error.value_or(std::string{}),
+                                            outcome.denied ? &*outcome.denied : nullptr, plugin,
+                                            action);
         (void)detail::emit_behavioral_audit(
             audit, req, res, "command.dispatch", "failure", "command", outcome.command_id,
             detail_of(reply.reason) + " execution_id=" + audit_token(execution_id));
@@ -696,16 +730,36 @@ std::optional<BoundViolation> check_command_v1_request(const nlohmann::json& bod
     return std::nullopt;
 }
 
-ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_error) {
+ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_error,
+                                const detail::DispatchDenial* denial, const std::string& plugin,
+                                const std::string& action) {
     const std::string token(zero_reach_token(cause));
     ZeroReachReply r{503, zero_reach_token(cause), std::nullopt, {}, {}};
     if (zero_reach_retryable(cause))
         r.retry_after_ms = kRetryAfterMs;
     switch (cause) {
     case ZeroReachCause::Denied:
-        // #7114: the chokepoint refused the pair before targeting (the admission dry run passed, so
-        // this is a race: the caller's grant or the action's gate moved between the two). A
-        // permission-class refusal, never "unreachable".
+        // #7114: the chokepoint refused the pair before targeting. The admission dry run passes no
+        // parameters, so a refusal that depends on one (ADR-3011: a secret reference that is not
+        // configured, a secret that could not be read) arrives ONLY here; any other reason is a
+        // race (the caller's grant or the action's gate moved between the two). The answer follows
+        // the refusal's CLASS: a caller mistake is a 400 and a failed read a retryable 500, each
+        // with the denial's own reason token and the shared wording; a permission-class refusal
+        // keeps the 403 `dispatch_denied`, never "unreachable".
+        if (denial != nullptr) {
+            const auto z = zero_reach_denial(denial->reason);
+            if (z.cls != DispatchDenialClass::kPermissionDenied) {
+                const auto text = describe_dispatch_denial(denial->reason, plugin, action, *denial,
+                                                           DenialSurface::kRest);
+                r.status = z.status;
+                r.reason = z.token;
+                r.retry_after_ms = z.retryable ? std::optional<std::int64_t>(kRetryAfterMs)
+                                               : std::nullopt;
+                r.message = text.message;
+                r.remediation = text.remediation;
+                break;
+            }
+        }
         r.status = 403;
         r.message = "No agents reached: the dispatch chokepoint refused this command for the "
                     "caller. This is an authorization denial, not unreachability.";
@@ -810,8 +864,10 @@ void register_command_v1_routes(HttpRouteSink& sink, Deps deps) {
         const auto first = deps.auth_fn(req, res);
         if (!first)
             return;
-        if (!deps.perm_fn(req, res, "Execution", "Execute"))
+        if (!deps.perm_fn(req, res, "Execution", "Execute")) {
+            refuse_pinned_out_principal(deps, *first, req, res);
             return;
+        }
         if (!deps.dispatch_fn) {
             res.status = 503;
             res.set_content(error_body(res, 503, "command dispatch unavailable", "dispatch_unavailable",

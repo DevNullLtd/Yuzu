@@ -1,8 +1,9 @@
 #pragma once
 
 /// @file outbound_destination_guard.hpp
-/// Destination-ADDRESS guard for the operator-supplied URLs the server delivers to (webhooks and
-/// offload targets; #4816 / #3870, from the 2026-11-17 security scan). The URL-text policy lives in
+/// Destination-ADDRESS guard for the operator-supplied URLs the server delivers to (webhooks,
+/// offload targets and the ClickHouse analytics sink; #4816 / #3870, from the 2026-11-17 security
+/// scan, and #8277). The URL-text policy lives in
 /// outbound_url_policy.hpp; this file adds the resolved-address half, built on the address
 /// classifier the OIDC egress policy already owns (oidc_egress_policy.hpp) and the bounded
 /// resolver (bounded_resolver.hpp). EXTEND those, never fork a second classifier.
@@ -13,18 +14,26 @@
 /// 240.0.0.0/4 block, with IPv4-mapped / NAT64 / 6to4 forms judged by the embedded address. These
 /// are `egress::decision(c, /*allow_private=*/true) == Refuse`: the tier no switch ever opens.
 /// Loopback and RFC 1918 / unique-local / carrier-grade-NAT destinations are NOT refused by the
-/// webhook and offload-target deliveries: an on-prem receiver on a private address is routine, and
+/// webhook, offload-target and ClickHouse sink deliveries: an on-prem receiver on a private address is routine, and
 /// the opt-in policy for them is the separate `security.offload_url_policy` setting (#4816), which
-/// stays open. Do not widen those two callers to loopback or private ranges without that setting.
+/// stays open. Do not widen those three callers to loopback or private ranges without that setting.
+/// Whether the ClickHouse sink's tier becomes operator-selectable is a consumer decision for that
+/// setting; the sink has no switch of its own. Its URL is process configuration only
+/// (`--clickhouse-url`, no runtime setter) and is refused at startup when invalid
+/// (analytics_sink_destination.hpp); this guard narrows where it can point, it does not close an
+/// exfiltration concern: whoever controls argv or the environment can name any destination the
+/// tier permits.
 ///
 /// DESTINATION POLICY. Every delivery-time judgement takes a `DestinationPolicy`, a REQUIRED
 /// argument with no default: a caller states which address tier it accepts, so a new outbound
-/// caller cannot inherit another caller's behaviour by omission. There is one tier today,
-/// `legacy_delivery()`, the behaviour described under SCOPE: it refuses only the never-allowed tier
+/// caller cannot inherit another caller's behaviour by omission. There are two tiers.
+/// `legacy_delivery()`, the behaviour described under SCOPE, refuses only the never-allowed tier
 /// and accepts loopback, RFC 1918, carrier-grade NAT, unique-local and the other non-global
-/// classes. An opt-in stricter policy is a separate setting (`security.offload_url_policy`, #4816,
-/// still open), not part of this tier. A further tier must be an additional factory on
-/// `DestinationPolicy`, added and reviewed together with its first caller. A delivery-time
+/// classes. `public_only()`, the tier of an outbound connection (outbound_connection.hpp), accepts
+/// public addresses only. An opt-in stricter policy for the legacy callers is a separate setting
+/// (`security.offload_url_policy`, #4816, still open), not part of either tier. A further tier must
+/// be an additional factory on `DestinationPolicy`, added and reviewed together with its first
+/// caller. A delivery-time
 /// judgement applies ONE rule to a literal host and to every resolved answer
 /// (`detail::judge_address`). What it judges is the address AS THE SERVER SEES IT: see the KNOWN
 /// LIMIT in oidc_egress_policy.hpp for a translator or proxy (DNS64, a NAT64 prefix, Teredo) the
@@ -46,7 +55,8 @@
 /// returned in connect order (IPv4 first) and the delivery tries each in turn, every one of which
 /// was judged; a delivery never connects to an address that was not vetted.
 ///
-/// OWN RESOLVER POOL. Delivery resolves through a pool of its own (`delivery_resolver_pool()`), never
+/// OWN RESOLVER POOL. Delivery (webhook, offload target and the ClickHouse sink: three users of one
+/// pool) resolves through a pool of its own (`delivery_resolver_pool()`), never
 /// the process pool CRL source registration uses (bounded_resolver.hpp: a consumer that must not be
 /// starved needs its own pool, the OIDC precedent), so slow DNS for a webhook host cannot make CRL
 /// registration answer busy, and the reverse.
@@ -118,10 +128,16 @@ delivery_resolver_outcome_counts() {
 /// const reference.
 class DestinationPolicy {
   public:
-    enum class AddressTier : std::uint8_t { LegacyDelivery };
+    enum class AddressTier : std::uint8_t { LegacyDelivery, PublicOnly };
 
     [[nodiscard]] static constexpr DestinationPolicy legacy_delivery() noexcept {
         return DestinationPolicy{AddressTier::LegacyDelivery};
+    }
+
+    /// Public addresses only: loopback, private, carrier-grade NAT, unique-local and the other
+    /// non-global classes are refused as well as the never-allowed tier.
+    [[nodiscard]] static constexpr DestinationPolicy public_only() noexcept {
+        return DestinationPolicy{AddressTier::PublicOnly};
     }
 
     [[nodiscard]] constexpr AddressTier tier() const noexcept { return tier_; }
@@ -166,12 +182,17 @@ enum class ClassRuling : std::uint8_t { Allow, Refuse };
     switch (tier) {
     case DestinationPolicy::AddressTier::LegacyDelivery:
         return ClassRuling::Allow;
+    case DestinationPolicy::AddressTier::PublicOnly:
+        return oidc::egress::decision(c, /*allow_private=*/false) == oidc::egress::Verdict::Allow
+                   ? ClassRuling::Allow
+                   : ClassRuling::Refuse;
     }
     return ClassRuling::Refuse;
 }
 
-/// The legacy ruling agrees with `oidc::egress::decision(c, true)`, and the never-allowed tier is
-/// refused, for every underlying value in [first, last). The sweep is split over several
+/// The legacy ruling agrees with `oidc::egress::decision(c, true)`, the public-only ruling allows
+/// the public class and no other, and the never-allowed tier is refused under both, for every
+/// underlying value in [first, last). The sweep is split over several
 /// `static_assert`s below because a compiler's constexpr step limit applies to each constant
 /// evaluation separately, and one 256-value evaluation could exceed it.
 [[nodiscard]] constexpr bool class_rulings_hold(unsigned first, unsigned last) noexcept {
@@ -182,21 +203,23 @@ enum class ClassRuling : std::uint8_t { Allow, Refuse };
         const auto c = static_cast<AddressClass>(v);
         const bool legacy_ok = (class_ruling(Tier::LegacyDelivery, c) == ClassRuling::Allow) ==
                                (oidc::egress::decision(c, true) == Verdict::Allow);
+        const bool public_ok = (class_ruling(Tier::PublicOnly, c) == ClassRuling::Allow) ==
+                               (c == AddressClass::Public);
         const bool never_ok = !destination_class_never_allowed(c) ||
                               class_ruling(Tier::LegacyDelivery, c) == ClassRuling::Refuse;
-        if (!legacy_ok || !never_ok)
+        if (!legacy_ok || !public_ok || !never_ok)
             return false;
     }
     return true;
 }
-static_assert(class_rulings_hold(0, 32), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(32, 64), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(64, 96), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(96, 128), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(128, 160), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(160, 192), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(192, 224), "the legacy tier must track oidc::egress::decision");
-static_assert(class_rulings_hold(224, 256), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(0, 32), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(32, 64), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(64, 96), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(96, 128), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(128, 160), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(160, 192), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(192, 224), "a tier ruling moved away from its rule");
+static_assert(class_rulings_hold(224, 256), "a tier ruling moved away from its rule");
 
 struct AddressJudgement {
     bool allowed{false};

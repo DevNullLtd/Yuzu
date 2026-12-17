@@ -47,22 +47,30 @@
 #pragma once
 
 #include "file_search_extents.hpp"
-#include "file_search_legs.hpp" // ci: the walker vocabulary (DirEntry::Type, RootState, ListError)
+#include "file_search_legs.hpp" // fsw: the walker vocabulary (DirEntry::Type, RootState, ListError)
 #include "file_search_request.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_volumes.hpp"
 
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
+#include <fs_walk_win_rules.hpp>
 
 #include <file_search_position.hpp>
+#include <ntfs_usn_parsers.hpp> // valid_volume_name
 #include <wire_utf8.hpp>
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
+#include <yuzu/agent/win_ntfs_enum.hpp>     // NtfsVolume: the facts the source rule reads (no OS header)
+#include <yuzu/agent/win_volumes.hpp>      // Volumes: the listing the volume table is built from (no OS header)
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -72,33 +80,38 @@ namespace yuzu::file_search::win_rules {
 
 namespace cfs = yuzu::agent::confined_fs;
 
-// ---- the values (spelled here: no OS header) ----
+// ---- the values and the rules of the one Windows leg (agents/shared/fs_walk_win_rules.hpp), by name ----
 
-inline constexpr std::uint32_t kAttrCompressed = 0x00000800;
-inline constexpr std::uint32_t kAttrEncrypted = 0x00004000;
+using yuzu::shared::fs_walk::win_rules::kAttrCompressed;
+using yuzu::shared::fs_walk::win_rules::kAttrEncrypted;
+using yuzu::shared::fs_walk::win_rules::kTagSymlink;
+using yuzu::shared::fs_walk::win_rules::kTagMountPoint;
+using yuzu::shared::fs_walk::win_rules::kTagLxSymlink;
+using yuzu::shared::fs_walk::win_rules::kTagAfUnix;
+using yuzu::shared::fs_walk::win_rules::kTagLxFifo;
+using yuzu::shared::fs_walk::win_rules::kTagLxChr;
+using yuzu::shared::fs_walk::win_rules::kTagLxBlk;
+using yuzu::shared::fs_walk::win_rules::kTagWof;
+using yuzu::shared::fs_walk::win_rules::kTagDedup;
+using yuzu::shared::fs_walk::win_rules::kTagAppExecLink;
+using yuzu::shared::fs_walk::win_rules::kErrorInvalidFunction;
+using yuzu::shared::fs_walk::win_rules::kErrorNotSupported;
+using yuzu::shared::fs_walk::win_rules::kErrorHandleEof;
+using yuzu::shared::fs_walk::win_rules::kErrorInvalidParameter;
+using yuzu::shared::fs_walk::win_rules::kErrorMoreData;
+using yuzu::shared::fs_walk::win_rules::kErrorObjectNotExternallyBacked;
+using yuzu::shared::fs_walk::win_rules::split_label;
+using yuzu::shared::fs_walk::win_rules::volume_root_path;
+using yuzu::shared::fs_walk::win_rules::TagFamily;
+using yuzu::shared::fs_walk::win_rules::Listed;
+using yuzu::shared::fs_walk::win_rules::has_recall;
+using yuzu::shared::fs_walk::win_rules::classify;
+using yuzu::shared::fs_walk::win_rules::fs_has_stable_ids;
+using yuzu::shared::fs_walk::win_rules::stable_id;
+using yuzu::shared::fs_walk::win_rules::root_state_of;
+using yuzu::shared::fs_walk::win_rules::list_error_of;
 
-inline constexpr std::uint32_t kTagSymlink = 0xA000000C;
-inline constexpr std::uint32_t kTagMountPoint = 0xA0000003;
-inline constexpr std::uint32_t kTagLxSymlink = 0xA000001D;
-inline constexpr std::uint32_t kTagAfUnix = 0x80000023;
-inline constexpr std::uint32_t kTagLxFifo = 0x80000024;
-inline constexpr std::uint32_t kTagLxChr = 0x80000025;
-inline constexpr std::uint32_t kTagLxBlk = 0x80000026;
-inline constexpr std::uint32_t kTagWof = 0x80000017;
-inline constexpr std::uint32_t kTagDedup = 0x80000013; // tag-driven and UNMEASURED: the feature is not on client Windows
-inline constexpr std::uint32_t kTagAppExecLink = 0x8000001B;
 
-inline constexpr std::uint32_t kErrorFileNotFound = 2;
-inline constexpr std::uint32_t kErrorPathNotFound = 3;
-inline constexpr std::uint32_t kErrorAccessDenied = 5;
-inline constexpr std::uint32_t kErrorInvalidFunction = 1;
-inline constexpr std::uint32_t kErrorNotSupported = 50;
-inline constexpr std::uint32_t kErrorHandleEof = 38;
-inline constexpr std::uint32_t kErrorInvalidParameter = 87;
-inline constexpr std::uint32_t kErrorMoreData = 234;
-inline constexpr std::uint32_t kErrorDirectory = 267;
-inline constexpr std::uint32_t kErrorObjectNotExternallyBacked = 342;
-inline constexpr std::uint32_t kErrorCloudFileProviderNotRunning = 362;
 
 // ---- the root: normaliser and label ----
 
@@ -112,9 +125,7 @@ namespace detail {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-[[nodiscard]] constexpr bool is_ascii_letter(char c) noexcept {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
+using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
 
 /// One path component as the OS would see it relative to an open directory: not empty, not "." or "..",
 /// no trailing '.' or ' ' (the rule of win_no_reparse_open.hpp), none of `< > : " | ? *` (':' is the
@@ -144,6 +155,32 @@ namespace detail {
 
 [[nodiscard]] constexpr bool starts_icase(std::string_view s, std::string_view prefix) noexcept {
     return s.size() >= prefix.size() && ascii_ieq(s.substr(0, prefix.size()), prefix);
+}
+
+/// `/Volume{<guid>}` with the GUID lower-cased: the label of a volume with no drive letter.
+[[nodiscard]] inline std::string guid_label(std::string_view guid) {
+    std::string label = "/Volume{";
+    for (const char c : guid)
+        label += ascii_lower(c);
+    label += '}';
+    return label;
+}
+
+/// The label a slash-spelled root starts with, `/<letter>:` or `/Volume{<guid>}` (the prefix case-insensitive),
+/// with `rest` the text after it; false when `raw` begins with neither, or the label is glued to more text.
+[[nodiscard]] inline bool slash_label(std::string_view raw, std::string& label, std::string_view& rest) {
+    constexpr std::string_view kVolume = "/Volume{";
+    if (raw.size() >= 3 && raw[0] == '/' && is_ascii_letter(raw[1]) && raw[2] == ':') {
+        label = {'/', static_cast<char>(raw[1] >= 'a' ? raw[1] - 'a' + 'A' : raw[1]), ':'};
+        rest = raw.substr(3);
+    } else if (starts_icase(raw, kVolume) && raw.size() >= kVolume.size() + 37 && raw[kVolume.size() + 36] == '}' &&
+               is_guid_text(raw.substr(kVolume.size(), 36))) {
+        label = guid_label(raw.substr(kVolume.size(), 36));
+        rest = raw.substr(kVolume.size() + 37);
+    } else {
+        return false;
+    }
+    return rest.empty() || is_sep(rest.front());
 }
 
 /// The components of `rest`, the text after a root prefix: empty, or a separator followed by components
@@ -181,7 +218,8 @@ namespace detail {
 } // namespace detail
 
 /// The root a Windows request may carry, as the canonical label, or the reason it may not. Accepted forms:
-/// `<letter>:\...` or `<letter>:/...`, and `\\?\Volume{<guid>}\...` (the prefix case-insensitive). A UNC or
+/// `<letter>:\...` or `<letter>:/...`, `\\?\Volume{<guid>}\...` (the prefix case-insensitive), and the label's
+/// own spelling `/<letter>:` or `/Volume{<guid>}`, bare or followed by `/components` and no backslash. A UNC or
 /// network root is root_unc; any other `\\?\`, `\\.\` or `\??\` form (including `\\?\C:\` and a malformed
 /// volume GUID) is root_device_path; everything else that is not absolute (`C:`, `C:foo`, `\foo`, `/foo`, a
 /// relative path) is root_not_absolute. A byte that is not well-formed UTF-8 is root_bad_component: the
@@ -214,10 +252,7 @@ namespace detail {
         rest = after.substr(kVolume.size() + 37);
         if (!rest.empty() && !is_sep(rest.front()))
             return std::unexpected(RequestError::root_device_path);
-        label = "/Volume{";
-        for (const char c : guid)
-            label += ascii_lower(c);
-        label += '}';
+        label = detail::guid_label(guid);
     } else if (raw.starts_with("\\??\\") ||
                (raw.size() >= 4 && is_sep(raw[0]) && is_sep(raw[1]) && (raw[2] == '?' || raw[2] == '.') &&
                 is_sep(raw[3]))) {
@@ -231,6 +266,11 @@ namespace detail {
         label += static_cast<char>(raw[0] >= 'a' ? raw[0] - 'a' + 'A' : raw[0]);
         label += ':';
         rest = raw.substr(2);
+    } else if (detail::slash_label(raw, label, rest)) {
+        // The label's own spelling, `/C:/dir` or `/Volume{guid}/dir`: the form every row and cursor carries.
+        // One separator only; a backslash anywhere in it is a component the OS would read as a separator.
+        if (raw.find('\\') != std::string_view::npos)
+            return std::unexpected(RequestError::root_bad_component);
     } else {
         return std::unexpected(RequestError::root_not_absolute);
     }
@@ -245,44 +285,6 @@ namespace detail {
     if (label.size() > kMaxRootBytes)
         return std::unexpected(RequestError::root_too_long);
     return label;
-}
-
-/// A label split into its volume (`C:` or `Volume{guid}`) and the components below it.
-struct Label {
-    std::string volume;
-    std::vector<std::string> components;
-};
-
-/// nullopt for anything that is not a label of the shape above.
-[[nodiscard]] inline std::optional<Label> split_label(std::string_view label) {
-    if (label.size() < 2 || label.front() != '/')
-        return std::nullopt;
-    label.remove_prefix(1);
-    Label out;
-    for (std::size_t at = 0;;) {
-        const std::size_t slash = label.find('/', at);
-        const std::string_view piece =
-            label.substr(at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
-        if (piece.empty())
-            return std::nullopt;
-        if (at == 0)
-            out.volume = piece;
-        else
-            out.components.emplace_back(piece);
-        if (slash == std::string_view::npos)
-            return out;
-        at = slash + 1;
-    }
-}
-
-/// The root of a volume as the OS opens it: `C:\` for a drive, `\\?\Volume{guid}\` for a volume GUID path.
-/// Empty for a string that is neither.
-[[nodiscard]] inline std::string volume_root_path(std::string_view volume) {
-    if (volume.size() == 2 && detail::is_ascii_letter(volume[0]) && volume[1] == ':')
-        return std::string(volume) + "\\";
-    if (volume.starts_with("Volume{") && volume.back() == '}')
-        return "\\\\?\\" + std::string(volume) + "\\";
-    return {};
 }
 
 /// The label of a profile directory inside the searched volume: the unit's mount point plus the components
@@ -312,90 +314,6 @@ struct Label {
 }
 
 // ---- what a listed entry is ----
-
-/// The reparse family of an entry that a leg treats as a file-like object, for the extents decision.
-enum class TagFamily : std::uint8_t { none, cloud, wof, dedup, app_exec };
-
-/// What a listing record's attributes and tag say about an entry.
-struct Listed {
-    ci::DirEntry::Type type{ci::DirEntry::Type::file};
-    std::optional<fsr::GapCause> gap; // the leg cannot search it: reported with this cause, never opened
-    TagFamily family{TagFamily::none};
-};
-
-/// `recall`: any of RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS, OFFLINE.
-[[nodiscard]] constexpr bool has_recall(std::uint32_t attributes) noexcept {
-    return (attributes & cfs::kAttrRecallOrOffline) != 0;
-}
-
-/// What the attributes and the reparse tag of an entry say it is:
-///  - no reparse attribute: a directory with a recall or offline bit is a dir with a `dataless` gap (never
-///    opened: the listing, not a handle, reports recall-on-open); any other directory is a dir; else a file;
-///  - reparse: SYMLINK, MOUNT_POINT and LX_SYMLINK are links; AF_UNIX and the WSL special files are other;
-///  - the cloud tag FAMILY (the mask, never one value): a file is a file of family cloud; a directory
-///    without a recall or offline bit is a dir of family cloud and is entered (measured: 0x410 and 0x430);
-///    a directory with one is a `dataless` gap (measured 0x401410: not populated, and enumerating it is what
-///    populates it);
-///  - WOF, DEDUP and APPEXECLINK: a file is a file of that family; a directory is a `reparse_unknown` gap;
-///  - any other tag: a `reparse_unknown` gap.
-/// The WOF tag row stays for a volume that shows the tag, but it is NOT how a CompactOS file is found (that
-/// file lists as a plain file with no tag, measured): see external_backing_of.
-[[nodiscard]] constexpr Listed classify_attributes(std::uint32_t attributes, std::uint32_t reparse_tag) noexcept {
-    using Type = ci::DirEntry::Type;
-    const bool dir = (attributes & cfs::kAttrDirectory) != 0;
-    const bool recall = has_recall(attributes);
-    Listed out;
-    if ((attributes & cfs::kAttrReparsePoint) == 0) {
-        out.type = dir ? Type::dir : Type::file;
-        if (dir && recall)
-            out.gap = fsr::GapCause::dataless;
-        return out;
-    }
-    switch (reparse_tag) {
-    case kTagSymlink:
-    case kTagMountPoint:
-    case kTagLxSymlink:
-        out.type = Type::link;
-        return out;
-    case kTagAfUnix:
-    case kTagLxFifo:
-    case kTagLxChr:
-    case kTagLxBlk:
-        out.type = Type::other;
-        return out;
-    default:
-        break;
-    }
-    out.type = dir ? Type::dir : Type::file;
-    if (cfs::is_cloud_reparse_tag(reparse_tag)) {
-        out.family = TagFamily::cloud;
-        if (dir && recall)
-            out.gap = fsr::GapCause::dataless;
-        return out;
-    }
-    const TagFamily family = reparse_tag == kTagWof       ? TagFamily::wof
-                             : reparse_tag == kTagDedup   ? TagFamily::dedup
-                             : reparse_tag == kTagAppExecLink ? TagFamily::app_exec
-                                                          : TagFamily::none;
-    if (family == TagFamily::none || dir) {
-        out.gap = fsr::GapCause::reparse_unknown;
-        return out;
-    }
-    out.family = family;
-    return out;
-}
-
-/// The one classification of a listed entry (the same function is applied to the attributes and tag read
-/// from an opened handle). `name_invalid`: the entry's name cannot round-trip UTF-8 (its lossy form may equal
-/// a real sibling's): whatever else it is, it is a `name_too_long` gap, and its type stays what the
-/// attributes say.
-[[nodiscard]] constexpr Listed classify(std::uint32_t attributes, std::uint32_t reparse_tag,
-                                        bool name_invalid = false) noexcept {
-    Listed out = classify_attributes(attributes, reparse_tag);
-    if (name_invalid)
-        out.gap = fsr::GapCause::name_too_long;
-    return out;
-}
 
 // ---- extents: the decision before any open, and the readings of the two ioctls ----
 
@@ -441,7 +359,7 @@ struct ExtentsDecision {
 [[nodiscard]] constexpr std::optional<ExtentsDecision> handle_decision(std::uint32_t attributes,
                                                                        std::uint32_t reparse_tag) noexcept {
     const Listed now = classify(attributes, reparse_tag);
-    if (now.type != ci::DirEntry::Type::file || now.gap)
+    if (now.type != fsw::DirEntry::Type::file || now.gap)
         return std::nullopt;
     return extents_decision(attributes, now.family);
 }
@@ -451,7 +369,7 @@ struct ExtentsDecision {
 /// is a real time (the epoch) and prints `0`. A template only because this header names no OS type: `Opened`
 /// is the shell's confined_fs::OpenFileResult, or anything with a `size` and a `mtime`.
 template <typename Opened>
-[[nodiscard]] constexpr ci::MatchFacts opened_facts(const Opened& o) {
+[[nodiscard]] constexpr fsw::MatchFacts opened_facts(const Opened& o) {
     return {true, o.size, o.mtime};
 }
 
@@ -582,21 +500,6 @@ struct RetrievalInput {
 
 // ---- identity: ONE policy ----
 
-/// Listing ids are stable on NTFS ONLY, decided by the filesystem NAME. ReFS ids are 128-bit; the FAT family's
-/// listing ids are NON-ZERO, directory-position-derived and not stable (measured 0x400080 and 0x3b0a0, with
-/// the root 0), so a zero test could never catch them.
-[[nodiscard]] constexpr bool fs_has_stable_ids(std::string_view fs_name) noexcept {
-    return fs_name == "NTFS";
-}
-
-/// The ONE id policy, for a listed directory's own id and every entry id: the low half when the filesystem
-/// has stable ids, the high half is zero and the low half is neither 0 nor all ones; else 0 (unknown). On
-/// NTFS the 64-bit listing id was measured equal to the low half of the 128-bit FileIdInfo, upper half zero
-/// (11 of 11): that is the equality the walker's identity backstop relies on.
-[[nodiscard]] constexpr std::uint64_t stable_id(bool stable_fs, std::uint64_t low, std::uint64_t high) noexcept {
-    return stable_fs && high == 0 && low != 0 && low != ~std::uint64_t{0} ? low : 0;
-}
-
 // ---- volumes ----
 
 inline constexpr std::uint32_t kDriveUnknown = 0;
@@ -616,7 +519,7 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
     case kDriveFixed:
         if (!has_volume_guid)
             return "not_a_volume"; // a SUBST drive
-        return info_ok ? std::string(fs_name) : "unreadable";
+        return info_ok ? std::string(fs_name) : std::string(kUnreadableVolume);
     case kDriveRemovable:
         return "removable";
     case kDriveCdrom:
@@ -632,41 +535,183 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
     }
 }
 
-// ---- the confinement primitive's refusals, read as the walk's own vocabulary ----
+// ---- the source of a unit ----
 
-/// What a failed open of the root path (or a hop) means. A cloud-family tag is no link (a sync-root folder on
-/// the root path that is not populated: the walk's own root gap then says `dataless`); any other refused
-/// reparse is a link; not found and not-a-directory come from the OS error; the rest is `other`.
-[[nodiscard]] constexpr ci::RootState root_state_of(cfs::Reason reason, std::uint32_t os_error,
-                                                    std::uint32_t reparse_tag) noexcept {
-    switch (reason) {
-    case cfs::Reason::None:
-        return ci::RootState::ok;
-    case cfs::Reason::ReparseRejected:
-        return cfs::is_cloud_reparse_tag(reparse_tag) ? ci::RootState::other : ci::RootState::is_link;
-    case cfs::Reason::OsError:
-        if (os_error == kErrorFileNotFound || os_error == kErrorPathNotFound)
-            return ci::RootState::not_found;
-        if (os_error == kErrorDirectory)
-            return ci::RootState::not_a_directory;
-        return ci::RootState::other;
-    default:
-        return ci::RootState::other;
-    }
+// STORAGE_BUS_TYPE values refused for the NTFS source: unknown (not answered), and the buses a device is
+// plugged and unplugged on, which can report a fixed drive with no seek penalty (a USB solid-state disk does).
+inline constexpr std::uint32_t kBusUnknown = 0;
+inline constexpr std::uint32_t kBus1394 = 4;
+inline constexpr std::uint32_t kBusUsb = 7;
+inline constexpr std::uint32_t kBusSd = 12;
+inline constexpr std::uint32_t kBusMmc = 13;
+
+/// Whether the volume's NTFS facts are worth asking: a whole-volume search of a fixed drive whose filesystem
+/// answered NTFS (`fs_name` is empty when it did not answer).
+[[nodiscard]] constexpr bool ntfs_source_candidate(std::uint32_t drive_type, std::string_view fs_name,
+                                                   bool root_is_volume_root) noexcept {
+    return root_is_volume_root && drive_type == kDriveFixed && fs_name == "NTFS";
 }
 
-/// What a failed listing means: a refused cloud directory, and the platform's own answer for a folder whose
-/// provider is not running (measured: listing a not-populated folder with no provider), are `dataless`;
-/// access denied is `permission_denied`; the rest is `unreadable`.
-[[nodiscard]] constexpr ci::ListError list_error_of(cfs::Reason reason, std::uint32_t os_error,
-                                                    std::uint32_t reparse_tag) noexcept {
-    if (reason == cfs::Reason::ReparseRejected && cfs::is_cloud_reparse_tag(reparse_tag))
-        return ci::ListError::dataless;
-    if (os_error == kErrorCloudFileProviderNotRunning)
-        return ci::ListError::dataless;
-    if (os_error == kErrorAccessDenied)
-        return ci::ListError::permission_denied;
-    return ci::ListError::unreadable;
+/// The ONE rule that picks a unit's source: kNtfsEnumSource, or empty for the walk. A candidate whose facts
+/// read completed with no error (an agent that may not open the volume device answers 5), says NTFS, and
+/// names a device with no seek penalty on a bus that is reported and is not on the refused list. Media with a
+/// seek penalty, or that do not answer, are walked.
+[[nodiscard]] inline std::string_view enum_source_token(std::uint32_t drive_type, std::string_view fs_name,
+                                                        bool root_is_volume_root,
+                                                        const yuzu::agent::win::NtfsVolume& facts) noexcept {
+    const bool answered =
+        facts.status == yuzu::agent::BoundedStatus::Completed && facts.win_error == 0 && facts.ntfs;
+    const bool refused_bus = facts.bus_type == kBusUnknown || facts.bus_type == kBus1394 || facts.bus_type == kBusUsb ||
+                             facts.bus_type == kBusSd || facts.bus_type == kBusMmc;
+    return ntfs_source_candidate(drive_type, fs_name, root_is_volume_root) && answered &&
+                   facts.seek_penalty == yuzu::agent::win::SeekPenalty::none && !refused_bus
+               ? kNtfsEnumSource
+               : std::string_view{};
+}
+
+/// The Windows leg's answer for a match whose path passes a folder the walk would never list (a recall-marked
+/// or offline cloud folder): a hop to the match's folder was refused as dataless and nothing was opened for the
+/// match. It rides the extents note of the leg's facts and is never printed: the driver drops the match and
+/// reports that folder's gap.
+inline constexpr std::string_view kNoteDatalessFolder = "dataless_folder";
+
+/// The volume name the NTFS reads take (`Volume{guid}`) from a volume GUID path `\\?\Volume{guid}\`; empty
+/// for anything else. The reads open by this name and never by a drive letter, so a letter re-pointed at
+/// another volume cannot move them.
+[[nodiscard]] inline std::string ntfs_volume_name(std::string_view guid_path) {
+    constexpr std::string_view kPrefix = "\\\\?\\";
+    if (!guid_path.starts_with(kPrefix) || !guid_path.ends_with('\\'))
+        return {};
+    const std::string_view name = guid_path.substr(kPrefix.size(), guid_path.size() - kPrefix.size() - 1);
+    return name.starts_with("Volume{") && yuzu::shared::ntfs::valid_volume_name(name) ? std::string(name)
+                                                                                      : std::string{};
+}
+
+// ---- the volumes of an all-volumes search ----
+
+/// What one bounded volume query learns: strings and numbers only, because the closure that fills it outlives its
+/// caller when the bound passes. `source` is enum_source_token's answer (empty is the walk).
+struct VolumeFacts {
+    bool has_guid{false};
+    std::string guid_path; // `\\?\Volume{guid}\`
+    std::uint32_t drive_type{kDriveUnknown};
+    std::string fs_name;
+    bool info_ok{false};
+    std::uint32_t serial{0};
+    std::string source;
+};
+
+/// The mount entry of the volume `volume` (`C:` or `Volume{guid}`) that answered `v`: the one place facts become an
+/// entry. The plan reads `root` and `dev_minor` as the identity of the volume, and `source` only for its token.
+[[nodiscard]] inline yuzu::shared::MountEntry mount_entry_of(const std::string& volume, const VolumeFacts& v) {
+    yuzu::shared::MountEntry e;
+    e.mount_point = "/" + volume;
+    e.root = v.has_guid ? v.guid_path : "-";
+    e.fstype = fstype_token(v.drive_type, v.fs_name, v.has_guid, v.info_ok);
+    e.source = v.source.empty() ? e.root : v.source;
+    e.dev_major = 0;
+    e.dev_minor = v.serial;
+    return e;
+}
+
+/// The entry of a volume that could not be read: nothing is known of it but its label, and its filesystem is the
+/// unreadable token, which the plan reports as volume_unreadable.
+[[nodiscard]] inline yuzu::shared::MountEntry unreadable_entry_of(const std::string& volume) {
+    yuzu::shared::MountEntry e;
+    e.mount_point = "/" + volume;
+    e.root = "-";
+    e.fstype = std::string(kUnreadableVolume);
+    e.source = e.root;
+    return e;
+}
+
+/// The label of a volume the system lists as `name` (`\\?\Volume{guid}\`) with `mount_points` (`C:\`, `D:\dir\`):
+/// `C:` for its lowest drive-letter mount, else `Volume{guid}` with the GUID lower-cased. A folder mount is never a
+/// label. nullopt for a name that is not a volume GUID path.
+[[nodiscard]] inline std::optional<std::string> volume_label(std::string_view name,
+                                                             std::span<const std::string> mount_points) {
+    std::string guid = ntfs_volume_name(name);
+    if (guid.empty())
+        return std::nullopt;
+    char lowest = 0;
+    for (const std::string& mp : mount_points)
+        if (mp.size() == 3 && detail::is_ascii_letter(mp[0]) && mp[1] == ':' && mp[2] == '\\') {
+            const char letter = static_cast<char>(ascii_lower(mp[0]) - 'a' + 'A');
+            if (lowest == 0 || letter < lowest)
+                lowest = letter;
+        }
+    if (lowest != 0)
+        return std::string{lowest, ':'};
+    for (std::size_t i = std::string_view{"Volume{"}.size(); i < guid.size(); ++i)
+        guid[i] = ascii_lower(guid[i]); // the GUID only: the prefix keeps its spelling
+    return guid;
+}
+
+/// What asking about one volume came to: its facts, a query that is blocked (it timed out, or an earlier attempt's
+/// is still in the system), or no query at all (no worker to run it on).
+enum class AskStatus { answered, blocked, not_asked };
+
+struct Asked {
+    AskStatus status{AskStatus::not_asked};
+    VolumeFacts facts;
+};
+
+/// Asks about the volume `volume` (a label's volume) and returns inside `allowance`.
+using VolumeAsk = std::function<Asked(const std::string& volume, std::chrono::milliseconds allowance)>;
+using Clock = std::chrono::steady_clock;
+
+/// The mount table of every volume of the host, from the listing and one bounded query per volume, all inside ONE
+/// budget that ends at `until`. nullopt, never a partial table, when: the listing did not complete or was capped;
+/// a volume name is malformed or two volumes would share a label; `stop` is set or no time is left before a
+/// volume is asked about; or no worker could be asked. Each ask is given min(`per_volume`, the time left), so the
+/// bound does not grow with the number of volumes. A volume whose mount points could not be read, whose query
+/// blocked, or that answered with no root (a listed GUID that stopped resolving) is an entry of the unreadable
+/// token, which the plan reports while the others are searched.
+[[nodiscard]] inline std::optional<yuzu::shared::MountTable>
+windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& ask, std::chrono::milliseconds per_volume,
+                    const std::function<Clock::time_point()>& now, Clock::time_point until,
+                    const std::function<bool()>& stop) {
+    if (listing.status != yuzu::agent::BoundedStatus::Completed ||
+        listing.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete)
+        return std::nullopt;
+    yuzu::shared::MountTable table;
+    std::set<std::string> labels;
+    for (const auto& listed : listing.volumes) {
+        if (stop())
+            return std::nullopt;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - now());
+        if (left <= std::chrono::milliseconds{0})
+            return std::nullopt;
+        const bool readable = !listed.unread && !listed.mounts_error;
+        const auto label = volume_label(listed.name, readable ? std::span<const std::string>{listed.mount_points}
+                                                              : std::span<const std::string>{});
+        if (!label || !labels.insert(*label).second)
+            return std::nullopt;
+        if (!readable) {
+            table.entries.push_back(unreadable_entry_of(*label));
+            continue;
+        }
+        // Asked by the GUID the listing named, never by the label's drive letter: a letter moved between the listing
+        // and the query would answer for another volume (or none) and drop this one with no row.
+        const Asked asked = ask(ntfs_volume_name(listed.name), (std::min)(per_volume, left));
+        switch (asked.status) {
+        case AskStatus::answered:
+            // A listed GUID that stopped resolving answers with no root: it is an unreadable volume, not a drive
+            // type the plan would refuse as not allowed.
+            table.entries.push_back(asked.facts.drive_type == kDriveNoRootDir || asked.facts.drive_type == kDriveUnknown
+                                        ? unreadable_entry_of(*label)
+                                        : mount_entry_of(*label, asked.facts));
+            break;
+        case AskStatus::blocked:
+            // The volume's timeout is its own outcome even when it ends the budget; a volume still to ask finds no
+            // time left at the top of the loop and drops the table there.
+            table.entries.push_back(unreadable_entry_of(*label));
+            break;
+        case AskStatus::not_asked:
+            return std::nullopt;
+        }
+    }
+    return table;
 }
 
 } // namespace yuzu::file_search::win_rules

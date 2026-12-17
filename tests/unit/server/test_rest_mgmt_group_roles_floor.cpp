@@ -25,8 +25,9 @@
  * SKIPs when YUZU_TEST_POSTGRES_DSN is unset and FAILs when it is set but broken.
  */
 
-#include "mgmt_group_error.hpp"
 #include "management_group_store.hpp"
+#include "mgmt_group_body_shape.hpp"
+#include "mgmt_group_error.hpp"
 #include "rbac_store.hpp"
 #include "rest_api_v1.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePgShared
@@ -36,6 +37,7 @@
 
 #include "../test_helpers.hpp"
 
+#include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -45,6 +47,7 @@
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -77,12 +80,12 @@ struct GroupRolesHarness {
     std::function<bool(const std::string&, const std::string&)> perm_override{};
 
     /// guardian-confinement-2298 PR3 §3e sweep finding: empty ⇒ an ordinary
-    /// session; a test sets this to prove the ITServiceOwner-of-this-group
-    /// fallback is skipped for a service-scoped token.
+    /// session; a test sets this to prove a service-scoped token is refused
+    /// even when it holds a leftover group row.
     std::string mock_token_scope_service;
 
-    /// Owner-arm eligibility inputs (mgmt_group_owner_gate.hpp): the MCP tier and the
-    /// principal class the mock session carries. Defaults are an ordinary human session.
+    /// The MCP tier and the principal class the mock session carries. Defaults are an
+    /// ordinary human session.
     std::string mock_mcp_tier;
     std::string mock_principal_kind{"human"};
 
@@ -196,7 +199,6 @@ struct GroupRolesHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -257,32 +259,31 @@ TEST_CASE("GET /management-groups/{id}/roles requires the floored UserManagement
         CHECK(res->status == 200);
     }
 
-    SECTION("ITServiceOwner OF THIS GROUP is allowed without UserManagement:Read") {
-        // Hermes pass 2 caught this as a regression the first fix introduced:
-        // ITServiceOwner is the GROUP-SCOPED admin and holds ManagementGroup:Read but
-        // no UserManagement grant at all, while the POST/DELETE handlers on this same
-        // path already let it MUTATE assignments via an ITServiceOwner fallback. A
-        // read-denied/write-allowed posture is both a broken workflow and incoherent.
-        // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm
-        // and this test.
-        yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                         GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    SECTION("a leftover ITServiceOwner row on THIS group does not admit without UserManagement:Read") {
+        // The group-scoped read route is gone: the only authority is the fleet-wide, floored
+        // UserManagement:Read on top of ManagementGroup:Read, so a caller who holds a leftover
+        // row (planted by SQL: the store refuses a group-scoped ITServiceOwner) is refused.
+        yuzu::test::plant_group_role_row_confirmed(
+            h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+            GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
 
         h.perm_override = [](const std::string& securable, const std::string& op) {
             return !(securable == "UserManagement" && op == "Read");
         };
         auto res = h.sink.Get("/api/v1/management-groups/" + gid + "/roles");
         REQUIRE(res);
-        CHECK(res->status == 200);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("forbidden") != std::string::npos);
+        for (const auto& a : h.audits)
+            CHECK(a.action.rfind("management_group.", 0) != 0);
     }
 
-    SECTION("a non-owner is still denied even when someone ELSE owns the group") {
-        // The fallback must be scoped to the CALLER, not merely to the group having
-        // an owner — otherwise any group with an ITServiceOwner would be world-readable.
-        // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm
-        // and this test.
-        yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                         GroupRoleAssignment{gid, "user", "someone-else", "ITServiceOwner"});
+    SECTION("a non-owner is still denied even when someone ELSE holds a leftover row") {
+        // The caller's own authority decides, never the group's rows: a leftover row held by
+        // another principal changes nothing for this caller.
+        yuzu::test::plant_group_role_row_confirmed(
+            h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+            GroupRoleAssignment{gid, "user", "someone-else", "ITServiceOwner"});
 
         h.perm_override = [](const std::string& securable, const std::string& op) {
             return !(securable == "UserManagement" && op == "Read");
@@ -301,12 +302,12 @@ TEST_CASE("GET /management-groups/{id}/roles requires the floored UserManagement
         CHECK(res->status == 403);
     }
 
-    SECTION("guardian-confinement-2298 §3e: ITServiceOwner OF THIS GROUP does NOT "
+    SECTION("guardian-confinement-2298 §3e: a leftover ITServiceOwner row does NOT "
              "save a service-scoped token") {
-        // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm
-        // and this test.
-        yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                         GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+        // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+        yuzu::test::plant_group_role_row_confirmed(
+            h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+            GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
 
         h.perm_override = [](const std::string& securable, const std::string& op) {
             return !(securable == "UserManagement" && op == "Read");
@@ -319,13 +320,131 @@ TEST_CASE("GET /management-groups/{id}/roles requires the floored UserManagement
 }
 
 // ---------------------------------------------------------------------------
+// #7858: the roles listing is the remediation read for a leftover row, so a degraded store must
+// answer a retryable 503, never a 200 with an empty list that reads as "this group has no roles".
+// A genuinely empty group still answers 200 with an empty list, and a populated one is unchanged.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("GET /management-groups/{id}/roles: an empty group is 200 [], a populated one lists "
+          "every row including a leftover ITServiceOwner row",
+          "[pg][rest][mgmt_group][roles][degrade]") {
+    GroupRolesHarness h;
+
+    ManagementGroup g;
+    g.name = "roles-listing";
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto grp = h.mgmt_bundle->create_group(g);
+    REQUIRE(grp.has_value());
+    const std::string gid = *grp;
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+
+    auto empty = h.sink.Get(path);
+    REQUIRE(empty);
+    CHECK(empty->status == 200);
+    auto empty_body = nlohmann::json::parse(empty->body);
+    REQUIRE(empty_body.contains("data"));
+    CHECK(empty_body["data"].is_array());
+    CHECK(empty_body["data"].empty());
+
+    REQUIRE(h.mgmt_bundle->assign_role(GroupRoleAssignment{gid, "user", "alice", "Viewer"}).has_value());
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "bob", "ITServiceOwner"});
+
+    auto full = h.sink.Get(path);
+    REQUIRE(full);
+    CHECK(full->status == 200);
+    auto full_body = nlohmann::json::parse(full->body);
+    REQUIRE(full_body["data"].is_array());
+    REQUIRE(full_body["data"].size() == 2);
+    CHECK(full_body["data"][0]["role_name"] == "ITServiceOwner");
+    CHECK(full_body["data"][0]["principal_id"] == "bob");
+    CHECK(full_body["data"][1]["role_name"] == "Viewer");
+}
+
+TEST_CASE("GET /management-groups/{id}/roles: a degraded store is a retryable 503, never an empty "
+          "200",
+          "[rest][mgmt_group][roles][degrade]") {
+    // No database: a construct-invalid pool leaves the store closed, so every read degrades.
+    yuzu::server::pg::PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+    ManagementGroupStore closed_store{pool};
+    REQUIRE_FALSE(closed_store.is_open());
+
+    yuzu::MetricsRegistry metrics;
+    RestApiV1 api;
+    yuzu::server::test::TestRouteSink sink;
+    auto auth_fn = [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "tester";
+        s.role = auth::Role::user;
+        s.principal_kind = "human";
+        return s;
+    };
+    auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                      const std::string&) { return true; };
+    auto audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                       const std::string&, const std::string&, const std::string&) { return true; };
+    api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+                        /*rbac_store=*/nullptr,
+                        /*mgmt_store=*/&closed_store,
+                        /*token_store=*/nullptr,
+                        /*quarantine_store=*/nullptr,
+                        /*response_store=*/nullptr,
+                        /*instruction_store=*/nullptr,
+                        /*execution_tracker=*/nullptr,
+                        /*schedule_engine=*/nullptr,
+                        /*approval_manager=*/nullptr,
+                        /*tag_store=*/nullptr,
+                        /*audit_store=*/nullptr,
+                        /*tag_push_fn=*/{},
+                        /*inventory_store=*/nullptr,
+                        /*product_pack_store=*/nullptr,
+                        /*sw_deploy_store=*/nullptr,
+                        /*device_token_store=*/nullptr,
+                        /*license_store=*/nullptr,
+                        /*guaranteed_state_store=*/nullptr,
+                        /*metrics_registry=*/&metrics,
+                        /*session_revoke_fn=*/{},
+                        /*execution_event_bus=*/nullptr,
+                        /*result_set_store=*/nullptr,
+                        /*command_dispatch_fn=*/{},
+                        /*step_up_fn=*/{},
+                        /*guardian_push_fn=*/{},
+                        /*dex_perf_fn=*/{},
+                        /*network_api=*/{},
+                        /*lockout_clear_fn=*/{},
+                        /*baseline_store=*/nullptr,
+                        /*scoped_perm_fn=*/{},
+                        /*software_inventory_store=*/nullptr,
+                        /*response_scope_fn=*/{},
+                        /*engine_principal_store=*/nullptr,
+                        /*access_review_store=*/nullptr,
+                        /*auth_db=*/nullptr,
+                        /*directory_sync=*/nullptr);
+
+    auto res = sink.Get("/api/v1/management-groups/deadbeef0000/roles");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    auto body = nlohmann::json::parse(res->body);
+    CHECK_FALSE(body.contains("data"));
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == 503);
+    CHECK(body["error"]["message"] == "management group store read degraded");
+    CHECK(body["error"]["retry_after_ms"] == 2000);
+    // The store's own text is never echoed.
+    CHECK(res->body.find("yuzu_invalid_keyword") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
 // guardian-confinement-2298 PR3 §3e sweep finding: POST/DELETE on this same
 // path had ZERO existing test coverage and used a direct
 // rbac_store->check_permission call bypassing require_permission (the §3a
 // flip) entirely. Fixed to route through perm_fn's probe-response form
-// (matching the GET handler above), with the ITServiceOwner-of-this-group
-// fallback skipped for a service-scoped token — same reasoning as GET's new
-// section above.
+// (matching the GET handler above); a service-scoped token is refused at the gate
+// (same reasoning as GET's section above).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("POST /management-groups/{id}/roles: fleet-wide ManagementGroup:Write "
@@ -484,13 +603,13 @@ TEST_CASE("POST /management-groups/{id}/roles: ForensicsAnalyst is refused at gr
     CHECK(ok->status == 201);
 }
 
-// The group-scope allow-list is the ONLY thing keeping a management-group-scoped Forensics:Read
-// grant from being authored through this route: nothing else can author a group-scoped grant of a
-// role that holds it. The Forensics response-read resolver has no scoped branch (#4990), so this
-// pin guards the older per-device scoped Forensics gate (app_usage_routes.cpp and the MCP
-// get_agent_app_usage tool), a different consumer outside that finding. This case derives the
-// answer from the real handler and the real seeded role list, so widening the list fails here by
-// name rather than passing because a hand-copied list in a test moved with it.
+// The group-scope allow-list keeps a management-group-scoped Forensics:Read grant from being
+// authored through this route (the store also refuses the two built-in roles that hold it, #7858,
+// but not a custom role carrying it). The Forensics response-read resolver has no scoped branch
+// (#4990), so this pin guards the older per-device scoped Forensics gate (app_usage_routes.cpp and
+// the MCP get_agent_app_usage tool), a different consumer outside that finding. This case derives
+// the answer from the real handler and the real seeded role list, so widening the list fails here
+// by name rather than passing because a hand-copied list in a test moved with it.
 TEST_CASE("POST /management-groups/{id}/roles: the group-scope allow-list is exactly "
           "{Operator, Viewer}; widening it makes the per-device scoped Forensics:Read gate reachable "
           "(re-review that gate, #4990)",
@@ -529,8 +648,8 @@ TEST_CASE("POST /management-groups/{id}/roles: the group-scope allow-list is exa
     CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 2);
 }
 
-TEST_CASE("POST /management-groups/{id}/roles: ITServiceOwner OF THIS GROUP is "
-          "allowed without ManagementGroup:Write (regression)",
+TEST_CASE("POST /management-groups/{id}/roles: a leftover ITServiceOwner row does NOT admit "
+          "without ManagementGroup:Write",
           "[pg][rest][mgmt_group][authz][security_scope]") {
     GroupRolesHarness h;
     ManagementGroup g;
@@ -540,10 +659,10 @@ TEST_CASE("POST /management-groups/{id}/roles: ITServiceOwner OF THIS GROUP is "
     auto grp = h.mgmt_bundle->create_group(g);
     REQUIRE(grp.has_value());
     const std::string gid = *grp;
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm
-    // and this test.
-    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
 
     h.perm_override = [](const std::string& securable, const std::string& op) {
         return !(securable == "ManagementGroup" && op == "Write");
@@ -551,11 +670,15 @@ TEST_CASE("POST /management-groups/{id}/roles: ITServiceOwner OF THIS GROUP is "
     auto res = h.sink.Post("/api/v1/management-groups/" + gid + "/roles",
                            R"({"principal_id":"someone","role_name":"Viewer"})");
     REQUIRE(res);
-    CHECK(res->status == 201);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("forbidden") != std::string::npos);
+    CHECK(h.write_probes == 1); // the first gate only; no re-check ran
+    CHECK(h.audits.empty());    // no management_group.* row: the gate refused first
+    CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 1); // only the planted row
 }
 
 TEST_CASE("POST /management-groups/{id}/roles: a service-scoped token is denied "
-          "even as ITServiceOwner of the group",
+          "even holding a leftover ITServiceOwner row",
           "[pg][rest][mgmt_group][authz][security_scope]") {
     GroupRolesHarness h;
     ManagementGroup g;
@@ -565,10 +688,10 @@ TEST_CASE("POST /management-groups/{id}/roles: a service-scoped token is denied 
     auto grp = h.mgmt_bundle->create_group(g);
     REQUIRE(grp.has_value());
     const std::string gid = *grp;
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm
-    // and this test.
-    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
 
     h.perm_override = [](const std::string& securable, const std::string& op) {
         return !(securable == "ManagementGroup" && op == "Write");
@@ -605,7 +728,7 @@ TEST_CASE("DELETE /management-groups/{id}/roles: fleet-wide ManagementGroup:Writ
 }
 
 TEST_CASE("DELETE /management-groups/{id}/roles: a service-scoped token is denied "
-          "even as ITServiceOwner of the group",
+          "even holding a leftover ITServiceOwner row",
           "[pg][rest][mgmt_group][authz][security_scope]") {
     GroupRolesHarness h;
     ManagementGroup g;
@@ -615,10 +738,10 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a service-scoped token is denie
     auto grp = h.mgmt_bundle->create_group(g);
     REQUIRE(grp.has_value());
     const std::string gid = *grp;
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm
-    // and this test.
-    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
 
     h.perm_override = [](const std::string& securable, const std::string& op) {
         return !(securable == "ManagementGroup" && op == "Write");
@@ -632,19 +755,22 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a service-scoped token is denie
 }
 
 // ---------------------------------------------------------------------------
-// One owner-arm predicate (mgmt_group_owner_gate.hpp): the ITServiceOwner-of-this-group
-// fallback on GET/POST/DELETE refuses MCP-tier and engine-classed sessions, and DELETE limits
-// a caller admitted ONLY by that arm to the roles POST can delegate.
+// A leftover group-scoped ITServiceOwner row (the store refuses to author one; only a direct database
+// write leaves it behind) confers no authority at any role route or at the
+// service-token mint. Authority is the fleet-wide permission alone: GET roles needs
+// ManagementGroup:Read and UserManagement:Read, POST and DELETE roles and the mint need
+// ManagementGroup:Write. Every case plants the row through the SQL seam and confirms the
+// LISTING read sees it first, so a refusal cannot pass because the row was never stored.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-struct OwnerArmFixture {
+struct StaleOwnerRowFixture {
     GroupRolesHarness h;
     std::string gid;
 
-    OwnerArmFixture(const char* group_name, bool caller_is_owner = true,
-                    bool with_token_store = false)
+    StaleOwnerRowFixture(const char* group_name, bool caller_holds_row = true,
+                         bool with_token_store = false)
         : h(with_token_store) {
         ManagementGroup g;
         g.name = group_name;
@@ -653,15 +779,16 @@ struct OwnerArmFixture {
         auto grp = h.mgmt_bundle->create_group(g);
         REQUIRE(grp.has_value());
         gid = *grp;
-        if (caller_is_owner) {
-            // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes the
-            // owner arm and these tests.
-            yuzu::test::plant_group_role_row(
-                h.mgmt_bundle.dsn(), GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+        if (caller_holds_row) {
+            // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+            yuzu::test::plant_group_role_row_confirmed(
+                h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+                GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
         }
     }
 
-    // The fleet-wide arm is denied for every case below, so only the owner arm can admit.
+    // The fleet-wide permissions are denied for every case below: only the leftover row is left,
+    // and it must admit nothing.
     void deny_fleet_wide() {
         h.perm_override = [](const std::string& securable, const std::string& op) {
             return !((securable == "ManagementGroup" && op == "Write") ||
@@ -679,84 +806,81 @@ constexpr const char* kViewerRow = R"({"principal_id":"someone","role_name":"Vie
 
 } // namespace
 
-TEST_CASE("management-group roles routes: the owner arm refuses an MCP-tier session on REST",
+TEST_CASE("management-group roles routes: a leftover owner row admits no session kind on GET, POST "
+          "or DELETE (nine cells)",
           "[pg][rest][mgmt_group][authz][owner_gate]") {
-    OwnerArmFixture f("owner-gate-tier");
-    f.deny_fleet_wide();
-    f.h.mock_mcp_tier = "readonly";
+    struct Kind {
+        const char* label;
+        const char* tier;
+        const char* principal_kind;
+    };
+    // An ordinary human session (admitted by the row before), an MCP-tier session and an
+    // engine-classed session: all refused now, by the missing fleet-wide permission.
+    for (const Kind& kind : {Kind{"human", "", "human"}, Kind{"readonly tier", "readonly", "human"},
+                             Kind{"engine", "", "engine"}}) {
+        INFO(kind.label);
+        StaleOwnerRowFixture f((std::string("owner-gate-") + kind.label).c_str());
+        f.deny_fleet_wide();
+        f.h.mock_mcp_tier = kind.tier;
+        f.h.mock_principal_kind = kind.principal_kind;
 
-    auto get = f.h.sink.Get("/api/v1/management-groups/" + f.gid + "/roles");
-    REQUIRE(get);
-    CHECK(get->status == 403);
+        auto get = f.h.sink.Get("/api/v1/management-groups/" + f.gid + "/roles");
+        REQUIRE(get);
+        CHECK(get->status == 403);
+        CHECK(get->body.find("forbidden") != std::string::npos);
 
-    auto post = f.h.sink.Post("/api/v1/management-groups/" + f.gid + "/roles", kViewerRow);
-    REQUIRE(post);
-    CHECK(post->status == 403);
+        f.h.write_probes = 0;
+        auto post = f.h.sink.Post("/api/v1/management-groups/" + f.gid + "/roles", kViewerRow);
+        REQUIRE(post);
+        CHECK(post->status == 403);
+        CHECK(post->body.find("forbidden") != std::string::npos);
+        CHECK(f.h.write_probes == 1);
 
-    auto del = f.del(kViewerRow);
-    REQUIRE(del);
-    CHECK(del->status == 403);
-    CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).size() == 1); // only the owner row
+        f.h.write_probes = 0;
+        auto del = f.del(kViewerRow);
+        REQUIRE(del);
+        CHECK(del->status == 403);
+        CHECK(del->body.find("forbidden") != std::string::npos);
+        CHECK(f.h.write_probes == 1);
 
-    // The same caller without a tier is still admitted: the refusal is the tier.
-    f.h.mock_mcp_tier.clear();
-    auto ok = f.h.sink.Get("/api/v1/management-groups/" + f.gid + "/roles");
-    REQUIRE(ok);
-    CHECK(ok->status == 200);
+        CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).size() == 1); // only the leftover row
+        for (const auto& a : f.h.audits)
+            CHECK(a.action.rfind("management_group.", 0) != 0);
+    }
 }
 
-TEST_CASE("management-group roles routes: the owner arm refuses an engine-classed session",
+TEST_CASE("DELETE /management-groups/{id}/roles: a caller holding only a leftover owner row can "
+          "remove no row at all",
           "[pg][rest][mgmt_group][authz][owner_gate]") {
-    OwnerArmFixture f("owner-gate-engine");
-    f.deny_fleet_wide();
-    f.h.mock_principal_kind = "engine";
-
-    auto get = f.h.sink.Get("/api/v1/management-groups/" + f.gid + "/roles");
-    REQUIRE(get);
-    CHECK(get->status == 403);
-
-    auto post = f.h.sink.Post("/api/v1/management-groups/" + f.gid + "/roles", kViewerRow);
-    REQUIRE(post);
-    CHECK(post->status == 403);
-
-    auto del = f.del(kViewerRow);
-    REQUIRE(del);
-    CHECK(del->status == 403);
-    CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).size() == 1);
-}
-
-TEST_CASE("DELETE /management-groups/{id}/roles: an owner-arm caller removes only Operator and "
-          "Viewer rows",
-          "[pg][rest][mgmt_group][authz][owner_gate]") {
-    OwnerArmFixture f("owner-gate-delete");
-    // Planted by SQL: the store refuses a group-scoped ITServiceOwner (the DELETE path stays
-    // unrestricted so an existing row is removable).
-    yuzu::test::plant_group_role_row(f.h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{f.gid, "user", "peer", "ITServiceOwner"});
+    StaleOwnerRowFixture f("owner-gate-delete");
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        f.h.mgmt_bundle.dsn(), *f.h.mgmt_bundle,
+        GroupRoleAssignment{f.gid, "user", "peer", "ITServiceOwner"});
     REQUIRE(f.h.mgmt_bundle->assign_role(GroupRoleAssignment{f.gid, "user", "op1", "Operator"})
                 .has_value());
     f.deny_fleet_wide();
 
-    // A peer owner row is refused with removal wording (not POST's "delegated" text);
-    // nothing is removed.
-    auto refused = f.del(R"({"principal_id":"peer","role_name":"ITServiceOwner"})");
-    REQUIRE(refused);
-    CHECK(refused->status == 403);
-    CHECK(refused->body.find("can remove only Operator and Viewer roles") != std::string::npos);
-    CHECK(refused->body.find("can be delegated") == std::string::npos);
-    CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).size() == 3);
-
-    // An Operator row is removed.
-    auto removed = f.del(R"({"principal_id":"op1","role_name":"Operator"})");
-    REQUIRE(removed);
-    CHECK(removed->status == 200);
-    CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).size() == 2);
+    // An Operator row, a peer owner row and the caller's own row: one refusal each, one text.
+    for (const char* body : {R"({"principal_id":"op1","role_name":"Operator"})",
+                             R"({"principal_id":"peer","role_name":"ITServiceOwner"})",
+                             R"({"principal_id":"tester","role_name":"ITServiceOwner"})"}) {
+        INFO(body);
+        auto res = f.del(body);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("forbidden") != std::string::npos);
+        CHECK(res->body.find("can remove only") == std::string::npos);
+        CHECK(res->body.find("can be delegated") == std::string::npos);
+    }
+    CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).size() == 3); // nothing removed
+    CHECK(f.h.audits.empty());
 }
 
 TEST_CASE("DELETE /management-groups/{id}/roles: a fleet-wide ManagementGroup:Write holder may "
           "still remove an ITServiceOwner row",
           "[pg][rest][mgmt_group][authz][owner_gate]") {
-    OwnerArmFixture f("owner-gate-delete-fleet", /*caller_is_owner=*/false);
+    StaleOwnerRowFixture f("owner-gate-delete-fleet", /*caller_holds_row=*/false);
     // Planted by SQL: the store refuses a group-scoped ITServiceOwner (the DELETE path stays
     // unrestricted so an existing row is removable).
     yuzu::test::plant_group_role_row(f.h.mgmt_bundle.dsn(),
@@ -768,31 +892,64 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a fleet-wide ManagementGroup:Wr
     CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).empty());
 }
 
-TEST_CASE("GET /management-groups/{id}/roles: a human session without a tier is still admitted "
-          "by the owner arm (positive pin)",
+TEST_CASE("DELETE /management-groups/{id}/roles: removing an ITServiceOwner row writes the "
+          "audit-first rows",
           "[pg][rest][mgmt_group][authz][owner_gate]") {
-    OwnerArmFixture f("owner-gate-positive");
-    f.deny_fleet_wide();
-    auto res = f.h.sink.Get("/api/v1/management-groups/" + f.gid + "/roles");
+    StaleOwnerRowFixture f("owner-gate-delete-fleet-audit", /*caller_holds_row=*/false);
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        f.h.mgmt_bundle.dsn(), *f.h.mgmt_bundle,
+        GroupRoleAssignment{f.gid, "user", "peer", "ITServiceOwner"});
+
+    auto res = f.del(R"({"principal_id":"peer","role_name":"ITServiceOwner"})");
     REQUIRE(res);
     CHECK(res->status == 200);
+
+    // Audit-first, as for any removal: the `attempted` row, then the outcome row, both keyed on
+    // the removed pair.
+    REQUIRE(f.h.audits.size() == 2);
+    CHECK(f.h.audits[0].action == "management_group.unassign_role");
+    CHECK(f.h.audits[0].result == "attempted");
+    CHECK(f.h.audits[0].detail == "peer:ITServiceOwner");
+    CHECK(f.h.audits[1].action == "management_group.unassign_role");
+    CHECK(f.h.audits[1].result == "success");
+    CHECK(f.h.audits[1].detail == "peer:ITServiceOwner; removed=true");
+}
+
+TEST_CASE("DELETE /management-groups/{id}/roles: a fleet-wide ManagementGroup:Write holder removes "
+          "a row of any role name",
+          "[pg][rest][mgmt_group][authz][owner_gate]") {
+    StaleOwnerRowFixture f("owner-gate-delete-any-role", /*caller_holds_row=*/false);
+    // Planted by SQL: a role name the routes would never delegate.
+    yuzu::test::plant_group_role_row_confirmed(
+        f.h.mgmt_bundle.dsn(), *f.h.mgmt_bundle,
+        GroupRoleAssignment{f.gid, "user", "peer", "SomeCustomRole"});
+
+    auto res = f.del(R"({"principal_id":"peer","role_name":"SomeCustomRole"})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("\"removed\":true") != std::string::npos);
+    CHECK(f.h.mgmt_bundle->get_group_roles(f.gid).empty());
 }
 
 // ---------------------------------------------------------------------------
-// The REST service-scoped token mint (POST /api/v1/tokens with scope_service) decides the SAME
-// owner arm, against the "Service: <name>" group, with the fleet-wide ManagementGroup:Write
-// denied. The arm is reached only with RBAC enabled.
+// The REST service-scoped token mint (POST /api/v1/tokens with scope_service) needs the
+// fleet-wide ManagementGroup:Write and nothing else: a role row held on the "Service: <name>"
+// group does not admit. The check is reached only with RBAC enabled.
 // ---------------------------------------------------------------------------
 
 namespace {
 
 constexpr const char* kServiceGroup = "Service: payroll";
+constexpr const char* kMintDeniedText =
+    "minting a service-scoped token requires the ManagementGroup:Write permission";
 
-struct MintFixture : OwnerArmFixture {
-    explicit MintFixture(bool caller_is_owner = true)
-        : OwnerArmFixture(kServiceGroup, caller_is_owner, /*with_token_store=*/true) {
+struct MintFixture : StaleOwnerRowFixture {
+    explicit MintFixture(bool caller_holds_row = true, bool fleet_wide = false)
+        : StaleOwnerRowFixture(kServiceGroup, caller_holds_row, /*with_token_store=*/true) {
         REQUIRE(h.rbac.set_rbac_enabled(true).has_value());
-        deny_fleet_wide();
+        if (!fleet_wide)
+            deny_fleet_wide();
     }
 };
 
@@ -805,9 +962,24 @@ auto mint_service_token(MintFixture& f) {
 
 } // namespace
 
-TEST_CASE("POST /tokens: an ITServiceOwner of the service group mints a service-scoped token",
+TEST_CASE("POST /tokens: a leftover owner row on the service group does not mint a service-scoped "
+          "token",
           "[pg][rest][token][authz][owner_gate]") {
     MintFixture f;
+    auto res = mint_service_token(f);
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find(kMintDeniedText) != std::string::npos);
+    CHECK(res->body.find("ITServiceOwner") == std::string::npos);
+    CHECK(res->body.find("payroll") == std::string::npos); // the service name is not echoed
+    const auto tokens = f.h.api_tokens.value()->list_tokens();
+    REQUIRE(tokens.has_value());
+    CHECK(tokens->empty());
+}
+
+TEST_CASE("POST /tokens: a fleet-wide ManagementGroup:Write holder mints a service-scoped token",
+          "[pg][rest][token][authz][owner_gate]") {
+    MintFixture f(/*caller_holds_row=*/false, /*fleet_wide=*/true);
     auto res = mint_service_token(f);
     REQUIRE(res);
     CHECK(res->status == 201);
@@ -816,42 +988,61 @@ TEST_CASE("POST /tokens: an ITServiceOwner of the service group mints a service-
     CHECK(tokens->size() == 1);
 }
 
-TEST_CASE("POST /tokens: a caller who does not own the service group is refused",
+TEST_CASE("POST /tokens: a caller without the permission and without a row is refused",
           "[pg][rest][token][authz][owner_gate]") {
-    MintFixture f(/*caller_is_owner=*/false);
+    MintFixture f(/*caller_holds_row=*/false);
     auto res = mint_service_token(f);
     REQUIRE(res);
     CHECK(res->status == 403);
-    CHECK(res->body.find("ITServiceOwner authority required") != std::string::npos);
+    CHECK(res->body.find(kMintDeniedText) != std::string::npos);
     const auto tokens = f.h.api_tokens.value()->list_tokens();
     REQUIRE(tokens.has_value());
     CHECK(tokens->empty());
 }
 
-TEST_CASE("POST /tokens: the owner arm refuses an MCP-tier session on REST",
+TEST_CASE("POST /tokens: a leftover owner row admits neither an MCP-tier nor an engine-classed "
+          "session, and the no-tier human is refused too",
           "[pg][rest][token][authz][owner_gate]") {
-    MintFixture f;
-    f.h.mock_mcp_tier = "readonly";
-    auto res = mint_service_token(f);
-    REQUIRE(res);
-    CHECK(res->status == 403);
-    CHECK(res->body.find("ITServiceOwner authority required") != std::string::npos);
+    {
+        MintFixture f;
+        f.h.mock_mcp_tier = "readonly";
+        auto res = mint_service_token(f);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find(kMintDeniedText) != std::string::npos);
 
-    // The same caller without a tier is admitted: the refusal above is the tier.
-    f.h.mock_mcp_tier.clear();
-    auto ok = mint_service_token(f);
-    REQUIRE(ok);
-    CHECK(ok->status == 201);
+        // The same caller without a tier is refused as well: there is no arm to carry it.
+        f.h.mock_mcp_tier.clear();
+        auto again = mint_service_token(f);
+        REQUIRE(again);
+        CHECK(again->status == 403);
+        CHECK(again->body.find(kMintDeniedText) != std::string::npos);
+    }
+    {
+        MintFixture f;
+        f.h.mock_principal_kind = "engine";
+        auto res = mint_service_token(f);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find(kMintDeniedText) != std::string::npos);
+    }
 }
 
-TEST_CASE("POST /tokens: the owner arm refuses an engine-classed session",
+TEST_CASE("POST /tokens: a service-scoped session is refused by the route's own ApiToken:Write "
+          "gate, not by the ManagementGroup:Write check",
           "[pg][rest][token][authz][owner_gate]") {
-    MintFixture f;
-    f.h.mock_principal_kind = "engine";
+    MintFixture f(/*caller_holds_row=*/true, /*fleet_wide=*/true);
+    f.h.mock_token_scope_service = "payroll";
+    f.h.perm_override = [](const std::string& securable, const std::string& op) {
+        return !(securable == "ApiToken" && op == "Write"); // the default-deny a scoped token meets
+    };
     auto res = mint_service_token(f);
     REQUIRE(res);
     CHECK(res->status == 403);
-    CHECK(res->body.find("ITServiceOwner authority required") != std::string::npos);
+    CHECK(res->body.find(kMintDeniedText) == std::string::npos);
+    const auto tokens = f.h.api_tokens.value()->list_tokens();
+    REQUIRE(tokens.has_value());
+    CHECK(tokens->empty());
 }
 
 // Member and role writes: text validation first, then the store result decides the answer.
@@ -1345,17 +1536,17 @@ TEST_CASE("management-group mutations: a caller without ManagementGroup:Write ge
         CHECK(h.mgmt_bundle->get_members(gid).size() == 1);
     }
 
-    SECTION("an ITServiceOwner of the group still gets the 400 and the denied row") {
-        // Planted by SQL: the store refuses a group-scoped ITServiceOwner. PR-1b deletes this arm.
-        yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                         GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    SECTION("a holder of a leftover ITServiceOwner row gets the permission answer too") {
+        // Planted by SQL: the store refuses a group-scoped ITServiceOwner. The row admits
+        // nothing, so the caller is refused at the gate like any other caller without Write.
+        yuzu::test::plant_group_role_row_confirmed(
+            h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+            GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
         auto res = h.sink.Post("/api/v1/management-groups/" + gid + "/roles",
                                R"({"principal_id":"someone","role_name":"View\u0000er"})");
         REQUIRE(res);
-        CHECK(res->status == 400);
-        REQUIRE(h.audits.size() == 1);
-        CHECK(h.audits[0].result == "denied");
-        CHECK(h.audits[0].detail == "invalid_role_name");
+        CHECK(res->status == 403);
+        CHECK(h.audits.empty()); // no management_group.* row for a refused caller
     }
 }
 
@@ -1466,6 +1657,7 @@ TEST_CASE("mgmt_group_error: every std::unexpected literal in management_group_s
         "cannot delete root group",
         "engine principals cannot hold scoped role assignments in this release",
         "a group with that name already exists",
+        "group changed since it was read; read it again and retry",
         "this role cannot be assigned at management-group scope",
     };
     // Faults of the read paths (get_assignments_for_principal, get_member_agents_in_subtrees),
@@ -1492,13 +1684,15 @@ TEST_CASE("mgmt_group_error: every std::unexpected literal in management_group_s
                        "or name it in this test");
         }
     }
-    // The file holds 47 literals today (28 faults, 15 validation occurrences of 10 distinct
-    // messages, 4 read-path). Minimum floors equal to those counts, so a change in literal shape
-    // cannot silently shrink what the scan sees. Messages RbacStore::validate_assignment returns
-    // through `v.error()` are not literals in this file and are outside the scan.
-    CHECK(seen >= 47);
-    CHECK(faults >= 28);
-    CHECK(validations >= 15);
+    // The file holds 54 literals today (32 faults, 18 validation occurrences of 11 distinct
+    // messages, 4 read-path; #8703 folded remove_member's "pool acquire timed out" into its one
+    // "remove_member failed: " literal, so one fault literal fewer than before), counted with this test's own pattern. Minimum floors equal to those
+    // counts, so a change in literal shape cannot silently shrink what the scan sees. Messages
+    // RbacStore::validate_assignment returns through `v.error()` are not literals in this file
+    // and are outside the scan.
+    CHECK(seen >= 54);
+    CHECK(faults >= 32);
+    CHECK(validations >= 18);
     CHECK(reads >= 4);
 }
 
@@ -1746,24 +1940,26 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: a session or permissio
     }
 }
 
-// A removal re-check is never wider than the first decision (security review of #6969): a caller
-// admitted through the fleet-wide permission who is ALSO ITServiceOwner of the group, and who
-// loses the fleet-wide permission after the `attempted` row, keeps only the owner arm, which may
-// touch Operator and Viewer rows and nothing else.
-TEST_CASE("DELETE /management-groups/{id}/roles: a lost fleet-wide permission leaves the owner arm, "
-          "which may remove only Operator and Viewer rows (#6969)",
+// The re-check asks the fleet-wide permission AGAIN and nothing else (security review of #6969):
+// a caller admitted through ManagementGroup:Write who also holds a leftover owner row, and who
+// loses the permission after the `attempted` row, is refused whatever the row says: the row is
+// not a second route to finish the write. This is the fail-open tripwire for the re-check.
+TEST_CASE("DELETE /management-groups/{id}/roles: a permission lost after the attempted row is "
+          "refused even for a holder of a leftover owner row (#6969)",
           "[pg][rest][mgmt_group][6969][audit-first]") {
     GroupRolesHarness h;
     const std::string gid = make_group(h, "mg-roles-owner-downgrade");
     const std::string path = "/api/v1/management-groups/" + gid + "/roles";
     // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
-    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
-    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{gid, "user", "peer", "ITServiceOwner"});
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "peer", "ITServiceOwner"});
     REQUIRE(h.mgmt_bundle->assign_role(GroupRoleAssignment{gid, "user", "viewer1", "Viewer"})
                 .has_value());
-    h.perm_revoked_after_attempted = true; // the fleet-wide arm admits first, then is lost
+    h.perm_revoked_after_attempted = true; // the fleet-wide permission admits first, then is lost
 
     SECTION("a peer owner's ITServiceOwner row is refused and kept") {
         auto res = h.sink.dispatch("DELETE", path,
@@ -1781,16 +1977,32 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a lost fleet-wide permission le
         CHECK(h.audits[1].detail == "permission_revoked peer:ITServiceOwner");
     }
 
-    SECTION("a Viewer row is still removable through the owner arm") {
+    SECTION("a Viewer row is refused and kept too: the row is not a second route") {
         auto res = h.sink.dispatch("DELETE", path,
                                    R"({"principal_id":"viewer1","role_name":"Viewer"})",
                                    "application/json");
         REQUIRE(res);
-        CHECK(res->status == 200);
-        CHECK(res->body.find("\"removed\":true") != std::string::npos);
+        CHECK(res->status == 403);
+        bool viewer_kept = false;
+        for (const auto& r : h.mgmt_bundle->get_group_roles(gid))
+            viewer_kept = viewer_kept || (r.principal_id == "viewer1" && r.role_name == "Viewer");
+        CHECK(viewer_kept);
         REQUIRE(h.audits.size() == 2);
-        CHECK(h.audits[1].result == "success");
-        CHECK(h.audits[1].detail == "viewer1:Viewer; removed=true");
+        CHECK(h.audits[0].result == "attempted");
+        CHECK(h.audits[1].result == "failure");
+        CHECK(h.audits[1].detail == "permission_revoked viewer1:Viewer");
+    }
+
+    SECTION("an assignment is refused and nothing is written") {
+        auto res = h.sink.Post(path, R"({"principal_id":"someone","role_name":"Viewer"})");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        for (const auto& r : h.mgmt_bundle->get_group_roles(gid))
+            CHECK(r.principal_id != "someone");
+        REQUIRE(h.audits.size() == 2);
+        CHECK(h.audits[0].result == "attempted");
+        CHECK(h.audits[1].result == "failure");
+        CHECK(h.audits[1].detail == "permission_revoked someone:Viewer");
     }
 }
 
@@ -1914,30 +2126,33 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: every row of a call is
     CHECK_FALSE(h.audits[0].bound);
 }
 
-TEST_CASE("POST and DELETE /management-groups/{id}/roles: a caller admitted only as owner is "
-          "asked for the fleet-wide permission once, at the first gate, never again (#6969)",
+TEST_CASE("POST and DELETE /management-groups/{id}/roles: a caller holding only a leftover owner "
+          "row is refused at the first gate, asked for the permission once (#6969)",
           "[pg][rest][mgmt_group][6969][audit-first]") {
     GroupRolesHarness h;
     const std::string gid = make_group(h, "mg-roles-owner-probe-count");
     const std::string path = "/api/v1/management-groups/" + gid + "/roles";
-    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
-                                     GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    // Planted by SQL: the store refuses a group-scoped ITServiceOwner.
+    yuzu::test::plant_group_role_row_confirmed(
+        h.mgmt_bundle.dsn(), *h.mgmt_bundle,
+        GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
     h.perm_override = [](const std::string& securable, const std::string& op) {
-        return !(securable == "ManagementGroup" && op == "Write"); // no fleet-wide arm
+        return !(securable == "ManagementGroup" && op == "Write"); // no fleet-wide permission
     };
 
     h.write_probes = 0;
     auto post = h.sink.Post(path, R"({"principal_id":"someone","role_name":"Viewer"})");
     REQUIRE(post);
-    CHECK(post->status == 201);
-    CHECK(h.write_probes == 1); // the first gate only: the owner arm carried the re-check
+    CHECK(post->status == 403);
+    CHECK(h.write_probes == 1); // the first gate only: no `attempted` row, so no re-check
 
     h.write_probes = 0;
     auto del = h.sink.dispatch("DELETE", path, R"({"principal_id":"someone","role_name":"Viewer"})",
                                "application/json");
     REQUIRE(del);
-    CHECK(del->status == 200);
+    CHECK(del->status == 403);
     CHECK(h.write_probes == 1);
+    CHECK(h.audits.empty());
 }
 
 TEST_CASE("POST /management-groups/{id}/roles: a group id longer than any group's is 404 with no "
@@ -2017,4 +2232,76 @@ TEST_CASE("POST /management-groups/{id}/roles: a lost group_not_found failure ro
     CHECK(res->status == 404);
     CHECK(res->has_header("Sec-Audit-Failed"));
     REQUIRE(h.audits.size() == 1); // the attempted row only
+}
+
+// ── mgmt_group_body_shape.hpp: the one body-shape check (no database) ───────────
+
+TEST_CASE("mgmt_group_body_is_object_of_strings: the type table", "[mgmt_group][body_shape]") {
+    using yuzu::server::kMgmtGroupMemberBodyFields;
+    using yuzu::server::kMgmtGroupRoleBodyFields;
+    using yuzu::server::kMgmtGroupWriteBodyFields;
+    using yuzu::server::mgmt_group_body_is_object_of_strings;
+    using nlohmann::json;
+
+    // An empty object, a named string and an UNNAMED wrong-typed field are all accepted.
+    CHECK(mgmt_group_body_is_object_of_strings(json::object(), kMgmtGroupWriteBodyFields));
+    CHECK(mgmt_group_body_is_object_of_strings(json{{"name", "x"}}, kMgmtGroupWriteBodyFields));
+    CHECK(mgmt_group_body_is_object_of_strings(json{{"unrelated", 5}}, kMgmtGroupWriteBodyFields));
+
+    // Every wrong JSON kind in a named field is refused, null included (present, not a string).
+    for (const json& bad : {json(5), json(nullptr), json(true), json::array(), json::object()}) {
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"name", bad}}, kMgmtGroupWriteBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"scope_expression", bad}},
+                                                         kMgmtGroupWriteBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"agent_id", bad}},
+                                                         kMgmtGroupMemberBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(json{{"principal_type", bad}},
+                                                         kMgmtGroupRoleBodyFields));
+    }
+
+    // A body that is not an object is refused for every field set.
+    for (const json& bad : {json(5), json(nullptr), json("s"), json::array(), json(true)}) {
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupWriteBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupMemberBodyFields));
+        CHECK_FALSE(mgmt_group_body_is_object_of_strings(bad, kMgmtGroupRoleBodyFields));
+    }
+}
+
+TEST_CASE("mgmt_group_update_fields_ok: names a writable field, carries no stranger",
+          "[mgmt_group][body_shape][sg5]") {
+    using yuzu::server::mgmt_group_update_fields_ok;
+    using nlohmann::json;
+    // One writable field is enough, each of the five, with or without the read-only echoes.
+    for (const char* f : {"name", "description", "parent_id", "membership_type", "scope_expression"})
+        CHECK(mgmt_group_update_fields_ok(json{{f, "x"}}));
+    CHECK(mgmt_group_update_fields_ok(
+        json{{"name", "x"}, {"id", "g"}, {"created_by", "u"}, {"created_at", 1}, {"updated_at", 2}, {"members", json::array()}}));
+    // An empty body, a typo, a read-only echo alone and an unknown member beside a good one all fail.
+    CHECK_FALSE(mgmt_group_update_fields_ok(json::object()));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"membership", "dynamic"}}));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"id", "g"}, {"updated_at", 2}}));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"name", "x"}, {"nmae", "y"}}));
+    // Not an object.
+    for (const json& bad : {json(5), json(nullptr), json("s"), json::array(), json(true)})
+        CHECK_FALSE(mgmt_group_update_fields_ok(bad));
+    // The MCP tool names its own extra members, and only those.
+    static constexpr std::array<const char*, 2> kExtra = {"group_id", "approval_id"};
+    CHECK(mgmt_group_update_fields_ok(json{{"group_id", "g"}, {"name", "x"}}, kExtra));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"group_id", "g"}}, kExtra));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"group_id", "g"}, {"name", "x"}, {"other", 1}}, kExtra));
+    CHECK_FALSE(mgmt_group_update_fields_ok(json{{"name", "x"}, {"group_id", "g"}}));
+}
+
+TEST_CASE("mgmt_group_body_shape: each fixed text names every field of its set",
+          "[mgmt_group][body_shape]") {
+    using namespace yuzu::server;
+    const auto names_all = [](std::string_view text, auto fields) {
+        for (const char* f : fields)
+            if (text.find(f) == std::string_view::npos)
+                return false;
+        return true;
+    };
+    CHECK(names_all(kMgmtGroupWriteBodyShapeText, kMgmtGroupWriteBodyFields));
+    CHECK(names_all(kMgmtGroupMemberBodyShapeText, kMgmtGroupMemberBodyFields));
+    CHECK(names_all(kMgmtGroupRoleBodyShapeText, kMgmtGroupRoleBodyFields));
 }

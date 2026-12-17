@@ -18,6 +18,10 @@
 // run_bounded_subprocess call is the impure shell; this header only ever
 // sees the outcome.
 
+#include <format>
+#include <string>
+#include <string_view>
+
 namespace yuzu::shared {
 
 // Whether a completed subprocess run should be treated as a DEGRADED
@@ -51,6 +55,34 @@ namespace yuzu::shared {
     if (output_truncated)
         return true;
     return !tolerate_nonzero_exit && exit_code != 0;
+}
+
+// Why a bounded run cannot be used: "" for a usable run, else one cause token.
+// The three flags come from `termination_reason`: `spawn_error`, `deadline` or
+// `cancelled`, and `exited`.
+//
+// `tool_ran` and `timed_out` are deliberately not inputs. The runner classes a
+// child killed at the deadline (or by a cancel) before exec was confirmed as
+// `deadline` / `cancelled` with `tool_ran == false`; that is a timeout, never a
+// spawn failure. A reported exec failure is `spawn_error` and always wins.
+//
+// A caller whose daily record must be left standing on a timeout passes a
+// bounded cause as `timeout_token` (yuzu/agent/bounded_status.hpp).
+[[nodiscard]] inline std::string
+subprocess_failure_cause(bool reason_is_spawn_error, bool reason_is_deadline_or_cancel,
+                         bool reason_is_exited, int exit_code, bool output_truncated,
+                         std::string_view timeout_token = "timed_out") {
+    if (reason_is_spawn_error)
+        return "spawn_error";
+    if (reason_is_deadline_or_cancel)
+        return std::string{timeout_token};
+    if (!reason_is_exited)
+        return "terminated";
+    if (output_truncated)
+        return "output_truncated";
+    if (exit_code != 0)
+        return std::format("exit_{}", exit_code);
+    return {};
 }
 
 } // namespace yuzu::shared

@@ -303,12 +303,13 @@ test_split_interlock_tripwire.py. Zero third-party dependencies (stdlib only).
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+import bounded_git  # noqa: E402  (bounded git listing, #9637)
 SELF = Path(__file__).resolve()
 
 SEARCH_ROOTS = ["agents/core/src", "server/core/src", "common/include"]
@@ -495,7 +496,7 @@ SENSITIVE_PATTERNS = [
     # on the agent side, validated only indirectly by the SERVER's
     # `derive_rule_spec`/`validate_assertion_params` before a structured rule
     # is ever pushed -- NOT a compile-time enum. `value_type` is now wrapped
-    # at both its call sites (guard_registry.cpp:403,525) and the exclusion
+    # at both its call sites (guard_registry.cpp) and the exclusion
     # is removed so this pattern checks that bracket like every other one.
     Pattern("key[value_name] (registry)", "\\\\{} [{}]"),
     # guard_registry.cpp's "(detected={}, type={}{})" enforce-FAILED line's
@@ -1644,13 +1645,13 @@ def _selfcheck() -> None:
         # constructed fixed literal as the ternary's un-wrapped branch, not a
         # bare quoted string -- must be recognised as safe too.
         'spdlog::critical("Guardian spark #4508: a wedge candidate survived a withdrawal of rule \'{}\' - the sweep was skipped or reordered", rule_id ? ::yuzu::log_id_token(*rule_id) : std::string{"<all>"});',
-        # the REAL guard_registry.cpp:523-525 shape: hive, key, value_type,
+        # the REAL guard_registry.cpp "watching" shape: hive, key, value_type,
         # value_name AND expected are now ALL wrapped -- value_type's bracket
         # was the one site the #4665 Phase-3 governance run's security-guardian
         # pass found still raw (the "closed-set string" theory it was excluded
         # under was wrong; see the pattern's own comment).
         'spdlog::info("Guardian RegistryGuard[{}]: watching {}\\\\{} [{}] (expect {}={}) [resilient]", log_id_token(cfg_.rule_id), log_key_token(cfg_.hive), log_key_token(cfg_.key), log_key_token(cfg_.value_type), log_key_token(cfg_.value_name), log_key_token(cfg_.expected));',
-        # the REAL guard_registry.cpp:392/399/407 success/failure shapes,
+        # the REAL guard_registry.cpp enforce success/failure shapes,
         # fully fixed: detected AND expected both wrapped.
         'spdlog::info("Guardian RegistryGuard[{}]: {} {}\\\\{} [{}] {} -> {} ({}us)", log_id_token(cfg_.rule_id), d.remediation_action, log_key_token(cfg_.hive), log_key_token(cfg_.key), log_key_token(cfg_.value_name), log_key_token(detected), log_key_token(cfg_.expected), d.remediation_latency_us);',
         # value_type now wrapped too (was the raw sibling this fixture existed
@@ -2347,12 +2348,13 @@ def _selfcheck() -> None:
 
 
 def _scanned_files() -> list[Path]:
-    out = subprocess.run(
-        ["git", "ls-files", "--", *SEARCH_ROOTS],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-    ).stdout
+    # Only the Guardian/Spark basenames are read, so only a skip-worktree one of them is refused.
+    tracked = bounded_git.ls_files(
+        REPO_ROOT, "--", *SEARCH_ROOTS,
+        reads=lambda rel: FILE_BASENAME_RE.match(rel.rsplit("/", 1)[-1]) is not None,
+    )
     files = []
-    for rel in out.splitlines():
+    for rel in tracked:
         p = REPO_ROOT / rel
         if p == SELF or not p.is_file():
             continue

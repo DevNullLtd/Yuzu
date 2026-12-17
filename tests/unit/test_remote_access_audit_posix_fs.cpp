@@ -1,7 +1,7 @@
 /**
  * test_remote_access_audit_posix_fs.cpp -- the REAL make_posix_fs binding over a TempDir: the
  * no-follow reads, the bounded Include listing, hop-by-hop dir-fd confinement under an opened
- * home, the home lister's uid filter, and the mount-table parser, exercised through the same
+ * home, the home lister's uid filter, and the shared mount-table reader, exercised through the same
  * Paths struct the Linux and macOS legs use. POSIX only; the body is compiled out on Windows
  * (the registration is unconditional).
  *
@@ -20,10 +20,15 @@
 
 #include "test_helpers.hpp"
 
+#include <mount_table_read.hpp>
+
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -52,6 +57,20 @@ auto mounts_of(std::string point) {
     return [point = std::move(point)] {
         return std::optional<std::vector<std::string>>{std::vector<std::string>{point}};
     };
+}
+
+/// The production composition of remote_access_audit_linux.cpp's p.mounts over a table text served in one read: the shared
+/// reader kept to the listed network types, reduced to its network mounts, and answered only when whole.
+std::optional<std::vector<std::string>> mounts_read_from(std::string table) {
+    namespace fsw = yuzu::shared::fs_walk;
+    return fsw::whole_mounts(fsw::network_mounts_of(fsw::read_mount_entries_stream(
+        [table = std::move(table), pos = std::size_t{0}](char* buf, std::size_t len) mutable -> ssize_t {
+            const std::size_t n = std::min(len, table.size() - pos);
+            std::memcpy(buf, table.data() + pos, n);
+            pos += n;
+            return static_cast<ssize_t>(n);
+        },
+        fsw::keeps_network_mount)));
 }
 
 struct Tree {
@@ -559,7 +578,7 @@ TEST_CASE("remote_access_audit posix fs: an unnormalised absolute AuthorizedKeys
     CHECK(l.status == StatusState::constrained);
 }
 
-TEST_CASE("remote_access_audit posix fs: network mount points come from the mount table",
+TEST_CASE("remote_access_audit posix fs: network mount points come from the shared mount-table reader",
           "[remote_access_audit][posix_fs]") {
     // CONSTRUCTED from proc(5): mount id, parent id, major:minor, root, mount point, options,
     // optional fields, the standalone "-", fstype, source, super options.
@@ -569,33 +588,25 @@ TEST_CASE("remote_access_audit posix fs: network mount points come from the moun
         "41 36 0:36 / /mnt/with\\040space rw - cifs //h/s rw\n"
         "42 36 0:37 / /mnt/opts rw,x=a-b - ext4 /dev/sdb rw,note=- - nfs\n"
         "43 36 0:38 / /srv/fuse rw - fuse.sshfs u@h:/ rw\n"
-        "44 36 0:39 / /srv/localfuse rw - fuse x rw\n"
-        "garbage line\n";
-    const auto m = yuzu::shared::network_mount_points(table);
-    CHECK(m == std::vector<std::string>{"/home/remote", "/mnt/with space", "/srv/fuse"});  // personal-data-ok: synthetic fixture account
-    CHECK(yuzu::shared::network_mount_points("").empty()); // a table with no lines is empty, not unreadable
-    CHECK(yuzu::shared::network_mount_points("36 35 98:0 / /only rw - tmpfs none rw\n").empty());
+        "44 36 0:39 / /srv/localfuse rw - fuse x rw\n";
+    CHECK(mounts_read_from(table) ==
+          std::vector<std::string>{"/home/remote", "/mnt/with space", "/srv/fuse"});  // personal-data-ok: synthetic fixture account
+    CHECK(mounts_read_from("") == std::vector<std::string>{}); // a table with no lines is empty, not unreadable
+    CHECK(mounts_read_from("36 35 98:0 / /only rw - tmpfs none rw\n") == std::vector<std::string>{});
 
-    Tree t;
-    t.write(t.at("mountinfo"), table);
-    const auto read = linux_mountinfo_prefixes(t.at("mountinfo").string());
-    REQUIRE(read.has_value());
-    CHECK(read->size() == 3);
-    CHECK_FALSE(linux_mountinfo_prefixes(t.at("absent").string()).has_value()); // unreadable != empty
-
-    // The bound: a table over the cap is unreadable (the guard then reports mounts_unreadable),
-    // never a silently truncated list. The cap is a parameter so the boundary needs no big file.
-    std::string dense;
-    while (dense.size() < 6000)
-        dense += "40 36 0:35 / /home/remote rw,relatime shared:5 - nfs4 srv:/export rw,vers=4.2\n";  // personal-data-ok: synthetic fixture account
-    t.write(t.at("dense"), dense);
-    CHECK_FALSE(linux_mountinfo_prefixes(t.at("dense").string(), 4096).has_value());
-    const auto fits = linux_mountinfo_prefixes(t.at("dense").string(), 8192);
-    REQUIRE(fits.has_value());
-    CHECK(fits->size() == dense.size() / std::string{"40 36 0:35 / /home/remote rw,relatime shared:5 - nfs4 srv:/export rw,vers=4.2\n"}.size());  // personal-data-ok: synthetic fixture account
-    // MUTATION: restoring the old 1 MiB default drops a container-dense node's guard entirely.
-    // The default holds fs.mount-max (100,000 mounts at ~160 bytes a line) in full.
-    static_assert(kMountinfoCap >= 100000 * 160);
+    // A row the parser cannot take is an unreadable table (the guard then reports keys:mounts_unreadable and guards
+    // nothing), never the mounts of the rows that did parse: a network mount on that row would be invisible.
+    CHECK_FALSE(mounts_read_from(table + "garbage line\n").has_value());
+    CHECK_FALSE(mounts_read_from("garbage line\n" + table).has_value());
+    // The reader's own bounds hold here: a failed read is unreadable, never a truncated list.
+    CHECK_FALSE(yuzu::shared::fs_walk::whole_mounts(yuzu::shared::fs_walk::network_mounts_of(
+                    yuzu::shared::fs_walk::read_mount_entries_stream(
+                        [](char*, std::size_t) -> ssize_t {
+                            errno = EIO;
+                            return -1;
+                        },
+                        yuzu::shared::fs_walk::keeps_network_mount)))
+                    .has_value());
 }
 
 TEST_CASE("remote_access_audit posix fs: config-side symlinks are followed as sshd follows them, key-side never",

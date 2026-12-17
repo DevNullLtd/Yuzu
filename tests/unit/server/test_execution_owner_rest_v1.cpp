@@ -18,6 +18,7 @@
 #include "test_execution_owner_engine.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 
 #include <yuzu/metrics.hpp>
 
@@ -80,7 +81,6 @@ struct RestV1 {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -104,7 +104,13 @@ struct RestV1 {
                             /*engine_principal_store=*/nullptr,
                             /*access_review_store=*/nullptr, /*auth_db=*/nullptr,
                             /*directory_sync=*/nullptr, /*stream_budget=*/nullptr,
-                            /*exec_visible_fn=*/{}, /*list_read_fn=*/{}, r.fleet_read_fn());
+                            /*exec_visible_fn=*/{}, /*list_read_fn=*/{}, r.fleet_read_fn(),
+                            // #7815: the stream authority seam (a null one answers 503 at attach).
+                            /*agents_fn=*/{}, /*response_visible_set_fn=*/{}, /*verify_api=*/{},
+                            /*device_api=*/{}, /*dex_api=*/{}, /*dex_perf_api=*/{},
+                            /*guardian_api=*/{}, /*tier_policy_fn=*/{},
+                            /*authorize_dispatch_fn=*/{},
+                            yuzu::test::inert_stream_authority_api());
     }
 
     Call get(const std::string& path, const Hdrs& headers) {

@@ -40,6 +40,8 @@
 
 namespace yuzu::server {
 
+class CollectionSettingsOrphanOwner;
+
 class SoftwareCollectionSettingsRoutes {
 public:
     using AuthFn =
@@ -69,6 +71,8 @@ public:
         SoftwareCollectionSettingsStore* store{nullptr};  ///< borrowed; null answers 503
         ManagementGroupStore* mgmt_store{nullptr};        ///< borrowed; null answers 503
         PluginConfigStore* plugin_config_store{nullptr};  ///< borrowed; null answers 503
+        /// borrowed; the targeted orphan cleanup after a PUT (#7274). Null = no cleanup, never a 503.
+        CollectionSettingsOrphanOwner* orphan_owner{nullptr};
     };
 
     void register_routes(HttpRouteSink& sink, Deps deps);
