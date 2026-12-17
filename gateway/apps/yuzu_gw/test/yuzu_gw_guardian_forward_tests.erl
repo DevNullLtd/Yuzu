@@ -83,8 +83,12 @@ guardian_forward_test_() ->
        {timeout, 30, fun local_error_is_rejected/0}},
       {"R4 (UP2-2, CH2-2; owner ruling: a brake): INVALID_ARGUMENT from fewer than three distinct agents is lost{rejected}; from three or more in a minute it is a server fault: returned{server_rejecting}, the agent owed, the replay gate a probe (one replay in 30 s) until a Guardian forward is delivered",
        {timeout, 60, fun mass_invalid_argument_is_a_server_fault/0}},
-      {"R4: the brake's rule on its own, with an explicit clock: distinct agents, the 60 s window, the latch and its release by a delivery",
-       fun the_brake_rule/0},
+      {"R4 hardening (a): a few agents with bad reports among many active ones never trip the brake: 3 hostile agents among 20 delivering ones are each lost{rejected}, the gate stays open",
+       {timeout, 60, fun a_few_bad_agents_among_many_do_not_trip_the_brake/0}},
+      {"R4 hardening (b): one delivery releases the brake, and the agents that tripped it do not trip it again by answering INVALID_ARGUMENT once more",
+       {timeout, 60, fun a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it/0}},
+      {"R4 hardening (c): an agent's reports are returned as server_rejecting at most three times while the brake holds, then lost{rejected}",
+       {timeout, 60, fun a_report_is_returned_at_most_three_times/0}},
       {"transport failures are held with no attempt limit, even while others deliver",
        {timeout, 60, fun transport_failures_have_no_attempt_limit/0}},
       {"CH-2a (UP-3): a frame that always times out ends as lost poison while others deliver, and the window recovers",
@@ -968,37 +972,80 @@ mass_invalid_argument_is_a_server_fault() ->
         telemetry:detach(Id)
     end.
 
-%% The rule of the brake, pure: yuzu_gw_upstream:invalid_argument_seen(Agent, Now, LastDelivery, Mem).
-the_brake_rule() ->
-    Seen = fun(A, Now, Del, Mem) -> yuzu_gw_upstream:invalid_argument_seen(A, Now, Del, Mem) end,
-    Fresh = {#{}, undefined},
-    Window = yuzu_gw_guardian_constants:invalid_burst_ms(),
-    ?assertEqual(60000, Window),
-    ?assertEqual(3, yuzu_gw_guardian_constants:invalid_burst_agents()),
-    %% one agent, any number of times: never a burst
-    {false, M1} = Seen(a, 0, undefined, Fresh),
-    {false, M2} = Seen(a, 10, undefined, M1),
-    {false, M3} = Seen(a, 20, undefined, M2),
-    ?assertEqual({#{a => 20}, undefined}, M3),
-    %% two distinct agents: still lost; the third distinct inside the window is the burst
-    {false, N1} = Seen(a, 0, undefined, Fresh),
-    {false, N2} = Seen(b, 30000, undefined, N1),
-    {true, N3} = Seen(c, 59999, undefined, N2),
-    %% a burst latches: any agent, long after the window, until a delivery after it
-    {true, N4} = Seen(z, 400000, undefined, N3),
-    {true, N5} = Seen(z, 900000, 59998, N4),         %% a delivery BEFORE the last burst answer
-    {false, {_, undefined}} = Seen(z, 950000, 900001, N5),   %% a delivery after it: released
-    %% the window: the first answer is out of it when the third arrives exactly one window later
-    {false, P1} = Seen(a, 0, undefined, Fresh),
-    {false, P2} = Seen(b, 30000, undefined, P1),
-    {false, _} = Seen(c, Window, undefined, P2),
-    %% a repeat agent refreshes its own stamp, and the oldest one is what ages out
-    {false, Q1} = Seen(a, 0, undefined, Fresh),
-    {false, Q2} = Seen(b, 1000, undefined, Q1),
-    {false, Q3} = Seen(a, 50000, undefined, Q2),
-    {true, _} = Seen(c, 59000, undefined, Q3),
-    {false, _} = Seen(c, 61000, undefined, Q3),
-    ok.
+%% R4 hardening (a) (the coordinator's review of the brake): the brake trips on a fraction of the
+%% agents whose forwards were answered in the window, not on a count: 3 agents with bad reports among
+%% 20 that are delivering are 13 %, under the quarter, and each report is lost{rejected}.
+a_few_bad_agents_among_many_do_not_trip_the_brake() ->
+    Good = [agent(I) || I <- lists:seq(11, 30)],
+    Bad = [agent(I) || I <- lists:seq(1, 3)],
+    with_spy_sessions(Good ++ Bad, fun() ->
+        behave(fun(_, A, _) -> case lists:member(A, Bad) of
+                                   true  -> {error, {<<"3">>, <<"bad request">>}, #{}};
+                                   false -> acked()
+                               end end),
+        [fwd(A, I) || {I, A} <- lists:zip(lists:seq(1, 20), Good)],
+        await(fun() -> c(forward_delivered) =:= 20 end),
+        [fwd(A, 100 + I) || {I, A} <- lists:zip(lists:seq(1, 3), Bad)],
+        await(fun() -> c(forward_lost, rejected) =:= 3 end),
+        %% a second round of the same bad reports is still the reports' own fault
+        [fwd(A, 200 + I) || {I, A} <- lists:zip(lists:seq(1, 3), Bad)],
+        await(fun() -> c(forward_lost, rejected) =:= 6 end),
+        ?assertEqual(0, c(forward_returned, server_rejecting)),
+        ?assertEqual([none, none, none], [owed(A) || A <- Bad]),
+        ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        assert_balanced()
+    end).
+
+%% R4 hardening (b): the brake trips (no agent delivered: all three are the whole active set), one
+%% delivery releases it, and the same three agents answering INVALID_ARGUMENT again are not three
+%% new agents: lost{rejected}. Three agents that were not in the first burst trip it again.
+a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it() ->
+    Agents = [agent(I) || I <- lists:seq(1, 8)],
+    with_spy_sessions(Agents, fun() ->
+        Invalid = fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end,
+        behave(Invalid),
+        [fwd(agent(I), I) || I <- [1, 2, 3]],
+        await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
+        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        behave(fun(_, _, _) -> acked() end),
+        fwd(agent(8), 8),
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        %% the same three, again: not new agents
+        behave(Invalid),
+        Lost0 = c(forward_lost, rejected),
+        [fwd(agent(I), 10 + I) || I <- [1, 2, 3]],
+        await(fun() -> c(forward_lost, rejected) =:= Lost0 + 3 end),
+        ?assertEqual(1, c(forward_returned, server_rejecting)),
+        ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        %% three others trip it again (3 of the 7 agents answered, over the quarter)
+        [fwd(agent(I), 20 + I) || I <- [4, 5, 6]],
+        await(fun() -> c(forward_returned, server_rejecting) =:= 2 end),
+        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval)))
+    end).
+
+%% R4 hardening (c): while the brake holds, one agent's reports come back as server_rejecting three
+%% times and the fourth is lost{rejected}: a report that the server keeps rejecting cannot be returned
+%% and replayed for ever.
+a_report_is_returned_at_most_three_times() ->
+    Agents = [agent(I) || I <- lists:seq(1, 4)],
+    with_spy_sessions(Agents, fun() ->
+        behave(fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end),
+        [fwd(agent(I), I) || I <- [1, 2, 3]],
+        await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
+        Lost0 = c(forward_lost, rejected),
+        [begin
+             fwd(agent(4), 40 + N),
+             await(fun() -> c(forward_returned, server_rejecting) =:= 1 + N end)
+         end || N <- [1, 2, 3]],
+        fwd(agent(4), 44),
+        await(fun() -> c(forward_lost, rejected) =:= Lost0 + 1 end),
+        ?assertEqual(4, c(forward_returned, server_rejecting)),
+        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        %% and the brake holds for the others: agent 2's report is still returned
+        fwd(agent(2), 50),
+        await(fun() -> c(forward_returned, server_rejecting) =:= 5 end)
+    end).
 
 local_error_is_rejected() ->
     %% the encoder raised inside the client call: the request never left the process
@@ -2567,16 +2614,16 @@ the_gate_reason_is_reported_from_the_same_reading() ->
                      %% R4: a server fault seen in INVALID_ARGUMENT answers is a probe, ahead of a
                      %% shared failure, until a delivery after it
                      {server_rejecting, [replay], fun() -> Healthy(),
-                          up_set(ginval, {#{}, now_ms() - 5000}) end},
+                          up_set(ginval, latched_mem()) end},
                      {server_rejecting, [replay], fun() -> Healthy(),
-                          up_set(ginval, {#{}, now_ms() - 5000}),
+                          up_set(ginval, latched_mem()),
                           up_set(gdeliv, [{now_ms() - 6000, agent(7)}]),
                           up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
                      {open, [replay], fun() -> Healthy(),
-                          up_set(ginval, {#{}, now_ms() - 5000}),
+                          up_set(ginval, yuzu_gw_guardian_brake:answer_delivered(agent(7), now_ms(), latched_mem())),
                           up_set(gdeliv, [{now_ms() - 1000, agent(7)}]) end},
                      {breaker, [hold], fun() -> Healthy(), up_set(cb_state, open),
-                          up_set(ginval, {#{}, now_ms() - 5000}) end}],
+                          up_set(ginval, latched_mem()) end}],
             [?assertEqual({Why, Sent}, Reading(Setup)) || {Why, Sent, Setup} <- Cases],
             %% no hold table: the gate cannot be read, so it is shut and says so
             ?assertEqual({no_table, []},
@@ -2585,6 +2632,11 @@ the_gate_reason_is_reported_from_the_same_reading() ->
     after
         telemetry:detach(Id)
     end.
+
+%% A brake that has tripped (three agents, nothing delivering).
+latched_mem() ->
+    lists:foldl(fun(A, M) -> element(2, yuzu_gw_guardian_brake:answer_invalid(A, now_ms(), M)) end,
+                yuzu_gw_guardian_brake:new(), [agent(91), agent(92), agent(93)]).
 
 drain_gate_reasons() ->
     receive {gate_reason, R} -> [R | drain_gate_reasons()] after 0 -> [] end.

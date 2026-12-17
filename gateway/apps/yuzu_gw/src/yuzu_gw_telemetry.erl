@@ -1150,9 +1150,10 @@ metric_specs() ->
                    "while other agents' forwards were delivered after the entry's first "
                    "failed try: the gateway's inference that the report itself is the "
                    "problem, never a loss by itself), server_rejecting (the server answered INVALID_ARGUMENT "
-                   "to the forwards of three or more agents within a minute, which is read as "
-                   "a fault of the server and not of the reports; until a forward is delivered "
-                   "every such answer is returned) and crashed (the send's worker died, or "
+                   "to the forwards of at least three agents and a quarter of those answered "
+                   "within a minute or two, which is read as a fault of the server and not of "
+                   "the reports; until a forward is delivered such answers are returned, at "
+                   "most three times for one agent) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
                    "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
                    "(one agent's entries or its share of the bytes; one source address's share "
@@ -1267,7 +1268,7 @@ metric_specs() ->
                    "recent Guardian delivery), no_recent_success (no upstream call succeeded in "
                    "the last 30 s), shared_failure (several agents fail with no delivery "
                    "after them: one probe replay every 30 s), server_rejecting (the server "
-                   "answers INVALID_ARGUMENT for several agents, until a forward is delivered: "
+                   "answers INVALID_ARGUMENT for a quarter of the agents, until a forward is delivered: "
                    "one probe replay every 30 s), no_table (no hold table). "
                    "Sampled once a second"}]},
         {gauge, [
