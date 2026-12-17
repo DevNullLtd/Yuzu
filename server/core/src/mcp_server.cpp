@@ -150,6 +150,7 @@
 #include "plugin_config_store.hpp"
 #include "runtime_config_store.hpp"
 #include "plugin_config_parsers.hpp"
+#include "plugin_config_routes.hpp"
 #include "upload_grant_parsers.hpp"
 #include <yuzu/log_token.hpp> // is_valid_rule_id — shared REST/MCP/agent rule id charset (#4665)
 #include <yuzu/server/auth_db.hpp> // B4: is_valid_username (unlock_account, mirrors the REST route)
@@ -32402,6 +32403,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!scope || !plugin_config::is_valid_reason(reason) ||
                     !plugin_config::is_valid_actor(session->username)) {
                     res.set_content(a4_error(kInvalidParams, "invalid plugin/action/os/reason"),
+                                    "application/json");
+                    return;
+                }
+                if (!plugin_config::kill_switch_target_is_catalogued(*scope)) {
+                    res.set_content(a4_error(kInvalidParams,
+                                             std::string(plugin_config::kUncataloguedKillSwitchTarget)),
                                     "application/json");
                     return;
                 }

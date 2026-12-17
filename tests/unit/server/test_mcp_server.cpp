@@ -31782,6 +31782,29 @@ TEST_CASE("MCP operator surface: set_plugin_secret seals a REAL row (proven by d
         CHECK(d.find(plaintext) == std::string::npos);
 }
 
+TEST_CASE("MCP operator surface: set_plugin_kill_switch refuses a plugin or action no capability "
+          "row names, as the REST route does",
+          "[pg][mcp][integration][operator_surface]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, operator_surface_plugincfg_tpl);
+    PluginConfigPgWired w{db.dsn()};
+    McpTestServer ts;
+    ts.plugin_config_store_for_test = &w.store;
+    ts.start();
+
+    for (const char* arguments : {R"({"plugin":"file_search","enabled":false})",
+                                  R"({"plugin":"files","action":"no_such","enabled":false})"}) {
+        CAPTURE(arguments);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":)") +
+                           R"({"name":"set_plugin_kill_switch","arguments":)" + arguments + "}}");
+        REQUIRE(res);
+        CHECK(res->body.find("no capability row names this plugin or action") != std::string::npos);
+    }
+    for (const auto& row : ts.audit_log) // refused before the attempted row
+        CHECK_FALSE(row.starts_with("plugin_config.kill_switch.set|"));
+    CHECK(w.store.action_allowed("file_search", "search"));
+    CHECK(w.store.action_allowed("files", "no_such"));
+}
+
 TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginConfigStore::"
           "action_allowed() — the real dispatch-gate decision, not just the echoed response",
           "[pg][mcp][integration][operator_surface]") {
@@ -31792,12 +31815,12 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
     ts.start();
 
     // Baseline: no row yet -> the fail-closed dispatch gate reads "not killed".
-    CHECK(w.store.action_allowed("firewall", "block"));
+    CHECK(w.store.action_allowed("firewall", "rules"));
 
     yuzu::test::LogCapture logs;
     auto off_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"set_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block","enabled":false,"reason":"incident 99"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules","enabled":false,"reason":"incident 99"}}})");
     logs.stop();
     REQUIRE(off_res);
     CHECK(logs.text().find("covers a protective action") == std::string::npos); // ordinary pair: no warning
@@ -31812,14 +31835,14 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
 
     // The proof: the REAL fail-closed chokepoint every dispatch caller
     // shares — not a re-read through get_plugin_kill_switch — now says no.
-    CHECK_FALSE(w.store.action_allowed("firewall", "block"));
+    CHECK_FALSE(w.store.action_allowed("firewall", "rules"));
     // A different action under the same plugin is unaffected (action-level
     // scoping, not a plugin-wide side effect).
     CHECK(w.store.action_allowed("firewall", "quarantine"));
 
     auto get_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules"}}})");
     REQUIRE(get_res);
     auto get_payload = operator_surface_payload(get_res);
     CHECK(get_payload["enabled"] == false);
@@ -31827,11 +31850,11 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
 
     auto on_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"set_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block","enabled":true,"reason":"resolved"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules","enabled":true,"reason":"resolved"}}})");
     REQUIRE(on_res);
     // Flipped back — proven directly against the same chokepoint again, not
     // by trusting the tool's own success response.
-    CHECK(w.store.action_allowed("firewall", "block"));
+    CHECK(w.store.action_allowed("firewall", "rules"));
 
     REQUIRE(ts.audit_log.size() == 7);
     CHECK(ts.audit_log[0] == "plugin_config.kill_switch.set|attempted");
