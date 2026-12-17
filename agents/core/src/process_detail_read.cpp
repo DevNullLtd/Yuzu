@@ -327,7 +327,8 @@ sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
                 sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
             if (!dir.opened())
                 return sh::settle_unidentified(pid, sh::linux_errno_cause(dir.err), row, tally);
-            return sh::assemble_linux_row(pid, sh::bind_proc_dir(dir.dir.fd()), host, row, tally);
+            return sh::assemble_linux_row(pid, sh::bind_proc_dir(dir.dir.fd(), out_of_time), host,
+                                          row, tally);
         });
 }
 

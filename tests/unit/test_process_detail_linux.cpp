@@ -478,6 +478,8 @@ TEST_CASE("assemble: the descriptor count, or the cause of not counting",
 
     fake.fds = {.enumeration_error = true, .count = 3};
     CHECK(cause(assemble(fake).row.handles) == FieldCause::unreadable);
+    fake.fds = {.cut = true, .count = 64}; // a short count is never a value
+    CHECK(cause(assemble(fake).row.handles) == FieldCause::budget_exhausted);
 }
 
 TEST_CASE("a default-constructed row has no field with a value", "[process_detail][agent]") {
@@ -521,6 +523,17 @@ TEST_CASE("list: a spent time budget keeps the rows read and takes no further pr
     CHECK(taken == 2);
     REQUIRE(list.rows.size() == 2);
     CHECK(list.rows.back().pid == 2);
+
+    // A cut inside the last process's own read marks the listing, with no further question asked.
+    const auto inside = yuzu::shared::assemble_posix_list(
+        pids, never, [](std::uint32_t pid, ProcessDetail& row, ProcAccessTally&) {
+            row.pid = pid;
+            if (pid == 4)
+                row.handles = std::unexpected(FieldCause::budget_exhausted);
+            return RowOutcome::row;
+        });
+    CHECK(inside.cut_time_budget);
+    CHECK(inside.rows.size() == 4);
 
     const auto none = yuzu::shared::assemble_posix_list(pids, [] { return true; }, row_of);
     CHECK(none.listed);
@@ -617,7 +630,7 @@ TEST_CASE("count_fd_names: the names, the cap and a failed readdir", "[process_d
     const auto count = [&tmp](std::size_t cap) {
         const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
         REQUIRE(dir.opened());
-        return yuzu::shared::count_fd_names(dir.dir.get(), cap);
+        return yuzu::shared::count_fd_names(dir.dir.get(), cap, never);
     };
     const FdCount all = count(10);
     CHECK(all.count == 3);
@@ -633,13 +646,46 @@ TEST_CASE("count_fd_names: the names, the cap and a failed readdir", "[process_d
     std::snprintf(first.d_name, sizeof first.d_name, "0");
     int calls = 0;
     const FdCount failed =
-        yuzu::shared::count_fd_names(dir.dir.get(), 10, [&](DIR*) -> dirent* {
+        yuzu::shared::count_fd_names(dir.dir.get(), 10, never, [&](DIR*) -> dirent* {
             if (calls++ == 0)
                 return &first;
             errno = EIO;
             return nullptr;
         });
     CHECK(failed.enumeration_error);
+}
+
+TEST_CASE("count_fd_names: the time budget is asked again before every 64 further names",
+          "[process_detail][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_pd_budget_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto dir = yuzu::shared::open_dir_no_follow(tmp.path.string());
+    REQUIRE(dir.opened());
+    int asked = 0;
+    // `names` names, and a budget that is spent from the `spent_at`-th question on (0 = never).
+    const auto count = [&](int names, int spent_at) {
+        asked = 0;
+        int served = 0;
+        dirent entry{};
+        std::snprintf(entry.d_name, sizeof entry.d_name, "7");
+        return yuzu::shared::count_fd_names(
+            dir.dir.get(), 1000, [&] { return ++asked >= spent_at && spent_at != 0; },
+            [&](DIR*) -> dirent* { return served++ < names ? &entry : nullptr; });
+    };
+    const FdCount exactly = count(64, 1); // no 65th name: nothing to cut
+    CHECK_FALSE(exactly.cut);
+    CHECK(exactly.count == 64);
+    CHECK(asked == 0);
+    const FdCount one_more = count(65, 1);
+    CHECK(one_more.cut);
+    CHECK(one_more.count == 64);
+    const FdCount second = count(200, 2);
+    CHECK(second.cut);
+    CHECK(second.count == 128);
+    const FdCount whole = count(200, 0);
+    CHECK_FALSE(whole.cut);
+    CHECK(whole.count == 200);
+    CHECK(asked == 3);
 }
 
 TEST_CASE("bind_proc_dir: a planted link is refused", "[process_detail][agent]") {

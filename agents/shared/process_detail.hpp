@@ -76,6 +76,7 @@ enum class FieldCause : std::uint8_t {
     permission_denied, ///< the OS refused this caller
     exited,            ///< the process was gone when this read ran
     oversized,         ///< the answer was larger than the cap
+    budget_exhausted,  ///< the listing's time budget ended before this read did
     unreadable,        ///< any other failure, off-shape text included
 };
 
@@ -233,6 +234,9 @@ inline ProcessDetailList assemble_posix_list(
         ProcessDetail row;
         switch (row_of(pid, row, tally)) {
         case RowOutcome::row:
+            // The last process can be cut inside its own read, with no further out_of_time check.
+            if (!row.handles && row.handles.error() == FieldCause::budget_exhausted)
+                out.cut_time_budget = true;
             out.rows.push_back(std::move(row));
             break;
         case RowOutcome::exited:
@@ -348,6 +352,7 @@ struct FdCount {
     int err{0};
     bool capped{false};
     bool enumeration_error{false};
+    bool cut{false}; ///< the time budget ended the walk: `count` is short
     std::uint64_t count{0};
 };
 
@@ -492,6 +497,8 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         note_cause(tally, cause);
     } else if (fds.capped) {
         row.handles = std::unexpected(FieldCause::oversized);
+    } else if (fds.cut) {
+        row.handles = std::unexpected(FieldCause::budget_exhausted);
     } else if (!fds.enumeration_error) { // a short count is never a value
         row.handles = fds.count;
     }
@@ -534,14 +541,19 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
 #if !defined(_WIN32)
 
 /// The names of an open fd/ stream, counted up to `cap` and never opened: the route when the
-/// directory reports no size.
+/// directory reports no size. One process can hold very many descriptors, so `out_of_time` is asked
+/// again before every 64 further names.
 template <typename ReadDirFn = detail::DefaultReadDirFn>
-FdCount count_fd_names(DIR* fds, std::size_t cap,
+FdCount count_fd_names(DIR* fds, std::size_t cap, const std::function<bool()>& out_of_time,
                        ReadDirFn&& readdir_fn = &detail::default_readdir) {
     FdCount out;
     const auto walk = walk_dir_capped(
         fds, cap,
-        [&out](const dirent*) {
+        [&](const dirent*) {
+            if (out.count != 0 && out.count % 64 == 0 && out_of_time()) {
+                out.cut = true;
+                return false;
+            }
             ++out.count;
             return true;
         },
@@ -553,7 +565,8 @@ FdCount count_fd_names(DIR* fds, std::size_t cap,
 
 /// The source over an open /proc/<pid> directory: every read is relative to that descriptor and
 /// follows no link, so a recycled pid or a planted link cannot redirect it.
-inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
+inline LinuxProcSource bind_proc_dir(
+    int pid_dirfd, std::function<bool()> out_of_time = [] { return false; }) {
     LinuxProcSource source;
     source.read = [pid_dirfd](const char* name, std::size_t cap) {
         FileRead file = read_file_no_follow_at(pid_dirfd, name, cap);
@@ -564,7 +577,7 @@ inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
                                                                 : RawRead::Err::other;
         return RawRead{error, file.err, std::move(file.data)};
     };
-    source.count_fds = [pid_dirfd] {
+    source.count_fds = [pid_dirfd, out_of_time = std::move(out_of_time)] {
         const DirOpen fds = open_dir_no_follow_at(pid_dirfd, "fd");
         if (!fds.opened())
             return FdCount{.err = fds.err};
@@ -572,7 +585,7 @@ inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
         struct stat st {};
         if (::fstat(fds.dir.fd(), &st) == 0 && st.st_size > 0)
             return FdCount{.count = static_cast<std::uint64_t>(st.st_size)};
-        return count_fd_names(fds.dir.get(), kFdCountCap);
+        return count_fd_names(fds.dir.get(), kFdCountCap, out_of_time);
     };
     return source;
 }
