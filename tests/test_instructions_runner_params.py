@@ -146,18 +146,20 @@ class ContractShapedParameters(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(ir._contract_string(name))
 
-    def test_list_dir_gets_the_seeded_directory_and_read_the_seeded_text_file(self):
+    def test_list_dir_gets_the_seeded_directory_and_the_file_readers_the_seeded_text_file(self):
         with tempfile.TemporaryDirectory(prefix="yuzu_test_seedcase_") as base, \
                 ir.seeded_directory(base) as seed:
             list_dir = ir.synthesise_params(self.real("crossplatform.files.list_dir").parameters,
                                             def_id="crossplatform.files.list_dir")["path"]
-            read = ir.synthesise_params(self.real("crossplatform.files.read").parameters,
-                                        def_id="crossplatform.files.read")["path"]
             self.assertEqual(list_dir, seed)
             self.assertTrue(os.path.isdir(list_dir))
-            self.assertEqual(read, os.path.join(seed, "a.txt"))
-            self.assertTrue(os.path.isfile(read))
-            self.assertNotIn(b"\0", Path(read).read_bytes())   # text, not the "binary" the plugin refuses
+            for action in ("read", "file_hash", "search_content"):
+                with self.subTest(action=action):
+                    def_id = f"crossplatform.files.{action}"
+                    path = ir.synthesise_params(self.real(def_id).parameters, def_id=def_id)["path"]
+                    self.assertEqual(path, os.path.join(seed, "a.txt"))
+                    self.assertTrue(os.path.isfile(path))
+                    self.assertNotIn(b"\0", Path(path).read_bytes())   # text, not the "binary" read refuses
 
     def test_the_seed_rules_are_per_definition_and_fall_back_without_a_seed(self):
         # Other definitions keep the name-based path default, and with nothing seeded so do these.

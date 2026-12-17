@@ -393,8 +393,8 @@ def seeded_directory(base: str | None = None):
         break
     if path is None:
         say(f"instructions_runner: seed directory unavailable ({last_error}); "
-            "find_by_hash will use the host default and crossplatform.files.list_dir/read "
-            "will be sent the host default file, which they refuse", file=sys.stderr)
+            "find_by_hash will use the host default and crossplatform.files.list_dir/read/file_hash/"
+            "search_content will be sent the host default file, which they can refuse", file=sys.stderr)
     try:
         yield path
     finally:
@@ -406,10 +406,13 @@ def seeded_directory(base: str | None = None):
 # Per-definition parameters whose meaning the name alone does not carry: a `path` that must be a
 # directory for one action and a readable text file for another. Value is the _SEED key to use; when
 # nothing is seeded the ordinary name-based default applies. Without these, `path` resolves to
-# /bin/ls (a binary file), which list_dir refuses ("not a directory") and read refuses ("binary").
+# /bin/ls (a binary file), which list_dir refuses ("not a directory"), read refuses ("binary"), and
+# file_hash and search_content refuse where /bin is a link to usr/bin ("link").
 _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
     ("crossplatform.files.list_dir", "path"): "dir",
     ("crossplatform.files.read", "path"): "text_file",
+    ("crossplatform.files.file_hash", "path"): "text_file",
+    ("crossplatform.files.search_content", "path"): "text_file",
 }
 
 # Parameters whose accepted shape is fixed by their documented contract, matched by exact name.
