@@ -59,20 +59,24 @@ RawRead ok(std::string data) { return {RawRead::Err::none, 0, std::move(data)}; 
 RawRead io_error(int err) { return {RawRead::Err::io, err, {}}; }
 RawRead failed(RawRead::Err error) { return {error, 0, {}}; }
 
-/// Answers each file name from its own list, in order; the last answer repeats.
+/// Answers each file name from its own list, in order; the last answer repeats. It honours the cap
+/// it is asked with, as the bound reader does.
 struct FakeProc {
     std::map<std::string, std::vector<RawRead>> reads{
         {"stat", {ok(kStat)}}, {"status", {ok(kStatus)}}, {"io", {ok(kIo)}}};
     FdCount fds{.count = 7};
     std::map<std::string, std::size_t> calls;
+    std::map<std::string, std::size_t> caps; ///< the largest cap each name was asked with
     FakeProc* thread{nullptr}; ///< what live_thread() answers
     int thread_asked{0};
 
     LinuxProcSource source() {
         LinuxProcSource s;
-        s.read = [this](const char* name, std::size_t) {
+        s.read = [this](const char* name, std::size_t cap) {
+            caps[name] = std::max(caps[name], cap);
             const auto& answers = reads.at(name);
-            return answers[std::min(calls[name]++, answers.size() - 1)];
+            const RawRead& answer = answers[std::min(calls[name]++, answers.size() - 1)];
+            return answer.data.size() > cap ? failed(RawRead::Err::oversized) : answer;
         };
         s.count_fds = [this] { return fds; };
         s.live_thread = [this]() -> std::optional<yuzu::shared::LinuxThreadSource> {
@@ -393,6 +397,23 @@ TEST_CASE("assemble: an oversized or linked status marks uid and private only",
         CHECK(got(a.row.resident_bytes) == 2048u * 4096u);
         CHECK(got(a.row.threads) == 3u);
     }
+}
+
+TEST_CASE("assemble: every read is asked for its documented cap and no more",
+          "[process_detail][agent]") {
+    FakeProc fake;
+    assemble(fake);
+    CHECK(fake.caps == std::map<std::string, std::size_t>{{"stat", yuzu::shared::kStatCap},
+                                                          {"status", yuzu::shared::kStatusCap},
+                                                          {"io", yuzu::shared::kIoCap}});
+
+    // One byte past the status cap is oversized; at the cap it is read.
+    std::string status = kStatus;
+    status.resize(yuzu::shared::kStatusCap, ' ');
+    fake.reads["status"] = {ok(status)};
+    CHECK(got(assemble(fake).row.real_uid) == 1000u);
+    fake.reads["status"] = {ok(status + " ")};
+    CHECK(cause(assemble(fake).row.real_uid) == FieldCause::oversized);
 }
 
 TEST_CASE("assemble: no RssAnon is 0 without resident pages and unsupported with them",
