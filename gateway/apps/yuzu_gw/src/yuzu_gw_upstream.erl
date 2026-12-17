@@ -2449,13 +2449,13 @@ replay_sent(AgentId, Pid, SessionId, Result) ->
                            [yuzu_gw_env:log_text(AgentId), reject_reason_for_log(Response)]),
             yuzu_gw_agent:disconnect(Pid),
             {sent, rejected, {ok, Response}};
-        {ok, #{session_id := <<>>, issued_certificate := Cert} = Response}
-          when is_binary(Cert), Cert =/= <<>> ->
-            %% The server sent a recorded certificate again and opened no session
-            %% (yuzu_gw_agent_service:register_upstream/4), so there is none to
-            %% adopt: as above, the agent registers again by itself.
-            logger:warning("Registration replay: the server opened no session for ~s and sent its "
-                           "certificate again; disconnecting so the agent registers with it",
+        {ok, #{session_id := <<>>} = Response} ->
+            %% The server opened no session (it sent a recorded certificate again:
+            %% yuzu_gw_agent_service:register_upstream/4), so there is none to
+            %% adopt: as above, the agent registers again by itself. A certificate
+            %% in the answer is dropped: a replay has no Register call to answer.
+            logger:warning("Registration replay: the server opened no session for ~s; "
+                           "disconnecting so the agent registers again",
                            [yuzu_gw_env:log_text(AgentId)]),
             yuzu_gw_agent:disconnect(Pid),
             {sent, rejected, {ok, Response}};

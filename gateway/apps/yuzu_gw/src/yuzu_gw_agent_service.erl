@@ -226,10 +226,10 @@ register_upstream(Ctx, RegisterReq, PeerAddr, Reservation) ->
         {ok, #{accepted := true, session_id := <<>>,
                issued_certificate := Cert} = Response}
           when is_binary(Cert), Cert =/= <<>> ->
-            %% The agent repeated an enrolment whose answer it never received:
-            %% the server sends its recorded certificate again and opens no
-            %% session. Nothing is stored; the agent registers again with the
-            %% certificate.
+            %% An enrolment request came again, usually from an agent that never
+            %% received the answer: the server sends the recorded certificate
+            %% again and opens no session. Nothing is stored; an agent that holds
+            %% the private key registers again with the certificate.
             {ok, Response, Ctx};
         {ok, #{session_id := Sid}} when not is_binary(Sid); Sid =:= <<>> ->
             %% accepted but no server-minted session id: unusable as a key.

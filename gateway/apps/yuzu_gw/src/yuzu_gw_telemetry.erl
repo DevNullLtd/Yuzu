@@ -1422,7 +1422,7 @@ metric_specs() ->
             {name, yuzu_gw_registration_replay_outcomes_total},
             {labels, [outcome]},
             {help, "Registration replay entries by outcome: adopted, superseded, "
-                   "rejected (accepted=false), failed, skipped (gone, re-registered, "
+                   "rejected (accepted=false or no session opened), failed, skipped (gone, re-registered, "
                    "no stored request, or replayed within the guard window), aborted "
                    "(dropped when the breaker opened or the registry went away)"}]},
         {gauge, [
