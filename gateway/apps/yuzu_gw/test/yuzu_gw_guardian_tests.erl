@@ -87,6 +87,7 @@ give_up_table_test() ->
         {agent_full,  D(returned, true,  false)},
         {peer_full,   D(returned, true,  false)},
         {poison,      D(returned, true,  true)},
+        {server_rejecting, D(returned, true, true)},
         {rejected,    D(lost,     false, true)},
         {too_large,   D(lost,     false, false)},
         {unavailable, D(lost,     false, false)},
@@ -102,14 +103,18 @@ what_a_replay_cannot_fix_is_never_owed_test() ->
     [?assertMatch(#{owed := false, counter := lost}, yuzu_gw_guardian:disposition(R))
      || R <- [too_large, rejected, unavailable, no_custody, no_custody_refused]],
     ?assertMatch(#{owed := true, counter := returned, after_acceptance := true},
-                 yuzu_gw_guardian:disposition(poison)).
+                 yuzu_gw_guardian:disposition(poison)),
+    %% R4: INVALID_ARGUMENT as a fault of the server (the brake) is owed; a lone one is `rejected'
+    ?assertMatch(#{owed := true, counter := returned, after_acceptance := true},
+                 yuzu_gw_guardian:disposition(server_rejecting)).
 
 %% Whatever marks an agent owed is returned to it, never counted lost: owed means the
 %% agent is asked to send again.
 owed_reasons_are_all_returned_test() ->
     ?assertEqual(lists:sort(yuzu_gw_guardian:owed_reasons()),
                  lists:sort(yuzu_gw_guardian:returned_reasons())),
-    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, queue_full, bytes_full, peer_full, agent_full]),
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, server_rejecting, queue_full, bytes_full, peer_full,
+                            agent_full]),
                  lists:sort(yuzu_gw_guardian:owed_reasons())).
 
 %% The two counters' label sets partition the reasons: none in both, none in neither.
@@ -124,7 +129,7 @@ the_two_counters_partition_the_reasons_test() ->
 %% The reasons that end an ACCEPTED forward (the balance's terms) and the refusals at
 %% admission, which were never accepted.
 after_acceptance_split_test() ->
-    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, rejected, no_custody]),
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, server_rejecting, rejected, no_custody]),
                  lists:sort(yuzu_gw_guardian:after_acceptance_reasons())),
     Refused = [R || R <- yuzu_gw_guardian:reasons(),
                     not lists:member(R, yuzu_gw_guardian:after_acceptance_reasons())],

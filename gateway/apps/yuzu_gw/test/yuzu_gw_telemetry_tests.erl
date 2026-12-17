@@ -223,7 +223,7 @@ guardian_hold_series_test_() ->
                      <<"stream_limit">>, <<"crashed">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
-            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
+            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"server_rejecting">>, <<"crashed">>, <<"queue_full">>,
                      <<"bytes_full">>, <<"agent_full">>, <<"peer_full">>]],
            [?assertNotEqual(undefined,
                             prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
@@ -233,7 +233,7 @@ guardian_hold_series_test_() ->
            %% row 5: the gateway's inference, returned and owed) has no `lost' series any more
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_lost_total, [R]))
-            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"crashed">>, <<"queue_full">>,
+            || R <- [<<"ttl">>, <<"attempts">>, <<"poison">>, <<"server_rejecting">>, <<"crashed">>, <<"queue_full">>,
                      <<"bytes_full">>, <<"agent_full">>, <<"peer_full">>]],
            [?assertEqual(undefined,
                          prometheus_counter:value(yuzu_gw_guardian_forward_returned_total, [R]))
@@ -316,21 +316,21 @@ guardian_hold_series_test_() ->
            telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 0}, #{}),
            ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, []))
        end},
-      {"plan v3 row 10 (sre-1): the replay gate reason gauge exists at 0 for each of its six reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
+      {"plan v3 row 10 (sre-1): the replay gate reason gauge exists at 0 for each of its seven reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
        fun() ->
            Reasons = [<<"open">>, <<"stopping">>, <<"breaker">>, <<"no_recent_success">>,
-                      <<"shared_failure">>, <<"no_table">>],
+                      <<"shared_failure">>, <<"server_rejecting">>, <<"no_table">>],
            ?assertEqual(lists:sort(Reasons),
                         lists:sort([atom_to_binary(R, utf8)
                                     || R <- yuzu_gw_guardian_signal:gate_reasons()])),
            Read = fun() -> [prometheus_gauge:value(yuzu_gw_guardian_replay_gate, [R]) || R <- Reasons] end,
-           ?assertEqual(lists:duplicate(6, 0), Read()),
+           ?assertEqual(lists:duplicate(7, 0), Read()),
            [begin
                 telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => binary_to_atom(Why, utf8)}),
                 ?assertEqual([case R of Why -> 1; _ -> 0 end || R <- Reasons], Read())
             end || Why <- Reasons],
            telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => not_a_reason}),
-           ?assertEqual(lists:duplicate(6, 0), Read())
+           ?assertEqual(lists:duplicate(7, 0), Read())
        end},
       {"plan v3 row 10: the sessions-without-a-peer-key gauge exists at 0 for each closed cause and its event sets both",
        fun() ->

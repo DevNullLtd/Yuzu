@@ -370,7 +370,7 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 
 %% Guardian side-channel forwarding (the hold, yuzu_gw_upstream). `forward_accepted`
 %% counts a forward admitted to the hold table; every admitted forward ends as
-%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, crashed: handed back to the agent,
+%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, server_rejecting, crashed: handed back to the agent,
 %% which can send it again only if it keeps its own copy, the agent half of this work) or `forward_lost` (reason rejected, no_custody: gone) or is still
 %% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
 %% admission is counted too, but was never accepted: queue_full, bytes_full and
@@ -1124,7 +1124,7 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_accepted_total},
             {labels, []},
             {help, "Guardian drift-event forwards admitted to the gateway's hold. "
-                   "Each ends as delivered, returned (ttl, attempts, poison, crashed), lost "
+                   "Each ends as delivered, returned (ttl, attempts, poison, server_rejecting, crashed), lost "
                    "(rejected) or is still held: accepted = delivered + held + "
                    "returned + lost over those reasons. A refusal at admission is "
                    "counted too, but was never accepted"}]},
@@ -1149,7 +1149,10 @@ metric_specs() ->
                    "agent has a failing head), poison (the same eight counted failures "
                    "while other agents' forwards were delivered after the entry's first "
                    "failed try: the gateway's inference that the report itself is the "
-                   "problem, never a loss by itself) and crashed (the send's worker died, or "
+                   "problem, never a loss by itself), server_rejecting (the server answered INVALID_ARGUMENT "
+                   "to the forwards of three or more agents within a minute, which is read as "
+                   "a fault of the server and not of the reports; until a forward is delivered "
+                   "every such answer is returned) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
                    "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
                    "(one agent's entries or its share of the bytes; one source address's share "
@@ -1263,7 +1266,9 @@ metric_specs() ->
                    "stopping), breaker (the circuit breaker is open, or half open with no "
                    "recent Guardian delivery), no_recent_success (no upstream call succeeded in "
                    "the last 30 s), shared_failure (several agents fail with no delivery "
-                   "after them: one probe replay every 30 s), no_table (no hold table). "
+                   "after them: one probe replay every 30 s), server_rejecting (the server "
+                   "answers INVALID_ARGUMENT for several agents, until a forward is delivered: "
+                   "one probe replay every 30 s), no_table (no hold table). "
                    "Sampled once a second"}]},
         {gauge, [
             {name, yuzu_gw_guardian_sessions_without_peer_key},

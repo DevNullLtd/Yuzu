@@ -81,6 +81,10 @@ guardian_forward_test_() ->
        {timeout, 30, fun request_fault_is_rejected/0}},
       {"a local encode error is retired as rejected",
        {timeout, 30, fun local_error_is_rejected/0}},
+      {"R4 (UP2-2, CH2-2; owner ruling: a brake): INVALID_ARGUMENT from fewer than three distinct agents is lost{rejected}; from three or more in a minute it is a server fault: returned{server_rejecting}, the agent owed, the replay gate a probe (one replay in 30 s) until a Guardian forward is delivered",
+       {timeout, 60, fun mass_invalid_argument_is_a_server_fault/0}},
+      {"R4: the brake's rule on its own, with an explicit clock: distinct agents, the 60 s window, the latch and its release by a delivery",
+       fun the_brake_rule/0},
       {"transport failures are held with no attempt limit, even while others deliver",
        {timeout, 60, fun transport_failures_have_no_attempt_limit/0}},
       {"CH-2a (UP-3): a frame that always times out ends as lost poison while others deliver, and the window recovers",
@@ -904,6 +908,96 @@ request_fault_is_rejected() ->
     ?assertEqual(0, c(forward_retried)),
     assert_balanced().
 
+%%--------------------------------------------------------------------
+%% R4: the brake on INVALID_ARGUMENT (UP2-2, CH2-2; owner ruling 2026-12-17)
+%%--------------------------------------------------------------------
+
+%% A server that answers INVALID_ARGUMENT for valid reports must not retire a fleet's reports
+%% one by one. Two distinct agents: lost{rejected}, as ruled for a bad report. The third distinct
+%% agent in a minute is the pattern of a server fault: returned{server_rejecting} and its agent
+%% owed, and so is every later INVALID_ARGUMENT until a Guardian forward is delivered (even
+%% one agent's own second report). The replay gate reads `server_rejecting' (a probe: one replay
+%% in 30 s, holds go on), and a delivered forward opens it.
+mass_invalid_argument_is_a_server_fault() ->
+    Test = self(),
+    Id = {?MODULE, brake, erlang:unique_integer([positive])},
+    ok = telemetry:attach(Id, [yuzu, gw, guardian, replay_gate], fun ?MODULE:handle_gate_reason/4, Test),
+    try
+        Agents = [agent(I) || I <- lists:seq(1, 6)],
+        with_spy_sessions(Agents, fun() ->
+            Invalid = fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end,
+            behave(Invalid),
+            fwd(agent(1), 1),
+            fwd(agent(2), 2),
+            await(fun() -> c(forward_lost, rejected) =:= 2 end),
+            ?assertEqual([none, none], [owed(agent(1)), owed(agent(2))]),
+            %% the third distinct agent: a shared fault
+            fwd(agent(3), 3),
+            await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
+            ?assertMatch(#{state := owed}, owed(agent(3))),
+            %% the latch: a fourth agent, and the first agent's NEXT report, are returned as well
+            fwd(agent(4), 4),
+            fwd(agent(1), 5),
+            await(fun() -> c(forward_returned, server_rejecting) =:= 3 end),
+            ?assertMatch(#{state := owed}, owed(agent(1))),
+            ?assertEqual(2, c(forward_lost, rejected)),
+            await(fun() -> held() =:= 0 end),
+            assert_balanced(),
+            %% the gate: healthy otherwise, but a probe (one replay), and not another within 30 s
+            up_set(glast_ok_ms, now_ms()),
+            _ = drain_gate_reasons(),
+            Replays1 = [A || {A, replay, _} <- tick_signals()],
+            ?assertEqual(server_rejecting, lists:last([none | drain_gate_reasons()])),
+            ?assertEqual(1, length(Replays1)),
+            ?assertEqual([], [A || {A, replay, _} <- tick_signals()]),
+            %% a Guardian forward is delivered: the server accepts again, the gate opens
+            behave(fun(_, _, _) -> acked() end),
+            fwd(agent(5), 6),
+            await(fun() -> c(forward_delivered) =:= 1 end),
+            up_set(glast_ok_ms, now_ms()),
+            _ = drain_gate_reasons(),
+            Replays2 = [A || {A, replay, _} <- tick_signals()],
+            ?assertEqual(open, lists:last([none | drain_gate_reasons()])),
+            %% the two other owed agents that were waiting (the third was the probe's)
+            ?assertEqual(2, length(Replays2)),
+            assert_balanced()
+        end)
+    after
+        telemetry:detach(Id)
+    end.
+
+%% The rule of the brake, pure: yuzu_gw_upstream:invalid_argument_seen(Agent, Now, LastDelivery, Mem).
+the_brake_rule() ->
+    Seen = fun(A, Now, Del, Mem) -> yuzu_gw_upstream:invalid_argument_seen(A, Now, Del, Mem) end,
+    Fresh = {#{}, undefined},
+    Window = yuzu_gw_guardian_constants:invalid_burst_ms(),
+    ?assertEqual(60000, Window),
+    ?assertEqual(3, yuzu_gw_guardian_constants:invalid_burst_agents()),
+    %% one agent, any number of times: never a burst
+    {false, M1} = Seen(a, 0, undefined, Fresh),
+    {false, M2} = Seen(a, 10, undefined, M1),
+    {false, M3} = Seen(a, 20, undefined, M2),
+    ?assertEqual({#{a => 20}, undefined}, M3),
+    %% two distinct agents: still lost; the third distinct inside the window is the burst
+    {false, N1} = Seen(a, 0, undefined, Fresh),
+    {false, N2} = Seen(b, 30000, undefined, N1),
+    {true, N3} = Seen(c, 59999, undefined, N2),
+    %% a burst latches: any agent, long after the window, until a delivery after it
+    {true, N4} = Seen(z, 400000, undefined, N3),
+    {true, N5} = Seen(z, 900000, 59998, N4),         %% a delivery BEFORE the last burst answer
+    {false, {_, undefined}} = Seen(z, 950000, 900001, N5),   %% a delivery after it: released
+    %% the window: the first answer is out of it when the third arrives exactly one window later
+    {false, P1} = Seen(a, 0, undefined, Fresh),
+    {false, P2} = Seen(b, 30000, undefined, P1),
+    {false, _} = Seen(c, Window, undefined, P2),
+    %% a repeat agent refreshes its own stamp, and the oldest one is what ages out
+    {false, Q1} = Seen(a, 0, undefined, Fresh),
+    {false, Q2} = Seen(b, 1000, undefined, Q1),
+    {false, Q3} = Seen(a, 50000, undefined, Q2),
+    {true, _} = Seen(c, 59000, undefined, Q3),
+    {false, _} = Seen(c, 61000, undefined, Q3),
+    ok.
+
 local_error_is_rejected() ->
     %% the encoder raised inside the client call: the request never left the process
     behave(fun(_, _, _) -> erlang:error({yuzu_gw_local_encode_failed, error, request_too_large}) end),
@@ -1688,11 +1782,14 @@ unavailable_without_a_table() ->
 
 counters_balance_through_a_mixed_run() ->
     %% results of every kind over many agents; the balance holds at every sample
-    behave(fun(N, _A, _F) ->
-               case N rem 5 of
-                   0 -> {error, connection_refused};
-                   1 -> {ok, #{acknowledged => false}, #{}};
-                   2 -> {error, {<<"3">>, <<"bad">>}, #{}};
+    %% (INVALID_ARGUMENT only from two agents: three distinct ones in a minute is the brake's
+    %% server fault, which is returned and not lost, and has its own tests)
+    behave(fun(N, A, _F) ->
+               case {A, N rem 5} of
+                   {_, 0} -> {error, connection_refused};
+                   {_, 1} -> {ok, #{acknowledged => false}, #{}};
+                   {<<"agent-103">>, _} -> {error, {<<"3">>, <<"bad">>}, #{}};
+                   {<<"agent-104">>, _} -> {error, {<<"3">>, <<"bad">>}, #{}};
                    _ -> acked()
                end
            end),
@@ -1717,10 +1814,12 @@ counters_balance_through_a_mixed_run() ->
 %% reasons that follow acceptance, the refusal is outside it, and no reason is counted on
 %% the other counter.
 split_counters_balance_through_a_mixed_run() ->
-    behave(fun(N, _A, _F) ->
-               case N rem 3 of
-                   0 -> {error, {<<"3">>, <<"bad">>}, #{}};
-                   _ -> acked()
+    %% (INVALID_ARGUMENT from two agents only: see counters_balance_through_a_mixed_run/0)
+    behave(fun(_N, A, _F) ->
+               case A of
+                   <<"agent-11">> -> {error, {<<"3">>, <<"bad">>}, #{}};
+                   <<"agent-12">> -> {error, {<<"3">>, <<"bad">>}, #{}};
+                   _              -> acked()
                end
            end),
     Old = erlang:monotonic_time(millisecond) - yuzu_gw_guardian_store:ttl_ms() - 1000,
@@ -1778,13 +1877,14 @@ give_up_follows_the_table() ->
     Expected = #{ttl => {returned, true}, attempts => {returned, true},
                  crashed => {returned, true}, queue_full => {returned, true},
                  bytes_full => {returned, true}, agent_full => {returned, true},
-                 peer_full => {returned, true}, poison => {returned, true}, rejected => {lost, false},
+                 peer_full => {returned, true}, poison => {returned, true},
+                 server_rejecting => {returned, true}, rejected => {lost, false},
                  too_large => {lost, false}, unavailable => {lost, false},
                  %% plan v3 row 9: these two are never a caller's reason (an owing reason
                  %% becomes one when the agent keeps no copy), so given as one they simply count
                  no_custody => {lost, false}, no_custody_refused => {lost, false}},
     ?assertEqual(lists:sort(maps:keys(Expected)), lists:sort(yuzu_gw_guardian:reasons())),
-    Agents = [agent(I) || I <- lists:seq(1, 13)],
+    Agents = [agent(I) || I <- lists:seq(1, 14)],
     with_sessions(Agents, fun() ->
         [begin
              A = agent(I),
@@ -1796,8 +1896,8 @@ give_up_follows_the_table() ->
              ?assertEqual(Owed, owed(A) =/= none),
              ?assertEqual(#{counter => Counter, owed => Owed},
                           maps:with([counter, owed], yuzu_gw_guardian:disposition(R)))
-         end || {I, R} <- lists:zip(lists:seq(1, 13), yuzu_gw_guardian:reasons())],
-        ?assertEqual(8, yuzu_gw_guardian_store:owed_count())
+         end || {I, R} <- lists:zip(lists:seq(1, 14), yuzu_gw_guardian:reasons())],
+        ?assertEqual(9, yuzu_gw_guardian_store:owed_count())
     end).
 
 %% FLIPPED (plan v3 2.2 row 1, UP-15). The marker no longer asks the registry for a session:
@@ -2435,7 +2535,20 @@ the_gate_reason_is_reported_from_the_same_reading() ->
                      {shared_failure, [replay], fun() -> Healthy(),
                           up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
                      {no_recent_success, [hold], fun() ->
-                          up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end}],
+                          up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
+                     %% R4: a server fault seen in INVALID_ARGUMENT answers is a probe, ahead of a
+                     %% shared failure, until a delivery after it
+                     {server_rejecting, [replay], fun() -> Healthy(),
+                          up_set(ginval, {#{}, now_ms() - 5000}) end},
+                     {server_rejecting, [replay], fun() -> Healthy(),
+                          up_set(ginval, {#{}, now_ms() - 5000}),
+                          up_set(gdeliv, [{now_ms() - 6000, agent(7)}]),
+                          up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
+                     {open, [replay], fun() -> Healthy(),
+                          up_set(ginval, {#{}, now_ms() - 5000}),
+                          up_set(gdeliv, [{now_ms() - 1000, agent(7)}]) end},
+                     {breaker, [hold], fun() -> Healthy(), up_set(cb_state, open),
+                          up_set(ginval, {#{}, now_ms() - 5000}) end}],
             [?assertEqual({Why, Sent}, Reading(Setup)) || {Why, Sent, Setup} <- Cases],
             %% no hold table: the gate cannot be read, so it is shut and says so
             ?assertEqual({no_table, []},

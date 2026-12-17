@@ -21,6 +21,8 @@
 %%% | reply_words                 | held, done, busy | the agent's three answers              |
 %%% | signal_actions              | hold, replay | the two fixed commands the gateway sends   |
 %%% | no_copy_failure_prefixes    | two texts | the ONLY FAILURE outputs that say "I keep no copy" (see below) |
+%%% | invalid_burst_agents         | 3       | distinct agents answered INVALID_ARGUMENT in the window: a server fault |
+%%% | invalid_burst_ms             | 60000   | that window                                           |
 %%%
 %%% A FAILURE reply to a signal proves the agent keeps no copy only when its output starts with
 %%% one of `no_copy_failure_prefixes': the texts the agent writes when it does not know the
@@ -35,7 +37,8 @@
 
 -export([report_cap_bytes/0, frame_allowance_bytes/0, tail_entries/0, tail_bytes/0,
          hold_ttl_ms/0, min_per_agent_entries/0, backoff_base_ms/0, backoff_max_ms/0,
-         id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0]).
+         id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
+         invalid_burst_agents/0, invalid_burst_ms/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
 -spec report_cap_bytes() -> pos_integer().
@@ -86,3 +89,19 @@ signal_actions() -> {<<"hold">>, <<"replay">>}.
 -spec no_copy_failure_prefixes() -> [binary()].
 no_copy_failure_prefixes() ->
     [<<"unknown __guard__ action">>, <<"guardian engine not initialised">>].
+
+%% @doc The brake on INVALID_ARGUMENT (the owner's ruling of 2026-12-17): INVALID_ARGUMENT is the
+%% server saying one report can never be stored, and that report is lost{rejected}. A server that
+%% says it of the reports of this many DISTINCT agents inside the window is wrong, not them (a
+%% report is built by the agent, and three unrelated agents do not build three bad ones in a
+%% minute), so from that agent on every INVALID_ARGUMENT is returned and its agent owed until a
+%% Guardian forward is delivered. Three is the least that rules out two agents running one bad
+%% build; a minute is the replay gate's own probe cadence twice over. The price: the reports
+%% answered before the third agent's (at most two, in that window) are lost, as they were each
+%% refused on their own.
+-spec invalid_burst_agents() -> pos_integer().
+invalid_burst_agents() -> 3.
+
+%% @doc The window of invalid_burst_agents/0 (monotonic ms).
+-spec invalid_burst_ms() -> pos_integer().
+invalid_burst_ms() -> 60000.

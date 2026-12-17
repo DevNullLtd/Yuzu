@@ -588,6 +588,7 @@
 -export([endpoint_states/0, avoid_set/0, endpoint_labels/0]).
 -export([do_rpc/6, take_probe_token/2, last_gasp_plan/1, notify_call_mode/2]).  %% for testing (the failover and avoid rules of one call; the probe token)
 -export([classify_guardian_result/1, guardian_limit/0]).  %% for testing (how a Guardian forward's result decides its entry)
+-export([invalid_argument_seen/4]).  %% for testing (the brake on INVALID_ARGUMENT)
 -export([encode_request/2]).  %% for testing (the request size bound, on the real encoder)
 -export([classify_tls_error/1]).  %% for testing (R-3 TLS-error classifier)
 -export([call_timeout/0]).        %% for testing (upstream_call_timeout_ms validation)
@@ -1127,7 +1128,11 @@
     gweak = #{} :: #{pos_integer() => true},
     %% What the signal tick keeps between ticks (memory only; see yuzu_gw_guardian_signal):
     %% the replays in the air, the holds' stamps and the agents' silent counts.
-    gsig = yuzu_gw_guardian_signal:new() :: yuzu_gw_guardian_signal:state()
+    gsig = yuzu_gw_guardian_signal:new() :: yuzu_gw_guardian_signal:state(),
+    %% The brake on INVALID_ARGUMENT (memory only; see invalid_argument_seen/4): the monotonic ms of
+    %% each recent agent's last such answer, and the ms of the last answer read as a server fault
+    %% (undefined: none, or released by a later delivery).
+    ginval = {#{}, undefined} :: {#{term() => integer()}, undefined | integer()}
 }).
 
 %%%===================================================================
@@ -2845,7 +2850,8 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 #{}, [],                            %% gfirst, gdeliv
                 undefined,                          %% gowed_swept_ms
                 #{},                                %% gweak
-                yuzu_gw_guardian_signal:new()],     %% gsig
+                yuzu_gw_guardian_signal:new(),      %% gsig
+                {#{}, undefined}],                  %% ginval
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2953,7 +2959,7 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
     (maps:without([replay_queue, recent_replays, notify_pending, notify_probe,
                    replay_pids, replay_walk, notify_pids, settle_waiters, notify_unacked,
                    notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled,
-                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak, gsig],
+                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak, gsig, ginval],
                   Fields))#{
         guardian_inflight => map_size(GPids),
         guardian_held => guardian_index_size(maps:get(gq, Fields, undefined)),
@@ -4631,12 +4637,68 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
         {retire, rejected} ->
             log_guardian_failure(AgentId, Result),
-            guardian_lost(AgentId, Seq, rejected, State);
+            guardian_rejected(AgentId, Seq, Result, Now, State);
         {retry, Reason, Kind} ->
             log_guardian_failure(AgentId, Result),
             guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
                            guardian_endpoint_local(Reason, Info, State), State)
     end.
+
+%% A report the server rejected as invalid (plan v3 section 8 decision 4, with the owner's brake of
+%% 2026-12-17). A local encode error is the report's own: lost{rejected}, never part of the
+%% brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT when it is the server's fault: the
+%% answers of several distinct agents inside one window (invalid_argument_seen/4). Then the report
+%% is returned and its agent owed (reason `server_rejecting'), so a server that rejects valid
+%% reports retires none of them, and the replay gate is a probe until a Guardian forward is
+%% delivered (guardian_rejecting/1). The reports lost before the third agent's answer (at most
+%% two) were individually refused and are counted lost{rejected}: the verdict is not held back.
+guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}}, Now,
+                  #state{ginval = Mem, gdeliv = Deliv} = State) ->
+    {Fault, Mem1} = invalid_argument_seen(AgentId, Now, last_delivery_ms(Deliv), Mem),
+    State1 = State#state{ginval = Mem1},
+    case Fault of
+        true ->
+            yuzu_gw_safe_call:warn_limited(guardian_invalid_argument_burst,
+                "The server answered INVALID_ARGUMENT to Guardian forwards of ~b or more agents "
+                "within ~b s: read as a server fault; the reports are returned and their agents "
+                "owed, and replays are probed one at a time until a forward is delivered",
+                [yuzu_gw_guardian_constants:invalid_burst_agents(),
+                 yuzu_gw_guardian_constants:invalid_burst_ms() div 1000]),
+            guardian_lost(AgentId, Seq, server_rejecting, State1);
+        false ->
+            guardian_lost(AgentId, Seq, rejected, State1)
+    end;
+guardian_rejected(AgentId, Seq, _LocalError, _Now, State) ->
+    guardian_lost(AgentId, Seq, rejected, State).
+
+last_delivery_ms([{Ms, _Agent} | _]) -> Ms;
+last_delivery_ms([])                 -> undefined.
+
+%% @doc The brake's rule, pure: an INVALID_ARGUMENT answer for AgentId at Now (monotonic ms),
+%% LastDelivery the ms of the last delivered Guardian forward (or `undefined'), and the memory
+%% `{Seen, FaultMs}': the last answer of each agent still inside the window, and the ms of the
+%% last answer read as a server fault (`undefined' when none). The answer is a SERVER FAULT
+%% (`true') when the distinct agents inside the window, this one included, number at least
+%% yuzu_gw_guardian_constants:invalid_burst_agents(), or when an earlier answer was one and no
+%% forward has been delivered since (the latch: a probe's own answer, minutes later, is the same
+%% fault). Otherwise it is the report's own (`false'). A delivery after the last fault answer
+%% releases the latch (FaultMs `undefined'); the window alone still counts distinct agents.
+-spec invalid_argument_seen(term(), integer(), undefined | integer(),
+                            {#{term() => integer()}, undefined | integer()}) ->
+          {boolean(), {#{term() => integer()}, undefined | integer()}}.
+invalid_argument_seen(AgentId, Now, LastDelivery, {Seen0, FaultMs0}) ->
+    Window = yuzu_gw_guardian_constants:invalid_burst_ms(),
+    Seen = maps:put(AgentId, Now, maps:filter(fun(_A, Ms) -> Now - Ms < Window end, Seen0)),
+    Latched = fault_latched(FaultMs0, LastDelivery),
+    case Latched orelse map_size(Seen) >= yuzu_gw_guardian_constants:invalid_burst_agents() of
+        true  -> {true, {Seen, Now}};
+        false -> {false, {Seen, undefined}}
+    end.
+
+%% A fault answered at FaultMs is still the current one: no delivery since.
+fault_latched(undefined, _LastDelivery)            -> false;
+fault_latched(_FaultMs, undefined)                 -> true;
+fault_latched(FaultMs, LastDelivery)               -> LastDelivery =< FaultMs.
 
 %% Whether a failed send is the fault of ONE endpoint, not of the server as a whole:
 %% a timeout that went to a known endpoint while another endpoint's breaker is closed
@@ -4994,10 +5056,13 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
 %%   3. some upstream call succeeded in the last 30 s, a heartbeat flush included (guardian_last_ok/1);
 %%   4. no failure is SHARED: no failing head classifies `none' (guardian_try_class/4). A head that
 %%      others deliver around (strong) or the only failing agent (weak) is that agent's own fault
-%%      and does not shut the gate for the node (perf-1, UP-28).
-%% When only condition 4 fails the gate is `probe': one replay in 30 s, so two failing agents on
+%%      and does not shut the gate for the node (perf-1, UP-28);
+%%   5. the server is not rejecting reports as invalid for several agents (the brake,
+%%      guardian_rejecting/1), until a Guardian forward is delivered after it.
+%% When only condition 4 or 5 fails the gate is `probe': one replay in 30 s, so two failing agents on
 %% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
-%% strong). A closed gate sends no replay; holds are not gated. Closed too without a hold table.
+%% strong) and a server that rejects every report is asked by one agent at a time. A rejecting
+%% server is reported ahead of a shared failure. A closed gate sends no replay; holds are not gated. Closed too without a hold table.
 -spec guardian_signal_gate(#state{}, integer()) ->
     {yuzu_gw_guardian_signal:gate(), yuzu_gw_guardian_signal:gate_reason()}.
 guardian_signal_gate(#state{mode = running} = State, Now) ->
@@ -5013,9 +5078,10 @@ guardian_signal_gate(#state{mode = running} = State, Now) ->
                         #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
                         #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
                         Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
-                        case guardian_shared_failure(State) of
-                            true  -> {Open#{probe => true}, shared_failure};
-                            false -> {Open, open}
+                        case {guardian_rejecting(State), guardian_shared_failure(State)} of
+                            {true, _}      -> {Open#{probe => true}, server_rejecting};
+                            {false, true}  -> {Open#{probe => true}, shared_failure};
+                            {false, false} -> {Open, open}
                         end
                     catch error:badarg -> {closed, no_table}
                     end
@@ -5030,6 +5096,14 @@ guardian_gate_breaker(#state{cb_state = half_open, gdeliv = [{Ms, _Agent} | _]},
     Now - Ms =< ?GUARDIAN_HEALTHY_WINDOW_MS;
 guardian_gate_breaker(_State, _Now) ->
     false.
+
+%% Whether the server's INVALID_ARGUMENT answers are a fault of its own that no delivery has
+%% since cleared (the brake, invalid_argument_seen/4): the replay of one agent is the probe that
+%% shows whether it still rejects.
+guardian_rejecting(#state{ginval = {_Seen, undefined}}) ->
+    false;
+guardian_rejecting(#state{ginval = {_Seen, FaultMs}, gdeliv = Deliv}) ->
+    fault_latched(FaultMs, last_delivery_ms(Deliv)).
 
 %% Whether any failing head's failure is shared (classifies `none'): the replay of one agent
 %% would not show the others' failures to be their own.
