@@ -172,12 +172,7 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
 }
 
 sh::ProcessDetailList read_all() {
-    // A failed fetch is an empty buffer, which the walker calls malformed: not listed.
-    const std::vector<unsigned char> buf = sh::fetch_system_process_snapshot();
-    return sh::assemble_windows_list(
-        sh::parse_system_process_buffer(buf, reinterpret_cast<std::uintptr_t>(buf.data()),
-                                        sh::kMaxProcessDetailRows),
-        read_handle_facts);
+    return sh::assemble_windows_list(sh::fetch_process_snapshot(), read_handle_facts);
 }
 
 #elif defined(__APPLE__)

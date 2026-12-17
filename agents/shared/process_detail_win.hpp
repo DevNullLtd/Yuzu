@@ -72,31 +72,42 @@ inline std::optional<std::size_t> snapshot_capacity_for(std::uint64_t needed) {
     return static_cast<std::size_t>(needed) + kHeadroom;
 }
 
+/// What the snapshot fetch answered. `bytes` holds the snapshot only when `fault` is none.
+struct SnapshotFetch {
+    ListFault fault{ListFault::none};
+    int os_error{0}; ///< with os_error: the Win32 code of the failing query
+    std::vector<unsigned char> bytes;
+};
+
 /// The snapshot, fetched through `query(buffer, size, needed)`: one system call that answers its
-/// NTSTATUS and writes the size it needs into `needed`. Empty on any failure, and when the table
-/// needs more than `kMaxSystemProcessSnapshotBytes`.
-template <typename Query> std::vector<unsigned char> fetch_snapshot_with(Query&& query) {
+/// NTSTATUS and writes the size it needs into `needed`. `win32_of` is the Win32 code of a failing
+/// NTSTATUS. A table that needs more than `kMaxSystemProcessSnapshotBytes` is over_ceiling.
+template <typename Query, typename Win32Of>
+SnapshotFetch fetch_snapshot_with(Query&& query, Win32Of&& win32_of) {
     constexpr std::uint32_t kStatusInfoLengthMismatch = 0xC0000004;
     // Buffer-growth loop: the process list changes between the size probe and the fill, so re-ask
     // with headroom until it fits (bounded attempts). Only a successful (status 0) fill is returned:
     // after a STATUS_INFO_LENGTH_MISMATCH the buffer holds partial kernel writes and each resize()
     // moved storage, so every kernel-written ImageName.Buffer would dangle.
     std::vector<unsigned char> buf(1 << 18); // 256 KiB start
+    std::int32_t status = 0;
     for (int attempt = 0; attempt < 6; ++attempt) {
         std::uint64_t needed = 0;
-        const std::int32_t status = query(buf.data(), buf.size(), needed);
+        status = query(buf.data(), buf.size(), needed);
         if (static_cast<std::uint32_t>(status) == kStatusInfoLengthMismatch) {
             const auto capacity = snapshot_capacity_for(needed);
             if (!capacity)
-                return {};
+                return {ListFault::over_ceiling, 0, {}};
             buf.resize(*capacity);
             continue;
         }
         if (status != 0)
-            return {};
-        return buf; // a move: the storage, and so the name pointers, stay put
+            return {ListFault::os_error, win32_of(status), {}};
+        // A move: the storage, and so the name pointers, stay put.
+        return {ListFault::none, 0, std::move(buf)};
     }
-    return {}; // never successfully filled: the contents are undefined
+    // Never successfully filled: the contents are undefined, and the code is the last answer's.
+    return {ListFault::os_error, win32_of(status), {}};
 }
 
 /// x64 SYSTEM_PROCESS_INFORMATION offsets.
@@ -413,6 +424,22 @@ assemble_windows_list(const SysProcWalk& walk,
     return out;
 }
 
+/// The list over a fetch: a failed fetch is not listed and carries its own fault and code.
+inline ProcessDetailList
+assemble_windows_list(const SnapshotFetch& fetch,
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+    if (fetch.fault != ListFault::none) {
+        ProcessDetailList out;
+        out.fault = fetch.fault;
+        out.list_error = fetch.os_error;
+        return out;
+    }
+    return assemble_windows_list(
+        parse_system_process_buffer(fetch.bytes, reinterpret_cast<std::uintptr_t>(fetch.bytes.data()),
+                                    kMaxProcessDetailRows),
+        facts);
+}
+
 #if defined(_WIN32)
 
 // ── the snapshot fetch ──────────────────────────────────────────────────────
@@ -437,11 +464,17 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, WorkingSetSize) == sysproc::k
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved7) == 208); // the I/O counters
 #endif
 
-/// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own; empty on any
-/// failure, and when the table needs more than `kMaxSystemProcessSnapshotBytes`. The name pointers
-/// inside are absolute pointers into the returned buffer.
-inline std::vector<unsigned char> fetch_system_process_snapshot() {
+/// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own, or why there is none.
+/// The name pointers inside are absolute pointers into the returned buffer.
+inline SnapshotFetch fetch_process_snapshot() {
     using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    using ToDosErrorFn = ULONG(WINAPI*)(NTSTATUS);
+    static const ToDosErrorFn to_dos_error = []() -> ToDosErrorFn {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<ToDosErrorFn>(
+                           ::GetProcAddress(ntdll, "RtlNtStatusToDosError"))
+                     : nullptr;
+    }();
     static const NtQsiFn nt_qsi = []() -> NtQsiFn {
         HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
         return ntdll ? reinterpret_cast<NtQsiFn>(
@@ -449,14 +482,24 @@ inline std::vector<unsigned char> fetch_system_process_snapshot() {
                      : nullptr;
     }();
     if (!nt_qsi)
-        return {};
-    return fetch_snapshot_with([](unsigned char* buf, std::size_t size, std::uint64_t& needed) {
-        ULONG wanted = 0;
-        const NTSTATUS status =
-            nt_qsi(SystemProcessInformation, buf, static_cast<ULONG>(size), &wanted);
-        needed = wanted;
-        return static_cast<std::int32_t>(status);
-    });
+        return {ListFault::os_error, static_cast<int>(ERROR_PROC_NOT_FOUND), {}};
+    return fetch_snapshot_with(
+        [](unsigned char* buf, std::size_t size, std::uint64_t& needed) {
+            ULONG wanted = 0;
+            const NTSTATUS status =
+                nt_qsi(SystemProcessInformation, buf, static_cast<ULONG>(size), &wanted);
+            needed = wanted;
+            return static_cast<std::int32_t>(status);
+        },
+        [](std::int32_t status) {
+            return to_dos_error ? static_cast<int>(to_dos_error(static_cast<NTSTATUS>(status)))
+                                : static_cast<int>(ERROR_GEN_FAILURE);
+        });
+}
+
+/// The snapshot bytes alone, empty on any failure: for a caller that names no cause.
+inline std::vector<unsigned char> fetch_system_process_snapshot() {
+    return fetch_process_snapshot().bytes;
 }
 
 #endif // defined(_WIN32)

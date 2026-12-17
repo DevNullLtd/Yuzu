@@ -65,6 +65,10 @@ BANS = re.compile(
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
     r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
     r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
+# The one Rtl function, resolved by name in the Windows header: the Win32 code of a failed snapshot
+# query. Matched with strings kept, because GetProcAddress takes the name as one.
+RTL_NAME = re.compile(r"\bRtl[A-Z]\w*")
+RTL_ALLOWED = {"RtlNtStatusToDosError"}
 # The core TU only: the Windows header names the ntdll listing call by design.
 TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl|sysctlbyname|KERN_PROC\w*)\b")
 MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
@@ -109,6 +113,9 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ident = lexh.lex(src, keep_strings=False)
         for m in BANS.finditer(ident):
             out.append(f"{name}: names {m.group(1)}")
+        for m in RTL_NAME.finditer(code):
+            if m.group(0) not in RTL_ALLOWED or name != SHARED[2]:
+                out.append(f"{name}: names {m.group(0)}")
         for m in MACH_INCLUDE.finditer(code):
             if m.group(1) not in MACH_ALLOWED:
                 out.append(f"{name}: includes <{m.group(1)}>")
@@ -220,6 +227,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a /mem literal", add('open("/proc/1/mem", 0);'), 'entry "mem"'),
         ("a /proc path to environ", add('open("/proc/1/environ", 0);'), 'entry "environ"'),
         ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("an Rtl name in the core TU", add('resolve("RtlNtStatusToDosError");'),
+         "names RtlNtStatusToDosError"),
         ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
         ("a path readlink", add("readlink(p, b, n);"), "names readlink"),
         ("the cmdline entry", add('read(fd, "cmdline");'), 'entry "cmdline"'),
@@ -316,6 +325,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
              "plugin header"),
             ("open in a header", win, add("OpenProcess(0, FALSE, pid);"),
              "OpenProcess must appear exactly 0"),
+            ("another Rtl name in a header", win,
+             add('resolve("RtlAdjustPrivilege");'), "names RtlAdjustPrivilege"),
             ("token query in a header", win,
              add("GetTokenInformation(t, TokenElevation, &e, sizeof e, &n);"),
              "GetTokenInformation must appear exactly 0")):

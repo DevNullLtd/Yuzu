@@ -273,6 +273,95 @@ TEST_CASE("windows list: a snapshot holding only the Idle entry is not a listing
     CHECK(asked == 0);
 }
 
+namespace {
+
+/// The Win32 code of the two statuses these fixtures answer with.
+int fake_win32_of(std::int32_t status) {
+    return static_cast<std::uint32_t>(status) == 0xC0000022 ? 5 : 24;
+}
+
+constexpr auto kMismatch = static_cast<std::int32_t>(0xC0000004);
+
+} // namespace
+
+TEST_CASE("snapshot fetch: a table over the ceiling is over_ceiling after one query",
+          "[process_detail][agent]") {
+    int calls = 0;
+    const auto fetch = yuzu::shared::fetch_snapshot_with(
+        [&](unsigned char*, std::size_t, std::uint64_t& needed) {
+            ++calls;
+            needed = yuzu::shared::kMaxSystemProcessSnapshotBytes + 1;
+            return kMismatch;
+        },
+        fake_win32_of);
+    CHECK(fetch.fault == ListFault::over_ceiling);
+    CHECK(fetch.os_error == 0);
+    CHECK(fetch.bytes.empty());
+    CHECK(calls == 1);
+}
+
+TEST_CASE("snapshot fetch: a growing table is asked again and the filled buffer is returned",
+          "[process_detail][agent]") {
+    std::vector<std::size_t> sizes;
+    const auto fetch = yuzu::shared::fetch_snapshot_with(
+        [&](unsigned char* buf, std::size_t size, std::uint64_t& needed) {
+            sizes.push_back(size);
+            if (size < 300'000) {
+                needed = 300'000;
+                return kMismatch;
+            }
+            buf[0] = 0x5A;
+            return std::int32_t{0};
+        },
+        fake_win32_of);
+    CHECK(fetch.fault == ListFault::none);
+    CHECK(sizes == std::vector<std::size_t>{1 << 18, 300'000 + 65'536});
+    REQUIRE(fetch.bytes.size() == 300'000 + 65'536);
+    CHECK(fetch.bytes[0] == 0x5A);
+}
+
+TEST_CASE("snapshot fetch: a failing query keeps its code, and spent attempts keep the last one",
+          "[process_detail][agent]") {
+    const auto denied = yuzu::shared::fetch_snapshot_with(
+        [](unsigned char*, std::size_t, std::uint64_t&) {
+            return static_cast<std::int32_t>(0xC0000022); // STATUS_ACCESS_DENIED
+        },
+        fake_win32_of);
+    CHECK(denied.fault == ListFault::os_error);
+    CHECK(denied.os_error == 5);
+    CHECK(denied.bytes.empty());
+
+    int calls = 0;
+    const auto spent = yuzu::shared::fetch_snapshot_with(
+        [&](unsigned char*, std::size_t, std::uint64_t& needed) {
+            ++calls;
+            needed = 1000;
+            return kMismatch;
+        },
+        fake_win32_of);
+    CHECK(calls == 6);
+    CHECK(spent.fault == ListFault::os_error);
+    CHECK(spent.os_error == 24);
+    CHECK(spent.bytes.empty());
+}
+
+TEST_CASE("windows list: a failed fetch is not listed and carries its fault and code",
+          "[process_detail][agent]") {
+    const auto facts = [](std::uint32_t) { return good_facts(); };
+    const auto refused = yuzu::shared::assemble_windows_list(
+        yuzu::shared::SnapshotFetch{ListFault::os_error, 5, {}}, facts);
+    CHECK_FALSE(refused.listed);
+    CHECK(refused.fault == ListFault::os_error);
+    CHECK(refused.list_error == 5);
+    CHECK(refused.rows.empty());
+
+    const auto large = yuzu::shared::assemble_windows_list(
+        yuzu::shared::SnapshotFetch{ListFault::over_ceiling, 0, {}}, facts);
+    CHECK_FALSE(large.listed);
+    CHECK(large.fault == ListFault::over_ceiling);
+    CHECK(large.rows.empty());
+}
+
 TEST_CASE("windows list: pid 0 is skipped and facts are read once per row with a create time",
           "[process_detail][agent]") {
     const auto buf = snapshot({{.pid = 0}, {.pid = 1, .created = 0}, {.pid = 2}});
