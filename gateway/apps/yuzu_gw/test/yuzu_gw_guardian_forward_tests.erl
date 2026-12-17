@@ -175,6 +175,10 @@ guardian_forward_test_() ->
        {timeout, 30, fun the_tick_sweeps_owed_rows_and_reports_the_gauges/0}},
       {"plan 3.4: a replay goes only while the process runs, the breaker is closed, an upstream call succeeded in the last 30 s and no agent has a failing head; a hold goes meanwhile",
        {timeout, 60, fun the_replay_gate/0}},
+      {"plan v3 row 10 (qe-1): the gate hands the signal tick the hold's real held count, byte total and limits: a replay goes at exactly half the entry cap and half the byte budget minus one tail, never past it",
+       {timeout, 60, fun the_gate_reads_the_holds_counts_and_limits/0}},
+      {"plan v3 row 10 (qe-3): an error, an exit or a throw in the signal tick leaves the upstream process alive, warns once, keeps its signal memory and the next tick signals",
+       {timeout, 60, fun a_fault_in_the_signal_tick_leaves_the_process_alive/0}},
       {"plan 3.4, S5: a restarted upstream process still replays the owed agents and asks a silent replayed one again",
        {timeout, 60, fun replays_survive_an_upstream_restart/0}},
       {"plan 3.4: a frame admitted after the replay is the agent's answer, one admitted before it is not",
@@ -2388,6 +2392,98 @@ the_replay_gate() ->
         up_set(gdeliv, [{now_ms() - 1000, agent(7)}]),
         ?assertEqual([{agent(1), replay, false}], tick_signals())
     end).
+
+%% Plan v3 row 10 (qe-1; g3-qe: the mutants held => 0, bytes => 0, max * 2 and max_bytes * 2 all
+%% survived the whole module). guardian_signal_gate/2 hands yuzu_gw_guardian_signal:tick/3 four
+%% numbers, and "a full tail fits within half the entry cap and half the byte budget" is only as
+%% good as they are. Four DIFFERENT values (max 1000, 8 MiB of bytes, 117 held entries, about 3.25
+%% MiB of bytes) so that a swap of held with bytes, or of max with max_bytes, shows as well. Room is
+%% (Max div 2 - Held) div 384 >= 1, i.e. at most 116 held of 1000, and
+%% (MaxBytes div 2 - Bytes) div 786432 >= 1, i.e. at most 3,407,872 bytes of 8 MiB: the replay goes at
+%% exactly the bound and only the hold goes one frame past it.
+the_gate_reads_the_holds_counts_and_limits() ->
+    stop_upstream(),
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max, 1000),
+    application:set_env(yuzu_gw, guardian_hold_max_bytes, 8 * 1048576),
+    ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end),
+    ?assertMatch(#{max := 1000, max_bytes := 8388608}, yuzu_gw_guardian_store:limits()),
+    start_upstream(),
+    with_spy_sessions([agent(1)], fun() ->
+        Hold = fun(N, Frame) ->
+                   %% N entries held in all, of this frame, over agents of 8 each (the per-agent bound)
+                   lists:foreach(fun(S) -> yuzu_gw_guardian_store:delete(S) end,
+                                 [maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan()]),
+                   [{ok, _} = yuzu_gw_guardian_store:admit(<<"h-", (integer_to_binary(I div 8))/binary>>,
+                                                           Frame, now_ms())
+                    || I <- lists:seq(1, N)],
+                   ?assertEqual(N, held())
+               end,
+        %% a fresh, ready, never-held row, a healthy node, one tick: what does it send?
+        Signals = fun() ->
+                      _ = yuzu_gw_guardian_store:delete_owed(owed(agent(1))),
+                      ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000),
+                      up_set(glast_ok_ms, now_ms()),
+                      [Sig || {_, Sig, _} <- tick_signals()]
+                  end,
+        %% entries: small frames, so the byte half is far from its bound
+        Small = frame(1),
+        Hold(116, Small),
+        ?assertEqual([replay], Signals()),
+        Hold(117, Small),
+        ?assertEqual([hold], Signals()),
+        %% bytes: frames of a size that puts the bound between n and n + 1 of them, the count far
+        %% from its bound
+        Big = #{plugin => <<"__guard__">>, action => <<"event">>, payload => binary:copy(<<7>>, 100000)},
+        Size = yuzu_gw_guardian_store:frame_bytes(Big),
+        Fits = 3407872 div Size,
+        ?assert(Fits * Size =< 3407872 andalso (Fits + 1) * Size > 3407872),
+        ?assert(Fits + 1 < 116),
+        Hold(Fits, Big),
+        ?assertEqual([replay], Signals()),
+        Hold(Fits + 1, Big),
+        ?assertEqual([hold], Signals())
+    end).
+
+%% Plan v3 row 10 (qe-3). "A fault in it is logged (at most once a second) and costs this tick's
+%% signals, never this process: it also drives the notify path." Pinned for the three ways a call
+%% can fail: if the signal module raises, the upstream process is the same process, its signal
+%% memory is what it was, the fault is warned (once, under its own key), and the next tick, with the
+%% module healthy again, sends the owed agent its hold.
+a_fault_in_the_signal_tick_leaves_the_process_alive() ->
+    meck:new(yuzu_gw_guardian_signal, [passthrough, no_link]),
+    meck:new(yuzu_gw_safe_call, [passthrough, no_link]),
+    try
+        with_spy_sessions([agent(1)], fun() ->
+            ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000),
+            Pid = whereis(yuzu_gw_upstream),
+            Memory = up_get(gsig),
+            [begin
+                 meck:expect(yuzu_gw_guardian_signal, tick, fun(_, _, _) -> Fault() end),
+                 meck:reset(yuzu_gw_safe_call),
+                 yuzu_gw_upstream ! guardian_tick,
+                 barrier(),
+                 ?assertEqual({Name, Pid}, {Name, whereis(yuzu_gw_upstream)}),
+                 ?assert(is_process_alive(Pid)),
+                 ?assertEqual({Name, Memory}, {Name, up_get(gsig)}),
+                 ?assertEqual({Name, 1},
+                              {Name, length([x || {_, {yuzu_gw_safe_call, warn_limited,
+                                                       [guardian_signal_tick_failed | _]}, _}
+                                                      <- meck:history(yuzu_gw_safe_call)])}),
+                 ?assertEqual([], drain_signals())
+             end || {Name, Fault} <- [{error, fun() -> erlang:error(boom) end},
+                                      {exit, fun() -> exit(boom) end},
+                                      {throw, fun() -> throw(boom) end}]],
+            %% healthy again: the very next tick signals, in the same process
+            meck:expect(yuzu_gw_guardian_signal, tick,
+                        fun(Now, Gate, Sig) -> meck:passthrough([Now, Gate, Sig]) end),
+            ?assertMatch([{_, hold, false}], tick_signals()),
+            ?assertEqual(Pid, whereis(yuzu_gw_upstream))
+        end)
+    after
+        meck:unload(yuzu_gw_safe_call),
+        meck:unload(yuzu_gw_guardian_signal)
+    end.
 
 owed_state(Agent) -> case owed(Agent) of none -> none; #{state := S} -> S end.
 
