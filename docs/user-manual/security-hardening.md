@@ -700,11 +700,27 @@ to the whole fleet:
 | Quarantine records | 2,000 | half in 61 s, 90% in 119 s, all in 235 s |
 | Quarantine records, each database write delayed by 50 to 300 ms | 2,000 | 533 in 15 minutes |
 
-In an emergency, send the command first, then write a quarantine record for each device with the same
-whitelist. The record is still needed: without it the server does not contain the device again after
+In an emergency, send the command first, then write a quarantine record for each device. The command
+needs an administrator or an approval. It calls its list **`exceptions`**, not `whitelist`, and takes
+two entries for each address, `<ip>/out` and `<ip>/in`. An unknown parameter such as `whitelist` is
+ignored without an error, and the devices are then contained without those addresses:
+
+```bash
+curl -s -X POST http://localhost:8080/api/command \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"plugin": "firewall", "action": "quarantine", "agent_ids": ["agent-1", "agent-2"],
+       "params": {"exceptions": "10.0.0.5/out,10.0.0.5/in"}}'
+```
+
+The record for each of these devices must then carry the matching whitelist, here `10.0.0.5`. If the two
+differ, the device keeps the exceptions of the command and the record is not confirmed. Try the
+command on one device before you send it to many. The record is still needed: without it the server does not contain the device again after
 it loses its containment, and does not block other commands to it. The answers to a large command are
 stored one after another, so check `firewall.quarantine_status` before you treat a device as not
-contained because its answer is missing. These are synthetic agents that do not change a real
+contained because its answer is missing. Until the server has stored the answers of the whole command, a
+further containment command to any device in it (a release, a changed exception, a status read) waits,
+for at most 225 s with 1,000 devices. These are synthetic agents that do not change a real
 firewall; on a real device, add the time of the firewall change itself.
 
 ### The whitelist (read this before quarantining a dual-stack host)

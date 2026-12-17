@@ -191,7 +191,7 @@ public:
     /// gateway node that stops answering WITHOUT resetting the connection (a
     /// dropped route, a frozen host, a partition) is otherwise undetectable:
     /// every forward then holds a forwarding worker (gateway_forward_executor.hpp) until its
-    /// RPC deadline (360 s, or 75 s for a protective batch). Pinging detects it in about
+    /// RPC deadline (360 s, or 75 to 225 s for a protective batch). Pinging detects it in about
     /// `kKeepaliveTimeMs + kKeepaliveTimeoutMs` (40 s), after which gRPC fails the call as
     /// UNAVAILABLE: a batch already sent is NOT re-sent (an agent may hold the command) and its
     /// unanswered agents are resolved `gateway_unavailable`; only the pre-send wait for a ready

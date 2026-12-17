@@ -978,6 +978,8 @@ TEST_CASE("GatewayForwardExecutor: a protective batch's deadline grows with its 
     GatewayForwardTiming t = fast_timing();
     t.protective_timeout_seconds = 60;
     t.protective_deadline_slack = 15s;
+    t.protective_read_per_agent = 2s; // large, so one agent too many shows in the bounds
+    t.connect_wait = 5s;              // a loaded machine may connect slowly
     CHECK(GatewayForwardTiming{}.protective_read_per_agent == 150ms);
     GatewayForwardExecutor ex(2, h.io(), t);
     for (const auto& [id, n] : {std::pair{"one", 1}, std::pair{"many", 1000}}) {
@@ -990,8 +992,8 @@ TEST_CASE("GatewayForwardExecutor: a protective batch's deadline grows with its 
     std::lock_guard lock(mu);
     CHECK(left["one"] > 60);
     CHECK(left["one"] <= 76);
-    CHECK(left["many"] > 200); // 60 + 15 + 999 * 0.15 = 224.85
-    CHECK(left["many"] <= 226);
+    CHECK(left["many"] > 2058); // 60 + 15 + 999 * 2 = 2073
+    CHECK(left["many"] <= 2074);
 }
 
 TEST_CASE("GatewayForwardExecutor: the protective overflow is bounded and never raises the "

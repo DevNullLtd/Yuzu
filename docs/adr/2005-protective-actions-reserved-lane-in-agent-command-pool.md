@@ -105,7 +105,7 @@ not need (there the agent's own commands are the only callers): a protective cal
 gateway time limit (75 s with its deadline margin for one device, plus 150 ms for each further
 device of the call, whose answers are read one after another: up to 225 s for 1,000); at most one protective call is in flight per
 agent, so an unanswering device holds at most one worker and its later protective calls wait
-behind its own first one, a call naming it and other devices sending the others at once; and a
+until the whole call that names it has ended, even when it has answered already, a call naming it and other devices sending the others at once; and a
 containment call that finds no idle worker starts one more, up to 64 past the pool. Gate 3
 (2026-12-13) split the protective queue in two: containment (`is_firewall_control_plugin`) is
 taken before a Guardian rule push, which carries one command id per agent (so a fleet push is one

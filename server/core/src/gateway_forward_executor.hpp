@@ -54,6 +54,8 @@
 ///        b. At most ONE protective batch is in flight per agent (`protective_agents_`). A later
 ///           protective batch naming a busy agent waits for that agent only: its other agents
 ///           are split off and sent at once. So an unanswering device holds at most one worker.
+///           An agent is busy until the WHOLE batch that names it ends, also when its own answer
+///           is already stored.
 ///        c. Two protective queues (`gateway_forward_lane`): CONTAINMENT
 ///           (`is_firewall_control_plugin`, the existing closed four-action set) is taken first
 ///           by every worker; GUARD (`__guard__.push_rules`, the rest of the protective set) only
@@ -76,7 +78,7 @@
 ///      connection wait and the send a protective batch does no database work: the pre-send
 ///      cancel read (invariant 9) is skipped for it (Gate 5 D1), so a slow or saturated database
 ///      cannot delay a quarantine, a release or a rule push before it is sent. A device's second
-///      protective command waits behind its own first one. Rule pushes queue behind each other
+///      protective command waits until the batch of its first one has ended. Rule pushes queue behind each other
 ///      and behind containment, never the other way round. The overflow threads are ordinary
 ///      members of the pool (joined by stop(); idle ones wait on `cv_`) and never raise the
 ///      ordinary bound. An overflow thread idle for `overflow_idle_retire` ends (Gate 4 UP-11);
