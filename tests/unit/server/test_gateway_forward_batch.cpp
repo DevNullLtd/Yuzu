@@ -982,7 +982,7 @@ TEST_CASE("GatewayForwardExecutor: a protective batch's deadline grows with its 
     t.connect_wait = 5s;              // a loaded machine may connect slowly
     CHECK(GatewayForwardTiming{}.protective_read_per_agent == 150ms);
     GatewayForwardExecutor ex(2, h.io(), t);
-    for (const auto& [id, n] : {std::pair{"one", 1}, std::pair{"many", 1000}}) {
+    for (const auto& [id, n] : {std::pair{"one", 1}, std::pair{"many", 101}}) {
         auto b = h.batch(id, n, id);
         b.cmd.set_plugin("firewall");
         b.cmd.set_action("quarantine");
@@ -992,8 +992,9 @@ TEST_CASE("GatewayForwardExecutor: a protective batch's deadline grows with its 
     std::lock_guard lock(mu);
     CHECK(left["one"] > 60);
     CHECK(left["one"] <= 76);
-    CHECK(left["many"] > 2058); // 60 + 15 + 999 * 2 = 2073
-    CHECK(left["many"] <= 2074);
+    // 60 + 15 + 100 * 2 = 275. Kept under 1,000 s: gRPC rounds a longer timeout up to 10 s steps.
+    CHECK(left["many"] > 260);
+    CHECK(left["many"] <= 276);
 }
 
 TEST_CASE("GatewayForwardExecutor: the protective overflow is bounded and never raises the "
