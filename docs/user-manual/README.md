@@ -25,6 +25,8 @@ All `curl` examples assume a running Yuzu server at `https://localhost:8080` (HT
 | [The Daily Sync](daily-sync.md) | What every agent sends once a day and how: the five sources, schedule and catch-up, hash-skip and full sends, bounded collection, collection settings and Sync now, what is never sent, the component facet and how to opt out, metrics and troubleshooting |
 | [Software Licence Detection (SLE)](software-licensing.md) | Daily detection of installed software licences — type, channel, status, expiry — across Windows/Linux/macOS; the `/api/v1/sle/*` read surface + audited erasure; per-user `user_ref` privacy controls |
 | [Agent Plugins](agent-plugins.md) | Plugin architecture, available plugins, and plugin development |
+| [Shared walker](../shared-walker.md) | How a disk is searched: which action answers which question, root, filters, slices and cursors, coverage words, estate jobs, Windows paths, and the framework's layers and consumers |
+| [Imprint](../imprint.md) | The retained file identity index: its owner-only store, the byte budget and free-disk floor, the per-device switch, the one `imprint.configure` action, the indexing states and the setting, indexing and store rows it answers (this build stores no file) |
 | [Autoruns](autoruns.md) | Persistence-source enumeration ("what starts automatically") across Windows (Run keys, Scheduled Tasks, WMI subscriptions), Linux (cron/systemd timers, XDG autostart), and macOS (launchd, Login Items) — the versioned 34-source catalog, row/status semantics, and real-hardware verification |
 | [Cookbook](cookbook.md) | Practical examples for every plugin -- YAML, Python, CEL, Dashboard UI, and instruction chaining |
 | [Policy Engine](policy-engine.md) | Desired-state rules, triggers, compliance checks, and auto-remediation |
@@ -169,10 +171,11 @@ tracks it). The release archive still carries `license_scan`.
 
 Uninstalling an agent installed with the installer (from the installed-apps list in Settings
 or Control Panel, or with `unins000.exe` in the install directory) stops and removes the
-`YuzuAgent` service, removes the boot-time process trace setting with its file
+`YuzuAgent` service, ends any running `yuzu-session-helper.exe` and removes the scheduled task
+`YuzuSessionHelper` that starts it, removes the boot-time process trace setting with its file
 `%ProgramData%\Yuzu\procboot.etl`, and deletes:
 
-- every file the installer installed;
+- every file the installer installed (that includes `bin\yuzu-session-helper.exe`);
 - these, by name (the installer's `[UninstallDelete]` entries): `plugins\license_scan.dll`,
   `bin\yuzu-agent.old.exe`, `bin\.yuzu-update-verified`, the `logs` directory,
   `%ProgramData%\Yuzu\enrollment-token`, and the `%ProgramData%\Yuzu\enrollment-token.stage`
@@ -199,8 +202,18 @@ directory the installer creates for the trust bundle that verifies self-update p
 (`update-trust-bundle.pem`, placed by an operator; see "Signing update binaries" in
 [Server Administration](server-admin.md)); and `kv_store.db`, plugin storage,
 which on a quarantined device holds the firewall plugin's quarantine record, the firewall
-policy the quarantine replaced and the list of firewall rules it turned off. Uninstalling does
-not undo a quarantine, so answering **Yes** on a quarantined device deletes that record while
+policy the quarantine replaced and the list of firewall rules it turned off, and which holds the
+records of answer-later surveys (the questions, the account names and Windows account ids of
+the people asked, and their answers). Those records stay until the data directory is deleted:
+the 30-day purge of them runs only inside the agent, so it does not run after an uninstall.
+The purge also covers only the live store. The agent can move aside a store it does not accept
+(`kv_store.db.planted-*`): its survey answers go with that copy,
+which does not expire by age and is never removed by the agent: each move adds a copy that stays
+until an administrator deletes it (section 9 of the bridge guide, linked below).
+The server's `Forensics:Read` right does not govern this file; who can read it on the device, and
+the limits of that protection, are in section 9 of the
+[user-session bridge guide](../user-session-bridge.md#9-storage-capacity-and-retention).
+Uninstalling does not undo a quarantine, so answering **Yes** on a quarantined device deletes that record while
 the firewall changes stay in force: the host stays contained, and an agent installed on it has
 a new agent id (unless `--agent-id` or `YUZU_AGENT_ID` sets one) and no record of the quarantine.
 

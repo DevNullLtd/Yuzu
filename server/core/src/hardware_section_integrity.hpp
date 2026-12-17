@@ -45,8 +45,8 @@ void register_section_integrity_metrics(yuzu::MetricsRegistry& metrics);
 /// SHA-256 passes over at most 96 KiB of section rows (the `device_ci_kinds.hpp` static_assert),
 /// sub-millisecond against a Postgres round-trip. The provider is a PARAMETER (no process-global
 /// state); nullptr means `sha256_hex`. `metrics` may be null (nothing counted, still logged).
-/// Called for `CiRead::WithSections` only - so both transports are covered and the dashboard is
-/// not.
+/// Called for `CiRead::WithSections` only - so the REST record, the MCP tool and the dashboard's
+/// overview lens are covered, and a record-only read is not.
 void record_section_integrity(const std::vector<DeviceCiSection>& sections,
                               std::string_view agent_id, yuzu::MetricsRegistry* metrics,
                               DigestFn digest = nullptr);

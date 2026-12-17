@@ -2202,6 +2202,17 @@ TEST_CASE("KvStore: moved_aside_at_open is false for an ordinary open and travel
     CHECK_FALSE(reopened->moved_aside_at_open());
 }
 
+TEST_CASE("KvStore: an in-memory store opens on every OS and makes no file", "[kv_store][in_memory]") {
+    auto mem = KvStore::open(":memory:");
+    REQUIRE(mem.has_value());
+    CHECK_FALSE(mem->moved_aside_at_open());
+    REQUIRE(mem->set("p", "k", "v"));
+    CHECK(mem->get("p", "k").value_or("") == "v");
+    std::error_code ec;
+    for (const char* name : {":memory:", ":memory:-wal", ":memory:-shm", ":memory:-journal"})
+        CHECK_FALSE(fs::exists(name, ec)); // in the current directory, where such a file would land
+}
+
 #ifdef _WIN32
 // ═══════════════════════════════════════════════════════════════════════════════
 // Windows: protected owner-only DACL on kv_store.db and its recovery. The directory carries an
@@ -2957,10 +2968,11 @@ TEST_CASE("KvStore (Windows): the agent's own store that only withholds the righ
         const auto secured = yuzu::win::secure_db_files(d.db, dacl, "kv_store.db");
         CHECK_FALSE(secured.refusal.has_value());
         CHECK_FALSE(secured.main_access_denied);
+        CHECK(secured.hardening_incomplete); // the file kept its ACL; a caller may refuse on it
     }
     {
         auto opened = KvStore::open(d.db);
-        REQUIRE(opened.has_value());
+        REQUIRE(opened.has_value()); // KvStore does not read the flag: its outcome is unchanged
         CHECK_FALSE(opened->moved_aside_at_open());
         CHECK(opened->get("p", "k").value_or("") == "v");
     }

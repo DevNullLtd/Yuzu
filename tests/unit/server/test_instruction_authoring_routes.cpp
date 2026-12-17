@@ -29,6 +29,7 @@
 #include "test_principal_lock_gate.hpp"      // Workers / wait_for_lock_waiter
 
 #include "../test_helpers.hpp"
+#include "test_policy_fragment_helper.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -1277,7 +1278,7 @@ TEST_CASE("DELETE /api/v1/instructions/{id}: a definition that a schedule; workf
                                                    fragment("frag-post", "other", "other", id)};
         for (const auto& yaml : variants) {
             INFO(yaml);
-            auto fid = policies.create_fragment(yaml);
+            auto fid = yuzu::test::create_fragment_for_test(policies, yaml);
             REQUIRE(fid.has_value());
             refused("policy fragment " + *fid);
             REQUIRE(policies.delete_fragment(*fid));
@@ -1370,12 +1371,12 @@ TEST_CASE("workflows_referencing_instruction and fragments_referencing_instructi
                 y += "  postCheck:\n    instruction: " + post + "\n    compliance: \"true\"\n";
             return y;
         };
-        auto in_check = policies.create_fragment(fragment("lk-check", target, "", ""));
-        auto in_fix = policies.create_fragment(fragment("lk-fix", "other", target, ""));
-        auto in_post = policies.create_fragment(fragment("lk-post", "other", "other", target));
-        auto unrelated = policies.create_fragment(
+        auto in_check = yuzu::test::create_fragment_for_test(policies, fragment("lk-check", target, "", ""));
+        auto in_fix = yuzu::test::create_fragment_for_test(policies, fragment("lk-fix", "other", target, ""));
+        auto in_post = yuzu::test::create_fragment_for_test(policies, fragment("lk-post", "other", "other", target));
+        auto unrelated = yuzu::test::create_fragment_for_test(policies,
             fragment("lk-unrelated", "ref.lookup.targetX", "ref.lookup.targe", ""));
-        auto removed = policies.create_fragment(fragment("lk-removed", target, "", ""));
+        auto removed = yuzu::test::create_fragment_for_test(policies, fragment("lk-removed", target, "", ""));
         for (const auto* r : {&in_check, &in_fix, &in_post, &unrelated, &removed}) {
             INFO("create_fragment error: " << (r->has_value() ? std::string{} : r->error()));
             REQUIRE(r->has_value());
@@ -1402,7 +1403,7 @@ TEST_CASE("workflows_referencing_instruction and fragments_referencing_instructi
                    "\n    compliance: \"true\"\n";
         };
         for (const char* fid : {"ex-a", "ex-b", "ex-c"})
-            REQUIRE(policies.create_fragment(fragment(fid)).has_value());
+            REQUIRE(yuzu::test::create_fragment_for_test(policies, fragment(fid)).has_value());
         auto first = policies.fragments_referencing_instruction(target, 1, {"ex-a"});
         REQUIRE(first.has_value());
         REQUIRE(first->size() == 1);
@@ -4017,4 +4018,37 @@ TEST_CASE("instruction authoring: wiring -- server.cpp registers the v1 routes b
                    "authoring_deps.store = nullptr;"));
         CHECK_FALSE(bad.empty());
     }
+}
+
+// #7815: the four creating routes stamp `created_by` from a look-up of the caller made after the
+// gate; when it yields nothing they write nothing.
+TEST_CASE("instruction authoring creates write nothing when the caller no longer resolves",
+          "[pg][server][instruction_authoring][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, authoring_tpl);
+    PgWired w{db.dsn()};
+    Harness h;
+    h.store = &w.store;
+    h.wire();
+    h.session_username.clear();
+
+    const std::pair<const char*, std::string> posts[] = {
+        {"/api/v1/instructions",
+         json{{"name", "n"}, {"type", "question"}, {"plugin", "os_info"}, {"action", "os_name"}}
+             .dump()},
+        {"/api/v1/instructions/import", "{}"},
+        {"/api/v1/instructions/yaml", json{{"yaml_source", kYaml}}.dump()},
+        {"/api/v1/instruction-sets", json{{"name", "s"}}.dump()}};
+    for (const auto& [path, payload] : posts) {
+        INFO(path);
+        auto r = h.sink.Post(path, payload);
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        CHECK(error_message(r->body) == "unable to resolve caller identity");
+    }
+    auto definitions = w.store.query_definitions();
+    REQUIRE(definitions.has_value());
+    CHECK(definitions->empty());
+    auto sets = w.store.list_sets();
+    REQUIRE(sets.has_value());
+    CHECK(sets->empty());
 }

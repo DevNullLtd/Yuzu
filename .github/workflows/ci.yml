@@ -2033,7 +2033,7 @@ jobs:
             # summary; use the uploaded meson-logs artifact locally (#4884).
             python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-cheap --print-errorlogs --num-processes 4 --suite agent --suite docs --suite proto --suite echo --suite gateway --suite platform
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (cheap suites)" --logbase testlog-nonpg-cheap
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-server --print-errorlogs --num-processes 2 "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "server pg shard partition invariant" "dex link no presentation symbols"
+            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-server --print-errorlogs --num-processes 2 "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols"
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (server shards)" --logbase testlog-nonpg-server
           }
 

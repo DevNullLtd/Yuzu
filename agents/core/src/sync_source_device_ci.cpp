@@ -5,6 +5,8 @@
 
 #include <inventory_status_row.hpp> // parse_status_row: the plugins' own status-row grammar
 
+#include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -169,14 +171,7 @@ constexpr std::string_view kLevelDenied = "permission_denied";
 constexpr std::size_t kBaseReasonMax = kMaxFieldLen - kCiAgentCapReserve;
 
 // Reasons the agent authors beyond the typed ones (the contract is in the header).
-constexpr std::string_view kReasonWindowsVolumesUnbounded = "agent:windows_volumes_unbounded";
 constexpr std::string_view kReasonMountPointsRedacted = "agent:mount_points_redacted";
-
-#ifdef _WIN32
-constexpr bool kWindowsHost = true;
-#else
-constexpr bool kWindowsHost = false;
-#endif
 
 struct SectionStatus {
     std::string level;
@@ -352,6 +347,8 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
         {&in.volumes, "volumes", "volume", in.disk_actions_loaded},
         {&in.partitions, "partitions", "partition", in.disk_actions_loaded},
         {&in.topology, "topology", "topology", in.disk_actions_loaded},
+        {&in.fc_hba, "fc_hba", "fc_hba", in.san_inventory_loaded},
+        {&in.iscsi, "iscsi", "iscsi", in.san_inventory_loaded},
     };
 
     std::vector<SectionBuild> sections(kCiV2SectionCount);
@@ -452,24 +449,17 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
     return blob;
 }
 
-CiActionResult windows_volumes_deferred_result() {
-    CiActionResult r;
-    r.status = YUZU_RESULT_STATUS_UNAVAILABLE;
-    r.provenance = std::string(kReasonWindowsVolumesUnbounded);
-    return r;
-}
-
 namespace {
 
 constexpr std::string_view kRedactedMount = "[redacted]";
 
 // Path roots, compared after any drive letter, lower-cased, with '\' folded to '/', on a segment
 // boundary. The first three name an account; /Volumes holds user-chosen labels (the boot volume's
-// name included), so every entry under it goes. The Linux volumes and partitions legs emit no mount
-// points yet; the leg that does must add the roots it reports under a user name here
-// (/media/<user>, /run/media/<user>) and say so in the ADR-0016 "Mount points" paragraph.
+// name included), so every entry under it goes. /media and /run/media are where a Linux desktop
+// mounts removable media, under the user's name (/media/<user>) and a user-chosen label, so every
+// entry under them goes too (the ADR-0016 "Mount points" paragraph lists the roots).
 constexpr std::string_view kPersonalMountRoots[] = {"/users", "/documents and settings", "/home",
-                                                    "/volumes"};
+                                                    "/volumes", "/media",  "/run/media"};
 
 bool mount_entry_is_personal(std::string_view entry) {
     std::string p(entry);
@@ -618,12 +608,17 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                                  const YuzuPluginDescriptor* device_identity,
                                  const YuzuPluginDescriptor* os_info,
                                  const YuzuPluginDescriptor* network_config,
-                                 const YuzuPluginDescriptor* disk_actions) {
+                                 const YuzuPluginDescriptor* disk_actions,
+                                 const YuzuPluginDescriptor* san_inventory,
+                                 std::shared_ptr<CollectorWorkers> workers,
+                                 CollectorRunner runner) {
     SyncSource src;
     src.name = "device_ci";
     src.interval = std::chrono::hours{24};
-    src.collect = [hardware, device_identity, os_info, network_config,
-                   disk_actions]() -> std::optional<std::pair<std::string, std::string>> {
+    src.collect = [hardware, device_identity, os_info, network_config, disk_actions,
+                   san_inventory, workers = std::move(workers),
+                   runner = std::move(runner)]() -> std::optional<std::pair<std::string,
+                                                                          std::string>> {
         if (hardware == nullptr || device_identity == nullptr || os_info == nullptr ||
             network_config == nullptr) {
             spdlog::debug("sync: a device_ci source plugin is not loaded — source idle "
@@ -708,33 +703,62 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             return std::nullopt;
         }
 
-        // The section actions added with v2 never abort the cycle: a failure, truncation or an
-        // absent plugin becomes a typed section status in the blob. A planned leg is the norm
-        // until the legs land, so a degraded section is only a debug line.
+        // The section actions added with v2 each run on a detached worker under
+        // kDeviceCiSectionLimit (single-flight per plugin, shared with installed_software). A
+        // section that answers with a failure, a truncation or an absent plugin becomes a typed
+        // section status in the blob; a planned leg is the norm until the legs land, so a degraded
+        // section is only a debug line. A section that does not answer (timed out, its plugin
+        // busy, no worker started) skips the cycle, as core_identity_unavailable does: the server
+        // replaces a device's stored scalars and rows with whatever a report says, so nothing is
+        // sent and the last acknowledged hash stays.
         auto run_section = [&](const YuzuPluginDescriptor* d, const char* action,
-                               CiActionResult& dst) {
-            dst = to_action_result(dispatcher.run(d, action));
+                               CiActionResult& dst) -> bool {
+            CollectorCall call =
+                bounded_collector_call(workers, d->name, d, action, {}, kDeviceCiSectionLimit,
+                                       LocalDispatcher::kCaptureMaxBytes, runner);
+            if (call.outcome != CollectorCall::Outcome::completed) {
+                spdlog::warn("sync: device_ci section action '{}' did not answer — skipping this "
+                             "cycle",
+                             action);
+                return false;
+            }
+            dst = to_action_result(std::move(call.result));
+            // The read did not complete (a bounded cause in the provenance): the cycle is skipped
+            // and the stored record stands, as for a collector timeout (ADR-3008 D4).
+            if (carries_bounded_cause(dst.provenance)) {
+                spdlog::warn("sync: device_ci section action '{}' did not complete ({}) — "
+                             "skipping this cycle",
+                             action, dst.provenance);
+                return false;
+            }
             if (dst.rc != 0 || dst.truncated || dst.status == YUZU_RESULT_STATUS_UNAVAILABLE ||
                 dst.status == YUZU_RESULT_STATUS_PERMISSION_DENIED)
                 spdlog::debug("sync: device_ci section action '{}' degraded (rc={}, truncated={})",
                               action, dst.rc, dst.truncated);
+            return true;
         };
-        run_section(hardware, "chassis", inputs.chassis);
-        run_section(hardware, "baseboard", inputs.baseboard);
-        run_section(hardware, "swap", inputs.swap);
-        run_section(hardware, "machine_id", inputs.machine_id);
+        // || short-circuits: the first section that does not answer ends the cycle, and no later
+        // section is dispatched.
+        if (!run_section(hardware, "chassis", inputs.chassis) ||
+            !run_section(hardware, "baseboard", inputs.baseboard) ||
+            !run_section(hardware, "swap", inputs.swap) ||
+            !run_section(hardware, "machine_id", inputs.machine_id))
+            return std::nullopt;
         inputs.disk_actions_loaded = disk_actions != nullptr;
         if (disk_actions != nullptr) {
-            // The Windows volumes leg has no deadline on its DeviceIoControl calls (see
-            // windows_volumes_deferred_result). Windows partitions runs bounded WMI queries
-            // (agents/shared/wmi_bounded.hpp) and is dispatched like every other OS; only
-            // Windows topology is still status-only.
-            if constexpr (kWindowsHost)
-                inputs.volumes = windows_volumes_deferred_result();
-            else
-                run_section(disk_actions, "volumes", inputs.volumes);
-            run_section(disk_actions, "partitions", inputs.partitions);
-            run_section(disk_actions, "topology", inputs.topology);
+            // Every OS dispatches the three sections alike. The Windows volumes leg reads through
+            // agent-core's bounded read_volumes, so a stalled device ends as a typed answer
+            // carrying a bounded cause, which run_section treats as not answered.
+            if (!run_section(disk_actions, "volumes", inputs.volumes) ||
+                !run_section(disk_actions, "partitions", inputs.partitions) ||
+                !run_section(disk_actions, "topology", inputs.topology))
+                return std::nullopt;
+        }
+        inputs.san_inventory_loaded = san_inventory != nullptr;
+        if (san_inventory != nullptr) {
+            if (!run_section(san_inventory, "fc_hba", inputs.fc_hba) ||
+                !run_section(san_inventory, "iscsi", inputs.iscsi))
+                return std::nullopt;
         }
 
         std::string blob = device_ci_canonical_blob_v2(rec, inputs);

@@ -33,6 +33,16 @@
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
+ * With an interval above 0 the Registry mechanism also arms the ancestor event chain (#7877 R3
+ * PR-A): a NAME-only notification on each ancestor of a watched path that can be opened and
+ * registered (one open per level per arm; the chain can be partial), so a rename or delete of such
+ * an ancestor is an event, answered by one event verification per watch per 5 s at most. The
+ * interval is the one enable switch, not a rate governor: 0 means no chain and no extra open.
+ * The "O(mechanism)" bound above holds for the Registry mechanism only with the chain off: with
+ * it on, each watch also holds one pool wait, one event and up to K-1 ancestor key handles (K =
+ * the components of its path), so the pool waits are two per watch and the handles grow with the
+ * watches times (K-1) (the ADR-0021 amendment is owed, #9658).
+ * See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
  *
  * The seam is what keeps this PR testable off Windows: the real IOCP / TP_WAIT
  * impls are Windows-only (spark_file.cpp / spark_registry.cpp), but a test
@@ -61,6 +71,7 @@
 #include <yuzu/agent/spark.hpp>
 
 #include "spark_file_sentinel.hpp"
+#include "spark_registry_chain.hpp" // ChainCause and kChainCauseCount (pure, every platform)
 
 #include <array>
 #include <atomic>
@@ -144,12 +155,70 @@ using SparkEstablishedFn = std::function<void(const std::string& key, SparkIncar
                                               std::chrono::steady_clock::time_point at,
                                               SparkCoverage coverage)>;
 
+/// The File mechanism's directory-identity verification values (#7658). A CLOSED SET: never add,
+/// remove, reorder or re-mean a field; consumers treat the six as one set. A later value ships
+/// as its own struct and its own optional member of SparkMechanismStats.
+/// Independently sampled atomics, point-in-time skew, like every SparkMechanismStats field:
+/// never derive an invariant across two fields, and never treat "engaged" plus these six as one
+/// coherent snapshot (seven separate relaxed loads). Cumulative over the mechanism object's
+/// lifetime (the agent process).
+struct SparkFileVerifyStats {
+    /// The witness: periodic checks that started a worker.
+    std::uint64_t verify_launched_total{0};
+    std::uint64_t verify_unverifiable_total{0};
+    std::uint64_t verify_refused_total{0};
+    std::uint64_t verify_launch_failed_total{0};
+    std::uint64_t path_lost_stuck_total{0};
+    std::uint64_t verify_starved_total{0};
+};
+
+/// The Registry mechanism's path-verification values (#7658). A CLOSED SET: never add, remove,
+/// reorder or re-mean a field; consumers treat the eight as one set. A later value ships as its
+/// own struct and its own optional member of SparkMechanismStats. Field order is the wire row
+/// order (spark_heartbeat.hpp); `verify_launched_total` is row 0, the presence witness, written
+/// last. Seven cumulative counters over the mechanism object's lifetime (the agent process) and
+/// one gauge, `verify_workers_active`, the verification lane's own outstanding-worker count (not
+/// cumulative; the server publishes its fleet maximum). Independently sampled atomics,
+/// point-in-time skew like every SparkMechanismStats field: never derive an invariant across two
+/// fields, and never treat "engaged" plus these eight as one coherent snapshot (eight separate
+/// loads: seven relaxed, one acquire inside the lane's `active_workers()`).
+/// Both periodic path checks and chain event checks run on the verification lane and share the
+/// result counters below (`verify_lost_total`, `verify_undecided_total`,
+/// `verify_name_undecided_total`, `verify_strike_faults_total`); only `verify_launched_total`
+/// is periodic-only (event launches are counted in the chain's own counter).
+struct SparkRegistryVerifyStats {
+    /// The witness: periodic path checks that started a worker (event checks are not counted).
+    std::uint64_t verify_launched_total{0};
+    /// Verification launches refused, either status (lane at its cap, or a launch failure).
+    std::uint64_t verify_admission_rejected_total{0};
+    /// Verifications (periodic or chain event) that found the path lost.
+    std::uint64_t verify_lost_total{0};
+    /// Verifications (periodic or chain event) whose probe could not decide.
+    std::uint64_t verify_undecided_total{0};
+    /// Verifications where a name query was attempted and yielded no comparable pair.
+    std::uint64_t verify_name_undecided_total{0};
+    /// Commits of a non-root watch that recorded no canonical name.
+    std::uint64_t commit_name_missing_total{0};
+    /// Threshold-triggered strike faults: the third consecutive undecided result, or the third
+    /// decided chain event strike on a non-root watch with no recorded name (the unnamed-watch
+    /// ladder also reaches kRegVerifyUnverifiableFaultStreak, and decided results between those
+    /// strikes do not reset it).
+    std::uint64_t verify_strike_faults_total{0};
+    /// Workers parked or running on the verification lane now. A gauge, normally 0 to the lane cap.
+    std::uint64_t verify_workers_active{0};
+};
+static_assert(sizeof(SparkRegistryVerifyStats) == 8 * sizeof(std::uint64_t),
+              "SparkRegistryVerifyStats is a closed set of eight uint64_t (#7658): a field "
+              "added or removed here must also change the emitter, the server reader and the "
+              "closed-set gates");
+
 /// Point-in-time mechanism-internal counters (#1979), folded into
 /// SparkEngineStats' mech_* fields by SparkEngine::stats() and surfaced the
 /// same way (agent heartbeat status_tags — no /metrics endpoint). Every field
 /// defaults to 0, so a mechanism with nothing to report (the cross-platform
-/// test fake, spark_registry, spark_service today) needs no code — only
-/// spark_file.cpp's teardown-quarantine machinery has anything to say yet.
+/// test fake, spark_service today) needs no code; only
+/// spark_file.cpp's teardown-quarantine machinery and its `file_verify` values, and
+/// spark_registry's `registry_verify` values (#7658), have anything to say yet.
 ///
 /// CONSISTENCY CONTRACT: the fields are backed by independent atomics read
 /// without a shared lock, so a returned SparkMechanismStats is a point-in-time
@@ -158,7 +227,14 @@ using SparkEstablishedFn = std::function<void(const std::string& key, SparkIncar
 /// only new watch() calls, while teardown (unwatch / superseded-ancestor) is
 /// deliberately never gated, so in-flight teardowns can overshoot the cap
 /// (spark_file's watch() documents this) — it is NOT a `retiring <= retiring_cap`
-/// invariant. Treat each field as its own independent gauge.
+/// invariant. Treat each field as its own independent gauge. The three cause fields
+/// after `boot_inert` (`stalled`, `worker_dead`, `backend_down`, #8985) follow the same rule
+/// against each other and across two stats() calls: each is read from its own atomic (`stalled`
+/// from the pulse word plus a monotonic clock read), so two causes can skew, and a later call
+/// can differ from an earlier one. The Service mechanisms and the File mechanism compute `inert`
+/// from the very loads they return (File also folds its runtime failed-pass flag, which no
+/// returned field carries), so WITHIN one returned struct each returned cause (`boot_inert`,
+/// `stalled`, `worker_dead`, `backend_down`) implies `inert`.
 struct SparkMechanismStats {
     /// Watches cancelled (unwatch() or a superseded ancestor) but not yet
     /// drained by the mechanism's own worker — the #1979 retiring_ gauge.
@@ -189,8 +265,8 @@ struct SparkMechanismStats {
     /// cases, and only the first refuses watch():
     ///  - BOOT-TIME: start() could NOT bind its OS facility (no systemd system bus, e.g. in
     ///    a container: Dockerfile.agent ships libsystemd0, but a container has no bus;
-    ///    OpenSCManager denied; the IOCP/threadpool could not be created), so every
-    ///    watch() is refused. Known at start(), NOT at arm(), which is why it lands at rung 1
+    ///    OpenSCManager denied; the IOCP/threadpool could not be created), so
+    ///    every watch() is refused. Known at start(), NOT at arm(), which is why it lands at rung 1
     ///    rather than waiting on #2084's armed-but-deaf liveness (governance Gate-3
     ///    cross-platform + Gate-6 sre, reached independently). Mirrored by `boot_inert`
     ///    below (#4685).
@@ -199,28 +275,57 @@ struct SparkMechanismStats {
     ///    consecutive failed passes and clear it on the next successful pass, both while
     ///    running. watch() is still accepted (the obligation is served when a pass next
     ///    succeeds), so `inert` then means "not a capability right now", not "refusing
-    ///    arms".
+    ///    arms". The Service mechanisms raise it when their worker thread has died
+    ///    (`worker_dead`, #8985: the Linux poll thread, the Windows SCM thread). That cause
+    ///    DOES refuse watch() ("service mechanism not started" on Linux, "SCM unavailable"
+    ///    on Windows) and never clears while the mechanism runs: only stop() resets it.
+    ///    They also raise it while one pass of that worker has run longer than the stall
+    ///    deadline (`stalled`; the Windows SCM thread's alertable wait is its one parked
+    ///    stretch), and the Linux one while its system bus is lost, or has no
+    ///    org.freedesktop.systemd1 owner, and no reconnect has yet passed (`backend_down`: the
+    ///    worker's own owner check at start, and on every reopen, answered that an owner
+    ///    exists, and the re-arm pass saw no transport failure; a bus with no systemd1 owner
+    ///    is a bus fault, never boot-inert). Neither of those refuses watch(), and
+    ///    each clears itself.
+    ///    File raises it the same way while its IOCP worker has been inside one pass longer than
+    ///    the stall deadline (`stalled`, #8985; the worker's one parked stretch is its
+    ///    GetQueuedCompletionStatus wait). A File worker stalled in a pass is NOT boot-inert:
+    ///    a stall never sets `boot_inert`, so Guardian still treats the mechanism as armable.
+    ///    If the mechanism lock is held across the stalled interval, either by the worker's own
+    ///    pass or by a caller thread the worker is waiting on, watch() waits for it rather than
+    ///    failing: it is neither refused nor completed until the lock is released. The flag
+    ///    clears by itself when the pass ends; a pass that never ends needs an agent restart.
+    ///    A File worker parked in that wait never reads `stalled` (it reads `inert` only
+    ///    through a failed-pass episode, above).
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
     /// inert mechanism reports byte-identically to a healthy idle one: "looks healthy, can
-    /// detect nothing". Not every worker failure is reported through this flag: Service
-    /// worker death deliberately is NOT reported through `inert`. It refuses new watches
-    /// (the Linux mechanism clears `started_`, the Windows one clears `scm_ok_`) and
-    /// invalidates every tracked coverage, so `stats().inert` stays false and `service` stays
-    /// in the heartbeat CSV; spark_service.cpp keeps it out of this bit so a dead poll thread
-    /// is not misread as a bind failure at start(). `inert` stays the UNION of both cases —
-    /// what the heartbeat CSV (spark_heartbeat.hpp) and the subscription_establishment()
-    /// coverage overlay (spark_engine.cpp) both read, since either kind of gap means "not
-    /// currently serviceable" for their purposes.
+    /// detect nothing". A Service worker thread that has died (the Linux poll thread, the
+    /// Windows SCM thread) is reported through `inert` and `worker_dead` (#8985), never
+    /// through `boot_inert`: the mechanism also stops accepting watches (Linux clears
+    /// `started_`, Windows clears `scm_ok_`) and invalidates every tracked coverage. `inert` stays
+    /// the UNION of every cause, boot-time and runtime alike — what the heartbeat CSV
+    /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
+    /// (spark_engine.cpp) both read, since any kind of gap means "not currently
+    /// serviceable" for their purposes.
+    /// `inert == false` means only that none of the causes listed above that apply to this
+    /// mechanism was seen (a boot-time refusal, a failed-pass episode, a dead worker, a lost
+    /// bus, a pass past the stall deadline; Registry has no pulse, so the stall clause does
+    /// not apply to it). It is not proof the worker is serving: a worker
+    /// deaf in its idle wait (owner ruling 67) and a worker whose passes keep completing but
+    /// starve an obligation (the pulse measures an interval, not progress) both read not inert.
     bool inert{false};
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
-    /// episode still accepts watch() and serves it once a pass next succeeds, so it is
-    /// NOT boot-inert. Declared AFTER `inert` deliberately: every stats() implementation
-    /// (spark_file.cpp, spark_registry.cpp, spark_service.cpp) uses a designated
-    /// initializer, and C++20 requires designated-initializer order to match declaration
-    /// order. The sole consumer today is Guardian's capability filter
+    /// episode is NOT boot-inert (a failed-pass episode still accepts watch() and serves it
+    /// once a pass next succeeds; a File stall across which the mechanism lock is held makes
+    /// watch() wait until the lock is released), and no RUNTIME cause (`stalled`,
+    /// `worker_dead`, `backend_down`, #8985) ever sets it. Declared AFTER `inert`
+    /// deliberately: every stats() implementation (spark_file.cpp, spark_registry.cpp,
+    /// spark_service.cpp) uses a designated initializer, and C++20 requires
+    /// designated-initializer order to match declaration order. The sole consumer today is
+    /// Guardian's capability filter
     /// (guardian_engine.cpp's reconcile_rule_locked): arming against `!boot_inert` rather
     /// than `!inert` keeps a rule ARMED through a transient runtime-degraded episode
     /// instead of misclassifying it Unsupported and stranding it there with no
@@ -228,9 +333,51 @@ struct SparkMechanismStats {
     /// `boot_inert => inert` holds per mechanism but is never asserted across the two
     /// independently-read atomics that back these fields (matches the skew-tolerance
     /// contract above) — each mechanism's stats() instead derives both fields from the
-    /// SAME two local atomic reads, so the implication holds within one returned
-    /// snapshot without needing a lock or a cross-field assert.
+    /// SAME local loads (the Linux Service one reads four values, the Windows Service one
+    /// three, the File one three: `boot_inert_`, `degraded_` and the worker pulse), so the
+    /// implication holds within one returned snapshot without needing a lock or a cross-field
+    /// assert.
     bool boot_inert{false};
+    /// The mechanism's worker is inside one pass (the stretch of its loop that is not a
+    /// deliberate wait) that has run longer than the stall deadline (#8985). A measured
+    /// interval, not proof of a deadlock; see spark_worker_pulse.hpp for exactly what it means.
+    /// `stalled == false` means a pass was not seen past the deadline, not that the worker is
+    /// serving.
+    /// Raised and cleared by the mechanism's own pulse: it clears when the pass ends. A worker
+    /// blocked on the mechanism's own lock while a caller thread holds it counts as inside a pass
+    /// (File). Folded into `inert`, never into `boot_inert`. Today the Service mechanisms and the
+    /// File mechanism report it (the Registry sweeper does not yet).
+    bool stalled{false};
+    /// The mechanism's worker thread has terminated on an error and will not run again until
+    /// the agent restarts (#8985). Never cleared while the mechanism runs; reset by stop().
+    /// Folded into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    /// File has no writer: its run() has no outer try, so an escaping exception ends the
+    /// process rather than leaving a silent dead worker, and the worker leaves run() only
+    /// when stop_ is set. Any future File death path must publish `worker_dead` and must not
+    /// bypass the pulse.
+    bool worker_dead{false};
+    /// The Linux Service mechanism has lost its system-bus connection, or the bus has no
+    /// org.freedesktop.systemd1 owner (at the worker's first check, on a reopen, or when the
+    /// owner vanishes on a live connection), and no reconnect has yet passed (#8985): the reopen
+    /// connected, the bus answered the NameHasOwner probe with an owner for
+    /// org.freedesktop.systemd1, and the re-arm pass saw no transport failure. Retried every
+    /// absent_retry (30 s in production), so a systemd that registers late heals. Folded into
+    /// `inert`, never into `boot_inert`.
+    /// Always false for every other mechanism: Windows has no bus concept.
+    bool backend_down{false};
+    /// Engaged only by the File mechanism and only once it has COMMITTED a watch registration
+    /// (#7658); nullopt everywhere else: every other mechanism, every non-Windows build, and a
+    /// File mechanism that has never committed one. nullopt means "not measured", never zero.
+    /// Engaged does not mean established, watching now, or checked. Declared after
+    /// `backend_down`: designated-initializer order must match declaration order.
+    std::optional<SparkFileVerifyStats> file_verify{};
+    /// Engaged only by the Registry mechanism, only when its path check is configured (an
+    /// interval above 0) AND it has COMMITTED a watch registration (#7658); nullopt everywhere
+    /// else: every other mechanism, every non-Windows build, and a Registry mechanism that is
+    /// either configured off or has never committed one. nullopt means "not measured", never
+    /// zero. Engaged does not mean established, watching now, or checked. Declared after
+    /// `file_verify`: designated-initializer order must match declaration order.
+    std::optional<SparkRegistryVerifyStats> registry_verify{};
 };
 
 /// One watch mechanism for one event-driven SparkType. Lifecycle mirrors the
@@ -304,8 +451,9 @@ public:
     /// (governance Gate-2 security). `SparkEngine::stats_by_type()` calls this while
     /// holding the engine's `mu_`, and a mechanism worker can hold its own lock while
     /// calling `emit_event()`, which takes `mu_`. A mechanism that acquires a lock in
-    /// stats() therefore closes an ABBA cycle and can deadlock the agent. All three
-    /// shipped mechanisms read only `std::atomic`s here. Keep it that way.
+    /// stats() therefore closes an ABBA cycle and can deadlock the agent. The three
+    /// shipped mechanisms read only `std::atomic`s plus a monotonic clock read here (the
+    /// #8985 stall check). Keep it that way.
     [[nodiscard]] virtual SparkMechanismStats stats() const { return {}; }
 
     /// Additive establishment-signal seam (rung 9c PR-6 item 1). Default forwards to
@@ -526,7 +674,8 @@ enum class FileSentinelStage : std::uint8_t {
 /// test that lowers a cap (or any other scalar here) in one call must raise it
 /// again explicitly in a later call, or it stays lowered for the rest of the
 /// test (see the #2012 PR-B2 "admission refusal is never counted as a backend
-/// failure" test in test_spark_mechanism.cpp for a flake this caused).
+/// failure" test in test_spark_mechanism.cpp for a flake this caused). This
+/// holds for `stall_deadline` (#8985, last member): positive applies, zero leaves it unchanged.
 struct FileMechanismTestControls {
     /// Runs on the detached discovery-probe worker, BEFORE its OS calls, with
     /// the directory path being probed (the ORIGINAL target path passed to
@@ -544,6 +693,18 @@ struct FileMechanismTestControls {
     /// only when a launch was actually staged, so a test can arm it once, up
     /// front, with no timing race against run()'s own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
+    /// Runs on run()'s own worker thread inside run_off_lock(), off-lock, on any pass that
+    /// launched at least one identity VERIFICATION, right after the launch loop and before the
+    /// pass is published (#7658). Parking here holds a launched verification between its launch
+    /// and its reconcile, so a test can remove or restage the watch in that window and observe
+    /// which launch class the reconcile counts. Set it with the FIRST control call, before
+    /// engine.start(), like the other run-thread hooks. Null clears it.
+    std::function<void()> verify_launch_hook;
+    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic worker-thread
+    /// start failure, counted in `verify_launch_failed`; the lane's cap rejection, counted in
+    /// `verify_refused`, is the separate `verify_lane_cap` control). Assigned (not "leave
+    /// unchanged") on every control call, so a later call clears it (#7658).
+    bool verify_lane_fail_launch{false};
     /// Runs on run()'s own worker thread, under mu_, at the very top of
     /// route_noop_rearm() (an ancestor watch's fire -> reissue path) - BEFORE
     /// the real ReadDirectoryChangesW reissue - with the ancestor's own `dir`
@@ -714,7 +875,8 @@ struct FileMechanismTestControls {
     /// change the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// How long a lost path may wait for its cancelled read's completion before
-    /// the stuck-drain observation (a counter and one warn) is made. Production
+    /// it is treated as stuck: counted and warned once, then the read is set aside
+    /// (lost path or retired watch) within the parked-read bounds. Production
     /// default 30 s. Zero leaves the current value unchanged.
     std::chrono::milliseconds path_lost_stuck_deadline{0};
     /// Runs on the detached verification worker, with no lock, before the real
@@ -802,6 +964,21 @@ struct FileMechanismTestControls {
     /// before stopping. The worker is detached and never joined, and the hook is copied into
     /// it: capture shared state by value, never a test local by reference. Null clears it.
     std::function<void(std::wstring_view dir)> probe_post_open_hook;
+    /// #7875: runs under the mechanism's lock before each CancelIoEx the File mechanism
+    /// issues for a watched or shelter directory's read outside stop() (a path loss, the
+    /// sweep's re-cancel of a lost path or of a parked stuck read, an unwatch, a superseded
+    /// shelter), with that directory. Returning true skips that cancel, so the read stays
+    /// outstanding as it would on a redirector that never completes a cancelled read; a real
+    /// change in the directory still completes it. It must not call into the mechanism.
+    /// Null clears it.
+    std::function<bool(std::wstring_view dir)> cancel_block_hook;
+    /// #7875: while true, stop()'s own cancels are skipped for directories the
+    /// cancel_block_hook names too, so stop() waits out its drain budget and takes its
+    /// quarantine route. Replaced on every call.
+    bool cancel_block_in_stop{false};
+    /// #7875: the cap on reads parked as stuck (production kStuckReadCap). Zero leaves it
+    /// unchanged.
+    std::size_t stuck_read_cap{0};
     /// Added to the retiring count in the half-cap gate of sentinel-driven shelter
     /// invalidation ONLY (never in the refusal of a new watch, and never in the exported
     /// retiring figure), so a test can hold that gate closed without a real undrained read.
@@ -827,12 +1004,19 @@ struct FileMechanismTestControls {
     /// fsn::kSentinelExtendedTransientStrikes drives a member into the strike bound. Ignored
     /// while sentinel_extended_read_fail is zero. Replaced on every call.
     unsigned sentinel_extended_read_fail_count{1};
+    /// Overrides the stall deadline (kSparkWorkerStallDeadline, 180 s) for the File worker's
+    /// `stalled` stat (#8985). A positive value applies; zero (the default) leaves the deadline
+    /// unchanged, like ServiceMechanismTestControls::stall_deadline. Unlike the hooks above it is
+    /// NOT replaced on every call: a later call whose struct leaves it at zero keeps the value an
+    /// earlier call set. Declared LAST in the struct (C++20 designated initializers must follow
+    /// declaration order).
+    std::chrono::milliseconds stall_deadline{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
 /// Point-in-time skew like SparkMechanismStats - never derive an invariant
-/// across two fields. Test-visible surface only (mirrors
-/// RegistryMechanismDebugCounters).
+/// across two fields. Test-visible surface, except the six fields that are also surfaced as
+/// `SparkMechanismStats::file_verify` (#7658). Shape follows RegistryMechanismDebugCounters.
 struct FileMechanismDebugCounters {
     std::uint64_t probe_launched{0};
     std::uint64_t probe_admission_rejected{0};
@@ -857,6 +1041,9 @@ struct FileMechanismDebugCounters {
     /// different directory or nothing (the watch is faulted). `unverifiable`: the
     /// check could not decide (open refused, identity unavailable, worker threw);
     /// a fault only when kVerifyUnverifiableFaultStreak of them come in a row.
+    /// `verify_launched`, `verify_unverifiable`, `verify_refused`, `verify_launch_failed`,
+    /// `path_lost_stuck` and `verify_starved` are also surfaced on
+    /// `SparkMechanismStats::file_verify` (#7658).
     std::uint64_t verify_same{0};
     std::uint64_t verify_lost{0};
     std::uint64_t verify_unverifiable{0};
@@ -868,6 +1055,18 @@ struct FileMechanismDebugCounters {
     std::uint64_t verify_launch_failed{0}; ///< verify launches attempted and failed to start a thread
                                            ///< (retried); a launch never attempted is not counted
     std::uint64_t path_lost_stuck{0};      ///< lost paths whose drain outlasted the stuck deadline
+    /// #7875: a lost path whose cancelled read outlasted the stuck deadline is handed to a fresh
+    /// watch object, which re-establishes; the old object keeps the read, its buffer and its
+    /// handle, parked as a stuck read until the read completes (or stop() quarantines it).
+    std::uint64_t path_lost_escalated{0};  ///< stuck lost-path reads handed to a fresh watch object
+    std::uint64_t stuck_read_refused{0};   ///< escalations refused (that path already has a parked
+                                           ///< stuck read, or the parked set is at its cap); once per episode
+    std::uint64_t stuck_read_from_retiring{0}; ///< retired watches whose cancelled read outlasted the stuck
+                                               ///< deadline, moved out of retiring_ into the parked set
+    std::uint64_t stuck_read_drained{0};   ///< parked stuck reads whose completion finally arrived
+    std::uint64_t stuck_read_reaped_in_stop{0}; ///< parked reads stop() found outstanding and counted in its reap
+    std::uint64_t stuck_read_quarantined{0};    ///< parked stuck reads stop() quarantined (completion never seen)
+    std::size_t stuck_reads{0};            ///< gauge: reads parked as stuck (counted apart from retiring)
     std::uint64_t path_lost_drained_ok{0}; ///< lost-path drains whose completion carried `ok`
     std::uint64_t path_lost_flaps{0};      ///< path losses with no decided verify since the re-establishment
                                            ///< (the retry doubles 30 s to 300 s across them)
@@ -960,11 +1159,61 @@ set_file_test_controls_for_test(ISparkMechanism& mech, FileMechanismTestControls
 [[nodiscard]] YUZU_EXPORT std::optional<FileMechanismDebugCounters>
 file_debug_counters_for_test(const ISparkMechanism& mech);
 
+/// The stages of the Registry ancestor event chain that a test can intercept (#7877 R3 PR-A). The
+/// hook type lives here, beside the other hook types, and not in spark_registry_chain.hpp: the
+/// chain header stays the pure decision half and names nothing a test seam needs. Worker side
+/// (run on the detached probe worker before each step; the hook may park, throw or return a
+/// code): `reserve`, `event`, `wait`, `open` (with the level) and `notify` (with the level).
+/// Install side: `install` runs at the entry of the chain install under the mechanism's lock on
+/// the calling thread (it may throw or park); `repoint`, `disarm` and `retire` RECORD only (they
+/// never throw and never park). The worker stages run from the chain arm and the install stages
+/// from the chain install; they are reached only for a watch with a positive verification
+/// interval (the seed is TRUE, the one switch keeps interval 0 chain-free), and `install` alone is
+/// also called at the entry of the install's keep branch, for a test that installed a hook.
+enum class RegistryChainStage : std::uint8_t {
+    reserve,
+    event,
+    wait,
+    open,
+    notify,
+    install,
+    repoint,
+    disarm,
+    retire,
+};
+
+/// The per-watch diagnostics the Registry mechanism logs off-lock, one value per kind of warning
+/// (#7877 R3 PR-A, #8848). Mirrors the mechanism's own staged-warning kinds one for one, in the
+/// same order; a test sees it through `RegistryMechanismTestControls::log_hook`.
+enum class StagedWarnKind : std::uint8_t {
+    NameMissing,
+    Undecided,
+    DupFailed,
+    CommitUnconfirmed,
+    ShelterConstrained,
+    ChainPartial,
+    DebtStarved,
+};
+
+/// The chain test hook: called with the stage and, for `open` and `notify`, the level (the node's
+/// index in configured-path order; zero for every other stage). Returning a code injects that raw
+/// status for the stage (the node open's or the registration's); `nullopt` runs the real step.
+/// State must be owned by value (the hook is captured into the job as a shared_ptr, like
+/// `name_hook`). A call that leaves it null clears any installed hook.
+using RegistryChainHook =
+    std::function<std::optional<long>(RegistryChainStage stage, std::size_t level)>;
+
 /// Test controls for the Windows Registry mechanism (#2012/#3840 PR-B1). Same
 /// TU-boundary free-function shape as set_file_retire_fault_hook_for_test above,
 /// for the same reason (the class lives in spark_registry.cpp's anonymous
-/// namespace). Zero / empty means "leave unchanged"; a null `probe_hook` clears
-/// any installed hook. Set-then-use: no concurrent-access support.
+/// namespace). Each field's own comment says what an unset value does. For the older numeric
+/// tunables zero or empty leaves the current value unchanged; but `chain`, `warn_holdoff`, the
+/// chain's and the warn's hooks and the other fields marked "Assigned on every control call" are
+/// ASSIGNED each time (an unset value restores the default and a null hook clears the installed
+/// one). The chain seed is TRUE, so a later control call that leaves `chain` unset re-enables the
+/// chain for a case that pinned it off: pin it in every call. "chain" names three things: this
+/// control (the seed override), the mechanism's chain (the armed ancestor notifications) and the
+/// chain debt. Set-then-use: no concurrent-access support.
 struct RegistryMechanismTestControls {
     /// Runs on the detached probe worker, BEFORE its OS calls, with the subkey
     /// being probed. Parking here models a hung hive; throwing models a probe
@@ -987,7 +1236,9 @@ struct RegistryMechanismTestControls {
     /// against the sweeper's own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
     std::size_t probe_lane_cap{0};
-    /// The cap of the VERIFICATION lane (periodic path checks only; production value 4).
+    /// The cap of the VERIFICATION lane (periodic path checks and chain event verifications;
+    /// production value 4). It does not reach the chain's own room test, which compares the
+    /// constant kRegVerifyLaneCap (see chain_due_locked).
     /// Zero leaves it unchanged, like `probe_lane_cap`.
     std::size_t verify_lane_cap{0};
     std::size_t drain_lane_cap{0};
@@ -1041,10 +1292,10 @@ struct RegistryMechanismTestControls {
     /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
-    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal
-    /// of a periodic path check, counted in `verify_admission_rejected`; establishments,
-    /// re-arms and retries use the probe lane and are unaffected). Assigned (not "leave
-    /// unchanged") on every control call, so a later call clears it.
+    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal of a
+    /// path check (periodic or chain event), counted in `verify_admission_rejected`;
+    /// establishments, re-arms and retries use the probe lane and are unaffected). Assigned (not
+    /// "leave unchanged") on every control call, so a later call clears it.
     bool verify_lane_fail_launch{false};
     /// Added to the watch serial recorded in every staged health edge (a Fault action), so a
     /// test can stage an edge for "another incarnation of the same key at the SAME address"
@@ -1052,13 +1303,52 @@ struct RegistryMechanismTestControls {
     /// check in fault_action_still_current judge the edge stale although the pointer matches.
     /// Assigned (not "leave unchanged") on every control call, so a later call clears it.
     std::uint64_t staged_fault_serial_skew{0};
+    /// Overrides the SEED of the chain switch only (#7877 R3 PR-A): `false` pins the pre-chain
+    /// behaviour, `true` lets the chain run where its structural conditions hold, unset leaves the
+    /// seed. The seed is TRUE, and the structural terms (a non-HKCR root, a non-empty subkey, a
+    /// positive verification interval) hold under `true` too. Assigned (not "leave unchanged") on
+    /// every control call, so a later call that leaves it unset restores the seed.
+    std::optional<bool> chain{};
+    /// The floor between two event verifications of one watch. Zero leaves the current value
+    /// unchanged (kRegChainFloor in spark_registry_chain.hpp until a test sets one); a positive
+    /// value replaces it, like `sweep_cadence`.
+    std::chrono::milliseconds chain_floor{0};
+    /// The wall-clock budget of one chain arm. Zero leaves the current value unchanged
+    /// (kRegChainTraversalBudget until a test sets one); a positive value replaces it.
+    /// Independent of the shelter walk's own budget.
+    std::chrono::milliseconds chain_traversal_budget{0};
+    /// The chain stage hook (see RegistryChainStage). Like `name_hook`, a call that leaves it
+    /// null clears any installed hook.
+    RegistryChainHook chain_hook;
+    /// Runs on the sweeper thread, under the mechanism's lock, INSIDE the contained diagnostic of a
+    /// failed probe result (a present result whose fresh open failed: the "probe ... failed at"
+    /// line of resolve_probe_locked), before that line is formatted. Throwing here models an
+    /// allocation failure while the diagnostic is built (its key token and its log line allocate):
+    /// the watch must still be failed onto the backend retry ladder, never left Pending with no
+    /// call. It runs under the lock, so it must not park. A call that leaves it null clears any
+    /// installed hook, like `sweep_hook`.
+    std::function<void()> failed_result_hook;
+    /// The warn hold-off (#8848): the minimum time between two emissions of the same kind of
+    /// per-watch warning on one watch (default one hour). `0ms` disables it (every episode warns,
+    /// as before the hold-off). ASSIGNED on every control call, like `chain`: a later call that
+    /// leaves it unset restores the default, so a case that needs another value passes it at every
+    /// call.
+    std::optional<std::chrono::milliseconds> warn_holdoff{};
+    /// Runs off the mechanism's lock, on the sweeper, inside the logging of one staged warning,
+    /// immediately before the log call of that kind. Throwing here models a log call that failed:
+    /// the claim is given back (flag and hold-off stamp), so the next occurrence warns. Null clears
+    /// any installed hook; it never runs outside tests.
+    std::function<void(StagedWarnKind)> log_hook;
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
 /// (admission refusals, backend failures, discards, drains, synthetic fires).
 /// Point-in-time skew like SparkMechanismStats - never derive an invariant
-/// across two fields. Exposure on the heartbeat is a separate decision; this is
-/// the test-visible surface only.
+/// across two fields. Test-visible surface, except the eight fields that are also surfaced as
+/// `SparkMechanismStats::registry_verify` (#7658): `verify_launched`, `verify_admission_rejected`,
+/// `verify_lost`, `verify_undecided`, `verify_name_undecided`, `commit_name_missing`,
+/// `verify_strike_faults` and `verify_workers_active`. Exposure of any other field on the
+/// heartbeat is a separate decision.
 struct RegistryMechanismDebugCounters {
     std::uint64_t probe_launched{0};
     std::uint64_t probe_admission_rejected{0};
@@ -1083,15 +1373,22 @@ struct RegistryMechanismDebugCounters {
     /// while its job is Pending or running: the job is still a verification job and its
     /// result is committed as the re-arm). A verification a fire converts while it is still
     /// DEFERRED is not counted: it relaunches as an ordinary re-arm on the probe lane. A
-    /// test asserting an exact number of opens per key must not run a fire concurrently.
+    /// test asserting an exact number of opens per key must not run a fire concurrently. An EVENT
+    /// verification (staged for owed chain debt) is counted in `chain_verify_launched`, never here.
+    /// Also surfaced as `SparkMechanismStats::registry_verify` (#7658), as is each of the next
+    /// seven fields marked "also surfaced".
     std::uint64_t verify_launched{0};
     /// Verification launches refused, of EITHER status (the lane at its cap, or a launch
     /// failure), counted here INSTEAD of `probe_admission_rejected` / `probe_launch_failed`,
-    /// which count the refusals of arms, re-arms and retries only.
+    /// which count the refusals of arms, re-arms and retries only. Also surfaced (#7658).
     std::uint64_t verify_admission_rejected{0};
-    std::uint64_t verify_lost{0};        ///< periodic path verifications that found the path lost
-    std::uint64_t verify_undecided{0};   ///< periodic path verifications that could not decide
-    /// Name verdicts (#7877 item 31, R1), all test-only like the rest. `verify_lost` and
+    /// Path verifications, periodic or chain event, that found the path lost. Also surfaced
+    /// (#7658).
+    std::uint64_t verify_lost{0};
+    /// Path verifications, periodic or chain event, that could not decide. Also surfaced (#7658).
+    std::uint64_t verify_undecided{0};
+    /// Name verdicts (#7877 item 31, R1); `verify_name_undecided` and `commit_name_missing` are
+    /// also surfaced (#7658), the other name counters are test-only. `verify_lost` and
     /// `verify_undecided` keep their PATH-level meaning: `verify_undecided` is counted for
     /// every verification whose probe did not produce an `ok` result, BEFORE the name verdict,
     /// so it is also counted when that verdict then faults. `verify_name_lost` counts the name
@@ -1112,7 +1409,7 @@ struct RegistryMechanismDebugCounters {
     /// root: capture failed, and the held-versus-commit-time compare is then disabled for that
     /// watch until a later commit records a name).
     std::uint64_t commit_name_recorded{0};
-    std::uint64_t commit_name_missing{0};
+    std::uint64_t commit_name_missing{0}; ///< also surfaced (#7658)
     /// DuplicateHandle of the held key failed (or `verify_fail_duplicate`) for a verification.
     std::uint64_t verify_dup_failed{0};
     /// Commits not accepted and retried (#7877 item 31, R1). It counts BOTH of two different
@@ -1139,13 +1436,16 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t warns_claimed_undecided{0};
     std::uint64_t warns_claimed_dup_failed{0};
     std::uint64_t warns_claimed_commit_unconfirmed{0};
-    /// Registry R2 (#7877 items 32 and 33), all test-only like the rest. None of these is a
+    /// Registry R2 (#7877 items 32 and 33); `verify_strike_faults` is also surfaced (#7658), the
+    /// rest are test-only like the other counters here. None of these is a
     /// resolution fence: several are launch-time or staging-time milestones, so a test that needs
     /// "exactly this many results were judged" proves it per watch (a Faulted or Recovered event, a
     /// committed name, a `warns_claimed_*` edge) and not from a mechanism-wide count.
     /// Threshold-triggered fault transitions: a watch whose third consecutive undecided
-    /// verification result was turned into a fault. Counted when the transition is decided, so a
-    /// fault whose dispatch later fails is still counted (see `fault_failed`).
+    /// verification result, or whose third unnamed-watch chain event strike (decided results
+    /// between those strikes do not reset it), was turned into a fault. Counted when the
+    /// transition is decided, so a fault whose dispatch later fails is still counted (see
+    /// `fault_failed`). Also surfaced (#7658).
     std::uint64_t verify_strike_faults{0};
     /// Verification results excused because the held key answered "deleted" and that was the only
     /// indecision, once per installed handle (a second such answer on the same handle is a strike).
@@ -1173,15 +1473,78 @@ struct RegistryMechanismDebugCounters {
     /// the primary oracle for a root-sheltered watch looping on a shared hive handle. It misses a
     /// fire whose handler threw on an allocation failure before that point.
     std::uint64_t notifications_consumed{0};
+    /// Registry ancestor event chain (#7877 R3 PR-A), all test-only like the rest; they stay zero
+    /// while no chain is armed (an interval of 0 arms none). Gauges: nodes armed across live
+    /// watches; watches whose installed chain is partial (is_partial(cause): neither complete,
+    /// root nor off); watches with unsettled event debt.
+    std::uint64_t chain_nodes_live{0};
+    std::uint64_t chain_partial_now{0};
+    std::uint64_t chain_debt_owed_now{0};
+    /// ChainPartial warn lines whose per-watch flag was claimed and whose log call returned (the
+    /// same meaning as the other `warns_claimed_*`: a line is counted when claimed and logged, and
+    /// the counter cannot see whether the sink wrote it).
+    std::uint64_t warns_claimed_chain_partial{0};
+    /// The same, for the DebtStarved warn (owed chain debt unlaunched for three floors: at most one
+    /// claimed line per starvation episode and per watch per hold-off; a claimed line is not
+    /// repeated within an episode; one that was held off or not emitted is tried again, after the
+    /// hold-off where one applies; its trigger also counts `chain_debt_starved`).
+    std::uint64_t warns_claimed_chain_debt_starved{0};
+    /// Per-watch warnings that were due (their episode flag was clear) but held off because the
+    /// same kind had been emitted on the same watch inside the hold-off (#8848). Each is a line
+    /// not logged; the flag stays clear, so the next occurrence after the hold-off warns (for the
+    /// DebtStarved kind, a visit of the still-starved watch once the hold-off has elapsed).
+    std::uint64_t warns_suppressed_holdoff{0};
+    /// Installs by outcome: `chain_installed_total` counts each replacement install (a KEEP over
+    /// the installed chain and an install that failed at its entry are not installs) and
+    /// `chain_installed_partial` those whose recorded cause is_partial.
+    std::uint64_t chain_installed_total{0};
+    std::uint64_t chain_installed_partial{0};
+    /// Chain outcomes by cause, indexed by static_cast<std::size_t>(registry_chain::ChainCause).
+    /// Three sites count into it (spark_registry.cpp): every replacement install, under the cause
+    /// it recorded (`complete`, `root` or a partial cause, the same installs as
+    /// `chain_installed_total`); an install that failed at its entry, under `install_failed`
+    /// (counted every time, and not an install; the watch keeps its old chain); and a KEEP over a
+    /// chain whose node count no longer matches the held depth, under `stale` (once per episode,
+    /// the same events as `chain_kept_stale`, and not an install). So the table sums to
+    /// `chain_installed_total` plus the `install_failed` slot plus `chain_kept_stale`, not to
+    /// `chain_installed_total` alone, and the slot of `off` stays 0 (no install records `off`).
+    /// `complete` and `root` are not partial causes; `stale` and `install_failed` are.
+    std::array<std::uint64_t, registry_chain::kChainCauseCount> chain_partial_total{};
+    std::uint64_t chain_signals{0};           ///< a chain callback reached the point where debt was recorded
+    std::uint64_t chain_callbacks_entered{0}; ///< a chain callback was entered, before it took the lock
+    std::uint64_t chain_unnamed_strikes{0}; ///< an event verification of a watch with no recorded name, taken as a strike
+    std::uint64_t chain_repair_pulls{0}; ///< a transient partial install pulled the periodic verification forward (once per episode)
+    std::uint64_t chain_kept_stale{0};        ///< a KEPT chain whose node count no longer matched
+    /// Event verifications (the sweeper's answer to owed chain debt, staged by chain_due_locked),
+    /// kept apart from `verify_launched` and its siblings: an event verification launches on the
+    /// verification lane but is counted here, from the purpose recorded at staging. `launched`
+    /// and `refused` are counted at the launch and the refusal (a refusal count includes a launch
+    /// that was never attempted, like the other refusal counters); `same`, `lost` and
+    /// `unverifiable` at the harvest.
+    std::uint64_t chain_verify_launched{0};
+    std::uint64_t chain_verify_same{0};
+    std::uint64_t chain_verify_lost{0};
+    std::uint64_t chain_verify_unverifiable{0};
+    std::uint64_t chain_verify_refused{0};
+    std::uint64_t chain_same_resync{0};  ///< resyncs staged from a Same verdict after a signal
+    /// Owed debt that was due and unlaunched for three floors, counted once per starvation episode
+    /// at the sweeper's Idle visits only. Observation only: it faults nothing (its warn line has
+    /// its own counter, `warns_claimed_chain_debt_starved`).
+    std::uint64_t chain_debt_starved{0};
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
-    std::size_t verify_workers_active{0}; ///< workers parked or running on the verification lane
+    /// Workers parked or running on the verification lane. Also surfaced (#7658).
+    std::size_t verify_workers_active{0};
     std::size_t drain_workers_active{0};
     std::size_t live_watches{0};
     std::size_t retiring{0};
     std::size_t drain_backlog{0};
 };
+
+static_assert(std::tuple_size_v<decltype(RegistryMechanismDebugCounters::chain_partial_total)> ==
+                  registry_chain::kChainCauseCount,
+              "chain_partial_total has exactly one slot per ChainCause");
 
 /// Returns true if `mech` is the Windows Registry mechanism and the controls
 /// were applied; false on every non-Windows platform and for any other
@@ -1203,6 +1566,14 @@ registry_debug_counters_for_test(const ISparkMechanism& mech);
 /// std:: types in this header do.)
 [[nodiscard]] YUZU_EXPORT std::optional<std::wstring>
 registry_committed_name_for_test(const ISparkMechanism& mech, const std::string& spark_key);
+
+/// How many times a Registry chain wait callback was entered (#7877 R3 PR-A), read with a relaxed
+/// load and NO lock: the one test read that does not go through the debug counters, which take
+/// the mechanism's lock (a test must be able to read it while a thread it parked holds that
+/// lock). `nullopt` if `mech` is not the Windows Registry mechanism, on every non-Windows
+/// platform included. Zero while no chain is armed (an interval of 0 arms none).
+[[nodiscard]] YUZU_EXPORT std::optional<std::uint64_t>
+registry_chain_callbacks_entered_for_test(const ISparkMechanism& mech);
 
 /// A copy of the scalars that decide how a Registry watch's launch is admitted and retried
 /// (test observer; none of them is reachable through the counters). Taken under the
@@ -1230,8 +1601,12 @@ registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string
 /// RegistryMechanismTestControls above, for the same reason (the class lives
 /// in spark_service.cpp's anonymous namespace). Zero / empty means "leave
 /// unchanged"; a null `probe_hook` clears any installed hook. Set-then-use: no
-/// concurrent-access support. Only meaningful for the WINDOWS Service
-/// mechanism - the Linux sd-bus mechanism has no probe lane to control.
+/// concurrent-access support. Most fields are meaningful for the WINDOWS Service mechanism
+/// only. `stall_deadline` applies to both Service mechanisms; `absent_retry` applies to the
+/// Linux one only (the Windows mechanism accepts it and ignores it). The Linux sd-bus
+/// mechanism honours `stall_deadline` and `absent_retry` only (it has no probe lane, no SCM
+/// wait to fail), and refuses a control that sets any other Windows-only field (`probe_hook`,
+/// `probe_lane_cap`, `health_grace`, `admission_backoff_seed`, `fail_next_wait`).
 struct ServiceMechanismTestControls {
     /// Runs on the detached probe worker, BEFORE its own OpenServiceW call,
     /// with the service name being probed (the original, unfolded name).
@@ -1242,6 +1617,18 @@ struct ServiceMechanismTestControls {
     std::size_t probe_lane_cap{0};
     std::chrono::milliseconds health_grace{0};
     std::chrono::milliseconds admission_backoff_seed{0};
+    /// Overrides the stall deadline (kSparkWorkerStallDeadline, 180 s) for the Service worker's
+    /// `stalled` stat (#8985). Zero leaves it unchanged.
+    std::chrono::milliseconds stall_deadline{0};
+    /// One-shot (Windows Service): the next wait the worker performs is treated as if it had
+    /// failed (WAIT_FAILED), so a test can reach that branch without breaking a real handle.
+    /// False leaves it unchanged. (#8985)
+    bool fail_next_wait{false};
+    /// Overrides how long the Linux Service mechanism waits before re-trying an absent unit or
+    /// a lost bus (kAbsentRetryMs, 30 s) (#8985); the Linux mechanism honours it, like
+    /// `stall_deadline`. Zero leaves it unchanged. The Windows Service mechanism has its own,
+    /// separate constant and ignores this field.
+    std::chrono::milliseconds absent_retry{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -1267,9 +1654,11 @@ struct ServiceMechanismDebugCounters {
 };
 
 /// Returns true if `mech` is the Windows Service mechanism and the controls
-/// were applied; false on every non-Windows platform, for the Linux sd-bus
-/// mechanism, and for any other mechanism type (a caller that forgets to
-/// check gets a visible false).
+/// were applied, or the Linux sd-bus mechanism and the controls carry only fields it
+/// honours (`stall_deadline`, `absent_retry`); false on a platform with no Service mechanism, for a Linux
+/// control that sets any Windows-only field (`probe_hook`, `probe_lane_cap`, `health_grace`,
+/// `admission_backoff_seed`, `fail_next_wait`; nothing is applied then), and for any other
+/// mechanism type (a caller that forgets to check gets a visible false).
 [[nodiscard]] YUZU_EXPORT bool
 set_service_test_controls_for_test(ISparkMechanism& mech, ServiceMechanismTestControls controls);
 

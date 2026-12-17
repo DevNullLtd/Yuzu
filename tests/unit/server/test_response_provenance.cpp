@@ -130,6 +130,135 @@ TEST_CASE("response provenance: the decision over a record source",
     }
 }
 
+// The shared poll bind decision (the stored rows of a command id are read only when its server
+// record binds the poll). Table-driven: every fail-closed branch and every bound shape.
+namespace {
+struct BindLookup {
+    std::optional<CommandRecord> rec;
+    std::string degrade; // non-empty: the lookup reports a degrade (rec may still be returned)
+    int calls = 0;
+    CommandRecordLookupFn fn() {
+        return [this](const std::string&, std::string* d) -> std::optional<CommandRecord> {
+            ++calls;
+            if (!degrade.empty() && d)
+                *d = degrade;
+            return rec;
+        };
+    }
+};
+const CommandRecord kBindRec{.plugin = "echo", .execution_id = "e1", .action = "tree",
+                             .owner_key = "owner-a"};
+} // namespace
+
+TEST_CASE("poll bind: every fail-closed branch refuses and reports a degrade only for a real one",
+          "[server][provenance][poll_bind][security]") {
+    const RecordOwnerAdmitsFn owner_a = [](const CommandRecord& r) { return r.owner_key == "owner-a"; };
+    // The owner policy of a row: NoOwnerCheck, RequireOwner with `owner_a`, or RequireOwner with an
+    // UNWIRED (empty) predicate, which must refuse.
+    enum class Pol { None, Require, RequireUnwired };
+
+    struct Row {
+        const char* name;
+        std::string id;
+        std::optional<CommandRecord> rec;
+        std::string degrade;
+        std::optional<std::string_view> plugin;
+        std::optional<std::string_view> action;
+        Pol policy;
+        bool bound;
+        std::string reported;
+        bool lookup_called;
+        bool owner_called;
+    };
+    CommandRecord legacy = kBindRec;
+    legacy.action = ""; // a record written before the action was recorded
+    CommandRecord other_owner = kBindRec;
+    other_owner.owner_key = "owner-b";
+    CommandRecord no_owner = kBindRec;
+    no_owner.owner_key = "";
+    CommandRecord other_plugin = kBindRec;
+    other_plugin.plugin = "sql";
+    CommandRecord other_action = kBindRec;
+    other_action.action = "sql";
+
+    using enum Pol;
+    const std::vector<Row> rows = {
+        // fail closed before any lookup, nothing reported
+        {"empty id", "", kBindRec, "", "echo", "tree", Require, false, "", false, false},
+        {"malformed id (space)", "c d", kBindRec, "", "echo", "tree", Require, false, "", false,
+         false},
+        {"malformed id (NUL)", std::string("c\0d", 3), kBindRec, "", "echo", "tree", Require, false,
+         "", false, false},
+        {"malformed id (slash), no owner check", "c/d", kBindRec, "", "echo", "tree", None, false, "",
+         false, false},
+        {"RequireOwner with an unwired predicate", "c", kBindRec, "", "echo", "tree", RequireUnwired,
+         false, "", false, false},
+        {"RequireOwner with an unwired predicate, plugin only", "c", kBindRec, "", "echo",
+         std::nullopt, RequireUnwired, false, "", false, false},
+        // fail closed after the argument checks, nothing reported
+        {"no expected plugin", "c", kBindRec, "", std::nullopt, "tree", Require, false, "", false,
+         false},
+        {"empty expected plugin", "c", kBindRec, "", "", "tree", Require, false, "", false, false},
+        {"empty expected action", "c", kBindRec, "", "echo", "", Require, false, "", false, false},
+        // fail closed after the one lookup, nothing reported
+        {"miss", "c", std::nullopt, "", "echo", "tree", Require, false, "", true, false},
+        {"plugin mismatch", "c", other_plugin, "", "echo", "tree", Require, false, "", true, false},
+        {"action mismatch", "c", other_action, "", "echo", "tree", Require, false, "", true, false},
+        {"legacy record with no action", "c", legacy, "", "echo", "tree", Require, false, "", true,
+         false},
+        {"owner mismatch", "c", other_owner, "", "echo", "tree", Require, false, "", true, true},
+        {"record with no owner", "c", no_owner, "", "echo", "tree", Require, false, "", true, true},
+        // a degrade is reported, with or without a record
+        {"degrade, no record", "c", std::nullopt, "query_failed", "echo", "tree", Require, false,
+         "query_failed", true, false},
+        {"degrade with the matching record returned", "c", kBindRec, "pool_exhausted", "echo",
+         "tree", Require, false, "pool_exhausted", true, false},
+        {"degrade with the matching record, NoOwnerCheck", "c", kBindRec, "pool_exhausted", "echo",
+         "tree", None, false, "pool_exhausted", true, false},
+        // bound
+        {"NoOwnerCheck, plugin only", "c", kBindRec, "", "echo", std::nullopt, None, true, "", true,
+         false},
+        {"NoOwnerCheck, plugin and action", "c", kBindRec, "", "echo", "tree",
+         None, true, "", true, false},
+        {"NoOwnerCheck binds a record with no owner", "c", no_owner, "", "echo", "tree", None, true,
+         "", true, false},
+        {"plugin and owner", "c", kBindRec, "", "echo", std::nullopt, Require, true, "", true, true},
+        {"plugin, action and owner", "c", kBindRec, "", "echo", "tree", Require, true, "", true,
+         true},
+        {"NoOwnerCheck, legacy record without an action, plugin only", "c", legacy, "", "echo",
+         std::nullopt, None, true, "", true, false},
+    };
+    for (const auto& r : rows) {
+        INFO(r.name);
+        BindLookup lk{.rec = r.rec, .degrade = r.degrade};
+        bool owner_called = false;
+        OwnerPolicy policy = NoOwnerCheck{};
+        if (r.policy == Require)
+            policy = RequireOwner{[&](const CommandRecord& rec) {
+                owner_called = true;
+                return owner_a(rec);
+            }};
+        else if (r.policy == RequireUnwired)
+            policy = RequireOwner{};
+        const auto v = decide_poll_record_bind(lk.fn(), r.id, r.plugin, r.action, policy);
+        CHECK(v.bound == r.bound);
+        CHECK(v.degrade_reason == r.reported);
+        CHECK((lk.calls > 0) == r.lookup_called);
+        CHECK(owner_called == r.owner_called);
+    }
+}
+
+TEST_CASE("poll bind: an unwired lookup binds nothing and is not a degrade, under either policy",
+          "[server][provenance][poll_bind][security]") {
+    const RecordOwnerAdmitsFn admit_all = [](const CommandRecord&) { return true; };
+    for (const OwnerPolicy& policy :
+         {OwnerPolicy{NoOwnerCheck{}}, OwnerPolicy{RequireOwner{admit_all}}}) {
+        const auto v = decide_poll_record_bind(CommandRecordLookupFn{}, "c", "echo", "tree", policy);
+        CHECK_FALSE(v.bound);
+        CHECK(v.degrade_reason.empty());
+    }
+}
+
 TEST_CASE("response provenance: the sentinel is in the Forensics set and can never be a plugin name",
           "[server][forensics_tier][provenance][security]") {
     const auto& set = test::forensics_plugin_set();
@@ -257,7 +386,7 @@ struct Harness {
     /// The server dispatched `command_id` as `plugin` (what `build_classified_command` records).
     void dispatched(const std::string& command_id, const std::string& plugin,
                     const std::string& execution_id = {}) {
-        svc.record_command_dispatch(command_id, plugin, execution_id);
+        svc.record_command_dispatch(command_id, plugin, "", execution_id);
     }
 
     /// One frame through the path under test.
@@ -816,4 +945,19 @@ TEST_CASE("provenance ingest: failure to record fails safe, and a reaped record 
         CHECK(ordinary == 1);   // the frame before the reap
         CHECK(unverified == 1); // the frame after it
     }
+}
+
+// #9163: the one command-id shape check every poll surface applies before a record lookup (hoisted
+// out of the device route so the Echo tree and the later surfaces share it).
+TEST_CASE("command_id_chars_ok accepts the minted shape and refuses anything else",
+          "[provenance][poll_bind]") {
+    using yuzu::server::command_id_chars_ok;
+    CHECK(command_id_chars_ok("echo-0123abcd_XYZ-9"));
+    CHECK(command_id_chars_ok("")); // emptiness is the caller's own test
+    CHECK_FALSE(command_id_chars_ok(std::string("echo-p\0x", 8)));
+    CHECK_FALSE(command_id_chars_ok("echo-p x"));
+    CHECK_FALSE(command_id_chars_ok("echo-p\r\n"));
+    CHECK_FALSE(command_id_chars_ok("echo-p/../x"));
+    CHECK_FALSE(command_id_chars_ok("echo-p\xC3\x28")); // invalid UTF-8
+    CHECK_FALSE(command_id_chars_ok("echo-p\xC3\xA9")); // a valid non-ASCII byte pair is still refused
 }

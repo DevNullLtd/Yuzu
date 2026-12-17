@@ -329,11 +329,14 @@ path entirely, not by leaving it unreachable dead code behind the tag-only gate.
 
 **A related, but now GENERAL, correctness defect — no longer a consent defect, since chain consent
 is not in v1 — stays worth recording as an R5 prerequisite regardless: any future Reaction reading a
-prompt result, on any platform, needs an honest failure signal.** `interaction_plugin.cpp`'s Windows
-`MessageBoxW` failure/no-desktop path (`platform_message_box`, the `default:` arm on an unrecognized
-return value) reports `response|ok` today — indistinguishable from a real `okcancel` affirmative —
-instead of a distinct `status|unavailable` (macOS and Linux already do this correctly: `status|
-not_reachable` and `status|unavailable|<reason>` respectively). This remains an R5 prerequisite for
+prompt result, on any platform, needs an honest failure signal.** `interaction_plugin.cpp`'s former Windows
+`MessageBoxW` failure/no-desktop path reported `response|ok` for an unrecognized return value —
+indistinguishable from a real `okcancel` affirmative — instead of a distinct failure status. The
+user-session bridge change removes that path: on Windows the dialogs are native forms shown by a
+helper started in the user's session, and a dialog that cannot be shown answers
+`status|unavailable|dialog could not be shown` (provenance `interaction:window_create_failed`),
+distinct from any real answer (`docs/user-session-bridge.md`); macOS and Linux already answered
+`status|not_reachable` and `status|unavailable|<reason>` respectively. This remains an R5 prerequisite for
 whichever slice eventually consumes `interaction.*` results programmatically (chain consent, if and
 when it lands with its own design, or any other future gate reading a prompt's response), but it is
 a plugin honesty bug, not a hole in the D4 consent gate — v1's consent gate never reads an

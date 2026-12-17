@@ -1,0 +1,13 @@
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-16 · euid 0 · leg-hash a4739f4dab72
+== action=configure
+setting|enabled|true
+setting|tags_enabled|true
+setting|budget_bytes|4294967296
+setting|free_disk_floor_bytes|1073741824
+setting|excluded_dirs|[]
+indexing|state|active
+store|data_bytes|86016
+store|physical_bytes|119008
+store|entries|0
+[result_status] OK / FULL / 
+

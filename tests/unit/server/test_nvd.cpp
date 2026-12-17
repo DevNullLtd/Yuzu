@@ -20,6 +20,7 @@
 #include <sqlite3.h>
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +69,68 @@ TEST_CASE("compare_versions: numeric not lexicographic", "[nvd][version]") {
 TEST_CASE("compare_versions: missing segments", "[nvd][version]") {
     REQUIRE(compare_versions("1.0", "1.0.0") == 0);
     REQUIRE(compare_versions("1", "1.0.0") == 0);
+}
+
+TEST_CASE("compare_versions: oversized numeric segments compare exactly", "[nvd][version]") {
+    const std::string d19 = "9999999999999999999";                   // > LLONG_MAX
+    const std::string d19b = "9999999999999999998";
+    const std::string d30 = "999999999999999999999999999999";
+    const std::string d30b = "999999999999999999999999999998";
+    REQUIRE(compare_versions(d19, "1") > 0);
+    REQUIRE(compare_versions("1", d19) < 0);
+    REQUIRE(compare_versions(d30, d19) > 0);
+    REQUIRE(compare_versions(d19, d30) < 0);
+    // Two different oversized segments are never equal.
+    REQUIRE(compare_versions(d19, d19b) > 0);
+    REQUIRE(compare_versions(d19b, d19) < 0);
+    REQUIRE(compare_versions(d30, d30b) > 0);
+    REQUIRE(compare_versions(d30b, d30) < 0);
+    REQUIRE(compare_versions(d30, d30) == 0);
+    REQUIRE(compare_versions("1." + d30, "1." + d30b) > 0);
+    // Straddling LLONG_MAX.
+    REQUIRE(compare_versions("9223372036854775807", "9223372036854775808") < 0);
+    REQUIRE(compare_versions("9223372036854775808", "9223372036854775807") > 0);
+    REQUIRE(compare_versions("9223372036854775808", "9223372036854775808") == 0);
+}
+
+TEST_CASE("compare_versions: oversized segment mixed with other shapes", "[nvd][version]") {
+    // Oversized numeric vs non-numeric: the raw byte compare applies ('9' > '1').
+    REQUIRE(compare_versions("99999999999999999999", "1a") > 0);
+    REQUIRE(compare_versions("1a", "99999999999999999999") < 0);
+
+    // Differing segment counts: the missing segment is zero.
+    REQUIRE(compare_versions("1.9999999999999999999", "1") > 0);
+    REQUIRE(compare_versions("1", "1.9999999999999999999") < 0);
+
+    // LLONG_MAX - 1 vs LLONG_MAX.
+    REQUIRE(compare_versions("9223372036854775806", "9223372036854775807") < 0);
+    REQUIRE(compare_versions("9223372036854775807", "9223372036854775806") > 0);
+}
+
+TEST_CASE("compare_versions: 1 MiB digit-run segments order correctly", "[nvd][version]") {
+    const std::string big(1024 * 1024, '9');
+    std::string big_lo = big;
+    big_lo.back() = '8';
+    REQUIRE(compare_versions(big, big_lo) > 0);
+    REQUIRE(compare_versions(big_lo, big) < 0);
+    REQUIRE(compare_versions(big, big) == 0);
+}
+
+TEST_CASE("compare_versions: leading zeros and empty segments", "[nvd][version]") {
+    REQUIRE(compare_versions("007", "7") == 0);
+    REQUIRE(compare_versions("1.007", "1.7") == 0);
+    REQUIRE(compare_versions("000", "0") == 0);
+    REQUIRE(compare_versions("0000000000000000000000000000007", "7") == 0);
+    REQUIRE(compare_versions("1..2", "1.0.2") == 0);
+    REQUIRE(compare_versions("1..2", "1.0.3") < 0);
+    REQUIRE(compare_versions("1.", "1") == 0);
+    REQUIRE(compare_versions("", "0") == 0);
+}
+
+TEST_CASE("compare_versions: non-numeric segments keep the raw compare", "[nvd][version]") {
+    REQUIRE(compare_versions("1.9.5p2", "1.9.5p3") < 0);
+    REQUIRE(compare_versions("1a", "1b") < 0);
+    REQUIRE(compare_versions("1.a", "1.1") > 0);
 }
 
 // ── NVD-grade comparator (nvd_version_compare) ───────────────────────────────
@@ -1367,6 +1430,31 @@ TEST_CASE("NvdClient::fetch_paginated: a cancel during the 429 backoff aborts pr
     REQUIRE(r.reason == NvdFailureReason::kCancelled);
     // Woke mid-backoff (~400ms), nowhere near the full 5s Retry-After.
     REQUIRE(elapsed < std::chrono::seconds(3));
+}
+
+TEST_CASE("NvdClient::fetch_paginated: a Content-Encoding: br response is refused as a parse failure (#8209)",
+          "[nvd][http]") {
+    std::atomic<int> hits{0};
+    std::string accept_encoding;
+    std::mutex mu;
+    LocalNvdServer server([&](const httplib::Request& req, httplib::Response& res) {
+        ++hits;
+        {
+            std::lock_guard lk(mu);
+            accept_encoding = req.get_header_value("Accept-Encoding");
+        }
+        res.status = 200;
+        res.set_header("Content-Encoding", "br");
+        res.set_content(R"({"totalResults":0,"vulnerabilities":[]})", "application/json");
+    });
+    NvdClient c("test-key", /*proxy=*/{}, server.url());
+    auto r = c.fetch_by_published_window("2024-01-01T00:00:00.000", "2024-01-02T00:00:00.000");
+    REQUIRE_FALSE(r.ok);
+    // kParse (not kConnection): the response arrived undecoded and was refused, not retried.
+    REQUIRE(r.reason == NvdFailureReason::kParse);
+    REQUIRE(hits.load() == 1);
+    std::lock_guard lk(mu);
+    REQUIRE(accept_encoding == "identity");
 }
 
 // ── PR1: assess() typed-identity API + vendor index (ADR-0018) ───────────────

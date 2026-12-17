@@ -30,6 +30,7 @@
  *     set survives a sweep.
  */
 
+#include "command_capability.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "pg/pg_pool.hpp"
@@ -152,7 +153,7 @@ struct ChromeIrHarness {
                             /*rbac_store=*/nullptr, /*mgmt_store=*/nullptr, /*token_store=*/nullptr,
                             /*quarantine_store=*/nullptr, /*response_store=*/nullptr, instr.get(),
                             tracker.get(), /*schedule_engine=*/nullptr, /*approval_manager=*/nullptr,
-                            /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,
@@ -176,7 +177,30 @@ struct ChromeIrHarness {
                             [](const auth::Session&) -> yuzu::server::authz::VisibleSet {
                                 return std::nullopt;
                             },
-                            /*list_read_fn=*/{}, fleet_read_fn);
+                            /*list_read_fn=*/{}, fleet_read_fn, /*agents_fn=*/{},
+                            /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
+                            /*device_api=*/nullptr, /*dex_api=*/nullptr, /*dex_perf_api=*/nullptr,
+                            /*guardian_api=*/nullptr, /*tier_policy_fn=*/{},
+                            // The producers run the dispatch dry run before any execution row
+                            // (ADR-3011) and answer an audited 500 when it is unwired. This file
+                            // exercises lineage, not the secret check: admit every pair with a
+                            // catalogue row that takes no secret parameter.
+                            [](const yuzu::server::DispatchCaller&, std::string_view,
+                               std::string_view)
+                                -> std::expected<CommandCapability,
+                                                 yuzu::server::detail::DispatchDenial> {
+                                return CommandCapability{
+                                    .plugin = "echo",
+                                    .action = "sql",
+                                    .dispatch_class = DispatchClass::ReadOnly,
+                                    .mutability = Mutability::None,
+                                    .securable = "Infrastructure",
+                                    .operation = yuzu::server::authz::Operation::Read,
+                                    .risk_tier = yuzu::server::authz::RiskTier::Low,
+                                    .system_reserved = false,
+                                    .execute_gate = ExecuteGate::None,
+                                };
+                            });
     }
 
     nlohmann::json post(const std::string& path, const std::string& body, int& status) {

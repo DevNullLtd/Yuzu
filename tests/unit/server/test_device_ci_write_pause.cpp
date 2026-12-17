@@ -279,7 +279,7 @@ TEST_CASE("decommission cascade reports a paused device_ci removal with a distin
     CHECK(line->error.find("not attempted") != std::string::npos);
     CHECK(line->error.find("paused") != std::string::npos);
     CHECK(line->error.find("collation") != std::string::npos);
-    CHECK(line->error.find("did not commit") == std::string::npos); // not the generic text
+    CHECK(line->error.find("not confirmed committed") == std::string::npos); // not the generic text
     CHECK_FALSE(row_text(pool, "a").empty());                       // nothing was erased
 
     gate.store(CollationGate::Trusted);
@@ -305,7 +305,7 @@ TEST_CASE("decommission: a plain delete failure is NOT reported as a write pause
             continue;
         CHECK(s.outcome == DecommissionOutcome::Failed);
         CHECK_FALSE(s.write_paused);
-        CHECK(s.error.find("did not commit") != std::string::npos);
+        CHECK(s.error.find("not confirmed committed") != std::string::npos);
     }
 }
 

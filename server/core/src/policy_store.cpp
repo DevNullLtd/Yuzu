@@ -33,6 +33,14 @@ namespace {
 
 constexpr const char* kStoreName = "policy_store";
 constexpr auto kAcquireTimeout = std::chrono::milliseconds(3000);
+// One wall-clock budget PER CALL of set_agents_error_status (every chunk and every retry of that
+// call; a tick can make several calls, one per policy and phase). No new attempt starts once it is
+// spent; an attempt already started runs on for at most the pool wait (kAcquireTimeout) plus the
+// statement timeout. The writer runs on policy_eval_thread_ (joined at shutdown) AND on HTTP worker
+// threads (an operator's /evaluate or /remediate), where one call can outlast the listener's 15 s
+// stop grace. `should_stop` (shutdown) ends a call's RETRIES early; each chunk's first attempt still
+// runs while the budget lasts, so shutdown alone does not leave a tail holding a stale verdict.
+constexpr auto kErrorVerdictBudget = std::chrono::seconds(30);
 constexpr auto kClaimTimeout = std::chrono::milliseconds(5000);
 constexpr int64_t kStalenessTtl = 24 * 3600; // fleet-compliance freshness window
 constexpr int kMaxFixAttempts = 3;
@@ -106,7 +114,8 @@ using yaml_scan::extract_yaml_value;
 constexpr const char* kFragmentCols =
     "id, name, description, yaml_source, check_instruction, check_compliance, "
     "check_parameters, fix_instruction, fix_parameters, post_check_instruction, "
-    "post_check_compliance, post_check_parameters, created_at, updated_at";
+    "post_check_compliance, post_check_parameters, created_at, updated_at, instruction_pairs, "
+    "approved_by, approved_at";
 
 PolicyFragment read_fragment(PGresult* res, int row) {
     PolicyFragment f;
@@ -125,6 +134,9 @@ PolicyFragment read_fragment(PGresult* res, int row) {
     f.post_check_parameters = text_col(res, row, c++);
     f.created_at = to_i64(PQgetvalue(res, row, c++));
     f.updated_at = to_i64(PQgetvalue(res, row, c++));
+    f.instruction_pairs = text_col(res, row, c++);
+    f.approved_by = text_col(res, row, c++);
+    f.approved_at = to_i64(PQgetvalue(res, row, c++));
     return f;
 }
 
@@ -355,6 +367,16 @@ const std::vector<pg::PgMigration>& migrations() {
          "   OR fix_instruction LIKE 'crossplatform.tar.%' "
          "   OR post_check_instruction LIKE 'crossplatform.tar.%' "
          "   OR yaml_source LIKE '%crossplatform.tar.%';"},
+        // v6 (WP06 F4): the authorised (plugin, action) of each fragment instruction, stored with
+        // the fragment as a JSON object ('' for a fragment with no snapshot, or one that names no
+        // instruction), and who approved that snapshot and when (comp-2: the principal whose
+        // authorisation it records, '' and 0 with no snapshot). Idempotent (IF NOT EXISTS). Rows
+        // without a snapshot keep '' and are never backfilled: a backfill would authorise
+        // whatever each id resolves to today, in nobody's name.
+        {6, "ALTER TABLE policy_fragments "
+            "ADD COLUMN IF NOT EXISTS instruction_pairs TEXT NOT NULL DEFAULT '', "
+            "ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '', "
+            "ADD COLUMN IF NOT EXISTS approved_at BIGINT NOT NULL DEFAULT 0;"},
     };
     return kMigrations;
 }
@@ -431,22 +453,62 @@ std::string PolicyStore::peek_policy_fragment(const std::string& yaml_source) {
     return extract_yaml_value(yaml_source, "fragment");
 }
 
-std::vector<std::string> PolicyStore::peek_fragment_instructions(const std::string& yaml_source) {
-    std::vector<std::string> out;
+std::vector<PolicyStore::PeekedInstruction>
+PolicyStore::peek_fragment_instructions(const std::string& yaml_source) {
+    std::vector<PeekedInstruction> out;
     // The same section paths `create_fragment` reads, so the two cannot disagree on which
     // instructions a fragment names.
-    for (const char* section : {"spec.check", "spec.fix", "spec.postCheck"}) {
-        auto id = extract_yaml_value(extract_yaml_section(yaml_source, section), "instruction");
+    struct Section {
+        const char* role;
+        const char* path;
+    };
+    for (const Section s : {Section{"check", "spec.check"}, Section{"fix", "spec.fix"},
+                            Section{"postCheck", "spec.postCheck"}}) {
+        auto id = extract_yaml_value(extract_yaml_section(yaml_source, s.path), "instruction");
         if (!id.empty())
-            out.push_back(std::move(id));
+            out.push_back({s.role, std::move(id)});
     }
     return out;
 }
 
+namespace {
+
+/// WP06 F4 (D8): the rule a snapshot must satisfy for a fragment, shared by `create_fragment` and
+/// `reapprove_fragment` so the two cannot disagree. It must cover EVERY instruction the YAML names,
+/// as an object with a NON-EMPTY `plugin` and `action` string each (an empty one records no pair a
+/// dispatch could compare, so it fails closed even if a caller skipped the route's own check). The
+/// named ids are derived HERE from the YAML, never taken from the caller, so no storing path can
+/// persist an instruction nobody was authorised for, and a joined "plugin.action" string
+/// (ambiguous: both parts may contain '.') is refused. A fragment that names no instruction needs
+/// no snapshot. `nullopt` = acceptable.
+std::optional<std::string> snapshot_coverage_error(const std::string& yaml_source,
+                                                   const std::string& instruction_pairs) {
+    const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+    if (named.empty())
+        return std::nullopt;
+    const auto pairs = nlohmann::json::parse(instruction_pairs, nullptr, false);
+    if (!pairs.is_object())
+        return "fragment instructions were not authorized (no authorization snapshot)";
+    for (const auto& n : named) {
+        const auto it = pairs.find(n.id);
+        const bool two_fields = it != pairs.end() && it->is_object() && it->contains("plugin") &&
+                                it->at("plugin").is_string() && it->contains("action") &&
+                                it->at("action").is_string() &&
+                                !it->at("plugin").get_ref<const std::string&>().empty() &&
+                                !it->at("action").get_ref<const std::string&>().empty();
+        if (!two_fields)
+            return "fragment " + n.role + " instruction '" + n.id + "' was not authorized";
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 // ── Fragment CRUD ────────────────────────────────────────────────────────────
 
 std::expected<std::string, std::string>
-PolicyStore::create_fragment(const std::string& yaml_source) {
+PolicyStore::create_fragment(const std::string& yaml_source, const std::string& instruction_pairs,
+                             const std::string& approved_by) {
     if (!open_)
         return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
     if (yaml_source.empty())
@@ -468,6 +530,15 @@ PolicyStore::create_fragment(const std::string& yaml_source) {
             "      action: <action>\n"
             "      compliance: <CEL expression>\n",
             "docs/user-manual/policy-engine.md"));
+
+    // WP06 F4 (D8): the snapshot must cover EVERY instruction the YAML names (see
+    // snapshot_coverage_error). A fragment that names no instruction needs no snapshot.
+    if (auto err = snapshot_coverage_error(yaml_source, instruction_pairs))
+        return std::unexpected(*err);
+    // comp-2: a snapshot is always stored in someone's name.
+    if (!instruction_pairs.empty() && approved_by.empty())
+        return std::unexpected("the approver of the instruction snapshot is required");
+    const std::string approver = instruction_pairs.empty() ? std::string{} : sanitize_pg_text(approved_by);
 
     auto id_val = extract_yaml_value(yaml_source, "id");
     if (auto err = explicit_id_error(id_val, "fragment"))
@@ -551,13 +622,15 @@ PolicyStore::create_fragment(const std::string& yaml_source) {
         "INSERT INTO policy_store.policy_fragments "
         "(id, name, description, yaml_source, check_instruction, check_compliance, "
         " check_parameters, fix_instruction, fix_parameters, post_check_instruction, "
-        " post_check_compliance, post_check_parameters, created_at, updated_at) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id",
+        " post_check_compliance, post_check_parameters, created_at, updated_at, "
+        " instruction_pairs, approved_by, approved_at) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id",
         std::vector<std::string>{id, name, description, yaml_source, check_instruction,
                                  check_compliance, check_params_json.dump(), fix_instruction,
                                  fix_params_json.dump(), post_instruction, post_compliance,
                                  post_params_json.dump(), std::to_string(now),
-                                 std::to_string(now)});
+                                 std::to_string(now), instruction_pairs, approver,
+                                 std::to_string(instruction_pairs.empty() ? 0 : now)});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
         spdlog::error("PolicyStore: insert failed in create_fragment: {}",
                       PQerrorMessage(lease.get()));
@@ -566,6 +639,75 @@ PolicyStore::create_fragment(const std::string& yaml_source) {
 
     spdlog::info("PolicyStore: created fragment '{}' ({})", name, id);
     return id;
+}
+
+std::expected<PolicyStore::ReapproveOutcome, std::string>
+PolicyStore::reapprove_fragment(const std::string& fragment_id, const std::string& expected_pairs,
+                                const std::string& new_pairs, const std::string& approved_by) {
+    if (!open_)
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
+    if (fragment_id.empty())
+        return std::unexpected("fragment id is required");
+
+    auto lease = pool_.try_acquire_for(kAcquireTimeout);
+    if (!lease)
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) +
+                               "database unavailable — try again");
+
+    // Read the fragment's YAML and its CURRENT snapshot. The YAML is write-once, so the ids it names
+    // cannot change under us; the snapshot can, which is what the compare-and-set below is for.
+    pg::PgResult cur = pg::exec_params(
+        lease.get(),
+        "SELECT yaml_source, instruction_pairs FROM policy_store.policy_fragments WHERE id = $1",
+        std::vector<std::string>{fragment_id});
+    if (cur.status() != PGRES_TUPLES_OK) {
+        spdlog::error("PolicyStore: read failed in reapprove_fragment: {}", PQerrorMessage(lease.get()));
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "failed to read fragment");
+    }
+    if (PQntuples(cur.get()) == 0)
+        return ReapproveOutcome::NotFound;
+    const std::string yaml_source = PQgetvalue(cur.get(), 0, 0);
+    const std::string stored = PQgetvalue(cur.get(), 0, 1);
+
+    // A fragment that names no instruction has nothing to approve and never holds a snapshot.
+    if (peek_fragment_instructions(yaml_source).empty())
+        return ReapproveOutcome::Unchanged;
+    // The same rule creation applies, so a snapshot can never be stored here that create would refuse.
+    if (auto err = snapshot_coverage_error(yaml_source, new_pairs))
+        return std::unexpected(*err);
+    // comp-2: an approval is always stored in someone's name.
+    if (approved_by.empty())
+        return std::unexpected("the approver of the instruction snapshot is required");
+
+    // Equal is a no-op, however the keys are ordered (compared as JSON, not as text).
+    const auto stored_json = nlohmann::json::parse(stored, nullptr, false);
+    const auto new_json = nlohmann::json::parse(new_pairs, nullptr, false);
+    if (!stored_json.is_discarded() && stored_json == new_json)
+        return ReapproveOutcome::Unchanged;
+    // Someone re-approved after the caller read: do not overwrite what they approved.
+    if (stored != expected_pairs)
+        return ReapproveOutcome::Stale;
+
+    if (reapprove_before_write_hook_for_test_)
+        reapprove_before_write_hook_for_test_();
+    // Compare-and-set. Only the snapshot, its approver and approval time, and `updated_at` change:
+    // the YAML and every parsed column are left exactly as created.
+    pg::PgResult upd = pg::exec_params(
+        lease.get(),
+        "UPDATE policy_store.policy_fragments SET instruction_pairs = $3, updated_at = $4, "
+        "approved_by = $5, approved_at = $4 "
+        "WHERE id = $1 AND instruction_pairs = $2 RETURNING id",
+        std::vector<std::string>{fragment_id, expected_pairs, new_pairs, std::to_string(now_epoch()),
+                                 sanitize_pg_text(approved_by)});
+    if (upd.status() != PGRES_TUPLES_OK) {
+        spdlog::error("PolicyStore: update failed in reapprove_fragment: {}",
+                      PQerrorMessage(lease.get()));
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "failed to re-approve fragment");
+    }
+    if (PQntuples(upd.get()) == 0)
+        return ReapproveOutcome::Stale; // changed (or deleted) between the read and the write
+    spdlog::info("PolicyStore: re-approved fragment {}", fragment_id);
+    return ReapproveOutcome::Updated;
 }
 
 std::expected<std::vector<PolicyFragment>, PolicyReadError>
@@ -1131,7 +1273,7 @@ PolicyStore::update_agent_status(const std::string& policy_id, const std::string
     //    false, counted by the caller), never a stomp. It must be an UPDATE,
     //    NOT the UPSERT — the UPSERT's INSERT branch is unconditional, so a
     //    fenced call against a vanished row would silently create a gen-0 row
-    //    that bypasses the fence entirely.
+    //    that the fence never checks.
     //  - UNFENCED (expected_gen unset): the ordinary detection write, which may
     //    be the FIRST-ever write for a pair, so it stays the UPSERT.
     std::string sql;
@@ -1206,10 +1348,188 @@ PolicyStore::update_agent_status(const std::string& policy_id, const std::string
     return true;
 }
 
+std::expected<PolicyStore::ErrorVerdictResult, std::string>
+PolicyStore::set_agents_error_status(const std::string& policy_id,
+                                     const std::vector<std::string>& agent_ids,
+                                     const std::string& check_result,
+                                     std::optional<int64_t> expected_gen,
+                                     const std::function<bool()>& should_stop) {
+    if (!open_)
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
+    if (policy_id.empty())
+        return std::unexpected("policy_id is required");
+    // A fenced write needs a real claim generation: 0 would match every unclaimed row.
+    if (expected_gen && *expected_gen == 0)
+        return std::unexpected("expected_gen must be a real claim generation");
+
+    ErrorVerdictResult out;
+    // An id repeated across chunks would be counted once per chunk; write each id once.
+    std::vector<std::string_view> unique_ids;
+    unique_ids.reserve(agent_ids.size());
+    {
+        std::unordered_set<std::string_view> seen;
+        for (const auto& id : agent_ids)
+            if (!id.empty() && seen.insert(id).second)
+                unique_ids.emplace_back(id);
+    }
+    out.requested = unique_ids.size();
+    if (unique_ids.empty())
+        return out;
+
+    constexpr std::size_t kChunk = 1000;
+    const std::string cr = sanitize_pg_text(check_result);
+    // The pool validates a connection only when it is RETURNED, so after a Postgres restart every
+    // warm connection can be dead: a CONNECTION-class failure is retried with a FRESH POOL LEASE, up
+    // to one attempt per pooled connection plus one, so the dead ones are drained and a live one is
+    // reached. A STATEMENT error (a timeout, a lock wait, a constraint) reuses the same healthy backend
+    // and would fail the same way, so it is NOT retried. The whole call (all chunks, all retries) shares
+    // one wall-clock budget, kErrorVerdictBudget: no new attempt starts after it, but an attempt already
+    // started can run on (pool acquire plus statement_timeout), so a call can take about a minute.
+    // A failed chunk does not stop the next one while the budget lasts (stopping at the first failure
+    // would leave the tail holding its previous, possibly compliant, verdict for the whole interval);
+    // chunks not reached once the budget is spent get no attempt and are counted as failed.
+    const std::size_t max_attempts = pool_.size() + 1;
+    const auto budget = budget_for_test_.value_or(
+        std::chrono::duration_cast<std::chrono::milliseconds>(kErrorVerdictBudget));
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+
+    // Fenced (a fix or verify error while the claim is held): a guarded UPDATE, never an INSERT, so a
+    // sibling's reclaim is not overwritten and a vanished row is not created (the UPSERT's INSERT
+    // branch is unconditional and would create a generation-0 row the fence never checks). The ids
+    // are locked in one order (ORDER BY) so overlapping calls cannot deadlock (40P01).
+    const std::string fenced_sql =
+        "WITH matched AS ("
+        "  SELECT agent_id FROM policy_store.policy_status "
+        "  WHERE policy_id = $1 AND agent_id = ANY($2::text[]) "
+        "    AND remediation_claim_gen = $4::bigint "
+        "  ORDER BY agent_id FOR UPDATE) "
+        "UPDATE policy_store.policy_status ps SET "
+        "  status = 'error', last_check_at = EXTRACT(EPOCH FROM NOW())::bigint, "
+        "  check_result = $3::text "
+        "FROM matched m WHERE ps.policy_id = $1 AND ps.agent_id = m.agent_id "
+        "RETURNING ps.agent_id";
+    // Unfenced (a check error): the UPSERT, as update_agent_status(..., "error", ...) is, since the
+    // first verdict for an agent may be its first row. `ORDER BY a` takes the row locks in one order.
+    // The retry count and last_fix_at of an existing row are kept.
+    //
+    // UP-5: never over a FRESHER verdict. The decision this write records was taken when the call
+    // started; a row whose last_check_at is later than that (a sibling replica wrote a verdict while
+    // this call waited on retries) is left alone and counted `superseded`. The call's start is
+    // expressed on the database clock as NOW() minus the whole seconds elapsed since it began
+    // ($4, steady clock), so the server's wall clock never enters the comparison. Residual: the
+    // bound is coarse. `$4` is floored whole seconds and the `::bigint` cast of NOW() rounds, so
+    // the effective start can be up to about two seconds later than the real one, and a sibling
+    // write in that margin can still be overwritten. A first attempt that ran after a wait for a
+    // pool lease has `$4` > 0 too, so it is not exempt from the guard.
+    const std::string unfenced_sql =
+        "INSERT INTO policy_store.policy_status "
+        "(policy_id, agent_id, status, last_check_at, last_fix_at, check_result, "
+        " fix_attempt_count) "
+        "SELECT DISTINCT $1::text, a, 'error', EXTRACT(EPOCH FROM NOW())::bigint, 0::bigint, "
+        "                $3::text, 0 "
+        "FROM unnest($2::text[]) AS a ORDER BY a "
+        "ON CONFLICT (policy_id, agent_id) DO UPDATE SET "
+        "  status = 'error', last_check_at = EXCLUDED.last_check_at, "
+        "  check_result = EXCLUDED.check_result "
+        "WHERE policy_store.policy_status.last_check_at <= "
+        "      EXTRACT(EPOCH FROM NOW())::bigint - $4::bigint "
+        "RETURNING agent_id";
+    const auto call_start = std::chrono::steady_clock::now();
+
+    bool logged_first_error = false;
+    bool budget_exhausted = false;
+    for (std::size_t i = 0, idx = 0; i < unique_ids.size(); i += kChunk, ++idx) {
+        const auto e = std::min(unique_ids.size(), i + kChunk);
+        const std::vector<std::string_view> chunk(unique_ids.begin() + static_cast<std::ptrdiff_t>(i),
+                                                  unique_ids.begin() + static_cast<std::ptrdiff_t>(e));
+        bool done = false;
+        for (std::size_t attempt = 0; attempt < max_attempts && !done; ++attempt) {
+            if (attempt > 0 && should_stop && should_stop())
+                break;
+            if (i > 0 || attempt > 0) { // the very first attempt of the call always runs
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    budget_exhausted = true;
+                    break;
+                }
+            }
+            // UP-3: a pool that cannot lend a connection in time is BUSY, not broken: retrying on
+            // a fresh lease cannot drain a dead connection out of it, and every further wait
+            // competes with request handlers for the same pool. The chunk is failed (its ids are
+            // reported unwritten), the wait is counted as a lease timeout, never as a retry, and
+            // the next chunk still gets its attempt while the budget lasts.
+            auto lease = pool_.try_acquire_for(kAcquireTimeout);
+            if (!lease) {
+                ++out.lease_timeouts;
+                break;
+            }
+            if (attempt > 0)
+                ++out.retries;
+            if (chunk_fault_hook_for_test_ && chunk_fault_hook_for_test_(idx, attempt))
+                continue; // simulated connection-class failure on this lease
+            std::vector<std::string> params{policy_id, pg::to_text_array(chunk), cr};
+            if (expected_gen)
+                params.push_back(std::to_string(*expected_gen));
+            else
+                params.push_back(std::to_string(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - call_start)
+                        .count()));
+            pg::PgResult res = pg::exec_params(
+                lease.get(), expected_gen ? fenced_sql.c_str() : unfenced_sql.c_str(), params);
+            if (res.status() != PGRES_TUPLES_OK) {
+                const char* sqlstate = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+                const std::string state = sqlstate ? sqlstate : "";
+                const bool connection_class =
+                    PQstatus(lease.get()) != CONNECTION_OK || state.starts_with("08") ||
+                    state == "57P01" || state == "57P02" || state == "57P03";
+                const std::string msg = PQerrorMessage(lease.get());
+                if (!logged_first_error) {
+                    logged_first_error = true;
+                    spdlog::error("PolicyStore: write failed in set_agents_error_status "
+                                  "(chunk {}, attempt {}, sqlstate '{}'{}): {}",
+                                  idx, attempt, state,
+                                  connection_class ? ", connection-class"
+                                                   : ", statement error, not retried",
+                                  msg);
+                } else {
+                    spdlog::warn("PolicyStore: set_agents_error_status chunk {} attempt {} failed: {}",
+                                 idx, attempt, msg);
+                }
+                if (!connection_class)
+                    break; // a statement error repeats on the same healthy backend: do not retry
+                continue;
+            }
+            const auto wrote = static_cast<std::size_t>(PQntuples(res.get()));
+            out.written += wrote;
+            if (expected_gen)
+                out.fenced_out += chunk.size() - wrote; // the fence no longer owns them: not a failure
+            else
+                out.superseded += chunk.size() - wrote; // a fresher verdict stands: not a failure
+            done = true;
+        }
+        if (!done) {
+            out.failed += chunk.size();
+            for (const auto id : chunk)
+                out.failed_ids.emplace_back(id);
+        }
+    }
+    if (out.failed > 0 || out.retries > 0)
+        spdlog::warn("PolicyStore: set_agents_error_status for policy {}: {} row(s) written, {} id(s) "
+                     "not written, {} retry attempt(s), {} pool lease timeout(s){}",
+                     policy_id, out.written, out.failed, out.retries, out.lease_timeouts,
+                     budget_exhausted ? ", call budget exhausted" : "");
+    if (out.written > 0)
+        invalidate_fleet_compliance_cache();
+    return out;
+}
+
 std::expected<PolicyStore::MarkBlockedResult, std::string>
 PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
                           std::string_view phase, std::string_view plugin, std::string_view action,
-                          std::string_view reason, std::optional<int64_t> expected_gen) {
+                          std::string_view reason, std::optional<int64_t> expected_gen,
+                          MarkBlockedProgress* progress) {
+    if (progress)
+        *progress = MarkBlockedProgress{};
     if (!open_)
         return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
     if (policy_id.empty())
@@ -1246,6 +1566,8 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
     std::vector<std::string> ids = agent_ids;
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (progress)
+        progress->distinct = static_cast<int64_t>(ids.size());
 
     // A large run is worth a line: it is one write per 500 targets on every refusal.
     constexpr std::size_t kLargeRun = 5000;
@@ -1305,7 +1627,7 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
 
     constexpr std::size_t kChunk = 500;
     MarkBlockedResult total;
-    for (std::size_t off = 0; off < ids.size(); off += kChunk) {
+    for (std::size_t off = 0, chunk_idx = 0; off < ids.size(); off += kChunk, ++chunk_idx) {
         const std::size_t n = std::min(kChunk, ids.size() - off);
         const std::vector<std::string> chunk(ids.begin() + static_cast<std::ptrdiff_t>(off),
                                              ids.begin() + static_cast<std::ptrdiff_t>(off + n));
@@ -1317,8 +1639,15 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         // scope repeats every chunk on each call, and holding one connection across all of them
         // would let a handful of concurrent calls take the whole pool. Each chunk is its own
         // statement, so nothing depends on one connection spanning them.
+        // The targets this call did not reach when it stops at `off`: this chunk and the rest.
+        const auto record_unwritten = [&] {
+            if (progress)
+                progress->unwritten_ids.assign(ids.begin() + static_cast<std::ptrdiff_t>(off),
+                                               ids.end());
+        };
         auto lease = pool_.try_acquire_for(kAcquireTimeout);
-        if (!lease) {
+        if (!lease || (chunk_fault_hook_for_test_ && chunk_fault_hook_for_test_(chunk_idx, 0))) {
+            record_unwritten();
             // Earlier chunks stay written; a retry is idempotent.
             if (total.changed > 0)
                 invalidate_fleet_compliance_cache();
@@ -1332,6 +1661,7 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("PolicyStore: mark_blocked failed for policy {}: {}", policy_id,
                           PQerrorMessage(lease.get()));
+            record_unwritten();
             // Earlier chunks stay written; a retry is idempotent. The refusal itself is not
             // reversed (nothing was sent), so the caller still audits.
             if (total.changed > 0)
@@ -1343,8 +1673,12 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
             const auto matched = to_i64(PQgetvalue(res.get(), 0, 0));
             total.changed += to_i64(PQgetvalue(res.get(), 0, 1));
             total.fenced_out += static_cast<int64_t>(n) - matched;
+            if (progress)
+                progress->written += matched;
         } else {
             total.changed += to_i64(PQgetvalue(res.get(), 0, 0));
+            if (progress)
+                progress->written += static_cast<int64_t>(n);
         }
     }
     // Only a changed row moves the cached fleet figure at once. A refresh that changed nothing

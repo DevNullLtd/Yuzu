@@ -1,7 +1,7 @@
 /**
  * test_bounded_single_flight.cpp -- yuzu::agent::SingleFlightSlot, detail::bounded_single_flight,
  * the BoundedStatus mapping (bounded_status.hpp) and the Net* page loop
- * yuzu::agent::win::detail::drain_net_pages (win_bounded_run.hpp).
+ * yuzu::agent::win::detail::drain_net_pages and contained_setup (win_bounded_run.hpp).
  *
  * The driver is instantiated in THIS image with test-owned static slots (a slot must outlive any
  * abandoned worker). Ordering comes from promises and the slot's waiter count, every gate is
@@ -31,6 +31,8 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,7 @@ using yuzu::agent::BoundedStatus;
 using yuzu::agent::SingleFlightSlot;
 using yuzu::agent::SlotWait;
 using yuzu::agent::detail::bounded_single_flight;
+using yuzu::agent::win::detail::contained_setup;
 using yuzu::agent::win::detail::drain_net_pages;
 using yuzu::agent::win::detail::Drained;
 using yuzu::agent::win::detail::kMaxNetPages;
@@ -101,6 +104,24 @@ TEST_CASE("bounded_cause names every status that is not Completed", "[bounded_os
     CHECK(bounded_cause(BoundedStatus::Rejected) == "deadline_exceeded");
     CHECK(bounded_cause(BoundedStatus::Busy) == "call_in_progress");
     CHECK(bounded_cause(BoundedStatus::Abandoned) == "abandoned_call_pending");
+}
+
+TEST_CASE("carries_bounded_cause reads the provenance forward_bounded_failure writes",
+          "[bounded_os_call][agent]") {
+    using yuzu::agent::carries_bounded_cause;
+    CHECK(carries_bounded_cause("windows:volumes:deadline_exceeded"));
+    CHECK(carries_bounded_cause("windows:volumes:call_in_progress"));
+    CHECK(carries_bounded_cause("windows:volumes:abandoned_call_pending"));
+    CHECK(carries_bounded_cause(":deadline_exceeded"));
+    CHECK_FALSE(carries_bounded_cause(""));
+    CHECK_FALSE(carries_bounded_cause("deadline_exceeded")); // a bare cause, no prefix
+    CHECK_FALSE(carries_bounded_cause("wmi_deadline_exceeded"));
+    CHECK_FALSE(carries_bounded_cause("windows:volumes:deadline_exceeded:extra"));
+    CHECK_FALSE(carries_bounded_cause("windows:volumes:unread"));
+    // Every cause forward_bounded_failure can write is one it recognises.
+    for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy,
+                              BoundedStatus::Abandoned, BoundedStatus::Rejected})
+        CHECK(carries_bounded_cause("src:" + std::string{yuzu::agent::bounded_cause(status)}));
 }
 
 TEST_CASE("forward_bounded_failure reports CONSTRAINED and PARTIAL with prefix:cause",
@@ -307,6 +328,26 @@ TEST_CASE("a caller queued behind a call that times out is answered Abandoned",
     CHECK(recovers(slot));
 }
 
+TEST_CASE("a set give_up flag ends the wait for a stalled call long before its deadline",
+          "[bounded_os_call][agent]") {
+    static yuzu::agent::SingleFlightSlot slot;
+    Gate gate;
+    const yuzu::test::ScopeExit open_gate{[&] { gate.open(); }};
+    const std::atomic<bool> stop{true};
+    yuzu::test::must_return_within(20s, "the given-up call", [&] {
+        const auto r = yuzu::agent::detail::bounded_single_flight(
+            slot, std::chrono::minutes{10}, yuzu::agent::SlotWait::none,
+            [opened = gate.opened] {
+                opened.wait();
+                return 1;
+            },
+            &stop);
+        CHECK(r.status == yuzu::agent::BoundedStatus::TimedOut);
+        CHECK_FALSE(r.value);
+    });
+    CHECK(slot.try_acquire().result == yuzu::agent::SingleFlightSlot::Acquire::abandoned);
+}
+
 TEST_CASE("a Rejected admission leaves the slot free", "[bounded_os_call][agent]") {
     using yuzu::shared::detail::g_outstanding_bounded_calls;
     using yuzu::shared::detail::kMaxOutstandingBoundedCalls;
@@ -453,4 +494,27 @@ TEST_CASE("drain_net_pages keeps earlier pages when a later one fails",
     CHECK_FALSE(r.truncated);
     CHECK_FALSE(r.no_progress);
     CHECK(calls == 2);
+}
+
+TEST_CASE("contained_setup returns what the setup made", "[bounded_os_call][agent]") {
+    const auto number = contained_setup([] { return 7; });
+    REQUIRE(number.has_value());
+    CHECK(*number == 7);
+
+    // A move-only result passes through, and a null one is still a value (the caller judges it).
+    const auto owner = contained_setup([] { return std::make_unique<int>(9); });
+    REQUIRE(owner.has_value());
+    REQUIRE(*owner != nullptr);
+    CHECK(**owner == 9);
+    const auto none = contained_setup([] { return std::unique_ptr<int>{}; });
+    REQUIRE(none.has_value());
+    CHECK(*none == nullptr);
+}
+
+TEST_CASE("contained_setup answers nullopt for std::bad_alloc and for any other exception",
+          "[bounded_os_call][agent]") {
+    CHECK_FALSE(contained_setup([]() -> int { throw std::bad_alloc(); }).has_value());
+    CHECK_FALSE(contained_setup([]() -> int { throw std::runtime_error("setup"); }).has_value());
+    CHECK_FALSE(contained_setup([]() -> int { throw 5; }).has_value());
+    static_assert(noexcept(contained_setup([]() -> int { throw 5; })));
 }

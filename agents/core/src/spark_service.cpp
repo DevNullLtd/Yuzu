@@ -41,6 +41,7 @@
  */
 
 #include "spark_mechanism.hpp"
+#include "spark_worker_pulse.hpp"
 
 #include <yuzu/agent/guard_systemd.hpp> // parse_active_state, systemd_error_name_is_absence,
                                         // systemd_state_is_transitional, normalize_unit_name,
@@ -98,6 +99,26 @@ constexpr std::uint64_t kAbsentRetryMs = 30000;
 constexpr std::uint64_t kHealthyReconcileMs = 60000;
 
 std::string err_str(int e) { return std::generic_category().message(e); }
+
+/// The bus daemon's answer when the destination (org.freedesktop.systemd1) has no owner (#8985).
+/// On a live connection that is the systemd1 owner going away (a daemon-reexec, a systemd that
+/// died), a BUS fault, never the absence of a unit. The shared systemd_error_name_is_absence
+/// still names it, so each caller carves it out (guard_systemd.cpp via
+/// systemd_unit_error_is_absence, guardian_state_reader.cpp, and here).
+bool is_destination_ownerless(const char* error_name) {
+    return error_name != nullptr &&
+           std::string_view{error_name} == "org.freedesktop.DBus.Error.ServiceUnknown";
+}
+
+/// Owns an `sd_bus_error` (#8985): the destructor frees it on every path, including an
+/// exception between the call and the end of the scope. Not copyable or movable.
+struct ScopedBusError {
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    ScopedBusError() = default;
+    ScopedBusError(const ScopedBusError&) = delete;
+    ScopedBusError& operator=(const ScopedBusError&) = delete;
+    ~ScopedBusError() { sd_bus_error_free(&err); }
+};
 
 std::uint64_t monotonic_us() {
     struct timespec ts{};
@@ -205,19 +226,19 @@ public:
         // itself is single-shot (spark_engine.hpp's own header doc), so no
         // production caller ever needs to re-arm the sink after a stop().
         sink_sealed_ = true;
-        // Governance UP-1(B) hazard (security-guardian Gate-8): this guard reads
-        // the SAME started_ this class's run()-catch blocks now flip to false on
-        // an uncaught worker-thread exception. ISparkMechanism::start() is
-        // documented "called exactly once by SparkEngine::start()" and has
-        // exactly one production call site — E6-capped, not reachable today —
-        // but a hypothetical second start() after a thread death would fall
-        // through here instead of early-returning: it would open a fresh
-        // sd_bus/eventfd over the still-live bus_/wake_fd_ (leaking them) and
-        // then move-assign thread_ over a still-joinable std::thread, which
-        // calls std::terminate(). Do not add a second production call to
-        // SparkEngine::start() without also hardening this guard to match
-        // stop()'s resource-conjunction shape.
-        if (started_)
+        // Governance UP-1(B) hazard (security-guardian Gate-8), closed by #8985: started_ is
+        // also what this class's worker-death exits flip to false, so `started_` alone would let
+        // a second start() after a worker death fall through, open a fresh sd_bus/eventfd over
+        // the still-held bus_/wake_fd_ (leaking them) and move-assign thread_ over a
+        // still-joinable std::thread, which calls std::terminate(). The thread has THREE death
+        // exits that clear started_ this way: the two run() catch blocks and the poll() failure
+        // branch. The guard therefore has the same resource-conjunction shape as stop()'s, so a
+        // dead-but-unjoined mechanism is refused until stop() has joined it and released the
+        // resources. A boot-inert start() leaves started_ set, so it returns here too. The
+        // conjunction ORDER is load-bearing: started_ and joinable() are tested before bus_ so
+        // that bus_, which a live worker rewrites on every reopen, is never read while the
+        // thread is alive.
+        if (started_ || thread_.joinable() || bus_ || wake_fd_ >= 0)
             return; // idempotent
         emit_ = std::move(emit);
         fault_ = std::move(fault);
@@ -240,9 +261,18 @@ public:
             started_ = true;
             return;
         }
+        // start() makes no bus call: whether systemd is on the bus is decided by the worker, as
+        // its first act (run()), so a boot race or a systemd that registers late heals on the
+        // paced retry instead of leaving the mechanism boot-inert until an agent restart (#8985).
         bus_ = bus;
         wake_fd_ = efd;
         stop_.store(false, std::memory_order_release);
+        // No worker thread exists yet, so the liveness state is reset here, not by the worker
+        // (#8985; stop() resets it again after the join).
+        worker_dead_.store(false, std::memory_order_release);
+        backend_down_.store(false, std::memory_order_release);
+        pulse_.reset();
+        reopen_failure_logged_ = false;
         thread_ = std::thread([this] { run(); });
         started_ = true;
     }
@@ -274,7 +304,7 @@ public:
         if (!started_)
             return std::unexpected("service mechanism not started");
         if (inert_)
-            return std::unexpected("system bus unavailable — service sparks unsupported on this "
+            return std::unexpected("system bus unavailable; service sparks unsupported on this "
                                    "host");
         pending_.push_back(Cmd{Cmd::Add, key, normalize_unit_name(sp->service_name), incarnation});
         wake();
@@ -372,19 +402,49 @@ public:
         // is one-way for this instance's life, not a per-lifecycle latch.
         established_ = nullptr;
         inert_.store(false, std::memory_order_release);
+        // After the join (never before it: that would race the worker), like inert_ above.
+        worker_dead_.store(false, std::memory_order_release);
+        backend_down_.store(false, std::memory_order_release);
+        pulse_.reset();
         pending_.clear();
     }
 
     /// This mechanism tracks none of the File-mechanism counters (retiring/quarantine/
     /// slow-op are ReadDirectoryChangesW-specific — #1979/#1980/#1982); its own
     /// fault-tiering and retry counters are tracked separately (#1929/#1931). What it
-    /// MUST publish is `inert`, so the fleet can tell a service mechanism that bound
-    /// the system bus from one that never did (the container case). `inert_` here is
-    /// ENTIRELY boot-time (#4685) — Linux Service has no runtime-inert concept, unlike
-    /// File/Registry — so `.boot_inert` is the same atomic, not a separate flag.
+    /// MUST publish is `inert`, so the fleet can tell a service mechanism that is a
+    /// capability from one that is not. `inert_` is ENTIRELY boot-time, and that alone is
+    /// `.boot_inert`. It has one reason (#4685): the mechanism could not start, because the
+    /// system bus could not be opened (the container case) or the wake eventfd could not be
+    /// created. `.inert` is the union of that and the three runtime causes (#8985): the poll
+    /// thread died (`worker_dead_`), the system bus was lost or has no org.freedesktop.systemd1
+    /// owner and no reconnect has yet passed the owner probe (`backend_down_`), or the poll
+    /// thread has been inside one pass past the stall deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms
+    /// against `!boot_inert`, and a runtime cause must not read as a bind failure.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = inert_.load(std::memory_order_acquire);
-        return {.inert = boot, .boot_inert = boot};
+        const bool dead = worker_dead_.load(std::memory_order_acquire);
+        const bool down = backend_down_.load(std::memory_order_acquire);
+        const bool stalled = pulse_.stalled(
+            std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
+        return {.inert = boot || dead || down || stalled,
+                .boot_inert = boot,
+                .stalled = stalled,
+                .worker_dead = dead,
+                .backend_down = down};
+    }
+
+    // ── test seam (spark_mechanism.hpp's set_service_test_controls_for_test forwards here) ──
+    // Only the fields this mechanism honours (`stall_deadline`, `absent_retry`) are applied; the
+    // free function refuses a control that carries a Windows-only field before it gets here.
+    // Zero leaves a value unchanged.
+    void apply_test_controls(const ServiceMechanismTestControls& c) {
+        if (c.stall_deadline.count() > 0)
+            stall_deadline_ns_.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(c.stall_deadline).count(),
+                std::memory_order_relaxed);
+        if (c.absent_retry.count() > 0)
+            absent_retry_ms_.store(c.absent_retry.count(), std::memory_order_relaxed);
     }
 
 private:
@@ -394,6 +454,23 @@ private:
         std::string unit; // only meaningful for Add
         SparkIncarnation incarnation{kNoSparkIncarnation}; // only meaningful for Add
     };
+
+    /// The retry delay for an absent unit or a lost bus: kAbsentRetryMs unless a test control
+    /// lowered it (a relaxed read; the worker and the control setter are different threads).
+    [[nodiscard]] std::chrono::milliseconds absent_retry() const noexcept {
+        return std::chrono::milliseconds{absent_retry_ms_.load(std::memory_order_relaxed)};
+    }
+
+    /// The ONE place the bus is marked lost (#8985): worker-confined `bus_ok_` plus the atomic
+    /// `backend_down_` that stats() folds into `inert`. Every transport failure goes through
+    /// here, never a bare store to `bus_ok_`. The matching clear is in exactly one place, the
+    /// recovered site after the reopen's re-arm pass; the two `bus_ok_ = true` writes (run()
+    /// start, provisional reopen) deliberately do NOT clear it, because a reopened bus that
+    /// dies on its first use must not read healthy in between.
+    void mark_bus_lost() noexcept {
+        bus_ok_ = false;
+        backend_down_.store(true, std::memory_order_release);
+    }
 
     void wake() {
         if (wake_fd_ < 0)
@@ -405,57 +482,129 @@ private:
 
     // ── Poll-thread-confined helpers (called only from run()) ──────────────
 
+    enum class SystemdOwner { HasOwner, NoOwner, NoAnswer };
+
+    /// The one bus-level probe (#8985): a synchronous `org.freedesktop.DBus.NameHasOwner` call
+    /// for `org.freedesktop.systemd1`, sent to the bus daemon itself. It proves two things at
+    /// once: the connection carries a call round trip, and systemd is on the bus. `HasOwner`
+    /// means both; `NoOwner` means the bus answered and no one owns the name (a bus the
+    /// Service mechanism cannot serve, so it is not capable); `NoAnswer` means the call
+    /// failed or the reply was not a boolean, with `why` set to the bus-supplied error name or
+    /// the errno text. The worker runs it on a connection before the connection is used: as the
+    /// first act of run(), and on every freshly reopened connection, so a dead or systemd-less
+    /// connection is never accepted as healthy. start() makes no bus call. A negative answer is
+    /// a bus fault (`backend_down_`, retried every absent_retry()), never boot-inert, so a boot
+    /// race or a systemd that registers late heals on the next retry. Like every other sd-bus
+    /// call on the worker it is synchronous, made inside the pulse interval, with no lock held.
+    /// Its bound is the sd-bus call timeout only once the connection has authenticated: a daemon
+    /// that accepts the connection but never authenticates can hold this call for the sd-bus
+    /// connect/auth timeout (measured 90 s, returning ENOTCONN), and stop()'s join waits that
+    /// long. The pre-existing subscribe() after a swap blocks the same way. 90 s is below the
+    /// 180 s stall deadline. The reply and the error are owned by RAII objects, and the error
+    /// name is copied before they are released. Only the bus-supplied error NAME is ever
+    /// reported, never its message.
+    static SystemdOwner probe_systemd1_owner(sd_bus* nb, std::string& why) {
+        ScopedBusError err;
+        std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+            nullptr, &sd_bus_message_unref};
+        sd_bus_message* raw_reply = nullptr;
+        const int r = sd_bus_call_method(nb, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                         "org.freedesktop.DBus", "NameHasOwner", &err.err,
+                                         &raw_reply, "s", kDest);
+        reply.reset(raw_reply);
+        int has_owner = 0;
+        if (r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0)
+            return has_owner != 0 ? SystemdOwner::HasOwner : SystemdOwner::NoOwner;
+        const bool named = err.err.name != nullptr;
+        why = named ? std::string{err.err.name} : err_str(r < 0 ? -r : EPROTO);
+        return SystemdOwner::NoAnswer;
+    }
+
+    /// The reason a negative probe answer reads as, for the log (#8985). `detail` is the
+    /// probe's `why`, used for NoAnswer only.
+    static std::string owner_failure_reason(SystemdOwner owner, const std::string& detail) {
+        if (owner == SystemdOwner::NoOwner)
+            return "no org.freedesktop.systemd1 owner on the system bus";
+        return "the system bus did not answer the owner check: " + detail;
+    }
+
+    /// One info line per outage (#8985): after the single `bus lost (` warning an operator
+    /// would otherwise see nothing until the bus returns, and a bus that never had systemd on it
+    /// would never be explained. Later failures of the same outage log at debug only. Cleared
+    /// at the one site that clears `backend_down_`. Worker-confined.
+    void log_outage_once(const std::string& why) {
+        if (reopen_failure_logged_)
+            return;
+        reopen_failure_logged_ = true;
+        spdlog::info("spark_service: system bus reopen failed ({}); retrying every {} s", why,
+                     std::chrono::duration_cast<std::chrono::seconds>(absent_retry()).count());
+    }
+
+    /// A failed reopen advances every unit's backstop (worker-confined, no lock): the poll
+    /// timeout is the soonest per-unit backstop, so a stale one that is already past would
+    /// make poll() return at once and retry the reopen in a tight loop instead of every
+    /// absent_retry() (#8985, UP-1).
+    void pace_reopen_retry() {
+        const auto next = std::chrono::steady_clock::now() + absent_retry();
+        for (auto& [name, uwp] : units_)
+            uwp->next_backstop = next;
+    }
+
+
     ResolveResult resolve_path(sd_bus* bus, UnitWatch& uw) {
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        sd_bus_message* reply = nullptr;
+        ScopedBusError err;
+        std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+            nullptr, &sd_bus_message_unref};
+        sd_bus_message* raw_reply = nullptr;
         ResolveResult res = ResolveResult::BusError; // fail-safe default (cpp-safety Gate-8)
-        int r = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "LoadUnit", &err, &reply, "s",
-                                   uw.unit.c_str());
+        int r = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "LoadUnit", &err.err,
+                                   &raw_reply, "s", uw.unit.c_str());
+        reply.reset(raw_reply);
         if (r >= 0 && reply) {
             const char* p = nullptr;
-            if (sd_bus_message_read(reply, "o", &p) >= 0 && p && *p) {
+            if (sd_bus_message_read(reply.get(), "o", &p) >= 0 && p && *p) {
                 uw.path = p;
                 res = ResolveResult::Resolved;
             } else {
                 res = ResolveResult::NotFound;
             }
-        } else if (systemd_error_name_is_absence(err.name ? err.name : "")) {
-            res = ResolveResult::NotFound;
+        } else if (!is_destination_ownerless(err.err.name) &&
+                   systemd_error_name_is_absence(err.err.name ? err.err.name : "")) {
+            res = ResolveResult::NotFound; // unit-level absence on a bus that HAS an owner
         } else {
             spdlog::warn("spark_service: LoadUnit '{}' transient error (name='{}', {}) — "
                          "reopening, no false Stopped",
-                         ::yuzu::log_key_token(uw.unit), err.name ? err.name : "(none)",
-                         err.message ? err.message : err_str(r < 0 ? -r : 0));
+                         ::yuzu::log_key_token(uw.unit), err.err.name ? err.err.name : "(none)",
+                         err.err.message ? err.err.message : err_str(r < 0 ? -r : 0));
             res = ResolveResult::BusError;
         }
-        if (reply)
-            sd_bus_message_unref(reply);
-        sd_bus_error_free(&err);
         return res;
     }
 
-    // nullopt only on a bare TRANSPORT failure (bus gone) — never on a genuine
-    // Absent, which is a real terminal state (mirrors guard_systemd.cpp).
+    // nullopt only on a TRANSPORT failure (bus gone, or the systemd1 destination has no owner:
+    // ServiceUnknown, #8985) — never on a genuine Absent, which is a real terminal state
+    // (mirrors guard_systemd.cpp: both read a ServiceUnknown from systemd1 as a transport
+    // fault, #8985).
     std::optional<SystemdState> read_state(sd_bus* bus, UnitWatch& uw) {
         if (uw.path.empty())
             return SystemdState::Absent;
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        char* s = nullptr;
+        ScopedBusError err;
+        std::unique_ptr<char, decltype(&free)> s{nullptr, &free};
+        char* raw_s = nullptr;
         std::optional<SystemdState> st;
         int r = sd_bus_get_property_string(bus, kDest, uw.path.c_str(), kUnitIface, "ActiveState",
-                                           &err, &s);
+                                           &err.err, &raw_s);
+        s.reset(raw_s);
         if (r >= 0 && s) {
-            st = parse_active_state(s);
-        } else if (systemd_error_name_is_absence(err.name ? err.name : "")) {
+            st = parse_active_state(s.get());
+        } else if (!is_destination_ownerless(err.err.name) &&
+                   systemd_error_name_is_absence(err.err.name ? err.err.name : "")) {
             st = SystemdState::Absent;
         } else {
             spdlog::warn("spark_service: ActiveState read transient error for '{}' (name='{}') — "
                          "reopening, no false drift",
-                         ::yuzu::log_key_token(uw.unit), err.name ? err.name : "(none)");
+                         ::yuzu::log_key_token(uw.unit), err.err.name ? err.err.name : "(none)");
         }
-        if (s)
-            free(s);
-        sd_bus_error_free(&err);
         return st;
     }
 
@@ -499,18 +648,16 @@ private:
         stage_coverage(uw, SparkCoverage::None, established);
         switch (resolve_path(bus, uw)) {
         case ResolveResult::BusError:
-            bus_ok_ = false;
+            mark_bus_lost();
             fault_all(true, "system bus lost", faults);
             drop_coverage_all(established);
-            uw.next_backstop = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(kAbsentRetryMs);
+            uw.next_backstop = std::chrono::steady_clock::now() + absent_retry();
             return;
         case ResolveResult::NotFound:
             uw.path.clear();
             set_terminal(uw, ServiceRunState::Stopped, emits);
             stage_coverage(uw, SparkCoverage::Poll, established);
-            uw.next_backstop = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(kAbsentRetryMs);
+            uw.next_backstop = std::chrono::steady_clock::now() + absent_retry();
             return;
         case ResolveResult::Resolved:
             break;
@@ -525,12 +672,11 @@ private:
                 set_terminal_from_systemd(uw, *st, emits);
                 stage_coverage(uw, SparkCoverage::Poll, established);
             } else {
-                bus_ok_ = false;
+                mark_bus_lost();
                 fault_all(true, "system bus lost", faults);
                 drop_coverage_all(established);
             }
-            uw.next_backstop = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(kAbsentRetryMs);
+            uw.next_backstop = std::chrono::steady_clock::now() + absent_retry();
             return;
         }
         uw.slot.reset(slot);
@@ -543,7 +689,7 @@ private:
             stage_coverage(uw, subscribed_ ? SparkCoverage::Notification : SparkCoverage::Poll,
                           established);
         } else {
-            bus_ok_ = false;
+            mark_bus_lost();
             fault_all(true, "system bus lost", faults);
             drop_coverage_all(established);
         }
@@ -611,9 +757,9 @@ private:
 
     // MF3: invalidate every currently-tracked key's coverage to None, by
     // reference (no SparkEstablishedFn copy, no allocation) — called as the
-    // FIRST statement of each of run()'s exception catch blocks, before any
-    // log call, so a worker-thread exception leaves no stale positive coverage
-    // for the engine to keep trusting. Hard constraint: zero spdlog calls
+    // first statement after the single worker_dead_ store of each of run()'s
+    // exception catch blocks, before any log call, so a worker-thread exception
+    // leaves no stale positive coverage for the engine to keep trusting. Hard constraint: zero spdlog calls
     // inside the per-key loop (#2270 is exactly logging breaking a guarantee
     // like this one). noexcept: every fallible call inside is caught, and
     // std::terminate is the honest outcome if that invariant is ever wrong.
@@ -631,6 +777,12 @@ private:
     }
 
     void run() try {
+        // The pulse interval opens here, as the FIRST statement of the try body (#8985), so the
+        // entry stamp exists by construction and every exit closes it: the loop end, each
+        // `break`, and an exception (the Scope is destroyed during unwinding, BEFORE a catch
+        // handler below runs). A dead worker therefore never reads stalled. The loop closes the
+        // interval around its one deliberate wait, poll().
+        const SparkWorkerPulse::Scope pulse_scope(pulse_);
         auto* bus = static_cast<sd_bus*>(bus_);
         bus_ok_ = true;
         std::vector<PendingEmit> emits;
@@ -645,20 +797,35 @@ private:
         // nothing for real Notification coverage if the daemon was never told
         // to emit unit signals to this connection in the first place.
         auto subscribe = [&] {
-            sd_bus_error err = SD_BUS_ERROR_NULL;
-            sd_bus_message* reply = nullptr;
-            subscribed_ =
-                sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "Subscribe", &err, &reply, "") >=
-                0;
+            ScopedBusError err;
+            std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+                nullptr, &sd_bus_message_unref};
+            sd_bus_message* raw_reply = nullptr;
+            subscribed_ = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "Subscribe",
+                                             &err.err, &raw_reply, "") >= 0;
+            reply.reset(raw_reply);
             if (!subscribed_)
                 spdlog::warn("spark_service: Subscribe failed ({}) — falling back to bounded "
                              "reconcile only",
-                             err.message ? err.message : "(none)");
-            if (reply)
-                sd_bus_message_unref(reply);
-            sd_bus_error_free(&err);
+                             err.err.message ? err.err.message : "(none)");
         };
-        subscribe();
+        // The worker's first act (#8985): is systemd on this bus? start() made no call. A
+        // negative answer (no owner yet at agent boot, a daemon-reexec, a transient error) is a
+        // bus fault, not boot-inert: `bus_ok_` was set above, then mark_bus_lost() takes it back
+        // and publishes `backend_down_`, so stats().inert is true, boot_inert stays false, a
+        // watch() that arrives now is faulted from the moment it arms, and the paced reopen
+        // loop below opens a new connection and probes again until systemd answers. The
+        // watches queued before this probe resolves stay in pending_, which the loop drains.
+        {
+            std::string detail;
+            const SystemdOwner owner = probe_systemd1_owner(bus, detail);
+            if (owner != SystemdOwner::HasOwner) {
+                mark_bus_lost();
+                log_outage_once(owner_failure_reason(owner, detail));
+            }
+        }
+        if (bus_ok_)
+            subscribe(); // a negative probe skips it: subscribe() runs again after the reopen
 
         while (!stop_.load(std::memory_order_acquire)) {
             // 1) Drain queued bus messages while healthy (dispatches matches ->
@@ -669,7 +836,7 @@ private:
                     int r = sd_bus_process(bus, nullptr);
                     if (r < 0) {
                         spdlog::warn("spark_service: bus lost ({}) — reconnecting", err_str(-r));
-                        bus_ok_ = false;
+                        mark_bus_lost();
                         fault_all(true, "system bus lost", faults);
                         drop_coverage_all(established);
                         break;
@@ -690,7 +857,7 @@ private:
                     if (auto st = read_state(bus, *uwp)) {
                         set_terminal_from_systemd(*uwp, *st, emits);
                     } else {
-                        bus_ok_ = false;
+                        mark_bus_lost();
                         fault_all(true, "system bus lost", faults);
                         drop_coverage_all(established);
                         break;
@@ -758,8 +925,7 @@ private:
                             // recovers (governance Gate-3 cpp-expert finding).
                             uw->faulted = true;
                             uw->coverage = SparkCoverage::None;
-                            uw->next_backstop = std::chrono::steady_clock::now() +
-                                                std::chrono::milliseconds(kAbsentRetryMs);
+                            uw->next_backstop = std::chrono::steady_clock::now() + absent_retry();
                             faults.push_back({cmd.key, true, "system bus lost"});
                             established.push_back(
                                 {cmd.key, inc_slot, std::chrono::steady_clock::now(),
@@ -831,7 +997,7 @@ private:
             if (timeout_ms < 0)
                 timeout_ms = 0;
             if (!bus_ok_)
-                timeout_ms = std::min<long long>(timeout_ms, static_cast<long long>(kAbsentRetryMs));
+                timeout_ms = std::min<long long>(timeout_ms, absent_retry().count());
             if (bus_ok_) {
                 std::uint64_t bus_to_us = UINT64_MAX;
                 if (sd_bus_get_timeout(bus, &bus_to_us) >= 0 && bus_to_us != UINT64_MAX) {
@@ -859,9 +1025,36 @@ private:
                 wake_idx = 0;
                 nfds = 1;
             }
+            // No mechanism lock is held here. If the interval that is ending ran past the stall
+            // deadline, the mechanism read inert from the deadline until now: say so once, off
+            // every lock, BEFORE closing the interval (if the logger itself wedged, the worker
+            // then still reads stalled, which is true). A stuck worker cannot log its own
+            // onset. try/catch: an escaping logger exception would reach run()'s catch and
+            // kill the worker.
+            {
+                const auto ran = pulse_.active_for();
+                const auto deadline =
+                    std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)};
+                if (ran > deadline) {
+                    try {
+                        spdlog::warn(
+                            "spark_service: poll thread ran one pass for {} ms (stall deadline "
+                            "{} ms): the service mechanism read inert from the deadline until "
+                            "the pass ended",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
+                                .count());
+                    } catch (...) {
+                    }
+                }
+            }
+            pulse_.end();
             int pr = ::poll(fds, nfds, static_cast<int>(timeout_ms));
+            // errno first, before any clock call can clobber it.
+            const int poll_errno = errno;
+            pulse_.begin();
             if (pr < 0) {
-                if (errno == EINTR)
+                if (poll_errno == EINTR)
                     continue;
                 // Unrecoverable — the mechanism thread is about to exit and
                 // every currently-armed key will silently stop updating
@@ -869,10 +1062,15 @@ private:
                 // indistinguishable from "healthy and quiet" in the engine's
                 // stats (governance Gate-6 sre finding — a more severe
                 // version of the re-arm fault-swallowing bug fixed earlier
-                // this round).
+                // this round). The death is published through worker_dead_
+                // (which folds into stats().inert, never boot_inert), and
+                // admission closes below: started_ is cleared in the same
+                // mu_ section that drains pending_, so a watch() can never
+                // land in a queue nothing will ever read again (#8985).
+                worker_dead_.store(true, std::memory_order_release);
                 spdlog::error("spark_service: poll failed ({}) — mechanism thread exiting, "
                              "every armed key is now silently dead",
-                             err_str(errno));
+                             err_str(poll_errno));
                 fault_all(true, "mechanism thread terminating", faults);
                 drop_coverage_all(established);
                 // fault_all only covers already-armed units — a watch() that
@@ -888,6 +1086,10 @@ private:
                         if (cmd.op == Cmd::Add)
                             faults.push_back({cmd.key, true, "mechanism thread terminating"});
                     pending_.clear();
+                    // Close admission (#8985): watch() is gated on started_. stop() still
+                    // joins this thread, because its early-return guard also requires
+                    // !thread_.joinable().
+                    started_ = false;
                 }
                 dispatch(emits, faults, established);
                 break;
@@ -910,11 +1112,40 @@ private:
             //    whose reconcile deadline passed.
             if (!bus_ok_) {
                 sd_bus* nb = nullptr;
-                if (sd_bus_open_system(&nb) >= 0 && nb) {
+                const int open_rc = sd_bus_open_system(&nb);
+                const bool opened = open_rc >= 0 && nb;
+                // The reason reported once per outage if this attempt fails: an errno text or
+                // the bus-supplied error name, never a raw bus message.
+                std::string why = opened ? std::string{}
+                                         : (open_rc < 0 ? err_str(-open_rc)
+                                                        : std::string("no bus"));
+                // The candidate connection is owned here until the swap below releases it into
+                // `bus`/`bus_` (#8985), so a failed open, a failed probe and an exception all
+                // drop it without a manual unref.
+                std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> cand{nb, &sd_bus_unref};
+                // A connection that opened but does not answer the bus-level owner probe, or
+                // answers that nothing owns org.freedesktop.systemd1, is treated exactly like a
+                // failed open (#8985): the probe runs BEFORE the swap, so a dead or systemd-less
+                // connection never replaces the old one nor reads as a recovery.
+                bool reopened = false;
+                if (opened) {
+                    std::string detail;
+                    const SystemdOwner owner = probe_systemd1_owner(cand.get(), detail);
+                    switch (owner) {
+                    case SystemdOwner::HasOwner:
+                        reopened = true;
+                        break;
+                    case SystemdOwner::NoOwner:
+                    case SystemdOwner::NoAnswer:
+                        why = owner_failure_reason(owner, detail);
+                        break;
+                    }
+                }
+                if (reopened) {
                     // Slot-before-bus: drop every unit's match (each holds a
                     // ref on the OLD connection) before releasing our own
                     // reference to it — mirrors guard_systemd.cpp's
-                    // reopen_bus ordering. Without this, `bus = nb` below
+                    // reopen_bus ordering. Without this, the swap below
                     // loses the only pointer that could ever unref the old
                     // connection, permanently leaking it + its fd on every
                     // reconnect (governance Gate-2 security-guardian finding)
@@ -927,18 +1158,22 @@ private:
                         sd_bus_flush(bus);
                         sd_bus_unref(bus);
                     }
-                    bus = nb;
-                    bus_ = nb;
+                    bus = cand.release();
+                    bus_ = bus;
                     subscribe();
                     bus_ok_ = true;
                     // Don't declare "recovered" until the re-arm pass below
-                    // actually confirms the connection is still usable — a
+                    // has actually been survived by the connection: a
                     // bus that reopens but is dead-on-first-use would
                     // otherwise flap recovered→faulted within the same
                     // dispatch batch (governance Gate-6 sre finding).
                     for (auto& [name, uwp] : units_) {
                         arm_unit(bus, *uwp, emits, faults, established);
-                        if (!bus_ok_)
+                        if (!bus_ok_) {
+                            // Units this pass never reached would keep a stale next_backstop
+                            // and the next poll() would return at once: pace every unit like a
+                            // failed reopen (#8985, UP-1 residual).
+                            pace_reopen_retry();
                             break; // the connection died again mid-pass — fault_all(true)
                                    // inside arm_unit already covers every unit including
                                    // the ones not yet reached; re-trying them against the
@@ -948,15 +1183,32 @@ private:
                                    // fault_all call) despite emitting healthy data — no
                                    // per-unit success clears a fault, only the NEXT reopen's
                                    // recovered edge does (governance Gate-3 cpp-expert finding)
+                        }
                     }
-                    if (bus_ok_)
-                        fault_all(false, "recovered", faults); // only now confirmed still up
+                    if (bus_ok_) {
+                        // What this proves (#8985), and no more: the reopen connected, the bus
+                        // answered the bus-level owner probe (the same one run() makes as its
+                        // first act) with an owner for org.freedesktop.systemd1, and no re-arm in
+                        // this pass reported a transport failure. A bus with no systemd1 owner
+                        // never gets here: it is refused at the probe, like a failed open. This
+                        // is the only place `backend_down_` clears and the only place the
+                        // reconnect is logged; clearing it at the provisional `bus_ok_ = true`
+                        // above would read healthy while the re-arm pass can still find the new
+                        // connection dead.
+                        backend_down_.store(false, std::memory_order_release);
+                        reopen_failure_logged_ = false;
+                        fault_all(false, "recovered", faults); // only now seen to survive the re-arm pass
+                        spdlog::info("spark_service: system bus reconnected");
+                    }
                     dispatch(emits, faults, established);
-                    spdlog::info("spark_service: system bus reconnected");
                 } else {
-                    if (nb)
-                        sd_bus_unref(nb);
-                    // stays down; retried again after kAbsentRetryMs
+                    log_outage_once(why); // the first failure of an outage, info; later debug
+                    spdlog::debug("spark_service: system bus reopen attempt failed ({}); staying "
+                                  "down",
+                                  why);
+                    // stays down; retried again after absent_retry() (kAbsentRetryMs unless
+                    // lowered by a test), not on every loop pass
+                    pace_reopen_retry();
                 }
             } else {
                 const auto now2 = std::chrono::steady_clock::now();
@@ -971,22 +1223,26 @@ private:
             }
         }
     } catch (const std::exception& e) {
-        // MF3, first statement of the catch block: invalidate every currently-
-        // tracked key's coverage to None BEFORE anything else, so an exception
-        // mid-loop can never leave a stale positive coverage the engine keeps
-        // trusting after this thread is gone.
+        // The worker is dead: publish it FIRST (#8985), one atomic store that is not coverage
+        // state. It folds into stats().inert, never into boot_inert, and clears only when
+        // stop() resets it after the join.
+        worker_dead_.store(true, std::memory_order_release);
+        // MF3, first after that single store: invalidate every currently-tracked key's
+        // coverage to None BEFORE anything else, so an exception mid-loop can never leave a
+        // stale positive coverage the engine keeps trusting after this thread is gone.
         invalidate_established_noexcept();
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // Without this, watch_incarnation() (gated only on started_/inert_, neither
         // of which this catch block otherwise touches) would keep silently queuing
         // Cmd::Add into a pending_ deque nobody will ever drain again, returning
         // SUCCESS to the engine forever — a zombie mechanism indistinguishable
-        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: the
-        // heartbeat's stats() publishes inert_ fleet-wide ("no system bus" is the
-        // documented common-case meaning) — flipping it here would misreport a
+        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: inert_ is
+        // the BOOT-time bind failure and is what boot_inert publishes ("no system bus" is
+        // the documented common-case meaning) — flipping it here would misreport a
         // worker-thread-death fault as a boot-time bus-unavailable condition, a
-        // DIFFERENT false diagnostic. started_ is unpublished and mu_-guarded like
-        // every other write to it in this class.
+        // DIFFERENT false diagnostic. The death is published through worker_dead_ above
+        // instead. started_ is unpublished and every write to it holds mu_ (start() and
+        // stop() also hold teardown_mu_).
         {
             std::lock_guard lk(mu_);
             started_ = false;
@@ -997,18 +1253,20 @@ private:
         } catch (...) {
         }
     } catch (...) {
+        // See the std::exception handler above: worker_dead_ first, then MF3.
+        worker_dead_.store(true, std::memory_order_release);
         invalidate_established_noexcept();
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // Without this, watch_incarnation() (gated only on started_/inert_, neither
         // of which this catch block otherwise touches) would keep silently queuing
         // Cmd::Add into a pending_ deque nobody will ever drain again, returning
         // SUCCESS to the engine forever — a zombie mechanism indistinguishable
-        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: the
-        // heartbeat's stats() publishes inert_ fleet-wide ("no system bus" is the
-        // documented common-case meaning) — flipping it here would misreport a
-        // worker-thread-death fault as a boot-time bus-unavailable condition, a
-        // DIFFERENT false diagnostic. started_ is unpublished and mu_-guarded like
-        // every other write to it in this class.
+        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: inert_ is
+        // the BOOT-time bind failure and is what boot_inert publishes — flipping it here
+        // would misreport a worker-thread-death fault as a boot-time bus-unavailable
+        // condition, a DIFFERENT false diagnostic. The death is published through
+        // worker_dead_ above instead. started_ is unpublished and every write to it holds
+        // mu_ (start() and stop() also hold teardown_mu_).
         {
             std::lock_guard lk(mu_);
             started_ = false;
@@ -1040,13 +1298,30 @@ private:
     bool sink_sealed_{false};
     std::deque<Cmd> pending_;
     bool started_{false};
-    /// The system bus never opened at start() — permanent for this instance. THE
-    /// COMMON CASE IS A CONTAINER: Dockerfile.agent ships libsystemd0, but a container
-    /// has no system bus, so every containerized Linux agent lands here. Atomic so
-    /// stats() (const, heartbeat thread) can publish it without mu_ — otherwise the
-    /// mechanism stays REGISTERED and the fleet reads a service capability that can
-    /// never watch anything (governance Gate-3 cross-platform / Gate-6 sre).
+    /// The mechanism could not start: the system bus never opened at start(), or its eventfd
+    /// could not be created: permanent for this instance, and the ONLY reason (#8985). A bus
+    /// that opened but has no org.freedesktop.systemd1 owner is NOT this flag: the worker finds
+    /// that out and retries, so it is `backend_down_`. THE COMMON CASE IS A CONTAINER:
+    /// Dockerfile.agent ships libsystemd0, but a container has no system bus, so every
+    /// containerized Linux agent lands here. Atomic so stats() (const, heartbeat thread) can
+    /// publish it without mu_; otherwise the mechanism stays REGISTERED and the fleet reads a
+    /// service capability that can never watch anything (governance Gate-3 cross-platform /
+    /// Gate-6 sre).
     std::atomic<bool> inert_{false};
+    /// The poll thread terminated on an error and will not run again (#8985). Reset in start()
+    /// before the thread exists and in stop() after the join.
+    std::atomic<bool> worker_dead_{false};
+    /// The system bus was lost and no reconnect has yet passed the probe and a re-arm pass
+    /// without a transport failure (#8985). Same reset points.
+    std::atomic<bool> backend_down_{false};
+    /// "Inside a pass" for the poll thread (spark_worker_pulse.hpp).
+    SparkWorkerPulse pulse_;
+    /// Stall deadline in nanoseconds; a test control may lower it (zero leaves it unchanged).
+    std::atomic<std::int64_t> stall_deadline_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kSparkWorkerStallDeadline).count()};
+    /// How long an absent unit or a lost bus waits before the next retry, in milliseconds;
+    /// a test control may lower it (zero leaves it unchanged).
+    std::atomic<std::int64_t> absent_retry_ms_{static_cast<std::int64_t>(kAbsentRetryMs)};
     std::atomic<bool> stop_{false};
     std::thread thread_;
     void* bus_{nullptr};               ///< sd_bus* (void* keeps sd-bus.h out of the mechanism's shape)
@@ -1055,6 +1330,10 @@ private:
     // Poll-thread-confined (no lock): touched only from run(), and from stop()
     // after the thread has joined.
     bool bus_ok_{true};
+    /// True once the current bus outage has logged its one "reopen failed" info line (#8985):
+    /// the failed reopens that follow log at debug only. Reset by start() before the thread
+    /// exists and at the one site that clears `backend_down_`, so each outage logs once.
+    bool reopen_failure_logged_{false};
     /// Whether the mechanism-wide Subscribe() call currently holds (H7, rung 9c
     /// PR-6 item 1) — set by the `subscribe` lambda in run(), on every call
     /// (initial connect AND every reopen). A per-unit PropertiesChanged match
@@ -1088,8 +1367,18 @@ make_service_mechanism(std::shared_ptr<std::atomic<std::size_t>> /*f3_counter*/)
     return std::make_unique<LinuxServiceMechanism>();
 }
 
-bool set_service_test_controls_for_test(ISparkMechanism&, ServiceMechanismTestControls) {
-    return false; // nothing to control on Linux — no probe lane exists here
+bool set_service_test_controls_for_test(ISparkMechanism& mech, ServiceMechanismTestControls controls) {
+    auto* real = dynamic_cast<LinuxServiceMechanism*>(&mech);
+    if (!real)
+        return false;
+    // The Windows-only fields have nothing to control here (no probe lane exists on Linux):
+    // refuse the whole control rather than silently ignore one, so a caller that forgets to
+    // check gets a visible false.
+    if (controls.probe_hook || controls.probe_lane_cap != 0 || controls.health_grace.count() != 0 ||
+        controls.admission_backoff_seed.count() != 0 || controls.fail_next_wait)
+        return false;
+    real->apply_test_controls(controls);
+    return true;
 }
 
 std::optional<ServiceMechanismDebugCounters> service_debug_counters_for_test(const ISparkMechanism&) {
@@ -1511,6 +1800,10 @@ public:
         scm_ok_ = true;
         started_inert_.store(false, std::memory_order_release);
         stop_.store(false, std::memory_order_release);
+        // No worker thread exists yet, so the liveness state is reset here, not by the worker
+        // (#8985; stop() resets it again after the join).
+        worker_dead_.store(false, std::memory_order_release);
+        pulse_.reset();
         thread_ = std::thread([this] { run(); });
         started_ = true;
     }
@@ -1597,17 +1890,33 @@ public:
         established_ = nullptr;
         scm_ok_ = false;
         started_inert_.store(false, std::memory_order_release);
+        // After the join (never before it: that would race the worker), like started_inert_.
+        worker_dead_.store(false, std::memory_order_release);
+        // An armed one-shot wait failure must not outlive the lifecycle it was armed for.
+        fail_next_wait_.store(false, std::memory_order_release);
+        pulse_.reset();
         pending_.clear();
     }
 
     /// See the Linux twin: this mechanism tracks none of the File-mechanism counters,
-    /// but it MUST publish `inert` so an SCM-denied service mechanism is distinguishable
-    /// from a healthy idle one. `started_inert_` here is ENTIRELY boot-time (#4685) —
-    /// Windows Service has no runtime-inert concept either — so `.boot_inert` is the
-    /// same atomic, not a separate flag.
+    /// but it MUST publish `inert` so a service mechanism that is not a capability is
+    /// distinguishable from a healthy idle one. `started_inert_` is ENTIRELY boot-time
+    /// (#4685: the SCM or the wake event could not be acquired), and that alone is
+    /// `.boot_inert`. `.inert` is the union of that and the runtime causes (#8985): the
+    /// SCM thread died (`worker_dead_`: an exception, or a failed wait), or the stall pulse
+    /// (`pulse_`) reads a pass longer than the stall deadline. A runtime cause NEVER sets
+    /// `.boot_inert`: Guardian arms against `!boot_inert`, and a runtime cause must not read
+    /// as a bind failure. This mechanism has no bus concept: `backend_down` stays false.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = started_inert_.load(std::memory_order_acquire);
-        return {.inert = boot, .boot_inert = boot};
+        const bool dead = worker_dead_.load(std::memory_order_acquire);
+        const bool stalled = pulse_.stalled(
+            std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
+        return {.inert = boot || dead || stalled,
+                .boot_inert = boot,
+                .stalled = stalled,
+                .worker_dead = dead,
+                .backend_down = false};
     }
 
 private:
@@ -2018,6 +2327,14 @@ private:
     }
 
     void run() try {
+        // The pulse interval opens here, as the FIRST statement of the try body (#8985), so the
+        // entry stamp exists by construction and every exit closes it: the loop end, each
+        // `break`, and an exception (the Scope is destroyed during unwinding, BEFORE a catch
+        // handler below runs). A dead worker therefore never reads stalled. The loop closes the
+        // interval around its one deliberate wait, WaitForSingleObjectEx. APCs delivered inside
+        // that alertable wait run while the interval is closed, so they read as parked (an
+        // accepted limit): the claim is "work on this thread outside the wait", not "callbacks".
+        const SparkWorkerPulse::Scope pulse_scope(pulse_);
         std::vector<PendingEmit> emits;
         std::vector<PendingFault> faults;
         std::vector<PendingEstablished> established;
@@ -2071,7 +2388,38 @@ private:
                 timeout = static_cast<DWORD>(std::clamp<long long>(ms, 0, 0xFFFFFFFEll));
             }
 
-            const DWORD r = WaitForSingleObjectEx(wake_.get(), timeout, /*alertable=*/TRUE);
+            // No mechanism lock is held here. If the interval that is ending ran past the stall
+            // deadline, the mechanism read inert from the deadline until now: say so once, off
+            // every lock, BEFORE closing the interval (if the logger itself wedged, the worker
+            // then still reads stalled, which is true). A stuck worker cannot log its own
+            // onset. try/catch: an escaping logger exception would reach run()'s catch and
+            // kill the worker.
+            {
+                const auto ran = pulse_.active_for();
+                const auto deadline =
+                    std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)};
+                if (ran > deadline) {
+                    try {
+                        spdlog::warn(
+                            "spark_service: SCM thread ran one pass for {} ms (stall deadline "
+                            "{} ms): the service mechanism read inert from the deadline until "
+                            "the pass ended",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
+                                .count());
+                    } catch (...) {
+                    }
+                }
+            }
+            pulse_.end();
+            DWORD r = WaitForSingleObjectEx(wake_.get(), timeout, /*alertable=*/TRUE);
+            // The last error first, before any clock call can clobber it.
+            const DWORD wait_err = GetLastError();
+            pulse_.begin();
+            // One-shot test seam (#8985): consumed right after the real wait returns, so a test
+            // reaches the WAIT_FAILED branch below without breaking the real wake handle.
+            if (fail_next_wait_.exchange(false, std::memory_order_acq_rel))
+                r = WAIT_FAILED;
             if (stop_.load(std::memory_order_acquire))
                 break;
 
@@ -2080,9 +2428,18 @@ private:
                 // to exit and every currently-armed key will silently stop
                 // updating forever; report it (governance Gate-6 sre
                 // finding — this path previously had no log line at all).
+                // The death is published FIRST (#8985), as in the catch blocks below:
+                // worker_dead_ folds into stats().inert (never boot_inert), and scm_ok_
+                // closes watch() admission ("SCM unavailable"), so a later arm() cannot queue
+                // into a thread that will never drain it again. Both are atomics, stored
+                // before mu_ is taken for the pending_ drain below. started_ is NOT cleared:
+                // stop() returns on !started_ before the join, and a joinable std::thread
+                // destroyed unjoined calls std::terminate.
+                worker_dead_.store(true, std::memory_order_release);
+                scm_ok_.store(false, std::memory_order_release);
                 spdlog::error("spark_service: WaitForSingleObjectEx failed (err={}) — mechanism "
                              "thread exiting, every armed key is now silently dead",
-                             GetLastError());
+                             wait_err);
                 for (auto& [name, wp] : svcs_) {
                     if (wp->faulted)
                         continue;
@@ -2430,23 +2787,29 @@ private:
         for (auto& [name, wp] : svcs_)
             teardown_watch(*wp);
     } catch (const std::exception& e) {
-        // MF3, first statement of the catch block: invalidate every
-        // currently-tracked key's coverage to None BEFORE anything else, so
-        // an exception mid-loop can never leave a stale positive coverage the
-        // engine keeps trusting after this thread is gone — THEN the existing
-        // teardown, THEN the existing log (now wrapped).
-        invalidate_established_noexcept();
+        // The worker is dead: publish it FIRST (#8985), one atomic store that is not coverage
+        // state. It folds into stats().inert, never into boot_inert, and clears only when
+        // stop() resets it after the join.
+        worker_dead_.store(true, std::memory_order_release);
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // scm_ok_, NOT started_: WindowsServiceMechanism::stop() early-returns on a
         // bare `if (!started_) return` (unlike Linux's resource-conjunction guard)
         // — flipping started_ here would make a later stop() skip thread_.join()
         // entirely, and the eventual ~thread() on a still-joinable thread calls
-        // std::terminate(). scm_ok_ is atomic (no lock needed), unpublished by
-        // stats() (which reads the distinct started_inert_ flag, untouched here),
-        // and is already one of watch_incarnation()'s two admission guards —
-        // flipping it alone correctly makes a future arm() return "SCM unavailable"
-        // instead of silently queuing into a dead thread.
+        // std::terminate(). scm_ok_ is atomic (no lock needed), is NOT what stats() reads
+        // for boot_inert (that is the distinct started_inert_ flag, untouched here; the
+        // death is published through worker_dead_ above instead), and is already one of
+        // watch_incarnation()'s two admission guards — flipping it alone correctly makes a
+        // future arm() return "SCM unavailable" instead of silently queuing into a dead
+        // thread. Moved up above the MF3 invalidation (#8985): one more atomic store, not
+        // coverage state, so MF3's purpose (no stale positive coverage) is untouched.
         scm_ok_.store(false, std::memory_order_release);
+        // MF3, first after those two single atomic stores: invalidate every
+        // currently-tracked key's coverage to None BEFORE anything else, so
+        // an exception mid-loop can never leave a stale positive coverage the
+        // engine keeps trusting after this thread is gone — THEN the existing
+        // teardown, THEN the existing log (now wrapped).
+        invalidate_established_noexcept();
         for (auto& [name, wp] : svcs_)
             teardown_watch(*wp);
         try {
@@ -2455,18 +2818,21 @@ private:
         } catch (...) {
         }
     } catch (...) {
-        invalidate_established_noexcept();
+        // See the std::exception handler above: worker_dead_ first, then scm_ok_, then MF3.
+        worker_dead_.store(true, std::memory_order_release);
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // scm_ok_, NOT started_: WindowsServiceMechanism::stop() early-returns on a
         // bare `if (!started_) return` (unlike Linux's resource-conjunction guard)
         // — flipping started_ here would make a later stop() skip thread_.join()
         // entirely, and the eventual ~thread() on a still-joinable thread calls
-        // std::terminate(). scm_ok_ is atomic (no lock needed), unpublished by
-        // stats() (which reads the distinct started_inert_ flag, untouched here),
-        // and is already one of watch_incarnation()'s two admission guards —
-        // flipping it alone correctly makes a future arm() return "SCM unavailable"
-        // instead of silently queuing into a dead thread.
+        // std::terminate(). scm_ok_ is atomic (no lock needed), is NOT what stats() reads
+        // for boot_inert (that is the distinct started_inert_ flag, untouched here; the
+        // death is published through worker_dead_ above instead), and is already one of
+        // watch_incarnation()'s two admission guards — flipping it alone correctly makes a
+        // future arm() return "SCM unavailable" instead of silently queuing into a dead
+        // thread.
         scm_ok_.store(false, std::memory_order_release);
+        invalidate_established_noexcept();
         for (auto& [name, wp] : svcs_)
             teardown_watch(*wp);
         try {
@@ -2476,10 +2842,10 @@ private:
     }
 
     // MF3: invalidate every currently-tracked key's coverage to None, by
-    // reference (no SparkEstablishedFn copy, no allocation) — called as the
-    // FIRST statement of each of run()'s exception catch blocks, before any
-    // teardown or log call, so a worker-thread exception leaves no stale
-    // positive coverage for the engine to keep trusting. Hard constraint:
+    // reference (no SparkEstablishedFn copy, no allocation) — called first after the
+    // single worker_dead_ and scm_ok_ atomic stores of each of run()'s exception catch
+    // blocks, before any teardown or log call, so a worker-thread exception leaves no
+    // stale positive coverage for the engine to keep trusting. Hard constraint:
     // zero spdlog calls inside the per-key loop (#2270 is exactly logging
     // breaking a guarantee like this one). noexcept: every fallible call
     // inside is caught, and std::terminate is the honest outcome if that
@@ -2518,6 +2884,16 @@ private:
     /// and would otherwise be indistinguishable from a healthy idle one on the wire
     /// (governance Gate-3 cross-platform / Gate-6 sre).
     std::atomic<bool> started_inert_{false};
+    /// The mechanism thread terminated on an error and will not run again (#8985). Reset in
+    /// start() before the thread exists and in stop() after the join.
+    std::atomic<bool> worker_dead_{false};
+    /// "Inside a pass" for the mechanism thread (spark_worker_pulse.hpp).
+    SparkWorkerPulse pulse_;
+    /// Stall deadline in nanoseconds; a test control may lower it (zero leaves it unchanged).
+    std::atomic<std::int64_t> stall_deadline_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kSparkWorkerStallDeadline).count()};
+    /// One-shot test seam: the next wait the worker performs is treated as failed.
+    std::atomic<bool> fail_next_wait_{false};
     std::atomic<bool> stop_{false};
     std::thread thread_;
     /// Shared SCM connection lease — see ScmCore's own doc comment. Set once
@@ -2602,6 +2978,15 @@ public:
             health_grace_ms_.store(c.health_grace.count(), std::memory_order_relaxed);
         if (c.admission_backoff_seed.count() > 0)
             admission_seed_ms_.store(c.admission_backoff_seed.count(), std::memory_order_relaxed);
+        // #8985: a positive value applies, zero leaves the deadline unchanged (the house rule,
+        // like the fields above). stats() reads it relaxed.
+        if (c.stall_deadline.count() > 0)
+            stall_deadline_ns_.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(c.stall_deadline).count(),
+                std::memory_order_relaxed);
+        // One-shot: only a true value arms it; the worker consumes it after its next wait.
+        if (c.fail_next_wait)
+            fail_next_wait_.store(true, std::memory_order_release);
         wake_signal(); // nudge run() in case a lowered cap/grace should apply promptly
     }
 

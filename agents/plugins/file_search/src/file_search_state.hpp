@@ -66,8 +66,9 @@ using DoneFlag = std::shared_ptr<std::atomic<bool>>;
 [[nodiscard]] inline DoneFlag make_done_flag() { return std::make_shared<std::atomic<bool>>(false); }
 
 struct Abandoned {
-    std::string volume; // the volume key (Unit::key in file_search_volumes.hpp); a blocked query's volume spelling
-    DoneFlag done;      // set by the abandoned worker, and only by it, when it returns
+    // the volume key (Unit::key in agents/shared/file_search_volume_plan.hpp); a blocked query's volume spelling
+    std::string volume;
+    DoneFlag done; // set by the abandoned worker, and only by it, when it returns
 };
 
 /// Volume queries that timed out and have not returned, one per volume spelling. Touched only by the pool

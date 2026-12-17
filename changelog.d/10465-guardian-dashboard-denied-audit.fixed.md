@@ -1,0 +1,1 @@
+- **A refused dashboard Guard create now writes a `denied` audit row.** A create that the form refuses (a missing or over-long name, an unknown trigger type, a missing required field, a rejected spec) writes a `guaranteed_state.rule.create` row with result `denied`, as the REST and MCP twins do. A lost audit row sets `Sec-Audit-Failed: true` and the banner still renders. (#10326)

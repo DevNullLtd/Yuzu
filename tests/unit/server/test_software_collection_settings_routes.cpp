@@ -142,6 +142,15 @@ struct TableFault {
 };
 
 // Real authority stack + both real stores, routes registered on an in-process sink.
+//
+// NOT covered here (#7274, plan test 9, deliberately lexical-only at this layer): the reap of a
+// deleted group's rows after a PUT through the ROUTES. This rig keeps the groups and the settings
+// in two separate databases, but the reap reads both stores' schemas in ONE database (production:
+// one pool), so an owner cannot be wired here without rebuilding the rig around a shared database.
+// The put-then-reap flow over the real stores in one database, including the unconfirmed COMMIT
+// arm, is `test_collection_settings_orphan_owner.cpp` ("a settings PUT whose group is deleted
+// before the write is cleaned up"); the routes' `deps.orphan_owner` forwarding into `api::Stores`
+// is pinned by `tests/test_collection_settings_wiring_lexical.py` (R10).
 struct RoutesRig {
     yuzu::test::RbacStorePg rbac_bundle;
     RbacStore& rbac = *rbac_bundle;
@@ -380,7 +389,7 @@ TEST_CASE("collection settings PUT: body validation answers 400 and writes nothi
     }
     SECTION("a carried component key is not a document key") {
         auto b = json::parse(put_body());
-        b["plugins"]["component_inventory"] = true;
+        b["plugins"]["components"] = true;
         expect_400(b.dump());
     }
     SECTION("a hostile key name is neutralised in the audit detail") {
@@ -842,25 +851,25 @@ TEST_CASE("collection settings host route: effective settings over the pure reso
         CHECK(b["data"]["kill_switched"][0] == "runtimes");
     }
     SECTION("a component kill switch is carried: listed once and in the effective settings") {
-        REQUIRE(rig.plugins->set_kill_switch("component_inventory", "", false, "test", "tester")
+        REQUIRE(rig.plugins->set_kill_switch("components", "", false, "test", "tester")
                     .has_value());
-        REQUIRE(rig.plugins->set_kill_switch("component_inventory", "sweep", false, "test", "tester")
+        REQUIRE(rig.plugins->set_kill_switch("components", "sweep", false, "test", "tester")
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory"] == false);
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory_scan"] == false);
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory_native"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components_java"] == false);
+        CHECK(b["data"]["effective"]["plugins"]["components_native"] == false);
         // The plugin-wide row also reads off for every kind: the collector once, then the four.
         REQUIRE(b["data"]["kill_switched"].size() == 5);
-        CHECK(b["data"]["kill_switched"][0] == "component_inventory");
+        CHECK(b["data"]["kill_switched"][0] == "components");
     }
     SECTION("an action=sweep kill alone lists the collector key and nothing else") {
-        REQUIRE(rig.plugins->set_kill_switch("component_inventory", "sweep", false, "test", "tester")
+        REQUIRE(rig.plugins->set_kill_switch("components", "sweep", false, "test", "tester")
                     .has_value());
         const auto b = rig.parse(*rig.call("GET", host1, boss));
         REQUIRE(b["data"]["kill_switched"].size() == 1);
-        CHECK(b["data"]["kill_switched"][0] == "component_inventory");
-        CHECK(b["data"]["effective"]["plugins"]["component_inventory"] == false);
+        CHECK(b["data"]["kill_switched"][0] == "components");
+        CHECK(b["data"]["effective"]["plugins"]["components"] == false);
     }
     SECTION("a degraded kill-switch read is a 503, never a document with everything off") {
         TableFault fault{rig.plugin_db.dsn(), "plugin_config_store.kill_switches"};

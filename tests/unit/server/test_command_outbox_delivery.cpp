@@ -37,6 +37,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -366,6 +367,68 @@ TEST_CASE("CommandOutboxDelivery[pg]: repeated unavailable arming answers hold t
     CHECK(probe.calls == kRows);
 }
 
+TEST_CASE("CommandOutboxDelivery[pg]: a flaky arming read that alternates available and "
+          "unavailable still delivers every healthy row, once, and fails none (#8778)",
+          "[command_outbox][pg][delivery]") {
+    DeliveryPg fx;
+    constexpr int kRows = 8;
+    for (int i = 0; i < kRows; ++i) {
+        REQUIRE(fx.store().claim_and_enqueue(
+                    fx.req("occ-flaky-" + std::to_string(i), "cmd-flaky-" + std::to_string(i)),
+                    fx.lock(), fx.epoch()) == OutboxEnqueueOutcome::Enqueued);
+    }
+
+    // Every other ask is UNAVAILABLE, so the cap counts them cumulatively across the tick: the
+    // Nth unavailable answer (N = kMaxArmingUnavailablePerTick) holds the rest of THAT tick even
+    // though available answers are interleaved. The cap is per tick, not per streak.
+    yuzu::MetricsRegistry metrics;
+    int asked = 0;
+    std::vector<std::string> sent_ids;
+    DispatchProbe probe;
+    probe.next.sent = 1;
+    probe.on_call = [&] { sent_ids.push_back(probe.last_command_id); };
+    auto loop = fx.make_delivery(
+        probe, /*arming_allow=*/true, &metrics, yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr,
+        [&asked](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&)
+            -> std::expected<bool, std::string> {
+            if (asked++ % 2 == 0)
+                return std::unexpected(std::string("auth store unreadable"));
+            return true;
+        });
+
+    // First tick: the asks (0-based 0, 2, 4 are unavailable) stop at the 3rd unavailable answer,
+    // i.e. after 5 asks.
+    loop.tick();
+    CHECK(asked == 2 * yuzu::server::kMaxArmingUnavailablePerTick - 1);
+    CHECK(static_cast<int>(sent_ids.size()) == yuzu::server::kMaxArmingUnavailablePerTick - 1);
+
+    // Bounded convergence: unavailable rows are rescheduled (they rotate behind the rest), held
+    // rows stay due, so every row is delivered within kRows ticks. Make every pending row due
+    // each tick to model the back-off having lapsed.
+    int ticks = 1;
+    while (static_cast<int>(sent_ids.size()) < kRows && ticks < kRows) {
+        for (int i = 0; i < kRows; ++i) {
+            const std::string occ = "occ-flaky-" + std::to_string(i);
+            if (fx.raw_state(occ) == "pending")
+                fx.make_due(occ);
+        }
+        loop.tick();
+        ++ticks;
+    }
+
+    CHECK(static_cast<int>(sent_ids.size()) == kRows);
+    CHECK(probe.calls == kRows); // each row dispatched exactly once
+    // The observable signal the alert keys on counts every unavailable ask (asks 0, 2, 4, ...).
+    CHECK(metrics.counter("yuzu_server_command_outbox_deliver_arming_unavailable_total").value() ==
+          static_cast<double>((asked + 1) / 2));
+    CHECK(metrics.counter("yuzu_server_command_outbox_deliver_denied_total").value() == 0.0);
+    std::set<std::string> unique(sent_ids.begin(), sent_ids.end());
+    CHECK(unique.size() == sent_ids.size()); // no command_id dispatched twice
+    for (int i = 0; i < kRows; ++i)
+        CHECK(fx.raw_state("occ-flaky-" + std::to_string(i)) == "sent"); // none failed
+}
+
 TEST_CASE("CommandOutboxDelivery[pg]: containment_unreadable reschedules, never marks sent",
           "[command_outbox][pg][delivery]") {
     DeliveryPg fx;
@@ -435,6 +498,76 @@ TEST_CASE("CommandOutboxDelivery[pg]: os_gate_unreadable reschedules, never mark
     CHECK(fx.raw_state("occ-os-retry") == "pending");
     loop.tick();
     CHECK(probe.calls == 1);
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: a transient secret_unavailable denial reschedules, never "
+          "marks sent (ADR-3011, mirrors containment_unreadable)",
+          "[command_outbox][pg][delivery][dispatch_secrets]") {
+    DeliveryPg fx;
+    REQUIRE(fx.store().claim_and_enqueue(fx.req("occ-sec-retry", "cmd-sr"), fx.lock(),
+                                         fx.epoch()) == OutboxEnqueueOutcome::Enqueued);
+
+    yuzu::MetricsRegistry metrics;
+    const auto cause_value = [&] {
+        return metrics
+            .counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                     {{"cause", "secret_unavailable"}})
+            .value();
+    };
+    CHECK(cause_value() == 0.0); // pre-seeded
+
+    DispatchProbe probe;
+    // Refused before targeting: sent == 0, the chokepoint could not read the secret store.
+    probe.next.denied = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretUnavailable, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics);
+    loop.tick();
+
+    CHECK(cause_value() == 1.0);
+    CHECK(probe.calls == 1);
+    // A store fault is not a missed occurrence: recording it as sent/skipped would silently drop
+    // a scheduled command the creator was entitled to run.
+    CHECK(fx.raw_state("occ-sec-retry") == "pending");
+    loop.tick();
+    CHECK(probe.calls == 1); // backed off: not due on a same-second re-tick
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: a permanent secret_not_configured denial is terminal and "
+          "names its token (ADR-3011)",
+          "[command_outbox][pg][delivery][dispatch_secrets]") {
+    DeliveryPg fx;
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
+    REQUIRE(fx.store().claim_and_enqueue(fx.req("occ-sec-perm", "cmd-sp"), fx.lock(),
+                                         fx.epoch()) == OutboxEnqueueOutcome::Enqueued);
+
+    yuzu::MetricsRegistry metrics;
+    DispatchProbe probe;
+    probe.next.denied = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecretNotConfigured, "PluginSecret",
+        yuzu::server::authz::Operation::Read};
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands, &audit);
+    loop.tick();
+
+    CHECK(probe.calls == 1);
+    CHECK(fx.raw_state("occ-sec-perm") == "sent"); // fire-and-advance: recorded, never spun
+    CHECK(metrics
+              .counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                       {{"cause", "secret_unavailable"}})
+              .value() == 0.0); // not a retry
+    yuzu::server::AuditQuery q;
+    q.action = "command.outbox_delivered";
+    auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].result == "failure");
+    // The existing prefix first, then the denial token.
+    CHECK((*rows)[0].detail.find("no_agents_reached reason=secret_not_configured command_id=") !=
+          std::string::npos);
+    loop.tick();
+    CHECK(probe.calls == 1); // terminal: never re-driven
 }
 
 TEST_CASE("CommandOutboxDelivery[pg]: carries approval provenance from the row",

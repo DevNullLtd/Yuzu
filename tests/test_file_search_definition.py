@@ -45,10 +45,11 @@ def _int_constant(path: Path, name: str) -> int:
     return value
 
 
-def _definition() -> dict:
+def _definition(index: int = 0) -> dict:
     docs = [d for d in yaml.safe_load_all(DEFINITION.read_text(encoding="utf-8")) if d]
-    assert len(docs) == 1, "file_search.yaml defines exactly one action (search)"
-    return docs[0]
+    assert [d["spec"]["execution"]["action"] for d in docs] == ["search", "package_files"], \
+        "file_search.yaml defines exactly two actions, search then package_files"
+    return docs[index]
 
 
 class FileSearchDefinitionColumns(unittest.TestCase):
@@ -124,8 +125,47 @@ class FileSearchDefinitionParameters(unittest.TestCase):
                    "\\\\?\\VOLUME{0f1e2d3c-1111-2222-3333-44445555aabb}\\",
                    "\\\\?\\vOlUmE{0f1e2d3c-1111-2222-3333-44445555aabb}\\dir"):
             self.assertTrue(root.search(ok), ok)
-        for bad in ("", "home", "./x", "../x", " /x", "C:", "C:x", "\\foo", "relative\\dir"):
+        # the all-volumes token and the label spelling of the rows (a volume with no letter included)
+        for ok in ("*", "/C:", "/C:/Windows", "/c:/dir", "/Volume{0f1e2d3c-1111-2222-3333-44445555aabb}/dir"):
+            self.assertTrue(root.search(ok), ok)
+        for bad in ("", "home", "./x", "../x", " /x", "C:", "C:x", "\\foo", "relative\\dir",
+                    "**", "*x", "x*", "* ", "*/"):
             self.assertFalse(root.search(bad), bad)
+
+    def test_the_all_volumes_root_is_the_token_the_agent_reads_and_its_limits_are_stated(self):
+        token = re.search(r'kAllVolumesRoot\s*=\s*"([^"]+)"', (SHARED / "file_search_volume_plan.hpp")
+                          .read_text(encoding="utf-8"))
+        self.assertTrue(token, "kAllVolumesRoot not found in file_search_volume_plan.hpp")
+        self.assertEqual(token.group(1), "*")
+        root = " ".join(self._params()["properties"]["root"]["description"].split())
+        description = " ".join(_definition()["metadata"]["description"].split())
+        budget = re.search(r"kVolumeDiscoveryDeadline\{([0-9']+)\}",
+                           (PLUGIN_SRC / "file_search_win.cpp").read_text(encoding="utf-8"))
+        self.assertTrue(budget, "kVolumeDiscoveryDeadline not found in file_search_win.cpp")
+        seconds = int(budget.group(1).replace("'", "")) // 1000
+        for text in (root, description):
+            self.assertIn(f"{seconds} second budget", text)
+            self.assertIn("mount_table_unreadable", text)
+        for phrase in ("* alone", "volume_unreadable", "snapshot", "firmlinks_only", "overlay mounted at /"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, description)
+
+    def test_the_product_filter_is_a_pattern_with_the_agents_bounds(self):
+        text = " ".join(self._params()["properties"]["product"]["description"].split())
+        stars = _int_constant(SHARED / "file_search_query.hpp", "kMaxStars")
+        over = _int_constant(SHARED / "binary_version.hpp", "kMaxProductNameBytes")
+        self.assertIn(f"At most {stars} *", text)
+        self.assertIn(f"over {over} bytes", text)
+        self.assertIn("version_unreadable", text)
+        self.assertNotIn("for equality", text)  # a pattern, not an equality test
+
+    def test_the_volume_reasons_named_are_the_coverage_tokens(self):
+        coverage = (SHARED / "file_search_coverage.hpp").read_text(encoding="utf-8")
+        reasons = _definition()["spec"]["result"]["columns"][4]["description"]
+        for token in ("volume_unreadable", "snapshot", "firmlinks_only"):
+            with self.subTest(token=token):
+                self.assertIn(f'return "{token}";', coverage)
+                self.assertIn(token, reasons)
 
     def test_root_description_names_the_root_tokens(self):
         text = " ".join(self._params()["properties"]["root"]["description"].split())
@@ -153,11 +193,11 @@ class FileSearchDefinitionContract(unittest.TestCase):
 
     def test_approval_mode_matches_the_catalogue_gate(self):
         fragment = FRAGMENT.read_text(encoding="utf-8")
-        gate = re.search(r"\.execute_gate\s*=\s*ExecuteGate::(\w+)\s*,", fragment)
-        self.assertTrue(gate, "no .execute_gate in the file_search fragment")
+        gates = re.findall(r"\.execute_gate\s*=\s*ExecuteGate::(\w+)\s*,", fragment)
         # role-gated <-> ExecuteGate::AdminOrApproval (test_capability_gate_consistency.py maps it)
-        self.assertEqual(gate.group(1), "AdminOrApproval")
-        self.assertEqual(_definition()["spec"]["approval"]["mode"], "role-gated")
+        self.assertEqual(gates, ["AdminOrApproval", "AdminOrApproval"])
+        for index in (0, 1):
+            self.assertEqual(_definition(index)["spec"]["approval"]["mode"], "role-gated")
 
     def test_description_states_the_never_disclosed_wording(self):
         text = " ".join(_definition()["metadata"]["description"].lower().split())
@@ -165,6 +205,67 @@ class FileSearchDefinitionContract(unittest.TestCase):
             "names, types, sizes, times and extents", "only when a version or product filter is present",
             "never signature-checked", "no file content is returned or hashed", "on by default",
             "forensics:read", "not a snapshot",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+
+class PackageFilesDefinition(unittest.TestCase):
+    KINDS = ["package", "match", "extents", "volume", "gap", "gaps_dropped", "files", "coverage", "search"]
+    HEADER = PLUGIN_SRC / "file_search_package.hpp"
+
+    def test_identity_platforms_approval_and_compatibility_are_pinned(self):
+        doc = _definition(1)
+        spec = doc["spec"]
+        self.assertEqual(doc["metadata"]["id"], "crossplatform.file_search.package_files")
+        self.assertEqual(spec["execution"]["plugin"], "file_search")
+        self.assertEqual(spec["type"], "question")
+        self.assertEqual(spec["platforms"], ["windows", "linux", "darwin"])
+        self.assertEqual(spec["execution"]["concurrency"], "per-device")
+        self.assertEqual(spec["permissions"]["executeRoles"], ["admin"])
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["file_search"])
+        self.assertEqual(doc["status"]["phase"], "active")
+
+    def test_parameters_and_their_bounds_are_the_agent_s(self):
+        params = _definition(1)["spec"]["parameters"]
+        self.assertEqual(params["required"], ["package"])
+        props = params["properties"]
+        self.assertEqual(sorted(props), ["list", "offset", "package"])
+        self.assertEqual(props["package"]["validation"]["maxLength"],
+                         _int_constant(self.HEADER, "kMaxPackageNameBytes"))
+        offset = re.compile(props["offset"]["validation"]["pattern"])
+        self.assertTrue(offset.search("") and offset.search("120"))
+        self.assertFalse(offset.search("-1") or offset.search("1x"))
+        # The digest's grammar is the agent's to refuse (bad_list). A schema pattern for an optional
+        # digest cannot be satisfied by the UAT runner's synthesised values (test_instructions_runner_params.py).
+        self.assertEqual(props["list"]["validation"], {"maxLength": 16})
+
+    def test_columns_row_kinds_and_their_prefixes(self):
+        columns = _definition(1)["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], ["row_kind"] + [f"field_{i}" for i in range(1, 9)])
+        self.assertEqual(columns[0]["values"], self.KINDS)
+        text = "\n".join(p.read_text(encoding="utf-8") for p in ROW_HEADERS + [self.HEADER])
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                self.assertRegex(text, rf'"{kind}\|', f"no `\"{kind}|\"` row prefix in the row headers")
+        for col in columns[1:]:
+            with self.subTest(column=col["name"]):
+                self.assertTrue(any(f"{k}:" in col["description"] for k in self.KINDS), col["name"])
+
+    def test_the_request_refusal_tokens_are_named(self):
+        header = self.HEADER.read_text(encoding="utf-8")
+        reason = _definition(1)["spec"]["result"]["columns"][2]["description"]
+        tokens = re.findall(r'std::unexpected\("(\w+)"\)', header)
+        self.assertGreaterEqual(len(tokens), 5)
+        for token in tokens + ["list_changed", "no_package_database", "unsupported"]:
+            with self.subTest(token=token):
+                self.assertIn(token, reason)
+
+    def test_description_states_the_never_disclosed_wording(self):
+        text = " ".join(_definition(1)["metadata"]["description"].lower().split())
+        for phrase in (
+            "names, types, sizes, times and extents", "opened and never read", "no file content is read or hashed",
+            "linux only", "on by default", "forensics:read", "not a snapshot", "an approval for each call",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)

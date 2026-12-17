@@ -20,7 +20,10 @@
  *
  * NO EXCEPTION CROSSES THE ABI. A throw in the body (parse, slice, row writes) becomes one
  * `search|failed|internal_error` trailer and UNAVAILABLE; if even that cannot be built (the allocator is
- * failing) the call returns 1 rather than unwind through the SDK's extern "C" export. The after hook is
+ * failing) the call returns 1 rather than unwind through the SDK's extern "C" export. A first step that
+ * rides an approval binding and throws is answered before it reaches this catch, by run_search_call
+ * (file_search_start.hpp), as failed/internal_error with its start token; when even that cannot be built
+ * this catch answers as for any throw. The after hook is
  * contained separately, where it is called: it runs once the answer is written, so what it throws is dropped
  * and nothing is written for it. A slice's answer ends in exactly ONE `search` row, and telemetry never
  * rewrites it.
@@ -82,12 +85,14 @@ inline void report_status(yuzu::CommandContext& ctx, const SliceResult& r) {
 /// pattern is compiled with it); `provenance_on_throw` is the typed status provenance when the body throws;
 /// `normalise` is the OS's root normaliser (the POSIX rule by default). `version` and `product` are the filter
 /// parameters ("" is none) and `product_supported` says whether this OS can answer a product filter.
+/// `approval_binding` is the server's reserved parameter of a first step it dispatched under an approval ("" is
+/// none); it is set on the parsed request for run_search_call.
 inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, std::string_view root,
                           std::string_view pattern, std::string_view kinds, std::string_view cursor,
                           const SemanticsFn& semantics, const SliceFn& run, const AfterSliceFn& after,
                           std::string_view provenance_on_throw, RootNormaliser normalise = &normalise_root,
                           std::string_view version = {}, std::string_view product = {},
-                          bool product_supported = false) {
+                          bool product_supported = false, std::string_view approval_binding = {}) {
     try {
         if (action != kSearchAction) {
             std::string a{action};
@@ -95,8 +100,8 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
             ctx.write_output("unknown action: " + yuzu::util::safe_output_field(a));
             return 1;
         }
-        const auto req = parse_request(root, pattern, kinds, cursor, semantics(), normalise, version, product,
-                                       product_supported);
+        auto req = parse_request(root, pattern, kinds, cursor, semantics(), normalise, version, product,
+                                 product_supported);
         if (!req) {
             const std::string reason = to_token(req.error());
             ctx.write_output(format_search_row({.status = Status::invalid, .reason = reason}));
@@ -104,6 +109,7 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
                                   "file_search:" + reason);
             return 1;
         }
+        req->approval_binding = std::string(approval_binding); // the server's value, never the cursor's
         const SliceResult r = run(*req);
         for (const auto& row : r.rows)
             ctx.write_output(row);
@@ -134,6 +140,13 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
 /// the slice's worker), a worker thread per slice, all bound through file_search_os.hpp. Never throws except
 /// for an allocation failure, which the execute seam contains.
 [[nodiscard]] SliceResult run_live_slice(const Request& req);
+
+struct PackageRequest; // file_search_package.hpp
+
+/// One package_files call over the live databases and filesystem, behind the SAME slot, in-memory state,
+/// worker runner, load reader, clock and stop flag as run_live_slice. Never throws except for an
+/// allocation failure, which the execute seam contains.
+[[nodiscard]] SliceResult run_live_package_slice(const PackageRequest& req);
 
 /// The load reader of one slice: agent core's device load reading over its own rate baseline, which lives as
 /// long as the reader; each reading is one bounded agent-core call. The live slice makes one on its worker.

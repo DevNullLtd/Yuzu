@@ -46,7 +46,7 @@ constexpr std::size_t kLicFieldCount = 13;
 // parsed partially.
 constexpr std::size_t kLicenseCaptureCap = 2u * 1024 * 1024; // 2 MiB
 
-// Platform PRIMARY surfaces (ADR-0024 Decision 3 / roadmap R15). An error on
+// Platform PRIMARY surfaces (ADR-3018 Decision 3 / roadmap R15). An error on
 // one of these is a real failure that must NOT wipe stored state → skip the
 // cycle. Per-user hives (`per_user_hives` / `per_user_files`) are deliberately
 // absent: they are never a primary surface (a privilege-stripped fleet can
@@ -65,7 +65,7 @@ bool is_primary_surface(std::string_view s) {
     return std::find(kPrimarySurfaces.begin(), kPrimarySurfaces.end(), s) != kPrimarySurfaces.end();
 }
 
-// AUTHORITATIVE surfaces (ADR-0024 Decision 2 confidence `authoritative`; roadmap
+// AUTHORITATIVE surfaces (ADR-3018 Decision 2 confidence `authoritative`; roadmap
 // §5 PR1 surface table). These are not necessarily the platform PRIMARY
 // enumeration surface, but they carry authoritative licence / expiry state, so
 // dropping their records via full-replace on a transient error reads as "licence
@@ -202,7 +202,7 @@ std::optional<UserRefMode> parse_user_ref_mode(std::string_view s) {
 
 std::string user_ref_hmac16(std::string_view key, std::string_view profile) {
     // Never hash an empty profile — an unresolvable profile ships with the
-    // identifier omitted (ADR-0024 D11), never a hash-of-empty. The caller also
+    // identifier omitted (ADR-3018 D11), never a hash-of-empty. The caller also
     // guards, but pin it here so no path can produce a pseudonym from "".
     if (profile.empty())
         return {};
@@ -269,14 +269,14 @@ LicenseScanParse parse_license_scan_output(const std::string& out) {
         } else if (kind == "probe_status") {
             // probe_status|<surface>|ok|<rows>  or  |error|<message>.  LIVE-ONLY
             // diagnostics — consumed ONLY for the empty-vs-error structural guard
-            // (ADR-0024 D3), never added to the blob.
+            // (ADR-3018 D3), never added to the blob.
             std::vector<std::string_view> tok = split_pipe(line, 4);
             if (tok.size() >= 3 && tok[2] == "error" &&
                 (is_primary_surface(tok[1]) || is_authoritative_surface(tok[1])))
                 result.blocking_surface_error = true;
         }
-        // else: `ent|` (PR2), `cfg|`, blank, or any newer kind — SKIP without
-        // error (ADR-0024 D3 forward-compat).
+        // else: `ent|` (PR2), `cfg|`, blank, or any other kind — SKIP without
+        // error (ADR-3018 D3).
     }
     return result;
 }
@@ -346,7 +346,7 @@ SyncSource make_software_licensing_source(const YuzuPluginDescriptor* descriptor
                                           SoftwareLicensingConfig config) {
     SyncSource src;
     src.name = "software_licensing";
-    // ADR-0024 Decision 3: 24 h interval — licence estates are stable
+    // ADR-3018 Decision 3: 24 h interval — licence estates are stable
     // day-to-day, so hash-skip is meaningful at this cadence.
     src.interval = std::chrono::hours{24};
     src.collect =
@@ -369,7 +369,7 @@ SyncSource make_software_licensing_source(const YuzuPluginDescriptor* descriptor
         }
         LicenseScanParse parsed = parse_license_scan_output(r.captured);
 
-        // Empty-vs-error structural guard (ADR-0024 D3): a primary-OR-authoritative
+        // Empty-vs-error structural guard (ADR-3018 D3): a primary-OR-authoritative
         // surface error means detection is unreliable this cycle — the enumeration
         // itself failed, or an authoritative surface's records would be wrongly
         // dropped. DON'T full-replace stored state to empty; keep the last good

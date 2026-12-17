@@ -640,8 +640,9 @@ FAMILIES = {
     # Guaranteed State READ surface: `GuaranteedStateStore`-backed
     # `GET /api/v1/guaranteed-state/{rules,rules/{id},status,
     # status/{agent_id},rules/{id}/status,agents/{id}/rules,events}` +
-    # `BaselineStore`-backed `device-compliance` — eight of the family's
-    # nine public resources, each with a live MCP twin. The ninth,
+    # `BaselineStore`-backed `device-compliance`, `baselines` and
+    # `baselines/{id}`: ten of the family's eleven public resources, each
+    # with a live MCP twin. The eleventh,
     # `schemas`/MCP `get_guardian_schemas`, is deliberately outside the
     # seam (a compiled-in, store-free catalog — see guardian_api.hpp).
     # Enforced at the HEADER level only, same posture as
@@ -667,6 +668,8 @@ FAMILIES = {
     "guardian": {
         "tus": [
             "server/core/src/guardian_types.hpp",
+            "server/core/src/guardian_baseline_model.hpp",
+            "server/core/src/guardian_baseline_model.cpp",
             "server/core/src/guardian_api.hpp",
             "server/core/src/guardian_api_local.hpp",
         ],

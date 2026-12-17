@@ -1,10 +1,15 @@
 #pragma once
 
 /// @file mgmt_group_limits.hpp
-/// The ONE bound-and-clean-text check for the free-text values a management-group write routes
-/// to a text bind and into its audit rows: a group NAME, a member AGENT ID, a PARENT group id.
-/// Shared by the REST routes (rest_api_v1.cpp), the Settings create form (settings_routes.cpp)
-/// and the MCP tools (mcp_server.cpp) so the three surfaces cannot drift.
+/// The bounds, value sets, clean-text predicates and refusal texts for the free-text values a
+/// management-group write routes to a text bind and into its audit rows: a group NAME, a member
+/// AGENT ID, a PARENT group id, a DESCRIPTION, a SCOPE EXPRESSION, a MEMBERSHIP TYPE and a role
+/// assignment's three key fields. The PREDICATES (`mgmt_group_name_ok`, `mgmt_group_id_ok`,
+/// `mgmt_group_text_is_clean`, `mgmt_group_membership_type_ok`, `mgmt_group_role_fields_ok`)
+/// and the numeric bounds are shared by the REST routes (rest_api_v1.cpp), the Settings create
+/// form (settings_routes.cpp) and the MCP tools (mcp_server.cpp). The refusal MESSAGES are not
+/// all shared: the description and scope_expression bound texts are formatted at each REST and
+/// MCP site, so a changed bound must be changed in those texts too.
 ///
 /// WHY at the handler: the create and member writes are audit-first (ADR-0033 section 9), so a
 /// value that the store later refuses would already have burned an `attempted` row, and each
@@ -41,6 +46,29 @@ inline constexpr std::size_t kMgmtGroupAgentIdMaxBytes = auth::kMaxAgentIdLength
 /// path). A generated group id is 12 lowercase hex characters; 256 matches the MCP `group_id`
 /// bound (`kMgmtGroupIdMaxLen`).
 inline constexpr std::size_t kMgmtGroupIdMaxBytes = 256;
+
+/// Longest group `description` the REST create and update routes accept. Equals the MCP schema
+/// bound (`kMgmtGroupDescriptionMaxLen`, mcp_input_bounds.hpp); mcp_server.cpp static_asserts the
+/// two agree. Held at the route on a PRESENT field, never in the store: update starts from the
+/// stored row, so a store rule would block every later edit of a group holding a legacy value.
+inline constexpr std::size_t kMgmtGroupDescriptionMaxBytes = 1024;
+
+/// Longest group `scope_expression` the REST create and update routes accept. Equals the MCP
+/// schema bound (`kMgmtGroupScopeExprMaxLen`); mcp_server.cpp static_asserts the two agree.
+inline constexpr std::size_t kMgmtGroupScopeExprMaxBytes = 4096;
+
+/// The two membership types a write accepts. A present value outside this set is refused at the
+/// route / tool / form (never in the store, for the reason above); an absent one means `static`.
+/// ONE predicate for the REST routes, the MCP tools and the Settings form. The two tokens are
+/// ALSO spelled out in the MCP tool schemas' `enum` (mcp_server.cpp) and the OpenAPI schemas
+/// (rest_api_v1.cpp); only the length bounds are `static_assert`-tied to the MCP schemas.
+[[nodiscard]] constexpr bool mgmt_group_membership_type_ok(std::string_view v) noexcept {
+    return v == "static" || v == "dynamic";
+}
+
+/// Refusal text for a membership type outside the set above (REST 400, MCP -32602, Settings form).
+inline constexpr std::string_view kMgmtGroupMembershipTypeText =
+    "membership_type must be 'static' or 'dynamic'";
 
 /// True when `s` holds no control byte, no DEL and only well-formed UTF-8. An empty string is
 /// clean. This is the single predicate behind the REST and MCP `mgmt_text_ok`.
@@ -124,7 +152,7 @@ static_assert(kMgmtGroupNameMaxBytes == 256);
 static_assert(kMgmtGroupAgentIdMaxBytes == 256);
 static_assert(kMgmtGroupIdMaxBytes == 256);
 static_assert(kMgmtGroupPrincipalIdMaxBytes == 1024 && kMgmtGroupRoleNameMaxBytes == 1024,
-              "kMgmtGroupRoleFieldsInvalidText spells out 1024: update the text with the constants");
+              "kMgmtGroupRoleFieldsInvalidText spells out 1024: update it with the constants");
 static_assert(mgmt_group_agent_id_length_ok(std::string_view{}));
 
 } // namespace yuzu::server

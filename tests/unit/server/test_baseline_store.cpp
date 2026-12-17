@@ -20,6 +20,8 @@
  *     store returns std::unexpected, never a silent empty container; a
  *     malformed/empty snapshot is a successful read that skips, not a degrade
  *   - get_members_checked() degrade-distinguishable twin of get_members()
+ *   - list_baselines_checked() / get_assignment_checked() / member_count_checked():
+ *     the same posture for the display reads the public baseline twins consume
  *   - bad-path (unroutable DSN) yields a closed store with sentinel returns
  *   - migration idempotency: re-open the same dsn
  *
@@ -736,6 +738,84 @@ TEST_CASE("Bad path (unroutable DSN) yields a closed store with sentinel returns
     CHECK_FALSE(bad.deployed_member_rule_ids("x").has_value());
     CHECK(bad.baseline_count() == 0);
     CHECK(bad.member_count("x") == 0);
+    // The checked twins of the three display reads are degrade-distinguishable too.
+    CHECK_FALSE(bad.list_baselines_checked().has_value());
+    CHECK_FALSE(bad.get_assignment_checked("x").has_value());
+    CHECK_FALSE(bad.member_count_checked("x").has_value());
+}
+
+TEST_CASE("BaselineStore checked display reads: values on success, error on degrade, never empty",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+
+    // A genuinely empty store is a SUCCESSFUL empty read, distinguishable from a degrade.
+    auto none = store.list_baselines_checked();
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+
+    auto b_id = store.create_baseline(make_baseline("bravo"));
+    auto a_id = store.create_baseline(make_baseline("alpha"));
+    REQUIRE(a_id.has_value());
+    REQUIRE(b_id.has_value());
+    REQUIRE(store.set_members(*a_id, {"r2", "r1"}).has_value());
+    REQUIRE(store.set_assignment(*a_id, {{"g-ex", kAssignExclude}, {"g-in", kAssignInclude}})
+                .has_value());
+
+    SECTION("success matches the plain reads") {
+        auto list = store.list_baselines_checked();
+        REQUIRE(list.has_value());
+        REQUIRE(list->size() == 2);
+        CHECK((*list)[0].name == "alpha"); // ORDER BY name
+        CHECK((*list)[1].name == "bravo");
+        CHECK(list->size() == store.list_baselines().size());
+
+        auto assignment = store.get_assignment_checked(*a_id);
+        REQUIRE(assignment.has_value());
+        REQUIRE(assignment->size() == 2);
+        CHECK((*assignment)[0].group_id == "g-ex"); // 'exclude' sorts before 'include'
+        CHECK((*assignment)[1].group_id == "g-in");
+
+        auto count = store.member_count_checked(*a_id);
+        REQUIRE(count.has_value());
+        CHECK(*count == 2);
+        CHECK(store.member_count(*a_id) == 2);
+
+        // A baseline with no members/assignment is a successful zero, not a degrade.
+        auto empty_count = store.member_count_checked(*b_id);
+        REQUIRE(empty_count.has_value());
+        CHECK(*empty_count == 0);
+        auto empty_assign = store.get_assignment_checked(*b_id);
+        REQUIRE(empty_assign.has_value());
+        CHECK(empty_assign->empty());
+    }
+    SECTION("a query-level failure is an error, while the plain reads keep their empty fallback") {
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines RENAME TO baselines_broken");
+        auto list = store.list_baselines_checked();
+        REQUIRE_FALSE(list.has_value());
+        CHECK_FALSE(list.error().empty());
+        CHECK(store.list_baselines().empty());
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baselines_broken RENAME TO baselines");
+
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baseline_groups RENAME TO groups_broken");
+        auto assignment = store.get_assignment_checked(*a_id);
+        REQUIRE_FALSE(assignment.has_value());
+        CHECK_FALSE(assignment.error().empty());
+        CHECK(store.get_assignment(*a_id).empty());
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.groups_broken RENAME TO baseline_groups");
+
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.baseline_rules RENAME TO rules_broken");
+        auto count = store.member_count_checked(*a_id);
+        REQUIRE_FALSE(count.has_value());
+        CHECK_FALSE(count.error().empty());
+        CHECK(store.member_count(*a_id) == 0);
+        exec_sql(db.dsn(), "ALTER TABLE baseline_store.rules_broken RENAME TO baseline_rules");
+
+        // Recovers once the schema is back.
+        CHECK(store.member_count_checked(*a_id).value_or(0) == 2);
+    }
 }
 
 // ── Post-mutation hook (#5513) ─────────────────────────────────────────────────

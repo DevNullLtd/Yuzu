@@ -13,10 +13,12 @@
 /// (the two fields of GuardianHealthAgeStats, emitted by emit_guardian_health_age_tags), which
 /// are ages, not counters: each is absent while nothing is pending.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace yuzu::agent {
 
@@ -119,6 +121,15 @@ inline constexpr char kGuardianDetachPostCommitFailuresTag[] =
     "yuzu.guardian_detach_post_commit_failures";
 /// GuardianSparkRuntime::claims_dropped_at_stop(): claims dropped by shutdown only.
 inline constexpr char kGuardianClaimsDroppedAtStopTag[] = "yuzu.guardian_claims_dropped_at_stop";
+/// #7658: GuardianEngine::rules_skipped(): rules the Spark runtime skipped re-arming (confirmed
+/// skips only; a pending skip is not counted). A routine volume counter, sparse (0 omits the tag),
+/// cumulative since process start. Structurally absent while prefer_spark_ is false (the skip
+/// decision exists only on the Spark path).
+inline constexpr char kGuardianRulesSkippedTag[] = "yuzu.guardian_rules_skipped";
+/// #7658: GuardianEngine::rules_rebuilt_unhealthy(): rules rebuilt because the existing arm was
+/// unhealthy or unproven (is_unhealthy_reason() on the effective rebuild reason). Sparse,
+/// cumulative since process start, structurally absent while prefer_spark_ is false.
+inline constexpr char kGuardianRulesRebuiltUnhealthyTag[] = "yuzu.guardian_rules_rebuilt_unhealthy";
 /// GuardianEngine::ack_maint_exceptions(): throws caught by the engine's ack-bookkeeping
 /// maintenance firewall (the heartbeat-thread ack drain and apply_rules' ack preamble).
 inline constexpr char kGuardianAckMaintExceptionsTag[] = "yuzu.guardian_ack_maint_exceptions";
@@ -138,6 +149,10 @@ inline constexpr char kGuardianCompensationPendingAgeTag[] =
 /// Emitted by emit_guardian_health_age_tags below; ABSENT while no Disarm is pending.
 /// "Pending too long" is what this measures, not proof of a hang.
 inline constexpr char kGuardianDisarmPendingAgeTag[] = "yuzu.guardian_disarm_pending_age_seconds";
+
+/// GuardianFixCoordinator::stalled_writes(): Spark fix writes not finished past their
+/// deadline, a CURRENT count. Sparse (0 omits); structurally absent while prefer_spark_ is false.
+inline constexpr char kGuardianFixWritesStalledTag[] = "yuzu.guardian_fix_writes_stalled";
 
 /// M1 health-stream telemetry (F5: widened from a single scalar to a stats struct, mirroring
 /// GuardianJournalStats in guardian_journal_heartbeat.hpp, now that there are three sibling
@@ -164,6 +179,9 @@ struct GuardianHealthStats {
     std::uint64_t detach_post_commit_failures{0};     ///< #5404 P1
     std::uint64_t claims_dropped_at_stop{0};          ///< #5404 P1
     std::uint64_t ack_maint_exceptions{0};            ///< #5404 P2
+    std::uint64_t fix_writes_stalled{0};              ///< engine-owned, a current count
+    std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
+    std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
 };
 
 /// Populate `tags` with the (sparse) Guardian health telemetry. `TagMap` is any map with a
@@ -216,6 +234,12 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianClaimsDroppedAtStopTag] = std::to_string(s.claims_dropped_at_stop);
     if (s.ack_maint_exceptions != 0)
         tags[kGuardianAckMaintExceptionsTag] = std::to_string(s.ack_maint_exceptions);
+    if (s.fix_writes_stalled != 0)
+        tags[kGuardianFixWritesStalledTag] = std::to_string(s.fix_writes_stalled);
+    if (s.rules_skipped != 0)
+        tags[kGuardianRulesSkippedTag] = std::to_string(s.rules_skipped);
+    if (s.rules_rebuilt_unhealthy != 0)
+        tags[kGuardianRulesRebuiltUnhealthyTag] = std::to_string(s.rules_rebuilt_unhealthy);
 }
 
 /// #5404 (P1), #4472 and #5403: read the twelve GuardianSparkRuntime claim-lifecycle values into
@@ -243,6 +267,93 @@ template <typename Runtime>
     s.detach_claim_failures = rt.detach_claim_failures();
     s.detach_post_commit_failures = rt.detach_post_commit_failures();
     s.claims_dropped_at_stop = rt.claims_dropped_at_stop();
+    return s;
+}
+
+/// #7658: heartbeat keys for the three Spark runtime catch counters (GuardianSparkRuntime's
+/// health_probe_failures / sweep_snapshot_failures / sweep_health_query_failures). Each counts a
+/// swallowed exception that was visible nowhere before this export (the throw itself is still not
+/// logged). The fleet reader MUST key on these exact strings.
+inline constexpr char kGuardianHealthProbeFailuresTag[] = "yuzu.guardian_health_probe_failures";
+inline constexpr char kGuardianSweepSnapshotFailuresTag[] = "yuzu.guardian_sweep_snapshot_failures";
+inline constexpr char kGuardianSweepHealthQueryFailuresTag[] =
+    "yuzu.guardian_sweep_health_query_failures";
+
+/// #7658: the three Spark runtime catch counters. A SEPARATE struct from GuardianHealthStats on
+/// purpose: GuardianHealthStats is pinned 1:1 to the server's SUM table and is sparse (0 omits),
+/// whereas these three are "should stay 0" fault counters the fleet reads as a COUNT OF AGENTS,
+/// so a measured 0 must be distinguishable from "not measured". The tag set is therefore
+/// presence-gated, not sparse: GuardianEngine::spark_fault_stats() returns nullopt while
+/// prefer_spark_ is false (or no runtime is wired), which emits NOTHING, and an engaged optional
+/// emits all three INCLUDING 0. The denominator is the full trio with a valid presence tag.
+struct GuardianSparkFaultStats {
+    std::uint64_t health_probe_failures{0};
+    std::uint64_t sweep_snapshot_failures{0};
+    std::uint64_t sweep_health_query_failures{0};
+};
+
+/// Populate `tags` with the three Spark runtime catch counters (the ONE emitter for
+/// GuardianSparkFaultStats): nothing for nullopt, all three (zero included) when engaged.
+///
+/// WRITE ORDER IS LOAD-BEARING (#7658, the companion-before-marker discipline of
+/// tests/test_guardian_heartbeat_wiring_lexical.py invariant (e)). The fleet reader counts an
+/// agent on the PRESENCE tag (kGuardianHealthProbeFailuresTag, row 0 of the server's table) and
+/// requires both siblings beside it. So all three value strings are built FIRST (any exception
+/// there happens before the map is touched, and the trio drops cleanly), the two siblings are
+/// inserted next, and the presence tag is inserted LAST: a failure during the writes can leave
+/// siblings without the presence tag, but never the presence tag without its siblings (which
+/// would read as a clean 0 for counters never sent). A failure AFTER the first insert therefore
+/// leaves a PARTIAL set, which the server counts once in
+/// yuzu_fleet_agents_guardian_spark_fault_tag_rejected for that beat (it is not counted as
+/// reporting, in any count); only a failure before any insert drops the trio cleanly.
+template <typename TagMap>
+void emit_guardian_spark_fault_tags(TagMap& tags, const std::optional<GuardianSparkFaultStats>& s) {
+    if (!s)
+        return;
+    std::string probe = std::to_string(s->health_probe_failures);
+    std::string snapshot = std::to_string(s->sweep_snapshot_failures);
+    std::string health_query = std::to_string(s->sweep_health_query_failures);
+    tags[kGuardianSweepSnapshotFailuresTag] = std::move(snapshot);
+    tags[kGuardianSweepHealthQueryFailuresTag] = std::move(health_query);
+    tags[kGuardianHealthProbeFailuresTag] = std::move(probe); // presence tag LAST
+}
+
+/// #10159: the Spark fix path's state. Presence-gated like GuardianSparkFaultStats: nullopt while
+/// prefer_spark_ is false or no runtime is wired.
+struct GuardianSparkFixStats {
+    bool fix_disabled{false};         ///< --spark-fix-disable
+    std::uint64_t reports_dropped{0}; ///< fix or drift reports lost since the process started
+};
+
+inline constexpr char kGuardianFixDisabledTag[] = "yuzu.guardian_fix_disabled";
+inline constexpr char kGuardianFixReportsDroppedTag[] = "yuzu.guardian_fix_reports_dropped";
+/// The server refuses a larger count, so the agent saturates here.
+inline constexpr std::uint64_t kGuardianFixReportsDroppedCeiling = 1'000'000'000;
+
+/// The ONE emitter for GuardianSparkFixStats: nothing for nullopt, both tags otherwise. The
+/// presence tag (kGuardianFixDisabledTag) is inserted LAST, so a throw cannot leave it without
+/// the count beside it.
+template <typename TagMap>
+void emit_guardian_spark_fix_tags(TagMap& tags, const std::optional<GuardianSparkFixStats>& s) {
+    if (!s)
+        return;
+    std::string dropped =
+        std::to_string(std::min(s->reports_dropped, kGuardianFixReportsDroppedCeiling));
+    std::string disabled = s->fix_disabled ? "1" : "0";
+    tags[kGuardianFixReportsDroppedTag] = std::move(dropped);
+    tags[kGuardianFixDisabledTag] = std::move(disabled); // presence tag LAST
+}
+
+/// #7658: read the three GuardianSparkRuntime catch counters into a GuardianSparkFaultStats: the
+/// ONE place the runtime accessor -> field mapping lives, so a swapped pair is caught by a test of
+/// this function (the sibling of guardian_spark_claim_health_stats). Each read is a relaxed atomic
+/// load. A template over the runtime type so this header stays free of the runtime's includes.
+template <typename Runtime>
+[[nodiscard]] GuardianSparkFaultStats guardian_spark_fault_stats(const Runtime& rt) {
+    GuardianSparkFaultStats s;
+    s.health_probe_failures = rt.health_probe_failures();
+    s.sweep_snapshot_failures = rt.sweep_snapshot_failures();
+    s.sweep_health_query_failures = rt.sweep_health_query_failures();
     return s;
 }
 

@@ -30,9 +30,13 @@
 #include "guaranteed_state.pb.h"
 
 // rung 7: the spark detection path GuardianEngine wires alongside legacy IGuard.
+#include "guardian_fix_actions.hpp"
+#include "guardian_fix_coordinator.hpp"
+#include "guardian_fix_port.hpp"
 #include "guardian_arm_ack.hpp" // rung 9c PR-2 Unit 5/6: GuardianArmAckLedger, guardian_push_content_id
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats (rung 9c PR-3)
 #include "guardian_baseline_persister.hpp" // #4045
+#include "guardian_boot_epoch.hpp" // parse_guardian_decimal
 #include "guardian_backend.hpp" // GuardianBackend, guardian_backend_from_state/label (F7)
 #include "guardian_convergence_scheduler.hpp"
 #include "guardian_drift_event.hpp" // apply_drift_to_event (shared with the spark path)
@@ -244,7 +248,10 @@ struct BaselineRecord {
 
 /// What guardian_persist_baseline did (#4045). Refused is NOT a failure: the #4021 overwrite
 /// guard kept an existing same-target record (first capture wins), so a caller that retries
-/// failures must not retry it. Failed covers a null store and a kv->set failure.
+/// failures must not retry it. Failed covers a null store, a kv->set failure and (#9077) a failed
+/// re-check read of the existing record: the write is refused and the capture is NOT consumed, so
+/// the Spark persister keeps it staged and retries (a new value here would be treated as done and
+/// erased by the persister).
 enum class BaselinePersistOutcome { Written, Refused, Failed };
 
 /// Gate 2 governance (security-guardian): NOT `_locked` despite the name every
@@ -253,7 +260,7 @@ enum class BaselinePersistOutcome { Written, Refused, Failed };
 /// worker thread that must NEVER take `GuardianEngine::mtx_` (guardian_persist_baseline's
 /// call site). Named without the suffix so a future maintainer doesn't add
 /// engine-state access here on the false assumption mtx_ is already held.
-BaselineReadOutcome read_baseline_record(KvStore& kv, const std::string& rule_id,
+BaselineReadOutcome read_baseline_record(IJournalStore& kv, const std::string& rule_id,
                                          BaselineRecord& out) {
     auto raw = kv.get_entry(kKvNamespace, make_baseline_key(rule_id));
     if (!raw)
@@ -310,7 +317,7 @@ BaselineReadOutcome read_baseline_record(KvStore& kv, const std::string& rule_id
 /// genuinely Absent record from a read error, a malformed record or a fingerprint mismatch
 /// (which stays Ok); the return value and logging are unchanged. Only the shared seed block in
 /// reconcile_rule_locked passes it.
-std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string& rule_id,
+std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::string& rule_id,
                                                    const std::string& fingerprint,
                                                    BaselineReadOutcome* outcome = nullptr) {
     BaselineRecord rec;
@@ -338,7 +345,7 @@ std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string
     return rec.hash;
 }
 
-/// Persist a newly-captured baseline. Takes `KvStore*` by raw pointer (not
+/// Persist a newly-captured baseline. Takes `IJournalStore*` by raw pointer (not
 /// `GuardianEngine&`/`this`) so it is safe to call from a guard worker thread via a
 /// callback: the worker must never reach back into GuardianEngine state or take
 /// its lock (see emit_guard_event's own doc), and `kv_` outlives every guard
@@ -365,10 +372,17 @@ std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string
 /// drift. A genuinely ABSENT record, a malformed one (self-heals — it was
 /// already unrecoverable), or one for a DIFFERENT fingerprint (a genuine
 /// retarget) all still write normally. A read failure on THIS (persist-side) re-
-/// read degrades to "write anyway" — the pre-existing, narrower posture — logged
-/// distinctly, so a KV outage cannot indefinitely wedge a rule out of ever
-/// getting a persisted baseline at all.
-BaselinePersistOutcome guardian_persist_baseline(KvStore* kv, const std::string& rule_id,
+/// read REFUSES the write and returns Failed (#9077, owner ruling 2026-12-15, reversing the
+/// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
+/// exactly the case the guard exists for, and the write that would follow is the
+/// one that can permanently replace a good record with drifted content. On Spark
+/// nothing is lost by refusing: the persister keeps a Failed capture staged and
+/// retries it once the store reads again (an intact record then Refuses it, an
+/// absent one is written). On the legacy path the capture itself is dropped (the
+/// FileGuard fires on_baseline once and discards the outcome): the next arm seeds
+/// from the intact record if one is readable, else captures the file afresh. The live rule keeps judging against its fresh
+/// capture until that re-arm (the refused window).
+BaselinePersistOutcome guardian_persist_baseline(IJournalStore* kv, const std::string& rule_id,
                                                  const std::string& fingerprint,
                                                  const std::string& hash) {
     if (!kv)
@@ -392,10 +406,10 @@ BaselinePersistOutcome guardian_persist_baseline(KvStore* kv, const std::string&
         break; // nothing usable on record - safe to write
     case BaselineReadOutcome::ReadError:
         spdlog::warn("Guardian: could not re-check rule '{}''s persisted baseline before "
-                    "writing (KV read error) - writing the fresh capture anyway rather than "
-                    "risk wedging the rule out of ever getting a persisted baseline",
+                    "writing (KV read error) - NOT writing the fresh capture, keeping whatever "
+                    "record is on disk (#9077)",
                     log_id_token(rule_id));
-        break;
+        return BaselinePersistOutcome::Failed;
     }
     nlohmann::json j;
     j["schema"] = kBaselineSchemaVersion;
@@ -959,8 +973,10 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     }
     // A throw here (lock) leaves the persisted entries staged, and a later pass that is not
     // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
-    // record with the same fingerprint (it is erased then); after a read error, or with the
-    // record absent or malformed, the capture is written again.
+    // record with the same fingerprint (it is erased then); with the record absent or malformed
+    // the capture is written again; after a read error nothing is written and it stays staged
+    // (Failed, #9077): a persistent per-key read fault keeps it staged, retried under the
+    // worker back-off and counted in persist_failures_.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
     return out;
@@ -1041,12 +1057,25 @@ std::expected<void, std::string> GuardianEngine::start_local() {
 
     refresh_count_locked();
 
+    // A stored generation is accepted only as a whole unsigned decimal in uint64 range. Trailing
+    // text ("5abc"), an empty value, a sign or an out-of-range value is REJECTED and handled
+    // exactly as an absent key: policy_generation_ stays 0 (the KV read stops at an embedded NUL,
+    // so the engine sees only the part before it; parse_guardian_decimal itself rejects a NUL).
+    // The generation is re-established by the server's next full_sync (the heartbeat reconcile
+    // sends one to an agent reporting behind) or by a delta push at a higher generation, and the
+    // persist after a full_sync overwrites the bad key. Rejecting (rather than failing the load) keeps cached
+    // rules armed; the cost is the same one an absent key already has - until that push arrives
+    // the stale-full_sync refusal compares against 0, so it cannot protect against an older push
+    // in that window. A prefix of a damaged value cannot be shown to be the value the server
+    // raised, so reading "5abc" as 5 is no safer than reading nothing. Leading zeros are
+    // accepted ("007" is 7), as parse_guardian_decimal does for the boot epoch.
     if (auto raw = kv_->get(kKvNamespace, kKeyGen); raw.has_value()) {
-        std::uint64_t parsed = 0;
-        const auto& s = *raw;
-        [[maybe_unused]] auto [_, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
-        if (ec == std::errc{})
-            policy_generation_ = parsed;
+        if (const auto parsed = parse_guardian_decimal(*raw))
+            policy_generation_ = *parsed;
+        else
+            spdlog::warn("Guardian: stored {} is not a whole unsigned decimal (length {}); "
+                         "treating the generation as absent",
+                         kKeyGen, raw->size());
     }
 
     // rung 9c PR-2 Unit 6 (§R5.3's own boot note: "start_local() also receives
@@ -1364,6 +1393,13 @@ void GuardianEngine::stop() {
     // staged while it was winding down, and re-running is safe because persist() erases the
     // durably-written prefix, so a record is never written under two keys.
     stop_journal_flush_locked("journal_flush_1", /*final_flush=*/false);
+    // No more writes from here. The observer is cleared first, so no pass leaves a
+    // drift for a coordinator that has stopped listening.
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_->request_stop();
+    }
     if (spark_runtime_)
         spark_runtime_->begin_stop();
     // rung 9c PR-2 Unit 6 (§R5.5): retire acknowledgment candidates and prevent
@@ -1373,6 +1409,10 @@ void GuardianEngine::stop() {
     // receipts whose claims begin_stop() just started tearing down.
     ack_ledger_->retire();
     boot_app_open_ = false; // #5513: no application is current after retire()
+    // After begin_stop(), which wakes a recheck waiting on a read. A write already
+    // running is not waited for; active_io_workers() counts it.
+    if (fix_coordinator_)
+        fix_coordinator_->stop();
     if (spark_scheduler_)
         spark_scheduler_->stop();
     if (spark_drain_worker_) {
@@ -2237,9 +2277,33 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
         std::lock_guard lock(mtx_);
         if (spark_runtime_)
             s = guardian_spark_claim_health_stats(*spark_runtime_);
+        if (fix_coordinator_)
+            s.fix_writes_stalled = fix_coordinator_->stalled_writes();
     }
+    // #7658: filled after the lock is released, like ack_maint_exceptions: engine atomics.
     s.ack_maint_exceptions = ack_maint_exceptions();
+    s.rules_skipped = rules_skipped();
+    s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     return s;
+}
+
+std::optional<GuardianSparkFixStats> GuardianEngine::spark_fix_stats() const { // #10159
+    if (!prefer_spark_)
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_ || stopped_ || spark_availability_ != SparkAvailability::Available)
+        return std::nullopt;
+    return GuardianSparkFixStats{spark_fix_disabled_,
+                                 fix_coordinator_ ? fix_coordinator_->dropped_records() : 0};
+}
+
+std::optional<GuardianSparkFaultStats> GuardianEngine::spark_fault_stats() const { // #7658
+    if (!prefer_spark_) // const, immutable for the object's lifetime: no lock needed to decide
+        return std::nullopt;
+    std::lock_guard lock(mtx_);
+    if (!spark_runtime_)
+        return std::nullopt;
+    return guardian_spark_fault_stats(*spark_runtime_);
 }
 
 std::map<SparkType, std::uint64_t> GuardianEngine::unsupported_counts_by_type() const {
@@ -2401,6 +2465,19 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         ack_ledger_->decide_retry(push.policy_generation(), content_id, push.full_sync(),
                                   *spark_runtime_) == GuardianArmAckLedger::RetryDecision::Suppress)
         return ack_ledger_->applied_count();
+
+    // A push identical to the last one applied, while this agent still reports another
+    // generation, is taken for the server retrying: it must not restart a given-up fix
+    // policy. emit_verdicts is set only by an operator, so such a push is never a retry.
+    repush_is_retry_ = !push.emit_verdicts() && !content_id.empty() &&
+                       content_id == last_applied_content_id_ &&
+                       push.policy_generation() == last_applied_generation_ &&
+                       (boot_unresolved_ || policy_generation_ != push.policy_generation());
+    // Recorded before the rule loop: a push cut short and retried must not restart the
+    // policies of the rules ahead of the failure on every retry.
+    last_applied_content_id_ = content_id;
+    last_applied_generation_ = push.policy_generation();
+    fix_repush_marks_ = 0;
 
     // Supersedes whatever the previous push's application still had pending (a stale
     // receipt from a superseded generation can never satisfy this one - see
@@ -3162,6 +3239,11 @@ std::string GuardianEngine::last_full_sync_rebuild_line_for_test() const {
     return last_full_sync_rebuild_line_for_test_;
 }
 
+std::size_t GuardianEngine::last_fix_repush_marks_for_test() const {
+    std::lock_guard lock(mtx_);
+    return fix_repush_marks_;
+}
+
 std::size_t GuardianEngine::last_verdict_resync_marked_for_test() const {
     std::lock_guard lock(mtx_);
     return verdict_resync_marked_;
@@ -3630,8 +3712,9 @@ bool GuardianEngine::start_guard_for_rule_locked(const gpb::GuaranteedStateRule&
             // Captures kv_ BY VALUE (a raw pointer, not `this`/GuardianEngine&) —
             // see guardian_persist_baseline's doc for why that's safe from a guard
             // worker thread.
-            // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write is
-            // logged by guardian_persist_baseline and nothing retries or counts it (the Spark
+            // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write, or a
+            // refused write after a failed re-check read (#9077), is logged by
+            // guardian_persist_baseline and nothing retries or counts it (the Spark
             // path, by contrast, retries and counts; see the "Scope" note above
             // kBaselineSchemaVersion and the #4045 row in docs/spark-legacy-delta-registry.md).
             fcfg.on_baseline = [kv = kv_, rule_id = rule.rule_id(),
@@ -3914,16 +3997,31 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
     if (try_spark) {
         // Capability set: registered AND ARMABLE (not boot-inert) mechanisms (#4685) -
         // NOT spark_heartbeat.hpp's own inert-filtering, which excludes the UNION of
-        // boot-inert and runtime-degraded. A mechanism mid a TRANSIENT runtime-degraded
+        // boot-inert and every runtime cause. A mechanism mid a TRANSIENT runtime-degraded
         // episode (Registry's sweeper / File's worker, three consecutive failed passes)
         // still accepts watch() and serves it once a pass next succeeds, so it must stay
         // armable here - filtering it out would strand every rule of that type
         // Unsupported for the whole episode with nothing to proactively re-reconcile on
         // recovery (the bug this fixes). Only a mechanism that could not bind its OS
-        // facility at start() (every watch() refused) is excluded. `registered` tracks
-        // every type this engine has ANY mechanism for, regardless of boot_inert - it
-        // backs the Unsupported-branch log split below (never-registered vs
-        // registered-but-boot-inert).
+        // facility at start() (every watch() refused) is excluded. A DEAD Linux or Windows
+        // Service worker is inert (#8985) yet is NOT excluded either: boot_inert is never set
+        // by a runtime cause, so its rule stays in this set and is not reclassified
+        // Unsupported. A new arm attempt is refused by watch() and logged; where a refused arm
+        // lands under prefer_spark is a flip-time check (design doc R5.7 (g)(5), the #8985
+        // owner ruling). A stalled or bus-lost Service worker is inert but still accepts
+        // watch(). A File worker stalled inside a pass (an active interval past the 180 s
+        // stall deadline, #8985) never sets boot_inert, so Guardian still treats it as armable:
+        // its rule stays in this set and is not reclassified Unsupported, and the stall clears
+        // when the pass ends (a pass that never ends needs an agent restart). If the mechanism
+        // lock is held across the stalled interval, either by the worker's own pass or by a
+        // caller thread the worker is waiting on, watch() waits for it rather than failing.
+        // The arm below is a non-waiting attach: its backend call runs on a detached runtime
+        // worker, a claim unresolved after backend_op_deadline (5 s default) is abandoned as
+        // Wedged on the next heartbeat maintenance tick, and a worker blocked inside watch()
+        // holds the per-type mechanism-operations mutex (SparkEngine arm_impl), so other File
+        // arms and disarms queue behind it. `registered` tracks every type this engine has ANY
+        // mechanism for, regardless of boot_inert - it backs the
+        // Unsupported-branch log split below (never-registered vs registered-but-boot-inert).
         std::set<SparkType> supported;
         std::set<SparkType> registered;
         if (spark_engine_)
@@ -4004,9 +4102,15 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             if (res->verdict_forced)
                 ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
-                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
+                if (!repush_is_retry_) {
+                    spark_runtime_->mark_repushed(rule.rule_id());
+                    ++fix_repush_marks_;
+                }
+                if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed) {
                     preserved_tally_.note(rule.rule_id());
-                else
+                    // #7658: the CONFIRMED skip only; the pending skip below is not counted.
+                    rules_skipped_.fetch_add(1, std::memory_order_relaxed);
+                } else
                     preserved_tally_.note_pending(rule.rule_id());
             } else {
                 // #5719: a NON-skipped Armed or Accepted outcome is a rule the runtime (re)built.
@@ -4029,8 +4133,13 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     const bool forced_applies = forced != forced_rebuilds_.end() &&
                                                 !forced_target_key.empty() &&
                                                 forced->second.key == forced_target_key;
-                    rebuild_tally_.note(rule.rule_id(),
-                                        forced_applies ? forced->second.why : res->rebuild_reason);
+                    const auto effective_why =
+                        forced_applies ? forced->second.why : res->rebuild_reason;
+                    rebuild_tally_.note(rule.rule_id(), effective_why);
+                    // #7658: the EFFECTIVE reason decides, not attach_rule's own (which after a
+                    // scoped detach reads key_busy or first_attach for a faulted key).
+                    if (is_unhealthy_reason(effective_why))
+                        rules_rebuilt_unhealthy_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
             if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
@@ -4065,11 +4174,16 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // placement == Unsupported (F7, #2298 rung 2 / design doc §R2 + §Platform-
         // rejection): a known spark type with NO mechanism registered on this host, OR
         // one that is registered but BOOT-INERT (#4685) - a TRANSIENT runtime-degraded
-        // mechanism is EXCLUDED from this branch (it stays armable, see the capability
-        // set above). A distinct terminal state now, not a legacy fallback - withdraw
-        // from BOTH backends and record it. Enforcement is unchanged from before F7 for
-        // the common off-Windows File/Registry case (legacy already no-ops there); what
-        // changes is reporting. That is NOT a universal guarantee, though:
+        // mechanism (a failed-pass File/Registry episode, or a bus-lost Service worker) is
+        // EXCLUDED from this branch (it stays armable, see the capability set above), and so
+        // is a stalled File or Service worker (a stall clears when its pass ends, and one that
+        // never ends needs an agent restart; it is not a transient episode), and
+        // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so its rule
+        // stays in the supported set; a new arm attempt is refused by watch() and logged). A
+        // distinct terminal state now, not a legacy fallback - withdraw from BOTH backends and
+        // record it. Enforcement is unchanged from before F7 for the common off-Windows
+        // File/Registry case (legacy already no-ops there); what changes is reporting. That is
+        // NOT a universal guarantee, though:
         // classify() keys off the REGISTERED-AND-ARMABLE capability set above, so a
         // registration failure or a registered-but-boot-inert mechanism can also land a
         // rule here on a platform where legacy might otherwise have worked. Fleet-loud
@@ -4099,8 +4213,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     // mechanism's OS facility, so every watch() is refused - a real host
                     // capability was expected and did not come up, distinct from "no
                     // mechanism on this host at all" below. Loud (warn), never emitted
-                    // for a merely runtime-degraded episode (that mechanism stays in
-                    // `supported` above and never reaches this branch at all).
+                    // for a merely runtime-degraded episode (including a File worker stalled
+                    // inside a pass), nor for a dead Service worker
+                    // (those mechanisms stay in `supported` above and never reach this
+                    // branch at all).
                     last_unsupported_log_for_test_.level = UnsupportedLogLevel::Warn;
                     spdlog::warn("Guardian: rule '{}' classified unsupported ({} is "
                                  "registered but initialisation refused at start() "
@@ -4283,6 +4399,8 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
             maint.page_interval = test_page_interval_;
         if (test_prune_interval_.count() > 0)
             maint.prune_interval = test_prune_interval_;
+        if (test_send_stall_threshold_.count() > 0)
+            maint.send_stall_threshold = test_send_stall_threshold_;
         spark_drain_worker_ = std::make_unique<GuardianOutboxDrainWorker>(
             *spark_runtime_, std::move(journaled_send),
             test_periodic_bound_ms_ > 0 ? test_periodic_bound_ms_
@@ -4300,6 +4418,23 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         if (prefer_spark_) {
             spark_scheduler_->start();
             spark_drain_worker_->start();
+            // The fix path, last so nothing after it can fail: no rule arms until this
+            // function returns, so every enforce rule is signalled from its first pass.
+            // --spark-fix-disable builds no fix path at all: drifts are reported by the
+            // evaluation itself and no fixer thread exists.
+            auto actions = spark_fix_disabled_ ? nullptr
+                           : test_fix_actions_ ? test_fix_actions_
+                                               : make_platform_fix_actions();
+            if (spark_fix_disabled_)
+                spdlog::info("Guardian: spark fixing disabled by --spark-fix-disable - enforce "
+                             "rules on the spark path report drift and are not fixed");
+            if (actions) {
+                fix_coordinator_ = std::make_unique<GuardianFixCoordinator>(
+                    std::move(actions), std::make_shared<RuntimeFixPort>(spark_runtime_));
+                spark_runtime_->set_fix_observer(fix_coordinator_->observer());
+                spark_runtime_->set_fix_dispatcher(fix_coordinator_->dispatcher());
+                spdlog::info("Guardian: spark fixing enabled");
+            }
         }
 
         spark_engine_ = engine;
@@ -4328,6 +4463,11 @@ void GuardianEngine::rollback_spark_wiring_locked(SparkEngine* engine, bool regi
     // and without this the join below blocks BOOT for the length of that pass.
     if (lifecycle_journal_)
         lifecycle_journal_->request_stop();
+    if (fix_coordinator_) {
+        spark_runtime_->set_fix_dispatcher({});
+        spark_runtime_->set_fix_observer({});
+        fix_coordinator_.reset();
+    }
     if (spark_drain_worker_)
         spark_drain_worker_->stop();
     spark_drain_worker_.reset();
@@ -4369,7 +4509,7 @@ std::size_t GuardianEngine::active_io_workers() const {
     // producers' events - always live (constructed unconditionally, not gated on
     // prefer_spark_), and its injected `send` callback reaches AgentImpl state the
     // exact same way (guardian_sink_stream_ + stream_write_mu_ via emit_guardian_
-    // event()). All FOUR must be summed here: this is the orphan-exit contract's
+    // event()). All of them must be summed here: this is the orphan-exit contract's
     // sole source of truth (hard_exit.hpp / guardian_io_executor.hpp) -
     // main.cpp/service_win.cpp refuse normal C++ teardown while this is nonzero, and
     // a source left out of the sum would let a detached worker survive teardown
@@ -4381,6 +4521,9 @@ std::size_t GuardianEngine::active_io_workers() const {
     if (spark_drain_worker_)
         n += spark_drain_worker_->active_send_workers();
     n += legacy_sink_executor_->active_worker_count();
+    // Fifth: the fix coordinator's detached fixer threads, which may be inside a write.
+    if (fix_coordinator_)
+        n += fix_coordinator_->active_workers();
     return n;
 }
 
@@ -4419,13 +4562,30 @@ void guardian_emit_drift_for_test(
 // nothing else about them changes. Needed because the real call site
 // (`FileGuard::Config::on_baseline`) fires only from a running Windows-only
 // guard worker thread, which this platform's tests cannot exercise end-to-end.
-void guardian_persist_baseline_for_test(KvStore& kv, const std::string& rule_id,
+void guardian_persist_baseline_for_test(IJournalStore& kv, const std::string& rule_id,
                                         const std::string& fingerprint,
                                         const std::string& hash) {
-    guardian_persist_baseline(&kv, rule_id, fingerprint, hash);
+    (void)guardian_persist_baseline(&kv, rule_id, fingerprint, hash);
 }
 
-std::optional<std::string> guardian_seed_baseline_for_test(KvStore& kv,
+// #9077: the same forwarder, returning the outcome by name so a test can tell Failed (the
+// Spark persister keeps the capture staged and retries) from Refused (it erases it).
+std::string guardian_persist_baseline_outcome_for_test(IJournalStore& kv,
+                                                       const std::string& rule_id,
+                                                       const std::string& fingerprint,
+                                                       const std::string& hash) {
+    switch (guardian_persist_baseline(&kv, rule_id, fingerprint, hash)) {
+    case BaselinePersistOutcome::Written:
+        return "written";
+    case BaselinePersistOutcome::Refused:
+        return "refused";
+    case BaselinePersistOutcome::Failed:
+        break;
+    }
+    return "failed";
+}
+
+std::optional<std::string> guardian_seed_baseline_for_test(IJournalStore& kv,
                                                            const std::string& rule_id,
                                                            const std::string& fingerprint) {
     return guardian_seed_baseline(kv, rule_id, fingerprint);

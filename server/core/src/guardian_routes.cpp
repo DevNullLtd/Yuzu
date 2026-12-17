@@ -4,10 +4,16 @@
 
 #include "guardian_routes.hpp"
 
+#include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
+#include "guardian_rule_error.hpp"      // guardian_rule_error_is_store_fault: shared with REST and MCP
+#include "mcp_retry.hpp"                // mcp::kMcpStoreFaultRetryMs
+
 #include "guaranteed_state_store.hpp"
 #include "guardian_runbook_pointer.hpp"
 #include "baseline_store.hpp"
 #include "http_route_sink.hpp"
+#include "guardian_baseline_model.hpp" // shared drift rule + list summary
+#include "guardian_baseline_store_map.hpp"
 #include "guardian_form_render.hpp"
 #include "guardian_model.hpp" // #4037 — shared per-guard census builder
                               // (guardian_rule_agent_status_rows), so this
@@ -230,6 +236,9 @@ struct StateRollup {
     // it is excluded from total(); every surface that draws a compliance figure from this
     // rollup shows it beside the figure, never a clean headline over it.
     int64_t uncertain = 0;
+    // Offline agents whose last reported state is errored (#7553). Not a bucket: those pairs are
+    // already in unk.
+    int64_t off_err = 0;
     int64_t total() const { return ok + drift + err + unk + notimpl; }
 };
 std::unordered_map<std::string, StateRollup>
@@ -243,6 +252,8 @@ rollup_by_rule(const std::vector<yuzu::server::GuardianAgentRuleStatus>& rows,
         else if (st == "drifted") ++c.drift;
         else if (st == "errored") ++c.err;
         else ++c.unk;
+        if (s.state == "errored" && !online.count(s.agent_id))
+            ++c.off_err;
         if (s.order_uncertain || s.projection_pending)
             ++c.uncertain;
     }
@@ -372,10 +383,11 @@ std::atomic<std::uint64_t> g_matrix_stale_count{0};
 void note_platform_matrix_stale(yuzu::MetricsRegistry* metrics, std::string_view agent_id,
                                 std::string_view rule_id, std::string_view spark_type) {
     // The metric label is the CLOSED set advertised in docs/user-manual/metrics.md — never
-    // the raw authored token. spark.type is operator-authored free text with no membership
-    // check on the create/update path (guardian_rule_spec.cpp's derive_rule_spec validates
-    // only non-emptiness), so passing it through verbatim would let a privileged operator
-    // mint an unbounded, never-evicted Prometheus series per distinct typo/garbage value —
+    // the raw authored token. spark.type is operator-authored free text. derive_rule_spec
+    // (guardian_rule_spec.cpp) now refuses a type the server does not publish on create and
+    // update, but a rule stored before that check (or written past it) can still carry one, so
+    // passing it through verbatim would let a stored typo/garbage value
+    // mint an unbounded, never-evicted Prometheus series per distinct value, which is
     // exactly what docs/observability-conventions.md's closed/bounded/pre-seeded-label rule
     // exists to prevent (precedent: dispatch_confined_arms.hpp's kQuarantineGateOutcomes
     // drives both the pre-seed and the emit side from one closed constant). The raw token
@@ -767,7 +779,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
             const std::string life = std::string("<span class=\"gs-cpill") + (deployed ? " on" : "") + "\">" +
                 (deployed ? "&#9679; deployed" : "&#9675; draft") + "</span>";
             const std::string pending =
-                baseline_members_drifted(b)
+                baseline_members_drifted(b.lifecycle, b.deployed_snapshot, members)
                     ? "<span class=\"gs-cpill sev-medium\">changes pending</span>"
                     : "";
 
@@ -800,6 +812,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
     // log), a quiet guard does not vanish from "needs attention" once its events age out.
     int64_t cc_ok = 0, cc_drift = 0, cc_err = 0, cc_unk = 0, cc_notimpl = 0, cc_uncertain = 0;
     int guards_drifting = 0, drift_instances = 0, guards_errored = 0;
+    int guards_errored_offline = 0; // errored on offline agents only (#7553)
     for (const auto& r : rules) {
         auto it = by_rule.find(r.rule_id);
         if (it == by_rule.end()) continue;
@@ -808,6 +821,7 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
         cc_uncertain += c.uncertain;
         if (c.drift > 0) { ++guards_drifting; drift_instances += static_cast<int>(c.drift); }
         if (c.err > 0) ++guards_errored;
+        else if (c.off_err > 0) ++guards_errored_offline;
     }
     // notimpl is IN the denominator on purpose: you are not "100% compliant" when
     // targeted Macs/Linux boxes can't be enforced, so the headline % must drop.
@@ -961,7 +975,12 @@ std::string GuardianRoutes::render_status_fragment(const std::string& view) cons
     html += navcard(std::to_string(fail), fail ? "bad" : "good", "Enforcement failures", "last 7d",
                     "gsGoView('guard','drift')");
     html += navcard(std::to_string(guards_errored), guards_errored ? "bad" : "good", "Unhealthy Guards",
-                    "errored / watch-deaf now", "gsGoView('guard','unhealthy')");
+                    "errored / watch-deaf now" +
+                        (guards_errored_offline > 0
+                             ? " &middot; " + std::to_string(guards_errored_offline) +
+                                   " more on offline agents only"
+                             : std::string{}),
+                    "gsGoView('guard','unhealthy')");
     html += "</div>";
 
     // Last 24 hours: one more rule_activity() call with a 24 h window (the 7-day
@@ -1144,6 +1163,9 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
     if (!*rule)
         return fail("No such Guard: " + rule_id);
 
+    // The row as read: the store lands the rewrite below only while the stored rule still equals
+    // it, so a parallel edit is refused instead of reverted by this whole-row write (#8952 D-up-1).
+    const GuaranteedStateRuleRow read_rule = **rule;
     (*rule)->enabled = enabled;
     // ADR-0033 §9: no audit row, no mutation. Disabling an enforcing Guard is the most
     // security-relevant change here, so it must not be the unaudited route around the
@@ -1154,10 +1176,21 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
                                        "success", "GuaranteedState", rule_id, audit_detail))
         return fail("The audit record could not be written, so the change was not applied. "
                     "Try again.");
-    if (auto r = store_->update_rule(**rule); !r) {
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.update",
-                                            "failure", "GuaranteedState", rule_id, r.error());
-        return fail("Update failed: " + r.error());
+    if (auto r = store_->update_rule(**rule, &read_rule); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
+                                                "guaranteed_state.rule.update", "failure",
+                                                "GuaranteedState", rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return fail("The rule store is unavailable. Try again shortly.");
+        }
+        const bool conflict = is_conflict_error(r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.rule.update", "failure", "GuaranteedState",
+            rule_id, conflict ? std::string(kGuardianTokenConflict) : r.error());
+        return fail("Update failed: " + std::string(strip_conflict_prefix(r.error())));
     }
 
     // STATE-ONLY (no push). A Guard's enabled flag is global state, not an
@@ -1255,6 +1288,10 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
         updated.name = get("name");
         if (updated.name.empty())
             return fail(400, "Name is required.");
+        // The edit dialog always posts the name, so an unchanged name is never refused: a rule
+        // stored with a longer name before the bound existed stays editable (the other fields).
+        if (updated.name.size() > guardian::kRuleNameMaxBytes && updated.name != (**found).name)
+            return fail(400, std::string(guardian::kRuleNameText) + ".");
     }
     if (req.has_param("enabled")) {
         // Closed 0/1: any other value must not silently disable an enforcing Guard.
@@ -1266,7 +1303,7 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (req.has_param("severity")) {
         const std::string sv = get("severity");
         // Closed enum: severity renders into a CSS class (same as create).
-        if (sv != "critical" && sv != "high" && sv != "medium" && sv != "low")
+        if (!guardian::rule_severity_ok(sv))
             return fail(400, "Severity must be critical, high, medium or low.");
         updated.severity = sv;
     }
@@ -1294,16 +1331,30 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (!detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "success", "GuaranteedState",
                                        rule_id, updated.name))
         return audit_unavailable(res);
-    if (auto r = store_->update_rule(updated); !r) {
+    if (auto r = store_->update_rule(updated, &**found); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.update store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            res.status = 503;
+            res.set_content(
+                detail::a4_error(res, "Guardian rule store unavailable",
+                                 detail::A4ErrorOpts{.retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"}),
+                "application/json");
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure",
+                                                "GuaranteedState", rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return;
+        }
         const bool conflict = is_conflict_error(r.error());
         res.status = conflict ? 409 : 400;
         res.set_content(detail::a4_error(res, std::string(strip_conflict_prefix(r.error()))),
                         "application/json");
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure", "GuaranteedState",
-                                            rule_id, r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
+            conflict ? std::string(kGuardianTokenConflict) : r.error());
         return;
     }
-    // Last write wins: no concurrency check (#4303), same as the REST PUT.
     res.set_content(nlohmann::json{{"updated", true}, {"version", updated.version}}.dump(),
                     "application/json");
 }
@@ -1343,10 +1394,20 @@ void GuardianRoutes::delete_guard_action(const httplib::Request& req, httplib::R
                                        rule_id, (*found)->name))
         return audit_unavailable(res);
     if (auto r = store_->delete_rule(rule_id); !r) {
-        res.status = 404;
-        res.set_content(detail::a4_error(res, r.error()), "application/json");
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "failure", "GuaranteedState",
-                                            rule_id, r.error());
+        const bool fault = guardian_rule_error_is_store_fault(r.error());
+        if (fault)
+            spdlog::warn("guaranteed_state.rule.delete store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+        res.status = fault ? 503 : 404;
+        res.set_content(fault ? detail::a4_error(res, "Guardian rule store unavailable",
+                                                 detail::A4ErrorOpts{
+                                                     .retry_after_ms = mcp::kMcpStoreFaultRetryMs,
+                                                     .remediation = "retry shortly"})
+                              : detail::a4_error(res, r.error()),
+                        "application/json");
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, kVerb, "failure", "GuaranteedState", rule_id,
+            fault ? std::string(kGuardianTokenStoreError) : r.error());
         return;
     }
     // Does NOT unarm agents already enforcing it (#4304): they keep enforcing until
@@ -1369,12 +1430,27 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
         res.set_content(guardian::render_guard_form(banner), "text/html; charset=utf-8");
     };
 
+    // A refused create writes the same `denied` row the REST and MCP twins write
+    // (`guaranteed_state.rule.create`, GuaranteedState, detail = the refusal text). No rule id
+    // exists yet, so the target is empty, as on the same-site refusal. Set-and-proceed like the
+    // dashboard's other denied rows: a lost row sets `Sec-Audit-Failed` and the banner still
+    // renders. The text may echo operator-typed form input (the trigger type), so it passes
+    // `log_key_token`, which folds control bytes and line breaks before the audit store sees it.
+    auto refuse = [&](const std::string& msg) {
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                            "denied", "GuaranteedState", std::string{},
+                                            ::yuzu::log_key_token(msg));
+        fail(msg);
+    };
+
     if (!store_ || !store_->is_open())
         return fail("Guardian store unavailable.");
 
     const std::string name = get("name");
     if (name.empty())
-        return fail("Name is required.");
+        return refuse("Name is required.");
+    if (name.size() > guardian::kRuleNameMaxBytes)
+        return refuse(std::string(guardian::kRuleNameText) + ".");
     // One "Mode" control (Watch | Enforce) replaces the old enforcement-mode +
     // remediation-action pair. Watch = observe & alert (no write-back); Enforce =
     // auto-remediate. The dashboard speaks "Watch"; the stored enforcement_mode
@@ -1389,7 +1465,7 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string trigger = get("trigger_type").empty() ? "registry-value-equals" : get("trigger_type");
     auto sa = guardian::assemble_spark_assertion(trigger, get);
     if (sa.error)
-        return fail(*sa.error);
+        return refuse(*sa.error);
 
     // Remediation params = the resilience policy. Only include fields the operator
     // actually set so blanks fall through to defaults rather than being rejected as
@@ -1419,7 +1495,7 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     auto spec = guardian::derive_rule_spec(body, name, /*version=*/1, /*enabled=*/true,
                                            enforcement_mode);
     if (spec.error)
-        return fail(spec.error->message);
+        return refuse(spec.error->message);
 
     GuaranteedStateRuleRow row;
     row.rule_id = slugify(name) + "-" + short_id(); // matches [A-Za-z0-9._-]+
@@ -1431,10 +1507,10 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     row.enforcement_mode = enforcement_mode;
     // Validate severity against the closed enum — the dashboard renders it into a
     // CSS class attribute, so an unconstrained value is an XSS vector (gov sec-H1).
-    // Anything not in {critical,high,low} (incl. empty/garbage) falls back to medium.
+    // Anything not in the closed set (incl. empty/garbage) falls back to medium.
     {
         const std::string sv = get("severity");
-        row.severity = (sv == "critical" || sv == "high" || sv == "low") ? sv : "medium";
+        row.severity = guardian::rule_severity_ok(sv) ? sv : "medium";
     }
     // The dashboard create-form doesn't expose an os_target choice, so it always
     // stamps Windows — this predates #4252 and is still correct for two of the
@@ -1451,17 +1527,33 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     const std::string now = format_iso_utc(now_epoch_seconds());
     row.created_at = now;
     row.updated_at = now;
-    if (auto session = auth_fn_(req, res)) {
-        row.created_by = session->username;
-        row.updated_by = session->username;
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is created
+    row.created_by = session->username;
+    row.updated_by = session->username;
+
+    if (auto r = store_->create_rule(row); !r) {
+        if (guardian_rule_error_is_store_fault(r.error())) {
+            spdlog::warn("guaranteed_state.rule.create store failure: {}",
+                         ::yuzu::log_key_token(r.error()));
+            (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                                "failure", "GuaranteedState", row.rule_id,
+                                                std::string(kGuardianTokenStoreError));
+            return fail("The rule store is unavailable. Try again shortly.");
+        }
+        const bool conflict = is_conflict_error(r.error());
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.rule.create", conflict ? "failure" : "denied",
+            "GuaranteedState", row.rule_id,
+            conflict ? std::string(kGuardianTokenConflict) : r.error());
+        return fail("Create failed: " + std::string(strip_conflict_prefix(r.error())));
     }
 
-    if (auto r = store_->create_rule(row); !r)
-        return fail("Create failed: " + r.error());
-
-    audit_fn_(req, "guaranteed_state.rule.create", "success", "GuaranteedState", row.rule_id,
-              row.name + " (trigger=" + trigger + ", mode=" + row.enforcement_mode + ", action=" +
-                  action + ")");
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.rule.create",
+                                        "success", "GuaranteedState", row.rule_id,
+                                        row.name + " (trigger=" + trigger + ", mode=" +
+                                            row.enforcement_mode + ", action=" + action + ")");
 
     // Success: a confirmation card in the modal, an out-of-band refresh of the
     // guards list, and a toast (the dashboard's HX-Trigger convention).
@@ -1550,10 +1642,11 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     Baseline b;
     b.name = name;
     b.description = get("description");
-    if (auto session = auth_fn_(req, res)) {
-        b.created_by = session->username;
-        b.updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // as the Guard create: nothing is created
+    b.created_by = session->username;
+    b.updated_by = session->username;
     auto created = baseline_store_->create_baseline(b);
     if (!created)
         return fail("Create failed: " + std::string(strip_conflict_prefix(created.error())));
@@ -1563,8 +1656,9 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         if (auto r = baseline_store_->set_members(id, member_ids); !r)
             return fail("Baseline created, but adding Guards failed: " + r.error());
 
-    audit_fn_(req, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
-              name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
+        name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
 
     // Success: confirmation card in the modal + out-of-band refresh of the
     // baselines list + a toast (the dashboard's HX-Trigger convention).
@@ -1600,8 +1694,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
     if (!baseline_store_ || !baseline_store_->is_open()) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState", baseline_id,
-                  "baseline store unavailable");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
     }
@@ -1613,15 +1708,17 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         // not be misreported as "Baseline not found" and audit-logged
         // "denied" for a baseline that still exists.
         if (!baseline_store_ok) {
-            audit_fn_(req, "guaranteed_state.baseline.deploy", "degraded", "GuaranteedState",
-                      baseline_id, "baseline read degraded");
+            (void)detail::emit_behavioral_audit(
+                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "degraded",
+                "GuaranteedState", baseline_id, "baseline read degraded");
             res.set_content(
                 panel("Deploy failed: baseline store degraded, could not read the baseline. Retry."),
                 "text/html; charset=utf-8");
             return;
         }
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState", baseline_id,
-                  "no such baseline");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
     }
@@ -1634,8 +1731,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // ADR-0055 (baseline_store.hpp get_members_checked doc).
     auto members_result = baseline_store_->get_members_checked(baseline_id);
     if (!members_result) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "degraded", "GuaranteedState",
-                  baseline_id, "member read degraded: " + members_result.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "degraded", "GuaranteedState", baseline_id,
+                                            "member read degraded: " + members_result.error());
         res.set_content(panel("Deploy failed: baseline store degraded, could not read the "
                               "current member set. Retry."),
                         "text/html; charset=utf-8");
@@ -1654,13 +1752,15 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // it, clearing the flag and converging the fleet to the new set. Format: a JSON
     // array of rule_id strings (parsed back in baseline_store.cpp).
     b->deployed_snapshot = nlohmann::json(*members_result).dump();
-    if (auto session = auth_fn_(req, res)) {
-        b->deployed_by = session->username;
-        b->updated_by = session->username;
-    }
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is deployed
+    b->deployed_by = session->username;
+    b->updated_by = session->username;
     if (auto r = baseline_store_->update_baseline(*b); !r) {
-        audit_fn_(req, "guaranteed_state.baseline.deploy", "failure", "GuaranteedState", baseline_id,
-                  "update failed: " + r.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "update failed: " + r.error());
         res.set_content(panel("Deploy failed: " + html_escape(r.error())),
                         "text/html; charset=utf-8");
         return;
@@ -1689,10 +1789,11 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     const std::string deploy = pushed >= 0 ? ("agents=" + std::to_string(pushed))
                                : degraded  ? "a store read degraded - fan-out deferred to reconcile"
                                            : "push not wired/failed";
-    audit_fn_(req, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
-              "GuaranteedState", baseline_id,
-              b->name + " deployed fleet-wide (" + deploy +
-                  ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
+        "GuaranteedState", baseline_id,
+        b->name + " deployed fleet-wide (" + deploy +
+            ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
 
     if (degraded)
         res.set_header(
@@ -1765,16 +1866,19 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // Rename only — preserve lifecycle + deploy stamps + description (the form has
     // no description field, so don't let an absent value wipe it).
     b->name = name;
-    if (auto session = auth_fn_(req, res))
-        b->updated_by = session->username;
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // as the Guard create: nothing is saved
+    b->updated_by = session->username;
     if (auto r = baseline_store_->update_baseline(*b); !r)
         return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
     if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)
         return fail("Saved name, but updating Guards failed: " + r.error());
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
-    audit_fn_(req, "guaranteed_state.baseline.update", "success", "GuaranteedState", baseline_id,
-              name + " (members=" + std::to_string(member_ids.size()) + ")");
+    (void)detail::emit_behavioral_audit(
+        audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",
+        baseline_id, name + " (members=" + std::to_string(member_ids.size()) + ")");
 
     // Member edits to a DEPLOYED baseline only reach agents on the next Re-deploy
     // (no generation bump here — the deferred Q-A behaviour). Nudge the operator.
@@ -1802,23 +1906,26 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
     if (!baseline_store_ || !baseline_store_->is_open()) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "denied", "GuaranteedState", baseline_id,
-                  "baseline store unavailable");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
     }
     auto b = baseline_store_->get_baseline(baseline_id);
     if (!b) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "denied", "GuaranteedState", baseline_id,
-                  "no such baseline");
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
     }
     const bool was_deployed = b->lifecycle == kBaselineDeployed;
     const std::string nm = b->name;
     if (auto r = baseline_store_->delete_baseline(baseline_id); !r) {
-        audit_fn_(req, "guaranteed_state.baseline.delete", "failure", "GuaranteedState", baseline_id,
-                  "delete failed: " + r.error());
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "delete failed: " + r.error());
         res.set_content(panel("Delete failed: " + html_escape(r.error())), "text/html; charset=utf-8");
         return;
     }
@@ -1840,13 +1947,14 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     // stays "success", but the detail and toast say the fleet was not re-converged.
     const bool degraded = was_deployed && pushed == -2;
     const bool not_pushed = was_deployed && pushed == -1;
-    const std::string detail =
+    const std::string outcome_detail =
         nm + (!was_deployed ? " (draft)"
               : degraded    ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
               : not_pushed  ? " (was deployed; push not wired or failed; fleet not re-converged)"
                             : " (was deployed; reconciled agents=" + std::to_string(pushed) + ")");
-    audit_fn_(req, "guaranteed_state.baseline.delete", degraded ? "degraded" : "success",
-              "GuaranteedState", baseline_id, detail);
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                        degraded ? "degraded" : "success", "GuaranteedState",
+                                        baseline_id, outcome_detail);
 
     // Close the modal (its subject is gone) and refresh both lists out-of-band.
     // No main-target content → htmx clears #guardian-modal-content; guardianModalClose
@@ -1910,22 +2018,6 @@ std::string GuardianRoutes::render_events_fragment(const std::string& type_filte
     return html;
 }
 
-bool GuardianRoutes::baseline_members_drifted(const Baseline& b) const {
-    if (b.lifecycle != kBaselineDeployed || b.deployed_snapshot.empty() || !baseline_store_)
-        return false;
-    auto snap = nlohmann::json::parse(b.deployed_snapshot, nullptr, /*allow_exceptions=*/false);
-    if (!snap.is_array())
-        return false;
-    std::vector<std::string> deployed;
-    for (const auto& e : snap)
-        if (e.is_string())
-            deployed.push_back(e.get<std::string>());
-    std::sort(deployed.begin(), deployed.end());
-    auto current = baseline_store_->get_members(b.baseline_id);  // ORDER BY rule_id
-    std::sort(current.begin(), current.end());                   // defensive
-    return current != deployed;
-}
-
 std::string GuardianRoutes::render_baselines_fragment() const {
     if (!baseline_store_ || !baseline_store_->is_open())
         return empty_state("Baseline store unavailable",
@@ -1940,12 +2032,15 @@ std::string GuardianRoutes::render_baselines_fragment() const {
     std::string html;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
-        const bool drifted = baseline_members_drifted(b);
-        const std::size_t members = baseline_store_->member_count(b.baseline_id);
+        const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
-        int inc = 0, exc = 0;
-        for (const auto& a : assign)
-            (a.disposition == kAssignInclude ? inc : exc)++;
+        const auto summary = build_baseline_summary(
+            baseline_record_from_store(b), live_members,
+            baseline_split_assignment(baseline_group_refs_from_store(assign)));
+        const bool drifted = summary.drifted;
+        const std::size_t members = summary.member_count;
+        const std::size_t inc = summary.include_group_count;
+        const std::size_t exc = summary.exclude_group_count;
         const std::string rid = html_escape(b.baseline_id);
         const std::string target =
             assign.empty() ? std::string("No management groups assigned")
@@ -2136,7 +2231,7 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
          bid + "/delete',{confirm:'Delete this baseline? Guards it uniquely delivers will be removed from "
          "agents on the next reconcile.',go:'/guardian'})\">Delete</button></div></div>";
 
-    if (baseline_members_drifted(*b))
+    if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
         h += "<div class=\"gp-banner\">Member Guards changed since last deploy &mdash; "
              "<b>Re-deploy</b> to apply to agents.</div>";
 
@@ -2295,8 +2390,17 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
     return h;
 }
 
-std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_id, bool can_write,
-                                                       bool can_delete) const {
+std::string GuardianRoutes::render_guard_page_fragment(
+    const std::string& guard_id, bool can_write, bool can_delete,
+    const std::optional<std::vector<std::string>>& scope, std::size_t* visible_agents) const {
+    // #4041: an ENGAGED scope (empty included -- deny-all, never the fleet) selects the reduced
+    // page. `nullopt` is the unfiltered caller and leaves every byte below as it was.
+    const bool confined = scope.has_value();
+    std::unordered_set<std::string> in_scope;
+    if (confined)
+        in_scope.insert(scope->begin(), scope->end());
+    if (visible_agents)
+        *visible_agents = 0;
     std::string name = guard_id, severity, os = "all", os_target_raw = "windows", yaml, spec_json;
     bool real_rule = false, enabled = true, enforcing = false, degraded = false;
     if (store_ && store_->is_open()) {
@@ -2422,6 +2526,9 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
                    "<div class=\"gp-placeholder\"><b>Guard status degraded</b><br>"
                    "Check server /healthz.</div>";
         for (const auto& s : *status_rows) {
+            // Filtered BEFORE any count, so the tallies below are over exactly the visible rows.
+            if (confined && in_scope.count(s.agent_id) == 0)
+                continue;
             seen.insert(PairStatusKey{s.agent_id, guard_id});
             DevRow d;
             d.online = hostname.count(s.agent_id) > 0;
@@ -2454,7 +2561,12 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
         // the sites that could actually double-count (fleet/baseline additive
         // rollups) already fire it for the identical (agent, rule) pair whenever
         // those views are rendered.
-        if (baseline_count > 0)
+        //
+        // #4041: never on the REDUCED page. A fold row exists only
+        // for a DEPLOYED Guard whose OS target matches the device, so even an in-scope row tells
+        // a confined caller the Guard sits in a deployed Baseline and which OS it targets: facts
+        // the reduced page otherwise withholds and its REST and MCP twins never give.
+        if (baseline_count > 0 && !confined)
             for (const auto& [aid, aos] : agent_os) {
                 if (has_real_status(seen, aid, guard_id)) continue;
                 if (guardian::guardian_guard_supported_on_platform(aos, spark_type)) continue;
@@ -2479,64 +2591,80 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
     }
     const int64_t d_total = d_ok + d_drift + d_err + d_unk + d_notimpl;
     const int pct = d_total > 0 ? static_cast<int>((d_ok * 100) / d_total) : 0;
+    if (visible_agents)
+        *visible_agents = devs.size();
 
-    // 7-day activity for this guard.
+    // 7-day activity for this guard. A fleet-wide count: never computed for a confined caller
+    // (recomputing it per scope needs an event query with a scope, which does not exist).
     int64_t det = 0; std::string last_activity;
-    if (store_ && store_->is_open())
+    if (!confined && store_ && store_->is_open())
         for (const auto& a : store_->rule_activity(format_iso_utc(now_epoch_seconds() - 7 * 86400)))
             if (a.rule_id == guard_id) { det = a.detected; last_activity = a.last_activity; break; }
 
     const std::string sevclass = severity.empty() ? "" : "sev-" + html_escape(severity);
 
     std::string h = "<a class=\"gp-back\" href=\"/guardian\">&larr; All guards</a>";
-    h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(name) + "</h1>";
-    if (!severity.empty())
-        h += "<span class=\"gp-pill " + sevclass + "\">" + html_escape(severity) + "</span>";
-    h += "<span class=\"gp-pill " + std::string(enforcing ? "enforce" : "observe") + "\">" + mode +
-         "</span><span class=\"gp-pill" + std::string(enabled ? " dep" : "") + "\">" +
-         (enabled ? "&#9679; enabled" : "&#9675; disabled") + "</span></div>"
-         "<div class=\"gp-sub\">Delivered by <b>" + std::to_string(baseline_count) +
-         " Baseline(s)</b> &middot; " + delivered + " &middot; reports on change (heartbeat)</div></div>"
-         "<div class=\"gp-actions\">"
-         "<button class=\"gp-btn accent\" onclick=\"location.reload()\">Refresh</button>"
-         "<button class=\"gp-btn\" onclick=\"gpAction('POST','/fragments/guardian/guard/" +
-         html_escape(guard_id) + "/enabled?value=" + (enabled ? "0" : "1") + "',{confirm:'" +
-         (enabled ? "Disable" : "Enable") +
-         " this Guard? The setting is saved now, but it only reaches agents on the next "
-         "Baseline deploy or reconcile.'})\">" +
-         (enabled ? "Disable" : "Enable") + "</button>";
-    // Edit / Delete: drawn only when the render-time probe passed. Plain data-
-    // attributes; the page shell's delegated handler opens the YuzuDialog (and
-    // hides these buttons when the module did not load).
-    const std::string gp_data = " data-gp-id=\"" + html_escape(guard_id) + "\" data-gp-name=\"" +
-                                html_escape(name) + "\"";
-    if (can_write)
-        h += "<button class=\"gp-btn\" data-gp-act=\"edit\"" + gp_data + " data-gp-severity=\"" +
-             html_escape(severity) + "\" data-gp-enabled=\"" + (enabled ? "1" : "0") +
-             "\" data-gp-mode=\"" + mode + "\">Edit</button>";
-    if (can_delete)
-        h += "<button class=\"gp-btn\" data-gp-act=\"delete\"" + gp_data + ">Delete</button>";
-    h += "</div></div>";
-
-    // What it checks.
-    h += "<div class=\"gp-sech\">What it checks</div>";
-    if (spec_poisoned) {
-        // Distinct from "not available" below: this Guard DOES have a
-        // stored structured spec, but it cannot be safely parsed/displayed
-        // (#2437-class). Must never read as "no spec" or "guard not found".
-        h += "<div class=\"gp-note\">This Guard's stored spec could not be displayed "
-             "(invalid data).</div>";
-    } else if (values_html.empty()) {
-        h += "<div class=\"gp-note\">This Guard's structured spec is not available.</div>";
+    if (confined) {
+        // The reduced page (#4041): the id as title; none of the Guard's definition (name,
+        // severity, mode, enabled state, spec, yaml, the Baselines delivering it), no Edit/Delete
+        // or enable control -- mutations stay global-only -- and a one-line note on the limit.
+        h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(guard_id) +
+             "</h1></div><div class=\"gp-sub\">Limited to the devices you are permitted to "
+             "see.</div></div><div class=\"gp-actions\"><button class=\"gp-btn accent\" "
+             "onclick=\"location.reload()\">Refresh</button></div></div>";
     } else {
-        h += "<div class=\"gp-spec\"><div class=\"k\">Mode</div><div style=\"color:" + mode_color +
-             ";font-weight:600\">" + mode + "</div><div class=\"k\">OS target</div><div>" + html_escape(os) +
-             "</div>" + values_html + "</div>";
+        h += "<div class=\"gp-head\"><div><div class=\"gp-titleline\"><h1>" + html_escape(name) + "</h1>";
+        if (!severity.empty())
+            h += "<span class=\"gp-pill " + sevclass + "\">" + html_escape(severity) + "</span>";
+        h += "<span class=\"gp-pill " + std::string(enforcing ? "enforce" : "observe") + "\">" + mode +
+             "</span><span class=\"gp-pill" + std::string(enabled ? " dep" : "") + "\">" +
+             (enabled ? "&#9679; enabled" : "&#9675; disabled") + "</span></div>"
+             "<div class=\"gp-sub\">Delivered by <b>" + std::to_string(baseline_count) +
+             " Baseline(s)</b> &middot; " + delivered + " &middot; reports on change (heartbeat)</div></div>"
+             "<div class=\"gp-actions\">"
+             "<button class=\"gp-btn accent\" onclick=\"location.reload()\">Refresh</button>"
+             "<button class=\"gp-btn\" onclick=\"gpAction('POST','/fragments/guardian/guard/" +
+             html_escape(guard_id) + "/enabled?value=" + (enabled ? "0" : "1") + "',{confirm:'" +
+             (enabled ? "Disable" : "Enable") +
+             " this Guard? The setting is saved now, but it only reaches agents on the next "
+             "Baseline deploy or reconcile.'})\">" +
+             (enabled ? "Disable" : "Enable") + "</button>";
+        // Edit / Delete: drawn only when the render-time probe passed. Plain data-
+        // attributes; the page shell's delegated handler opens the YuzuDialog (and
+        // hides these buttons when the module did not load).
+        const std::string gp_data = " data-gp-id=\"" + html_escape(guard_id) + "\" data-gp-name=\"" +
+                                    html_escape(name) + "\"";
+        if (can_write)
+            h += "<button class=\"gp-btn\" data-gp-act=\"edit\"" + gp_data + " data-gp-severity=\"" +
+                 html_escape(severity) + "\" data-gp-enabled=\"" + (enabled ? "1" : "0") +
+                 "\" data-gp-mode=\"" + mode + "\">Edit</button>";
+        if (can_delete)
+            h += "<button class=\"gp-btn\" data-gp-act=\"delete\"" + gp_data + ">Delete</button>";
+        h += "</div></div>";
+    }
+
+    if (!confined) {
+        // What it checks.
+        h += "<div class=\"gp-sech\">What it checks</div>";
+        if (spec_poisoned) {
+            // Distinct from "not available" below: this Guard DOES have a
+            // stored structured spec, but it cannot be safely parsed/displayed
+            // (#2437-class). Must never read as "no spec" or "guard not found".
+            h += "<div class=\"gp-note\">This Guard's stored spec could not be displayed "
+                 "(invalid data).</div>";
+        } else if (values_html.empty()) {
+            h += "<div class=\"gp-note\">This Guard's structured spec is not available.</div>";
+        } else {
+            h += "<div class=\"gp-spec\"><div class=\"k\">Mode</div><div style=\"color:" + mode_color +
+                 ";font-weight:600\">" + mode + "</div><div class=\"k\">OS target</div><div>" + html_escape(os) +
+                 "</div>" + values_html + "</div>";
+        }
     }
 
     // Fleet compliance hero.
-    h += "<div class=\"gp-sech\">Fleet compliance &mdash; verdict projected by event order "
-         "(uncertain or pending pairs are flagged)</div>";
+    h += std::string("<div class=\"gp-sech\">") +
+         (confined ? "Compliance across your devices" : "Fleet compliance") +
+         " &mdash; verdict projected by event order (uncertain or pending pairs are flagged)</div>";
     if (d_total == 0) {
         h += "<div class=\"gp-note\">No device has reported this Guard's state yet &mdash; states appear as "
              "deployed agents report (on change).</div>";
@@ -2576,12 +2704,16 @@ std::string GuardianRoutes::render_guard_page_fragment(const std::string& guard_
         h += "<div class=\"gp-tiles\">";
         h += tile(std::to_string(d_drift), d_drift ? "warn" : "good", "Agents drifted",
                   "of " + std::to_string(d_total));
-        h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
-        h += tile(last_activity.empty() ? "&mdash;" : html_escape(last_activity.substr(0, 16)), "", "Last activity", "");
-        h += tile(std::to_string(baseline_count), "info", "Baselines", "delivering this guard");
+        // The activity, last-activity and Baselines tiles are fleet-wide or definition figures: a
+        // confined caller gets only the tile derived from its own visible rows.
+        if (!confined) {
+            h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
+            h += tile(last_activity.empty() ? "&mdash;" : html_escape(last_activity.substr(0, 16)), "", "Last activity", "");
+            h += tile(std::to_string(baseline_count), "info", "Baselines", "delivering this guard");
+        }
         h += "</div>";
     }
-    if (!enforcing)
+    if (!enforcing && !confined)
         h += "<div class=\"gp-note\"><b>Observe guard</b> &mdash; reports drift, no auto-remediation. Switch "
              "to Enforce and a remediation-effectiveness block appears here.</div>";
 
@@ -2860,27 +2992,64 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     // target_type=Agent. `target_type="GuaranteedState"` matches every other
     // rule/guard-scoped verb in this file (guaranteed_state.rule.*,
     // guaranteed_state.baseline.*). GuardianRoutes::AuditFn returns a persist bool,
-    // but both calls below deliberately ignore it (set-and-proceed, the idiom of
-    // this file's read fragments): a transient audit hiccup must not blank this
-    // operator's lens, and a denial is not a leak. Mutations differ: they fail
-    // closed (update/delete/enable) per ADR-0033 §9.
+    // and both view rows below proceed whatever it says (set-and-proceed, the idiom
+    // of this file's read fragments): a transient audit hiccup must not blank this
+    // operator's lens, and a denial is not a leak. The confined row goes through
+    // `emit_behavioral_audit`, so its failure sets `Sec-Audit-Failed: true`; the
+    // global row is a direct call whose result is dropped (unchanged by #4041). Mutations
+    // differ: they fail closed (update/delete/enable) per ADR-0033 §9.
+    //
+    // #4041: read admission is the ADR-0017 list-read gate (`list_read_fn_`), the SAME closure
+    // the REST and MCP twins of this read use, and it is the SOLE read gate (never stacked with
+    // `perm_fn_`). A group-only caller is admitted to its own devices and gets the REDUCED page
+    // (see render_guard_page_fragment); a global holder gets the unchanged full page. An unwired
+    // gate is a misconfiguration and fails closed (503), never an ungated render. The Write and
+    // Delete probes below stay on `perm_fn_` (they only decide which buttons are drawn, and a
+    // confined page draws none): mutations stay global-only.
     sink.Get(R"(/fragments/guardian/guard/([A-Za-z0-9._\-]+)/page)",
             [this](const httplib::Request& req, httplib::Response& res) {
                 if (deny_service_scoped_(req, res)) return;
-                if (!perm_fn_(req, res, "GuaranteedState", "Read")) return;
+                if (!list_read_fn_) {
+                    spdlog::error("GET /fragments/guardian/guard/{{id}}/page: list_read_fn_ "
+                                  "unwired -- misconfigured call site; failing closed");
+                    res.status = 503;
+                    res.set_content("<div class=\"gp-note\">Guard page unavailable.</div>",
+                                    "text/html; charset=utf-8");
+                    return;
+                }
+                auto gate = list_read_fn_(req, res, "GuaranteedState", "Read");
+                if (!gate.admitted) return;
                 const std::string guard_id = req.matches[1].str();
-                if (audit_fn_)
-                    audit_fn_(req, "guaranteed_state.rule.view", "success", "GuaranteedState",
-                              guard_id,
-                              "per-guard fleet-wide agent status drilldown via dashboard fragment");
-                // Render-only capability probe, once per page load: a scratch response
-                // absorbs perm_fn_'s 403 so a denial never touches the real one.
-                httplib::Response probe;
-                const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
-                probe = httplib::Response{};
-                const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
-                res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
-                                "text/html; charset=utf-8");
+                const bool confined = gate.scope.has_value();
+                if (!confined) {
+                    // Unchanged: audit on open, then the full render.
+                    if (audit_fn_)
+                        audit_fn_(req, "guaranteed_state.rule.view", "success", "GuaranteedState",
+                                  guard_id,
+                                  "per-guard fleet-wide agent status drilldown via dashboard fragment");
+                    // Render-only capability probe, once per page load: a scratch response
+                    // absorbs perm_fn_'s 403 so a denial never touches the real one.
+                    httplib::Response probe;
+                    const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
+                    probe = httplib::Response{};
+                    const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
+                    res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
+                                    "text/html; charset=utf-8");
+                    return;
+                }
+                // Confined: render first (the audit row carries the number of device rows shown),
+                // no controls whatever the caller's global Write/Delete grants say. The row goes
+                // through `emit_behavioral_audit` so a persist failure sets `Sec-Audit-Failed:
+                // true`; the page still renders (set-and-proceed, the HTML posture). The global
+                // branch above keeps its direct call, unchanged.
+                std::size_t shown = 0;
+                auto body = render_guard_page_fragment(guard_id, false, false, gate.scope, &shown);
+                (void)detail::emit_behavioral_audit(
+                    audit_fn_, req, res, "guaranteed_state.rule.view", "success",
+                    "GuaranteedState", guard_id,
+                    "per-guard agent status drilldown via dashboard fragment "
+                    "scope=confined agents=" + std::to_string(shown));
+                res.set_content(std::move(body), "text/html; charset=utf-8");
             });
 
     // -- Baselines list ----------------------------------------------------

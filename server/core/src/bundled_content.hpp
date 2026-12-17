@@ -6,6 +6,7 @@
 // type cannot link cleanly against a stale hand-written extern.
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -17,5 +18,8 @@ extern const std::vector<std::string> kBundledSets;
 /// content/plugin-docs/*.json — one manifest per plugin README that has
 /// adopted docs/plugin-readme-standard.md (rule 10), name-sorted; may be empty.
 extern const std::vector<std::string> kBundledPluginDocs;
+/// content/packs/**/*.json: one outbound pack per file, (file name, exact bytes), name-sorted; may
+/// be empty.
+extern const std::vector<std::pair<std::string, std::string>> kBundledOutboundPacks;
 
 } // namespace yuzu::server

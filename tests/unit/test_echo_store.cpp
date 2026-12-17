@@ -12,7 +12,7 @@
 #include "echo_netqual.hpp"
 #include "echo_netqual_boot.hpp"
 #include "echo_sql_executor.hpp"
-#include "echo_sqlite_progress.hpp"
+#include <sqlite_progress.hpp>
 #include "echo_status_format.hpp" // format_schema_status_lines (#2626)
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -1857,7 +1857,7 @@ TEST_CASE("EchoDatabase: a v6 database with is_kthread-less procperf tables upgr
     fs::remove(fs::path{tmp.string() + "-journal"}, ec);
 }
 
-TEST_CASE("EchoDatabase: insert and query arp events (ADR-0015)", "[echo][store][crud][arp]") {
+TEST_CASE("EchoDatabase: insert and query arp events (ADR-3016)", "[echo][store][crud][arp]") {
     auto t = make_test_db();
     ArpEvent ev;
     ev.ts = 3000;
@@ -1881,7 +1881,7 @@ TEST_CASE("EchoDatabase: insert and query arp events (ADR-0015)", "[echo][store]
     CHECK(r->rows[0][4] == "0");
 }
 
-TEST_CASE("EchoDatabase: insert and query dns events (ADR-0015)", "[echo][store][crud][dns]") {
+TEST_CASE("EchoDatabase: insert and query dns events (ADR-3016)", "[echo][store][crud][dns]") {
     auto t = make_test_db();
     DnsEvent ev;
     ev.ts = 3100;
@@ -6275,7 +6275,7 @@ TEST_CASE("ScopedProgressHandler: leaving the scope clears the handler",
         "SELECT count(*) FROM c";
 
     {
-        ScopedProgressHandler guard(owner.db, [] { return true; });
+        yuzu::shared::ScopedProgressHandler guard(owner.db, [] { return true; });
         // In scope the handler is live (control).
         CHECK(sqlite3_exec(owner.db, kLongStatement, nullptr, nullptr, nullptr) ==
               SQLITE_INTERRUPT);

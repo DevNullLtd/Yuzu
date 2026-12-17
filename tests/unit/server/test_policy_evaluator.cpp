@@ -32,12 +32,15 @@
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_policy_capability_fixture.hpp"
+#include "compliance_model.hpp"
 #include "policy_evaluator.hpp"
+#include "policy_restricted_verdict.hpp" // #9402
 #include "policy_store.hpp"
 #include "response_store.hpp"
 
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include "test_policy_fragment_helper.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -45,6 +48,7 @@
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstdio>
 #include <ctime>
 #include <map>
@@ -53,6 +57,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -125,6 +130,7 @@ struct Harness {
     ManagementGroupStore& mg = *mg_bundle;
 
     int64_t fake_now{1000};
+    int64_t fake_steady{5000}; // monotonic seconds (UP-g8-3)
     int dispatch_calls{0};
     std::vector<std::string> dispatched_plugins;
     // "<plugin>.<action>" of every dispatch_fn call, in order (G01 R1: two pairs on the
@@ -160,6 +166,9 @@ struct Harness {
     // short-circuits the WHOLE batch and must keep doing exactly that for
     // its own (still-passing) test.
     std::set<std::string> route_degraded_agents;
+    // #9402: the plugin the fake dispatch_fn records on the stored row when it differs from the
+    // dispatched one (the row's server-recorded plugin is what decides whether it is restricted).
+    std::optional<std::string> stored_plugin_override;
 
     std::string group_id;
 
@@ -213,6 +222,7 @@ struct Harness {
         d.default_interval_seconds = 3600;
         d.fixing_stale_seconds = 1800;
         d.now_fn = [this] { return fake_now; };
+        d.steady_now_fn = [this] { return fake_steady; };
         d.dispatch_fn = [this](const std::string& plugin, const std::string& action,
                                const std::vector<std::string>& agents, const std::string&,
                                const std::unordered_map<std::string, std::string>&,
@@ -282,7 +292,7 @@ struct Harness {
                 r.agent_id = a;
                 r.status = it->second.first;
                 r.output = it->second.second;
-                r.plugin = plugin;
+                r.plugin = stored_plugin_override.value_or(plugin);
                 r.execution_id = execid;
                 r.timestamp = fake_now;
                 rs.store(r);
@@ -305,7 +315,7 @@ struct Harness {
             frag += "  postCheck:\n    instruction: test.verify\n    compliance: \"result.fixed "
                     "== 'yes'\"\n";
         }
-        auto fid = ps.create_fragment(frag);
+        auto fid = yuzu::test::create_fragment_for_test(ps, frag, &is);
         REQUIRE(fid.has_value());
 
         std::string pol = std::string("apiVersion: yuzu.io/v1alpha1\nkind: Policy\n") + "spec:\n  fragment: " +
@@ -1454,7 +1464,7 @@ TEST_CASE("policy evaluator: dispatch_due() processes every claimed policy "
     const std::string frag_b = "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
                                "spec:\n  check:\n    instruction: test.check2\n    compliance: "
                                "\"result.hostname != ''\"\n";
-    auto fid_b = h.ps.create_fragment(frag_b);
+    auto fid_b = yuzu::test::create_fragment_for_test(h.ps, frag_b, &h.is);
     REQUIRE(fid_b.has_value());
     const std::string pol_b = "apiVersion: yuzu.io/v1alpha1\nkind: Policy\n"
                               "spec:\n  fragment: " +
@@ -1621,7 +1631,7 @@ TEST_CASE("policy evaluator: a scope-expression policy's target resolution repor
     // reaches d_.registry->evaluate_scope inside resolve_targets. Defines a
     // fix_instruction so remediate() below reaches its own resolve_targets
     // call rather than short-circuiting on "no remediation pathway".
-    auto fid = h.ps.create_fragment("apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
+    auto fid = yuzu::test::create_fragment_for_test(h.ps, "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
                                     "spec:\n  check:\n    instruction: test.check\n"
                                     "    compliance: \"result.hostname != ''\"\n"
                                     "  fix:\n    instruction: test.fix\n");
@@ -1664,8 +1674,8 @@ TEST_CASE("policy evaluator: a scope-expression policy's target resolution repor
                 .status() == PGRES_COMMAND_OK);
 }
 
-TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores no output "
-          "(#4990)",
+TEST_CASE("policy evaluator: a Forensics-tier check gets a verdict and stores only the fixed token "
+          "(#4990, #9402)",
           "[pg][policy][evaluator][forensics_tier]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1673,9 +1683,7 @@ TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores 
     constexpr const char* kMarker = "marker-4990-check-output";
     const std::string plugin = yuzu::server::test::kForensicsPlugin;
     h.canned["agentA|" + plugin] = {1, out_json("hostname", kMarker)};
-    h.canned["agentB|" + plugin] = {1, out_json("hostname", kMarker)};
-    // The expression would be COMPLIANT if the row were read: it is not, so the verdict cannot
-    // come from Forensics output.
+    h.canned["agentB|" + plugin] = {1, out_json("hostname", "")};
     auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0,
                         "test.check_forensic");
 
@@ -1685,15 +1693,79 @@ TEST_CASE("policy evaluator: a Forensics-plugin check scores unknown and stores 
     ev.tick(true);
 
     REQUIRE(h.dispatch_calls == 1);
-    CHECK(h.dispatched_plugins.front() == plugin); // the system-caller dispatch itself still ran
+    CHECK(h.dispatched_plugins.front() == plugin);
+    // The verdict comes from the Forensics-tier answer; the stored result is the fixed token.
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
     for (const char* agent : {"agentA", "agentB"}) {
-        CHECK(h.status_of(pid, agent) == "unknown");
         auto st = h.ps.get_agent_status(pid, agent);
         REQUIRE(st.has_value());
         REQUIRE(st->has_value());
-        CHECK((*st)->check_result.empty());
+        CHECK((*st)->check_result == kRestrictedCheckResult);
         CHECK((*st)->check_result.find(kMarker) == std::string::npos);
     }
+}
+
+TEST_CASE("policy evaluator: a row with an empty stored plugin gets its verdict and the fixed token "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    constexpr const char* kMarker = "marker-9402-empty-plugin";
+    h.stored_plugin_override = "";
+    h.canned["agentA|checkp"] = {1, out_json("hostname", kMarker)};
+    h.canned["agentB|checkp"] = {1, out_json("hostname", "")};
+    auto pid = h.author("result.hostname != ''");
+
+    PolicyEvaluator ev(h.deps());
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
+    for (const char* agent : {"agentA", "agentB"}) {
+        auto st = h.ps.get_agent_status(pid, agent);
+        REQUIRE(st.has_value());
+        REQUIRE(st->has_value());
+        CHECK((*st)->check_result == kRestrictedCheckResult);
+        CHECK((*st)->check_result.find(kMarker) == std::string::npos);
+    }
+}
+
+TEST_CASE("policy evaluator: a throwing evaluation over a restricted row stores the fixed token and "
+          "logs no answer bytes (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    constexpr const char* kMarker = "marker-9402-hook-text";
+    h.stored_plugin_override = "";
+    h.canned["agentA|checkp"] = {1, out_json("hostname", "yuzu-a")};
+    auto pid = h.author("result.hostname != ''");
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.before_evaluate_hook = [&](const std::string&) { throw std::runtime_error(kMarker); };
+    PolicyEvaluator ev(deps);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    ev.tick(true);
+    cap.stop();
+
+    CHECK(h.status_of(pid, "agentA") == "error");
+    auto st = h.ps.get_agent_status(pid, "agentA");
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    CHECK((*st)->check_result == kRestrictedCheckResult);
+    CHECK(cap.text().find(kMarker) == std::string::npos);
+    CHECK(cap.text().find("restricted_answer") != std::string::npos);
+    CHECK(metrics.counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", "exception"}})
+              .value() == 1);
 }
 
 TEST_CASE("policy evaluator: an ordinary check still gets its verdict and stored output (#4990 "
@@ -1735,6 +1807,23 @@ TEST_CASE("policy evaluator: an unwired Forensics plugin set scores every check 
     h.fake_now += 20;
     ev.tick(true);
     CHECK(h.status_of(pid, "agentA") == "unknown");
+
+    // A check on a Forensics-tier action reads nothing either without the set (#9402).
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {1, out_json("hostname", "yuzu-a")};
+    h.canned["agentB|" + plugin] = {1, out_json("hostname", "yuzu-b")};
+    h.dispatch_calls = 0;
+    auto forensic = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0,
+                             "test.check_forensic");
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(forensic)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    CHECK(h.dispatch_calls == 1);
+    CHECK(h.status_of(forensic, "agentA") == "unknown");
+    auto st = h.ps.get_agent_status(forensic, "agentA");
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    CHECK((*st)->check_result.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1791,7 +1880,7 @@ std::string author_real_pairs(Harness& h, const std::string& check_instruction,
         frag += "  postCheck:\n    instruction: " + verify_instruction +
                 "\n    compliance: \"result.hostname != ''\"\n";
     }
-    auto fid = h.ps.create_fragment(frag);
+    auto fid = yuzu::test::create_fragment_for_test(h.ps, frag, &h.is);
     REQUIRE(fid.has_value());
     const std::string pol = std::string("apiVersion: yuzu.io/v1alpha1\nkind: Policy\n") +
                             "spec:\n  fragment: " + *fid + "\n  managementGroups:\n    - " +
@@ -2195,6 +2284,9 @@ TEST_CASE("policy dispatch approval: an operator refusal always writes an audit 
     CHECK(rows[0].detail.find("action=execute_staged") != std::string::npos);
     CHECK(rows[0].detail.find("reason=gated") != std::string::npos);
     CHECK(rows[0].detail.find("origin=operator") != std::string::npos);
+    // C-4: the stored pair matches, so the row names no approved pair (only a mismatch does).
+    CHECK(rows[0].detail.find("approved_plugin") == std::string::npos);
+    CHECK(rows[0].detail.find("approved_action") == std::string::npos);
     auto second = ev.evaluate_now(pid);
     REQUIRE(second.has_value());
     CHECK(audit_rows(audit, "policy.dispatch").size() == 2);
@@ -2973,4 +3065,1384 @@ TEST_CASE("policy dispatch approval: a post-fix check whose definition needs app
     CHECK(j["reason"] == "approval_required");
     CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "verify"}}).value() == 0);
     CHECK(denied(metrics, "approval_required") == 1);
+}
+
+// ---------------------------------------------------------------------------
+// WP06 F4 on G01: the authorised-pair snapshot at the dispatch seam
+// (decisions D2, D3, D4, D6, D8; Justin's rulings F1 and F3).
+//
+// Reasons are compared as tokens (`to_string`).
+//   - mismatch / missing-snapshot are REFUSALS: `blocked`, reason in the row, G01's gate first;
+//   - the blocked row keeps the CURRENT pair (F3: the approved pair goes in the audit row);
+//   - a deleted instruction is an ERROR (`instruction_missing`), never `dispatch_failed`.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kPairMismatchTotal = "yuzu_server_policy_instruction_pair_mismatch_total";
+constexpr const char* kSnapshotMissingTotal = "yuzu_server_policy_snapshot_missing_total";
+constexpr const char* kInstructionMissingTotal = "yuzu_server_policy_instruction_missing_total";
+
+// {"<id>":{"plugin":"p","action":"a"}} from (id, plugin, action) rows (D8: two fields).
+std::string snapshot_of(const std::vector<std::array<std::string, 3>>& rows) {
+    nlohmann::json j = nlohmann::json::object();
+    for (const auto& r : rows)
+        j[r[0]] = nlohmann::json{{"plugin", r[1]}, {"action", r[2]}};
+    return j.dump();
+}
+
+std::string fragment_yaml(const std::string& check_instruction, const std::string& fix_instruction,
+                          const std::string& verify_instruction) {
+    std::string frag = "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
+                       "spec:\n  check:\n    instruction: " +
+                       check_instruction + "\n    compliance: \"result.hostname != ''\"\n";
+    if (!fix_instruction.empty())
+        frag += "  fix:\n    instruction: " + fix_instruction + "\n";
+    if (!verify_instruction.empty())
+        frag += "  postCheck:\n    instruction: " + verify_instruction +
+                "\n    compliance: \"result.hostname != ''\"\n";
+    return frag;
+}
+
+std::string policy_over(Harness& h, const std::string& fragment_id) {
+    const std::string pol = std::string("apiVersion: yuzu.io/v1alpha1\nkind: Policy\n") +
+                            "spec:\n  fragment: " + fragment_id + "\n  managementGroups:\n    - " +
+                            h.group_id + "\n";
+    auto pid = h.ps.create_policy(pol);
+    REQUIRE(pid.has_value());
+    return *pid;
+}
+
+// Fragment + policy with an EXPLICIT snapshot (the shared test helper always authorises what the
+// definition says today, which is the opposite of what these tests need).
+std::string author_snapshot(Harness& h, const std::string& check_instruction,
+                            const std::string& snapshot, const std::string& fix_instruction = {},
+                            const std::string& verify_instruction = {}) {
+    auto fid = h.ps.create_fragment(
+        fragment_yaml(check_instruction, fix_instruction, verify_instruction), snapshot, "test-approver");
+    REQUIRE(fid.has_value());
+    return policy_over(h, *fid);
+}
+
+// A fragment stored the way a pre-v6 database holds one: written straight into the table, so it
+// has NO snapshot ('') whatever create_fragment will accept later.
+std::string author_legacy_no_snapshot(Harness& h, const std::string& dsn,
+                                      const std::string& check_instruction) {
+    const std::string id = "legacy-frag-" + check_instruction;
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    const std::string sql =
+        "INSERT INTO policy_store.policy_fragments (id, name, description, yaml_source, "
+        "check_instruction, check_compliance, check_parameters, fix_instruction, fix_parameters, "
+        "post_check_instruction, post_check_compliance, post_check_parameters, created_at, "
+        "updated_at) VALUES ('" +
+        id + "', '" + id + "', '', 'kind: PolicyFragment', '" + check_instruction +
+        "', 'result.hostname != ''''', '{}', '', '{}', '', '', '{}', 1, 1)";
+    PgResult ins{PQexec(conn.get(), sql.c_str())};
+    REQUIRE(ins.ok());
+    return policy_over(h, id);
+}
+
+double phase_count(yuzu::MetricsRegistry& m, const char* name, const char* phase) {
+    return m.counter(name, {{"phase", phase}}).value();
+}
+
+} // namespace
+
+TEST_CASE("policy snapshot (D2): a definition edited to another pair after authoring is "
+          "refused at check, blocked with instruction_pair_mismatch, nothing sent",
+          "[pg][policy][evaluator][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status"); // allowed today
+    // The author was authorised for echo.other_read; the id now resolves to echo.status.
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "other_read"}}));
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    auto kicked = ev.evaluate_now(pid);
+    h.fake_now += 20;
+    ev.tick(true);
+
+    CHECK(h.dispatch_calls == 0);
+    REQUIRE(kicked.has_value());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(to_string(kicked->denial->reason) == "instruction_pair_mismatch");
+    // F3: the blocked row keeps the CURRENT pair; the approved pair is audit-only.
+    check_blocked(h, pid, "check", "instruction_pair_mismatch", "echo", "status");
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+    CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 0);
+}
+
+TEST_CASE("policy snapshot (D2/D6): the same mismatch at remediate is blocked in phase fix, "
+          "refused as a value, claim released",
+          "[pg][policy][evaluator][snapshot][d2][d6]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto fix = define_real_pair(h, "tags", "set"); // allowed today
+    const auto pid = author_snapshot(
+        h, check, snapshot_of({{check, "echo", "status"}, {fix, "tags", "other_set"}}), fix);
+
+    PolicyEvaluator ev(h.deps());
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(h.status_of(pid, "agentA") == "non_compliant");
+
+    auto rr = ev.remediate(pid, {"agentA"});
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "instruction_pair_mismatch");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    REQUIRE(h.status_of(pid, "agentA") == "blocked");
+    const auto j = row_json(h, pid, "agentA");
+    CHECK(j["phase"] == "fix");
+    CHECK(j["reason"] == "instruction_pair_mismatch");
+    CHECK(j["plugin"] == "tags");
+    CHECK(j["action"] == "set");
+}
+
+TEST_CASE("policy snapshot (D2): G01's reason wins, but the mismatch is still counted",
+          "[pg][policy][evaluator][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    // The definition was repointed at a destructive pair: G01 refuses it as destructive, and
+    // the repoint still has to reach the mismatch signal (it is the most dangerous kind).
+    const auto check = define_real_pair(h, "echo", "purge_source");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    CHECK(h.dispatch_calls == 0);
+    check_blocked(h, pid, "check", "destructive", "echo", "purge_source");
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+}
+
+TEST_CASE("policy snapshot (D8): ('a.b','c') and ('a','b.c') are different pairs",
+          "[pg][policy][evaluator][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    // plugin "a", action "b.c" now; the author was authorised for plugin "a.b", action "c".
+    // A joined "a.b.c" compares equal for both, so a joined snapshot would count NO mismatch.
+    const auto check = define_real_pair(h, "a", "b.c");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "a.b", "c"}}));
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    CHECK(h.dispatch_calls == 0);
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+}
+
+TEST_CASE("policy snapshot (D4): a fragment with no snapshot is blocked with "
+          "snapshot_missing, counted apart from a mismatch",
+          "[pg][policy][evaluator][snapshot][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status"); // an allowed pair
+    const auto pid = author_legacy_no_snapshot(h, db.dsn(), check);
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    auto kicked = ev.evaluate_now(pid);
+    h.fake_now += 20;
+    ev.tick(true);
+
+    CHECK(h.dispatch_calls == 0);
+    REQUIRE(kicked.has_value());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(to_string(kicked->denial->reason) == "snapshot_missing");
+    check_blocked(h, pid, "check", "snapshot_missing", "echo", "status");
+    // Its own signal: the mismatch alert must not fire on every upgraded install.
+    CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 1);
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 0);
+}
+
+TEST_CASE("policy snapshot (D3): a deleted check instruction is an error, "
+          "instruction_missing, not a silent no-op",
+          "[pg][policy][evaluator][snapshot][d3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    CHECK(h.dispatch_calls == 0);
+    // Today nothing is written and the previous verdict would stand as current.
+    for (const char* agent : {"agentA", "agentB"}) {
+        INFO("agent " << agent);
+        REQUIRE(h.status_of(pid, agent) == "error");
+        const auto j = row_json(h, pid, agent);
+        CHECK(j["phase"] == "check");
+        CHECK(j["result"] == "instruction_missing");
+    }
+    CHECK(phase_count(metrics, kInstructionMissingTotal, "check") == 1);
+}
+
+TEST_CASE("policy snapshot (D3): a deleted post-fix check instruction is recorded as "
+          "instruction_missing in phase verify, not collapsed into dispatch_failed",
+          "[pg][policy][evaluator][snapshot][d3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto fix = define_real_pair(h, "tags", "set");
+    const auto verify = define_real_pair(h, "echo", "status", "pair.echo.status.verify");
+    const auto pid = author_snapshot(
+        h, check,
+        snapshot_of({{check, "echo", "status"}, {fix, "tags", "set"}, {verify, "echo", "status"}}),
+        fix, verify);
+
+    PolicyEvaluator ev(h.deps());
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(h.status_of(pid, "agentA") == "non_compliant");
+    auto rr = ev.remediate(pid, {"agentA"});
+    REQUIRE(rr.ok);
+
+    REQUIRE(h.is.delete_definition(verify).has_value());
+    h.fake_now += 20;
+    ev.tick(false); // the fix matures; the verify dispatch finds no definition
+
+    REQUIRE(h.status_of(pid, "agentA") == "error");
+    const auto j = row_json(h, pid, "agentA");
+    CHECK(j["phase"] == "verify");
+    CHECK(j["result"] == "instruction_missing");
+}
+
+// ---------------------------------------------------------------------------
+// WP06 F4 on G01, second batch: F3 (the approved pair is audit-only), the verify and fix phases,
+// the fence, the F1 order of refusals at remediate (gate, then caller, then snapshot), visibility,
+// and the unwritten-agents gauge (D7, F4-gauge).
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kUnwrittenGauge = "yuzu_server_policy_error_verdict_unwritten_agents";
+
+// A harness wired for a check on echo.status, a fix on tags.set and a post-check on a second
+// echo.status definition, with the author's snapshot as given.
+struct FixFlow {
+    std::string check, fix, verify, pid;
+};
+
+FixFlow author_fix_flow(Harness& h, const std::string& fix_plugin, const std::string& fix_action,
+                        const std::string& snapshot_fix_plugin,
+                        const std::string& snapshot_fix_action) {
+    FixFlow f;
+    f.check = define_real_pair(h, "echo", "status");
+    f.fix = define_real_pair(h, fix_plugin, fix_action);
+    f.verify = define_real_pair(h, "echo", "status", "pair.echo.status.verify");
+    f.pid = author_snapshot(h, f.check,
+                            snapshot_of({{f.check, "echo", "status"},
+                                         {f.fix, snapshot_fix_plugin, snapshot_fix_action},
+                                         {f.verify, "echo", "status"}}),
+                            f.fix, f.verify);
+    return f;
+}
+
+// Evaluate and mature the check so both agents read non_compliant.
+void make_non_compliant(Harness& h, PolicyEvaluator& ev, const std::string& pid) {
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(false);
+    REQUIRE(h.status_of(pid, "agentA") == "non_compliant");
+}
+
+} // namespace
+
+TEST_CASE("policy snapshot (F3): the approved pair is in the audit row, never in the blocked row",
+          "[pg][policy][evaluator][snapshot][f3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "other_read"}}));
+
+    auto deps = h.deps();
+    deps.audit_store = &audit;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    const auto rows = audit_rows(audit, "policy.dispatch");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "denied");
+    CHECK(rows[0].detail.find("reason=instruction_pair_mismatch") != std::string::npos);
+    // er-2: the fragment to re-approve is named.
+    auto pol = h.ps.get_policy(pid);
+    REQUIRE(pol.has_value());
+    REQUIRE(pol->has_value());
+    CHECK(rows[0].detail.find(" fragment=" + (*pol)->fragment_id) != std::string::npos);
+    CHECK(rows[0].detail.find("plugin=echo action=status") != std::string::npos); // the current pair
+    CHECK(rows[0].detail.find("approved_plugin=echo") != std::string::npos);
+    CHECK(rows[0].detail.find("approved_action=other_read") != std::string::npos);
+    const auto j = row_json(h, pid, "agentA");
+    CHECK_FALSE(j.contains("approved_plugin"));
+    CHECK_FALSE(j.contains("approved_action"));
+}
+
+TEST_CASE("policy snapshot (D2): a post-fix check whose definition now resolves to another pair "
+          "is blocked in phase verify",
+          "[pg][policy][evaluator][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto fix = define_real_pair(h, "tags", "set");
+    const auto verify = define_real_pair(h, "echo", "status", "pair.echo.status.verify");
+    const auto pid = author_snapshot(
+        h, check,
+        snapshot_of({{check, "echo", "status"}, {fix, "tags", "set"}, {verify, "echo", "other_read"}}),
+        fix, verify);
+
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, pid);
+    auto rr = ev.remediate(pid, {"agentA"});
+    REQUIRE(rr.ok);
+    const int dispatched_before_verify = h.dispatch_calls;
+    h.fake_now += 20;
+    ev.tick(false); // the fix matures; the verify dispatch is refused
+
+    CHECK(h.dispatch_calls == dispatched_before_verify); // nothing sent for the verify
+    REQUIRE(h.status_of(pid, "agentA") == "blocked");
+    const auto j = row_json(h, pid, "agentA");
+    CHECK(j["phase"] == "verify");
+    CHECK(j["reason"] == "instruction_pair_mismatch");
+    CHECK(j["plugin"] == "echo"); // the CURRENT pair
+    CHECK(j["action"] == "status");
+}
+
+TEST_CASE("policy snapshot (F5): an entry missing from an otherwise present snapshot is a "
+          "mismatch, not snapshot_missing",
+          "[pg][policy][evaluator][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status");
+    // A snapshot that exists and names some other instruction. create_fragment would refuse it
+    // (it must cover the YAML), so it is written the way a hand-edited row would be.
+    const auto pid = author_legacy_no_snapshot(h, db.dsn(), check);
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const std::string sql =
+            "UPDATE policy_store.policy_fragments SET instruction_pairs = '" +
+            snapshot_of({{"some.other.instruction", "echo", "status"}}) + "' WHERE id = 'legacy-frag-" +
+            check + "'";
+        PgResult upd{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(upd.ok());
+    }
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    auto kicked = ev.evaluate_now(pid);
+    REQUIRE(kicked.has_value());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(to_string(kicked->denial->reason) == "instruction_pair_mismatch");
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+    CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 0);
+}
+
+TEST_CASE("policy snapshot (D3): a deleted fix instruction is recorded as error "
+          "instruction_missing in phase fix and the claim is released",
+          "[pg][policy][evaluator][snapshot][d3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    REQUIRE(h.is.delete_definition(f.fix).has_value());
+
+    auto rr = ev.remediate(f.pid, {"agentA"});
+    CHECK_FALSE(rr.ok);
+    CHECK(rr.instruction_missing);
+    CHECK_FALSE(rr.degraded);
+    CHECK_FALSE(rr.denial.has_value());
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    REQUIRE(h.status_of(f.pid, "agentA") == "error");
+    const auto j = row_json(h, f.pid, "agentA");
+    CHECK(j["phase"] == "fix");
+    CHECK(j["result"] == "instruction_missing");
+    CHECK(phase_count(metrics, kInstructionMissingTotal, "fix") == 1);
+    // The claim was released: a later claim of the same target is not "already in flight".
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim.has_value());
+    CHECK(claim->ids.size() == 1);
+}
+
+TEST_CASE("policy snapshot (D3): an instruction_missing write at verify is fenced on the claim, "
+          "so a sibling's reclaim is not overwritten",
+          "[pg][policy][evaluator][snapshot][d3][fence]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    auto rr = ev.remediate(f.pid, {"agentA"});
+    REQUIRE(rr.ok);
+    REQUIRE(h.status_of(f.pid, "agentA") == "fixing");
+
+    // A sibling replica reclaims agentA while this evaluator's fix is still maturing: the claim
+    // generation moves on and the row is 'fixing' under the new owner.
+    auto row = h.ps.get_agent_status(f.pid, "agentA");
+    REQUIRE(row.has_value());
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult bump{PQexec(conn.get(),
+                             "UPDATE policy_store.policy_status SET remediation_claim_gen = "
+                             "remediation_claim_gen + 1000 WHERE agent_id = 'agentA'")};
+        REQUIRE(bump.ok());
+    }
+    REQUIRE(h.is.delete_definition(f.verify).has_value());
+    h.fake_now += 20;
+    ev.tick(false);
+
+    CHECK(h.status_of(f.pid, "agentA") == "fixing"); // the new owner's status stands
+    CHECK(metrics.counter("yuzu_server_policy_remediation_fence_skip_total").value() >= 1);
+}
+
+TEST_CASE("policy snapshot (F1): the gate is decided first, so a gated fix is 409 and blocked "
+          "and the caller is never asked",
+          "[pg][policy][evaluator][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "content_dist", "execute_staged", "content_dist",
+                                   "execute_staged");
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, f.pid);
+
+    std::vector<std::string> asked;
+    PolicyEvaluator::RemediateCaller caller{
+        .visible = std::nullopt,
+        .authorize = [&](const std::string& id, const std::string&,
+                         const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+            asked.push_back(id);
+            return PolicyEvaluator::CallerRefusal{403, "not authorized"};
+        }};
+    auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "gated");
+    CHECK_FALSE(rr.caller_refusal.has_value());
+    CHECK(asked.empty());
+    REQUIRE(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK(row_json(h, f.pid, "agentA")["phase"] == "fix");
+}
+
+TEST_CASE("policy snapshot (F1): a caller who may not run the fix gets the authoriser's "
+          "refusal, no status row is written and the claim is released",
+          "[pg][policy][evaluator][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, f.pid);
+
+    std::vector<std::string> asked;
+    std::string seen_pair;
+    PolicyEvaluator::RemediateCaller refusing{
+        .visible = std::nullopt,
+        .authorize = [&](const std::string& id, const std::string& plugin,
+                         const std::string& action) -> std::optional<PolicyEvaluator::CallerRefusal> {
+            asked.push_back(id);
+            seen_pair = plugin + "." + action; // the pair the evaluator resolved and would dispatch
+            return PolicyEvaluator::CallerRefusal{403, "not authorized for tags.set"};
+        }};
+    auto rr = ev.remediate(f.pid, {"agentA"}, refusing);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.degraded);
+    CHECK_FALSE(rr.denial.has_value());
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 403);
+    CHECK(rr.caller_refusal->message == "not authorized for tags.set");
+    CHECK(asked == std::vector<std::string>{f.fix});
+    CHECK(seen_pair == "tags.set");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // no row was written
+    CHECK(h.status_of(f.pid, "agentB") == "non_compliant");
+
+    // The claim was released, so an authorised caller is not told "already in flight".
+    PolicyEvaluator::RemediateCaller allowing{.visible = std::nullopt,
+                                              .authorize = [](const std::string&,
+                                                              const std::string&,
+                                                              const std::string&) {
+                                                  return std::optional<PolicyEvaluator::CallerRefusal>{};
+                                              }};
+    auto ok = ev.remediate(f.pid, {"agentA"}, allowing);
+    CHECK(ok.ok);
+}
+
+TEST_CASE("policy snapshot (F1): the caller is decided before the snapshot, so a refused caller "
+          "never causes a blocked row and an authorised one meets the snapshot",
+          "[pg][policy][evaluator][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    // The author was authorised for tags.other_set; the id now resolves to tags.set.
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "other_set");
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, f.pid);
+
+    PolicyEvaluator::RemediateCaller refusing{
+        .visible = std::nullopt,
+        .authorize = [](const std::string&, const std::string&, const std::string&) {
+            return std::optional<PolicyEvaluator::CallerRefusal>{
+                PolicyEvaluator::CallerRefusal{403, "no"}};
+        }};
+    auto refused = ev.remediate(f.pid, {"agentA"}, refusing);
+    REQUIRE(refused.caller_refusal.has_value());
+    CHECK_FALSE(refused.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // the mismatch is not written for them
+
+    int asked = 0;
+    PolicyEvaluator::RemediateCaller allowing{
+        .visible = std::nullopt,
+        .authorize = [&](const std::string&, const std::string&, const std::string&) {
+            ++asked;
+            return std::optional<PolicyEvaluator::CallerRefusal>{};
+        }};
+    auto rr = ev.remediate(f.pid, {"agentA"}, allowing);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "instruction_pair_mismatch");
+    CHECK(asked == 1);
+    REQUIRE(h.status_of(f.pid, "agentA") == "blocked");
+    const auto j = row_json(h, f.pid, "agentA");
+    CHECK(j["phase"] == "fix");
+    CHECK(j["plugin"] == "tags");
+    CHECK(j["action"] == "set"); // the current pair
+}
+
+TEST_CASE("policy snapshot (F1): the fix reaches only the devices the operator may execute on, "
+          "decided before any claim",
+          "[pg][policy][evaluator][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    h.canned["agentB|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, f.pid);
+    const auto allow = [](const std::string&, const std::string&, const std::string&) {
+        return std::optional<PolicyEvaluator::CallerRefusal>{};
+    };
+
+    // Sees agentA only, asks for everyone non-compliant: only agentA is fixed.
+    PolicyEvaluator::RemediateCaller sees_a{
+        .visible = authz::VisibleSet{std::unordered_set<std::string>{"agentA"}}, .authorize = allow};
+    auto rr = ev.remediate(f.pid, {}, sees_a);
+    REQUIRE(rr.ok);
+    CHECK(rr.agents == 1);
+    CHECK(h.status_of(f.pid, "agentA") == "fixing");
+    CHECK(h.status_of(f.pid, "agentB") == "non_compliant"); // never claimed, never touched
+
+    // Sees nothing (the default, fail-closed): refused as out of scope, no claim taken.
+    PolicyEvaluator::RemediateCaller sees_nothing{.authorize = allow};
+    auto none = ev.remediate(f.pid, {"agentB"}, sees_nothing);
+    CHECK_FALSE(none.ok);
+    CHECK_FALSE(none.degraded);
+    CHECK(none.error.find("no in-scope agents") != std::string::npos);
+    auto claim = h.ps.claim_remediation(f.pid, {"agentB"}, 1800);
+    REQUIRE(claim.has_value());
+    CHECK(claim->ids.size() == 1); // nothing held it
+}
+
+TEST_CASE("policy remediate (safe-1): an operator callback that throws releases the claim, so the "
+          "next remediation is not told the targets are in flight",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, f.pid);
+
+    PolicyEvaluator::RemediateCaller thrower;
+    thrower.visible = std::nullopt;
+    thrower.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        throw std::runtime_error("authoriser failed");
+    };
+    CHECK_THROWS_AS(ev.remediate(f.pid, {"agentA"}, thrower), std::runtime_error);
+    CHECK(h.dispatch_calls == 1); // only the check; no fix was sent
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    auto rr = ev.remediate(f.pid, {"agentA"}, allowed);
+    CHECK(rr.ok); // not "already in flight": the thrown attempt's claim was released
+    CHECK(h.status_of(f.pid, "agentA") == "fixing");
+}
+
+TEST_CASE("policy remediate (UP-g8-1): an exception after the fix may have been sent keeps the "
+          "claim, so a second fix is not claimed and sent while the first may be running",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    // The send itself runs (the harness counts it and records the pair), then the call throws:
+    // the shape of a sink or metric that throws after dispatch_confined has sent.
+    bool throw_after_send = false;
+    auto deps = h.deps();
+    auto send = deps.dispatch_fn;
+    deps.dispatch_fn = [&throw_after_send, send](
+                           const std::string& plugin, const std::string& action,
+                           const std::vector<std::string>& agents, const std::string& scope,
+                           const std::unordered_map<std::string, std::string>& params,
+                           const std::string& execid) {
+        auto outcome = send(plugin, action, agents, scope, params, execid);
+        if (throw_after_send)
+            throw std::runtime_error("failed after the send");
+        return outcome;
+    };
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    const int before = h.dispatch_calls;
+    throw_after_send = true;
+    CHECK_THROWS_AS(ev.remediate(f.pid, {"agentA"}, allowed), std::runtime_error);
+    CHECK(h.dispatch_calls == before + 1); // the fix was sent once
+
+    throw_after_send = false;
+    auto rr = ev.remediate(f.pid, {"agentA"}, allowed);
+    CHECK_FALSE(rr.ok); // the first attempt's claim is still held: "already in flight"
+    CHECK(rr.error.find("already in flight") != std::string::npos);
+    CHECK(h.dispatch_calls == before + 1); // no second fix was sent
+}
+
+TEST_CASE("policy remediate (UP-g8b-1, UP-g8b-2): a fix that may have been sent before the call "
+          "failed is counted, and its devices are marked fixing with the attempt counted",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    bool throw_after_send = false;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    auto send = deps.dispatch_fn;
+    deps.dispatch_fn = [&throw_after_send, send](
+                           const std::string& plugin, const std::string& action,
+                           const std::vector<std::string>& agents, const std::string& scope,
+                           const std::unordered_map<std::string, std::string>& params,
+                           const std::string& execid) {
+        auto outcome = send(plugin, action, agents, scope, params, execid);
+        if (throw_after_send)
+            throw std::runtime_error("failed after the send");
+        return outcome;
+    };
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total",
+                          {{"phase", "remediate_after_send"}})
+              .value() == 0); // seeded
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    throw_after_send = true;
+    CHECK_THROWS_AS(ev.remediate(f.pid, {"agentA"}, allowed), std::runtime_error);
+
+    // UP-g8b-1: the kept claim is counted, not only logged.
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total",
+                          {{"phase", "remediate_after_send"}})
+              .value() == 1);
+    // UP-g8b-2: the device reads `fixing` and the attempt counts against the retry cap, as a
+    // fix that returned normally would.
+    auto st = h.ps.get_agent_status(f.pid, "agentA");
+    REQUIRE(st);
+    REQUIRE(st->has_value());
+    CHECK((*st)->status == "fixing");
+    CHECK((*st)->last_fix_at > 0);
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult r{PQexecParams(conn.get(),
+                            "SELECT fix_attempt_count FROM policy_store.policy_status "
+                            "WHERE policy_id = $1 AND agent_id = 'agentA'",
+                            1, nullptr, std::array<const char*, 1>{f.pid.c_str()}.data(), nullptr,
+                            nullptr, 0)};
+    REQUIRE(PQresultStatus(r.get()) == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(r.get()) == 1);
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "1");
+}
+
+TEST_CASE("policy remediate (UP-8): a claim that cannot be released is counted",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "remediate_release"}})
+              .value() == 0); // seeded
+
+    PolicyEvaluator::RemediateCaller refuser;
+    refuser.visible = std::nullopt;
+    refuser.authorize = [dsn = db.dsn()](const std::string&, const std::string&, const std::string&)
+        -> std::optional<PolicyEvaluator::CallerRefusal> {
+        // The table the release writes goes away between the claim and the release.
+        PgConn conn{PQconnectdb(dsn.c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(),
+                          "ALTER TABLE policy_store.policy_status RENAME TO policy_status_gone")};
+        REQUIRE(r.ok());
+        return PolicyEvaluator::CallerRefusal{403, "no"};
+    };
+    auto rr = ev.remediate(f.pid, {"agentA"}, refuser);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "remediate_release"}})
+              .value() == 1);
+}
+
+TEST_CASE("policy snapshot (UP-4): a deleted check instruction's fleet-wide error write is not "
+          "repeated by every evaluate",
+          "[pg][policy][evaluator][snapshot][d3][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    std::size_t writes = 0; // one hook call per chunk attempt of the error writer
+    h.ps.set_chunk_fault_hook_for_test([&writes](std::size_t, std::size_t) {
+        ++writes;
+        return false;
+    });
+    PolicyEvaluator ev(h.deps());
+
+    auto first = ev.evaluate_now(pid);
+    REQUIRE(first.has_value());
+    CHECK(first->instruction_missing);
+    CHECK(writes == 1);
+    CHECK(h.status_of(pid, "agentA") == "error");
+
+    // Again at once: still told instruction_missing, nothing written again.
+    auto second = ev.evaluate_now(pid);
+    REQUIRE(second.has_value());
+    CHECK(second->instruction_missing);
+    CHECK(writes == 1);
+
+    // After the window it is written again (a row another writer changed is put right).
+    h.fake_now += 61;
+    h.fake_steady += 61;
+    auto third = ev.evaluate_now(pid);
+    REQUIRE(third.has_value());
+    CHECK(third->instruction_missing);
+    CHECK(writes == 2);
+}
+
+TEST_CASE("policy snapshot (UP-g8-3): the instruction_missing rewrite window runs on the monotonic "
+          "clock, so a backward wall-clock step does not lengthen it",
+          "[pg][policy][evaluator][snapshot][d3][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    std::size_t writes = 0;
+    h.ps.set_chunk_fault_hook_for_test([&writes](std::size_t, std::size_t) {
+        ++writes;
+        return false;
+    });
+    PolicyEvaluator ev(h.deps());
+
+    REQUIRE(ev.evaluate_now(pid).has_value());
+    CHECK(writes == 1);
+    // The wall clock steps back an hour (an NTP step, a VM restore) and 61 s really pass.
+    h.fake_now -= 3600;
+    h.fake_steady += 61;
+    auto again = ev.evaluate_now(pid);
+    REQUIRE(again.has_value());
+    CHECK(again->instruction_missing);
+    CHECK(writes == 2); // the window is 60 s, not 60 s plus the size of the step
+}
+
+TEST_CASE("policy snapshot (cpp-g8-3): an instruction_missing mark past its window is swept by the "
+          "tick, so a deleted policy's mark does not stay for the life of the process",
+          "[pg][policy][evaluator][snapshot][d3][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    PolicyEvaluator ev(h.deps());
+
+    REQUIRE(ev.evaluate_now(pid).has_value());
+    CHECK(ev.missing_marks_for_test() == 1);
+    ev.tick(false);
+    CHECK(ev.missing_marks_for_test() == 1); // still inside its window: kept
+
+    REQUIRE(h.ps.delete_policy(pid));
+    h.fake_now += 61;
+    h.fake_steady += 61;
+    ev.tick(false);
+    CHECK(ev.missing_marks_for_test() == 0);
+}
+
+TEST_CASE("policy snapshot (D7): the unwritten-agents gauge exists at zero on a healthy server",
+          "[pg][policy][evaluator][snapshot][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    const auto text = metrics.serialize();
+    CHECK(text.find(std::string(kUnwrittenGauge) + " 0") != std::string::npos);
+}
+
+TEST_CASE("policy snapshot (D7): a lost error-verdict write is counted in agents, stays up until "
+          "a write lands, and ages out",
+          "[pg][policy][evaluator][snapshot][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    // Every write attempt fails: both agents' error verdicts are lost.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(pid);
+    CHECK(h.status_of(pid, "agentA") == "<none>");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_write"}})
+              .value() == 1);
+
+    // Still up on the next tick (a STATE, not an event)...
+    h.fake_now += 20;
+    ev.tick(false);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+    // ...until the entry is older than a day (a deleted policy never writes again).
+    h.fake_now += 25 * 3600;
+    ev.tick(false);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
+
+    // A write that lands clears it.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    ev.evaluate_now(pid);
+    CHECK(h.status_of(pid, "agentA") == "error");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
+}
+
+TEST_CASE("policy snapshot (D7/F4-gauge): a lost blocked write is counted by the same gauge",
+          "[pg][policy][evaluator][snapshot][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "content_dist", "execute_staged"); // gated: refused
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "content_dist", "execute_staged"}}));
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(pid);
+    CHECK(h.dispatch_calls == 0);
+    CHECK(h.status_of(pid, "agentA") == "<none>");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+    // arch-1: a lost blocked write is counted, never only logged.
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "blocked_verdict_write"}})
+              .value() == 1);
+
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    ev.evaluate_now(pid);
+    CHECK(h.status_of(pid, "agentA") == "blocked");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
+}
+
+TEST_CASE("policy snapshot (arch-1): the unwritten-agents gauge is kept per agent, so a write that "
+          "reaches other agents of the same policy does not clear it",
+          "[pg][policy][evaluator][snapshot][d7][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    // A gated fix, so a remediation of one agent writes `blocked` for that agent only.
+    const auto f = author_fix_flow(h, "content_dist", "execute_staged", "content_dist",
+                                   "execute_staged");
+    REQUIRE(h.is.delete_definition(f.check).has_value());
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    // Both agents' error verdicts (instruction_missing) are lost.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+
+    // A blocked write that reaches agentA alone clears agentA alone: agentB still holds a lost
+    // verdict, and the gauge (and the critical alert on it) says so.
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentA", "non_compliant").has_value());
+    auto rr = ev.remediate(f.pid, {"agentA"});
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 1);
+
+    // The same agent lost twice is one agent, not two.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+    ev.evaluate_now(f.pid);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+}
+
+TEST_CASE("policy snapshot (UP-6): a lost verdict of a policy that is disabled or deleted is dropped "
+          "at the next tick, not held for a day",
+          "[pg][policy][evaluator][snapshot][d7][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+
+    h.fake_now += 20;
+    ev.tick(false);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2); // still enabled: kept
+
+    REQUIRE(h.ps.disable_policy(pid).has_value());
+    h.fake_now += 20;
+    ev.tick(false);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
+}
+
+TEST_CASE("policy snapshot (D7): a connection-class retry is counted and does not raise the gauge",
+          "[pg][policy][evaluator][snapshot][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    h.ps.set_chunk_fault_hook_for_test(
+        [](std::size_t, std::size_t attempt) { return attempt == 0; });
+    ev.evaluate_now(pid);
+    CHECK(h.status_of(pid, "agentA") == "error");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_retry"}})
+              .value() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// WP06 F4 (D4, F7): re-approve heals a snapshot_missing policy, and nothing in the evaluator writes
+// a snapshot.
+// ---------------------------------------------------------------------------
+TEST_CASE("policy snapshot (D4): re-approving a fragment heals its blocked policy at the next "
+          "evaluate, and a tick never writes the snapshot",
+          "[pg][policy][evaluator][snapshot][d4][reapprove]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status");
+    // A real fragment (its YAML names the instruction), whose snapshot is blanked the way a
+    // database that predates the snapshot holds it.
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    auto pol = h.ps.get_policy(pid);
+    REQUIRE(pol.has_value());
+    REQUIRE(pol->has_value());
+    const std::string fragment_id = (*pol)->fragment_id;
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult blank{PQexec(conn.get(), ("UPDATE policy_store.policy_fragments SET "
+                                           "instruction_pairs = '' WHERE id = '" + fragment_id + "'")
+                                              .c_str())};
+        REQUIRE(blank.ok());
+    }
+
+    PolicyEvaluator ev(h.deps());
+    ev.evaluate_now(pid);
+    check_blocked(h, pid, "check", "snapshot_missing", "echo", "status");
+
+    // A tick, even a due one, records the refusal again and writes no snapshot.
+    h.fake_now += 4000;
+    ev.tick(true);
+    auto still = h.ps.get_fragment(fragment_id);
+    REQUIRE(still.has_value());
+    REQUIRE(still->has_value());
+    CHECK((*still)->instruction_pairs.empty());
+    CHECK(h.dispatch_calls == 0);
+
+    // The re-approval: the approver was told echo.status for this id.
+    auto r = h.ps.reapprove_fragment(fragment_id, "", snapshot_of({{check, "echo", "status"}}), "test-approver");
+    REQUIRE(r.has_value());
+    CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
+    CHECK(h.status_of(pid, "agentA") == "blocked"); // nothing heals until the next evaluate
+
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(false);
+    CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the device's own result replaced `blocked`
+    CHECK(h.dispatch_calls == 1);
+}
+
+// ---------------------------------------------------------------------------
+// #9402: a check on an ungated Forensics-tier action is dispatched and scored; the answer reaches
+// the verdict and nothing else. The pairs are real rows of the full production registry.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("policy evaluator: certificates.discover gets a verdict and no sink holds a byte of the answer "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    constexpr const char* kMarker = "marker-9402-discover-answer";
+    constexpr const char* kMarkerB = "marker-9402-discover-answer-b"; // the non_compliant answer's note
+    h.canned["agentA|certificates"] = {1, out_json("hostname", kMarker)};
+    h.canned["agentB|certificates"] = {1, out_json2("hostname", "", "note", kMarkerB)};
+    const auto check = define_real_pair(h, "certificates", "discover");
+    const auto pid = author_real_pairs(h, check);
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.audit_store = &audit;
+    PolicyEvaluator ev(deps);
+
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    cap.stop();
+
+    CHECK(pair_was_dispatched(h, "certificates.discover"));
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
+    // Neither answer's marker reaches the status JSON, an audit row, the log or the metrics text.
+    AuditQuery q;
+    q.limit = 100;
+    auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    const auto exposition = metrics.serialize();
+    for (const char* marker : {kMarker, kMarkerB}) {
+        INFO("marker " << marker);
+        for (const char* agent : {"agentA", "agentB"}) {
+            auto st = h.ps.get_agent_status(pid, agent);
+            REQUIRE(st.has_value());
+            REQUIRE(st->has_value());
+            CHECK((*st)->check_result == kRestrictedCheckResult); // exactly the token
+            CHECK(policy_agent_status_json(**st).dump().find(marker) == std::string::npos);
+        }
+        for (const auto& r : *rows) {
+            CHECK(r.detail.find(marker) == std::string::npos);
+            CHECK(r.target_id.find(marker) == std::string::npos);
+        }
+        CHECK(cap.text().find(marker) == std::string::npos);
+        CHECK(exposition.find(marker) == std::string::npos);
+    }
+    CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "compliant"}}).value() == 1);
+    CHECK(metrics.counter("yuzu_server_policy_verdicts_total", {{"status", "non_compliant"}}).value() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// #9402: the error, unknown and provenance arms of a restricted verdict. Every case seeds a marker
+// in the stored answer and asserts it reaches neither the stored result nor the log.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kRestrictedMarker = "marker-9402-restricted";
+
+std::string stored_check_result(Harness& h, const std::string& pid, const std::string& agent) {
+    auto st = h.ps.get_agent_status(pid, agent);
+    REQUIRE(st.has_value());
+    REQUIRE(st->has_value());
+    return (*st)->check_result;
+}
+
+// The reason labels of yuzu_server_policy_unevaluable_responses_total in the exposition text.
+std::set<std::string> unevaluable_reason_labels(yuzu::MetricsRegistry& metrics) {
+    const std::string text = metrics.serialize();
+    const std::string key = "yuzu_server_policy_unevaluable_responses_total{reason=\"";
+    std::set<std::string> out;
+    for (auto at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
+        const auto begin = at + key.size();
+        out.insert(text.substr(begin, text.find('"', begin) - begin));
+    }
+    return out;
+}
+
+// Evaluate the policy once, past the grace window, capturing the log.
+std::string run_policy(Harness& h, PolicyEvaluator& ev, const std::string& pid) {
+    yuzu::test::LogCapture cap(spdlog::level::trace);
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    cap.stop();
+    return cap.text();
+}
+
+} // namespace
+
+TEST_CASE("policy evaluator: a restricted check whose plugin failed, nested too deep or failed its "
+          "expression gives error and the fixed token (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {2, kRestrictedMarker}; // the plugin itself failed
+    h.canned["agentB|" + plugin] = {1, out_json_deep(kRestrictedMarker, 35)}; // past the depth guard
+    REQUIRE(h.mg.add_member(h.group_id, "agentC").has_value());
+    h.canned["agentC|" + plugin] = {
+        1, std::string(R"({"columns":[{"name":"num","type":"string"},{"name":"den","type":"string"},)") +
+               R"({"name":"note","type":"string"}],"rows":[{"num":"10","den":"0","note":")" +
+               kRestrictedMarker + R"("}]})"};
+    auto pid = h.author("result.num / result.den", /*with_fix=*/false, /*interval=*/0,
+                        "test.check_forensic");
+
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    const auto log = run_policy(h, ev, pid);
+
+    for (const char* agent : {"agentA", "agentB", "agentC"}) {
+        INFO("agent " << agent);
+        CHECK(h.status_of(pid, agent) == "error");
+        CHECK(stored_check_result(h, pid, agent) == kRestrictedCheckResult);
+    }
+    CHECK(log.find(kRestrictedMarker) == std::string::npos);
+    CHECK(metrics.counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", "depth"}}).value() == 1);
+    CHECK(metrics.counter("yuzu_server_policy_unevaluable_responses_total", {{"reason", "expression"}}).value() == 1);
+    // The reason labels stay the closed set.
+    for (const auto& label : unevaluable_reason_labels(metrics))
+        CHECK((label == "depth" || label == "exception" || label == "expression"));
+}
+
+TEST_CASE("policy evaluator: a restricted check with no response is unknown with an empty result (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0, "test.check_forensic");
+
+    PolicyEvaluator ev(h.deps());
+    run_policy(h, ev, pid);
+
+    CHECK(h.status_of(pid, "agentA") == "unknown");
+    CHECK(stored_check_result(h, pid, "agentA").empty());
+}
+
+TEST_CASE("policy evaluator: bad_alloc over a restricted row leaves the earlier verdict standing (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    const std::string plugin = yuzu::server::test::kForensicsPlugin;
+    h.canned["agentA|" + plugin] = {1, out_json("hostname", kRestrictedMarker)};
+    auto pid = h.author("result.hostname != ''", /*with_fix=*/false, /*interval=*/0, "test.check_forensic");
+
+    bool fail_next = false;
+    auto deps = h.deps();
+    deps.before_evaluate_hook = [&](const std::string&) {
+        if (fail_next)
+            throw std::bad_alloc();
+    };
+    PolicyEvaluator ev(deps);
+    run_policy(h, ev, pid);
+    REQUIRE(h.status_of(pid, "agentA") == "compliant");
+
+    fail_next = true;
+    run_policy(h, ev, pid);
+    CHECK(h.status_of(pid, "agentA") == "compliant"); // not overwritten by error
+    CHECK(stored_check_result(h, pid, "agentA") == kRestrictedCheckResult);
+}
+
+TEST_CASE("policy evaluator: a row stored under ~unverified for an ordinary check gets a verdict and the token "
+          "(#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.stored_plugin_override = "~unverified"; // the server found no dispatch record for the command
+    h.canned["agentA|checkp"] = {1, out_json("hostname", kRestrictedMarker)};
+    auto pid = h.author("result.hostname != ''");
+
+    PolicyEvaluator ev(h.deps());
+    run_policy(h, ev, pid);
+
+    CHECK(h.status_of(pid, "agentA") == "compliant");
+    CHECK(stored_check_result(h, pid, "agentA") == kRestrictedCheckResult);
+}
+
+TEST_CASE("policy evaluator: interaction.survey_result gets a verdict and the token, certificates.scan stays "
+          "blocked (#9402)",
+          "[pg][policy][evaluator][forensics_tier]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    h.canned["agentA|interaction"] = {1, out_json("hostname", kRestrictedMarker)};
+    h.canned["agentB|interaction"] = {1, out_json("hostname", "")};
+    const auto survey = define_real_pair(h, "interaction", "survey_result");
+    const auto scan = define_real_pair(h, "certificates", "scan");
+    const auto survey_pid = author_real_pairs(h, survey);
+
+    PolicyEvaluator ev(h.deps());
+    run_policy(h, ev, survey_pid);
+    CHECK(h.status_of(survey_pid, "agentA") == "compliant");
+    CHECK(h.status_of(survey_pid, "agentB") == "non_compliant");
+    CHECK(stored_check_result(h, survey_pid, "agentA") == kRestrictedCheckResult);
+    CHECK(pair_was_dispatched(h, "interaction.survey_result"));
+
+    // A gated row is refused before anything is sent: the kickoff reports the refusal as a value
+    // with no execution id, so run_policy (which requires an id) does not apply.
+    h.dispatch_calls = 0;
+    const auto scan_pid = author_real_pairs(h, scan);
+    auto kicked = ev.evaluate_now(scan_pid);
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(kicked.has_value());
+    CHECK(kicked->execution_id.empty());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(kicked->denial->reason == PolicyDispatchDenialReason::Gated);
+    CHECK_FALSE(pair_was_dispatched(h, "certificates.scan"));
+    CHECK(h.dispatch_calls == 0);
+    check_blocked(h, scan_pid, "check", "gated", "certificates", "scan");
 }

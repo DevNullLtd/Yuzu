@@ -163,8 +163,9 @@ struct FileNameEntry {
     std::uint32_t win_error = 0;
     bool truncated = false;           ///< a name is missing: more links than the cap or than the
                                       ///< read buffer held, a link whose parent directory's open
-                                      ///< was refused or whose path could not be read, or the
-                                      ///< time budget ended between two links
+                                      ///< was refused or whose path could not be read, a link whose
+                                      ///< own name holds a backslash (read back, it would split into
+                                      ///< two components), or the time budget ended between two links
     std::vector<std::u16string> paths; ///< one per hard link, volume-relative UTF-16. The root
                                        ///< directory's one link names itself as its parent, so
                                        ///< the root's own id answers the one path "\"

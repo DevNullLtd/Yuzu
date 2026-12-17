@@ -1,0 +1,271 @@
+/**
+ * cert_object.hpp -- the kind-neutral model of the certificate extractor and the three pure functions
+ * every consumer of it shares: certificate-only PEM framing, the identity of an object, and the identity
+ * of one place it sits. This header is the interface the later reading of files, keystores and
+ * configuration (and the daily-sync collector) consumes; its names are frozen once this lands.
+ *
+ * No libcrypto and no I/O: the bytes are handed in.
+ *
+ * PEM FRAMING (`scan_pem`). Returns every block labelled CERTIFICATE, TRUSTED CERTIFICATE or X509
+ * CERTIFICATE, in file order, with the byte offset of its BEGIN line and its base64 body decoded
+ * (`der`); a malformed block (no END line before the next BEGIN or the end, a body that is not strict
+ * base64) is returned with `der` empty and the scan resumes at the next BEGIN line. A block with any
+ * other label (a private key, a request, a CRL) is counted in `other_blocks` and its body is never
+ * decoded or copied. Nothing here can open a key: the label decides before a byte of the body is read.
+ * `scan_pem_relatives` is the same framing for the four labels of the relatives of the certificate (X509 CRL,
+ * CERTIFICATE REQUEST, NEW CERTIFICATE REQUEST, ATTRIBUTE CERTIFICATE, named by `relative_pem_kind`): it frames
+ * those blocks and counts every other label, certificate labels included, in `other_blocks`; `scan_pem` itself
+ * frames no label but its three. Each decoded body, and the base64 text it was decoded from, is held in
+ * SecretBytes (secret_bytes.hpp), so a refusal, a throw and the end of the scan each wipe it.
+ *
+ * IDENTITY. `object_id` is the SHA-256 of an object's exact bytes, 64 lowercase hex digits. The identity
+ * of one place an object sits is `occ_id`: the first 16 bytes of SHA-256 over the object id and the fields
+ * that name the place, each written as an 8-byte big-endian length and then its bytes (so moving a byte
+ * from one field to the next changes the id). `alias`, `ordinal` and every property are NOT inputs: they
+ * are mutable or positional, so the id is the same on every page, replay and retry while the certificate
+ * stays where it is. `(id, occ_id)` is the dedupe key of an `occ` row and the join key of its `prop` rows.
+ */
+#pragma once
+
+#include <base64.hpp>
+#include <cert_der.hpp>
+#include <secret_bytes.hpp>
+#include <sha256.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::shared::cert {
+
+enum class Kind : std::uint8_t { x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc, jwk };
+
+/// The `kind` column's vocabulary, in enum order. A kind travels by this name (a row, a `kind` predicate, a cursor),
+/// never by its number.
+inline constexpr std::array<std::string_view, 12> kKindNames = {
+    "x509", "ssh_cert", "ssh_key", "openpgp", "crl", "ctl", "csr", "attr_cert", "ocsp_response", "timestamp_token", "cvc", "jwk"};
+
+[[nodiscard]] constexpr std::string_view kind_name(Kind k) noexcept {
+    return kKindNames[static_cast<std::size_t>(k)];
+}
+
+/// The kind a name spells (exact, lower case), nullopt for any other text.
+[[nodiscard]] constexpr std::optional<Kind> kind_from_name(std::string_view name) noexcept {
+    for (std::size_t i = 0; i < kKindNames.size(); ++i)
+        if (kKindNames[i] == name)
+            return static_cast<Kind>(i);
+    return std::nullopt;
+}
+
+/// The kind a PEM label names among the relatives of the certificate, nullopt for any other label (a certificate
+/// label and a private key label included): `scan_pem_relatives` frames exactly these.
+[[nodiscard]] constexpr std::optional<Kind> relative_pem_kind(std::string_view label) noexcept {
+    if (label == "X509 CRL")
+        return Kind::crl;
+    if (label == "CERTIFICATE REQUEST" || label == "NEW CERTIFICATE REQUEST")
+        return Kind::csr;
+    if (label == "ATTRIBUTE CERTIFICATE")
+        return Kind::attr_cert;
+    return std::nullopt;
+}
+
+/// RFC 3339 text of a time of an SSH certificate or an OpenPGP key, nullopt for a value past year 9999
+/// (the "forever" value 2^64-1 an SSH certificate carries included).
+[[nodiscard]] inline std::optional<std::string> year9999_rfc3339(std::uint64_t secs) {
+    constexpr std::uint64_t kLastSecondOfYear9999 = 253402300799ULL;
+    if (secs > kLastSecondOfYear9999)
+        return std::nullopt;
+    return der::rfc3339_from_epoch(static_cast<std::int64_t>(secs));
+}
+
+/// One decoded object: its identity, how far it decoded, the common columns and every record.
+struct ObjectRecord {
+    Kind kind{Kind::x509};
+    std::string id; // object_id of the exact bytes
+    DecodeStatus decode{DecodeStatus::failed};
+    /// The bytes read as an object of their kind (CertWalk::certificate_shaped, or libcrypto parsed them as X.509, or
+    /// the decoder of a relative kind accepted them): a malformed X.509 one is still a certificate and is delivered
+    /// as a failed decode. false for anything else a label framed (a key body), or an item its decoder refuses: a
+    /// driver delivers no row, and no bytes, of such an object.
+    bool walked_as_certificate{false};
+    // the common columns; "unknown" or empty when the object did not give them
+    std::string subject, issuer, not_before, not_after, key_alg, sig_alg;
+    std::optional<std::size_t> key_bits;
+    std::vector<std::string> notes;
+    std::vector<Field> fields;
+    std::vector<ExtRecord> exts;
+    std::vector<NameAttr> names;
+    std::vector<San> sans;
+};
+
+/// One property of an occurrence: metadata the source holds about the place, never read from the object.
+/// Always inline: text as text, bytes as lowercase hex, `len` the raw length. A property over the reader's
+/// bound has value "-", its real `len` and `over_bound` set.
+struct Prop {
+    std::string key;
+    FieldType type{FieldType::text};
+    std::string value;
+    std::size_t len{0};
+    bool over_bound{false};
+};
+
+/// One place an object sits: a store, a keychain, a file.
+struct Occurrence {
+    std::string source_kind; // machine user service policy enterprise trust file disk keychain
+    std::string source_id;
+    std::string store_id; // canonical: LocalMachine\Root, CurrentUser\My, /etc/ssl/certs, a keychain path
+    std::string store_or_path;
+    std::string user;
+    std::string container;
+    std::string alias;
+    std::uint64_t ordinal{0};
+    std::optional<std::uint64_t> offset;
+    std::string discriminator;
+    std::vector<Prop> props;
+};
+
+/// The 64 lowercase hex digits of the SHA-256 of the exact bytes.
+[[nodiscard]] inline std::string object_id(std::span<const unsigned char> bytes) {
+    Sha256 h;
+    h.update(bytes.data(), bytes.size());
+    return h.hex_digest();
+}
+
+/// The 32 lowercase hex digits that name one place an object sits (see the banner).
+[[nodiscard]] inline std::string occ_id(std::string_view object_id, const Occurrence& o) {
+    Sha256 h;
+    const auto put = [&h](std::string_view field) {
+        unsigned char len[8];
+        for (int i = 0; i < 8; ++i)
+            len[i] = static_cast<unsigned char>(static_cast<std::uint64_t>(field.size()) >> (56 - 8 * i));
+        h.update(len, sizeof len);
+        h.update(field.data(), field.size());
+    };
+    put(object_id);
+    put(o.source_id);
+    put(o.store_id);
+    put(o.store_or_path);
+    put(o.user);
+    put(o.container);
+    put(o.discriminator);
+    const auto digest = h.raw_digest();
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (std::size_t i = 0; i < 16; ++i) {
+        out += kDigits[digest[i] >> 4];
+        out += kDigits[digest[i] & 0xFu];
+    }
+    return out;
+}
+
+/// The length of the object that starts at byte 0 when it is framed as one definite-length SEQUENCE.
+[[nodiscard]] inline std::optional<std::size_t> der_object_length(std::span<const unsigned char> bytes) {
+    return der::frame_object(bytes);
+}
+
+struct PemBlock {
+    std::string label;
+    std::size_t offset{0}; // of the BEGIN line, in the text scanned
+    std::size_t length{0}; // from there to the end of the END line (or to where a malformed block stopped)
+    std::optional<SecretBytes> der; // the decoded body; empty for a malformed block
+};
+
+struct PemScan {
+    std::vector<PemBlock> blocks;
+    std::size_t other_blocks{0};
+};
+
+namespace detail {
+
+inline constexpr std::string_view kPemBegin = "-----BEGIN ";
+inline constexpr std::string_view kPemEnd = "-----END ";
+inline constexpr std::string_view kPemDashes = "-----";
+inline constexpr std::size_t kMaxPemLabel = 64;
+
+[[nodiscard]] inline bool is_certificate_label(std::string_view label) noexcept {
+    return label == "CERTIFICATE" || label == "TRUSTED CERTIFICATE" || label == "X509 CERTIFICATE";
+}
+
+/// The offset of the next BEGIN marker at or after `from` that starts a line, or npos.
+[[nodiscard]] inline std::size_t next_begin(std::string_view text, std::size_t from) noexcept {
+    for (std::size_t at = text.find(kPemBegin, from); at != std::string_view::npos;
+         at = text.find(kPemBegin, at + 1)) {
+        if (at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r')
+            return at;
+    }
+    return std::string_view::npos;
+}
+
+/// The framing of `scan_pem`, for the labels `accept` names, into `scan`: every other label is counted in `other_blocks`.
+/// A block is framed in place, so a decoded body is only ever held by `scan`, whose blocks wipe their own bodies.
+template <class Accept>
+void scan_pem_labelled_into(PemScan& scan, std::string_view text, Accept accept) {
+    std::size_t at = detail::next_begin(text, 0);
+    while (at != std::string_view::npos) {
+        const std::size_t after_begin = at + detail::kPemBegin.size();
+        const std::size_t next = detail::next_begin(text, after_begin);
+        const std::size_t limit = next == std::string_view::npos ? text.size() : next;
+        // the label ends at the dashes on the BEGIN line
+        const std::size_t eol = text.find_first_of("\r\n", after_begin);
+        const std::size_t dashes = text.find(detail::kPemDashes, after_begin);
+        const bool label_ok = dashes != std::string_view::npos && dashes < limit &&
+                              (eol == std::string_view::npos || dashes < eol) && dashes - after_begin <= detail::kMaxPemLabel;
+        const std::string_view label = label_ok ? text.substr(after_begin, dashes - after_begin) : std::string_view{};
+        if (!label_ok || !accept(label)) {
+            ++scan.other_blocks; // its body is never read
+            at = next;
+            continue;
+        }
+        PemBlock& block = scan.blocks.emplace_back();
+        block.label = std::string(label);
+        block.offset = at;
+        const std::size_t body_start = dashes + detail::kPemDashes.size();
+        const std::string end_marker = std::string(detail::kPemEnd) + block.label + "-----";
+        const std::size_t end = text.substr(0, limit).find(end_marker, body_start);
+        if (end == std::string_view::npos) {
+            block.length = limit - at; // malformed: no END before the next BEGIN
+            at = next;
+            continue;
+        }
+        block.length = end + end_marker.size() - at;
+        SecretBytes stripped; // the body's base64 text
+        stripped.reserve(end - body_start);
+        for (std::size_t i = body_start; i < end; ++i) {
+            const char c = text[i];
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                stripped.push_back(c);
+        }
+        if (auto decoded = base64_decode<SecretBytes>(stripped.view()); decoded && !decoded->empty())
+            block.der = std::move(*decoded);
+        at = detail::next_begin(text, end + end_marker.size());
+    }
+}
+
+/// The framing of `scan_pem`, for the labels `accept` names: every other label is counted in `other_blocks`.
+template <class Accept>
+[[nodiscard]] PemScan scan_pem_labelled(std::string_view text, Accept accept) {
+    PemScan scan;
+    scan_pem_labelled_into(scan, text, accept);
+    return scan;
+}
+
+} // namespace detail
+
+/// The certificate blocks of `text` (see the banner).
+[[nodiscard]] inline PemScan scan_pem(std::string_view text) {
+    return detail::scan_pem_labelled(text, detail::is_certificate_label);
+}
+
+/// The blocks of `text` that hold a CRL, a certification request or an attribute certificate (see the banner).
+[[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text) {
+    return detail::scan_pem_labelled(text, [](std::string_view label) { return relative_pem_kind(label).has_value(); });
+}
+
+} // namespace yuzu::shared::cert

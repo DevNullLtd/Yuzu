@@ -69,7 +69,8 @@
 %%% after a server restart. Each successful chunk hands that list to
 %%% yuzu_gw_upstream:replay_sessions/2, which re-proxies exactly those
 %%% sessions, with the chunk's size and the truncated flag: when the server
-%%% does not know most of a chunk, the upstream replays every agent (#5695). The buffer only validates the ids and counts what it drops as
+%%% does not know most of a chunk (its directory-unknown count), the upstream replays
+%%% every agent (#5695). The buffer only validates the ids and counts what it drops as
 %%% malformed; every other decision (which are local, which are already
 %%% queued, the breaker, the queue cap) belongs to the upstream. Flush results
 %%% never feed the circuit breaker, and the only coupling to the upstream is
@@ -358,8 +359,13 @@ do_flush(BatchReq, N) ->
     %% yuzu_grpc_client does not catch). Neither may end this process, which holds
     %% every buffered heartbeat: only the class is kept, never the reason (it
     %% can hold the request).
+    %% The endpoints whose breaker is not closed are avoided (#5648): round-robin
+    %% onto a hung endpoint would stall every other chunk of this serial flush by
+    %% the call timeout and starve the healthy replica's lease renewals. The flush
+    %% reports no result to the breaker and so never takes a probe.
     Result = try yuzu_grpc_client:unary(#{}, Path, BatchReq, Def,
-                                        #{channel => default_channel})
+                                        #{channel => default_channel,
+                                          avoid => avoid_set()})
              catch
                  Caught:_ -> {caught, Caught}
              end,
@@ -426,6 +432,13 @@ do_flush(BatchReq, N) ->
             logger:warning("BatchHeartbeat failed (~b in chunk): ~p",
                            [N, Reason]),
             {error, {internal, Reason}}
+    end.
+
+%% The endpoints the flush leaves alone (yuzu_gw_upstream:avoid_set/0); none when
+%% the upstream process is not running.
+avoid_set() ->
+    try yuzu_gw_upstream:avoid_set()
+    catch _:_ -> []
     end.
 
 %% @doc Queue one heartbeat: drop it when it can never be sent (screen/1), else
@@ -880,12 +893,25 @@ consume_verdict(Response, Batch, State) when is_map(Response) ->
     end,
     case Ids of
         [] -> ok;
-        _  -> cast_replay(Ids, #{batch => Batch, truncated => Truncated})
+        _  -> cast_replay(Ids, #{batch => Batch, truncated => Truncated,
+                                 unknown => directory_unknown(Response)})
     end,
     State1;
 consume_verdict(_NotAMap, _Batch, State) ->
     logger:debug("Heartbeat verdict: response body is not a message; no verdict"),
     State.
+
+%% @doc How many of the listed ids the server did not find in its route
+%% directory (directory_unknown_session_count, #9214): the only evidence that it
+%% lost its state. The rest of the list is replay-only (a session the directory
+%% knows, listed so this gateway replays ProxyRegister for it), routine with
+%% several upstream servers. Absent or not a non-negative integer is 0.
+-spec directory_unknown(map()) -> non_neg_integer().
+directory_unknown(Response) ->
+    case maps:get(directory_unknown_session_count, Response, 0) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> 0
+    end.
 
 %% @doc Cast Ids to the upstream replay unless its mailbox is already long.
 %% No upstream process (or one that died since the lookup) has no queue to
