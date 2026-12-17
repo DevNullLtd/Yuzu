@@ -128,6 +128,50 @@ ensure_table_is_idempotent_test() ->
         ?assertEqual([Seq], [maps:get(seq, E) || E <- yuzu_gw_guardian_store:scan()])
     end).
 
+%% Plan v3 row 10 (the "sessions without a peer key" gauge, sec8-4's residual made visible). A
+%% session whose peer has no bucket (the placeholder a trusted proxy leaves when it gave no usable
+%% claim, or text that is not an address) is not bound by the per-address share, and the operator
+%% should be able to see how many of those there are. The admission notes its own process; the
+%% count reads the table, ignores a process that is gone and forgets it, so it cannot drift high
+%% when a session is killed. Bounded peers, a switched-off bound and a second frame of one session
+%% change nothing.
+peerless_sessions_are_counted_by_the_live_process_test() ->
+    with_store([], fun() ->
+        Admit = fun(Peer) ->
+                    Test = self(),
+                    Pid = spawn(fun() ->
+                                    {ok, _} = yuzu_gw_guardian_store:admit(a, frame(1),
+                                                                         #{session => <<"s">>, peer => Peer}, 0),
+                                    {ok, _} = yuzu_gw_guardian_store:admit(a, frame(2),
+                                                                         #{session => <<"s">>, peer => Peer}, 0),
+                                    Test ! {admitted, self()},
+                                    receive stop -> ok end
+                                end),
+                    receive {admitted, Pid} -> Pid after 5000 -> erlang:error(no_admit) end
+                end,
+        ?assertEqual(#{unknown => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()),
+        P1 = Admit(<<"unknown">>),
+        P2 = Admit(<<"unknown">>),
+        P3 = Admit(<<"not an address">>),
+        _Bounded = Admit(<<"10.0.0.1">>),
+        _Bounded6 = Admit(<<"2001:db8::1">>),
+        ?assertEqual(#{unknown => 2, unparsed => 1}, yuzu_gw_guardian_store:peerless_count()),
+        %% a process that ends is not counted, and its row is gone (nothing to drift)
+        MRef = monitor(process, P1),
+        P1 ! stop,
+        receive {'DOWN', MRef, process, P1, _} -> ok after 5000 -> erlang:error(no_down) end,
+        ?assertEqual(#{unknown => 1, unparsed => 1}, yuzu_gw_guardian_store:peerless_count()),
+        ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold, {peerless, P1})),
+        [P ! stop || P <- [P2, P3]]
+    end),
+    %% the bound switched off: nobody is "without a bucket", the share is not in force
+    with_store([{guardian_hold_peer_divisor, 1}], fun() ->
+        {ok, _} = yuzu_gw_guardian_store:admit(a, frame(1), #{session => <<"s">>, peer => <<"unknown">>}, 0),
+        ?assertEqual(#{unknown => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count())
+    end),
+    %% no table: zero, never a crash
+    ?assertEqual(#{unknown => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()).
+
 %% Plan v3 row 10 (sec-4, erl-5): the index the restart rebuild reads. Every entry in admission
 %% order, each with only what the rebuild needs (seq, agent, attempts, in_flight, session, peer) and
 %% never the frame, its size or its admission time; the values are scan/0's, entry for entry.

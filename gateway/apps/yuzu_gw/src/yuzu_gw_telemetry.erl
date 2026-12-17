@@ -71,6 +71,8 @@
     [yuzu, gw, guardian, replay_answered],
     [yuzu, gw, guardian, no_custody],
     [yuzu, gw, guardian, replay_reserved],
+    [yuzu, gw, guardian, replay_gate],
+    [yuzu, gw, guardian, peerless],
 
     %% Heartbeat admission (connection-bound sessions)
     [yuzu, gw, heartbeat, rejected],
@@ -406,6 +408,24 @@ handle_event([yuzu, gw, guardian, forward_held],
     prometheus_gauge:set(yuzu_gw_guardian_forward_held_bytes, [], Bytes),
     prometheus_gauge:set(yuzu_gw_guardian_forward_oldest_age_seconds, [], Oldest),
     prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], Window);
+
+%% Why the replay gate is as it is (plan v3 3.1, sre-1): the upstream process's tick reports the
+%% reason of the very reading that decided the gate. One series per closed reason is 1 for the
+%% current one and 0 for the rest; a reason outside the set changes nothing (it cannot happen: the
+%% one emitter is pinned to the set).
+handle_event([yuzu, gw, guardian, replay_gate], _Measurements, #{reason := Reason}, _Config) ->
+    [prometheus_gauge:set(yuzu_gw_guardian_replay_gate, [atom_to_binary(R, utf8)],
+                          case R =:= Reason of true -> 1; false -> 0 end)
+     || R <- yuzu_gw_guardian_signal:gate_reasons()],
+    ok;
+
+%% The sessions that sent a Guardian report and have no peer key, so no per-address share applies
+%% to them (yuzu_gw_guardian_store:peerless_count/0, read every 30 s).
+handle_event([yuzu, gw, guardian, peerless], Measurements, _Meta, _Config) ->
+    [prometheus_gauge:set(yuzu_gw_guardian_sessions_without_peer_key, [atom_to_binary(C, utf8)],
+                          maps:get(C, Measurements, 0))
+     || C <- yuzu_gw_guardian_store:peerless_causes()],
+    ok;
 
 %% The agents the gateway owes a replay (yuzu_gw_guardian_store), once a second.
 handle_event([yuzu, gw, guardian, owed],
@@ -1232,6 +1252,24 @@ metric_specs() ->
                    "hold until the agent answers it or it times out. The hold plus the "
                    "reservations stays under half its limits. Counted from the owed rows "
                    "once a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_replay_gate},
+            {labels, [reason]},
+            {help, "Why the gateway sends replays or not, one series per reason, 1 for the "
+                   "current one: open (replays go), stopping (the upstream process is "
+                   "stopping), breaker (the circuit breaker is open, or half open with no "
+                   "recent Guardian delivery), no_recent_success (no upstream call succeeded in "
+                   "the last 30 s), shared_failure (several agents fail with no delivery "
+                   "after them: one probe replay every 30 s), no_table (no hold table). "
+                   "Sampled once a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_sessions_without_peer_key},
+            {labels, [cause]},
+            {help, "Agent sessions that sent a Guardian report and have no per-address key, "
+                   "so the per-address share of the hold does not apply to them: unknown (the "
+                   "address is the placeholder a trusted proxy leaves when it gave no usable "
+                   "claim) and unparsed (the text is not an address). Counted every 30 s over "
+                   "sessions that are still alive; 0 when the share is off"}]},
         {gauge, [
             {name, yuzu_gw_guardian_owed_unanswered_agents},
             {labels, []},
@@ -2075,6 +2113,10 @@ seed_metrics() ->
      || A <- guardian_replay_answers()],
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], 0),
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], 0),
+    [prometheus_gauge:set(yuzu_gw_guardian_replay_gate, [atom_to_binary(R, utf8)], 0)
+     || R <- yuzu_gw_guardian_signal:gate_reasons()],
+    [prometheus_gauge:set(yuzu_gw_guardian_sessions_without_peer_key, [atom_to_binary(C, utf8)], 0)
+     || C <- yuzu_gw_guardian_store:peerless_causes()],
     [prometheus_gauge:set(G, [], 0)
      || G <- [yuzu_gw_guardian_replay_reserved, yuzu_gw_guardian_forward_held,
               yuzu_gw_guardian_forward_held_bytes,

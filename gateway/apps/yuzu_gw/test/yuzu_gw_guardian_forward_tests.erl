@@ -26,7 +26,7 @@
 -module(yuzu_gw_guardian_forward_tests).
 -include_lib("eunit/include/eunit.hrl").
 
--export([mock_unary/5, handle_telemetry/4]).
+-export([mock_unary/5, handle_telemetry/4, handle_gate_reason/4]).
 
 -define(CALLS, yuzu_gw_gf_calls).     %% {CallNo, AgentId, Frame}, one per forward RPC
 -define(CNT, yuzu_gw_gf_counters).    %% {Key, N}; Key = {Name} | {Name, Reason}
@@ -175,6 +175,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun the_tick_sweeps_owed_rows_and_reports_the_gauges/0}},
       {"plan 3.4: a replay goes only while the process runs, the breaker is closed, an upstream call succeeded in the last 30 s and no agent has a failing head; a hold goes meanwhile",
        {timeout, 60, fun the_replay_gate/0}},
+      {"plan v3 row 10 (sre-1): every tick reports why the replay gate is shut, from the same reading that decides it: open, stopping, breaker, no_recent_success, shared_failure, no_table, in that precedence",
+       {timeout, 60, fun the_gate_reason_is_reported_from_the_same_reading/0}},
       {"plan v3 row 10 (qe-1): the gate hands the signal tick the hold's real held count, byte total and limits: a replay goes at exactly half the entry cap and half the byte budget minus one tail, never past it",
        {timeout, 60, fun the_gate_reads_the_holds_counts_and_limits/0}},
       {"plan v3 row 10 (qe-3): an error, an exit or a throw in the signal tick leaves the upstream process alive, warns once, keeps its signal memory and the next tick signals",
@@ -2392,6 +2394,59 @@ the_replay_gate() ->
         up_set(gdeliv, [{now_ms() - 1000, agent(7)}]),
         ?assertEqual([{agent(1), replay, false}], tick_signals())
     end).
+
+handle_gate_reason(_Event, _Measurements, #{reason := Reason}, Test) ->
+    Test ! {gate_reason, Reason}.
+
+%% Plan v3 row 10 (sre-1). The reason is read in the same evaluation as the gate, so the two cannot
+%% disagree: the node shows `open' exactly when a replay may go, and any other reason with the
+%% replay held back (a hold only). `shared_failure' is the probe: the gate is open for one replay
+%% in 30 s and the reason says why it is not wide open. Precedence, written out: a stopping process,
+%% then the breaker, then no recent success, then no table, then a shared failure, then open.
+the_gate_reason_is_reported_from_the_same_reading() ->
+    Test = self(),
+    Id = {?MODULE, gate_reason, erlang:unique_integer([positive])},
+    ok = telemetry:attach(Id, [yuzu, gw, guardian, replay_gate], fun ?MODULE:handle_gate_reason/4, Test),
+    try
+        with_spy_sessions([agent(1)], fun() ->
+            Healthy = fun() -> up_set(glast_ok_ms, now_ms()) end,
+            Reading = fun(Setup) ->
+                          restart_upstream([]),
+                          _ = yuzu_gw_guardian_store:delete_owed(owed(agent(1))),
+                          ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000),
+                          Setup(),
+                          _ = drain_gate_reasons(),
+                          Signals = tick_signals(),
+                          Why = case drain_gate_reasons() of [] -> none; Seen -> lists:last(Seen) end,
+                          {Why, [S || {_, S, _} <- Signals]}
+                      end,
+            Cases = [{open, [replay], fun() -> Healthy() end},
+                     {stopping, [hold], fun() -> Healthy(), up_set(mode, stopping) end},
+                     {breaker, [hold], fun() -> Healthy(), up_set(cb_state, open) end},
+                     {breaker, [hold], fun() -> Healthy(), up_set(cb_state, half_open) end},
+                     {open, [replay], fun() -> Healthy(), up_set(cb_state, half_open),
+                                                up_set(gdeliv, [{now_ms() - 1000, agent(7)}]) end},
+                     {no_recent_success, [hold], fun() -> ok end},
+                     {no_recent_success, [hold], fun() -> up_set(glast_ok_ms, now_ms() - 31000) end},
+                     %% precedence: an open breaker AND a stale success is the breaker; a
+                     %% stopping process outranks both
+                     {breaker, [hold], fun() -> up_set(cb_state, open) end},
+                     {stopping, [hold], fun() -> up_set(mode, stopping), up_set(cb_state, open) end},
+                     {shared_failure, [replay], fun() -> Healthy(),
+                          up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
+                     {no_recent_success, [hold], fun() ->
+                          up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end}],
+            [?assertEqual({Why, Sent}, Reading(Setup)) || {Why, Sent, Setup} <- Cases],
+            %% no hold table: the gate cannot be read, so it is shut and says so
+            ?assertEqual({no_table, []},
+                         Reading(fun() -> Healthy(), yuzu_gw_guardian_store:delete_table() end))
+        end)
+    after
+        telemetry:detach(Id)
+    end.
+
+drain_gate_reasons() ->
+    receive {gate_reason, R} -> [R | drain_gate_reasons()] after 0 -> [] end.
 
 %% Plan v3 row 10 (qe-1; g3-qe: the mutants held => 0, bytes => 0, max * 2 and max_bytes * 2 all
 %% survived the whole module). guardian_signal_gate/2 hands yuzu_gw_guardian_signal:tick/3 four

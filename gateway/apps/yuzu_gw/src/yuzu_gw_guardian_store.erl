@@ -136,7 +136,7 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
+-export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
          ask_timeout/3, no_custody/1, delete_owed/1, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
@@ -1087,6 +1087,47 @@ peer_key(Peer) when is_binary(Peer), byte_size(Peer) =< 255 ->
 peer_key(_Other) ->
     none.
 
+%% The closed causes of "no peer key": the placeholder a trusted proxy leaves when it gave no usable
+%% claim (origin trust: no observation, never the proxy's own address) and text that is not an
+%% address (or a value that is not text).
+-spec peerless_causes() -> [unknown | unparsed].
+peerless_causes() -> [unknown, unparsed].
+
+peerless_cause(<<"unknown">>) -> unknown;
+peerless_cause(_)             -> unparsed.
+
+%% @doc The calling process is a session whose frames are not bound by the per-address share
+%% because its peer has no key (plan v3 5): remember the process, once, under its cause. Called from
+%% admission when the share is on and the peer has no bucket. A row costs one table entry and ends
+%% with the process (peerless_count/0 forgets one whose process has gone).
+-spec note_peerless(term()) -> ok.
+note_peerless(Peer) ->
+    Key = {peerless, self()},
+    try ets:member(?TABLE, Key) orelse ets:insert(?TABLE, {Key, peerless_cause(Peer)}) of
+        _ -> ok
+    catch
+        error:badarg -> ok
+    end.
+
+%% @doc The sessions that sent a Guardian report without a peer key and are still alive, by cause
+%% (`#{unknown, unparsed}'). A row whose process is gone is deleted here, so nothing can drift high
+%% when a session is killed (sre-8's lesson: a count that only moves with a paired call). O(rows).
+-spec peerless_count() -> #{unknown := non_neg_integer(), unparsed := non_neg_integer()}.
+peerless_count() ->
+    Zero = #{unknown => 0, unparsed => 0},
+    try ets:select(?TABLE, [{{{peerless, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}]) of
+        Rows ->
+            lists:foldl(
+              fun({Pid, Cause}, Acc) ->
+                      case is_process_alive(Pid) of
+                          true  -> maps:update_with(Cause, fun(N) -> N + 1 end, 1, Acc);
+                          false -> ets:delete_object(?TABLE, {{peerless, Pid}, Cause}), Acc
+                      end
+              end, Zero, Rows)
+    catch
+        error:badarg -> Zero
+    end.
+
 %% @doc One peer's share of the hold: `#{entries, bytes}', or `off' when the bound is off
 %% (divisor 1, or no table). Entries are max(768, cap div Divisor) and bytes are the byte budget
 %% div Divisor, never below two replay tails (768 entries, 1.5 MiB), so a peer can always have two
@@ -1135,6 +1176,7 @@ peer_reserve(Max, MaxBytes, Peer, Bytes) ->
         Divisor ->
             case peer_key(Peer) of
                 none ->
+                    note_peerless(Peer),
                     {ok, none};
                 Key ->
                     #{entries := Entries, bytes := Cap} = peer_share(Max, MaxBytes, Divisor),

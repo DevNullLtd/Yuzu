@@ -4960,6 +4960,7 @@ guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
     case Last =:= undefined orelse Now - Last >= ?OWED_SWEEP_MS of
         true ->
             _ = yuzu_gw_guardian_store:sweep_owed(Now),
+            telemetry:execute([yuzu, gw, guardian, peerless], yuzu_gw_guardian_store:peerless_count(), #{}),
             State#state{gowed_swept_ms = Now};
         false ->
             State
@@ -4972,7 +4973,11 @@ guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
 %% never this process: it also drives the notify path.
 guardian_signal_tick(#state{gsig = Sig} = State) ->
     Now = erlang:monotonic_time(millisecond),
-    try yuzu_gw_guardian_signal:tick(Now, guardian_signal_gate(State, Now), Sig) of
+    try
+        {Gate, Why} = guardian_signal_gate(State, Now),
+        telemetry:execute([yuzu, gw, guardian, replay_gate], #{}, #{reason => Why}),
+        yuzu_gw_guardian_signal:tick(Now, Gate, Sig)
+    of
         Sig1 -> State#state{gsig = Sig1}
     catch
         Class:Reason ->
@@ -4993,25 +4998,31 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
 %% When only condition 4 fails the gate is `probe': one replay in 30 s, so two failing agents on
 %% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
 %% strong). A closed gate sends no replay; holds are not gated. Closed too without a hold table.
--spec guardian_signal_gate(#state{}, integer()) -> yuzu_gw_guardian_signal:gate().
+-spec guardian_signal_gate(#state{}, integer()) ->
+    {yuzu_gw_guardian_signal:gate(), yuzu_gw_guardian_signal:gate_reason()}.
 guardian_signal_gate(#state{mode = running} = State, Now) ->
-    case guardian_gate_breaker(State, Now) andalso guardian_healthy(guardian_last_ok(State), Now) of
-        true ->
-            try
-                #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
-                #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
-                Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
-                case guardian_shared_failure(State) of
-                    true  -> Open#{probe => true};
-                    false -> Open
-                end
-            catch error:badarg -> closed
-            end;
+    case guardian_gate_breaker(State, Now) of
         false ->
-            closed
+            {closed, breaker};
+        true ->
+            case guardian_healthy(guardian_last_ok(State), Now) of
+                false ->
+                    {closed, no_recent_success};
+                true ->
+                    try
+                        #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
+                        #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
+                        Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
+                        case guardian_shared_failure(State) of
+                            true  -> {Open#{probe => true}, shared_failure};
+                            false -> {Open, open}
+                        end
+                    catch error:badarg -> {closed, no_table}
+                    end
+            end
     end;
 guardian_signal_gate(_State, _Now) ->
-    closed.
+    {closed, stopping}.
 
 guardian_gate_breaker(#state{cb_state = closed}, _Now) ->
     true;
