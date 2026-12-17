@@ -72,6 +72,33 @@ inline std::optional<std::size_t> snapshot_capacity_for(std::uint64_t needed) {
     return static_cast<std::size_t>(needed) + kHeadroom;
 }
 
+/// The snapshot, fetched through `query(buffer, size, needed)`: one system call that answers its
+/// NTSTATUS and writes the size it needs into `needed`. Empty on any failure, and when the table
+/// needs more than `kMaxSystemProcessSnapshotBytes`.
+template <typename Query> std::vector<unsigned char> fetch_snapshot_with(Query&& query) {
+    constexpr std::uint32_t kStatusInfoLengthMismatch = 0xC0000004;
+    // Buffer-growth loop: the process list changes between the size probe and the fill, so re-ask
+    // with headroom until it fits (bounded attempts). Only a successful (status 0) fill is returned:
+    // after a STATUS_INFO_LENGTH_MISMATCH the buffer holds partial kernel writes and each resize()
+    // moved storage, so every kernel-written ImageName.Buffer would dangle.
+    std::vector<unsigned char> buf(1 << 18); // 256 KiB start
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        std::uint64_t needed = 0;
+        const std::int32_t status = query(buf.data(), buf.size(), needed);
+        if (static_cast<std::uint32_t>(status) == kStatusInfoLengthMismatch) {
+            const auto capacity = snapshot_capacity_for(needed);
+            if (!capacity)
+                return {};
+            buf.resize(*capacity);
+            continue;
+        }
+        if (status != 0)
+            return {};
+        return buf; // a move: the storage, and so the name pointers, stay put
+    }
+    return {}; // never successfully filled: the contents are undefined
+}
+
 /// x64 SYSTEM_PROCESS_INFORMATION offsets.
 namespace sysproc {
 inline constexpr std::size_t kNextEntryOffset = 0, kNumberOfThreads = 4, kCreateTime = 32,
@@ -415,7 +442,6 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved7) == 208); // the I/
 /// inside are absolute pointers into the returned buffer.
 inline std::vector<unsigned char> fetch_system_process_snapshot() {
     using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-    constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
     static const NtQsiFn nt_qsi = []() -> NtQsiFn {
         HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
         return ntdll ? reinterpret_cast<NtQsiFn>(
@@ -424,28 +450,13 @@ inline std::vector<unsigned char> fetch_system_process_snapshot() {
     }();
     if (!nt_qsi)
         return {};
-
-    // Buffer-growth loop: the process list changes between the size probe and the fill, so re-ask
-    // with headroom until it fits (bounded attempts). Only a successful (st==0) fill is returned:
-    // after a STATUS_INFO_LENGTH_MISMATCH the buffer holds partial kernel writes and each resize()
-    // moved storage, so every kernel-written ImageName.Buffer would dangle.
-    std::vector<unsigned char> buf(1 << 18); // 256 KiB start
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        ULONG needed = 0;
-        const NTSTATUS st =
-            nt_qsi(SystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
-        if (st == kStatusInfoLengthMismatch) {
-            const auto capacity = snapshot_capacity_for(needed);
-            if (!capacity)
-                return {};
-            buf.resize(*capacity);
-            continue;
-        }
-        if (st != 0)
-            return {};
-        return buf; // a move: the storage, and so the name pointers, stay put
-    }
-    return {}; // never successfully filled: the contents are undefined
+    return fetch_snapshot_with([](unsigned char* buf, std::size_t size, std::uint64_t& needed) {
+        ULONG wanted = 0;
+        const NTSTATUS status =
+            nt_qsi(SystemProcessInformation, buf, static_cast<ULONG>(size), &wanted);
+        needed = wanted;
+        return static_cast<std::int32_t>(status);
+    });
 }
 
 #endif // defined(_WIN32)
