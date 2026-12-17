@@ -559,6 +559,16 @@ heartbeat_request(Session, Beat) ->
         {_, _} -> WithTags
     end.
 
+%% gun's HTTP/2 options. `stream_window_data_threshold => 0': by default gun's cowlib
+%% (cow_http2_machine) holds queued data until the stream window is at least 16 KiB. cowboy
+%% refills a stream window only when it falls below the handler's flow credit, and
+%% yuzu_grpc_stream_h credits about one frame, so the window never reaches 16 KiB again and a
+%% stream with frames of 1.5 to 8 KiB stops taking data after about 64 KiB (worse when the
+%% connection window was short, e.g. after an 11 KB Register on the same connection). A real
+%% gRPC client sends whenever the window is above 0, which is what 0 gives. Not a gateway
+%% defect (minimal repro: stall.erl of the diagnosis; every case delivers with this option).
+-define(H2_OPTS, #{keepalive => infinity, stream_window_data_threshold => 0}).
+
 %% gun's options for an agent connection: plaintext, or TLS verifying the
 %% gateway against the run's CA (and presenting a client certificate when the
 %% map has one). The agent's TLS stack offers TLS 1.3 and 1.2; the gateway's
@@ -566,7 +576,7 @@ heartbeat_request(Session, Beat) ->
 transport_opts(false, Inet) ->
     #{protocols => [http2], retry => 0, connect_timeout => 10000,
       tcp_opts => [{linger, {true, 0}}, {nodelay, true} | Inet],
-      http2_opts => #{keepalive => infinity}};
+      http2_opts => ?H2_OPTS};
 transport_opts(#{cacertfile := Ca, server_name := Sni} = Tls, Inet) ->
     Client = case Tls of
                  #{certfile := C, keyfile := K} -> [{certfile, C}, {keyfile, K}];
@@ -577,7 +587,7 @@ transport_opts(#{cacertfile := Ca, server_name := Sni} = Tls, Inet) ->
       tls_opts => [{verify, verify_peer}, {cacertfile, Ca}, {server_name_indication, Sni},
                    {versions, ['tlsv1.3', 'tlsv1.2']}, {reuse_sessions, false},
                    {linger, {true, 0}}, {nodelay, true} | Client ++ Inet],
-      http2_opts => #{keepalive => infinity}}.
+      http2_opts => ?H2_OPTS}.
 
 cancel_heartbeat(#a{hb_timer = undefined}) -> ok;
 cancel_heartbeat(#a{hb_timer = T}) -> erlang:cancel_timer(T), ok.
@@ -638,7 +648,7 @@ mgmt_open(Ip, Port) ->
     Inet = case tuple_size(Ip) of 8 -> [inet6]; _ -> [] end,
     {ok, Conn} = gun:open(Ip, Port, #{protocols => [http2], retry => 0,
                                       tcp_opts => [{nodelay, true} | Inet],
-                                      http2_opts => #{keepalive => infinity}}),
+                                      http2_opts => ?H2_OPTS}),
     MRef = monitor(process, Conn),
     {ok, http2} = gun:await_up(Conn, 15000, MRef),
     {Conn, MRef}.

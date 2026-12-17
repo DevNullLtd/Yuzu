@@ -68,11 +68,16 @@
 %%%                  N registered; every one of them is marked owed at once (the state after an
 %%%                  outage that gave the held reports up) and each answers the gateway's hold
 %%%                  with `held' and its replay with a FULL tail, YUZU_GW_SCALE_WAVE_FRAMES (384)
-%%%                  frames of YUZU_GW_SCALE_WAVE_BYTES (16) output bytes, then `done'. The frames are small
-%%%                  on purpose: a Subscribe stream of the harness stops taking data after its
-%%%                  first 64 KiB HTTP/2 window (see the case's comment), so the case checks the
-%%%                  entry half of a full tail at full count; the byte half is in
-%%%                  yuzu_gw_guardian_signal_tests:s2_many_agents_replay_under_the_mark. The gateway
+%%%                  frames of YUZU_GW_SCALE_WAVE_BYTES (1792) output bytes, then `done'. A frame is
+%%%                  then about 1.96 KB on the wire, so a tail is about 735 KiB of the 768 KiB
+%%%                  (384 x 2 KiB) that a replay reserves: the BYTE half of the reservation is
+%%%                  exercised as well as the entry half, and at every size the node-wide byte
+%%%                  bound (half of guardian_hold_max_bytes) is the tighter one (a replay reserves
+%%%                  768 KiB per 384 entries, so the byte bound admits fewer replays than the
+%%%                  entry bound does). The harness's gun connections are opened with
+%%%                  stream_window_data_threshold => 0 (see yuzu_gw_scale_fleet): without it a
+%%%                  Subscribe stream stops taking data after its first 64 KiB window with frames
+%%%                  of 1.5 KB or more. The gateway
 %%%                  paces the replays by its reservation (plan v3 3.3). Checks: every agent
 %%%                  replayed and nothing is owed or held at the end; no report was refused or
 %%%                  given up; and at no sample did the hold pass half of its limits (one
@@ -793,15 +798,17 @@ guardian_burst(Config) ->
     finish(guardian_burst, Config, R).
 
 %% @doc Every agent owed at once, then replayed in full tails, by the gateway's own pacing.
-%% Open (reported in plan v3 row 10): with frames big enough to pass 64 KiB on one stream
-%% (YUZU_GW_SCALE_WAVE_BYTES=1536 with 100 frames) a harness stream delivers its first window
-%% and nothing after it, the gateway holds nothing, and the replay is never answered. The
-%% gateway's wire tests pass at three windows with the margin off, so the cause is not yet
-%% located (the harness's gun client, or something Subscribe-specific).
+%% The default frame (1792 output bytes, about 1.96 KB with its wrapper) makes a tail about 735 KiB,
+%% close to the 768 KiB one replay reserves, so the byte reservation is exercised, not only the
+%% entry count. Frames of this size once stalled a harness stream after its first 64 KiB window and
+%% the replay was never answered; the cause was the harness's gun client (it waits for a 16 KiB
+%% stream window by default, which cowboy never refills below the per-frame credit), fixed by
+%% stream_window_data_threshold => 0 in yuzu_gw_scale_fleet, not a gateway defect. A stall now
+%% fails the case in every mode (`wave_drained' is a fatal invariant).
 guardian_replay_wave(Config) ->
     N = ?config(n, Config),
     Frames = env_int("YUZU_GW_SCALE_WAVE_FRAMES", 384),
-    Bytes = env_int("YUZU_GW_SCALE_WAVE_BYTES", 16),
+    Bytes = env_int("YUZU_GW_SCALE_WAVE_BYTES", 1792),
     Pre = setup_registered(Config),
     %% a fast server: the case measures the gateway's pacing, and 5,000 full tails are about 1.9
     %% million forwards, which a server that takes 20 to 60 ms each (guardian_burst's) delivers
@@ -1630,16 +1637,19 @@ invariants(guardian_replay_wave, R) ->
          "every registered agent was marked owed"),
      inv(every_agent_replayed, maps:get(replays_answered, W) >= maps:get(agents, W),
          "every agent was replayed and answered it"),
-     inv(wave_drained, maps:get(drained, W),
+     inv_fatal(wave_drained, maps:get(drained, W),
          "nothing was owed, asked or held at the end, within the cap"),
      inv(nothing_refused_or_given_up, maps:get(refused_or_given_up, W) =:= 0,
          "no report was refused at admission or given up (no peer_full, agent_full, queue_full, "
          "bytes_full and no lost reason)"),
      %% The reservation arithmetic: a replay reserves a full tail, 384 entries and 768 KiB. Written
      %% as literals, not read from yuzu_gw_guardian_constants, so a smaller reservation in the
-     %% gateway (the agent's tail is what it is) fails here. A mutant that halved the byte
-     %% reservation let 156 replays out at once with the small frames of this case and still passed
-     %% every other check.
+     %% gateway (the agent's tail is what it is) fails here. peak_asked is sampled every 500 ms, so
+     %% it can miss the true peak. A mutant that halved the byte reservation passed this check with
+     %% the 16-byte frames the case once used (156 replays out at once, nothing else failed); with
+     %% the real-sized frames (1792 output bytes, about 1.96 KB each, 384 of them about 735 KiB of the
+     %% 768 KiB reserved) the same mutant makes the byte bound refuse reports, which
+     %% `nothing_refused_or_given_up' reports (in gate mode it fails the case).
      inv(replays_within_the_reservation,
          maps:get(peak_asked, W) =< min(maps:get(bound_bytes, W) div 786432,
                                         maps:get(bound_entries, W) div 384),
@@ -1665,7 +1675,7 @@ invariants(guardian_burst, R) ->
          "(rejected) + held exactly"),
      inv(nothing_given_up, maps:get(given_up_total, G) =:= 0,
          "no Guardian frame was given up, returned or lost, for any reason (the burst is inside every bound)"),
-     inv(hold_drained, maps:get(drained, G) andalso maps:get(held, G) =:= 0,
+     inv_fatal(hold_drained, maps:get(drained, G) andalso maps:get(held, G) =:= 0,
          "every accepted frame was delivered and the hold was empty within the budget after "
          "the outage"),
      inv(every_frame_delivered, maps:get(delivered, G) =:= maps:get(frames_expected, G)
@@ -1713,6 +1723,13 @@ setup_invariants(_) ->
 
 inv(Name, Ok, What) ->
     #{name => Name, ok => Ok, what => list_to_binary(What)}.
+
+%% An invariant that fails the case in EVERY mode, report mode included. Used for "the scenario
+%% finished" facts (the hold drained): a run that stalled measured nothing, so reporting it as a
+%% pass would hide the stall (a harness-side stall passed for weeks that way). Every other
+%% invariant keeps the report/gate split.
+inv_fatal(Name, Ok, What) ->
+    (inv(Name, Ok, What))#{fatal => true}.
 
 %%%===================================================================
 %%% Measurement
@@ -1944,9 +1961,11 @@ finish(Scenario, Config, R0) ->
             [ct:pal("SCALE_INVARIANT_VIOLATED ~p ~p: ~s", [Scenario, maps:get(name, I),
                                                             maps:get(what, I)])
              || I <- Violated],
-            case mode(Config) of
-                gate -> ct:fail(Msg);
-                report -> {comment, Msg ++ " (report mode: recorded, not failed)"}
+            Fatal = [I || #{fatal := true} = I <- Violated],
+            case {mode(Config), Fatal} of
+                {gate, _} -> ct:fail(Msg);
+                {report, [_ | _]} -> ct:fail(Msg ++ " (a did-not-finish invariant fails in every mode)");
+                {report, []} -> {comment, Msg ++ " (report mode: recorded, not failed)"}
             end
     end.
 
