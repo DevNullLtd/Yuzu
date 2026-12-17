@@ -291,8 +291,9 @@ heartbeat_batching(_Config) ->
     ct:pal("Heartbeat batching to real server completed successfully").
 
 %% @doc Register a real session, disconnect its stream, and verify that the
-%% server accepts both notices and forgets the session. A fabricated session
-%% causes refused-notice retries that leak into later cases' global metrics.
+%% server accepts both notices and forgets the session. The session must be a
+%% real one: the server refuses a fabricated session's DISCONNECTED, and the
+%% gateway resends it for up to 120 s, into later cases' server-wide metrics.
 agent_disconnect_notification(_Config) ->
     ct:pal("--- agent_disconnect_notification ---"),
 
@@ -301,6 +302,8 @@ agent_disconnect_notification(_Config) ->
         yuzu_gw_upstream:proxy_register(make_register_req(AgentId)),
     Labels = ["op=\"notify_stream_status\"", "outcome=\"unknown_session\""],
     Before = server_metric("yuzu_server_gateway_route_desync_total", Labels),
+    Upstream = whereis(yuzu_gw_upstream),
+    ?assert(is_pid(Upstream)),
     Tap = attach_rpc_events(),
     TestPid = self(),
     StreamHandler = spawn(fun() -> stream_handler_loop(TestPid) end),
@@ -329,7 +332,10 @@ agent_disconnect_notification(_Config) ->
             end, 5000),
             ?assertEqual(unknown, server_session_state(SessionId)),
             ?assertEqual(0, metric_delta(Before, server_metric(
-                "yuzu_server_gateway_route_desync_total", Labels)))
+                "yuzu_server_gateway_route_desync_total", Labels))),
+            %% Last, so a crash while handling the notice's result shows here:
+            %% init_per_testcase silently restarts a dead upstream.
+            ?assertEqual(Upstream, whereis(yuzu_gw_upstream))
         after
             %% The owner is normally gone already; also clean it on assertion failure.
             catch gen_statem:stop(AgentPid, shutdown, 5000)
@@ -412,10 +418,13 @@ rpc_proxy_inventory(_Config) ->
     ?assertMatch({ok, #{received := false}}, yuzu_gw_upstream:proxy_inventory(Report(Forged))).
 
 %% @doc NotifyStreamStatus through yuzu_gw_upstream:notify_stream_status/5. The
-%% call site is a cast, so the proof is on the server: a registered session
-%% adds no unknown-session desync, while an unminted one adds at least one.
-%% Refused notices may legitimately be retried; settle each key so those
-%% retries cannot pollute the next case's metrics or RPC telemetry.
+%% call site is a cast, so the proof is on the server: a CONNECTED for a
+%% registered session is accepted, one for a session the server does not hold is
+%% counted exactly once as an unknown_session desync. That refused CONNECTED is
+%% not resent: no gateway agent holds its session, and the settle barrier
+%% cancels the waiting retry. The counter is server-wide, so a notice leaked by
+%% an earlier case shows here too: if agent_disconnect_notification also failed,
+%% read that failure first.
 rpc_notify_stream_status(_Config) ->
     AgentId = <<"rpc-notify-agent">>,
     {ok, #{session_id := S}} = yuzu_gw_upstream:proxy_register(make_register_req(AgentId)),
@@ -431,25 +440,22 @@ rpc_notify_stream_status(_Config) ->
         ?assertMatch({rpc_latency, _}, await_rpc(<<"notify_stream">>, 10000)),
         ?assertEqual(0, metric_delta(Before, server_metric(
             "yuzu_server_gateway_route_desync_total", Labels))),
+        %% An OK reply can still refuse the notice, so ask about the session.
+        ?assertEqual(known, server_session_state(S)),
 
         yuzu_gw_upstream:notify_stream_status(AgentId, Forged, connected,
                                               <<"127.0.0.1:1">>, ForgedHome),
         ok = await_notify_settled(AgentId, Forged, ForgedHome),
         ?assertMatch({rpc_latency, _}, await_rpc(<<"notify_stream">>, 10000)),
-        ?assert(metric_delta(Before, server_metric(
-            "yuzu_server_gateway_route_desync_total", Labels)) >= 1)
+        ?assertEqual(1, metric_delta(Before, server_metric(
+            "yuzu_server_gateway_route_desync_total", Labels)))
     after
-        try
-            ok = await_notify_settled(AgentId, S, Home),
-            ok = await_notify_settled(AgentId, Forged, ForgedHome)
-        after
-            telemetry:detach(Tap)
-        end
+        telemetry:detach(Tap)
     end.
 
 %% Called by the sender immediately after its cast: per-sender mailbox order
-%% puts the barrier behind that notice. Settlement cancels any refused retry;
-%% the separate rpc_latency assertion still proves a real successful RPC.
+%% puts the barrier behind that notice. It answers once the notice is done with,
+%% accepted or not, and cancels a refused notice's waiting retry.
 await_notify_settled(AgentId, SessionId, Home) ->
     Ack = alias([reply]),
     try
@@ -457,7 +463,7 @@ await_notify_settled(AgentId, SessionId, Home) ->
         receive
             {Ack, notify_settled} -> ok
         after 10000 ->
-            ct:fail(notify_did_not_settle)
+            ct:fail({notify_did_not_settle, AgentId, SessionId})
         end
     after
         unalias(Ack)
@@ -553,8 +559,9 @@ replay_adopts_existing_session(_Config) ->
     Req = make_register_req(AgentId),
     {ok, #{session_id := S}} = yuzu_gw_upstream:proxy_register(Req),
     %% #5649: a heartbeat lists a session this replica holds with NO delivery path (no gateway
-    %% node, no stream) back for replay, which this probe reads as `unknown'. The gateway's
-    %% CONNECTED gives the session its placement, as in production; wait for the cast to land.
+    %% node, no stream) back for replay, which this probe reads as `awaiting_replay'. The
+    %% gateway's CONNECTED gives the session its placement, as in production; wait for the cast
+    %% to land.
     yuzu_gw_upstream:notify_stream_status(AgentId, S, connected, <<"127.0.0.1:1">>, home_id()),
     ok = wait_until(fun() -> server_session_state(S) =:= known end, 10000),
 
@@ -800,7 +807,9 @@ start_test_agent(AgentId, SessionId, RegisterReq) ->
 
 %% What the server says about a session, asked on the same wire the gateway uses
 %% (a BatchHeartbeat for it through the real client): `known' when the server
-%% resolves it and acknowledges the heartbeat, `unknown' when it lists it back.
+%% resolves it and acknowledges the heartbeat. Listed back, it is `unknown' when
+%% the server does not hold it, or `awaiting_replay' when the server lists it only
+%% to have it replayed (a directory row but no local entry, or no delivery path).
 server_session_state(SessionId) ->
     Def = #{marshal   => fun(M) -> gateway_pb:encode_msg(M, 'yuzu.gateway.v1.BatchHeartbeatRequest') end,
             unmarshal => fun(B) -> gateway_pb:decode_msg(B, 'yuzu.gateway.v1.BatchHeartbeatResponse') end},
@@ -810,16 +819,23 @@ server_session_state(SessionId) ->
         {ok, #{acknowledged_count := 1} = Reply, _} ->
             Unknown = maps:get(unknown_session_ids, Reply, []),
             case lists:member(SessionId, Unknown) of
-                true  -> unknown;
+                true  -> listed_state(Reply);
                 false -> known
             end;
         {ok, Reply, _} ->
             case lists:member(SessionId, maps:get(unknown_session_ids, Reply, [])) of
-                true  -> unknown;
+                true  -> listed_state(Reply);
                 false -> ct:fail({heartbeat_neither_acknowledged_nor_listed_unknown, Reply})
             end;
         Other ->
             ct:fail({heartbeat_probe_failed, Other})
+    end.
+
+%% directory_unknown_session_count leaves out the sessions listed only for replay.
+listed_state(Reply) ->
+    case maps:get(directory_unknown_session_count, Reply, 0) of
+        0 -> awaiting_replay;
+        _ -> unknown
     end.
 
 forged_session_id() ->
