@@ -46,7 +46,11 @@
 ///      and a fleet-wide Guardian rule push, which carries one command id per agent and so
 ///      queues one ONE-AGENT protective batch per device (40,000 at 40,000 agents). Measures:
 ///        a. A protective batch is sent with `protective_timeout_seconds` (60 s) and held at most
-///           that plus `protective_deadline_slack` (15 s) once sent, not 360 s.
+///           that plus `protective_deadline_slack` (15 s) once sent, not 360 s, plus
+///           `protective_read_per_agent` (150 ms) for each agent after the first: the batch's
+///           answers are read and stored one after another, and a limit that did not grow with
+///           the batch marked agents failed whose answers were waiting to be read (188 of a
+///           1,000-agent quarantine, every one contained; load test 2026-12-17).
 ///        b. At most ONE protective batch is in flight per agent (`protective_agents_`). A later
 ///           protective batch naming a busy agent waits for that agent only: its other agents
 ///           are split off and sent at once. So an unanswering device holds at most one worker.
@@ -65,6 +69,7 @@
 ///      backlog, unless at least `reserved - reserved/2 + protective_overflow` (68 by default)
 ///      OTHER devices each hold an unanswered containment batch at that moment, or no thread
 ///      could be started. In that case it waits for one of those to end, each held at most 75 s
+///      (one device; up to 225 s for a batch of 1,000)
 ///      once SENT; before sending, a worker can also spend up to `connect_attempts` connection
 ///      waits and their backoff on an unreachable gateway (about 21 s by default), and after the
 ///      stream ends it applies the batch's outcomes through the ingest gate. Between the
@@ -186,6 +191,8 @@ struct GatewayForwardTiming {
     /// Invariant 7a: the router time limit and deadline slack of a PROTECTIVE batch.
     int protective_timeout_seconds = 60;
     std::chrono::seconds protective_deadline_slack{15};
+    /// Added to the slack for each agent of a protective batch after the first.
+    std::chrono::milliseconds protective_read_per_agent{150};
     /// Invariant 8: how long a failed probe keeps a connection's circuit open.
     std::chrono::milliseconds unreachable_hold{15000};
     /// Invariant 7 (UP-11): an overflow thread idle this long ends.

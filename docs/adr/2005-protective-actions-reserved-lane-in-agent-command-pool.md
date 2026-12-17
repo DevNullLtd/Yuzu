@@ -102,7 +102,8 @@ reconciler sends each such device a status read every 300 s and a re-apply after
 such devices could hold every reserved worker for 360 s at a time and queue a new quarantine for
 another device behind them. Invariant 7 of that header adds three measures the agent pool does
 not need (there the agent's own commands are the only callers): a protective call has a 60 s
-gateway time limit (75 s with its deadline margin); at most one protective call is in flight per
+gateway time limit (75 s with its deadline margin for one device, plus 150 ms for each further
+device of the call, whose answers are read one after another: up to 225 s for 1,000); at most one protective call is in flight per
 agent, so an unanswering device holds at most one worker and its later protective calls wait
 behind its own first one, a call naming it and other devices sending the others at once; and a
 containment call that finds no idle worker starts one more, up to 64 past the pool. Gate 3
@@ -112,7 +113,7 @@ one-agent call per device) and may hold at most half the reserve (4) plus half t
 (28), never an overflow thread. A new containment call for a device with nothing protective in
 flight is then taken at once, whatever the rule-push backlog, unless 68 or more other devices
 each hold an unanswered containment call; it then waits for one of those to end, each held at
-most 75 s once sent, plus, before sending, the connection wait and backoff on an unreachable
+most 75 s (one device; 225 s for 1,000) once sent, plus, before sending, the connection wait and backoff on an unreachable
 gateway (about 21 s by default) and, after the stream ends, the ingest of that call's outcomes.
 Gate 4 (same day, invariant 8) bounds that connection wait across clusters: at most one worker per
 gateway connection waits for one that is not ready, and for 15 s after a failed wait that
