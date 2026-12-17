@@ -2653,7 +2653,12 @@ read "What can still be lost" below before you rely on it.
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
   same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, or the gateway cannot encode it),
-  `too_large` (over the 128 KiB cap) and `unavailable` (the hold table does not exist: a defect).
+  `too_large` (over the 128 KiB cap), `unavailable` (the hold table does not exist: a defect), and
+  `no_custody` / `no_custody_refused` (the agent answered a gateway signal with a failure, so it
+  keeps no copy: what the gateway gives up for it from then on is gone; `no_custody` ends an
+  accepted forward, `no_custody_refused` is a refusal at admission). The give-up that made the
+  gateway signal that agent in the first place is counted `returned`, before the failure reply
+  could be known.
   `poison` (after the eighth counted try, see "Limits on retrying") is returned, not lost: it is the
   gateway's own inference that the report is the problem, and the gateway does not end a report on
   its own inference, so the agent is owed and its copy comes back by replay.
@@ -2951,9 +2956,9 @@ written by the VM, and whether it contains the held frames has not been checked.
 
 The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
 + `held` + the events returned with reason `ttl`, `attempts`, `poison` or `crashed` + the events lost with
-reason `rejected` (the reasons that end an event after it was accepted, on whichever
+reason `rejected` or `no_custody` (the reasons that end an event after it was accepted, on whichever
 counter each is). The reasons `queue_full`, `bytes_full`, `agent_full`, `peer_full` (returned), `too_large` and
-`unavailable` (lost) are refusals at admission: counted, never accepted, so leave them out of that
+`unavailable`, `no_custody_refused` (lost) are refusals at admission: counted, never accepted, so leave them out of that
 sum. The `held` gauges are sampled once a second.
 The Guardian lane counts as saturated in the backpressure series only at the compile-time limit of 50
 forwards in flight, not at a drain window the gateway has lowered (nor at a lower
@@ -6461,7 +6466,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
 | `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `crashed`, `queue_full`, `bytes_full`, `agent_full`; all created at 0). The first four end a forward the gateway had accepted, the last three refuse one at arrival (never accepted). Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
-| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`; all created at 0). `rejected` ends a forward the gateway had accepted; `too_large` and `unavailable` are refusals at admission (never accepted). Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`, `no_custody`, `no_custody_refused`; all created at 0). `rejected` and `no_custody` end a forward the gateway had accepted; `too_large`, `unavailable` and `no_custody_refused` are refusals at admission (never accepted). The two `no_custody` reasons are the give-ups for an agent that answered a gateway signal with a failure and so keeps no copy (every agent before the agent resend build); keep them off a page until your agents carry it. Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |

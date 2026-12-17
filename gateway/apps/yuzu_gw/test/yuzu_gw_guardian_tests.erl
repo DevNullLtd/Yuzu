@@ -89,7 +89,10 @@ give_up_table_test() ->
         {poison,      D(returned, true,  true)},
         {rejected,    D(lost,     false, true)},
         {too_large,   D(lost,     false, false)},
-        {unavailable, D(lost,     false, false)}],
+        {unavailable, D(lost,     false, false)},
+        %% plan v3 row 9: what an owing reason becomes once the agent has shown it keeps no copy
+        {no_custody,  D(lost,     false, true)},
+        {no_custody_refused, D(lost, false, false)}],
        [{R, yuzu_gw_guardian:disposition(R)} || R <- yuzu_gw_guardian:reasons()]).
 
 %% A report a replay cannot fix is never owed: too large, or refused by the server as a request
@@ -97,7 +100,7 @@ give_up_table_test() ->
 %% showing the report to be the problem is the gateway's inference, never a reason to end it.
 what_a_replay_cannot_fix_is_never_owed_test() ->
     [?assertMatch(#{owed := false, counter := lost}, yuzu_gw_guardian:disposition(R))
-     || R <- [too_large, rejected, unavailable]],
+     || R <- [too_large, rejected, unavailable, no_custody, no_custody_refused]],
     ?assertMatch(#{owed := true, counter := returned, after_acceptance := true},
                  yuzu_gw_guardian:disposition(poison)).
 
@@ -121,11 +124,12 @@ the_two_counters_partition_the_reasons_test() ->
 %% The reasons that end an ACCEPTED forward (the balance's terms) and the refusals at
 %% admission, which were never accepted.
 after_acceptance_split_test() ->
-    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, rejected]),
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, rejected, no_custody]),
                  lists:sort(yuzu_gw_guardian:after_acceptance_reasons())),
     Refused = [R || R <- yuzu_gw_guardian:reasons(),
                     not lists:member(R, yuzu_gw_guardian:after_acceptance_reasons())],
-    ?assertEqual(lists:sort([queue_full, bytes_full, agent_full, peer_full, too_large, unavailable]),
+    ?assertEqual(lists:sort([queue_full, bytes_full, agent_full, peer_full, too_large, unavailable,
+                             no_custody_refused]),
                  lists:sort(Refused)).
 
 %% An unknown reason is a defect of the caller, not a quietly counted one.

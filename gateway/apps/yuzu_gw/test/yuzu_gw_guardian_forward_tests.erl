@@ -143,6 +143,10 @@ guardian_forward_test_() ->
        {timeout, 30, fun no_session_no_owed_row/0}},
       {"plan v3 rows 1 and 1a: a give-up names the session of its entry; another session's entry leaves the row",
        fun give_up_names_the_session_of_the_entry/0},
+      {"plan v3 row 9 (CH-17, old-agent mode): after a failure reply every later give-up of a reason that owes counts lost{no_custody} (after acceptance) or lost{no_custody_refused} (at admission), never returned; the first give-up, other sessions, and the reasons that never owe stay as they were",
+       fun no_custody_give_ups_are_lost/0},
+      {"plan v3 row 9: a held entry of a no_custody agent that ends by TTL is lost{no_custody} and the balance holds",
+       {timeout, 30, fun no_custody_ttl_end_balances/0}},
       {"plan v3 2.1: the held entry carries its session's id and peer, and the give-up of it uses them",
        {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
@@ -1767,9 +1771,12 @@ give_up_follows_the_table() ->
                  crashed => {returned, true}, queue_full => {returned, true},
                  bytes_full => {returned, true}, agent_full => {returned, true},
                  peer_full => {returned, true}, poison => {returned, true}, rejected => {lost, false},
-                 too_large => {lost, false}, unavailable => {lost, false}},
+                 too_large => {lost, false}, unavailable => {lost, false},
+                 %% plan v3 row 9: these two are never a caller's reason (an owing reason
+                 %% becomes one when the agent keeps no copy), so given as one they simply count
+                 no_custody => {lost, false}, no_custody_refused => {lost, false}},
     ?assertEqual(lists:sort(maps:keys(Expected)), lists:sort(yuzu_gw_guardian:reasons())),
-    Agents = [agent(I) || I <- lists:seq(1, 11)],
+    Agents = [agent(I) || I <- lists:seq(1, 13)],
     with_sessions(Agents, fun() ->
         [begin
              A = agent(I),
@@ -1781,7 +1788,7 @@ give_up_follows_the_table() ->
              ?assertEqual(Owed, owed(A) =/= none),
              ?assertEqual(#{counter => Counter, owed => Owed},
                           maps:with([counter, owed], yuzu_gw_guardian:disposition(R)))
-         end || {I, R} <- lists:zip(lists:seq(1, 11), yuzu_gw_guardian:reasons())],
+         end || {I, R} <- lists:zip(lists:seq(1, 13), yuzu_gw_guardian:reasons())],
         ?assertEqual(8, yuzu_gw_guardian_store:owed_count())
     end).
 
@@ -1807,6 +1814,76 @@ no_session_no_owed_row() ->
         ok = yuzu_gw_guardian:give_up(agent(1), ttl, 1, #{session => <<"s-1">>, from => upstream}),
         ?assertMatch(#{state := owed, gen := 2, session := <<"s-1">>}, owed(agent(1)))
     end).
+
+%% Plan v3 row 9 (decision 3; UP-25, CH-17 in old-agent mode). An agent that answered a gateway
+%% signal with a failure keeps no copy of its reports (its row is `no_custody'), so what the
+%% gateway gives up on afterwards is gone, not returned. The first give-up of every old-agent
+%% session happens BEFORE the failure reply (it is what sends the first signal), and it stays
+%% `returned' (the gateway did not know yet). Exactly one counter moves per give-up. The row, and
+%% the hold it holds, are left alone. A give-up of another session's entry from the upstream
+%% process is still the newer session's to resend (returned, row untouched). The reasons that never
+%% owe (rejected, too_large, unavailable) are as they were.
+no_custody_give_ups_are_lost() ->
+    Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
+    with_sessions([agent(1)], fun() ->
+        A = agent(1),
+        %% before the failure reply: returned, the row is made
+        ok = yuzu_gw_guardian:give_up(A, ttl, 1, Up(<<"s-A">>)),
+        ?assertEqual(1, c(forward_returned, ttl)),
+        {ok, _} = yuzu_gw_guardian_store:no_custody(A),
+        Row = owed(A),
+        ?assertMatch(#{state := no_custody, session := <<"s-A">>, gen := 1}, Row),
+        %% after it: after acceptance
+        [ok = yuzu_gw_guardian:give_up(A, R, 1, Up(<<"s-A">>))
+         || R <- [ttl, attempts, crashed, poison]],
+        ?assertEqual(4, c(forward_lost, no_custody)),
+        %% at admission, from the session itself
+        [ok = yuzu_gw_guardian:give_up(A, R, 1, (Up(<<"s-A">>))#{from => session})
+         || R <- [queue_full, bytes_full, agent_full, peer_full]],
+        ?assertEqual(4, c(forward_lost, no_custody_refused)),
+        %% a count of several is several
+        ok = yuzu_gw_guardian:give_up(A, ttl, 3, Up(<<"s-A">>)),
+        ?assertEqual(7, c(forward_lost, no_custody)),
+        %% exactly one counter: returned did not move
+        ?assertEqual(1, c(forward_returned)),
+        ?assertEqual(1, c(forward_returned, ttl)),
+        ?assertEqual(11, c(forward_lost)),
+        %% the row is as it was: not raised, no hold made
+        ?assertEqual(Row, owed(A)),
+        %% reasons that never owe
+        ok = yuzu_gw_guardian:give_up(A, rejected, 1, Up(<<"s-A">>)),
+        ok = yuzu_gw_guardian:give_up(A, too_large, 1, Up(<<"s-A">>)),
+        ok = yuzu_gw_guardian:give_up(A, unavailable, 1, Up(<<"s-A">>)),
+        ?assertEqual([1, 1, 1], [c(forward_lost, R) || R <- [rejected, too_large, unavailable]]),
+        ?assertEqual(Row, owed(A)),
+        %% an entry of ANOTHER session, given up by the upstream process: the newer session
+        %% resent it, so it is returned and the row is not this give-up's to change
+        ok = yuzu_gw_guardian:give_up(A, ttl, 1, Up(<<"s-B">>)),
+        ?assertEqual(2, c(forward_returned, ttl)),
+        ?assertEqual(7, c(forward_lost, no_custody)),
+        ?assertEqual(Row, owed(A)),
+        %% another agent, with no custody row, is returned as before
+        ok = yuzu_gw_guardian:give_up(agent(2), ttl, 1, Up(<<"s-C">>)),
+        ?assertEqual(3, c(forward_returned, ttl)),
+        ?assertEqual(7, c(forward_lost, no_custody))
+    end).
+
+%% The same through the upstream process: an entry of an agent that keeps no copy expires, and it
+%% is lost{no_custody}, once, with the balance intact (a no_custody end is an after-acceptance
+%% end, like every other).
+no_custody_ttl_end_balances() ->
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    {ok, _} = yuzu_gw_guardian_store:no_custody(agent(1)),
+    Old = erlang:monotonic_time(millisecond) - yuzu_gw_guardian_store:ttl_ms() - 1000,
+    {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), frame(1), Old),
+    telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
+    await(fun() -> c(forward_lost, no_custody) =:= 1 end),
+    barrier(),
+    ?assertEqual(0, c(forward_returned)),
+    ?assertEqual(0, held()),
+    assert_balanced(),
+    ?assertMatch(#{state := no_custody, gen := 1}, owed(agent(1))).
 
 %% Rows 1 and 1a of the plan: a give-up of an entry of the row's own session raises the row; an
 %% entry of ANOTHER session, given up by the upstream process, leaves the row (it is counted

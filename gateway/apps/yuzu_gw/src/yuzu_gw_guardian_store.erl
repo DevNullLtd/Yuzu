@@ -495,7 +495,8 @@ origin(Seq) ->
 %% A row `asked' or `settled' goes back to `owed' (Gen + 1): within 20 minutes of its last
 %% round it is the same episode (Rounds + 1, held back until NowMs + backoff_ms(Rounds +
 %% 1), SinceMs kept); later it is a new one (Rounds 0, SinceMs NowMs, ready at once). A
-%% row `no_custody' is left as it is. `ok' without a table: nothing can be owed then.
+%% row `no_custody' is left as it is (mark/4 says so, and the give-up counts the report lost). `ok'
+%% without a table: nothing can be owed then.
 -spec mark_owed(term(), integer()) -> ok.
 mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
     mark_owed(AgentId, #{}, NowMs).
@@ -517,11 +518,13 @@ mark_owed(AgentId, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
 %% HoldId `undefined' the row records no hold sent (mark_owed/2,3: the tick sends the first
 %% one). Returns which change was made and the row as written: `created' (a new row),
 %% `raised' (Gen + 1 of a row already `owed'), `returned' (an `asked' or `settled' row back to
-%% `owed'), `replaced' (the session's own refusal over another session's row), `ignored' (a
-%% row that keeps no custody) or `other_session' (see mark_owed/3); the last two write
-%% nothing and return `none'.
+%% `owed'), `replaced' (the session's own refusal over another session's row), `no_custody' (the
+%% row of the agent's own session says it keeps no copy: the caller counts the report lost,
+%% plan v3 decision 3), `other_session' (see mark_owed/3) or `ignored' (no table); the last
+%% three write nothing and return `none'.
 -spec mark(term(), origin(), integer(), undefined | binary()) ->
-    {ok, created | raised | returned | replaced | other_session | ignored, owed_row() | none}.
+    {ok, created | raised | returned | replaced | other_session | no_custody | ignored,
+     owed_row() | none}.
 mark(AgentId, Origin, NowMs, HoldId) ->
     Key = {owed, AgentId},
     try ets:lookup(?TABLE, Key) of
@@ -533,8 +536,8 @@ mark(AgentId, Origin, NowMs, HoldId) ->
             end;
         [Old] ->
             case marked(row_map(Old), Origin, NowMs, HoldId) of
-                ignored ->
-                    {ok, ignored, none};
+                no_custody ->
+                    {ok, no_custody, none};
                 other_session ->
                     {ok, other_session, none};
                 {New, Event} ->
@@ -565,7 +568,7 @@ same_session(undefined, _) -> true;
 same_session(_, undefined) -> true;
 same_session(A, B)         -> A =:= B.
 
-%% What a mark from Origin makes of the row as it was read: the change, `ignored' (a row
+%% What a mark from Origin makes of the row as it was read: the change, `no_custody' (a row
 %% that keeps no custody), or `other_session' (see mark_owed/3).
 marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs, HoldId) ->
     case same_session(RowSession, maps:get(session, Origin, undefined)) of
@@ -579,7 +582,7 @@ marked(#{agent := AgentId, session := RowSession} = Row, Origin, NowMs, HoldId) 
     end.
 
 %% What a mark makes of the row as it was read (the same session). A row that goes back to
-%% `owed' carries the hold its writer sends now.
+%% `owed' carries the hold its writer sends now; a row that keeps no custody is left alone.
 marked(#{state := owed, gen := Gen} = Row, _NowMs, _HoldId) ->
     {Row#{gen := Gen + 1}, raised};
 marked(#{state := asked, gen := Gen} = Row, _NowMs, _HoldId) ->
@@ -600,7 +603,7 @@ marked(#{state := settled, gen := Gen, since_ms := Since, rounds := Rounds,
             {Back#{rounds := 0, not_before_ms := NowMs, since_ms := NowMs}, returned}
     end;
 marked(#{state := no_custody}, _NowMs, _HoldId) ->
-    ignored.
+    no_custody.
 
 %% @doc The backoff after Rounds failed replays: 30 s * 2^Rounds, at most 10 minutes.
 -spec backoff_ms(non_neg_integer()) -> pos_integer().

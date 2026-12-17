@@ -50,8 +50,17 @@
 %% the problem) is only the gateway's inference, so it is returned and owed like `attempts':
 %% the gateway never ends a report on its own judgment (plan v3 6, the owner's ruling), and
 %% the label is kept for diagnosis. Only a server refusal or a provable fault is lost.
+%%
+%% `no_custody' and `no_custody_refused' (plan v3 6, decision 3) are never a caller's reason: they
+%% are what an owing reason becomes when the agent has PROVED it keeps no copy (it answered a
+%% gateway signal with a failure, so its row is `no_custody'): the report is then gone, not
+%% returned. The first is the after-acceptance end (an entry the hold had accepted), the second the
+%% refusal at admission; give_up/4 picks one by the original reason's own after-acceptance flag, so
+%% the balance accepted = delivered + held + returned + lost keeps its terms. They owe nothing:
+%% there is no copy to ask for.
 -type reason() :: ttl | attempts | crashed | queue_full | bytes_full | agent_full |
-                  peer_full | poison | rejected | too_large | unavailable.
+                  peer_full | poison | rejected | too_large | unavailable |
+                  no_custody | no_custody_refused.
 -type counter() :: returned | lost.
 -type disposition() :: #{counter := counter(), owed := boolean(), after_acceptance := boolean()}.
 
@@ -67,7 +76,9 @@
     {poison,      returned, true,  true},
     {rejected,    lost,     false, true},
     {too_large,   lost,     false, false},
-    {unavailable, lost,     false, false}
+    {unavailable, lost,     false, false},
+    {no_custody,  lost,     false, true},
+    {no_custody_refused, lost, false, false}
 ]).
 
 %% Reserved plugin name for the Guardian side-channel (mirrors the C++
@@ -182,24 +193,37 @@ give_up(AgentId, Reason, Count) ->
 %% @doc give_up/3 for forwards that came from Origin (see yuzu_gw_guardian_store:origin()).
 -spec give_up(binary(), reason(), pos_integer(), yuzu_gw_guardian_store:origin()) -> ok.
 give_up(AgentId, Reason, Count, Origin) when is_integer(Count), Count > 0, is_map(Origin) ->
-    #{counter := Counter, owed := Owed} = disposition(Reason),
-    telemetry:execute([yuzu, gw, guardian, event_name(Counter)], #{count => Count},
-                      #{reason => Reason}),
-    case Owed of
-        true  -> owe(AgentId, Origin);
-        false -> ok
-    end.
+    #{counter := Counter, owed := Owed, after_acceptance := After} = disposition(Reason),
+    %% The mark comes first: whether the agent keeps a copy decides WHICH counter the give-up is
+    %% on, and exactly one counter moves per give-up (the balance is over their sum).
+    {Counted, CountedReason} =
+        case Owed andalso owe(AgentId, Origin) of
+            no_custody -> {lost, custody_reason(After)};
+            _          -> {Counter, Reason}
+        end,
+    telemetry:execute([yuzu, gw, guardian, event_name(Counted)], #{count => Count},
+                      #{reason => CountedReason}),
+    ok.
+
+%% What an owing reason becomes for an agent that keeps no copy: the end of an accepted forward,
+%% or a refusal at admission.
+custody_reason(true)  -> no_custody;
+custody_reason(false) -> no_custody_refused.
 
 %% Mark the agent owed, and send it its first hold at once if the mark made a row or returned
 %% one to `owed' (plan v3 row 1): the hold's id is minted here, before the row is written, so
 %% the row and the signal name the same one, and no first hold waits for the tick. A mark that
-%% only raised a row already `owed', or that left the row alone, sends nothing.
+%% only raised a row already `owed', or that left the row alone, sends nothing. `no_custody' when
+%% the row says the agent keeps no copy (the mark leaves it alone and nothing is sent: the report
+%% is lost, plan v3 decision 3), `ok' for every other outcome.
 owe(AgentId, Origin) ->
     HoldId = yuzu_gw_guardian_signal:new_id(),
     case yuzu_gw_guardian_store:mark(AgentId, Origin, erlang:monotonic_time(millisecond), HoldId) of
         {ok, Event, #{hold_id := HoldId} = Row} when Event =:= created; Event =:= returned;
                                                       Event =:= replaced ->
             yuzu_gw_guardian_signal:first_hold(Row);
+        {ok, no_custody, none} ->
+            no_custody;
         _NoNewHold ->
             ok
     end.

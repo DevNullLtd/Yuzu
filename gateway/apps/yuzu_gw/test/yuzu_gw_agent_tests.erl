@@ -675,6 +675,20 @@ a_failure_reply_is_no_custody() ->
         ?assertEqual(0, meck:num_calls(yuzu_gw_upstream, forward_guardian_message, '_')),
         ?assertEqual(1, length([x || {_, {telemetry, execute, [[yuzu, gw, guardian, no_custody], _, _]}, _}
                                          <- meck:history(telemetry)])),
+        %% plan v3 row 9: from here on what the gateway gives up for this agent is lost, not
+        %% returned, and nothing is sent (a hold the row did not already carry would be one)
+        meck:reset(telemetry),
+        Row = yuzu_gw_guardian_store:owed(AgentId),
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, #{session => <<"sess-nocust-1">>,
+                                                          from => upstream}),
+        ok = yuzu_gw_guardian:give_up(AgentId, queue_full, 1, #{session => <<"sess-nocust-1">>,
+                                                                 from => session}),
+        Counted = [{Event, maps:get(reason, Meta)}
+                   || {_, {telemetry, execute, [[yuzu, gw, guardian, Event], _, Meta]}, _}
+                          <- meck:history(telemetry),
+                      Event =:= forward_lost orelse Event =:= forward_returned],
+        ?assertEqual([{forward_lost, no_custody}, {forward_lost, no_custody_refused}], Counted),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
         stop_agent(Pid)
     end).
 
