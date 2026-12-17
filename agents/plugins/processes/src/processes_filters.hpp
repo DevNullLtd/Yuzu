@@ -167,14 +167,36 @@ inline FilterVerdict contains(const std::optional<std::string_view>& text,
     return verdict_of(ascii_lower(*text).find(needle_lower) != std::string::npos);
 }
 
-/// The `name` filter. A name that may be cut and that the filter continues cannot rule its process
-/// out.
+/// Whether `wanted` can start inside `kept` and go on past its end: a proper prefix of it is a
+/// suffix of `kept`.
+inline bool runs_past(std::string_view kept, std::string_view wanted) {
+    for (std::size_t n = std::min(kept.size(), wanted.size() - 1); n > 0; --n)
+        if (kept.ends_with(wanted.substr(0, n)))
+            return true;
+    return false;
+}
+
+/// The `name` filter. A name that may be cut cannot rule its process out when the value can start
+/// inside it and go on past the cut. Text that lies wholly after the cut is not in the kept name,
+/// so it is not matched.
 inline FilterVerdict name_is(const Subject& subject, const std::string& wanted_lower) {
     const FilterVerdict verdict = contains(subject.name, wanted_lower);
     if (verdict != FilterVerdict::no || !subject.name_may_be_cut)
         return verdict;
-    return wanted_lower.starts_with(ascii_lower(*subject.name)) ? FilterVerdict::unevaluated
-                                                                 : FilterVerdict::no;
+    const std::string held = ascii_lower(*subject.name);
+    std::string_view kept{held};
+    // A UTF-8 character the cut split leaves up to three bytes: as they are, or written as one '_'
+    // (sanitize_comm) or one '?' (scrub_wire_bytes) each.
+    for (int split = 0; split <= 3; ++split) {
+        if (runs_past(kept, wanted_lower))
+            return FilterVerdict::unevaluated;
+        if (kept.empty() || (kept.back() != '_' && kept.back() != '?'))
+            break;
+        if (static_cast<unsigned char>(wanted_lower.front()) >= 0xC0)
+            return FilterVerdict::unevaluated; // the value can begin with the split character
+        kept.remove_suffix(1);
+    }
+    return FilterVerdict::no;
 }
 
 inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {

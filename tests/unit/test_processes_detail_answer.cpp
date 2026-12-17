@@ -60,11 +60,13 @@ AccountName unnamed(AccountNameCause cause) {
 /// The answer as the action builds it: ids from the listing, then `names` answering them.
 pd::DetailAnswer answer(const ProcessDetailList& list, std::vector<AccountName> names,
                         const pd::Filters& filters = {},
-                        BoundedStatus names_status = BoundedStatus::Completed) {
-    const auto ids = pd::owner_ids_to_look_up(list, filters, kNow, pd::NameRule::posix);
+                        BoundedStatus names_status = BoundedStatus::Completed,
+                        pd::NameSource name_source = pd::kHostDetailNames) {
+    const auto ids =
+        pd::owner_ids_to_look_up(list, filters, kNow, pd::NameRule::posix, name_source);
     return pd::build_detail_answer(BoundedStatus::Completed, list, ids, names_status,
                                    AccountNameList{std::move(names), false}, filters, kNow,
-                                   pd::kDetailMaxBytes, pd::NameRule::posix);
+                                   pd::kDetailMaxBytes, pd::NameRule::posix, name_source);
 }
 
 bool has(const std::string& text, std::string_view part) {
@@ -147,6 +149,21 @@ TEST_CASE("processes detail answer: a start time later than now has no age to fi
     const auto young = answer(listing({process(10, "a", 501, kNow)}), {}, filters);
     CHECK(young.provenance.empty());
     CHECK(young.rows.back().ends_with("|complete||1|0|0|0|0|0|0|0|0"));
+}
+
+TEST_CASE("processes detail answer: a name the kernel may have cut is counted under a name filter",
+          "[processes]") {
+    const auto list = listing({process(10, "systemd-resolve", 501), process(11, "cron", 501)});
+    pd::Filters filters;
+    filters.name = "resolved";
+    const auto out = answer(list, {}, filters, BoundedStatus::Completed, pd::NameSource::linux_comm);
+    REQUIRE(out.rows.size() == 1);
+    CHECK(out.provenance == "processes:detail:filter_unevaluated");
+    CHECK(out.rows.back().ends_with("|partial|filter_unevaluated|2|0|0|0|0|0|0|0|1"));
+
+    const auto whole = answer(list, {}, filters, BoundedStatus::Completed, pd::NameSource::windows);
+    CHECK(whole.provenance.empty());
+    CHECK(whole.rows.back().ends_with("|complete||2|0|0|0|0|0|0|0|0"));
 }
 
 TEST_CASE("processes detail answer: an account with no name leaves the answer complete",

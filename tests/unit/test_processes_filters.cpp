@@ -158,6 +158,40 @@ TEST_CASE("processes filters: a name the kernel may have cut does not rule its p
     CHECK(judged("systemd-resolved", "systemd-network") == V::no); // not a prefix
     CHECK(judged("systemd-resolved", "systemd-resolve", pf::NameSource::windows) == V::no);
     CHECK(judged("sshd", "nginx") == V::no);
+
+    // The value starts inside the kept name and goes on past the cut.
+    CHECK(judged("resolved", "systemd-resolve") == V::unevaluated);
+    CHECK(judged("shell-calendar-server", "gnome-shell-cal") == V::unevaluated);
+    CHECK(judged("nginx", "systemd-timesyn") == V::unevaluated); // one byte in common is enough
+    CHECK(judged("cron", "systemd-timesyn") == V::no);
+
+    // The same text against a name that is whole.
+    CHECK(judged("resolved", "systemd-resolv") == V::no); // 14 bytes
+    CHECK(judged("bound-worker", "kworker/u16:3-events_unbound") == V::no);
+    CHECK(judged("resolved", "/usr/bin/resolve", pf::NameSource::macos_listing) == V::no);
+    CHECK(judged("resolved", "com.example.xresolve", pf::NameSource::macos_detail) == V::no);
+}
+
+TEST_CASE("processes filters: a name cut inside a UTF-8 character does not rule its process out",
+          "[processes][agent]") {
+    const auto judged = [](const char* wanted, const char* name,
+                           pf::NameSource source = pf::NameSource::linux_comm) {
+        pf::Subject s = shell();
+        s.name = name;
+        s.name_may_be_cut = pf::may_be_cut(name, source);
+        return pf::matches(filters({{"name", wanted}}), s);
+    };
+    // As /proc status keeps it, and as sanitize_comm and scrub_wire_bytes write it.
+    CHECK(judged("caf\xC3\xA9-menu", "app-bar-de-caf\xC3") == V::unevaluated);
+    CHECK(judged("caf\xC3\xA9-menu", "app-bar-de-caf_") == V::unevaluated);
+    CHECK(judged("caf\xC3\xA9-menu", "apps-bar-de-caf?", pf::NameSource::macos_listing) ==
+          V::unevaluated);
+    // Two and three bytes of the character are left.
+    CHECK(judged("x\xE2\x82\xAC-rate", "app-bar-de-zx__") == V::unevaluated);
+    CHECK(judged("x\xF0\x9F\x98\x80-menu", "app-bar-de-x___") == V::unevaluated);
+    // The value begins with the split character.
+    CHECK(judged("\xC3\xA9-menu", "app-bar-de-caf_") == V::unevaluated);
+    CHECK(judged("menu", "app-bar-de-caf_") == V::no);
 }
 
 TEST_CASE("processes filters: user is the owner id or the account name", "[processes][agent]") {
