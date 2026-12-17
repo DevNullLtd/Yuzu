@@ -166,6 +166,6 @@ invalid_return_memory_ms() -> 3600000.
 %% per held entry) does not reach it; the upstream process raises it to the hold's configured cap
 %% when that is larger (up to 1000000). Measured at about 120 bytes per entry, key binary included
 %% (a 48-byte agent id), so about 30 MB when full at the default and 120 MB at the most. When it is
-%% full a new answer evicts a rejected entry, never a delivered one, or is not recorded.
+%% full a new answer evicts only an entry of its own kind (rejected or delivered), or is not recorded.
 -spec invalid_tracked_max() -> pos_integer().
 invalid_tracked_max() -> 250000.

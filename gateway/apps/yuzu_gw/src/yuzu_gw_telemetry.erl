@@ -460,8 +460,8 @@ handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config
                            [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
                            N);
 
-%% The INVALID_ARGUMENT brake's window was full of delivered answers and an answer could not be
-%% recorded (yuzu_gw_guardian_brake), by the kind of answer.
+%% The INVALID_ARGUMENT brake's window was full with no entry of the answer's own kind to replace,
+%% and the answer could not be recorded (yuzu_gw_guardian_brake), by the kind of answer.
 handle_event([yuzu, gw, guardian, brake_unrecorded], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_brake_unrecorded_total,
                            [closed(maps:get(kind, Meta, unknown), guardian_brake_unrecorded_kinds())], N);
@@ -1218,9 +1218,9 @@ metric_specs() ->
             {name, yuzu_gw_guardian_brake_unrecorded_total},
             {labels, [kind]},
             {help, "Guardian forward answers the INVALID_ARGUMENT brake could not record because "
-                   "its window was full of delivered answers (none is ever evicted), by kind: "
-                   "rejected or delivered. Not 0 means the node answers more agents in a minute "
-                   "than the brake holds"}]},
+                   "its window was full and held no entry of the answer's own kind to replace, by "
+                   "kind: rejected or delivered. Not 0 means the node answers more agents in a "
+                   "minute than the brake holds"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_not_sent_total},
             {labels, [reason]},

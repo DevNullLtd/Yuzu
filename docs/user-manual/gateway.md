@@ -2854,11 +2854,14 @@ read "What can still be lost" below before you rely on it.
     and the hold's entry cap (`guardian_hold_max`, up to 1,000,000); the same number bounds the
     per-report return counts and the per-agent return counts. At about 120 bytes an entry that is about 30 MB at the default and up
     to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-report and per-agent return counts have
-    the same bound and are not in it). When it is full a new answer evicts a `rejected`
-    entry (the older half first); a `delivered` entry is never evicted, because evicting one would let
-    a flood of new rejecting identities turn the brake ON. With nothing to evict the answer is not
-    recorded and is counted in `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or
-    `delivered`, both created at 0). A full map of return counts (per report or per agent) means the report is lost, never
+    the same bound and are not in it). When it is full a new agent's answer evicts only an entry of its
+    own kind (the older half first): a `rejected` answer a `rejected` entry, a `delivered` answer a
+    `delivered` one. Evicting the other kind would let a flood of new identities move the rule: delivered
+    ones evicting `rejected` entries would turn the brake OFF during a real fault, rejected ones evicting
+    `delivered` entries would lower the count of agents answered and turn it ON. With no entry of its own
+    kind to evict the answer is not recorded and is counted in
+    `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or `delivered`, both created at 0); an
+    eviction itself is not counted. An agent already held is updated in place. A full map of return counts (per report or per agent) means the report is lost, never
     returned without a count, and no count is ever evicted.
   - *Residuals.* (1) **A hostile quarter can turn it on.** Three enrolled agents that are at least a
     quarter of the agents that answered in the minute can send reports the server rejects and keep the
@@ -2866,8 +2869,9 @@ read "What can still be lost" below before you rely on it.
     per agent per hour) and slows the
     gate to a probe a half-minute for everyone. It bounds the loss to a single report's three returns,
     and it is a change of when a report is retired, not a loss of one the server would have stored. (2) **A
-    fleet bigger than the bound loses coverage**: above the window size, answers go unrecorded, the
-    brake sees only a part of the fleet, and a rise of `brake_unrecorded_total` is the sign. (3) Reports
+    fleet bigger than the bound loses coverage**: above the window size, new answers replace older
+    ones of their own kind or go unrecorded, so the brake sees only a part of the fleet; a rise of
+    `brake_unrecorded_total` shows only the answers that found no entry of their own kind to replace. (3) Reports
     lost before the brake turns ON stay lost: three agents must answer first. (4) The fingerprint is a
     32 bit hash of the frame, so two different reports of one agent that collide share a count; an
     agent that varies its frames to avoid it is held by the per-agent count instead.
@@ -6718,7 +6722,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_replay_gate` | gauge | Why replays go or not, one series per `reason`, 1 on the current one: `open`, `stopping`, `breaker`, `no_recent_success`, `shared_failure` (one probe replay every 30 s), `server_rejecting` (the INVALID_ARGUMENT brake is on; one probe every 30 s), `no_table`; read in the same evaluation as the gate (once a second) |
 | `yuzu_gw_guardian_sessions_without_peer_key` | gauge | Agent sessions that sent a Guardian report and have no per-address key, so the per-address share does not bound them, by `cause` (`placeholder`: the address is the placeholder a trusted proxy leaves; `unparsed`: text that is not an address); counted every 30 s over live sessions, 0 when the share is off |
 | `yuzu_gw_guardian_replay_reserved` | gauge | Agents whose replay is out, each with a full tail reserved against the hold's bounds: the count of rows in that state (0 when none) |
-| `yuzu_gw_guardian_brake_unrecorded_total` | counter | Answers the INVALID_ARGUMENT brake could not record because its window was full and had no rejected answer to evict, by `kind` (`rejected`, `delivered`; created at 0). A rise means the fleet is above the brake's bound and it sees part of it. See "The INVALID_ARGUMENT brake" |
+| `yuzu_gw_guardian_brake_unrecorded_total` | counter | Answers the INVALID_ARGUMENT brake could not record because its window was full and had no entry of its own kind to replace, by `kind` (`rejected`, `delivered`; created at 0). A rise means the fleet is above the brake's bound and it sees part of it. See "The INVALID_ARGUMENT brake" |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |
 | `yuzu_gw_mgmt_auth_rejected_total` | counter | Management-listener (`:50063`) streams refused by the peer authorization (the SPKI pin and/or, since #6016, the server identity and the serial deny-list), by `reason` (closed set: `pin_mismatch`, `missing_server_auth_eku`, `no_pins_resolved`, `no_pins_configured`, `bad_peer_cert`, `bad_pin_config`, `no_uri_san`, `identity_mismatch`, `identity_unresolved`, `revoked`, `revocation_unknown`, `revocation_stale`, `crl_revoked`, `internal_error`; all created at 0 at start). Alerts: `YuzuGatewayMgmtAuthRejected` (every reason but `pin_mismatch`), `YuzuGatewayMgmtPinMismatch`, `YuzuGatewayMgmtIdentityOutage` |

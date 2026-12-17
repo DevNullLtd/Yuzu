@@ -35,11 +35,14 @@
 %%% THE WINDOW'S MEMORY: answers are two generations of half a window on a fixed grid, an answer is
 %%% counted for between half a window and a window and never longer. Rejecting and delivering agents
 %%% are kept apart. The window holds at most `Max' agents (default `invalid_tracked_max'). When it is
-%%% full a NEW agent's answer evicts a REJECTED entry, the older generation first (within a
-%%% generation one, whichever the map yields first); a delivered entry is never evicted, because
-%%% evicting one would lower the denominator and let a flood of new rejecting identities turn the
-%%% brake ON. With no rejected entry to evict the answer is not recorded and is counted in
-%%% unrecorded/1. It is memory only; a restart forgets it.
+%%% full a NEW agent's answer evicts only an entry of its OWN kind, the older generation first
+%%% (within a generation one, whichever the map yields first): a rejected answer a rejected entry, a
+%%% delivered answer a delivered one. Evicting the other kind would let a flood of new identities
+%%% move the rule: delivered ones evicting rejected entries would turn a real fault's brake OFF,
+%%% rejected ones evicting delivered entries would lower the denominator and turn it ON. With no
+%%% entry of its own kind to evict the answer is not recorded and is counted in unrecorded/1, by
+%%% kind. An agent already held is updated in place, as ever (an agent changing its own answer is no
+%%% flood). It is memory only; a restart forgets it.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_brake).
@@ -91,8 +94,8 @@ returns_tracked(#{rets := Rets}) ->
 agent_returns_tracked(#{acnt := Acnt}) ->
     size_gens(Acnt).
 
-%% @doc The answers that could not be recorded because the window was full and held no rejected
-%% entry to evict, by the kind of answer.
+%% @doc The answers that could not be recorded because the window was full and held no entry of
+%% their own kind to evict, by the kind of answer.
 -spec unrecorded(mem()) -> #{rejected := non_neg_integer(), delivered := non_neg_integer()}.
 unrecorded(#{unrec := Unrec}) -> Unrec.
 
@@ -124,14 +127,15 @@ on(#{rej := Rej} = Mem) ->
 %%--------------------------------------------------------------------
 
 %% The latest answer of AgentId; the other kind's entry is removed. A NEW agent in a full window
-%% evicts a rejected entry, or is not recorded.
+%% evicts an entry of its OWN kind (the oldest first), or is not recorded: an answer of one kind
+%% never removes evidence of the other, so no flood of new identities can move the rule either way.
 record(AgentId, Kind, #{rej := Rej, del := Del, max := Max, unrec := Unrec} = Mem) ->
     Known = in_gens(AgentId, Rej) orelse in_gens(AgentId, Del),
     case Known orelse tracked(Mem) < Max of
         true ->
             put_agent(AgentId, Kind, Mem);
         false ->
-            case evict_rejected(Mem) of
+            case evict_oldest(Kind, Mem) of
                 {ok, Mem1} -> put_agent(AgentId, Kind, Mem1);
                 none       -> Mem#{unrec := Unrec#{Kind := maps:get(Kind, Unrec) + 1}}
             end
@@ -142,13 +146,18 @@ put_agent(AgentId, rejected, #{rej := Rej, del := Del} = Mem) ->
 put_agent(AgentId, delivered, #{rej := Rej, del := Del} = Mem) ->
     Mem#{rej := drop_gen(AgentId, Rej), del := add_gen(AgentId, Del)}.
 
-%% One rejected entry, the older generation first.
-evict_rejected(#{rej := {Cur, Prev}} = Mem) ->
+%% One entry of the given kind, the older generation first.
+evict_oldest(Kind, Mem) ->
+    Field = field(Kind),
+    {Cur, Prev} = maps:get(Field, Mem),
     case {first_key(Prev), first_key(Cur)} of
-        {{ok, K}, _}         -> {ok, Mem#{rej := {Cur, maps:remove(K, Prev)}}};
-        {none, {ok, K}}      -> {ok, Mem#{rej := {maps:remove(K, Cur), Prev}}};
+        {{ok, K}, _}         -> {ok, Mem#{Field := {Cur, maps:remove(K, Prev)}}};
+        {none, {ok, K}}      -> {ok, Mem#{Field := {maps:remove(K, Cur), Prev}}};
         {none, none}         -> none
     end.
+
+field(rejected)  -> rej;
+field(delivered) -> del.
 
 first_key(Map) ->
     case maps:next(maps:iterator(Map)) of

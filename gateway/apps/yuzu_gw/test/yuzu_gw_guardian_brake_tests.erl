@@ -280,9 +280,51 @@ a_flood_into_a_full_window_cannot_turn_it_on_test() ->
     ?assertEqual(#{rejected => 1000, delivered => 0}, yuzu_gw_guardian_brake:unrecorded(M1)),
     {DC1, DP1} = maps:get(del, M1),
     ?assertEqual(100, map_size(DC1) + map_size(DP1)),
-    %% a NEW delivery is not recorded either, and is counted
+    %% a NEW delivery evicts a delivered entry (its own kind), so nothing more is unrecorded
     M2 = deliver([{new, 1}], 2, M1),
-    ?assertEqual(#{rejected => 1000, delivered => 1}, yuzu_gw_guardian_brake:unrecorded(M2)).
+    ?assertEqual(#{rejected => 1000, delivered => 0}, yuzu_gw_guardian_brake:unrecorded(M2)),
+    ?assertEqual(100, yuzu_gw_guardian_brake:tracked(M2)).
+
+%% THE SYMMETRY: a full window of 30 rejecting and 70 delivered agents is ON. A flood of NEW
+%% delivered identities cannot turn it OFF: each may evict only a delivered entry of its own kind, so
+%% the rejecting agents stay (30 of 100) however many deliver.
+a_flood_of_delivered_identities_cannot_turn_it_off_test() ->
+    {_, M0} = inval(ids(r, 1, 30), 0, new(100)),
+    M1 = deliver(ids(g, 1, 70), 1, M0),
+    ?assertEqual(100, yuzu_gw_guardian_brake:tracked(M1)),
+    ?assert(on(1, M1)),
+    M2 = deliver(ids(f, 1, 5000), 2, M1),
+    ?assert(on(2, M2)),
+    ?assertEqual(100, yuzu_gw_guardian_brake:tracked(M2)),
+    {RC, RP} = maps:get(rej, M2),
+    ?assertEqual(30, map_size(RC) + map_size(RP)),
+    ?assertEqual(#{rejected => 0, delivered => 0}, yuzu_gw_guardian_brake:unrecorded(M2)).
+
+%% A full window with NO delivered entry to evict: a new delivered identity is not recorded and is
+%% counted, and the brake stays ON.
+a_flood_of_delivered_into_an_all_rejected_window_is_unrecorded_test() ->
+    {_, M0} = inval(ids(r, 1, 100), 0, new(100)),
+    ?assert(on(0, M0)),
+    M1 = deliver(ids(f, 1, 500), 1, M0),
+    ?assert(on(1, M1)),
+    ?assertEqual(100, yuzu_gw_guardian_brake:tracked(M1)),
+    ?assertEqual(#{rejected => 0, delivered => 500}, yuzu_gw_guardian_brake:unrecorded(M1)),
+    %% an agent that IS held and delivers is recorded, as ever: the latest answer of that agent wins
+    M2 = deliver([{r, 1}], 2, M1),
+    {DC, DP} = maps:get(del, M2),
+    ?assertEqual(1, map_size(DC) + map_size(DP)).
+
+%% The delivered entry evicted is the oldest: the older generation goes first.
+a_delivered_eviction_takes_the_older_generation_first_test() ->
+    M0 = deliver(ids(old, 1, 3), 0, new(6)),
+    M1 = deliver(ids(new, 1, 3), ?W div 2, M0),
+    ?assertEqual(6, yuzu_gw_guardian_brake:tracked(M1)),
+    M2 = deliver([{fresh, 1}], ?W div 2 + 1, M1),
+    {DC, DP} = maps:get(del, M2),
+    ?assert(maps:is_key({fresh, 1}, DC)),
+    ?assertEqual(6, map_size(DC) + map_size(DP)),
+    ?assertEqual(2, map_size(DP)),
+    ?assertEqual(4, map_size(DC)).
 
 %% With some rejected entries in a full window the flood evicts them, oldest generation first, and
 %% still never a delivered one: the rejecting count cannot pass what was there.

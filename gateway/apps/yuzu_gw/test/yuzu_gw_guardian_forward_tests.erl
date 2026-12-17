@@ -89,7 +89,7 @@ guardian_forward_test_() ->
        {timeout, 60, fun a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it/0}},
       {"R4 per-report cap: one report is returned as server_rejecting at most three times while the brake holds, then lost{rejected}",
        {timeout, 60, fun a_report_is_returned_at_most_three_times/0}},
-      {"R4 window bound: an answer the full brake window cannot record (no rejected entry to evict) is counted, never evicts a delivered one",
+      {"R4 window bound: an answer the full brake window cannot record (no entry of its own kind to replace) is counted, never evicts an entry of the other kind",
        {timeout, 60, fun an_unrecorded_answer_is_counted/0}},
       {"transport failures are held with no attempt limit, even while others deliver",
        {timeout, 60, fun transport_failures_have_no_attempt_limit/0}},
