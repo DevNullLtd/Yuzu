@@ -754,6 +754,15 @@ struct MacFdList {
     std::uint32_t count{0}, capacity{0};
 };
 
+/// A size probe of the descriptor list that answered nothing. libproc answers 0 both for a failed
+/// call and for a process that holds no descriptor; errno, cleared before the call, tells them
+/// apart.
+inline MacFdList settle_mac_fd_probe(int size, int err) {
+    if (size == 0 && err == 0)
+        return {.capacity = 1}; // none of one: a list that did not fill
+    return {.err = err != 0 ? err : EIO};
+}
+
 struct MacArch {
     int err{0};
     std::int32_t cputype{0};

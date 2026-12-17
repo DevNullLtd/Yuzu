@@ -240,10 +240,8 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         errno = 0;
         const int size =
             ::proc_pidinfo(static_cast<int>(pid), PROC_PIDLISTFDS, 0, nullptr, 0);
-        if (size <= 0) {
-            out.err = failed_errno();
-            return out;
-        }
+        if (size <= 0)
+            return sh::settle_mac_fd_probe(size, errno);
         const std::size_t capacity = std::min(
             static_cast<std::size_t>(size) / PROC_PIDLISTFD_SIZE, sh::kFdCountCap);
         descriptors.resize(capacity);

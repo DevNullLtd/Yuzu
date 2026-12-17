@@ -218,6 +218,23 @@ TEST_CASE("macos: a failed first rusage settles the row and reads nothing else",
     CHECK(every_field_is(b.row, FieldCause::unreadable));
 }
 
+TEST_CASE("macos: an empty size probe is no descriptor only when the call set no errno",
+          "[process_detail][agent]") {
+    FakeMac none;
+    none.fds = yuzu::shared::settle_mac_fd_probe(0, 0);
+    const auto a = assemble(none);
+    REQUIRE(a.outcome == RowOutcome::row);
+    REQUIRE(a.row.handles.has_value());
+    CHECK(*a.row.handles == 0u);
+
+    CHECK(yuzu::shared::settle_mac_fd_probe(0, EPERM).err == EPERM);
+    CHECK(yuzu::shared::settle_mac_fd_probe(0, ESRCH).err == ESRCH);
+    CHECK(yuzu::shared::settle_mac_fd_probe(-1, 0).err == EIO);
+    FakeMac refused;
+    refused.fds = yuzu::shared::settle_mac_fd_probe(0, EPERM);
+    CHECK(cause(assemble(refused).row.handles) == FieldCause::permission_denied);
+}
+
 TEST_CASE("macos: a failed closing rusage is never torn", "[process_detail][agent]") {
     FakeMac refused;
     refused.rusage = {kRusage, {EPERM}};
