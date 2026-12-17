@@ -779,6 +779,9 @@ implementation is.
 | processes | query | linux | supported | 1 | /proc enumeration | - |
 | processes | query | macos | supported | 1 | sysctl(KERN_PROC_ALL) | - |
 | processes | query | windows | supported | 1 | CreateToolhelp32Snapshot | - |
+| processes | detail | linux | supported | 1 | /proc/<pid>/stat, status, io and fd + getpwuid_r | arch, integrity_rid and elevated are unsupported; io and handles of another user's process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: processes:detail:permission_denied |
+| processes | detail | macos | supported | 1 | libproc + getsid + getpwuid_r | integrity_rid and elevated are unsupported; a non-root agent is refused fields of other users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a translated agent |
+| processes | detail | windows | supported | 1 | NtQuerySystemInformation + limited process and token queries + LookupAccountSidW | owner_id is the token user's SID; real_uid and controlling_tty are unsupported; CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied |
 | procfetch | procfetch_fetch | linux | supported | 1 | /proc enumeration + OpenSSL EVP SHA-1 | CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): procfetch:exe_unreadable |
 | procfetch | procfetch_fetch | macos | supported | 1 | libproc (proc_listpids/proc_pidpath) + OpenSSL EVP SHA-1 | - |
 | procfetch | procfetch_fetch | windows | supported | 1 | CreateToolhelp32Snapshot + BCrypt SHA-1 | - |
