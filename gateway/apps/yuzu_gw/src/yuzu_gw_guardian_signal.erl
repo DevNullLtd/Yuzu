@@ -51,8 +51,10 @@
 %%% - The answer to a replay is the agent's reply `done' with the ask's id, read by the
 %%%   session (yuzu_gw_agent) and applied to the row (yuzu_gw_guardian_store:done/4), not a
 %%%   later frame. `busy' returns the row to `owed' 30 s on; a failure reply ends all asking
-%%%   (`no_custody'). A replay with no reply for 60 s (and no frame of the agent admitted in
-%%%   that time), or 180 s at most, is timed out by this tick: the row goes back to `owed'
+%%%   (`no_custody'), but only one that names the row's current hold or ask id, for the row of
+%%%   the replying session, and says by its text that the agent does not know the action or has
+%%%   no engine; any other failure changes nothing. A replay with no reply for 60 s (and no
+%%%   frame of the agent admitted in that time), or 180 s at most, is timed out by this tick: the row goes back to `owed'
 %%%   with `Unanswered + 1' and a backoff of at most five minutes, a hold is sent, and the row
 %%%   is NEVER deleted for silence. A restarted process loses nothing: the rows are in the
 %%%   table, and the timeout runs from the row's own AskMs.
@@ -139,22 +141,34 @@ command(replay, <<"gwg-", _/binary>> = Id) ->
 
 %% @doc The reply of an agent to a signal, read from the CommandResponse the session got
 %% (plan v3 9): `{held | done | busy, Id}' for exactly a SUCCESS whose output is that word and
-%% whose command id is a gateway id; `{failure, Id}' for a FAILURE (and only that status) with
-%% a gateway id, whatever it says (an agent that does not know the signal); anything else (a
-%% success with another word, any other status, an id that is not ours) is `other', counted and
-%% ignored. The map may carry atom or binary keys.
--spec reply(term()) -> {held | done | busy | failure, binary()} | other.
+%% whose command id is a gateway id; `{no_copy, Id}' for a FAILURE with a gateway id whose output
+%% STARTS with one of the two texts that say the agent keeps no copy (an agent that does not
+%% know the signal or has no engine: yuzu_gw_guardian_constants:no_copy_failure_prefixes/0);
+%% `{failure, Id}' for any other FAILURE with a gateway id (a passing fault: it proves nothing,
+%% and the session changes no row for it); anything else (a success with another word, any
+%% other status, an id that is not ours) is `other', counted and ignored. The map may carry
+%% atom or binary keys.
+-spec reply(term()) -> {held | done | busy | no_copy | failure, binary()} | other.
 reply(Frame) when is_map(Frame) ->
     Id = field(command_id, Frame),
     case {field(status, Frame), field(output, Frame), is_signal_reply(Id)} of
         {'SUCCESS', <<"held">>, true} -> {held, Id};
         {'SUCCESS', <<"done">>, true} -> {done, Id};
         {'SUCCESS', <<"busy">>, true} -> {busy, Id};
-        {'FAILURE', _Output, true}    -> {failure, Id};
+        {'FAILURE', Output, true}     -> {failure_kind(Output), Id};
         _                             -> other
     end;
 reply(_) ->
     other.
+
+failure_kind(Output) when is_binary(Output) ->
+    case lists:any(fun(Prefix) -> binary:longest_common_prefix([Output, Prefix]) =:= byte_size(Prefix) end,
+                   yuzu_gw_guardian_constants:no_copy_failure_prefixes()) of
+        true  -> no_copy;
+        false -> failure
+    end;
+failure_kind(_Output) ->
+    failure.
 
 field(Key, Frame) ->
     maps:get(atom_to_binary(Key, utf8), Frame, maps:get(Key, Frame, undefined)).

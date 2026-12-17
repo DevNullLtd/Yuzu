@@ -1158,6 +1158,37 @@ no_custody_stops_the_asking_test() ->
         ?assertEqual(Before, yuzu_gw_guardian_store:owed(a))
     end).
 
+%% R1 (sec2-1): the reply form is ONE swap fenced by the signal's id and the session: only the
+%% row's current hold id or ask id, for the row's own session (an unknown side matches), and
+%% never a row that already is `no_custody'.
+no_custody_for_a_reply_is_fenced_by_id_and_session_test() ->
+    with_store([], fun() ->
+        S = yuzu_gw_guardian_store,
+        O = #{session => <<"s1">>, peer => <<"p">>, from => session},
+        {ok, created, _} = S:mark(a, O, 0, <<"gwg-hold-1">>),
+        ?assertEqual(gone, S:no_custody(zz, <<"gwg-hold-1">>, <<"s1">>)),
+        %% an id the row does not name, one the row has replaced, a session that is not the row's
+        ?assertEqual(skip, S:no_custody(a, <<"gwg-other">>, <<"s1">>)),
+        ?assertEqual(skip, S:no_custody(a, <<"gwg-hold-1">>, <<"s2">>)),
+        ?assertMatch(#{state := owed}, S:owed(a)),
+        {ok, _} = S:stamp_hold(S:owed(a), <<"gwg-hold-2">>, 5),
+        ?assertEqual(skip, S:no_custody(a, <<"gwg-hold-1">>, <<"s1">>)),
+        ?assertMatch(#{state := owed}, S:owed(a)),
+        %% the current hold id, and an unknown session on either side
+        ?assertMatch({ok, #{state := no_custody}}, S:no_custody(a, <<"gwg-hold-2">>, <<"s1">>)),
+        ?assertEqual(skip, S:no_custody(a, <<"gwg-hold-2">>, <<"s1">>)),
+        %% an asked row answers to its ask id, and still to its (older) hold id
+        {ok, created, _} = S:mark(b, O, 0, <<"gwg-hold-b">>),
+        {ok, _} = S:ask(b, <<"gwg-ask-b">>, 10),
+        ?assertEqual(skip, S:no_custody(b, <<"gwg-nope">>, <<"s1">>)),
+        ?assertMatch({ok, #{state := no_custody, ask_id := undefined}},
+                     S:no_custody(b, <<"gwg-ask-b">>, <<"s1">>)),
+        {ok, created, _} = S:mark(c, O#{session := undefined}, 0, <<"gwg-hold-c">>),
+        ?assertMatch({ok, #{state := no_custody}}, S:no_custody(c, <<"gwg-hold-c">>, <<"s9">>)),
+        {ok, created, _} = S:mark(d, O, 0, <<"gwg-hold-d">>),
+        ?assertMatch({ok, #{state := no_custody}}, S:no_custody(d, <<"gwg-hold-d">>, undefined))
+    end).
+
 %% FLIPPED (plan v3 row 6, UP-18): a delivered report no longer resets Rounds. The reset let a
 %% partial admission pin the backoff at its first step (a frame of the agent got through in every
 %% round, so every round started again at 60 s), which is what eight replays in a few minutes

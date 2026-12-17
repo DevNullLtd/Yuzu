@@ -20,13 +20,22 @@
 %%% | id_prefix                   | `gwg-'  | every signal's command id; the session reads a reply by it |
 %%% | reply_words                 | held, done, busy | the agent's three answers              |
 %%% | signal_actions              | hold, replay | the two fixed commands the gateway sends   |
+%%% | no_copy_failure_prefixes    | two texts | the ONLY FAILURE outputs that say "I keep no copy" (see below) |
+%%%
+%%% A FAILURE reply to a signal proves the agent keeps no copy only when its output starts with
+%%% one of `no_copy_failure_prefixes': the texts the agent writes when it does not know the
+%%% `hold' / `replay' action ("unknown __guard__ action: <action>", agents/core/src/
+%%% guardian_engine.cpp) or has no guardian engine ("guardian engine not initialised",
+%%% agents/core/src/agent.cpp). Any other FAILURE (the agent writes "guardian dispatch threw
+%%% (firewalled)" for a passing fault) changes nothing on the gateway. The agent's twin of the
+%%% rule: an agent never answers FAILURE to a signal for a passing fault (it answers `busy').
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_constants).
 
 -export([report_cap_bytes/0, frame_allowance_bytes/0, tail_entries/0, tail_bytes/0,
          hold_ttl_ms/0, min_per_agent_entries/0, backoff_base_ms/0, backoff_max_ms/0,
-         id_prefix/0, reply_words/0, signal_actions/0]).
+         id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
 -spec report_cap_bytes() -> pos_integer().
@@ -70,3 +79,10 @@ reply_words() -> {<<"held">>, <<"done">>, <<"busy">>}.
 %% @doc The actions of the two signals, as the `__guard__' plugin knows them: `hold', `replay'.
 -spec signal_actions() -> {binary(), binary()}.
 signal_actions() -> {<<"hold">>, <<"replay">>}.
+
+%% @doc The two outputs of a FAILURE reply that say the agent keeps no copy of its reports: an
+%% agent that does not know the action, and one with no guardian engine. A reply's output
+%% matches when it STARTS with one of them (the first is followed by ": " and the action).
+-spec no_copy_failure_prefixes() -> [binary()].
+no_copy_failure_prefixes() ->
+    [<<"unknown __guard__ action">>, <<"guardian engine not initialised">>].

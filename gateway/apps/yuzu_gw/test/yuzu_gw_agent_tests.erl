@@ -91,14 +91,22 @@ agent_test_() ->
        fun signal_for_no_session_and_only_two_signals/0},
       {"plan 3.10: an old agent's answer to a signal is dropped and counted, never forwarded upstream; a real command with such an id still completes",
        fun signal_reply_is_dropped_not_forwarded/0},
-      {"plan v3 row 4: held for the row's current hold id acknowledges it; a failure, another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
+      {"plan v3 row 4: held for the row's current hold id acknowledges it; another word, a stale id or a foreign id changes nothing and is counted; both key shapes read",
        fun held_acknowledges_the_current_hold/0},
       {"plan v3 row 5: done for the round's id settles it when no report was given up meanwhile, and is unclean (owed again, a hold at once, a backoff) when one was; an old or foreign id changes nothing",
        fun done_settles_or_returns_the_round/0},
       {"plan v3 row 6: busy returns the round to owed for 30 s; only for the round's own id",
        fun busy_holds_the_ask_back_30_s/0},
-      {"plan v3 row 7: a failure reply to any gateway signal ends all asking: no_custody, counted, warned once; not forwarded, no pending entry",
+      {"plan v3 row 7 (R1): a failure reply to the row's CURRENT ask id that says the agent does not know the action ends all asking: no_custody, counted, warned once; not forwarded, no pending entry",
        fun a_failure_reply_is_no_custody/0},
+      {"plan v3 row 7 (R1): the same words for the row's current HOLD id, and the engine-not-initialised words, end all asking too",
+       fun a_failure_for_the_current_hold_is_no_custody/0},
+      {"plan v3 row 7 (R1, sec2-1): a failure that names an id the row does not (an older signal, a foreign gateway id) changes nothing and is counted dropped, whatever it says",
+       fun a_failure_for_a_stale_id_changes_nothing/0},
+      {"plan v3 row 7 (R1, sec2-1): a failure for the current id that is a transient fault, not the two no-copy texts, changes nothing and is counted dropped; the agent is not told off for a passing fault",
+       fun a_transient_failure_for_the_current_id_changes_nothing/0},
+      {"plan v3 row 7 (R1, sec2-1): a failure for the current id of a row that belongs to ANOTHER session changes nothing",
+       fun a_failure_for_another_sessions_row_changes_nothing/0},
       {"plan v3 row 9: a replay that reaches a session that is not streaming returns the round to owed, not before 5 s",
        fun a_replay_to_a_session_not_streaming_is_released/0},
       {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
@@ -689,6 +697,114 @@ a_failure_reply_is_no_custody() ->
                       Event =:= forward_lost orelse Event =:= forward_returned],
         ?assertEqual([{forward_lost, no_custody}, {forward_lost, no_custody_refused}], Counted),
         ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
+        stop_agent(Pid)
+    end).
+
+%% R1 (sec2-1): what a failure reply may do to the row. The two texts are the agent's own
+%% (agents/core/src/guardian_engine.cpp: "unknown __guard__ action: " + action; agent.cpp:
+%% "guardian engine not initialised"); a FAILURE for a passing fault says anything else
+%% ("guardian dispatch threw (firewalled)" is the one the agent writes today).
+failure_frame(Id, Text) ->
+    #{command_id => Id, plugin => <<"__guard__">>, status => 'FAILURE', exit_code => 1,
+      output => Text}.
+
+failure_counts() ->
+    Count = fun(Event) -> length([x || {_, {telemetry, execute, [[yuzu, gw, guardian, E], _, _]}, _}
+                                           <- meck:history(telemetry), E =:= Event]) end,
+    {Count(no_custody), Count(signal_reply_dropped)}.
+
+%% A hold written to the stream for AgentId's row (the row's current hold id), returned.
+sent_hold(AgentId, Session) ->
+    Id = yuzu_gw_guardian_signal:new_id(),
+    {ok, _} = yuzu_gw_guardian_store:stamp_hold(yuzu_gw_guardian_store:owed(AgentId), Id,
+                                                erlang:monotonic_time(millisecond)),
+    ok = yuzu_gw_agent:guardian_signal(AgentId, hold, Id, false, Session),
+    receive {send_command, #{command_id := Id, action := <<"hold">>}} -> Id
+    after 1000 -> ?assert(false, no_hold) end.
+
+a_failure_for_the_current_hold_is_no_custody() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        [begin
+             {Pid, AgentId} = start_agent(Name, self()),
+             Session = <<"sess-", Name/binary>>,
+             ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Session, peer => <<"p">>,
+                                                               from => session}, 0),
+             HoldId = sent_hold(AgentId, Session),
+             meck:reset(telemetry),
+             Pid ! {stream_data, failure_frame(HoldId, Text)},
+             {ok, _} = yuzu_gw_agent:get_info(Pid),
+             ?assertMatch(#{state := no_custody}, yuzu_gw_guardian_store:owed(AgentId)),
+             ?assertEqual({1, 0}, failure_counts()),
+             stop_agent(Pid)
+         end || {Name, Text} <- [{<<"nc-h-1">>, <<"unknown __guard__ action: hold">>},
+                                 {<<"nc-h-2">>, <<"guardian engine not initialised">>}]]
+    end).
+
+a_failure_for_a_stale_id_changes_nothing() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"nc-s-1">>, self()),
+        Session = <<"sess-nc-s-1">>,
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => Session, peer => <<"p">>,
+                                                          from => session}, 0),
+        Old = sent_hold(AgentId, Session),
+        Current = sent_hold(AgentId, Session),
+        ?assertNotEqual(Old, Current),
+        Row = yuzu_gw_guardian_store:owed(AgentId),
+        meck:reset(telemetry),
+        %% the answer to the hold the row has since replaced, a gateway id the row never named,
+        %% and one that is not a gateway id at all: each says the agent does not know the action
+        [Pid ! {stream_data, failure_frame(Id, <<"unknown __guard__ action: hold">>)}
+         || Id <- [Old, <<"gwg-0000000000000000">>, <<"not-ours">>]],
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
+        %% the first two are answers to signals (dropped, counted); the third an orphan
+        ?assertEqual({0, 2}, failure_counts()),
+        stop_agent(Pid)
+    end).
+
+a_transient_failure_for_the_current_id_changes_nothing() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"nc-t-1">>, self()),
+        Id = asked_round(AgentId, <<"sess-nc-t-1">>),
+        Row = yuzu_gw_guardian_store:owed(AgentId),
+        meck:reset(telemetry),
+        [Pid ! {stream_data, failure_frame(Id, Text)}
+         || Text <- [<<"guardian dispatch threw (firewalled)">>, <<>>, <<"x">>,
+                     %% the right words, but not at the start
+                     <<"error: unknown __guard__ action: replay">>,
+                     <<"Guardian engine not initialised">>]],
+        Pid ! {stream_data, maps:remove(output, failure_frame(Id, <<>>))},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertMatch(#{state := asked}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual({0, 6}, failure_counts()),
+        %% and the round is still answerable
+        Pid ! {stream_data, #{command_id => Id, status => 'SUCCESS', output => <<"done">>}},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{state := settled}, yuzu_gw_guardian_store:owed(AgentId)),
+        stop_agent(Pid)
+    end).
+
+a_failure_for_another_sessions_row_changes_nothing() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"nc-o-1">>, self()),
+        %% a row of an earlier session of the agent, carrying a hold id; the live session
+        %% (sess-nc-o-1) is answered with that id (a superseded session that still streams
+        %% answers older signals, or a reply crosses the reconnect)
+        HoldId = yuzu_gw_guardian_signal:new_id(),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, #{session => <<"an-older-session">>,
+                                                                   peer => <<"p">>, from => session},
+                                                       0, HoldId),
+        Row = yuzu_gw_guardian_store:owed(AgentId),
+        meck:reset(telemetry),
+        Pid ! {stream_data, failure_frame(HoldId, <<"unknown __guard__ action: hold">>)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual({0, 1}, failure_counts()),
         stop_agent(Pid)
     end).
 

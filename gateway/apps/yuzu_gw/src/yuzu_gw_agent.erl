@@ -1071,10 +1071,10 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
             case yuzu_gw_guardian_signal:is_signal_reply(CmdId) of
                 true ->
                     %% The agent's answer to a hold or replay of the gateway's own: `held',
-                    %% `done', `busy' or a failure, applied to the row by guardian_reply/2
-                    %% (anything else is counted and dropped: a reply to a signal the row
-                    %% has since replaced, a success with another word). Never forwarded
-                    %% upstream and never a pending entry.
+                    %% `done', `busy' or a failure that says it keeps no copy, applied to the
+                    %% row by guardian_reply/2 (anything else is counted and dropped: a reply
+                    %% to a signal the row has since replaced, a success with another word,
+                    %% any other failure). Never forwarded upstream and never a pending entry.
                     guardian_reply(yuzu_gw_guardian_signal:reply(ResponseFrame), Data);
                 false ->
                     logger:debug("Orphaned response from ~s for cmd ~s",
@@ -1114,19 +1114,30 @@ guardian_reply({busy, AskId}, #data{agent_id = AgentId}) ->
                                      #{answer => busy});
         _NotThisRound -> reply_dropped(AgentId)
     end;
-guardian_reply({failure, _Id}, #data{agent_id = AgentId}) ->
-    %% The agent does not know the signal (an older build): it keeps no copy of its reports
-    %% for the gateway to ask for. Its row stops all asking and holding, for this session.
-    case yuzu_gw_guardian_store:no_custody(AgentId) of
+guardian_reply({no_copy, Id}, #data{agent_id = AgentId, session_id = SessionId}) ->
+    %% The agent does not know the signal or has no engine (the two texts of
+    %% yuzu_gw_guardian_signal:reply/1): it keeps no copy of its reports for the gateway to ask
+    %% for. Its row stops all asking and holding, for this session, but only if the answer names
+    %% the row's CURRENT hold or ask id and the row is this session's (one swap, in the store):
+    %% an answer to an older signal, or from a superseded session that still streams, is not
+    %% proof about the row now.
+    case yuzu_gw_guardian_store:no_custody(AgentId, Id, SessionId) of
         {ok, _} ->
             telemetry:execute([yuzu, gw, guardian, no_custody], #{count => 1}, #{}),
             yuzu_gw_safe_call:warn_limited(guardian_no_custody,
                 "Agent ~s answered a guardian signal with a failure: it keeps no copy of its "
                 "guardian reports for the gateway to ask for; not asking again this session",
                 [yuzu_gw_env:log_text(AgentId)]);
-        _AlreadyOrNoRow ->
+        _NotCurrentOrAlready ->
             reply_dropped(AgentId)
     end;
+guardian_reply({failure, _Id}, #data{agent_id = AgentId}) ->
+    %% Any other failure (a passing fault of the agent, "guardian dispatch threw (firewalled)"):
+    %% it proves nothing about a copy, so the row is left as it is; counted and logged.
+    yuzu_gw_safe_call:warn_limited(guardian_signal_failure,
+        "Agent ~s answered a guardian signal with a failure that does not say it keeps no copy; "
+        "its row is unchanged", [yuzu_gw_env:log_text(AgentId)]),
+    reply_dropped(AgentId);
 guardian_reply(other, #data{agent_id = AgentId}) ->
     reply_dropped(AgentId).
 

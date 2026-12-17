@@ -966,6 +966,36 @@ command_has_two_clauses_and_no_third_test() ->
     ?assertNot(yuzu_gw_guardian_signal:is_signal_reply(undefined)),
     ?assert(yuzu_gw_guardian_signal:is_signal_reply(<<"gwg-abc">>)).
 
+%% R1 (sec2-1): a FAILURE is `no_copy' only for the agent's two texts (the strings are the
+%% agent's own, agents/core/src/guardian_engine.cpp and agent.cpp), read as a PREFIX; every other
+%% failure, and a failure with no or a non-binary output, is `failure', which the session
+%% treats as a passing fault. Both key shapes read; an id that is not ours is `other'.
+reply_reads_a_failure_by_its_text_test() ->
+    Reply = fun(Id, Output) ->
+                yuzu_gw_guardian_signal:reply(#{command_id => Id, status => 'FAILURE',
+                                                output => Output})
+            end,
+    Id = <<"gwg-0123456789abcdef">>,
+    [?assertEqual({no_copy, Id}, Reply(Id, Text))
+     || Text <- [<<"unknown __guard__ action: hold">>, <<"unknown __guard__ action: replay">>,
+                 <<"unknown __guard__ action">>, <<"guardian engine not initialised">>,
+                 <<"guardian engine not initialised, try later">>]],
+    [?assertEqual({failure, Id}, Reply(Id, Text))
+     || Text <- [<<"guardian dispatch threw (firewalled)">>, <<>>, <<"x">>,
+                 <<"unknown __guard__ actio">>, <<"error: unknown __guard__ action: hold">>,
+                 <<"Guardian engine not initialised">>, <<"guardian engine not initialise">>,
+                 undefined, "unknown __guard__ action: hold", 42]],
+    ?assertEqual({failure, Id},
+                 yuzu_gw_guardian_signal:reply(#{<<"command_id">> => Id, <<"status">> => 'FAILURE'})),
+    ?assertEqual({no_copy, Id},
+                 yuzu_gw_guardian_signal:reply(#{<<"command_id">> => Id, <<"status">> => 'FAILURE',
+                                                 <<"output">> => <<"unknown __guard__ action: hold">>})),
+    ?assertEqual(other, Reply(<<"not-ours">>, <<"unknown __guard__ action: hold">>)),
+    %% a SUCCESS is never read as a failure, whatever it says
+    ?assertEqual(other, yuzu_gw_guardian_signal:reply(
+                          #{command_id => Id, status => 'SUCCESS',
+                            output => <<"unknown __guard__ action: hold">>})).
+
 %% A source-text pin: the two action names and the minted id prefix are written in ONE
 %% module, and the only caller of the session-side send is the signal tick, so no other
 %% module can mint a gateway command or send one to an agent about a Guardian signal.

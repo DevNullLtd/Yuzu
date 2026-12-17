@@ -138,7 +138,7 @@
 
 -export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
-         ask_timeout/3, no_custody/1, delete_owed/1, owed/1,
+         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
@@ -701,18 +701,36 @@ ask_timeout(#{state := asked, unanswered := U} = Row, NowMs, HoldId)
 ask_timeout(_NotAnAskedRow, _NowMs, _HoldId) ->
     stale.
 
-%% @doc The agent answered a signal with a failure (plan v3 row 7): it keeps no copy of its
-%% reports, so there is nothing to ask. The row, in any state, becomes `no_custody' (nothing
-%% asks or holds it again; it ends with the session) and its reservation is gone. `skip' for a
-%% row that already is, `gone' with no row.
+%% @doc The agent answered a signal with a failure that says it keeps no copy of its reports
+%% (plan v3 row 7; the session decides by the reply's text, yuzu_gw_guardian_signal:reply/1):
+%% there is nothing to ask. The row, in any state, becomes `no_custody' (nothing asks or holds
+%% it again; it ends with the session) and its reservation is gone. `no_custody/1' is
+%% unconditional: for a caller that is itself the proof (a test, never a reply).
 -spec no_custody(term()) -> {ok, owed_row()} | skip | gone.
 no_custody(AgentId) ->
-    update(AgentId, fun(#{state := no_custody}) ->
-                            keep;
-                       (Row) ->
-                            {write, Row#{state := no_custody, ask_id := undefined,
-                                         ask_ms := undefined, ask_gen := undefined}}
+    update(AgentId, fun(Row) -> to_no_custody(Row) end).
+
+%% @doc no_custody/1 for a reply: only when SignalId is the row's CURRENT hold id or ask id
+%% and the row is Session's (a row of another session is that session's to answer for; either
+%% side unknown matches, as for every session fence). The whole check and the write are ONE swap
+%% of the row read, so an answer to a signal the row has since replaced, or one that crosses a
+%% reconnect, changes nothing. `skip' for any other row, id or session, or a row that already is
+%% `no_custody', `gone' with no row.
+-spec no_custody(term(), binary(), term()) -> {ok, owed_row()} | skip | gone.
+no_custody(AgentId, SignalId, Session) when is_binary(SignalId) ->
+    update(AgentId, fun(#{session := RowSession, hold_id := HoldId, ask_id := AskId} = Row) ->
+                            case same_session(RowSession, Session)
+                                 andalso (SignalId =:= HoldId orelse SignalId =:= AskId) of
+                                true  -> to_no_custody(Row);
+                                false -> keep
+                            end
                     end).
+
+to_no_custody(#{state := no_custody}) ->
+    keep;
+to_no_custody(Row) ->
+    {write, Row#{state := no_custody, ask_id := undefined, ask_ms := undefined,
+                 ask_gen := undefined}}.
 
 %% @doc The hold with id HoldId is being sent for the row as it was read (state `owed'): the
 %% row takes HoldId and HoldMs NowMs, by a swap of exactly that row. `stale' when the row

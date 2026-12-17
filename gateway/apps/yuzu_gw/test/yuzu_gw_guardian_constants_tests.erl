@@ -25,7 +25,11 @@ the_values_are_pinned_test() ->
     ?assertEqual(30000, C:backoff_base_ms()),
     ?assertEqual(<<"gwg-">>, C:id_prefix()),
     ?assertEqual({<<"held">>, <<"done">>, <<"busy">>}, C:reply_words()),
-    ?assertEqual({<<"hold">>, <<"replay">>}, C:signal_actions()).
+    ?assertEqual({<<"hold">>, <<"replay">>}, C:signal_actions()),
+    %% the agent's own words (agents/core/src/guardian_engine.cpp, agent.cpp): a FAILURE reply
+    %% proves "no copy" only when it starts with one of them
+    ?assertEqual([<<"unknown __guard__ action">>, <<"guardian engine not initialised">>],
+                 C:no_copy_failure_prefixes()).
 
 %% The tail is a count and a size that agree: 384 entries of the report cap would be far over
 %% the byte tail, so the byte figure is its own number (768 KiB), and the per-agent minimum is
