@@ -74,6 +74,7 @@ namespace yuzu::shared {
 enum class FieldCause : std::uint8_t {
     unsupported,       ///< this OS (or this build) has no source for it
     permission_denied, ///< the OS refused this caller
+    resource_exhausted, ///< the agent or the host had no descriptor or memory left for the read
     exited,            ///< the process was gone when this read ran
     oversized,         ///< the answer was larger than the cap
     budget_exhausted,  ///< the listing's time budget ended before this read did
@@ -140,10 +141,12 @@ struct ProcessDetailList {
     std::size_t exited{0};  ///< listed pids that were gone: no row
     std::size_t torn{0};    ///< pids that changed identity during the read: no row
     std::size_t refused{0}; ///< reads the OS refused
+    std::size_t unidentified{0}; ///< rows whose identity could not be read: a pid and one cause
     std::vector<ProcessDetail> rows;
 };
 
-enum class RowOutcome { row, exited, torn };
+/// `unidentified` is a row too: a listed pid whose identity read failed.
+enum class RowOutcome { row, unidentified, exited, torn };
 
 inline constexpr std::size_t kMaxProcessDetailRows = 16384;
 
@@ -206,7 +209,7 @@ inline RowOutcome settle_unidentified(std::uint32_t pid, FieldCause cause, Proce
     row.pid = pid;
     for_each_field(row, [cause](auto& field) { field = std::unexpected(cause); });
     note_cause(tally, cause);
-    return RowOutcome::row;
+    return RowOutcome::unidentified;
 }
 
 /// The list over an enumeration: `row_of` fills one row per pid, and `out_of_time` is asked before
@@ -237,6 +240,10 @@ inline ProcessDetailList assemble_posix_list(
             // The last process can be cut inside its own read, with no further out_of_time check.
             if (!row.handles && row.handles.error() == FieldCause::budget_exhausted)
                 out.cut_time_budget = true;
+            out.rows.push_back(std::move(row));
+            break;
+        case RowOutcome::unidentified:
+            ++out.unidentified;
             out.rows.push_back(std::move(row));
             break;
         case RowOutcome::exited:
@@ -371,6 +378,8 @@ inline FieldCause linux_errno_cause(int err) {
         return FieldCause::exited;
     if (proc_access_refused(err))
         return FieldCause::permission_denied;
+    if (err == EMFILE || err == ENFILE || err == ENOMEM)
+        return FieldCause::resource_exhausted;
     return FieldCause::unreadable;
 }
 

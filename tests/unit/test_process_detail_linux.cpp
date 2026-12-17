@@ -264,7 +264,7 @@ TEST_CASE("assemble: a refused first stat is a row of permission_denied",
     FakeProc fake;
     fake.reads["stat"] = {io_error(EACCES)};
     const auto a = assemble(fake);
-    REQUIRE(a.outcome == RowOutcome::row);
+    REQUIRE(a.outcome == RowOutcome::unidentified);
     CHECK(a.row.pid == 4242u);
     CHECK(a.row.name.empty());
     CHECK(every_field_is(a.row, FieldCause::permission_denied));
@@ -282,7 +282,7 @@ TEST_CASE("assemble: an oversized, linked or off-shape first stat names its own 
         FakeProc fake;
         fake.reads["stat"] = {read};
         const auto a = assemble(fake);
-        REQUIRE(a.outcome == RowOutcome::row);
+        REQUIRE(a.outcome == RowOutcome::unidentified);
         CHECK(every_field_is(a.row, expected));
         CHECK(a.tally.refused == 0);
     }
@@ -303,7 +303,7 @@ TEST_CASE("assemble: a refused closing stat is a row of permission_denied, never
     FakeProc fake;
     fake.reads["stat"] = {ok(kStat), io_error(EACCES)};
     const auto a = assemble(fake);
-    REQUIRE(a.outcome == RowOutcome::row);
+    REQUIRE(a.outcome == RowOutcome::unidentified);
     CHECK(a.row.name.empty());
     CHECK(every_field_is(a.row, FieldCause::permission_denied));
     CHECK(a.tally.refused == 1);
@@ -322,7 +322,7 @@ TEST_CASE("assemble: any other failed closing stat names its cause and is never 
         FakeProc fake;
         fake.reads["stat"] = {ok(kStat), read};
         const auto a = assemble(fake);
-        REQUIRE(a.outcome == RowOutcome::row);
+        REQUIRE(a.outcome == RowOutcome::unidentified);
         CHECK(every_field_is(a.row, expected));
     }
 }
@@ -544,6 +544,47 @@ TEST_CASE("list: a spent time budget keeps the rows read and takes no further pr
     CHECK(none.listed);
     CHECK(none.cut_time_budget);
     CHECK(none.rows.empty());
+}
+
+TEST_CASE("list: a row with no identity is kept and counted", "[process_detail][agent]") {
+    const PidEnumeration pids{.pids = {1, 2, 3}};
+    const auto list = yuzu::shared::assemble_posix_list(
+        pids, never, [](std::uint32_t pid, ProcessDetail& row, ProcAccessTally& tally) {
+            if (pid == 2)
+                return yuzu::shared::settle_unidentified(pid, FieldCause::resource_exhausted, row,
+                                                         tally);
+            row.pid = pid;
+            return RowOutcome::row;
+        });
+    CHECK(list.unidentified == 1);
+    REQUIRE(list.rows.size() == 3);
+    CHECK(list.rows[1].pid == 2);
+    CHECK(list.refused == 0);
+}
+
+TEST_CASE("descriptor and memory exhaustion have their own cause on every read",
+          "[process_detail][agent]") {
+    for (const int code : {EMFILE, ENFILE, ENOMEM}) {
+        INFO("errno " << code);
+        CHECK(yuzu::shared::linux_errno_cause(code) == FieldCause::resource_exhausted);
+    }
+    FakeProc first;
+    first.reads["stat"] = {io_error(EMFILE)};
+    const auto unopened = assemble(first);
+    CHECK(unopened.outcome == RowOutcome::unidentified);
+    CHECK(every_field_is(unopened.row, FieldCause::resource_exhausted));
+
+    FakeProc status;
+    status.reads["status"] = {io_error(EMFILE)};
+    const auto no_status = assemble(status);
+    REQUIRE(no_status.outcome == RowOutcome::row);
+    CHECK(cause(no_status.row.real_uid) == FieldCause::resource_exhausted);
+    CHECK(cause(no_status.row.private_bytes) == FieldCause::resource_exhausted);
+    CHECK(no_status.tally.refused == 0);
+
+    FakeProc fds;
+    fds.fds = {.err = EMFILE};
+    CHECK(cause(assemble(fds).row.handles) == FieldCause::resource_exhausted);
 }
 
 TEST_CASE("list: the row cap is listed and truncated; outcomes are kept or counted",

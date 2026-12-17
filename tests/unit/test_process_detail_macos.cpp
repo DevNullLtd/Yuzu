@@ -206,7 +206,7 @@ TEST_CASE("macos: a failed first rusage settles the row and reads nothing else",
     FakeMac refused;
     refused.rusage = {{EPERM}};
     const auto a = assemble(refused);
-    REQUIRE(a.outcome == RowOutcome::row);
+    REQUIRE(a.outcome == RowOutcome::unidentified);
     CHECK(every_field_is(a.row, FieldCause::permission_denied));
     CHECK(cause(a.row.owner_sid) == FieldCause::permission_denied);
     CHECK(a.tally.refused == 1);
@@ -214,7 +214,7 @@ TEST_CASE("macos: a failed first rusage settles the row and reads nothing else",
     FakeMac missing;
     missing.rusage = {{ENOENT}};
     const auto b = assemble(missing);
-    REQUIRE(b.outcome == RowOutcome::row);
+    REQUIRE(b.outcome == RowOutcome::unidentified);
     CHECK(every_field_is(b.row, FieldCause::unreadable));
 }
 
@@ -222,7 +222,7 @@ TEST_CASE("macos: a failed closing rusage is never torn", "[process_detail][agen
     FakeMac refused;
     refused.rusage = {kRusage, {EPERM}};
     const auto a = assemble(refused);
-    REQUIRE(a.outcome == RowOutcome::row);
+    REQUIRE(a.outcome == RowOutcome::unidentified);
     CHECK(a.row.name.empty());
     CHECK(every_field_is(a.row, FieldCause::permission_denied));
     CHECK(a.tally.refused == 1);
@@ -230,7 +230,7 @@ TEST_CASE("macos: a failed closing rusage is never torn", "[process_detail][agen
     FakeMac broken;
     broken.rusage = {kRusage, {EIO}};
     const auto b = assemble(broken);
-    REQUIRE(b.outcome == RowOutcome::row);
+    REQUIRE(b.outcome == RowOutcome::unidentified);
     CHECK(every_field_is(b.row, FieldCause::unreadable));
 
     FakeMac gone;
