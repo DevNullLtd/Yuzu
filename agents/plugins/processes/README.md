@@ -55,6 +55,8 @@ flowchart LR
 - **`list_tree` / Windows** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated
 - **`list_tree` / macOS** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated
 - **`list_tree` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated
+- **`query` / macOS** — when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated
+- **`query` / Linux** — when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -83,12 +85,12 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
 | `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
-| `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS a name of 15 bytes or more may have been cut by the kernel: a process whose name is the start of this text is left out and counted as unevaluated. |
+| `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes). A process whose name may have been cut, and ends with the start of this text ("systemd-resolve" for "resolved"), is left out and counted as unevaluated. Text that lies wholly after the cut is not matched. |
 | `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. Names are compared exactly on Linux and macOS and without regard to ASCII case on Windows. An id is compared by its value. Under an account name, a process whose owner has no name is counted as unevaluated, so a host with owners that no account has reads partial. |
 | `crossplatform.process.detail` | `min_age` | int64 | no | - | minimum 0 | Only processes that started at least this many seconds ago, e.g. 3600. |
 | `crossplatform.process.list` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. Unset lists every process. |
-| `crossplatform.process.list` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". Unset lists every process. On Linux and macOS a name of 15 bytes or more may have been cut by the kernel: a process whose name is the start of this text is left out and makes the answer partial. |
-| `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. |
+| `crossplatform.process.list` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". Unset lists every process. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes). A process whose name may have been cut, and ends with the start of this text ("systemd-resolve" for "resolved"), is left out and makes the answer partial. Text that lies wholly after the cut is not matched. |
+| `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes). A process whose name may have been cut, and ends with the start of this text ("systemd-resolve" for "systemd-resolved"), cannot be judged: beside a match the answer is partial, and with no match it is the one row error\|filter_unevaluated\|name. So on Linux a value longer than 15 bytes is answered that way while the process it names runs. Text that lies wholly after the cut is not matched. |
 <!-- END GENERATED -->
 
 `list_hashed` and `list_tree` have no definition YAML (no MCP/REST-discoverable parameter shape); the two server callers that use them dispatch them with an empty parameter object (see *Where the data goes*).
@@ -168,7 +170,7 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `found` | bool | - | Windows, Linux, macOS | `true` | One leading row: true if at least one process name contains the filter (case-insensitive substring), false otherwise. Values: true, false. |
+| `found` | bool | - | Windows, Linux, macOS | `true` | One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error\|filter_unevaluated\|name and the command fails. Values: true, false. |
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The matching process's numeric identifier. Absent (no row) when found=false. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The matching process's short name, same format and truncation rules as processes.list's name column. Absent (no row) when found=false. Values: free text. |
 <!-- END GENERATED -->
@@ -443,5 +445,5 @@ summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md`
+- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md`
 <!-- END GENERATED -->
