@@ -237,6 +237,10 @@ spec:
           minimum: 0
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial or
+    # not listed, and satisfies no result-set column matcher on a declared column, is counted in
+    # the set's agents_failed. It could not rule the process out.
+    partialWhenConstrained: true
     columns:
       - name: row_kind
         type: string

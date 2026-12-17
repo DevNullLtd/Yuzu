@@ -64,9 +64,9 @@ class ProcessDetailDefinition(unittest.TestCase):
     def test_row_kind_values_are_the_wire_row_kinds(self):
         self.assertEqual(_columns()[0]["values"], ["process", "summary"])
 
-    def test_does_not_opt_in_to_partial_when_constrained(self):
-        # An agent without privilege answers partial on most hosts; opting in is a decision.
-        self.assertNotIn("partialWhenConstrained", _definition(DETAIL_ID)["spec"]["result"])
+    def test_opts_in_to_partial_when_constrained(self):
+        # A device that could not rule a process out must not count as not running it.
+        self.assertIs(_definition(DETAIL_ID)["spec"]["result"]["partialWhenConstrained"], True)
 
     def test_parameters_are_the_filters_each_action_takes(self):
         def parameters(definition_id):

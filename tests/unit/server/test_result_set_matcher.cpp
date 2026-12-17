@@ -1420,10 +1420,12 @@ TEST_CASE("the three line splitters' CR handling is pinned (WP07 review)", "[res
 
 // processes.detail declares one schema for both its row kinds and opts in to the every-pipe split,
 // so a column matcher reads each declared column of a process row and of the summary row. A literal
-// copy of the names; tests/test_processes_definition.py pins them to the shipped definition.
+// copy of the names and of `partialWhenConstrained`; tests/test_processes_definition.py pins both to
+// the shipped definition.
 namespace {
 const char* kProcessDetailSchema =
-    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"partialWhenConstrained":true,)"
+    R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
     R"({"name":"pid"},{"name":"ppid"},{"name":"name"},)"
     R"({"name":"owner_id"},{"name":"owner_name"},{"name":"owner_name_status"},)"
     R"({"name":"real_uid"},{"name":"start_unix_ms"},{"name":"age_seconds"},)"
@@ -1462,4 +1464,12 @@ TEST_CASE("matcher: processes.detail columns bind on its process rows and its su
     CHECK_FALSE(process_detail_matches("owner_id", "eq", "33", kProcessSummaryRow));
     // A refusal is one short row and no data row.
     CHECK_FALSE(process_detail_matches("row_kind", "eq", "error", "error|filter_not_supported|user"));
+}
+
+TEST_CASE("matcher: a partial processes.detail answer with no matching process is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "name"}, {"op", "eq"}, {"value", "nginx"}};
+    bind_declared_columns(m, kProcessDetailSchema, "processes");
+    CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
 }
