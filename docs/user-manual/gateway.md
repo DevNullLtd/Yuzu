@@ -2981,8 +2981,9 @@ normal, and no alert ships for any of these series yet.
 
 How fast the gateway can take the reports back is set by how many replays may be out at once. A
 replay reserves a full tail (384 entries, 768 KiB), and the hold plus its reservations stays under
-half of the byte budget, so the number of replays out at once is `(guardian_hold_max_bytes / 2) /
-768 KiB`, rounded down. One source address (every agent behind one proxy is one address) may also
+half of each limit, so the number of replays out at once is the smaller of `(guardian_hold_max_bytes / 2) /
+768 KiB` and `(guardian_hold_max / 2) / 384`, rounded down. At the default `guardian_hold_max`
+(250,000 entries) the byte half is the smaller one up to about 480 MiB. One source address (every agent behind one proxy is one address) may also
 take only `guardian_hold_peer_divisor` of the hold (a quarter by default), which halves the second
 column when all the agents share an address. The times below divide the fleet by a rate of
 `slots / 5 s`, where 5 s is the time one replay is out, taken from the one measurement there is
@@ -2996,7 +2997,7 @@ fleet before relying on them.
 | 8 MiB (the floor) | 5 | about 1 | about 80 minutes | about 7 hours |
 | 64 MiB | 42 | about 8 | about 10 minutes | about 50 minutes |
 | 256 MiB (the default) | 170 | about 33 | about 2.5 minutes | about 13 minutes |
-| 1 GiB (the ceiling) | 682 | about 130 | about 40 seconds | about 3 minutes |
+| 1 GiB (the ceiling) | 325 at the default `guardian_hold_max` (the entry half: 125,000 / 384), 682 if you raise that to 524,000 | about 65 | about 80 seconds | about 6.5 minutes |
 
 The per-address share is never below two tails (768 entries, 1.5 MiB), so one address can always
 have two replays out at once.
@@ -3009,7 +3010,7 @@ the device drifted and the server was never told. Work from the counters, in thi
 1. **Was the report ever held?** `yuzu_gw_guardian_forward_accepted_total` counts the reports the
    gateway admitted. A report the agent sent that was never accepted was refused at admission:
    look at the `reason` of `yuzu_gw_guardian_forward_returned_total` and `..._lost_total` for
-   `queue_full`, `bytes_full`, `agent_full`, `peer_full`, `too_large`, `unavailable`.
+   `queue_full`, `bytes_full`, `agent_full`, `peer_full`, `too_large`, `unavailable`, `no_custody_refused`.
 2. **Did it end after acceptance?** Compare the same two counters for `ttl`, `attempts`, `poison`,
    `crashed` (returned) and `rejected`, `no_custody` (lost). A `lost` reason means the report is
    gone for good. A `returned` reason hands it back to the agent: it comes back only if the agent
@@ -6535,7 +6536,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_replay_answered_total{answer}` | counter | Agent answers to a replay: `done`, `unclean` (done, but a report was given up again meanwhile) and `busy` (created at 0) |
 | `yuzu_gw_guardian_no_custody_total` | counter | Agents that answered a signal with a failure: they keep no copy of their reports (created at 0) |
 | `yuzu_gw_guardian_replay_gate` | gauge | Why replays go or not, one series per `reason`, 1 on the current one: `open`, `stopping`, `breaker`, `no_recent_success`, `shared_failure` (one probe replay every 30 s), `no_table`; read in the same evaluation as the gate (once a second) |
-| `yuzu_gw_guardian_sessions_without_peer_key` | gauge | Agent sessions that sent a Guardian report and have no per-address key, so the per-address share does not bound them, by `cause` (`unknown`: the placeholder a trusted proxy leaves; `unparsed`: text that is not an address); counted every 30 s over live sessions, 0 when the share is off |
+| `yuzu_gw_guardian_sessions_without_peer_key` | gauge | Agent sessions that sent a Guardian report and have no per-address key, so the per-address share does not bound them, by `cause` (`placeholder`: the address is the placeholder a trusted proxy leaves; `unparsed`: text that is not an address); counted every 30 s over live sessions, 0 when the share is off |
 | `yuzu_gw_guardian_replay_reserved` | gauge | Agents whose replay is out, each with a full tail reserved against the hold's bounds: the count of rows in that state (0 when none) |
 | `yuzu_gw_guardian_forward_window` | gauge | The live number of Guardian forwards allowed in flight (the drain window) |
 | `yuzu_gw_session_limit_rejected_total` | counter | Registrations refused because one connection already holds the configured number of agent sessions, pending plus live (`max_sessions_per_connection`, default 8). Unlabelled, created at 0 at start. A `Register` over the cap is answered `UNAVAILABLE` (14); a `Subscribe` over the cap is also answered `UNAVAILABLE` (14) and is counted the same. A stock agent holds one session per connection (INFERRED), so a rise points to an L4 balancer, forwarder or client that carries several agents on one connection; see "Per-connection session cap" under Configuration. |

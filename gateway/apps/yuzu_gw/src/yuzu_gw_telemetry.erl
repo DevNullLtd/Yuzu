@@ -411,8 +411,8 @@ handle_event([yuzu, gw, guardian, forward_held],
 
 %% Why the replay gate is as it is (plan v3 3.1, sre-1): the upstream process's tick reports the
 %% reason of the very reading that decided the gate. One series per closed reason is 1 for the
-%% current one and 0 for the rest; a reason outside the set changes nothing (it cannot happen: the
-%% one emitter is pinned to the set).
+%% current one and 0 for the rest; a reason outside the set sets all six to 0 (it cannot happen:
+%% the one emitter is pinned to the set).
 handle_event([yuzu, gw, guardian, replay_gate], _Measurements, #{reason := Reason}, _Config) ->
     [prometheus_gauge:set(yuzu_gw_guardian_replay_gate, [atom_to_binary(R, utf8)],
                           case R =:= Reason of true -> 1; false -> 0 end)
@@ -1269,7 +1269,7 @@ metric_specs() ->
             {name, yuzu_gw_guardian_sessions_without_peer_key},
             {labels, [cause]},
             {help, "Agent sessions that sent a Guardian report and have no per-address key, "
-                   "so the per-address share of the hold does not apply to them: unknown (the "
+                   "so the per-address share of the hold does not apply to them: placeholder (the "
                    "address is the placeholder a trusted proxy leaves when it gave no usable "
                    "claim) and unparsed (the text is not an address). Counted every 30 s over "
                    "sessions that are still alive; 0 when the share is off"}]},

@@ -149,28 +149,28 @@ peerless_sessions_are_counted_by_the_live_process_test() ->
                                 end),
                     receive {admitted, Pid} -> Pid after 5000 -> erlang:error(no_admit) end
                 end,
-        ?assertEqual(#{unknown => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()),
+        ?assertEqual(#{placeholder => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()),
         P1 = Admit(<<"unknown">>),
         P2 = Admit(<<"unknown">>),
         P3 = Admit(<<"not an address">>),
         _Bounded = Admit(<<"10.0.0.1">>),
         _Bounded6 = Admit(<<"2001:db8::1">>),
-        ?assertEqual(#{unknown => 2, unparsed => 1}, yuzu_gw_guardian_store:peerless_count()),
+        ?assertEqual(#{placeholder => 2, unparsed => 1}, yuzu_gw_guardian_store:peerless_count()),
         %% a process that ends is not counted, and its row is gone (nothing to drift)
         MRef = monitor(process, P1),
         P1 ! stop,
         receive {'DOWN', MRef, process, P1, _} -> ok after 5000 -> erlang:error(no_down) end,
-        ?assertEqual(#{unknown => 1, unparsed => 1}, yuzu_gw_guardian_store:peerless_count()),
+        ?assertEqual(#{placeholder => 1, unparsed => 1}, yuzu_gw_guardian_store:peerless_count()),
         ?assertEqual([], ets:lookup(yuzu_gw_guardian_hold, {peerless, P1})),
         [P ! stop || P <- [P2, P3]]
     end),
     %% the bound switched off: nobody is "without a bucket", the share is not in force
     with_store([{guardian_hold_peer_divisor, 1}], fun() ->
         {ok, _} = yuzu_gw_guardian_store:admit(a, frame(1), #{session => <<"s">>, peer => <<"unknown">>}, 0),
-        ?assertEqual(#{unknown => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count())
+        ?assertEqual(#{placeholder => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count())
     end),
     %% no table: zero, never a crash
-    ?assertEqual(#{unknown => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()).
+    ?assertEqual(#{placeholder => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()).
 
 %% Plan v3 row 10 (sec-4, erl-5): the index the restart rebuild reads. Every entry in admission
 %% order, each with only what the rebuild needs (seq, agent, attempts, in_flight, session, peer) and

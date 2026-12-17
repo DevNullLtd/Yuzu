@@ -1090,10 +1090,10 @@ peer_key(_Other) ->
 %% The closed causes of "no peer key": the placeholder a trusted proxy leaves when it gave no usable
 %% claim (origin trust: no observation, never the proxy's own address) and text that is not an
 %% address (or a value that is not text).
--spec peerless_causes() -> [unknown | unparsed].
-peerless_causes() -> [unknown, unparsed].
+-spec peerless_causes() -> [placeholder | unparsed].
+peerless_causes() -> [placeholder, unparsed].
 
-peerless_cause(<<"unknown">>) -> unknown;
+peerless_cause(<<"unknown">>) -> placeholder;
 peerless_cause(_)             -> unparsed.
 
 %% @doc The calling process is a session whose frames are not bound by the per-address share
@@ -1110,11 +1110,11 @@ note_peerless(Peer) ->
     end.
 
 %% @doc The sessions that sent a Guardian report without a peer key and are still alive, by cause
-%% (`#{unknown, unparsed}'). A row whose process is gone is deleted here, so nothing can drift high
+%% (`#{placeholder, unparsed}'). A row whose process is gone is deleted here, so nothing can drift high
 %% when a session is killed (sre-8's lesson: a count that only moves with a paired call). O(rows).
--spec peerless_count() -> #{unknown := non_neg_integer(), unparsed := non_neg_integer()}.
+-spec peerless_count() -> #{placeholder := non_neg_integer(), unparsed := non_neg_integer()}.
 peerless_count() ->
-    Zero = #{unknown => 0, unparsed => 0},
+    Zero = #{placeholder => 0, unparsed => 0},
     try ets:select(?TABLE, [{{{peerless, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}]) of
         Rows ->
             lists:foldl(

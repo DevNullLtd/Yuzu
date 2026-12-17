@@ -335,12 +335,12 @@ guardian_hold_series_test_() ->
       {"plan v3 row 10: the sessions-without-a-peer-key gauge exists at 0 for each closed cause and its event sets both",
        fun() ->
            [?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [C]))
-            || C <- [<<"unknown">>, <<"unparsed">>]],
-           telemetry:execute([yuzu, gw, guardian, peerless], #{unknown => 7, unparsed => 2}, #{}),
-           ?assertEqual({7, 2}, {prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"unknown">>]),
+            || C <- [<<"placeholder">>, <<"unparsed">>]],
+           telemetry:execute([yuzu, gw, guardian, peerless], #{placeholder => 7, unparsed => 2}, #{}),
+           ?assertEqual({7, 2}, {prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"placeholder">>]),
                                  prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"unparsed">>])}),
-           telemetry:execute([yuzu, gw, guardian, peerless], #{unknown => 0, unparsed => 0}, #{}),
-           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"unknown">>]))
+           telemetry:execute([yuzu, gw, guardian, peerless], #{placeholder => 0, unparsed => 0}, #{}),
+           ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_sessions_without_peer_key, [<<"placeholder">>]))
        end},
       {"the owed event sets the two owed gauges",
        fun() ->

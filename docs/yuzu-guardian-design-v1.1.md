@@ -3135,12 +3135,13 @@ Guardian ladder must check these.
   decision, not an edit), sent only to an agent with a live session on that gateway node, addressed by
   the gateway-asserted agent id, and never because of an upstream answer or a request value. The `gwg-`
   command-id prefix is minted only there; a reply carrying it is dropped in the gateway's session
-  (`is_signal_reply/1`), never forwarded and never an orphan. The agent half is a copy of its recent
-  reports: at most 384 entries and 768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and
-  `tail_bytes/0`), trimmed no sooner than the gateway's hold gives a report up (the hold's default TTL
-  is 10 minutes and the agent's trim age is 15, so a report is never trimmed before the hold gave it
-  up). The two sides are two code bases, so each writes the same numbers out as literals in its own
-  test (`yuzu_gw_guardian_constants_tests` here, the agent's twin with the agent half): a change to one
+  (`is_signal_reply/1`), never forwarded and never an orphan. The agent half, which no released agent
+  build has yet (it lands with the agent side of this work), is a copy of its recent reports: at most
+  384 entries and 768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), trimmed no
+  sooner than the gateway's hold gives a report up (the gateway's hold has a default TTL of 10 minutes;
+  the agent's trim age is specified as 15, so a report is never trimmed before the hold gave it up).
+  The two sides are two code bases, so each writes the same numbers out as literals in its own test
+  (`yuzu_gw_guardian_constants_tests` here, the agent's twin when the agent half lands): a change to one
   side fails its own test. The gateway's replay gate and per-agent reservation bound what comes back
   (the hold plus the reservations stays under half of its limits), so signals cannot fill the hold.
 
