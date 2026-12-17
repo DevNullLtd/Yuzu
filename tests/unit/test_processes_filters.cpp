@@ -136,6 +136,24 @@ TEST_CASE("processes filters: user is the owner id or the account name", "[proce
     CHECK(win("S-1-5-18") == V::no);
 }
 
+TEST_CASE("processes filters: a user that is an id is compared by value", "[processes][agent]") {
+    using R = pf::NameRule;
+    const auto judged = [](const char* user, const char* owner_id, R rule) {
+        pf::Subject s = shell();
+        s.owner_id = owner_id;
+        return pf::matches(filters({{"user", user}}), s, rule);
+    };
+    CHECK(judged("0", "0", R::posix) == V::yes);
+    CHECK(judged("00", "0", R::posix) == V::yes);
+    CHECK(judged("0501", "501", R::posix) == V::yes);
+    CHECK(judged("1", "0", R::posix) == V::no);
+    CHECK(judged("S-1-5-18", "S-1-5-18", R::windows) == V::yes);
+    CHECK(judged("S-1-5-018", "S-1-5-18", R::windows) == V::yes);
+    CHECK(judged("s-1-5-18", "S-1-5-18", R::windows) == V::yes);
+    CHECK(judged("S-1-5-19", "S-1-5-18", R::windows) == V::no);
+    CHECK(judged("S-1-5", "S-1-5-18", R::windows) == V::no);
+}
+
 TEST_CASE("processes filters: a column that was not read is unevaluated", "[processes][agent]") {
     pf::Subject bare;
     bare.pid = 7;

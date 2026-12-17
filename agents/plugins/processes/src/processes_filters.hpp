@@ -132,13 +132,18 @@ inline FilterVerdict contains(const std::optional<std::string_view>& text,
 inline FilterVerdict owner_is(const std::string& user, const Subject& subject, NameRule rule) {
     if (!subject.owner_id)
         return FilterVerdict::unevaluated;
-    if (*subject.owner_id == user)
-        return FilterVerdict::yes;
-    // A filter that is itself an id is settled by the id: no name is needed.
-    const bool filter_is_id = rule == NameRule::windows
-                                  ? yuzu::shared::parse_sid_text(user).has_value()
-                                  : yuzu::shared::parse_uid_text(user).has_value();
-    if (filter_is_id || subject.owner_unnamed)
+    // A filter that is itself an id is settled by the ids' values, however either is spelled: no
+    // name is needed.
+    if (rule == NameRule::windows) {
+        std::string sid = user;
+        if (sid.starts_with("s-"))
+            sid.front() = 'S';
+        if (const auto wanted = yuzu::shared::parse_sid_text(sid))
+            return verdict_of(yuzu::shared::parse_sid_text(*subject.owner_id) == wanted);
+    } else if (const auto wanted = yuzu::shared::parse_uid_text(user)) {
+        return verdict_of(yuzu::shared::parse_uid_text(*subject.owner_id) == wanted);
+    }
+    if (subject.owner_unnamed)
         return FilterVerdict::no;
     if (!subject.owner_name)
         return FilterVerdict::unevaluated;
