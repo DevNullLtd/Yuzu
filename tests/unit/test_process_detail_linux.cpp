@@ -367,17 +367,44 @@ TEST_CASE("assemble: a missing io file of a live process is unsupported, not an 
     CHECK(assemble(gone).outcome == RowOutcome::exited);
 }
 
-TEST_CASE("assemble: differing start ticks are torn", "[process_detail][agent]") {
+TEST_CASE("assemble: differing start ticks are torn, whatever the names",
+          "[process_detail][agent]") {
     FakeProc fake;
     fake.reads["stat"] = {ok(kStat), ok(replaced(kStat, " 987654 ", " 987655 "))};
     CHECK(assemble(fake).outcome == RowOutcome::torn);
+    FakeProc renamed;
+    renamed.reads["stat"] = {ok(kStat),
+                             ok(replaced(replaced(kStat, " 987654 ", " 987655 "), "(bash)", "(sleep)"))};
+    CHECK(assemble(renamed).outcome == RowOutcome::torn);
 }
 
-TEST_CASE("assemble: a name that changed between the stat reads is torn",
+TEST_CASE("assemble: a name that changed under one start time leaves an unidentified row",
           "[process_detail][agent]") {
     FakeProc fake;
     fake.reads["stat"] = {ok(kStat), ok(replaced(kStat, "(bash)", "(sleep)"))};
-    CHECK(assemble(fake).outcome == RowOutcome::torn);
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::unidentified);
+    CHECK(a.row.pid == 4242u);
+    CHECK(a.row.name.empty());
+    CHECK(every_field_is(a.row, FieldCause::unreadable));
+}
+
+TEST_CASE("assemble: a kernel thread keeps its row when its name changes",
+          "[process_detail][agent]") {
+    // kStat's flags with PF_KTHREAD (0x00200000) set.
+    const std::string worker = replaced(kStat, " 4194304 ", " 6291456 ");
+    FakeProc fake;
+    fake.reads["stat"] = {ok(worker), ok(replaced(worker, "(bash)", "(kworker/0:1)"))};
+    const auto a = assemble(fake);
+    REQUIRE(a.outcome == RowOutcome::row);
+    CHECK(a.row.name == "bash");
+    // The flag on one read only is not a kernel thread.
+    FakeProc first_only;
+    first_only.reads["stat"] = {ok(worker), ok(replaced(kStat, "(bash)", "(sleep)"))};
+    CHECK(assemble(first_only).outcome == RowOutcome::unidentified);
+    FakeProc last_only;
+    last_only.reads["stat"] = {ok(kStat), ok(replaced(worker, "(bash)", "(sleep)"))};
+    CHECK(assemble(last_only).outcome == RowOutcome::unidentified);
 }
 
 TEST_CASE("assemble: an oversized or linked status marks uid and private only",

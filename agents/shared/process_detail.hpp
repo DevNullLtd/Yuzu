@@ -39,19 +39,22 @@
  * account name is looked up) and arch. state comes from the snapshot's thread records.
  * controlling_tty and the uids are `unsupported`.
  *
- * Identity: Linux reads stat first and again last and compares the start times and the names (an
- * execve keeps pid and start time); macOS puts its reads between two rusage calls and compares the
- * monotonic start stamps, or, where rusage does not answer, between two BSD info reads and compares
- * their start times. A closing read that fails is never reported as torn: gone
- * drops the row, anything else keeps it with that cause in every field. Only two readable start
- * times are compared, and a different one drops the row. A row whose identity could not be read
- * carries that read's cause in every field, those otherwise `unsupported` included.
+ * Identity: Linux reads stat first and again last and compares the start times and the names; macOS
+ * puts its reads between two rusage calls and compares the monotonic start stamps, or, where rusage
+ * does not answer, between two BSD info reads and compares their start times. A closing read that
+ * fails is never reported as torn: gone drops the row, anything else keeps it with that cause in
+ * every field. Only two readable start times are compared, and a different one drops the row as
+ * torn. A Linux name that changed under one start time (an execve keeps pid and start time) leaves
+ * the row unidentified, except for a kernel thread, which takes new names and never execs. A row
+ * whose identity could not be read carries that read's cause in every field, those otherwise
+ * `unsupported` included.
  *
  * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap, and it held
  * at least one process (a real listing holds the caller); otherwise there are NO rows, `fault` says
- * why and `list_error` is the OS error code where a call failed (the errno on Linux and macOS, 13 on
- * Windows). `truncated` is set only by the row cap, and `cut_time_budget` only by the time budget: a
- * listing that was cut is listed, with the rows read before the cut.
+ * why and `list_error` is the OS error code where a call failed (the errno on Linux and macOS, the
+ * Win32 code on Windows; a malformed Windows snapshot carries 13). `truncated` is set only by the
+ * row cap, and `cut_time_budget` only by the time budget: a listing that was cut is listed, with the
+ * rows read before the cut.
  *
  * A /proc mounted with hidepid=2 or above, read without CAP_SYS_PTRACE, gives a shorter list with
  * nothing refused: that cannot be flagged.
@@ -443,6 +446,11 @@ inline bool linux_exiting(const proc_perf::LinuxPidStat& stat) {
     return stat.state == 'Z' || (stat.flags && (*stat.flags & kPfExitingFlag) != 0);
 }
 
+/// The stat describes a kernel thread.
+inline bool linux_kernel_thread(const proc_perf::LinuxPidStat& stat) {
+    return stat.flags && (*stat.flags & proc_perf::detail::kPfKthreadFlag) != 0;
+}
+
 /// What a process whose first thread has exited still holds: memory and descriptors belong to the
 /// threads that run.
 struct LinuxThreadFields {
@@ -581,10 +589,14 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
     const auto after = parse_stat_start_ticks(last.data);
     if (!closing || !after)
         return settle_unidentified(pid, FieldCause::unreadable, row, tally);
-    // An execve keeps the pid and the start time, so reads on either side of one describe two
-    // programs: the name is the second check. An execve that keeps the name is not detected.
-    if (!same_process(before, after) || parsed->name != closing->name)
+    if (!same_process(before, after))
         return RowOutcome::torn;
+    // An execve keeps the pid and the start time, so reads on either side of one describe two
+    // programs. The process is there, so it is listed, without its fields. A kernel thread takes
+    // new names and never execs. An execve that keeps the name is not detected.
+    if (parsed->name != closing->name &&
+        !(linux_kernel_thread(*parsed) && linux_kernel_thread(*closing)))
+        return settle_unidentified(pid, FieldCause::unreadable, row, tally);
     // Memory and descriptors are released by an exit: the exiting flag is set before that, state Z
     // only after. With other threads running, the leader's own files say nothing about the process,
     // so the three fields have no source. With one thread the reads raced the release, unless it
