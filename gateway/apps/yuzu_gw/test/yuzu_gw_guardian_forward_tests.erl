@@ -179,6 +179,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun the_tick_sweeps_owed_rows_and_reports_the_gauges/0}},
       {"plan 3.4: a replay goes only while the process runs, the breaker is closed, an upstream call succeeded in the last 30 s and no agent has a failing head; a hold goes meanwhile",
        {timeout, 60, fun the_replay_gate/0}},
+      {"qe2-1 (hp-2): the gate and the attempt rule read the LATER of this process's last success and the heartbeat buffer's stamp: either one fresh is healthy, both stale or absent is not",
+       {timeout, 60, fun the_last_ok_is_the_later_of_the_two_stamps/0}},
       {"plan v3 row 10 (sre-1): every tick reports why the replay gate is shut, from the same reading that decides it: open, stopping, breaker, no_recent_success, shared_failure, no_table, in that precedence",
        {timeout, 60, fun the_gate_reason_is_reported_from_the_same_reading/0}},
       {"plan v3 row 10 (qe-1): the gate hands the signal tick the hold's real held count, byte total and limits: a replay goes at exactly half the entry cap and half the byte budget minus one tail, never past it",
@@ -2428,6 +2430,32 @@ drain_signals() ->
     receive {sig, A, S, R} -> [{A, S, R} | drain_signals()] after 0 -> [] end.
 
 now_ms() -> erlang:monotonic_time(millisecond).
+
+%% qe2-1 (g3-qe): the mutant max(Own, Beat) -> Own survived the whole module. A node whose only
+%% recent success is the heartbeat flush (the buffer's stamp in the hold table, which cannot reach
+%% this process's state) must still replay, and so must one whose only success is its own. Three
+%% shapes of stale, because each term of the case is its own clause: own stale + beat fresh,
+%% own fresh + beat stale, own absent + beat fresh; and both stale gives a hold only.
+the_last_ok_is_the_later_of_the_two_stamps() ->
+    with_spy_sessions([agent(1)], fun() ->
+        Stale = fun() -> now_ms() - 31000 end,
+        %% a fresh table each time: the buffer's stamp only ever moves forward
+        Case = fun(Own, Beat) ->
+                   stop_upstream(),
+                   yuzu_gw_guardian_store:delete_table(),
+                   ok = yuzu_gw_guardian_store:ensure_table(fun() -> undefined end),
+                   start_upstream(),
+                   ok = yuzu_gw_guardian_store:mark_owed(agent(1), now_ms() - 5000),
+                   up_set(glast_ok_ms, Own),
+                   ok = yuzu_gw_guardian_store:note_upstream_ok(Beat),
+                   [S || {_, S, _} <- tick_signals()]
+               end,
+        ?assertEqual([replay], Case(Stale(), now_ms())),
+        ?assertEqual([replay], Case(now_ms(), Stale())),
+        ?assertEqual([replay], Case(undefined, now_ms())),
+        ?assertEqual([hold], Case(Stale(), Stale())),
+        ?assertEqual([hold], Case(undefined, Stale()))
+    end).
 
 the_replay_gate() ->
     with_spy_sessions([agent(1), agent(2)], fun() ->
