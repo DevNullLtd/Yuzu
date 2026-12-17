@@ -14,7 +14,9 @@
 
 ## How it works
 
-All four actions share one native, in-process enumerator (`enumerate_processes()`): `CreateToolhelp32Snapshot`/`Process32NextW` on Windows, an `/proc/<pid>/status` walk on Linux, and the agent-core `sysctl(KERN_PROC_ALL)` wrapper on macOS — no subprocess is ever spawned. `list` emits PID + name only. `query` filters that same list by a case-insensitive substring match on name and prefixes the rows with a `found|true`/`found|false` indicator; a missing `name` parameter is rejected before enumeration runs. `list_hashed` additionally resolves each process's true on-disk executable path (`QueryFullProcessImageNameW` / `readlink(/proc/<pid>/exe)` / `proc_pidpath` — never argv[0], which is spoofable) and SHA-256-hashes the image, bounded to 512 MiB and cached within one action (Windows and macOS by the judged path text, Linux by the opened image's identity) so processes sharing one binary hash it once. On Linux only (Windows and macOS have no pid-reuse guard), a row is kept only when the process start time read before its name and the one read after its image was hashed agree; otherwise the path is empty and a real digest reads `hash_unavailable:pid_reused` (the pid belongs to another process), `hash_unavailable:pid_unverified` (the start time could not be read before the name, so a recycled pid cannot be told from the same process) or `hash_unavailable:pid_exited` (its `/proc/<pid>/stat` is unreadable). A `hash_unavailable:too_large` reading is converted the same way (it describes an image that may be another process's); only an empty hash or a `hash_unavailable:timeout` or `skipped` marker keeps its own reading. A process that replaces its image in place (`exec`) keeps its start time and is not detected. `list_tree` is `list_hashed` plus the parent PID, for server-side tree reconstruction. The plugin deliberately does NOT build the tree itself — it emits flat parent-PID edges and leaves reconstruction to the caller — and does not resolve or hash anything for `list`/`query`, keeping the cheap paths cheap.
+`list`, `list_hashed`, `list_tree` and `query` share one native, in-process enumerator (`enumerate_processes()`): `CreateToolhelp32Snapshot`/`Process32NextW` on Windows, an `/proc/<pid>/status` walk on Linux, and the agent-core `sysctl(KERN_PROC_ALL)` wrapper on macOS — no subprocess is ever spawned. `list` emits PID + name only. `query` filters that same list by a case-insensitive substring match on name and prefixes the rows with a `found|true`/`found|false` indicator; a missing `name` parameter is rejected before enumeration runs. `list_hashed` additionally resolves each process's true on-disk executable path (`QueryFullProcessImageNameW` / `readlink(/proc/<pid>/exe)` / `proc_pidpath` — never argv[0], which is spoofable) and SHA-256-hashes the image, bounded to 512 MiB and cached within one action (Windows and macOS by the judged path text, Linux by the opened image's identity) so processes sharing one binary hash it once. On Linux only (Windows and macOS have no pid-reuse guard), a row is kept only when the process start time read before its name and the one read after its image was hashed agree; otherwise the path is empty and a real digest reads `hash_unavailable:pid_reused` (the pid belongs to another process), `hash_unavailable:pid_unverified` (the start time could not be read before the name, so a recycled pid cannot be told from the same process) or `hash_unavailable:pid_exited` (its `/proc/<pid>/stat` is unreadable). A `hash_unavailable:too_large` reading is converted the same way (it describes an image that may be another process's); only an empty hash or a `hash_unavailable:timeout` or `skipped` marker keeps its own reading. A process that replaces its image in place (`exec`) keeps its start time and is not detected. `list_tree` is `list_hashed` plus the parent PID, for server-side tree reconstruction. The plugin deliberately does NOT build the tree itself — it emits flat parent-PID edges and leaves reconstruction to the caller — and does not resolve or hash anything for `list`/`query`, keeping the cheap paths cheap.
+
+`detail` does not use that enumerator. It makes two calls into agent-core, each on a bounded worker with a deadline (ADR-3008): `read_process_details` returns every process with its owner id, times, memory, I/O and state, and `read_account_names` returns the account names behind the owner ids of the rows that can still pass the filters. The plugin then judges the filters, joins each name to its row by owner id and writes one `process` row per match and one closing `summary` row (see *The `detail` answer*). It resolves no image path, hashes nothing and reads no command line.
 
 ```mermaid
 flowchart LR
@@ -23,7 +25,8 @@ flowchart LR
   EX --> WIN[Windows leg<br/>CreateToolhelp32Snapshot<br/>+ QueryFullProcessImageNameW]
   EX --> MAC[macOS leg<br/>sysctl KERN_PROC_ALL<br/>+ proc_pidpath]
   EX --> LIN[Linux leg<br/>/proc enumeration<br/>+ readlink /proc/pid/exe]
-  WIN & MAC & LIN --> ROWS[rows, typed status only for the Linux /proc gap] --> RS[(ResponseStore)] --> API[REST /api/responses · /api/v1/dex/devices/id/live]
+  EX --> DET[detail, every OS<br/>agent-core bounded listing<br/>+ bounded name lookup]
+  WIN & MAC & LIN & DET --> ROWS[rows, typed status where an answer is partial] --> RS[(ResponseStore)] --> API[REST /api/responses · /api/v1/dex/devices/id/live]
 ```
 
 **Image hashing does not re-open path text.** On Linux `list_hashed`/`list_tree` hash through an open of `/proc/<pid>/exe` itself (the kernel's own reference to the running image, so a `(deleted)` image is hashed from its inode and the readlink text is never opened), with `O_NONBLOCK`, an `fstat` regular-file check, the 512 MiB cap, on a bounded helper (30 s per image, 120 s for all images; a stalled filesystem cannot hold a command-pool worker, though the helper itself can stay blocked; a hash that timed out reads `hash_unavailable:timeout`, and after two helpers are left behind in one dispatch (or the 120 s are used) each further row reads `hash_unavailable:skipped` (including a row whose image was already hashed earlier in the same action: no row is answered from a cache once the cap is reached), never an empty hash), cached for the action by the opened image's identity (device, inode, size, mtime, ctime); **Linux makes no network-mount judgement** (the `path` column shows the readlink text with the `(deleted)` marker stripped). On Windows and macOS an image path that is a UNC/device/non-fixed-drive path or on (or symlinked into) a listed network mount is not opened and reads as an empty `sha256` (the same bounded helper and markers apply), so a process a standard user launched from a share cannot make the agent authenticate to that share; the mount table is read once per action.
@@ -48,11 +51,19 @@ flowchart LR
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | agent service account (LocalSystem today, #1442 — `docs/agent-privilege-model.md:70`) | **None** for `list`/`query` (`docs/agent-privilege-model.md:82`). `list_hashed`/`list_tree` open each process with `PROCESS_QUERY_LIMITED_INFORMATION` (`processes_plugin.cpp:204`) — no explicit privilege-model row covers this pair; see Caveats. | 2026-09-07 on the-rig as `SYSTEM` | no typed status; the OS pseudo-processes (PID 0, 4, "Secure System", "Registry", "Memory Compression") return empty hash/path — 5 of 184 rows in the capture — because they cannot be opened by any account, not because of a permission refusal |
-| macOS | agent daemon, root by default (`docs/agent-privilege-model.md:14`) — this capture ran unprivileged at euid 501 | **None** for `list`/`query` (`docs/agent-privilege-model.md:82`); `list_hashed`/`list_tree`'s `proc_pidpath` resolved every one of 817 processes in the unprivileged capture, including root-owned system daemons | 2026-09-07 on macOS 26.6.2, Apple silicon, unprivileged (euid 501, jsmith) | no typed status; PID 0 (`kernel_task`) is skipped by the enumerator itself (`processes_plugin.cpp:168`), never emitted as a row |
-| Linux | agent daemon, dedicated unprivileged `yuzu` account by design (`docs/agent-privilege-model.md:12`) — this capture ran as container root (euid 0) | **None** for `list`/`query` (`docs/agent-privilege-model.md:82`); `readlink(/proc/<pid>/exe)` needs same-UID or `CAP_SYS_PTRACE`/root to resolve another user's process (the packaged Linux unit grants `CAP_SYS_PTRACE`, ADR-3009) — untested at the production unprivileged account | 2026-09-06, Debian 13 container, euid 0 | no typed status; both processes in the (2-process container) capture resolved cleanly under root — an unprivileged production capture has not been taken |
+| Windows | agent service account (LocalSystem today, #1442 — `docs/agent-privilege-model.md`) | **None** for `list`/`query` (`docs/agent-privilege-model.md`). `list_hashed`/`list_tree` open each process with `PROCESS_QUERY_LIMITED_INFORMATION` (`resolve_exe_path` in `processes_plugin.cpp`) — no explicit privilege-model row covers this pair; see Caveats. | 2026-09-07 on the-rig as `SYSTEM` | no typed status; the OS pseudo-processes (PID 0, 4, "Secure System", "Registry", "Memory Compression") return empty hash/path — 5 of 184 rows in the capture — because they cannot be opened by any account, not because of a permission refusal |
+| macOS | agent daemon, root by default (`docs/agent-privilege-model.md`) — this capture ran unprivileged at euid 501 | **None** for `list`/`query` (`docs/agent-privilege-model.md`); `list_hashed`/`list_tree`'s `proc_pidpath` resolved every one of 817 processes in the unprivileged capture, including root-owned system daemons | 2026-09-07 on macOS 26.6.2, Apple silicon, unprivileged (euid 501, jsmith) | no typed status; PID 0 (`kernel_task`) is skipped by the enumerator itself (`enumerate_processes` in `processes_plugin.cpp`), so those four actions never emit it |
+| Linux | agent daemon, dedicated unprivileged `yuzu` account by design (`docs/agent-privilege-model.md`) — this capture ran as container root (euid 0) | **None** for `list`/`query` (`docs/agent-privilege-model.md`); `readlink(/proc/<pid>/exe)` needs same-UID or `CAP_SYS_PTRACE`/root to resolve another user's process (the packaged Linux unit grants `CAP_SYS_PTRACE`, ADR-3009) — untested at the production unprivileged account | 2026-09-06, Debian 13 container, euid 0 | no typed status; both processes in the (2-process container) capture resolved cleanly under root — an unprivileged production capture has not been taken |
 
-No external binaries, no subprocesses, no network access — every leg is an in-process OS call.
+`detail` needs no grant to run. What the agent's account changes is how much of the answer is filled:
+
+- **Linux.** `handles`, `io_read_bytes` and `io_write_bytes` of another account's process need `CAP_SYS_PTRACE` (the packaged unit grants it, ADR-3009). An agent without it gets `permission_denied` in those cells, so its unfiltered answer is `CONSTRAINED`/`PARTIAL` on any host that runs processes of more than one account. Under `hidepid=2` or above, without that capability, other accounts' processes are not listed at all and nothing is refused: the answer is shorter and cannot say so.
+- **macOS.** An agent that is not root is refused fields of other accounts' processes (`permission_denied`), so its unfiltered answer is `CONSTRAINED`/`PARTIAL`. The shipped daemon runs as root.
+- **Windows.** The reads ask for limited rights only and enable no privilege. A process that refuses them has `permission_denied` in its handle-backed cells, and the answer is `CONSTRAINED`/`PARTIAL`.
+
+In short: an unprivileged agent's unfiltered `detail` answer is `CONSTRAINED` on most hosts. That is the answer working as intended; the summary row says which causes apply and how many rows they touch.
+
+Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSidW`), which on a directory-joined host can ask the directory service. Otherwise: no external binaries, no subprocesses, no network access — every leg is an in-process OS call.
 
 ## Data contract
 
@@ -64,7 +75,22 @@ No external binaries, no subprocesses, no network access — every leg is an in-
 | `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. |
 <!-- END GENERATED -->
 
-`list_hashed` and `list_tree` have no definition YAML (no MCP/REST-discoverable parameter shape); they are dispatched with an empty parameter object by the two server callers that use them (see *Where the data goes*).
+`list_hashed` and `list_tree` have no definition YAML (no MCP/REST-discoverable parameter shape); the two server callers that use them dispatch them with an empty parameter object (see *Where the data goes*).
+
+**Filters.** Every filter is optional, an empty value is unset, and several filters must all hold.
+
+| Parameter | Taken by | A process matches when |
+|---|---|---|
+| `pid` | `list`, `list_hashed`, `list_tree`, `detail` | its pid equals the value |
+| `name` | `list`, `list_hashed`, `list_tree`, `detail` (and `query`, where it is required) | its name contains the value, ignoring ASCII case |
+| `path` | `list_hashed`, `list_tree` | its resolved image path contains the value, ignoring ASCII case |
+| `sha256` | `list_hashed`, `list_tree` | its image digest equals the 64 hex digits, in either case |
+| `user` | `detail` | Linux and macOS: its effective uid or its account name equals the value exactly. Windows: its owner SID equals the value, or its `DOMAIN\name` or the part after the backslash does, ignoring ASCII case |
+| `min_age` | `detail` | it started at least this many whole seconds ago |
+
+- A filter the action does not take is answered with the one row `error|filter_not_supported|<key>`, and a value that does not parse (`pid`, `min_age`, `sha256`) with `error|filter_invalid|<key>`. Nothing is enumerated and the action returns 1.
+- A process a set filter cannot be checked against (its path or digest was not read, its start time or its owner was not read) is left out, never counted as a match or as a miss. `list_hashed` and `list_tree` then set `processes:filter_unevaluated`; `detail` counts it in the summary row's `filter_unevaluated`.
+- `list_hashed` and `list_tree` judge `pid` and `name` before they resolve an image path, and `path` before they hash, so those filters also cut the hashing work.
 
 ### Outputs
 
@@ -89,19 +115,80 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 
 **Empty-field convention.** `sha256`/`path` on `list_hashed`/`list_tree` are an empty string, never `-`, when the path can't be resolved (kernel/pseudo-process, access denied) or the hash is refused (Windows and macOS: `sha256_file()`; Linux: the descriptor hash of `/proc/<pid>/exe`) — including, on Windows and macOS, an image over the 512 MiB cap, which is refused outright (empty hash) rather than hashed as a truncated prefix (on Linux it reads `hash_unavailable:too_large`). On Linux an unprivileged agent also gets an empty hash for another user's process (the `/proc/<pid>/exe` open is denied). A hash that timed out or was not started reads `hash_unavailable:timeout` or `hash_unavailable:skipped` instead of an empty string, on Linux, macOS and Windows alike (every leg hashes on a bounded helper); a refused or unreadable image on Windows and macOS stays an empty hash, as does an oversize one there. A `query` row set can legitimately be empty (`found|false`, no `proc|` lines) — that is a real "no match", not a read failure, since the plugin sets no typed result status to distinguish the two.
 
+### The `detail` answer
+
+Every row has the same 35 fields (the columns of `crossplatform.process.detail` above). A `process` row leaves the summary columns empty; the answer's last row is its one `summary` row, which leaves the process columns empty.
+
+**What each OS fills.** A column not named here is filled on all three.
+
+| Column | Linux | macOS | Windows |
+|---|---|---|---|
+| `owner_id` | effective uid | effective uid | SID of the process token's user |
+| `owner_name` | from `getpwuid_r` | from `getpwuid_r` | from `LookupAccountSidW`, as `DOMAIN\name` |
+| `real_uid` | yes | yes | `unsupported` |
+| `state` | scheduler state | scheduler state | `running`, `sleeping` or `stopped`, from the process's threads |
+| `cpu_time_100ns` | yes | yes; `unsupported` in an agent running translated | yes |
+| `resident_bytes` | yes; `unsupported` while the first thread has exited and others run | yes | working set |
+| `private_bytes` | `RssAnon`; as above | physical footprint | private commit |
+| `handles` | open descriptors; as above | open descriptors | open handles |
+| `io_read_bytes`, `io_write_bytes` | block I/O from `/proc/<pid>/io`; `unsupported` on a kernel without task I/O accounting | disk I/O | every read or write transfer |
+| `session_id` | POSIX session | POSIX session; none for pid 0 | logon session number |
+| `controlling_tty` | yes | yes | `unsupported` |
+| `integrity_rid`, `elevated` | `unsupported` | `unsupported` | yes |
+| `arch` | `unsupported` | yes | yes |
+
+`name` is the kernel's process name (Linux: at most 15 bytes) or, on Windows, the image file name. It is not the executable path that `list` prints as `name` on macOS.
+
+**Cells without a value.** A numeric or closed column that was not read holds one cause token, never `0` and never an empty cell:
+
+| Token | Meaning |
+|---|---|
+| `unsupported` | this OS or this build has no source for the field |
+| `permission_denied` | the OS refused the agent's account |
+| `resource_exhausted` | the agent or the host had no descriptor or memory left for the read |
+| `exited` | the process exited while its row was being read |
+| `oversized` | the source was over its size bound |
+| `budget_exhausted` | the read's own budget ran out before the field |
+| `unreadable` | the read failed for any other reason |
+
+`name` and `owner_name` are free text and hold no token. `owner_name_status` says why a name is or is not there: `ok`, `not_found` (no account has the id), `lookup_failed`, `oversized`, `invalid_id`, `not_attempted` (no owner id, past the id limit or past the time budget), or the name read's own cause when it did not complete (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`).
+
+**The summary row.** `list_verdict` is `complete`, `partial` or `not_listed`, and `list_causes` is the comma-joined reasons:
+
+| Cause | Meaning |
+|---|---|
+| `row_cap` | the listing stopped at its row cap; the rows are the first of them |
+| `cut_time_budget` | the listing stopped at its time budget; the rows are those read before that |
+| `byte_budget` | the process rows stopped at the answer's byte cap (`rows_written` is below `rows_matched`) |
+| `filter_unevaluated` | a set filter could not be checked against some processes; they have no row |
+| `permission_denied` | the OS refused at least one field of a matched process |
+| `unidentified` | at least one matched row is a pid and a cause: its identity could not be read |
+| `owner_names_capped`, `owner_names_cut_time_budget`, `owner_names_unread` | at least one owner name was not looked up (id limit), not reached (time budget) or failed to resolve |
+| `owner_names:<cause>` | the whole name read did not complete |
+| `os_error_<code>`, `empty`, `malformed`, `over_ceiling`, `exception`, `deadline_exceeded`, `call_in_progress`, `abandoned_call_pending` | with `not_listed`: no process was listed, for this reason. The answer is the summary row alone |
+
+An owner id that no account has (`not_found`) is a complete answer, not a cause.
+
+**Limits.** The listing holds at most 16,384 processes and has 10 seconds; the name lookup covers at most 1,024 distinct owner ids and has 5 seconds. Each read stops taking new work after three quarters of its deadline. An answer is at most 8 MiB; process rows stop at the first one that does not fit and the summary row is always written.
+
 ### Result status
 
-On Linux, `list_hashed` and `list_tree` declare a typed status when the agent could not read another user's `/proc` entries (WP13 UP14). Otherwise the agent records `UNDECLARED` (every other leg and OS; a clean read).
+The plugin declares a typed status in three cases: on Linux, `list_hashed` and `list_tree` when the agent could not read another user's `/proc` entries (WP13 UP14); on every OS, `list_hashed` and `list_tree` when a `path` or `sha256` filter could not be checked against a process; and on every OS, `detail` when its answer is not whole. Otherwise the agent records `UNDECLARED`.
 
 | Status | Completeness | Provenance | When |
 |---|---|---|---|
-| `UNDECLARED` (default) | UNKNOWN | (empty) | Every Windows and macOS run, and a Linux run where every process was readable. |
+| `UNDECLARED` (default) | UNKNOWN | (empty) | `list` and `query`; `list_hashed` and `list_tree` with neither case below; a `detail` answer whose summary row says `complete`. |
 | `CONSTRAINED` | PARTIAL | `processes:exe_unreadable` | `list_hashed` and `list_tree` readlink of `/proc/<pid>/exe` was refused (EACCES/EPERM) for at least one process, so its `path` and `sha256` are empty. Rows are still emitted (a kernel thread also renders with an empty path), so the status, not the rows, says the list is incomplete. The packaged Linux unit grants `CAP_SYS_PTRACE` (ADR-3009); this is the expected answer of an agent without it (a dev launch, a container, a unit with it opted out; the dev installer grants none). **Linux only:** a refused read on macOS or Windows can still blank a row while the status stays `OK`, and other `/proc` readers are not tallied; treat `OK` there as not proof of completeness (tracked in #8165). |
+| `CONSTRAINED` | PARTIAL | `processes:filter_unevaluated` | `list_hashed` or `list_tree` with a `path` or `sha256` filter left out at least one process whose path or digest was not read. |
+| `CONSTRAINED` | PARTIAL | `processes:exe_unreadable,filter_unevaluated` | Both rows above in one run (Linux). |
+| `CONSTRAINED` | PARTIAL | `processes:detail:<list_causes>` | A `detail` answer whose summary row says `partial` or `not_listed`; the suffix is that row's `list_causes`. |
 
 ### Where the data goes
 
 - **Instruction result (`list`/`query`).** Dispatched via `execute_instruction`/`/api/instructions/{id}/execute`, rows land in the ResponseStore (90-day default retention, `server/core/src/response_store.hpp:152`), queryable at `/api/responses/{id}`.
 - **Device "Get live info" (`list_hashed`/`list_tree`).** `POST /api/v1/dex/devices/{id}/live?kind=processes` dispatches `list_hashed` synchronously (the `processes` row of the kind table in `server/core/src/live_model.cpp`, resolved by `resolve_rest_kind`); `kind=process_tree` (and the MCP tool `get_device_live` with that kind) dispatches `list_tree` the same way and, on Windows and macOS only, a second command `network_diag/connections` joined by pid (on Linux the connections carry a socket inode, so the second command is not sent and the answer says `connections_omitted`); the dashboard's Processes card dispatches `list_tree` plus `network_diag/connections` on every OS (the `process_tree` row, resolved by `resolve_dashboard_kind`, dispatched by the live run route in `server/core/src/device_routes.cpp`). All are usage-class behavioral-PII reads, audited under their own verbs (`device.live.processes`, `device.live.process_tree`). The order depends on the surface. The REST route (`kind=processes` or `kind=process_tree`) and the MCP tool `get_device_live` write the `requested` row *before* dispatch and fail closed: REST answers a 503 `Sec-Audit-Failed` and MCP a retryable error, and the command is not sent if the audit row can't persist. The dashboard's Processes card audits *after* dispatch: it sets `Sec-Audit-Failed` on a failed audit write but still renders the result.
+- **Instruction result (`detail`).** The same ResponseStore path as `list`. The server splits a `processes` row into its first field and the rest, so the results table and its facet filters hold a detail row as its row kind plus one cell with the other 34 fields. Result-set column matchers split on every `|`, because `row_kind` is declared `discriminator: true`, and read every declared column; the summary row is a data row to them, with empty process columns.
+- **Data classification of `detail`.** `owner_id` (a uid or a SID), `real_uid`, `owner_name` and `elevated` are personal data: they say which person or account runs what on the device. They are ordinary rows of an `Inventory` action and are not in the Forensics read tier. `detail` is on by default on every OS; the plugin-config kill switch scoped to `processes.detail` turns this one action off.
 - **Not consumed by** daily-sync inventory, Echo, or metrics. Nothing runs on a schedule.
 - **Sensitivity.** `name` rows name installed applications on the host (process/executable names — an installed-software inventory by another route, e.g. `Code Helper (Plugin)`, `svchost.exe`); `list_hashed`/`list_tree`'s `path` frequently embeds the owning account's home directory on macOS/Linux (e.g. `/Users/jsmith/.vscode/extensions/...` in the macOS sample), identifying a specific person, while `sha256` alone identifies neither a device nor a person.
 - **Siblings:** `procfetch` (the scheduled fleet-wide hash collector, SHA-1, distinct from this plugin's on-demand SHA-256).
@@ -262,11 +349,12 @@ proc|1|sh
 
 ## Caveats and known gaps
 
-1. **Typed result status only for one Linux gap.** On Linux, `list_hashed` and `list_tree` set `CONSTRAINED`/`PARTIAL` (`processes:exe_unreadable`) when another user's `/proc/<pid>/exe` is unreadable; for an agent without `CAP_SYS_PTRACE` that is the steady state. Every other action and OS reports `UNDECLARED / UNKNOWN /` in every capture (Windows and macOS `list_hashed`/`list_tree` included), so an enumeration failure (a failed `CreateToolhelp32Snapshot` or `opendir("/proc")`) and "this host genuinely has zero processes" are indistinguishable on the wire, and on Windows and macOS a refused image-path read blanks a row's `path`/`sha256` without any status. Likewise `hidepid` hides processes rather than marking them: A pid whose `/proc/<pid>/status` cannot be opened (for example another user's process under `hidepid=1` or `2`) is omitted from the rows of every action. `hash_unavailable:pid_unverified` and `pid_exited` cover only a pid whose `/proc/<pid>/stat` could not be read while its `status` opened.
+1. **`list`, `query`, `list_hashed` and `list_tree` do not say when the listing itself failed.** On Linux, `list_hashed` and `list_tree` set `CONSTRAINED`/`PARTIAL` (`processes:exe_unreadable`) when another user's `/proc/<pid>/exe` is unreadable; for an agent without `CAP_SYS_PTRACE` that is the steady state. Beyond that and `processes:filter_unevaluated` these four report `UNDECLARED / UNKNOWN /` (Windows and macOS `list_hashed`/`list_tree` included; `detail` is the action that reports a failed listing), so an enumeration failure (a failed `CreateToolhelp32Snapshot` or `opendir("/proc")`) and "this host genuinely has zero processes" are indistinguishable on the wire, and on Windows and macOS a refused image-path read blanks a row's `path`/`sha256` without any status. Likewise `hidepid` hides processes rather than marking them: A pid whose `/proc/<pid>/status` cannot be opened (for example another user's process under `hidepid=1` or `2`) is omitted from the rows of every action. `hash_unavailable:pid_unverified` and `pid_exited` cover only a pid whose `/proc/<pid>/stat` could not be read while its `status` opened.
 2. **`list_hashed`/`list_tree` have no privilege-model row.** `docs/agent-privilege-model.md:83` covers `processes.fetch`/`echo.process_tree` (needing `cap_sys_ptrace` on Linux to inspect non-child processes) — that is a different action id, not present in this plugin's descriptor, so it must not be read as documenting `list_hashed`/`list_tree`. Both were captured only as root/SYSTEM/unprivileged-but-same-user, so a capture as the production unprivileged account has not been taken, with `CAP_SYS_PTRACE` (the packaged unit, ADR-3009) or without it (where `readlink(/proc/<pid>/exe)` on another user's process would be denied); add the row when it is.
 3. **512 MiB hash cap refuses, not truncates.** An image over the cap is never hashed as a truncated prefix. On Linux (`hash_fd_regular` on `/proc/<pid>/exe`, which also enforces a 30 s per-image deadline) it reads `hash_unavailable:too_large`. On Windows and macOS (`sha256_file()`) it is still an empty hash — an empty `sha256` on a real, resolved `path` there can mean "oversized," "refused" (a network, device or non-fixed-drive path) or "unreadable," and the row cannot say which. A helper that timed out or was not started is named (`hash_unavailable:timeout`, `hash_unavailable:skipped`) on every OS.
 4. **Row fields are neutralised, and only a trailing backslash is folded.** Every action (`list`, `query`, `list_hashed`, `list_tree`) builds its rows in `processes_rows.hpp`: `|`, CR and LF in a name or path become a space and a trailing backslash becomes `/` (it would otherwise glue onto the next `|`). Interior backslashes are kept, so a Windows path stays readable (the same backslash rule as `procfetch`, `wmi`, `installed_apps`, `network_config` and `filesystem`; unlike them, `processes` folds a `|` to a space because its consumers split rows on a raw `|`).
-5. **macOS name field is dual-shaped.** `list`/`list_hashed`/`list_tree` report the full resolved executable path as `name` when one was found, else the 16-byte-truncated `p_comm` (`processes_plugin.cpp:173-174`) — a consumer joining on `name` across OSes gets a path on macOS and a bare filename on Windows/Linux.
+5. **macOS name field is dual-shaped.** `list`/`list_hashed`/`list_tree` report the full resolved executable path as `name` when one was found, else the 16-byte-truncated `p_comm` (`enumerate_processes` in `processes_plugin.cpp`) — a consumer joining on `name` across OSes gets a path on macOS and a bare filename on Windows/Linux. `detail` reports the kernel's process name on every row, so its `name` filter and `list`'s can select different processes on macOS.
+6. **A `detail` listing under `hidepid` can be short without saying so.** With `/proc` mounted `hidepid=2` or above and an agent without `CAP_SYS_PTRACE`, the kernel does not list other accounts' processes and refuses nothing, so `list_verdict` can read `complete` over the agent's own processes only. Look for `hidepid=` on the `/proc` line of `/proc/self/mountinfo`.
 
 ## Source and tests
 
