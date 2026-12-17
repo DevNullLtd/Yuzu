@@ -85,7 +85,7 @@ guardian_forward_test_() ->
        {timeout, 60, fun mass_invalid_argument_is_a_server_fault/0}},
       {"R4 hardening (a): a few agents with bad reports among many active ones never trip the brake: 3 hostile agents among 20 delivering ones are each lost{rejected}, the gate stays open",
        {timeout, 60, fun a_few_bad_agents_among_many_do_not_trip_the_brake/0}},
-      {"R4 hardening (b): a delivery by an agent that was not rejecting does not release the brake; the rejecting agents recovering across the fraction does, and they do not trip it again by answering INVALID_ARGUMENT once more",
+      {"R4 symmetric window (b): an unrelated delivery does not turn the brake OFF, the rejecting agents delivering does, and the server rejecting them again turns it ON again",
        {timeout, 60, fun a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it/0}},
       {"R4 hardening (c): an agent's reports are returned as server_rejecting at most three times while the brake holds, then lost{rejected}",
        {timeout, 60, fun a_report_is_returned_at_most_three_times/0}},
@@ -960,7 +960,7 @@ mass_invalid_argument_is_a_server_fault() ->
             behave(fun(_, _, _) -> acked() end),
             fwd(agent(5), 6),
             await(fun() -> c(forward_delivered) =:= 1 end),
-            ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+            ?assertEqual(true, yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval))),
             %% the rejecting agents are delivered (three of the four): the server accepts again
             [fwd(agent(I), 60 + I) || I <- [1, 2, 3]],
             await(fun() -> c(forward_delivered) =:= 4 end),
@@ -996,42 +996,39 @@ a_few_bad_agents_among_many_do_not_trip_the_brake() ->
         await(fun() -> c(forward_lost, rejected) =:= 6 end),
         ?assertEqual(0, c(forward_returned, server_rejecting)),
         ?assertEqual([none, none, none], [owed(A) || A <- Bad]),
-        ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        ?assertEqual(false, yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval))),
         assert_balanced()
     end).
 
-%% R4 hardening (b): the brake trips (no agent delivered: all three are the whole active set); a
-%% delivery by an agent that was not rejecting releases nothing; the three rejecting agents delivering
-%% (the minimum, and all of them) release it; they are then spent, so answering INVALID_ARGUMENT again
-%% is lost{rejected}, and three new agents trip it once more.
+%% R4 hardening (b), the symmetric window: three agents rejected with nothing else answering turn it
+%% ON; one agent delivering does not turn it OFF (3 of 4 are still rejecting); the three recovering
+%% does (the latest answer wins); and the same three rejected again turn it ON once more, because the
+%% server is rejecting again, nothing remembered.
 a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it() ->
     Agents = [agent(I) || I <- lists:seq(1, 8)],
     with_spy_sessions(Agents, fun() ->
+        On = fun() -> yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval)) end,
         Invalid = fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end,
         behave(Invalid),
         [fwd(agent(I), I) || I <- [1, 2, 3]],
         await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
-        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
-        %% an unrelated agent delivers: nothing is released
+        ?assertEqual(true, On()),
+        %% an unrelated agent delivers: 3 of the 4 answered are still rejecting
         behave(fun(_, _, _) -> acked() end),
         fwd(agent(8), 8),
         await(fun() -> c(forward_delivered) =:= 1 end),
-        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
-        %% the rejecting agents recover
+        ?assertEqual(true, On()),
+        %% the rejecting agents recover: their latest answer is a delivery
         [fwd(agent(I), 30 + I) || I <- [1, 2, 3]],
         await(fun() -> c(forward_delivered) =:= 4 end),
-        ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
-        %% the same three, again: spent, not new agents
+        ?assertEqual(false, On()),
+        %% the server rejects them again: ON again at the third, the first two are lost
         behave(Invalid),
         Lost0 = c(forward_lost, rejected),
         [fwd(agent(I), 10 + I) || I <- [1, 2, 3]],
-        await(fun() -> c(forward_lost, rejected) =:= Lost0 + 3 end),
-        ?assertEqual(1, c(forward_returned, server_rejecting)),
-        ?assertEqual(false, yuzu_gw_guardian_brake:latched(up_get(ginval))),
-        %% three others trip it again (3 of the 7 agents answered, over the quarter)
-        [fwd(agent(I), 20 + I) || I <- [4, 5, 6]],
         await(fun() -> c(forward_returned, server_rejecting) =:= 2 end),
-        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval)))
+        ?assertEqual(Lost0 + 2, c(forward_lost, rejected)),
+        ?assertEqual(true, On())
     end).
 
 %% R4 hardening (c): while the brake holds, one agent's reports come back as server_rejecting three
@@ -1051,7 +1048,7 @@ a_report_is_returned_at_most_three_times() ->
         fwd(agent(4), 44),
         await(fun() -> c(forward_lost, rejected) =:= Lost0 + 1 end),
         ?assertEqual(4, c(forward_returned, server_rejecting)),
-        ?assertEqual(true, yuzu_gw_guardian_brake:latched(up_get(ginval))),
+        ?assertEqual(true, yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval))),
         %% and the brake holds for the others: agent 2's report is still returned
         fwd(agent(2), 50),
         await(fun() -> c(forward_returned, server_rejecting) =:= 5 end)
@@ -2644,7 +2641,7 @@ the_gate_reason_is_reported_from_the_same_reading() ->
         telemetry:detach(Id)
     end.
 
-%% A brake that has tripped (three agents, nothing delivering).
+%% A brake that is ON (three agents answered INVALID_ARGUMENT, nothing else answered).
 latched_mem() ->
     lists:foldl(fun(A, M) -> element(2, yuzu_gw_guardian_brake:answer_invalid(A, now_ms(), M)) end,
                 yuzu_gw_guardian_brake:new(), [agent(91), agent(92), agent(93)]).

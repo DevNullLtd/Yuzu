@@ -21,11 +21,11 @@
 %%% | reply_words                 | held, done, busy | the agent's three answers              |
 %%% | signal_actions              | hold, replay | the two fixed commands the gateway sends   |
 %%% | no_copy_failure_prefixes    | two texts | the ONLY FAILURE outputs that say "I keep no copy" (see below) |
-%%% | invalid_burst_agents         | 3       | distinct agents answered INVALID_ARGUMENT in the window: a server fault |
-%%% | invalid_burst_ms             | 60000   | that window (two generations of it, see the brake)    |
-%%% | invalid_burst_fraction       | {1, 4}  | and a quarter of the agents answered in it            |
-%%% | invalid_returns_per_agent    | 3       | returns of one agent's reports while the brake holds  |
-%%% | invalid_tracked_max          | 10000   | agents whose returns are counted                      |
+%%% | invalid_burst_agents         | 3       | agents whose latest answer is INVALID_ARGUMENT: a server fault, at least |
+%%% | invalid_burst_ms             | 60000   | the window the latest answers are taken over          |
+%%% | invalid_burst_fraction       | {1, 4}  | and at least a quarter of the agents answered in it   |
+%%% | invalid_returns_per_agent    | 3       | returns in a row of one agent's reports while ON      |
+%%% | invalid_tracked_max          | 10000   | agents the brake holds an answer of                   |
 %%%
 %%% A FAILURE reply to a signal proves the agent keeps no copy only when its output starts with
 %%% one of `no_copy_failure_prefixes': the texts the agent writes when it does not know the
@@ -96,34 +96,34 @@ no_copy_failure_prefixes() ->
 
 %% @doc The brake on INVALID_ARGUMENT (the owner's ruling of 2026-12-17; the rule is
 %% yuzu_gw_guardian_brake). INVALID_ARGUMENT is the server saying one report can never be stored,
-%% and that report is lost{rejected}. A server that says it of this many DISTINCT agents AND of
-%% at least invalid_burst_fraction/0 of the agents whose forwards were answered in the window is
-%% wrong, not they. Three is the least that rules out two agents running one bad build. The
-%% fraction is what keeps a few identities with bad reports among many that deliver (hostile ones,
-%% say) from tripping it: 3 of 20 is 13 %, a server bug that rejects most agents is far over a
-%% quarter. The price: the reports answered before the trip (at most the minimum less one, plus
-%% every one of a few bad agents) are lost, as each was refused on its own.
+%% and that report is lost{rejected}. The brake is ON while, over the agents that answered within
+%% the window, at least this many have INVALID_ARGUMENT as their LATEST answer AND they are at least
+%% invalid_burst_fraction/0 of all that answered: then the server is wrong, not they. Three is the
+%% least that rules out two agents running one bad build. The fraction keeps a few identities with
+%% bad reports among many that deliver (hostile ones, say) from turning it ON: 3 of 20 is 13 %,
+%% a server bug that rejects most agents is far over a quarter. The price: the reports answered
+%% before it is ON (and every one of a few bad agents) are lost, as each was refused on its own.
 -spec invalid_burst_agents() -> pos_integer().
 invalid_burst_agents() -> 3.
 
 %% @doc The window of invalid_burst_agents/0 (monotonic ms): a minute is twice the replay gate's
-%% own 30 s probe cadence. The brake keeps two generations of it, so an answer counts for between
-%% one and two windows.
+%% own 30 s probe cadence. An answer older than the window is not counted; the brake keeps it in
+%% two generations of half a window, so one lives for between half a window and a window.
 -spec invalid_burst_ms() -> pos_integer().
 invalid_burst_ms() -> 60000.
 
-%% @doc The least share of the agents answered in the window that must have answered
-%% INVALID_ARGUMENT to trip the brake, as {Numerator, Denominator}: a quarter.
+%% @doc The least share of the agents answered in the window whose latest answer must be
+%% INVALID_ARGUMENT for the brake to be ON, as {Numerator, Denominator}: a quarter.
 -spec invalid_burst_fraction() -> {pos_integer(), pos_integer()}.
 invalid_burst_fraction() -> {1, 4}.
 
-%% @doc While the brake holds, one agent's reports come back as server_rejecting at most this many
-%% times; the next is lost{rejected}, so a report the server keeps rejecting cannot loop for ever
-%%.
+%% @doc While the brake is ON, one agent's reports come back as server_rejecting at most this many
+%% times in a row (a delivery or a quiet window resets it); the next is lost{rejected}, so a report
+%% the server keeps rejecting cannot loop for ever.
 -spec invalid_returns_per_agent() -> pos_integer().
 invalid_returns_per_agent() -> 3.
 
-%% @doc How many agents' returns the brake counts while it holds; a further agent's report is lost.
-%% It bounds the brake's memory against many identities: the agents past it are the ones lost.
+%% @doc How many agents the brake holds an answer of at most. Past it the oldest generation is
+%% dropped, so the brake's memory is bounded against many identities.
 -spec invalid_tracked_max() -> pos_integer().
 invalid_tracked_max() -> 10000.

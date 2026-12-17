@@ -4645,12 +4645,13 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
 
 %% A report the server rejected as invalid (plan v3 section 8 decision 4, with the owner's brake of
 %% 2026-12-17). A local encode error is the report's own: lost{rejected}, never part of the
-%% brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake holds (a server fault, by
-%% yuzu_gw_guardian_brake: a quarter of the agents answered in the window, three at least): then the
-%% report is returned and its agent owed (reason `server_rejecting', at most three times for one
-%% agent), so a server that rejects valid reports retires none of them, and the replay gate is a
-%% probe until the rejecting agents deliver again (a quarter of them, three at least). The reports lost before the trip were each refused
-%% on their own and are counted lost{rejected}: the verdict is not held back.
+%% brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake is ON (yuzu_gw_guardian_brake:
+%% among the agents that answered in the last minute, at least three and a quarter of them have
+%% INVALID_ARGUMENT as their latest answer): then the report is returned and its agent owed (reason
+%% `server_rejecting', at most three times in a row for one agent), so a server that rejects valid
+%% reports retires none of them, and the replay gate is a probe while it stays ON. The reports lost
+%% before it was ON were each refused on their own and are counted lost{rejected}: the verdict is
+%% not held back.
 guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}}, Now,
                   #state{ginval = Mem} = State) ->
     {Reason, Mem1} = yuzu_gw_guardian_brake:answer_invalid(AgentId, Now, Mem),
@@ -4660,8 +4661,7 @@ guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}},
             yuzu_gw_safe_call:warn_limited(guardian_invalid_argument_burst,
                 "The server answered INVALID_ARGUMENT to Guardian forwards of ~b or more agents "
                 "and of a large share of those answered within ~b s: read as a server fault; the reports "
-                "are returned and their agents owed, and replays are probed one at a time until the "
-                "rejected agents deliver again",
+                "are returned and their agents owed, and replays are probed one at a time while it lasts",
                 [yuzu_gw_guardian_constants:invalid_burst_agents(),
                  yuzu_gw_guardian_constants:invalid_burst_ms() div 1000]),
             guardian_lost(AgentId, Seq, server_rejecting, State1);
@@ -5029,7 +5029,8 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
 %%      others deliver around (strong) or the only failing agent (weak) is that agent's own fault
 %%      and does not shut the gate for the node (perf-1, UP-28);
 %%   5. the server is not rejecting reports as invalid for several agents (the brake,
-%%      guardian_rejecting/1), until the agents it rejected deliver again.
+%%      guardian_rejecting/2): ON while, among the agents that answered in the last minute, at
+%%      least three and a quarter of them were answered INVALID_ARGUMENT as their latest answer.
 %% When only condition 4 or 5 fails the gate is `probe': one replay in 30 s, so two failing agents on
 %% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
 %% strong) and a server that rejects every report is asked by one agent at a time. A rejecting
@@ -5049,7 +5050,7 @@ guardian_signal_gate(#state{mode = running} = State, Now) ->
                         #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
                         #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
                         Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
-                        case {guardian_rejecting(State), guardian_shared_failure(State)} of
+                        case {guardian_rejecting(State, Now), guardian_shared_failure(State)} of
                             {true, _}      -> {Open#{probe => true}, server_rejecting};
                             {false, true}  -> {Open#{probe => true}, shared_failure};
                             {false, false} -> {Open, open}
@@ -5068,11 +5069,11 @@ guardian_gate_breaker(#state{cb_state = half_open, gdeliv = [{Ms, _Agent} | _]},
 guardian_gate_breaker(_State, _Now) ->
     false.
 
-%% Whether the brake holds (yuzu_gw_guardian_brake): the server's INVALID_ARGUMENT answers are a
-%% fault of its own and no Guardian forward has been delivered since. The replay of one agent is
-%% the probe that shows whether it still rejects.
-guardian_rejecting(#state{ginval = Mem}) ->
-    yuzu_gw_guardian_brake:latched(Mem).
+%% Whether the brake is ON (yuzu_gw_guardian_brake): read from the answers of the last window at
+%% the tick, with no latch. The replay of one agent is the probe that shows whether the server
+%% still rejects.
+guardian_rejecting(#state{ginval = Mem}, Now) ->
+    yuzu_gw_guardian_brake:active(Now, Mem).
 
 %% Whether any failing head's failure is shared (classifies `none'): the replay of one agent
 %% would not show the others' failures to be their own.
