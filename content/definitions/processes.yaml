@@ -44,9 +44,11 @@ spec:
         description: >
           Only processes whose name contains this text, compared without
           regard to ASCII case, e.g. "svchost". Unset lists every process.
-          On Linux and macOS a name of 15 bytes or more may have been cut
-          by the kernel: a process whose name is the start of this text is
-          left out and makes the answer partial.
+          On Linux and macOS the kernel cuts a long name (on Linux to 15
+          bytes). A process whose name may have been cut, and ends with the
+          start of this text ("systemd-resolve" for "resolved"), is left out
+          and makes the answer partial. Text that lies wholly after the cut
+          is not matched.
         validation:
           maxLength: 256
 
@@ -215,9 +217,11 @@ spec:
         displayName: Process Name Filter
         description: >
           Only processes whose name contains this text, compared without
-          regard to ASCII case, e.g. "sshd". On Linux and macOS a name of 15
-          bytes or more may have been cut by the kernel: a process whose name
-          is the start of this text is left out and counted as unevaluated.
+          regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts
+          a long name (on Linux to 15 bytes). A process whose name may have
+          been cut, and ends with the start of this text ("systemd-resolve"
+          for "resolved"), is left out and counted as unevaluated. Text that
+          lies wholly after the cut is not matched.
         validation:
           maxLength: 256
       user:
