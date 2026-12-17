@@ -447,12 +447,13 @@ std::optional<yuzu::processes::Filters> filters_or_refuse(yuzu::CommandContext& 
     return *std::move(filters);
 }
 
-// ABI4 capability declarations (#2204). All four actions call the same
-// enumerate_processes() (and, for the hashed/tree variants, resolve_exe_path
-// + sha256_file) — Linux (/proc), Windows (CreateToolhelp32Snapshot +
-// QueryFullProcessImageNameW), and macOS (yuzu::agent::enumerate_processes,
-// sysctl KERN_PROC_ALL) are all native in-process enumerations. Rung 1
-// everywhere.
+// ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
+// `query` call the same enumerate_processes() (and, for the hashed/tree variants,
+// resolve_exe_path + sha256_file): Linux (/proc), Windows (CreateToolhelp32Snapshot
+// + QueryFullProcessImageNameW) and macOS (yuzu::agent::enumerate_processes, sysctl
+// KERN_PROC_ALL). `detail` reads through agent core's bounded
+// read_process_details and read_account_names. All are native in-process reads.
+// Rung 1 everywhere.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "list",
