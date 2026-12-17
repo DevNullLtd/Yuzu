@@ -428,11 +428,11 @@ public:
     [[nodiscard]] std::expected<std::vector<std::string>, std::string>
     live_agent_serials(const std::string& agent_id);
 
-    /// The certificates (PEM, newest first, at most 8) of the ACTIVE, unexpired agent leaves issued
-    /// to `agent_id` in the last `within` (DB clock). For an agent that repeats a Register whose
-    /// answer it never received. Same read-failure contract as `agent_leaf_state`.
+    /// The certificates (PEM, newest first, at most 8) of the ACTIVE, unexpired agent leaves of
+    /// `agent_id`. For an agent that repeats a Register whose answer it never received. Same
+    /// read-failure contract as `agent_leaf_state`.
     [[nodiscard]] std::expected<std::vector<std::string>, std::string>
-    recent_agent_leaf_pems(const std::string& agent_id, std::chrono::seconds within);
+    live_agent_leaf_pems(const std::string& agent_id);
 
     /// WP01 (D4 / UP-1): in ONE transaction under a per-agent advisory lock, revoke (reason
     /// `kRevokeReasonReenrolled`) every ACTIVE, unexpired agent leaf of `agent_id` that is OLDER

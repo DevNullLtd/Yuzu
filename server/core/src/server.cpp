@@ -3989,13 +3989,6 @@ public:
                           "(gap-matrix #10). Labelled purpose (agent|code-signing) and via "
                           "(direct|gateway_proxy|rest|mcp)",
                           "counter");
-        metrics_.describe("yuzu_server_ca_cert_resent_total",
-                          "Times an agent repeated an enrolment whose answer it never received and "
-                          "was sent the certificate already issued to it, by via "
-                          "(direct|gateway_proxy). No new certificate is issued.",
-                          "counter");
-        for (const char* via : {"direct", "gateway_proxy"})
-            (void)metrics_.counter("yuzu_server_ca_cert_resent_total", {{"via", via}});
         // #6527: CRL freshness, set at scrape time by the /metrics handler (health_routes.cpp)
         // from the latest ca_crl_versions row. Deliberately NOT pre-seeded: 0 would read as a
         // CRL that expired in 1970. The series is absent while no CRL exists or the CA store is
@@ -4066,8 +4059,8 @@ public:
         metrics_.describe("yuzu_register_reregistration_total",
                           "Re-registrations of an already-enrolled agent id, by ingest path "
                           "(direct | gateway_proxy), the proof-of-identity outcome "
-                          "(no_leaf_on_record | proven_by_leaf | proven_by_csr_key | via_token | no_proof | "
-                          "unattested_gateway | revoked_identity | lookup_failed) and the "
+                          "(no_leaf_on_record | proven_by_leaf | certificate_resent | via_token | "
+                          "no_proof | unattested_gateway | revoked_identity | lookup_failed) and the "
                           "--agent-reregistration-proof mode. In audit mode a no_proof, "
                           "unattested_gateway, revoked_identity or lookup_failed outcome was "
                           "ADMITTED; in enforce mode it was refused. A sustained non-zero audit "
@@ -4077,7 +4070,7 @@ public:
         // increment never fires a rule). Every (path, outcome, mode) the apply helper can emit.
         for (const char* path : {"direct", "gateway_proxy"})
             for (const char* outcome :
-                 {"no_leaf_on_record", "proven_by_leaf", "proven_by_csr_key", "via_token", "no_proof",
+                 {"no_leaf_on_record", "proven_by_leaf", "certificate_resent", "via_token", "no_proof",
                   "unattested_gateway", "revoked_identity", "lookup_failed"})
                 for (const char* mode : {"off", "audit", "enforce"})
                     (void)metrics_.counter("yuzu_register_reregistration_total",
@@ -10792,9 +10785,9 @@ public:
                                                          const std::string& agent_id) {
                         return attested_leaf_proves_identity(pem, agent_id);
                     };
-                    hooks->csr_key_proves = [this](const std::string& csr_pem,
-                                                   const std::string& agent_id) {
-                        return recent_leaf_for_csr(csr_pem, agent_id).has_value();
+                    hooks->recorded_leaf_for_csr = [this](const std::string& csr_pem,
+                                                          const std::string& agent_id) {
+                        return recorded_leaf_for_csr(csr_pem, agent_id);
                     };
                     hooks->supersede_older_leaves = [this](const std::string& agent_id,
                                                            const std::string& new_cert_pem) {
@@ -14525,17 +14518,6 @@ private:
                 }
             }
         }
-        // A Register repeated because its answer was lost: the agent still holds the key and not the
-        // certificate. Send the certificate already on record again. No second leaf, and not subject
-        // to the issuance limit below, which would answer such a retry without a certificate.
-        // Placed after the revocation guard: a withdrawn identity gets nothing.
-        if (auto recorded = recent_leaf_for_csr(csr_pem, agent_id)) {
-            metrics_.counter("yuzu_server_ca_cert_resent_total", {{"via", via}}).increment();
-            spdlog::info("PKI: sending agent {} its recorded certificate again (same key; the "
-                         "earlier answer did not reach it)",
-                         ::yuzu::log_id_token(agent_id));
-            return std::make_pair(std::move(*recorded), root->cert_pem + root->chain_pem);
-        }
         // Hermes MEDIUM-4: per-agent issuance rate-limit. A holder of a valid
         // enrollment credential could otherwise spam Register-with-CSR, each call
         // burning an ECDSA sign + a ca_store row. A legitimate agent issues once per
@@ -15064,22 +15046,27 @@ private:
             [](std::string_view segment) { return uri_encode_segment(segment); });
     }
 
-    /// The certificate of a live leaf issued to `agent_id` within `kLostAnswerWindow` whose private
-    /// key signed `csr_pem`; nullopt when there is none or the store could not answer (the caller
-    /// then treats the CSR as no proof, or issues a fresh leaf).
-    std::optional<std::string> recent_leaf_for_csr(const std::string& csr_pem,
-                                                   const std::string& agent_id) {
+    /// The recorded (certificate, issuing chain) of the live leaf of `agent_id` whose private key
+    /// signed `csr_pem`; nullopt when there is none or the store could not answer (the caller then
+    /// treats the CSR as no proof). Same chain as sign_agent_csr returns.
+    std::optional<std::pair<std::string, std::string>>
+    recorded_leaf_for_csr(const std::string& csr_pem, const std::string& agent_id) {
         if (!ca_store_ || csr_pem.empty() || csr_pem.size() > pki::kMaxCsrPemBytes)
             return std::nullopt;
-        auto leaves = ca_store_->recent_agent_leaf_pems(agent_id, kLostAnswerWindow);
+        auto leaves = ca_store_->live_agent_leaf_pems(agent_id);
         if (!leaves) {
-            spdlog::warn("PKI: recent certificates of agent {} not readable: {}",
+            spdlog::warn("PKI: the certificates of agent {} could not be read: {}",
                          ::yuzu::log_id_token(agent_id), ::yuzu::log_key_token(leaves.error()));
             return std::nullopt;
         }
-        for (auto& pem : *leaves)
-            if (pki::csr_proves_cert_key(csr_pem, pem))
-                return std::move(pem);
+        for (auto& pem : *leaves) {
+            if (!pki::csr_proves_cert_key(csr_pem, pem))
+                continue;
+            const auto root = ca_store_->get_root();
+            if (!root || !*root)
+                return std::nullopt;
+            return std::make_pair(std::move(pem), (*root)->cert_pem + (*root)->chain_pem);
+        }
         return std::nullopt;
     }
 

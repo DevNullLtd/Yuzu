@@ -4994,7 +4994,7 @@ struct HookProbe {
     bool witnessed_proves = false; // what attested_leaf_proves answers
     bool witness_throws = false;
     bool supersede_fails = false;
-    bool csr_proves = false; // what csr_key_proves answers
+    bool csr_matches = false; // does recorded_leaf_for_csr find the leaf
     bool csr_throws = false;
     int csr_calls = 0;
     int lookups = 0;
@@ -5018,11 +5018,14 @@ std::shared_ptr<AgentIdentityHooks> make_hooks(HookProbe& p) {
             throw std::runtime_error("boom");
         return p.witnessed_proves;
     };
-    hooks->csr_key_proves = [&p](const std::string&, const std::string&) {
+    hooks->recorded_leaf_for_csr = [&p](const std::string&, const std::string& id)
+        -> std::optional<std::pair<std::string, std::string>> {
         ++p.csr_calls;
         if (p.csr_throws)
             throw std::runtime_error("boom");
-        return p.csr_proves;
+        if (!p.csr_matches)
+            return std::nullopt;
+        return std::make_pair("RECORDED-" + id, "CHAIN");
     };
     hooks->supersede_older_leaves = [&p](const std::string& id, const std::string& pem) {
         p.superseded.emplace_back(id, pem);
@@ -5110,8 +5113,8 @@ TEST_CASE("WP01 Register: a certificate-less re-registration of an id with a liv
     CHECK(old_resp.issued_certificate() == "LEAF-victim-1");
 }
 
-TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer is admitted on both paths, "
-          "without spending its token; every other CSR is still refused",
+TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer gets its certificate again on both "
+          "paths, opens no session and spends no token; every other CSR is still refused",
           "[pg][agent_service][register][gateway][wp01][reregistration]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -5141,22 +5144,36 @@ TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer is ad
     for (const bool gateway : {false, true}) {
         const char* path = gateway ? "gateway_proxy" : "direct";
         DYNAMIC_SECTION(path) {
-            SECTION("the key of the recorded leaf: admitted, certificate sent, token untouched") {
-                probe.csr_proves = true;
+            SECTION("the key of the recorded leaf: that certificate and nothing else") {
+                probe.csr_matches = true;
                 // A token that does not exist: it would be refused if anything tried to use it.
                 apb::RegisterResponse resp;
                 REQUIRE(call(gateway, true, std::string(64, 'a'), "CSR", resp).ok());
                 CHECK(resp.accepted());
-                CHECK(resp.issued_certificate() == "LEAF-lost-1");
-                CHECK(signed_count == 1);
+                CHECK(resp.issued_certificate() == "RECORDED-lost-1");
+                CHECK(resp.issued_ca_chain() == "CHAIN");
+                CHECK(signed_count == 0); // no second leaf
+                // A copied CSR is worth nothing: no session id, and the live session is untouched.
+                CHECK(resp.session_id().empty());
+                CHECK(h.registry.agent_count() == 0);
                 CHECK(probe.superseded.empty()); // nothing was replaced
-                CHECK(wp01::reregistration_count(h.metrics, path, "proven_by_csr_key", "enforce") == 1.0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "certificate_resent", "enforce") == 1.0);
+            }
+            SECTION("audit mode answers the same: admitting would issue a second leaf") {
+                probe.csr_matches = true;
+                h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                apb::RegisterResponse resp;
+                REQUIRE(call(gateway, true, {}, "CSR", resp).ok());
+                CHECK(resp.issued_certificate() == "RECORDED-lost-1");
+                CHECK(resp.session_id().empty());
+                CHECK(signed_count == 0);
             }
             SECTION("another key, a failed check and a missing CSR are all refused") {
                 apb::RegisterResponse resp;
                 CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
                       grpc::StatusCode::UNAUTHENTICATED);
-                probe.csr_proves = true;
+                probe.csr_matches = true;
                 probe.csr_throws = true;
                 CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
                       grpc::StatusCode::UNAUTHENTICATED);
@@ -5169,7 +5186,7 @@ TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer is ad
                 CHECK(h.registry.agent_count() == 0);
             }
             SECTION("a revoked identity is refused and the CSR is never looked at") {
-                probe.csr_proves = true;
+                probe.csr_matches = true;
                 probe.state = {.has_live = true, .has_revoked_unexpired = true};
                 apb::RegisterResponse resp;
                 CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
@@ -5179,7 +5196,7 @@ TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer is ad
         }
     }
     SECTION("a gateway listener that cannot witness certificates: refused, never looked at") {
-        probe.csr_proves = true;
+        probe.csr_matches = true;
         apb::RegisterResponse resp;
         CHECK(call(true, false, {}, "CSR", resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
         CHECK(probe.csr_calls == 0);

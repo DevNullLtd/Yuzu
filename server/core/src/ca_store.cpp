@@ -1356,7 +1356,7 @@ std::expected<AgentLeafState, std::string> CaStore::agent_leaf_state(const std::
 }
 
 std::expected<std::vector<std::string>, std::string>
-CaStore::recent_agent_leaf_pems(const std::string& agent_id, std::chrono::seconds within) {
+CaStore::live_agent_leaf_pems(const std::string& agent_id) {
     if (!open_)
         return std::unexpected(std::string(kCaDbErrorPrefix) + "database not open");
     auto lease = pool_.try_acquire_for(kReadTimeout);
@@ -1366,12 +1366,11 @@ CaStore::recent_agent_leaf_pems(const std::string& agent_id, std::chrono::second
         lease.get(),
         "SELECT cert_pem FROM ca_store.ca_issued WHERE purpose = 'agent' AND subject = $1 "
         "AND status = 'active' AND not_after > extract(epoch FROM now())::bigint "
-        "AND issued_at > extract(epoch FROM now())::bigint - $2::bigint "
         "ORDER BY issued_at DESC, serial_hex DESC LIMIT 8",
-        std::vector<std::string>{sanitize_pg_text(agent_id), std::to_string(within.count())});
+        std::vector<std::string>{sanitize_pg_text(agent_id)});
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected(std::string(kCaDbErrorPrefix) +
-                               "recent_agent_leaf_pems failed: " + PQerrorMessage(lease.get()));
+                               "live_agent_leaf_pems failed: " + PQerrorMessage(lease.get()));
     std::vector<std::string> out;
     const int n = PQntuples(res.get());
     out.reserve(static_cast<std::size_t>(n));

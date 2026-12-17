@@ -80,26 +80,26 @@ TEST_CASE("reregistration gate: a live leaf needs the current leaf or a token",
     CHECK(decide(kLiveAndRevoked, true, false) == ReregistrationOutcome::ProvenByLeaf);
 }
 
-TEST_CASE("reregistration gate: a repeated CSR made with the live leaf's key admits, and spends no token",
+TEST_CASE("reregistration gate: a repeated CSR made with the live leaf's key gets that leaf again, and spends no token",
           "[reregistration_gate][wp01]") {
     const auto with_csr = [](const AgentLeafState& s, bool cert, bool token, bool can_prove) {
         return decide_reregistration(std::expected<AgentLeafState, std::string>{s},
                                      ReregistrationEvidence{.cert_proves_identity = cert,
                                                             .token_presented = token,
                                                             .transport_can_prove = can_prove,
-                                                            .csr_key_proves_identity = true});
+                                                            .csr_matches_live_leaf = true});
     };
-    CHECK(with_csr(kLive, false, false, true) == ReregistrationOutcome::ProvenByCsrKey);
-    CHECK(with_csr(kLive, false, true, true) == ReregistrationOutcome::ProvenByCsrKey);
+    CHECK(with_csr(kLive, false, false, true) == ReregistrationOutcome::ResendCertificate);
+    CHECK(with_csr(kLive, false, true, true) == ReregistrationOutcome::ResendCertificate);
     CHECK(with_csr(kLive, true, false, true) == ReregistrationOutcome::ProvenByLeaf);
-    // Never on a listener that cannot witness (a CSR sent in the clear can be copied), never for a
-    // withdrawn identity, and never where there is no leaf to match.
+    // Never on a listener that cannot witness (the agent could not prove itself with the leaf
+    // either), never for a withdrawn identity, and never where there is no leaf to match.
     CHECK(with_csr(kLive, false, false, false) == ReregistrationOutcome::RefuseUnattested);
     CHECK(with_csr(kLiveAndRevoked, false, false, true) == ReregistrationOutcome::RefuseRevokedIdentity);
     CHECK(with_csr(kRevoked, false, false, true) == ReregistrationOutcome::RefuseRevokedIdentity);
     CHECK(with_csr(kNone, false, false, true) == ReregistrationOutcome::NoLeafOnRecord);
-    CHECK_FALSE(is_refusal(ReregistrationOutcome::ProvenByCsrKey));
-    CHECK(to_string(ReregistrationOutcome::ProvenByCsrKey) == std::string("proven_by_csr_key"));
+    CHECK_FALSE(is_refusal(ReregistrationOutcome::ResendCertificate));
+    CHECK(to_string(ReregistrationOutcome::ResendCertificate) == std::string("certificate_resent"));
 }
 
 TEST_CASE("reregistration gate: a revoked identity with nothing live is refused, token or not",
