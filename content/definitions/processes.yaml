@@ -53,6 +53,10 @@ spec:
           maxLength: 256
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule the process out.
+    partialWhenConstrained: true
     columns:
       - name: pid
         type: int64

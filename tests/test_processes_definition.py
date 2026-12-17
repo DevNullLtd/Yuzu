@@ -66,7 +66,10 @@ class ProcessDetailDefinition(unittest.TestCase):
 
     def test_opts_in_to_partial_when_constrained(self):
         # A device that could not rule a process out must not count as not running it.
-        self.assertIs(_definition(DETAIL_ID)["spec"]["result"]["partialWhenConstrained"], True)
+        for definition_id in (DETAIL_ID, "crossplatform.process.list"):
+            with self.subTest(definition_id):
+                result = _definition(definition_id)["spec"]["result"]
+                self.assertIs(result.get("partialWhenConstrained"), True)
 
     def test_parameters_are_the_filters_each_action_takes(self):
         def parameters(definition_id):
