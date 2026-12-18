@@ -368,12 +368,14 @@ namespace detail {
 // discover's own copies: one cursor codec primitive set for both actions, never a second spelling of it
 using ::yuzu::certificates_discover::detail::hash16;
 
-/// True when some OS plan has a source of this implementation (an implementation known on another OS is valid
-/// everywhere: a fleet dispatch must not fail on the OS that lacks it).
-[[nodiscard]] inline bool known_implementation(std::string_view impl) {
+/// True when some OS plan has a source of this implementation in this family (an empty family names every family). A pair
+/// that is known on another OS is valid everywhere: a fleet dispatch must not fail on the OS that lacks it. A pair no OS
+/// has, such as an SSH implementation under family `tls`, can never name a source, so it is invalid rather than an empty
+/// answer.
+[[nodiscard]] inline bool known_implementation(std::string_view family, std::string_view impl) {
     for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
         for (const auto& spec : plan)
-            if (spec.implementation == impl)
+            if (spec.implementation == impl && (family.empty() || token(spec.family) == family))
                 return true;
     return false;
 }
@@ -387,12 +389,14 @@ using ::yuzu::certificates_discover::detail::hash16;
     std::string family = get("family");
     if (family == "all")
         family.clear();
-    r.implementation = get("implementation");
+    std::string implementation = get("implementation");
     if (!family.empty() && family != "tls" && family != "ssh" && family != "ipsec")
         r.error = "bad_family";
-    else if (!r.implementation.empty() &&
-             (r.implementation.size() > kMaxImplementationBytes || !detail::known_implementation(r.implementation)))
+    else if (implementation.size() > kMaxImplementationBytes ||
+             (!implementation.empty() && !detail::known_implementation(family, implementation)))
         r.error = "unknown_implementation";
+    if (implementation.size() <= kMaxImplementationBytes) // an over-long value is refused and never kept or hashed
+        r.implementation = std::move(implementation);
     r.family = std::move(family);
     r.query_hash = detail::hash16("protocols\nfamily=" + (r.family.empty() ? std::string("all") : r.family) +
                                   "\nimplementation=" + r.implementation + "\n");

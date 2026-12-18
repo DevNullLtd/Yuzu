@@ -771,9 +771,9 @@ spec:
         displayName: Implementation
         description: >
           Optional: report the sources of one implementation (openssl, nginx, sshd, schannel and the
-          like; the README lists them). An implementation no OS has is refused with
-          unknown_implementation; one only another OS has answers ok with the reason no_source_here
-          and no coverage row.
+          like; the README lists them). An implementation no OS has, in the family named by
+          `family`, is refused with unknown_implementation; one only another OS has answers ok with
+          the reason no_source_here and no coverage row.
         validation:
           maxLength: 64
       cursor:

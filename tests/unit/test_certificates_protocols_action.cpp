@@ -39,8 +39,10 @@
 #include <cstring>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::certificates_protocols;
@@ -923,7 +925,9 @@ TEST_CASE("protocols request: a bad family or an unknown implementation is inval
     static const std::string too_long(65, 'x');
     for (const auto& [family, impl, token] :
          {std::tuple{"bogus", "", "bad_family"}, std::tuple{"", "nope", "unknown_implementation"},
-          std::tuple{"", too_long.c_str(), "unknown_implementation"}}) {
+          std::tuple{"", too_long.c_str(), "unknown_implementation"},
+          std::tuple{"tls", "openssh", "unknown_implementation"}, // an SSH implementation under family tls names no source
+          std::tuple{"ipsec", "openssl", "unknown_implementation"}}) {
         World v;
         v.plan = w.plan;
         v.family = family;
@@ -944,6 +948,52 @@ TEST_CASE("protocols request: a bad family or an unknown implementation is inval
     CHECK(one->reads == 1);
 }
 
+TEST_CASE("protocols request: a family and implementation pair is valid exactly when some OS plan has that source",
+          "[protocols][action]") {
+    const auto error_of = [](std::string_view family, std::string_view impl) {
+        return parse_protocols_request([&](std::string_view n) -> std::string {
+                   return n == "family" ? std::string(family) : n == "implementation" ? std::string(impl) : std::string{};
+               })
+            .error;
+    };
+    std::set<std::pair<std::string, std::string>> pairs; // (family token, implementation) of every OS plan
+    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
+        for (const auto& spec : plan)
+            pairs.emplace(std::string(token(spec.family)), std::string(spec.implementation));
+    REQUIRE(pairs.size() > 10);
+    std::size_t refused = 0;
+    for (const auto& [owner, impl] : pairs) {
+        INFO(owner << " / " << impl);
+        CHECK(error_of("", impl).empty()); // the implementation alone
+        for (const char* family : {"tls", "ssh", "ipsec"}) {
+            INFO(family);
+            if (owner == family) {
+                CHECK(error_of(family, impl).empty());
+            } else if (!pairs.contains(std::pair<std::string, std::string>{family, impl})) { // a source of another family under the same implementation name keeps the pair valid
+                CHECK(error_of(family, impl) == "unknown_implementation");
+                ++refused;
+            }
+        }
+    }
+    CHECK(refused > 10);
+    CHECK(error_of("all", "openssh").empty()); // `all` is every family
+}
+
+TEST_CASE("protocols request: an implementation over the bound is refused and is neither kept nor hashed", "[protocols][action]") {
+    const std::string huge(4096, 'x');
+    const auto request = [&](const std::string& impl) {
+        return parse_protocols_request(
+            [&](std::string_view n) -> std::string { return n == "implementation" ? impl : std::string{}; });
+    };
+    const ProtoRequest over = request(huge);
+    CHECK(over.error == "unknown_implementation");
+    CHECK(over.implementation.empty());
+    CHECK(over.query_hash == request(std::string(kMaxImplementationBytes + 1, 'y')).query_hash); // the value is in no hash
+    const ProtoRequest at = request(std::string(kMaxImplementationBytes, 'z')); // at the bound it is read, and unknown
+    CHECK(at.error == "unknown_implementation");
+    CHECK(at.implementation.size() == kMaxImplementationBytes);
+}
+
 TEST_CASE("protocols request: an implementation known on another OS answers ok with no_source_here and no coverage row",
           "[protocols][action]") {
     World w;
@@ -956,6 +1006,18 @@ TEST_CASE("protocols request: an implementation known on another OS answers ok w
     CHECK(a.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(w.boundary_builds == 0);
     CHECK(w.busy_reads == 1); // the device-load check comes first, as for every action; no plan or boundary follows it
+}
+
+TEST_CASE("protocols request: a valid family and implementation pair with no source on this OS answers ok with no_source_here",
+          "[protocols][action]") {
+    World w;
+    w.plan = {plan_linux().begin(), plan_linux().end()};
+    w.family = "tls";
+    w.implementation = "schannel:iis"; // a Windows source of family tls
+    const auto a = w.run();
+    CHECK(a.exit_code == 0);
+    CHECK(a.trailer.starts_with("protocols|ok|no_source_here|"));
+    CHECK(w.boundary_builds == 0);
 }
 
 TEST_CASE("protocols request: sources are selected by their family and implementation alone", "[protocols][action]") {

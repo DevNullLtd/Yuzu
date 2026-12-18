@@ -673,7 +673,7 @@
       },
       "default": null,
       "definition_id": "security.certificates.protocols",
-      "description": "Optional: report the sources of one implementation (openssl, nginx, sshd, schannel and the like; the README lists them). An implementation no OS has is refused with unknown_implementation; one only another OS has answers ok with the reason no_source_here and no coverage row.\n",
+      "description": "Optional: report the sources of one implementation (openssl, nginx, sshd, schannel and the like; the README lists them). An implementation no OS has, in the family named by `family`, is refused with unknown_implementation; one only another OS has answers ok with the reason no_source_here and no coverage row.\n",
       "name": "implementation",
       "required": false,
       "type": "string"
