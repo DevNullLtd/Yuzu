@@ -98,9 +98,8 @@ std::vector<Source> store_plan() {
             plan.push_back(status_source("win:" + location_name, loc.kind, *gap));
             continue;
         }
-        if (names.win_error != 0) {
-            plan.push_back(
-                status_source("win:" + location_name, loc.kind, yuzu::certificates_win::open_status(names.win_error)));
+        if (const auto row = yuzu::certificates_win::location_status(names.win_error, names.truncated, names.names.size())) {
+            plan.push_back(status_source("win:" + location_name, loc.kind, *row));
             continue;
         }
         if (names.truncated)

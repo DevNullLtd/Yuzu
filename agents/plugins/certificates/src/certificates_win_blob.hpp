@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -190,6 +191,19 @@ struct StoreIdentity {
     if (win_error == 2)
         return {cd::CoverageState::complete, "absent"};
     return {cd::CoverageState::inaccessible, win_error == 5 ? cd::Reason{"permission_denied"} : cd::Reason{"open_failed"}};
+}
+
+/// The one coverage row a store location makes from its name listing, or nullopt when its stores are to be opened: a
+/// listing the system failed (open_status), and a listing that ended with no store name and was not cut, whichever way the
+/// API reported it (an error 2 or an empty answer): the system saying nothing is there, complete, absent. A cut listing
+/// with no name is not that: it is the location's `:names` row alone.
+[[nodiscard]] inline std::optional<cd::SourceStatus> location_status(std::uint32_t win_error, bool truncated,
+                                                                      std::size_t name_count) {
+    if (win_error != 0)
+        return open_status(win_error);
+    if (name_count == 0 && !truncated)
+        return cd::SourceStatus{cd::CoverageState::complete, "absent"};
+    return std::nullopt;
 }
 
 // ---- the profile plan ----

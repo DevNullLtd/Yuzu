@@ -1238,6 +1238,28 @@ TEST_CASE("discover windows profile plan: an unloaded profile is one not_attempt
     CHECK(rows[1].contains("|coverage=partial|"));
 }
 
+TEST_CASE("discover windows plan: a location that lists no stores is complete and absent, whichever way the API says so",
+          "[certificates_discover_legs][windows_blob]") {
+    const auto status = [](std::uint32_t error, bool cut, std::size_t names) { return win::location_status(error, cut, names); };
+    // error 2 with no names, and TRUE with no names, are the same row
+    for (const auto& s : {status(2, false, 0), status(0, false, 0), status(0x80070002u, false, 0)}) {
+        REQUIRE(s.has_value());
+        CHECK(s->state == cd::CoverageState::complete);
+        CHECK(s->reason.view() == "absent");
+    }
+    // a refused or failed listing is that failure; a location with stores or a cut list makes no row of its own
+    CHECK(status(5, false, 0)->reason.view() == "permission_denied");
+    CHECK(status(1168, false, 0)->reason.view() == "open_failed");
+    CHECK_FALSE(status(0, false, 3).has_value());
+    CHECK_FALSE(status(0, true, 0).has_value());
+    CHECK_FALSE(status(0, true, 3).has_value());
+    // through the driver: the row, and a trailer that stays complete
+    const auto rows = plan_rows({{"win:CurrentService", *status(0, false, 0)}});
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0] == "coverage|win:CurrentService|user|complete|absent|objects=0");
+    CHECK(rows[1].contains("|coverage=complete|"));
+}
+
 TEST_CASE("discover windows profile plan: a loaded profile is skipped only when the Users names carry it",
           "[certificates_discover_legs][windows_blob]") {
     auto f = facts_of({kSid1});
