@@ -733,6 +733,53 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
     CHECK(reads == 0);
 }
 
+TEST_CASE("discover file leg: a root the check refuses says why, and no entry of it is listed or read",
+          "[certificates_discover_legs]") {
+    // the root state is injected (no temp tree, no OS call): a refused hop onto a network mount, a root the account may not
+    // open, a link (a Windows junction is typed the same), a missing root, a file and any other failure
+    struct Row {
+        cd::fsw::RootState state;
+        bool ok;
+        cd::CoverageState coverage;
+        std::string_view reason, complete_reason;
+    };
+    const Row rows[] = {
+        {cd::fsw::RootState::network_mount, false, cd::CoverageState::not_attempted, "network_mount", ""},
+        {cd::fsw::RootState::permission_denied, false, cd::CoverageState::inaccessible, "permission_denied", ""},
+        {cd::fsw::RootState::is_link, false, cd::CoverageState::not_attempted, "root_is_link", ""},
+        {cd::fsw::RootState::not_a_directory, false, cd::CoverageState::partial, "unreadable_directory", ""},
+        {cd::fsw::RootState::other, false, cd::CoverageState::inaccessible, "read_failed", ""},
+        {cd::fsw::RootState::not_found, true, cd::CoverageState::complete, "", "absent"},
+    };
+    for (const Row& r : rows) {
+        std::size_t lists = 0, reads = 0;
+        cd::FileLeg leg;
+        leg.fs.list = [&](const std::string&, std::size_t) {
+            ++lists;
+            return cd::fsw::ListResult{};
+        };
+        leg.root_state = [&r](const std::string&) { return r.state; };
+        leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
+            ++reads;
+            return cd::rd::Chunk{};
+        };
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+        const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                                [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
+        const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
+        CHECK(chunk.ok == r.ok);
+        CHECK(chunk.finished);
+        CHECK(chunk.items.empty());
+        if (!r.ok) {
+            CHECK(chunk.failure.state == r.coverage);
+            CHECK(chunk.failure.reason.view() == r.reason);
+        }
+        CHECK(chunk.complete_reason.view() == r.complete_reason);
+        CHECK(lists == 0);
+        CHECK(reads == 0);
+    }
+}
+
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",
           "[certificates_discover_legs]") {
     const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);

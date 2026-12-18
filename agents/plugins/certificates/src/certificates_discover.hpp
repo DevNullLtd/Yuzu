@@ -1162,6 +1162,14 @@ struct Located {
                 chunk.ok = false;
                 chunk.failure = {CoverageState::partial, "unreadable_directory"};
                 return chunk;
+            case fsw::RootState::network_mount: // the hop opener refused a hop onto a network mount: not read, by design
+                chunk.ok = false;
+                chunk.failure = {CoverageState::not_attempted, "network_mount"};
+                return chunk;
+            case fsw::RootState::permission_denied:
+                chunk.ok = false;
+                chunk.failure = {CoverageState::inaccessible, "permission_denied"};
+                return chunk;
             case fsw::RootState::other:
                 chunk.ok = false;
                 chunk.failure = {CoverageState::inaccessible, "read_failed"};
