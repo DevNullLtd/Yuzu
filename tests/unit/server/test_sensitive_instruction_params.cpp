@@ -258,7 +258,7 @@ TEST_CASE("redact_tool_args_for_ticket erases the resume token from a bundle ste
          nlohmann::json::array({{{"plugin", "certificates"},
                                  {"action", "discover"},
                                  {"params", {{"cursor", "cv1.sealed-token-step"}, {"where", "x509.key.bits lt 2048"}}}},
-                                {{"plugin", "file_search"},
+                                {{"plugin", "files"},
                                  {"action", "search"},
                                  {"params", {{"root", "/data"}, {"cursor", "fsv1.sealed-token-step"}}}}})}};
     const auto out = redact_tool_args_for_ticket(bundle);

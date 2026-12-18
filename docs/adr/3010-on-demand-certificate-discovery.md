@@ -44,7 +44,7 @@ for.
 
 The action is `ReadOnly`, `Security:Read`, risk `Low`, with no approval gate, and ships on with no
 kill-switch seed (an operator can still turn it off through the plugin-config kill switch, as for
-`file_search`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
+`files`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
 sealed `cursor` that the agent issues and checks. The server never retains the `cursor` request
 parameter (it erases it from the execution record and from approval arguments). The `cursor` row an
 answer carries is the sealed token, stored like every other row of the plugin, in the restricted tier.
@@ -928,7 +928,7 @@ and the walk's depth, 45 levels, is the deepest position of 765-byte names that 
 `discover`'s seven kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
 
 **Gate.** `walk` is `ReadOnly` at `Security:Read`, risk `High`, `ExecuteGate::AdminOrApproval`, and declares
-`continuation_param = "cursor"`, the second row to do so after `file_search.search`: over raw MCP one approval covers the slices
+`continuation_param = "cursor"`, the second row to do so after `files.search`: over raw MCP one approval covers the slices
 of one walk on one device for 24 hours from its first use (`approval_continuation.hpp`). The server never retains `cursor`, so no
 approval record holds a token. A cursor is one device's: a call that continues a walk carries that device's cursor and names the
 same targets (every other target answers `bad_cursor`), and a call narrowed to one device of a larger target set is another approval

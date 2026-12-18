@@ -14,13 +14,14 @@
 namespace yuzu::server {
 
 void seed_forensics_tier_metrics(yuzu::MetricsRegistry& metrics) {
-    metrics.describe(kForensicsTierWithheldMetric,
-                     "Reads whose Forensics-tier visibility could not be resolved, by reason "
-                     "(rbac_unavailable = the authorization read answered unavailable; "
-                     "unwired = a dependency of the resolver was never wired). The read is refused "
-                     "with a retryable 503 or shows a notice, or the background job that asked is "
-                     "held; no Forensics row is served. A definitive refusal is not counted.",
-                     "counter");
+    metrics.describe(
+        kForensicsTierWithheldMetric,
+        "Reads whose Forensics-tier visibility could not be resolved, by reason "
+        "(rbac_unavailable = the authorization read answered unavailable; "
+        "unwired = a dependency of the resolver was never wired). The read is refused "
+        "with a retryable 503 or shows a notice; no Forensics row is served. A definitive "
+        "refusal is not counted.",
+        "counter");
     for (const auto reason : kForensicsUnknownReasons)
         metrics.counter(kForensicsTierWithheldMetric, {{"reason", std::string(to_string(reason))}});
 }
@@ -33,11 +34,11 @@ std::unexpected<ForensicsUnknown> note_forensics_unknown(yuzu::MetricsRegistry* 
         metrics->counter(kForensicsTierWithheldMetric, {{"reason", reason}}).increment();
     static RefusalLogThrottle throttle;
     if (throttle.should_warn(reason))
-        spdlog::warn("Forensics-tier visibility could not be resolved (reason={}); the read is "
-                     "refused or shows a notice (a background job is held) and no Forensics row "
-                     "is served "
-                     "(at most one log per 60 s per reason; the counter records all)",
-                     reason);
+        spdlog::warn(
+            "Forensics-tier visibility could not be resolved (reason={}); the read is "
+            "refused or shows a notice and no Forensics row is served (at most one log per "
+            "60 s per reason; the counter records all)",
+            reason);
     return std::unexpected(why);
 }
 

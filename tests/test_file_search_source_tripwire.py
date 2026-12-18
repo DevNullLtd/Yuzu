@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
-syncs or creates a file, except the ONE bounded header read behind the version and product filters, which
-is a single agent-core function called once in each OS shell; confined_fs's one data-right open keeps its
+"""Tripwire: the files plugin's search sources spell no call that reads a matched file's bytes, writes,
+syncs or creates a file, except two bounded agent-core reads, each called once in each OS shell: the header
+read behind the version and product filters, and the chunk read behind the digest of a `find_by_hash` search,
+whose bytes go to the hash and nowhere else; confined_fs's one data-right open keeps its
 single caller; the one-approval cover of a multi-slice read keeps its two production callers; and the
 approval binding keeps its four wiring points.
 
@@ -12,7 +13,7 @@ write). The read is ONE exported agent-core function (ADR-3008: the worker owns 
 re-opens the file itself and returns copied values), so the plugin sources still spell no open-for-read, no
 read and no hash. A unit test sees the pure request value (`fiemap_request()`), not the statement that
 copies it into the ioctl, and an open flag set is checked for set bits only (`O_RDONLY` is 0, so a bit test
-cannot see a write flag added beside it). Pinned lexically over `agents/plugins/file_search/src/**`,
+cannot see a write flag added beside it). Pinned lexically over `agents/plugins/files/src/**/file_search_*`,
 `agents/shared/file_search_*` and `agents/shared/win_placeholder_view.hpp` (the thread-scoped cloud-files view
 the search worker and the reader share: it holds the placeholder-mode call, so it is scanned too) (comments
 stripped), as EXACT spellings, never a `write*` or `read_file*`
@@ -50,7 +51,10 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     data right and can neither read nor hydrate it, and `FILE_READ_DATA` occurs exactly once in that file,
     in `open_file_read_at`, the one data-right open (its one caller is the agent-core reader below);
   - no `read(` call at all: the mount table is read by read_mount_table (agents/shared/mount_table_read.hpp), which
-    the plugin only calls, and a matched file is read by nothing but the agent-core `read_binary_version(`;
+    the plugin only calls, and a matched file is read by nothing but the two agent-core reads below;
+  - exactly one `read_file_content_chunk(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
+    any other file in scope, exactly one `digest_content(` call (the shared rule of file_search_os.hpp) and no
+    `stream_content`, `read_bounded` or `stamped_chunk`: a search hashes a matched file and never takes its bytes;
   - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
     any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
     is made where a leg reaches a matched file, once per OS shell;
@@ -131,7 +135,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
-PLUGIN_SRC = os.path.join("agents", "plugins", "file_search", "src")
+PLUGIN_SRC = os.path.join("agents", "plugins", "files", "src")
 SHARED = os.path.join("agents", "shared")
 SERVER_SRC = os.path.join("server", "core", "src")
 SERVER_INCLUDE = os.path.join("server", "core", "include")
@@ -149,12 +153,12 @@ RUNNER_CPP = os.path.join(SERVER_SRC, "file_search_job_runner.cpp")
 SERVER_CPP = os.path.join(SERVER_SRC, "server.cpp")
 PLUGIN_CPP = os.path.join(PLUGIN_SRC, "file_search_plugin.cpp")
 SHELL_CPP = os.path.join(PLUGIN_SRC, "file_search_shell.cpp")
-SRC_HINT = (" (this gate pins that the file_search plugin spells no call that reads a matched file's bytes, "
+SRC_HINT = (" (this gate pins that the files search sources spell no call that reads a matched file's bytes, "
             "writes, syncs or creates a file, the forbidden spellings listed in its docstring, and that its one "
             "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
-            "each OS shell and nowhere else; if a rule was legitimately changed, a read beyond that header read, "
-            "and any hash, is a NEW action with its own catalogue row: update "
-            "agents/plugins/file_search/README.md and the routed-concerns file_search row first, then "
+            "each OS shell and nowhere else, beside the one digest read of find_by_hash; if a rule was legitimately "
+            "changed, any further read is a NEW action with its own catalogue row: update "
+            "agents/plugins/files/README.md and the routed-concerns file_search row first, then "
             "tests/test_file_search_source_tripwire.py)")
 COVER_HINT = (" (this gate pins the two production callers of ApprovalManager::covers_continuation, the MCP "
               "execute_instruction arm and the file search job runner's adapter; a third caller is a security "
@@ -204,8 +208,10 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
      "a search reads no file, writes nothing, deletes nothing, moves nothing and maps nothing"),
     ("win-path-open", _ID + r"(?:CreateFile[AW2]?\(|NtCreateFile\b|NtOpenFile\b|FindFirstFile\w*)",
      "the plugin opens nothing by path: every open goes through confined_fs, parent-handle-relative"),
-    ("content-read-api", _ID + r"(?:read_file_content_chunk|set_file_content_for_test|open_checked|open_for_content|fs_read)\b",
-     "the bounded content reader and its content opens are not a file_search surface: file_search must not gain a content read"),
+    ("content-read-api", _ID + r"(?:set_file_content_for_test|open_checked|open_for_content)\b",
+     "the content opens and the reader's test seam are not a search surface"),
+    ("content-bytes", _ID + r"(?:stream_content|read_bounded|stamped_chunk)\b",
+     "a search hashes a matched file (digest_content) and never takes its bytes"),
     ("confined-destructive", _ID + r"(?:unlink_at|delete_matching)\b",
      "the destructive members of confined_fs are never reachable from a search"),
     ("confined-data-open", _ID + r"open_file_read_at\b",
@@ -233,6 +239,11 @@ IOCTL_NAMES = ("FSCTL_GET_EXTERNAL_BACKING", "FSCTL_GET_RETRIEVAL_POINTERS")
 FM_FLAGS_WRITE = re.compile(_ID + r"fm_flags(?:<<|>>|[|&^+\-])?=(?!=)")
 VERSION_READ_CALL = re.compile(_ID + r"read_binary_version\(")
 VERSION_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
+CONTENT_READ_CALL = re.compile(_ID + r"read_file_content_chunk\(")
+CONTENT_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
+OS_HPP = os.path.join(PLUGIN_SRC, "file_search_os.hpp")
+DIGEST_CALL = re.compile(_ID + r"digest_content\(")
+DIGEST_SITES = {OS_HPP: 1}
 VOLUME_NAMES_CALL = re.compile(_ID + r"read_volume_names\(")
 VOLUME_NAMES_SITES = {WIN_CPP: 1}
 FIRMLINKS_CALL = re.compile(_ID + r"read_macos_firmlinks\(")
@@ -252,6 +263,10 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
      "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
      "slice answers timed_out and counts toward stalled"),
+    ("shell-digest-limit", os.path.join(PLUGIN_SRC, "file_search_shell.cpp"),
+     "b.digest_limit = kSearchDigestLimit + yuzu::agent::kFileContentDeadline;",
+     "a digest slice's bound must add one file's digest limit and the chunk in flight at it, or a slow healthy "
+     "digest answers timed_out and counts toward stalled"),
     # The Windows leg lists through the ONE shared directory leg, under the populated-cloud policy.
     ("win-shared-leg", WIN_CPP, "fsw::WinDirLeg leg_;",
      "the Windows search lists through the shared directory leg, which opens every directory parent-handle-relative: "
@@ -260,6 +275,9 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the leg is built under the populated-cloud policy, the only reparse family confined_fs admits, as the "
      "reader opens each directory"),
     # The reader's thread environment: each name is the one use that sets it up.
+    ("walk-dataless-guard", POSIX_CPP, "yuzu::shared::DatalessMaterializationOff dataless_off_;",
+     "the walk's worker environment holds dataless materialisation off for the whole walk, or listing a folder "
+     "could download a file"),
     ("reader-cap-raise", READER_CPP,
      "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
      "const yuzu::shared::thread_caps::ScopedCapRaise raise;",
@@ -299,11 +317,16 @@ SRC_ONCE: list[tuple[str, str, str, str, str]] = [
 ]
 
 
+# The plugin directory also holds the file actions, which read and write files by design; this gate is
+# about the search, whose sources all carry this prefix.
+_SEARCH_PREFIX = "file_search_"
+
+
 def _scope_files(root: str) -> list[str]:
     out: list[str] = []
     for dirpath, _dirs, files in sorted(os.walk(os.path.join(root, PLUGIN_SRC))):
         for name in sorted(files):
-            if name.endswith(_SRC_EXTS):
+            if name.startswith(_SEARCH_PREFIX) and name.endswith(_SRC_EXTS):
                 out.append(os.path.relpath(os.path.join(dirpath, name), root))
     shared = os.path.join(root, SHARED)
     for name in sorted(os.listdir(shared)):
@@ -373,6 +396,14 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         found.append(("version-read-count", f"expected read_binary_version( exactly once in {POSIX_CPP} and once in "
                       f"{WIN_CPP} and nowhere else in scope; found {sites or 'none'}: the one bounded header read "
                       f"is made once per OS shell{SRC_HINT}"))
+    for rid, pattern, want, what in (
+            ("content-read-count", CONTENT_READ_CALL, CONTENT_READ_SITES, "read_file_content_chunk("),
+            ("digest-count", DIGEST_CALL, DIGEST_SITES, "digest_content(")):
+        have = {path: n for path, text in sorted(texts.items()) if (n := len(pattern.findall(text)))}
+        if have != want:
+            found.append((rid, f"expected {what} exactly once in each of {sorted(want)} and nowhere else in scope; "
+                          f"found {have or 'none'}: the one digest a search takes is read in the two OS shells and "
+                          f"hashed by one shared rule{SRC_HINT}"))
     listings = {path: n for path, text in sorted(texts.items()) if (n := len(VOLUME_NAMES_CALL.findall(text)))}
     if listings != VOLUME_NAMES_SITES:
         found.append(("volume-names-read-count", f"expected read_volume_names( exactly once, in {WIN_CPP}, and nowhere "
@@ -571,12 +602,14 @@ def selftest() -> int:
     expect("win-process-state" in src_ids(PLACEHOLDER_VIEW, "RtlSetProcessPlaceholderCompatibilityMode(2);"),
            "win-process-state: the process-wide placeholder call planted in the shared placeholder view was NOT detected")
     with tempfile.TemporaryDirectory(prefix="yuzu_test_fs_tripwire_") as tmp:  # the scan walks subdirectories and reads every source extension
-        for rel in (os.path.join(PLUGIN_SRC, "sub", "deep.mm"), os.path.join(PLUGIN_SRC, "x.inl"),
+        for rel in (os.path.join(PLUGIN_SRC, "sub", "file_search_deep.mm"),
+                    os.path.join(PLUGIN_SRC, "file_search_x.inl"), os.path.join(PLUGIN_SRC, "files_actions.cpp"),
                     os.path.join(SHARED, "file_search_y.c"), os.path.join(SHARED, "other.hpp"), PLACEHOLDER_VIEW):
             os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
             open(os.path.join(tmp, rel), "w").close()
         scanned = set(_scope_files(tmp))
-        expect(scanned == {os.path.join(PLUGIN_SRC, "sub", "deep.mm"), os.path.join(PLUGIN_SRC, "x.inl"),
+        expect(scanned == {os.path.join(PLUGIN_SRC, "sub", "file_search_deep.mm"),
+                           os.path.join(PLUGIN_SRC, "file_search_x.inl"),
                            os.path.join(SHARED, "file_search_y.c"), PLACEHOLDER_VIEW},
                f"scope: a subdirectory, .mm, .inl and .c source and the placeholder view must be scanned, others not; "
                f"scanned {sorted(scanned)}")
@@ -622,11 +655,11 @@ def selftest() -> int:
                           ("bounded-reader", "auto r = sh::read_file_no_follow_at(d, n, 4);"),
                           ("bounded-reader", "auto r = sh::read_file_bounded(d, n, 4);"),
                           ("bounded-reader", "auto r = sh::open_no_reparse(p);"),
-                          ("content-read-api", "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4, d);"),
+                          ("content-read-count", "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4, d);"),
                           ("content-read-api", "yuzu::agent::detail::set_file_content_for_test(f, true);"),
                           ("content-read-api", "auto o = fs.open_checked(p);"),
                           ("content-read-api", "auto o = sh::open_for_content(p, c);"),
-                          ("content-read-api", "auto c = yuzu::shared::fs_read::stamped_chunk(s, r, 4);"),
+                          ("content-bytes", "auto c = yuzu::shared::fs_read::stamped_chunk(s, r, 4);"),
                           ("win-io-call", "ReadFile(h, b, 4, &n, nullptr);"),
                           ("win-io-call", "::ReadFileEx(h, b, 4, &o, cb);"),
                           ("win-io-call", "ReadFileScatter(h, s, 4, nullptr, &o);"),
@@ -836,6 +869,24 @@ def selftest() -> int:
            "version-read-count: a comment spelling the call must not count")
     expect("version-read-count" not in version_ids({driver: src[driver] + canonical("auto v = read_binary_version_for_test(r, d, f); auto w = my_read_binary_version(r);")}),
            "version-read-count: the _for_test seam and a longer name must not count as the one read")
+
+    # The digest read: one chunk call in each OS shell, one shared hashing rule, and no way to take the bytes.
+    def ids_of(replace: dict[str, str]) -> set[str]:
+        return {r for r, _ in source_problems(dict(src, **replace))}
+
+    chunk = canonical("auto c = yuzu::agent::read_file_content_chunk(path, mounts, 0, 1, deadline);")
+    for shell in (POSIX_CPP, WIN_CPP):
+        expect("content-read-count" in ids_of({shell: src[shell] + chunk}),
+               f"content-read-count: a second read_file_content_chunk( in {shell} was NOT detected")
+    expect("content-read-count" in ids_of({driver: src[driver] + chunk}),
+           "content-read-count: a call in the driver was NOT detected")
+    digest = canonical("auto d = yuzu::shared::fs_read::digest_content(chunk, limits, now);")
+    expect("digest-count" in ids_of({driver: src[driver] + digest}),
+           "digest-count: a second hashing rule was NOT detected")
+    for taken in ("auto s = yuzu::shared::fs_read::stream_content(chunk, limits, now, stop, consume);",
+                  "auto r = yuzu::shared::fs_read::read_bounded(chunk, 0, limits, now);"):
+        expect("content-bytes" in ids_of({driver: src[driver] + canonical(taken)}),
+               f"content-bytes: `{taken}` was NOT detected")
 
     # The one volume listing: exactly once, in the Windows shell, and nowhere else in scope.
     def listing_ids(replace: dict[str, str]) -> set[str]:
