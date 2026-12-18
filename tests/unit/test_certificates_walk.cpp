@@ -612,6 +612,24 @@ TEST_CASE("walk plan: on macOS a mount the system made under the Data volume is 
           std::vector<std::string>{"/System/Volumes/Data", "/Volumes/x", "/home"});
 }
 
+TEST_CASE("walk plan: a unit carries the network spellings below its root, which the leg takes as folded mounts",
+          "[certificates_walk][plan]") {
+    // a share listed as /Volumes/NAS is the unit's own network list, in the spellings the plan gives it (the Data volume's too)
+    const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2),
+                                 mount("/Volumes/NAS", "smbfs", 3), mount("/Volumes/Ext", "msdos", 4)},
+                                fsr::Os::macos);
+    REQUIRE(unit_paths(v) == std::vector<std::string>{"/"});
+    REQUIRE_FALSE(v.units[0].network.empty());
+    CHECK(std::ranges::find(v.units[0].network, "/Volumes/NAS") != v.units[0].network.end());
+    CHECK(std::ranges::find(v.units[0].prune, "/Volumes/NAS") != v.units[0].prune.end()); // the share is pruned in the same spelling
+    CHECK(std::ranges::none_of(v.units[0].network, [](const std::string& n) { return n.ends_with("Ext"); })); // a local mount is no share
+    // the control: a table with no network mount gives a unit with an empty list
+    const auto local = volumes_over({mount("/", "ext4", 1), mount("/data", "ext4", 2)}, fsr::Os::linux_os);
+    REQUIRE(unit_paths(local) == std::vector<std::string>{"/", "/data"});
+    for (const auto& unit : local.units)
+        CHECK(unit.network.empty());
+}
+
 TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of its own, in the plan's order",
           "[certificates_walk][plan]") {
     // the system snapshot and a sibling volume of one container, an external disk, and a snapshot elsewhere

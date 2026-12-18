@@ -607,6 +607,24 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
     CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
 }
 
+TEST_CASE("walk file leg: a folded network mount of the unit is a mount the held leg never opens, one it was not given is a directory",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp("yuzu_test_certfolded_");
+    write_file(tmp.path / "share" / "a.pem", "x");
+    write_file(tmp.path / "plain" / "b.pem", "x");
+    const std::string root = fs::canonical(tmp.path).string();
+    const std::string share = root + "/share";
+    const std::string plain = root + "/plain";
+    namespace fsw = ::yuzu::shared::fs_walk;
+    cd::walk_held_leg().drop(); // no other test's leg is held under these roots
+    const cd::FileLeg given = cd::make_held_posix_file_leg(root, {}, {share}, {});
+    CHECK(given.root_state(share) == fsw::RootState::network_mount);
+    CHECK(given.root_state(plain) == fsw::RootState::ok);
+    const cd::FileLeg unlisted = cd::make_held_posix_file_leg(root, {}, {}, {}); // the control: the same tree, no folded list
+    CHECK(unlisted.root_state(share) == fsw::RootState::ok);
+    cd::walk_held_leg().drop();
+}
+
 #endif // !_WIN32
 
 TEST_CASE("discover certificate files: a DER key file is not a certificate and a key block among certificates is not an object",

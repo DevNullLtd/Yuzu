@@ -166,21 +166,29 @@ template <class PosixOf>
                                   std::move(stop));
 }
 
-/// The same leg over the PosixFs walk_held_leg() keeps between slices, keyed by the plan it was built for (the unit's root
-/// and refused mounts). The PosixFs is looked up on every listing and open, never at build time, so a plan that builds the
+/// The same leg over the PosixFs walk_held_leg() keeps between slices, keyed by the plan it was built for (the unit's root,
+/// refused mounts and folded network mounts). `folded` is the plan's network spellings of the unit (Unit::network), which
+/// the walk compares in the judged spelling: on a case-insensitive volume a share listed as `/Volumes/NAS` and met as `nas`
+/// is still the share. The PosixFs is looked up on every listing and open, never at build time, so a plan that builds the
 /// legs of every unit and walks one of them holds only that unit's PosixFs (and its cut directory pass) between slices.
 /// Called only inside the walk slot, which is the holder's only lock.
 [[nodiscard]] inline FileLeg make_held_posix_file_leg(const std::string& root, std::vector<std::string> mounts,
-                                                      std::function<bool()> stop) {
+                                                      std::vector<std::string> folded, std::function<bool()> stop) {
     namespace fsw = ::yuzu::shared::fs_walk;
     std::string key = root;
-    for (const std::string& mount : mounts) {
-        key += '\0'; // no path holds a NUL: another root or another mount table is another plan
-        key += mount;
+    for (const std::vector<std::string>* list : {&mounts, &folded}) {
+        for (const std::string& mount : *list) {
+            key += '\0'; // no path holds a NUL: another root or another mount table is another plan
+            key += mount;
+        }
+        key += '\1'; // the two lists never run into one another
     }
-    auto posix_of = [key = std::move(key), mounts]() -> const fsw::PosixFs& {
-        std::shared_ptr<void>& leg = walk_held_leg().take(key, HeldLeg::Clock::now(),
-                                               [&mounts] { return std::static_pointer_cast<void>(std::make_shared<fsw::PosixFs>(mounts)); });
+    auto posix_of = [key = std::move(key), mounts, folded]() -> const fsw::PosixFs& {
+        std::shared_ptr<void>& leg = walk_held_leg().take(key, HeldLeg::Clock::now(), [&mounts, &folded] {
+            fsw::PosixFsOptions opts;
+            opts.folded_mounts = folded;
+            return std::static_pointer_cast<void>(std::make_shared<fsw::PosixFs>(mounts, fsw::AccessLog{}, std::move(opts)));
+        });
         return *static_cast<const fsw::PosixFs*>(leg.get());
     };
     return detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));

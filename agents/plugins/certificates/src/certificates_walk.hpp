@@ -122,6 +122,9 @@ struct WalkUnit {
     std::string path;      ///< the mount point (`X:/` on Windows): the source id is `walk:<path>`
     std::string walk_root; ///< where the walk starts
     std::vector<std::string> prune; ///< mount points strictly below walk_root, never entered
+    /// The network spellings strictly below walk_root (Unit::network): the leg compares them in the plan's folded spelling,
+    /// so a share met in another case or normalisation is still refused.
+    std::vector<std::string> network{};
 };
 
 struct WalkNote {
@@ -200,7 +203,7 @@ using scan::without_volume;
                 dropped = true;
                 continue;
             }
-            v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os)});
+            v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os), u.network});
         }
         for (const fsr::Refused& r : plan->refused) {
             if (in_user_dir(r.mount_point, v))
