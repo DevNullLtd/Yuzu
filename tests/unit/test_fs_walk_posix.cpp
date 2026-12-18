@@ -2255,6 +2255,62 @@ TEST_CASE("fs_walk_posix: only_device refuses a directory on another device befo
     CHECK(reads == 0);
 }
 
+TEST_CASE("fs_walk_posix: a directory on a network filesystem the plan did not name is a network_mount gap",
+          "[fs_walk][fs_posix][device]") {
+    namespace lp = yuzu::shared::local_path;
+    Tree t;
+    make_files(t.root / "d", 3);
+    const std::string dir = (t.root / "d").string();
+    std::size_t reads = 0;
+    lp::Refusal verdict = lp::Refusal::none;
+    const auto leg = [&](bool judged) {
+        PosixFsOptions opts;
+        opts.judge_listed_fs = judged;
+        opts.listed_fs_judge = [&verdict](int) { return verdict; };
+        opts.read_dir = [&reads](DIR* d) {
+            ++reads;
+            return ::readdir(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    };
+    // A filesystem the judge accepts is listed.
+    CHECK(leg(true).list_page(dir, {}, 10, {}).entries.size() == 3);
+
+    // A network one is refused on both listings with no name read, and named as a network mount; any other refusal
+    // reads as unreadable.
+    reads = 0;
+    verdict = lp::Refusal::network_or_device;
+    const PosixFs network = leg(true);
+    for (const ListResult& refused : {network.list_page(dir, {}, 10, {}), network.list(dir, 10)}) {
+        CHECK(refused.error);
+        CHECK(refused.cause == ListError::network_mount);
+        CHECK(refused.entries.empty());
+    }
+    CHECK(reads == 0);
+    verdict = lp::Refusal::pseudo_filesystem;
+    CHECK(leg(true).list_page(dir, {}, 10, {}).cause == ListError::none);
+    CHECK(leg(true).list_page(dir, {}, 10, {}).error);
+
+    // The judge is asked only when the leg is told to judge.
+    verdict = lp::Refusal::network_or_device;
+    CHECK_FALSE(leg(false).list_page(dir, {}, 10, {}).error);
+
+    // The walk records the directory as a network mount.
+    const auto walked = leg(true);
+    FsOps ops;
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    ops.list = [&walked](const std::string& d, std::size_t cap) { return walked.list(d, cap); };
+    ops.list_page = [&walked](const std::string& d, const ListFloor& f, std::size_t cap, const std::function<bool()>& stop) {
+        return walked.list_page(d, f, cap, stop);
+    };
+    WalkLimits limits;
+    limits.paged_dirs = true;
+    const auto result = walk_ordered(dir, {}, limits, ops, std::chrono::steady_clock::now() + 1h,
+                                     [](const std::string&, const DirEntry&, std::uint64_t) { return true; });
+    REQUIRE(result.gaps.size() == 1);
+    CHECK(result.gaps.front().cause == fsr::GapCause::network_mount);
+}
+
 // A kept pass: the stop hook cuts a directory pass, the next call for the same directory, opened directory and floor
 // continues the same stream. The synthetic reader below ignores the DIR* it is given, so the stream's position is
 // `syn.at`; the test leaves it where the cut put it and never rewinds it before a continuing call.

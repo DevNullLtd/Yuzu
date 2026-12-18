@@ -62,8 +62,9 @@ struct DirEntry {
 /// hook cut (interrupted_page): it is an `error` too, so a caller that does not read the cause sees a listing that
 /// failed, never an empty one that finished. `other_device` is a leg that refused to enumerate a directory on a device
 /// other than the one its caller pinned (PosixFsOptions::only_device): the directory was opened and its device read,
-/// its entries never were.
-enum class ListError { none, unreadable, permission_denied, dataless, interrupted, other_device };
+/// its entries never were. `network_mount` is a leg that refused a directory whose filesystem is a network one
+/// (PosixFsOptions::judge_listed_fs), a mount attached after the caller's mount list was read.
+enum class ListError { none, unreadable, permission_denied, dataless, interrupted, other_device, network_mount };
 
 struct ListResult {
     std::vector<DirEntry> entries;
@@ -587,6 +588,8 @@ using Cause = OrderedGap::Cause;
         return Cause::dataless;
     case ListError::other_device:
         return Cause::other_device;
+    case ListError::network_mount:
+        return Cause::network_mount;
     case ListError::none:
     case ListError::unreadable:
     case ListError::interrupted:
