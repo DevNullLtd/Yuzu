@@ -24,4 +24,12 @@ YUZU_EXPORT DescriptorHashRead hash_open_descriptor_for_test(SingleFlightSlot& s
                                                               const DescriptorHashRequest& request,
                                                               std::chrono::milliseconds deadline);
 
+/// The same driver and the real flow and cache of the OS legs, over an injected source: the source and every
+/// closure in it are copied to the worker and must own what they touch. The cache is core's one, so a case gives
+/// each action its own token.
+YUZU_EXPORT DescriptorHashRead hash_pinned_source_for_test(SingleFlightSlot& slot,
+                                                            const yuzu::shared::DescriptorHashSource& source,
+                                                            const DescriptorHashRequest& request,
+                                                            std::chrono::milliseconds deadline);
+
 } // namespace yuzu::agent

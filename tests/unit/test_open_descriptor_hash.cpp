@@ -19,10 +19,14 @@
 #include "test_helpers.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <future>
+#include <algorithm>
 #include <limits>
+#include <span>
 #include <memory>
 #include <string>
 
@@ -34,6 +38,7 @@ using yuzu::agent::DescriptorHashRequest;
 using yuzu::agent::descriptor_hash_deadline;
 using yuzu::agent::descriptor_hash_field;
 using yuzu::agent::hash_open_descriptor_for_test;
+using yuzu::agent::hash_pinned_source_for_test;
 using yuzu::agent::SingleFlightSlot;
 using yuzu::shared::DescriptorHashOutcome;
 namespace sh = yuzu::shared;
@@ -288,4 +293,175 @@ TEST_CASE("descriptor_hash_deadline is the base plus the bytes at the floor rate
         CHECK(deadline <= yuzu::agent::kDescriptorHashDeadlineCeiling);
         last = deadline;
     }
+}
+
+// ── the digest cache, over the real flow with an injected source ────────────
+
+namespace {
+
+constexpr std::uint64_t kStartStamp = 4242;
+
+/// One file the injected source describes, shared by the closures the worker owns.
+struct FakeFile {
+    sh::PosixFileFacts facts{.mode = 0100644, .dev = 3, .ino = 9, .size = 100, .mtime_s = 900, .mtime_ns = 7,
+                             .ctime_s = 900, .ctime_ns = 5};
+    sh::PosixFileFacts after = facts;
+    bool trusted = true;
+    int open_err = 0;
+    std::uint64_t left = 100;
+    std::atomic<int> opens{0};
+    std::atomic<int> reads{0};
+
+    sh::DescriptorHashSource source(std::shared_ptr<FakeFile> self) {
+        return {.start_token = [] { return sh::DescriptorHashSource::Token{.token = kStartStamp}; },
+                .pin =
+                    [self](std::uint64_t) {
+                        return sh::DescriptorHashSource::Pin{
+                            .facts = self->facts, .name = "/data/file", .fs_trusted = self->trusted};
+                    },
+                .wall_seconds = [] { return std::int64_t{1'000'000}; },
+                .open_data =
+                    [self] {
+                        ++self->opens;
+                        self->left = self->facts.size;
+                        return sh::DescriptorHashSource::Data{.err = self->open_err, .facts = self->facts};
+                    },
+                .read =
+                    [self](std::span<unsigned char> buf) -> std::ptrdiff_t {
+                    ++self->reads;
+                    const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(self->left, buf.size()));
+                    std::memset(buf.data(), 0, n);
+                    self->left -= n;
+                    return static_cast<std::ptrdiff_t>(n);
+                },
+                .restat = [self] { return self->after; }};
+    }
+};
+
+/// Core's one cache is process-wide: each case asks under a token no other case uses.
+std::uint64_t fresh_token() {
+    static std::atomic<std::uint64_t> next{1000};
+    return next++;
+}
+
+struct Asker {
+    std::shared_ptr<FakeFile> file = std::make_shared<FakeFile>();
+    SingleFlightSlot& slot = fresh_slot();
+    DescriptorHashRead ask(std::uint64_t token, std::uint64_t max_bytes = 1 << 20) {
+        DescriptorHashRequest request;
+        request.start_token = kStartStamp;
+        request.descriptor = 5;
+        request.max_bytes = max_bytes;
+        request.action_token = token;
+        const auto read = hash_pinned_source_for_test(slot, file->source(file), request, 5000ms);
+        REQUIRE(read.status == BoundedStatus::Completed);
+        return read;
+    }
+};
+
+} // namespace
+
+TEST_CASE("cache: the same token and identity answers from the cache with no read",
+          "[open_descriptors][bounded_os_call][agent]") {
+    Asker a;
+    const auto token = fresh_token();
+    const auto first = a.ask(token);
+    REQUIRE(first.outcome == DescriptorHashOutcome::ok);
+    CHECK_FALSE(first.from_cache);
+    CHECK(first.bytes == 100);
+    CHECK(first.hex.size() == 64);
+    CHECK(first.identity.size == 100);
+    const int reads = a.file->reads;
+
+    const auto second = a.ask(token);
+    CHECK(second.outcome == DescriptorHashOutcome::ok);
+    CHECK(second.from_cache);
+    CHECK(second.hex == first.hex);
+    CHECK(second.bytes == 0);
+    CHECK(a.file->reads == reads); // no read
+    CHECK(a.file->opens == 2);     // the data open is made every time
+
+    // The file's identity moved (a write): the old digest is not its digest.
+    a.file->facts.ctime_ns += 1;
+    a.file->after = a.file->facts;
+    const auto rewritten = a.ask(token);
+    CHECK_FALSE(rewritten.from_cache);
+    CHECK(a.file->reads > reads);
+}
+
+TEST_CASE("cache: another action's token empties it and token 0 neither reads nor writes it",
+          "[open_descriptors][bounded_os_call][agent]") {
+    Asker a;
+    const auto token = fresh_token();
+    REQUIRE(a.ask(token).outcome == DescriptorHashOutcome::ok);
+
+    const int before_zero = a.file->reads;
+    const auto bypass = a.ask(0);
+    CHECK(bypass.outcome == DescriptorHashOutcome::ok);
+    CHECK_FALSE(bypass.from_cache);
+    CHECK(a.file->reads > before_zero);
+    CHECK(a.ask(token).from_cache); // token 0 emptied nothing
+
+    const auto other = fresh_token();
+    CHECK_FALSE(a.ask(other).from_cache); // a new action re-reads
+    CHECK_FALSE(a.ask(token).from_cache); // and the first action's digest is gone
+}
+
+TEST_CASE("cache: only ok is stored", "[open_descriptors][bounded_os_call][agent]") {
+    Asker a;
+    const auto token = fresh_token();
+
+    a.file->after.ctime_ns += 1; // written during the read
+    CHECK(a.ask(token).outcome == DescriptorHashOutcome::changed);
+    a.file->after = a.file->facts;
+
+    a.file->trusted = false;
+    CHECK(a.ask(token).outcome == DescriptorHashOutcome::unverifiable_filesystem);
+    a.file->trusted = true;
+
+    CHECK(a.ask(token, 99).outcome == DescriptorHashOutcome::too_large);
+
+    // None of them left a digest: the next healthy call reads.
+    const int reads = a.file->reads;
+    const auto healthy = a.ask(token);
+    CHECK(healthy.outcome == DescriptorHashOutcome::ok);
+    CHECK_FALSE(healthy.from_cache);
+    CHECK(a.file->reads > reads);
+}
+
+TEST_CASE("cache: a hit never skips the limit or a failed open of this request",
+          "[open_descriptors][bounded_os_call][agent]") {
+    Asker a;
+    const auto token = fresh_token();
+    REQUIRE(a.ask(token, 1 << 20).outcome == DescriptorHashOutcome::ok); // cached under a large limit
+
+    const auto smaller = a.ask(token, 99);
+    CHECK(smaller.outcome == DescriptorHashOutcome::too_large);
+    CHECK_FALSE(smaller.from_cache);
+    CHECK(smaller.hex.empty());
+
+    a.file->open_err = EACCES;
+    const auto denied = a.ask(token);
+    CHECK(denied.outcome == DescriptorHashOutcome::permission_denied);
+    CHECK(denied.error == EACCES);
+    CHECK(denied.hex.empty());
+    a.file->open_err = ENOENT;
+    CHECK(a.ask(token).outcome == DescriptorHashOutcome::path_unavailable);
+    a.file->open_err = 0;
+    CHECK(a.ask(token).from_cache); // the entry was never dropped by a refusal
+}
+
+TEST_CASE("cache: a descriptor number that now names another file misses",
+          "[open_descriptors][bounded_os_call][agent]") {
+    Asker a;
+    const auto token = fresh_token();
+    REQUIRE(a.ask(token).outcome == DescriptorHashOutcome::ok);
+
+    a.file->facts.ino = 10; // the same descriptor, another file of the same size and times
+    a.file->after = a.file->facts;
+    const int reads = a.file->reads;
+    const auto reused = a.ask(token);
+    CHECK(reused.outcome == DescriptorHashOutcome::ok);
+    CHECK_FALSE(reused.from_cache);
+    CHECK(a.file->reads > reads);
 }

@@ -10,7 +10,9 @@
 // kernel sets it, on every write, chmod, link and utimensat. The lookup happens AFTER the open
 // (cheap) and BEFORE the read (the expensive part). Lifetime: a cache is created per ACTION and
 // dropped with it (never a process-wide static), so an image replaced between two dispatches is
-// always re-hashed and the key's residual (a same-nanosecond ctime) cannot outlive one action.
+// always re-hashed and the key's residual (a same-nanosecond ctime) cannot outlive one action. The one
+// exception is agent-core's descriptor hash: it owns one cache for the whole process, scoped to ONE action token
+// (a request of another action empties it; no token means no cache), so the same bound holds.
 #pragma once
 
 #ifndef _WIN32
@@ -73,6 +75,11 @@ public:
         if (map_.size() >= kMaxEntries)
             map_.clear();
         map_[key] = hash;
+    }
+    /// Forgets every entry: the cache of one action is emptied when another begins.
+    void clear() {
+        std::lock_guard lock(mu_);
+        map_.clear();
     }
 
 private:
