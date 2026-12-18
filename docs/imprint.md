@@ -240,6 +240,19 @@ waiting for a hash, unreadable, unstable or skipped keeps an answer partial and 
 state. No action returns the verdict in this build: the agent log carries it once each time a digest pass
 ends.
 
+**Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk or a plan writes seven reasons,
+each as a `coverage` row that keeps an answer partial:
+
+| Reason | Kind | What it says |
+|---|---|---|
+| `entry_unreadable` | `failed` | One row for each directory, with the count of entries in it that its listing could not read. |
+| `position_lost` | `gap` | The position a walk was to resume from could not be decoded, so the volume's walk began again from its root. The row is on the volume's mount. |
+| `gaps_dropped` | `gap` | A slice found more gaps than it keeps; the row is on the volume's mount and its count is the number not kept, so the answer still says that some scope went uncovered. |
+| `directory_replaced` | `gap` | A directory was replaced while it was being listed, so the listing began again. The row is on the volume's mount. |
+| `walk_stalled` | `gap` | A volume's walk moved nothing for three slices in a row without the agent having stopped it, so the pass ended with that volume's work timed out. It is the one gap that reads as failed work; every other gap reads as reconciling. |
+| `no_stable_file_id` | `gap` | The volume's filesystem does not give a file an id that stays the same (the FAT family, or a Windows volume that is not NTFS), so the volume reads `unsupported` and nothing is indexed on it. The row is on the volume's mount. |
+| `coverage_full` | `gap` | The volume holds as many coverage rows as it may, so a scope that would add a row is not written; this one row on the mount says that more scopes went uncovered than the table keeps. |
+
 **Volume states.** A volume's state is decided from counts the store holds, never from a clock, and is settled
 in the transaction that changes one of them: the end of a pass, the mark of a directory for removal, the
 removal of the last mark, the store admitting entries again and the end of a digest pass.
