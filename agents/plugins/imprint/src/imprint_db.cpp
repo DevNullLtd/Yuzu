@@ -420,9 +420,7 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
         if (!secured.refusal && secured.hardening_incomplete) {
             return std::format("imprint.db at {} could not be shown to be owner-only ({}); it was "
                                "not opened",
-                               path.string(),
-                               secured.notes.empty() ? std::string{"see the log"}
-                                                     : secured.notes.front());
+                               path.string(), secured.incomplete_note.value_or("see the log"));
         }
         return std::move(secured.refusal);
     };

@@ -724,6 +724,7 @@ TEST_CASE("imprint db (Windows): a store that withholds WRITE_DAC is refused and
     auto refused = ImprintDb::open(d.db);
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().find("owner-only") != std::string::npos);
+    CHECK(refused.error().find("keeps its current ACL") != std::string::npos); // the cause is quoted
     CHECK(fs::exists(d.db));
     CHECK(quarantined_copies(d.db).empty());
     CHECK(wa::open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED); // it kept its ACL

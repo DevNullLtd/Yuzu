@@ -223,7 +223,19 @@ struct SecuredDbFiles {
     std::optional<std::string> main_not_ours;
     bool main_access_denied = false;
     bool hardening_incomplete = false;
+    /// The first note that made `hardening_incomplete` true: the cause a caller that refuses on it
+    /// quotes (`notes` also holds notes of other kinds, so the first note need not be the cause).
+    std::optional<std::string> incomplete_note;
     std::vector<std::string> notes;
+
+    /// Records a file the pass could not vouch for: sets `hardening_incomplete`, keeps the first such
+    /// note as `incomplete_note` and appends every one to `notes`.
+    void note_incomplete(std::string note) {
+        hardening_incomplete = true;
+        if (!incomplete_note)
+            incomplete_note = note;
+        notes.push_back(std::move(note));
+    }
 };
 
 /// Creates or re-secures `db`, `db`-wal, -shm and -journal (see the banner). `db_label` names the
@@ -301,8 +313,7 @@ struct SecuredDbFiles {
             // the agent's own. An entry that cannot be removed fails the open with a refusal that
             // names it. Only beside a main file that is established as the agent's own.
             if (is_main || !main_ours || look_err != ERROR_ACCESS_DENIED) {
-                result.hardening_incomplete = true;
-                result.notes.push_back(std::format(
+                result.note_incomplete(std::format(
                     "could not open {} to secure it (error {}); it keeps its current ACL", name,
                     open_err));
                 continue;
@@ -338,8 +349,7 @@ struct SecuredDbFiles {
                                      name);
             }
             if (owner_rc != ERROR_SUCCESS) {
-                result.hardening_incomplete = true;
-                result.notes.push_back(std::format("could not read the owner of {} (error {}); the "
+                result.note_incomplete(std::format("could not read the owner of {} (error {}); the "
                                                    "owner test is skipped for it",
                                                    name, owner_rc));
             }
@@ -394,8 +404,7 @@ struct SecuredDbFiles {
         }
         if (!can_secure) {
             // Ours by owner and link count, but its DACL withholds WRITE_DAC: nothing to apply.
-            result.hardening_incomplete = true;
-            result.notes.push_back(std::format(
+            result.note_incomplete(std::format(
                 "could not open {} to secure it (error {}); it keeps its current ACL", name,
                 open_err));
             continue;
@@ -404,8 +413,7 @@ struct SecuredDbFiles {
         // is ours: re-secure in place. Best-effort -- availability of a diagnostics DB over
         // confidentiality.
         if (const DWORD rc = dacl.apply(h.get()); rc != ERROR_SUCCESS) {
-            result.hardening_incomplete = true;
-            result.notes.push_back(std::format("could not apply the owner-only DACL to {} (error "
+            result.note_incomplete(std::format("could not apply the owner-only DACL to {} (error "
                                                "{}); it keeps its current ACL",
                                                name, rc));
         }
