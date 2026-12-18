@@ -1314,6 +1314,7 @@ PendingFile row_of(const fsd::FileStamp& st) {
     row.incarnation_known = info.incarnation_known;
     row.size = info.size;
     row.mtime_ns = info.mtime_ns;
+    row.continuity = continuity_of(st);
     return row;
 }
 
@@ -1357,14 +1358,20 @@ TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshe
           "[imprint][baseline][classify]") {
     using Kind = Verdict::Kind;
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
-    PendingFile row = row_of(st);
-    row.size = 99; // the row was stored for fewer bytes
+    fsd::FileStamp fewer = st; // the row was stored for fewer bytes
+    fewer.size = 99;
+    PendingFile row = row_of(fewer);
     const Verdict size = classify(row, answer_of(HashKind::ok, st, st), 1);
     CHECK(size.kind == Kind::refresh);
     CHECK(size.stamp == st);
-    row = row_of(st);
-    row.mtime_ns += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
+    fsd::FileStamp older = st;
+    older.mtime_s -= 1;
+    CHECK(classify(row_of(older), answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
+    // only the change time differs from what the row stored, and the read did not move it: the same decision as the
+    // stamp before the hash makes (`judge_unchanged`), so the row is refreshed, not recorded
+    fsd::FileStamp earlier_change = st;
+    earlier_change.ctime_s -= 1;
+    CHECK(classify(row_of(earlier_change), answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
     // a row stored with no creation time learns it from the stamp
     row = row_of(stamp_of(42, 100, 1'700'000'000));
     CHECK_FALSE(row.incarnation_known);

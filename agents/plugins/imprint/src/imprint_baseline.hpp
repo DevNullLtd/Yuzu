@@ -251,6 +251,28 @@ struct Verdict {
     yuzu::shared::fs_read::FileStamp stamp; // refresh
 };
 
+/// The one decision of whether `stamp`, a file's stamp taken now, is the file the pending `row` describes: the row's
+/// stored evidence against the stamp's, by `judge_unchanged`, so the stamp before a hash and the answer after it can
+/// not disagree. `expected_dev` is the device the volume's root listing named in the step that hashes (0: the
+/// listing named none, nothing to compare).
+[[nodiscard]] inline Unchanged judge_row(const PendingFile& row, const yuzu::shared::fs_read::FileStamp& stamp,
+                                         std::uint64_t expected_dev) {
+    const FileInfo now = file_info_of(row.volume_id, stamp);
+    Evidence seen;
+    seen.dev = stamp.dev;
+    seen.file_id = now.file_id;
+    if (now.incarnation_known)
+        seen.incarnation = now.incarnation;
+    seen.continuity = continuity_of(stamp);
+    Evidence stored;
+    stored.dev = expected_dev != 0 ? expected_dev : seen.dev;
+    stored.file_id = row.file_id;
+    if (row.incarnation_known)
+        stored.incarnation = row.incarnation;
+    stored.continuity = row.continuity;
+    return judge_unchanged(stored, seen).result;
+}
+
 /// `expected_dev` is the device the volume's root listing named in the step that hashes: a file read from another
 /// device is not the one the walk saw, whatever its id says (0: the listing named none, nothing to compare).
 [[nodiscard]] inline Verdict classify(const PendingFile& row, const HashAnswer& answer, std::uint64_t expected_dev) {
@@ -283,18 +305,22 @@ struct Verdict {
     }
     // A digest counts only when the file was the same object, with the same bytes' metadata, before and
     // after the read, and is the row the digest is for.
-    if (expected_dev != 0 && answer.after.dev != expected_dev)
+    const Unchanged judged = judge_row(row, answer.after, expected_dev);
+    if (judged == Unchanged::other_volume)
         return {Kind::pending, "volume_mismatch", {}};
     if (!(answer.before == answer.after))
         return {Kind::pending, "changed", {}};
-    const FileInfo seen = file_info_of(row.volume_id, answer.after);
-    if (seen.file_id != row.file_id ||
-        (row.incarnation_known && seen.incarnation_known && row.incarnation != seen.incarnation))
-        return {Kind::pending, "identity_mismatch", {}};
-    if ((!row.incarnation_known && seen.incarnation_known) || seen.size != row.size ||
-        seen.mtime_ns != row.mtime_ns)
+    switch (judged) {
+    case Unchanged::same:
+        return {Kind::hashed, {}, {}};
+    case Unchanged::changed:
         return {Kind::refresh, {}, answer.after};
-    return {Kind::hashed, {}, {}};
+    case Unchanged::other_volume:
+    case Unchanged::other_object:
+    case Unchanged::no_evidence:
+        break;
+    }
+    return {Kind::pending, "identity_mismatch", {}};
 }
 
 /// What the stamp taken just before a hash says of a pending row (ADR-3019 D6): the verdict that ends the file's turn
@@ -307,20 +333,7 @@ struct Verdict {
     using Kind = Verdict::Kind;
     if (answer.kind != StampAnswer::Kind::stamped)
         return std::nullopt;
-    const FileInfo now = file_info_of(row.volume_id, answer.stamp);
-    Evidence seen;
-    seen.dev = answer.stamp.dev;
-    seen.file_id = now.file_id;
-    if (now.incarnation_known)
-        seen.incarnation = now.incarnation;
-    seen.continuity = continuity_of(answer.stamp);
-    Evidence stored;
-    stored.dev = expected_dev != 0 ? expected_dev : seen.dev;
-    stored.file_id = row.file_id;
-    if (row.incarnation_known)
-        stored.incarnation = row.incarnation;
-    stored.continuity = row.continuity;
-    switch (judge_unchanged(stored, seen).result) {
+    switch (judge_row(row, answer.stamp, expected_dev)) {
     case Unchanged::same:
         return std::nullopt;
     case Unchanged::changed:
