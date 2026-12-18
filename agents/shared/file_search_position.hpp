@@ -60,7 +60,16 @@ enum class GapCause {
     // a file whose name matched but whose header could not be read to a verdict while a version or product
     // filter was set (denied, changed, a placeholder, a bound hit, malformed, or a read that did not
     // complete): neither reported nor ruled out
-    version_unreadable
+    version_unreadable,
+    // a file whose name matched but whose digest could not be had while a digest was asked for, so it is neither
+    // reported nor ruled out: unreadable (denied, changed, a link, not a regular file, a placeholder, gone, a
+    // refused mount, an i/o error), over the byte limit, over the time limit, or the one content reader busy
+    hash_unreadable,
+    hash_too_large,
+    hash_timed_out,
+    hash_busy,
+    // a file whose name matched and that is the agent's own secret: never read
+    reserved
 };
 
 [[nodiscard]] constexpr const char* to_token(GapCause c) noexcept {
@@ -91,6 +100,16 @@ enum class GapCause {
         return "reparse_unknown";
     case GapCause::version_unreadable:
         return "version_unreadable";
+    case GapCause::hash_unreadable:
+        return "hash_unreadable";
+    case GapCause::hash_too_large:
+        return "hash_too_large";
+    case GapCause::hash_timed_out:
+        return "hash_timed_out";
+    case GapCause::hash_busy:
+        return "hash_busy";
+    case GapCause::reserved:
+        return "reserved";
     }
     return "unknown";
 }
