@@ -842,6 +842,7 @@ agent_test_exe = executable(
     'unit/test_imprint_baseline.cpp',                 # imprint: the baseline's mappings (walk gap to coverage, stamp to row, hash answer to verdict) and its slice and batch steps over a fake tree, clock and temp store
     'unit/test_imprint_evidence.cpp',                 # imprint: judge_unchanged, the one unchanged-since-last-seen decision (hash time and walk time); pure, portable
     'unit/test_imprint_verdict.cpp',                  # imprint: reconcile_due and the coverage verdict decisions; pure, portable
+    'unit/test_utf8_path.cpp',                        # utf8_path.hpp: the one path <-> UTF-8 text conversion (agent.data_dir, the walk's paths); Windows-only cases are _WIN32-gated
     'unit/test_imprint_fs_posix.cpp',                 # imprint: the POSIX shell over a real temp directory (stamps, pruned mounts, the disk-priority scope); body POSIX-only
     'unit/test_imprint_fs_win.cpp',                   # imprint: the Windows shell over a real temp directory (stamps, links, placeholders, the thread scope); body Windows-only
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
