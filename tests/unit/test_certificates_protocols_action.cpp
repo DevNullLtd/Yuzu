@@ -146,7 +146,7 @@ struct Fake {
         b.read_file = [](const std::string&) { return FileRead{ReadStatus::absent, {}, Bounded::Completed}; };
         b.list_dir = [](const std::string&, std::size_t) {
             ListResult r;
-            r.status = ListStatus::absent;
+            r.status = ReadStatus::absent;
             return r;
         };
         b.read_cert_file = [this](const std::string& path, yuzu::shared::SecretBytes& out) {

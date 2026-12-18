@@ -120,20 +120,16 @@ struct FileRead {
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
 using ReadFileFn = std::function<FileRead(const std::string& path)>;
 
-/// A directory answers in the reader's words too, from the call that types it before it is listed:
-/// `link` (the path is or lies under a link), `invalid` (a spelling the reader refuses: a `.` component, a
-/// filesystem root) and `unanswered` (ListResult::answer says how the call ended).
-enum class ListStatus {
-    ok, absent, unreadable, refused_mount, mount_table_unreadable, link, invalid, unanswered, permission_denied
-};
 /// An entry the leg lists but never enters: a link, a mount point or anything that is not a file or a
 /// directory. `why` is the coverage reason a matching one ends the source with.
 struct SkippedEntry {
     std::string name;
     Reason why;
 };
+/// A directory answers in the reader's words too (ReadStatus), from the call that types it before it is listed;
+/// `over_bound`, `out_of_time` and `changed` are never a listing's answer.
 struct ListResult {
-    ListStatus status = ListStatus::unreadable;
+    ReadStatus status = ReadStatus::unreadable;
     std::vector<std::string> names;     ///< regular files, one level (no link, no directory)
     std::vector<std::string> dirs;      ///< subdirectories, one level (no link)
     std::vector<SkippedEntry> skipped;  ///< the other entries: never entered, never silent
@@ -461,34 +457,34 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     using yuzu::shared::fs_walk::DirEntry;
     ListResult out;
     if (!refused_mounts) {
-        out.status = ListStatus::mount_table_unreadable;
+        out.status = ReadStatus::mount_table_unreadable;
         return out;
     }
     auto typed = reader(dir, *refused_mounts, 0, 1);
     if (typed.call != yuzu::agent::BoundedStatus::Completed) {
-        out.status = ListStatus::unanswered;
+        out.status = ReadStatus::unanswered;
         out.answer = typed.call;
         return out;
     }
     switch (typed.chunk.status) {
     case fr::ReadStatus::not_found:
     case fr::ReadStatus::ok:
-        out.status = ListStatus::absent;
+        out.status = ReadStatus::absent;
         return out;
     case fr::ReadStatus::mount_refused:
-        out.status = ListStatus::refused_mount;
+        out.status = ReadStatus::refused_mount;
         return out;
     case fr::ReadStatus::link:
-        out.status = ListStatus::link;
+        out.status = ReadStatus::link;
         return out;
     case fr::ReadStatus::invalid:
-        out.status = ListStatus::invalid;
+        out.status = ReadStatus::invalid;
         return out;
     case fr::ReadStatus::not_regular:
     case fr::ReadStatus::refused:
         break;
     case fr::ReadStatus::permission_denied:
-        out.status = ListStatus::permission_denied;
+        out.status = ReadStatus::permission_denied;
         return out;
     case fr::ReadStatus::placeholder:
     case fr::ReadStatus::io:
@@ -496,15 +492,15 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStatus::partial: // never a chunk's answer (read_bounded refuses it as invalid)
     case fr::ReadStatus::unanswered:
     case fr::ReadStatus::changed:
-        out.status = ListStatus::unreadable;
+        out.status = ReadStatus::unreadable;
         return out;
     }
     auto r = ops.list(dir, max_entries);
     if (r.error) {
-        out.status = ListStatus::unreadable;
+        out.status = ReadStatus::unreadable;
         return out;
     }
-    out.status = ListStatus::ok;
+    out.status = ReadStatus::ok;
     out.truncated = r.truncated;
     for (auto& e : r.entries) {
         switch (e.type) {
@@ -607,35 +603,17 @@ public:
     /// the file bound whether or not it is there, and a file that is not there ends the source partial
     /// (named_file_absent); a plan candidate that was never listed does neither (the candidate list is its own
     /// bound, and its absence is the host not having the product).
-    template <class F>
-    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
-        if (files_dead_ || !alive())
-            return false;
-        if (refuses(path))
-            return true;
-        if (files_read_ >= kMaxSourceFiles) {
-            end_.partial(reason::include_files);
-            return true;
-        }
-        if (oversize_ >= kMaxOversizeReads) { // each over-size file costs a read of kMaxConfigBytes: no more are read
-            end_.partial(reason::config_over_parse_bound);
-            return false;
-        }
-        if (macos_)
-            path = macos_private_alias(path);
-        if (named)
-            ++files_read_;
-        auto fr = b_.read_file(path);
-        if (!named && fr.status != ReadStatus::absent)
-            ++files_read_;
-        switch (fr.status) {
+    /// What a failed read or listing leaves in the source's coverage, for both: the closed reason of its status
+    /// (a refusal, a read that failed, a path the reader refuses), and, for an unanswered call, the cause with the
+    /// source's files ended (a dead mount or a held slot answers the next file the same way). True when `s` was such a
+    /// failure and is noted; false for ok, absent, over_bound and out_of_time, which each caller decides.
+    [[nodiscard]] bool note_unread(ReadStatus s, yuzu::agent::BoundedStatus answer) {
+        switch (s) {
+        case ReadStatus::ok:
         case ReadStatus::absent:
-            // A file a config names, or a listing has just returned, that is not there is never silent: the
-            // source is not complete. A plan candidate that was never listed may be absent (the host does not
-            // have that product).
-            if (named)
-                end_.partial(reason::named_file_absent);
-            return true;
+        case ReadStatus::over_bound:
+        case ReadStatus::out_of_time:
+            return false;
         case ReadStatus::unreadable:
             end_.note(CoverageState::inaccessible, reason::unreadable);
             return true;
@@ -657,18 +635,53 @@ public:
         case ReadStatus::invalid: // a spelling the reader refuses is a refused path, never an absent file
             end_.note(CoverageState::partial, reason::include_path_refused);
             return true;
+        case ReadStatus::unanswered:
+            files_dead_ = true;
+            end_.unanswered = yuzu::agent::bounded_cause(answer);
+            return true;
+        }
+        return false;
+    }
+
+    template <class F>
+    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
+        if (files_dead_ || !alive())
+            return false;
+        if (refuses(path))
+            return true;
+        if (files_read_ >= kMaxSourceFiles) {
+            end_.partial(reason::include_files);
+            return true;
+        }
+        if (oversize_ >= kMaxOversizeReads) { // each over-size file costs a read of kMaxConfigBytes: no more are read
+            end_.partial(reason::config_over_parse_bound);
+            return false;
+        }
+        if (macos_)
+            path = macos_private_alias(path);
+        if (named)
+            ++files_read_;
+        auto fr = b_.read_file(path);
+        if (!named && fr.status != ReadStatus::absent)
+            ++files_read_;
+        if (note_unread(fr.status, fr.answer))
+            return !files_dead_; // an unanswered read ends the source's files, and the parse with them
+        switch (fr.status) {
+        case ReadStatus::absent:
+            // A file a config names, or a listing has just returned, that is not there is never silent: the
+            // source is not complete. A plan candidate that was never listed may be absent (the host does not
+            // have that product).
+            if (named)
+                end_.partial(reason::named_file_absent);
+            return true;
         case ReadStatus::over_bound:
             ++oversize_;
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
-        case ReadStatus::unanswered:
-            files_dead_ = true; // a dead mount or a held slot answers the next file the same way
-            end_.unanswered = yuzu::agent::bounded_cause(fr.answer);
-            return false;
         case ReadStatus::out_of_time: // the slice ended mid-file: no coverage change, the source resumes later
             end_.interrupted = true;
             return false;
-        case ReadStatus::ok:
+        default: // ok (the failures were noted above)
             break;
         }
         present_ = true;
@@ -703,34 +716,10 @@ public:
         if (refuses(dir))
             return std::nullopt;
         const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
-        switch (r.status) {
-        case ListStatus::absent:
+        if (note_unread(r.status, r.answer))
             return std::nullopt;
-        case ListStatus::unreadable:
-            end_.note(CoverageState::inaccessible, reason::unreadable);
+        if (r.status != ReadStatus::ok) // absent: the directory is not there
             return std::nullopt;
-        case ListStatus::permission_denied:
-            end_.note(CoverageState::inaccessible, reason::permission_denied);
-            return std::nullopt;
-        case ListStatus::refused_mount:
-            end_.note(CoverageState::inaccessible, reason::refused_mount);
-            return std::nullopt;
-        case ListStatus::mount_table_unreadable:
-            end_.note(CoverageState::inaccessible, reason::mount_table_unreadable);
-            return std::nullopt;
-        case ListStatus::link:
-            end_.note(CoverageState::inaccessible, reason::link_not_followed);
-            return std::nullopt;
-        case ListStatus::invalid:
-            end_.note(CoverageState::partial, reason::include_path_refused);
-            return std::nullopt;
-        case ListStatus::unanswered:
-            files_dead_ = true;
-            end_.unanswered = yuzu::agent::bounded_cause(r.answer);
-            return std::nullopt;
-        case ListStatus::ok:
-            break;
-        }
         if (r.truncated)
             end_.partial(reason::include_entries);
         // macOS and Windows volumes are case-insensitive by default, so a pattern and an entry name are compared

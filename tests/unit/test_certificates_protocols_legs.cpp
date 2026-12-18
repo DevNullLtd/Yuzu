@@ -45,7 +45,7 @@ struct Fake {
     std::map<std::string, yuzu::agent::BoundedStatus> file_answer; ///< how an `unanswered` read's call ended
     std::map<std::string, std::vector<std::string>> dirs;    ///< files under a directory
     std::map<std::string, std::vector<std::string>> subdirs; ///< directories under a directory
-    std::map<std::string, ListStatus> dir_status;
+    std::map<std::string, ReadStatus> dir_status;
     std::map<std::string, yuzu::agent::BoundedStatus> dir_answer; ///< how an `unanswered` listing's call ended
     std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
@@ -93,16 +93,16 @@ struct Fake {
             if (it == dirs.end()) {
                 const auto d = subdirs.find(dir);
                 if (d == subdirs.end()) {
-                    r.status = ListStatus::absent;
+                    r.status = ReadStatus::absent;
                     return r;
                 }
-                r.status = ListStatus::ok;
+                r.status = ReadStatus::ok;
                 r.dirs = d->second;
                 if (const auto k = skipped.find(dir); k != skipped.end())
                     r.skipped = k->second;
                 return r;
             }
-            r.status = ListStatus::ok;
+            r.status = ReadStatus::ok;
             r.names = it->second;
             if (const auto d = subdirs.find(dir); d != subdirs.end())
                 r.dirs = d->second;
@@ -339,7 +339,7 @@ TEST_CASE("protocols legs: an absent file is complete with reason absent, an unr
     // a listing refused for want of a mount table is its own reason too
     Fake d;
     d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
-    d.dir_status["/etc/nginx/conf.d"] = ListStatus::mount_table_unreadable;
+    d.dir_status["/etc/nginx/conf.d"] = ReadStatus::mount_table_unreadable;
     g = collect(find(plan_linux(), "linux.nginx"), d);
     CHECK(g.end.state() == CoverageState::inaccessible);
     CHECK(g.end.reason() == reason::mount_table_unreadable);
@@ -462,12 +462,12 @@ TEST_CASE("protocols legs: a matching link, mount point or special file is a cov
 TEST_CASE("protocols legs: a directory the typing call refuses ends the source with its own reason", "[protocols][legs]") {
     Fake f;
     f.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
-    f.dir_status["/etc/nginx/conf.d"] = ListStatus::link;
+    f.dir_status["/etc/nginx/conf.d"] = ReadStatus::link;
     auto g = collect(find(plan_linux(), "linux.nginx"), f);
     CHECK(g.end.state() == CoverageState::inaccessible);
     CHECK(g.end.reason() == reason::link_not_followed);
 
-    f.dir_status["/etc/nginx/conf.d"] = ListStatus::invalid; // a spelling the reader refuses: never `absent`
+    f.dir_status["/etc/nginx/conf.d"] = ReadStatus::invalid; // a spelling the reader refuses: never `absent`
     g = collect(find(plan_linux(), "linux.nginx"), f);
     CHECK(g.end.state() == CoverageState::partial);
     CHECK(g.end.reason() == reason::include_path_refused);
@@ -477,7 +477,7 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf") + nginx_with_include("b.conf") +
                                        nginx_with_include("sites/*.conf");
     d.files["/etc/nginx/b.conf"] = "http { }\n";
-    d.dir_status["/etc/nginx/conf.d"] = ListStatus::unanswered;
+    d.dir_status["/etc/nginx/conf.d"] = ReadStatus::unanswered;
     d.dir_answer["/etc/nginx/conf.d"] = Bounded::Abandoned;
     g = collect(find(plan_linux(), "linux.nginx"), d);
     CHECK(g.end.unanswered == "abandoned_call_pending");
@@ -568,7 +568,7 @@ TEST_CASE("protocols legs: permission_denied and changed end a file, a listing a
 
     Fake d; // a listing the OS refused to the agent
     d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
-    d.dir_status["/etc/nginx/conf.d"] = ListStatus::permission_denied;
+    d.dir_status["/etc/nginx/conf.d"] = ReadStatus::permission_denied;
     auto g = collect(find(plan_linux(), "linux.nginx"), d);
     CHECK(g.end.state() == CoverageState::inaccessible);
     CHECK(g.end.reason() == reason::permission_denied);
@@ -1940,7 +1940,7 @@ TEST_CASE("protocols legs: stock macOS ssh configs are read at the /private form
             f.file_status["/etc/ssh/" + kind + "_config"] = ReadStatus::link;
             f.file_status["/etc/ssh/" + kind + "_config.d/100-macos.conf"] = ReadStatus::link;
             f.file_status["/etc/ssh/crypto.conf"] = ReadStatus::link;
-            f.dir_status["/etc/ssh/" + kind + "_config.d"] = ListStatus::link;
+            f.dir_status["/etc/ssh/" + kind + "_config.d"] = ReadStatus::link;
             f.files[main] = "Include /etc/ssh/" + kind + "_config.d/*\n";
             f.dirs[dir] = {"100-macos.conf"};
             f.files[dropin] = s.dropin;
@@ -2229,7 +2229,7 @@ TEST_CASE("protocols legs: a directory listing keeps files and directories and n
                       entry("m", T::network_mount), entry("fifo", T::other)};
     canned.truncated = true;
     auto got = list_config_dir(ops, "/etc/nginx/conf.d", kMaxListEntries, none, dir_reader.fn());
-    CHECK(got.status == ListStatus::ok);
+    CHECK(got.status == ReadStatus::ok);
     CHECK(got.truncated);
     CHECK(got.names == std::vector<std::string>{"a.conf"});
     CHECK(got.dirs == std::vector<std::string>{"sub"});
@@ -2247,7 +2247,7 @@ TEST_CASE("protocols legs: a directory listing keeps files and directories and n
     for (const auto cause : {fsw::ListError::permission_denied, fsw::ListError::dataless, fsw::ListError::unreadable,
                              fsw::ListError::none}) {
         canned.cause = cause;
-        CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, none, dir_reader.fn()).status == ListStatus::unreadable);
+        CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, none, dir_reader.fn()).status == ReadStatus::unreadable);
     }
 }
 
@@ -2255,22 +2255,22 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
     using S = fr::ReadStatus;
     struct Row {
         S typed;
-        ListStatus expect;
+        ReadStatus expect;
         bool listed;
     };
     const Row rows[] = {
-        {S::not_found, ListStatus::absent, false},          // the only way a directory reads absent
-        {S::ok, ListStatus::absent, false},                 // a regular file where a directory should be
-        {S::mount_refused, ListStatus::refused_mount, false},
-        {S::link, ListStatus::link, false},
-        {S::invalid, ListStatus::invalid, false},           // a `.` component, a filesystem root
-        {S::permission_denied, ListStatus::permission_denied, false},
-        {S::placeholder, ListStatus::unreadable, false},
-        {S::io, ListStatus::unreadable, false},
-        {S::busy, ListStatus::unreadable, false},
-        {S::changed, ListStatus::unreadable, false},
-        {S::not_regular, ListStatus::ok, true},             // POSIX: a directory
-        {S::refused, ListStatus::ok, true},                 // Windows: a directory leaf, or a denial the listing then shows
+        {S::not_found, ReadStatus::absent, false},          // the only way a directory reads absent
+        {S::ok, ReadStatus::absent, false},                 // a regular file where a directory should be
+        {S::mount_refused, ReadStatus::refused_mount, false},
+        {S::link, ReadStatus::link, false},
+        {S::invalid, ReadStatus::invalid, false},           // a `.` component, a filesystem root
+        {S::permission_denied, ReadStatus::permission_denied, false},
+        {S::placeholder, ReadStatus::unreadable, false},
+        {S::io, ReadStatus::unreadable, false},
+        {S::busy, ReadStatus::unreadable, false},
+        {S::changed, ReadStatus::unreadable, false},
+        {S::not_regular, ReadStatus::ok, true},             // POSIX: a directory
+        {S::refused, ReadStatus::ok, true},                 // Windows: a directory leaf, or a denial the listing then shows
     };
     const RefusedMounts mounts = std::vector<std::string>{"/mnt/nfs"};
     for (const auto& row : rows) {
@@ -2304,7 +2304,7 @@ TEST_CASE("protocols legs: a directory is typed by one bounded reader call befor
         FakeReader reader;
         reader.call = how;
         const auto got = list_config_dir(ops, "/etc/x.d", kMaxListEntries, mounts, reader.fn());
-        CHECK(got.status == ListStatus::unanswered);
+        CHECK(got.status == ReadStatus::unanswered);
         CHECK(got.answer == how);
         CHECK(listed == 0);
     }
@@ -2352,12 +2352,12 @@ TEST_CASE("protocols legs: a directory's mount is judged by the reader on the sp
     const RefusedMounts nfs = std::vector<std::string>{"/mnt/nfs"};
 
     // `//` under a mount: refused, as the canonical spelling is, and never read as `absent`
-    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, nfs, reader).status == ListStatus::refused_mount);
-    CHECK(list_config_dir(ops, "/mnt//nfs/conf.d", kMaxListEntries, nfs, reader).status == ListStatus::refused_mount);
-    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, nfs, reader).status == ListStatus::ok); // component boundary
+    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, nfs, reader).status == ReadStatus::refused_mount);
+    CHECK(list_config_dir(ops, "/mnt//nfs/conf.d", kMaxListEntries, nfs, reader).status == ReadStatus::refused_mount);
+    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, nfs, reader).status == ReadStatus::ok); // component boundary
     CHECK(listed == 1);
     // a `.` in the middle is a refused spelling, not an absent directory
-    CHECK(list_config_dir(ops, "/etc/./conf.d", kMaxListEntries, nfs, reader).status == ListStatus::invalid);
+    CHECK(list_config_dir(ops, "/etc/./conf.d", kMaxListEntries, nfs, reader).status == ReadStatus::invalid);
     CHECK(listed == 1);
     // the spelling reached the reader exactly as the config gave it
     REQUIRE(paths_seen.size() == 4);
@@ -2423,7 +2423,7 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
     CHECK(file.status == ReadStatus::mount_table_unreadable);
     CHECK(file.text.empty());
     CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, unreadable, reader.fn()).status ==
-          ListStatus::mount_table_unreadable);
+          ReadStatus::mount_table_unreadable);
     CHECK(reader.paths.empty());
     CHECK(listed == 0);
 
@@ -2740,7 +2740,7 @@ TEST_CASE("protocols legs: list_config_dir over the real leg lists a real drive 
 
     const fsw::FsOps fixed = fsw::make_fs_ops([](char) { return fsw::DriveClass::fixed; });
     const auto got = list_config_dir(fixed, root, 1'000'000, no_mounts, refused.fn());
-    REQUIRE(got.status == ListStatus::ok);
+    REQUIRE(got.status == ReadStatus::ok);
     const auto lower = [](std::string v) {
         std::ranges::transform(v, v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return v;
@@ -2749,7 +2749,7 @@ TEST_CASE("protocols legs: list_config_dir over the real leg lists a real drive 
 
     // Control: the same call over a leg whose drive is not fixed.
     const fsw::FsOps not_fixed = fsw::make_fs_ops([](char) { return fsw::DriveClass::not_fixed; });
-    CHECK(list_config_dir(not_fixed, root, 1'000'000, no_mounts, refused.fn()).status == ListStatus::unreadable);
+    CHECK(list_config_dir(not_fixed, root, 1'000'000, no_mounts, refused.fn()).status == ReadStatus::unreadable);
 }
 
 #endif // _WIN32
