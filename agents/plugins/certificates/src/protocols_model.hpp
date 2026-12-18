@@ -272,13 +272,8 @@ inline constexpr Reason source_failed = "source_failed";
 inline constexpr Reason no_source_here = "no_source_here";
 } // namespace reason
 
-/// The reason a bounded-call cause names (yuzu::agent::bounded_cause), or `unreadable` for a token the table does not hold.
-[[nodiscard]] inline Reason reason_of(std::string_view token) noexcept {
-    return ::yuzu::shared::cert::reason_from(token).value_or(reason::unreadable);
-}
-
-/// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
-/// call did not answer ends with one of these.
+/// The three bounded-call causes (yuzu::agent::bounded_cause): the cause a source names when an agent-core call did not
+/// answer, and the coverage reason of a source whose second slice did not get an answer either.
 namespace bounded_reason {
 inline constexpr Reason deadline_exceeded = "deadline_exceeded";
 inline constexpr Reason call_in_progress = "call_in_progress";
@@ -289,6 +284,9 @@ inline constexpr Reason abandoned_call_pending = "abandoned_call_pending";
 struct ParseEnd {
     bool interrupted = false; ///< the sink answered false, or the clock ran out
     ::yuzu::shared::cert::CoverageTally tally; ///< every status the source met, in first-met order
+    /// The bounded_cause token of the boundary call that did not answer. The source stopped there and the call is no
+    /// coverage status: the next slice asks it again (certificates_discover.hpp, Chunk::unanswered).
+    std::string_view unanswered{};
 
     void note(CoverageState s, Reason r) { tally.add(s, r); }
     void partial(Reason r) { note(CoverageState::partial, r); }

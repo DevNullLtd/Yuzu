@@ -345,7 +345,7 @@ TEST_CASE("protocols legs: an absent file is complete with reason absent, an unr
     CHECK(g.end.reason() == reason::mount_table_unreadable);
 }
 
-TEST_CASE("protocols legs: a read the bounded call did not answer ends the source with the call's own cause",
+TEST_CASE("protocols legs: a read the bounded call did not answer ends the source, names the cause and records no coverage",
           "[protocols][legs]") {
     const std::pair<Bounded, std::string_view> causes[] = {{Bounded::TimedOut, "deadline_exceeded"},
                                                            {Bounded::Busy, "call_in_progress"},
@@ -360,8 +360,9 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
         f.file_answer["/etc/ssh/b.conf"] = how;
         const auto g = collect(find(plan_linux(), "linux.sshd"), f);
         INFO(token);
-        CHECK(g.end.state() == CoverageState::inaccessible);
-        CHECK(g.end.reason().view() == token);
+        CHECK(g.end.unanswered == token);
+        CHECK(g.end.state() == CoverageState::complete); // the miss is no coverage status: the next slice asks again
+        CHECK(g.end.reason().empty());
         CHECK_FALSE(g.end.interrupted);
         CHECK(f.calls == std::vector<std::string>{"read /etc/ssh/sshd_config", "read /etc/ssh/a.conf", "read /etc/ssh/b.conf"});
         REQUIRE(g.rows.size() == 1);
@@ -376,7 +377,8 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
     d.dirs["/etc/nginx/conf.d"] = {"x.conf"};
     d.files["/etc/nginx/conf.d/x.conf"] = "http { }\n";
     const auto g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.reason().view() == "call_in_progress");
+    CHECK(g.end.unanswered == "call_in_progress");
+    CHECK(g.end.state() == CoverageState::complete);
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "read /etc/nginx/a.conf"});
 }
 
@@ -478,8 +480,8 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     d.dir_status["/etc/nginx/conf.d"] = ListStatus::unanswered;
     d.dir_answer["/etc/nginx/conf.d"] = Bounded::Abandoned;
     g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.state() == CoverageState::inaccessible);
-    CHECK(g.end.reason().view() == "abandoned_call_pending");
+    CHECK(g.end.unanswered == "abandoned_call_pending");
+    CHECK(g.end.state() == CoverageState::complete);
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "list /etc/nginx/conf.d"});
 }
 
@@ -712,7 +714,8 @@ TEST_CASE("protocols legs: a registry key the agent may not read does not hide t
     readable(dead, "TLS 1.0");
     dead.reg_status = Bounded::TimedOut;
     const auto d = collect(find(plan_windows(), "win.schannel.protocols"), dead);
-    CHECK(d.end.state() == CoverageState::inaccessible);
+    CHECK(d.end.unanswered == "deadline_exceeded");
+    CHECK(d.end.state() == CoverageState::complete); // the miss is no coverage status
     CHECK(rows_of(d.rows, "TLS 1.0") == 0);
 
     // the suite order keys: a refused policy key does not hide the local one
@@ -760,7 +763,7 @@ TEST_CASE("protocols legs: every reason a source ends with is in the shared reas
 
 TEST_CASE("protocols legs: a registry that does not answer, and the 256-child cap, each give their own reason",
           "[protocols][legs]") {
-    // an unanswered call keeps its own cause and stops the source: no second call is made
+    // an unanswered call names its own cause and stops the source with no coverage status: no second call is made
     const std::pair<Bounded, std::string_view> causes[] = {{Bounded::TimedOut, "deadline_exceeded"},
                                                            {Bounded::Busy, "call_in_progress"},
                                                            {Bounded::Abandoned, "abandoned_call_pending"},
@@ -770,8 +773,9 @@ TEST_CASE("protocols legs: a registry that does not answer, and the 256-child ca
         f.reg_status = how;
         const auto u = collect(find(plan_windows(), "win.schannel.protocols"), f);
         INFO(token);
-        CHECK(u.end.state() == CoverageState::inaccessible);
-        CHECK(u.end.reason().view() == token);
+        CHECK(u.end.unanswered == token);
+        CHECK(u.end.state() == CoverageState::complete);
+        CHECK(u.end.reason().empty());
         CHECK(f.calls.size() == 1);
     }
     Got g;

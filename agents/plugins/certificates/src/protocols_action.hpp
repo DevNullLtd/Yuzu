@@ -509,6 +509,9 @@ namespace detail {
 ///    row the source ends `partial|source_work_budget` (its own gap when it has one), so no cursor repeats.
 ///  - A source that throws is `partial|source_failed`, the rows it gave before kept; an unresolved binding is the
 ///    item's own gap, counted when its row is written.
+///  - A boundary call that did not answer ends the source's collection (SourceEnd::unanswered): the rows before it are
+///    returned, the chunk names the cause, is not finished and carries no gap, and its end position is where the next
+///    slice asks the call again. The driver turns a second miss into `inaccessible|<cause>`.
 [[nodiscard]] inline ::yuzu::certificates_discover::Chunk read_protocol_source(const SourceSpec& spec, SliceState& slice,
                                                                               const std::string& position,
                                                                               std::size_t max_bytes) {
@@ -582,7 +585,8 @@ namespace detail {
     }
     const bool own = sc::is_gap(end.state()) && !end.reason().empty(); // a reason of its own
     const bool cut = stop == Stop::size || stop == Stop::clock || (stop == Stop::none && end.interrupted);
-    if (stop == Stop::mismatch || (!cut && !validated)) { // the prefix changed, or the source ends before it: truncated or replaced
+    const bool missed = stop == Stop::none && !end.unanswered.empty();
+    if (stop == Stop::mismatch || (!cut && !missed && !validated)) { // the prefix changed, or the source ends before it: truncated or replaced
         chunk.items.clear();
         if (own)
             chunk.tally = end.tally;
@@ -590,12 +594,17 @@ namespace detail {
             chunk.tally.add(CoverageState::partial, reason::source_changed);
         return chunk;
     }
-    if (!cut) {
+    if (!cut && !missed) {
         chunk.tally = end.tally;
         return chunk;
     }
     chunk.finished = false;
     chunk.end_position = chunk.items.empty() ? position : encode_position(static_cast<std::uint32_t>(index), digest_of(running));
+    if (missed) { // the call is asked again at that position by the next slice, and what the source met before it stands
+        chunk.tally = end.tally;
+        chunk.unanswered = std::string(end.unanswered);
+        return chunk;
+    }
     if (stop == Stop::size) // the next read starts at the row that did not fit, and its tally is the whole source's
         return chunk;
     chunk.tally = end.tally;

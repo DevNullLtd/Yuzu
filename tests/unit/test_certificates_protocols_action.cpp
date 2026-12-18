@@ -761,6 +761,8 @@ struct Script {
     Reason why;
     std::size_t throw_at = static_cast<std::size_t>(-1); ///< throw when about to emit this row
     std::size_t reads = 0;                               ///< how often the source was collected
+    std::string_view miss;       ///< the cause of a boundary call that does not answer, empty when every call does
+    std::size_t miss_after = 0;  ///< the rows the source emits before that call
 };
 
 SourceSpec scripted(std::string id, Family family, std::string impl, std::shared_ptr<Script> script,
@@ -783,6 +785,10 @@ SourceSpec scripted(std::string id, Family family, std::string impl, std::shared
                 e.interrupted = true;
                 return e;
             }
+            if (i == script->miss_after && !script->miss.empty()) { // the call at this point does not answer
+                e.unanswered = script->miss;
+                return e;
+            }
             if (i == script->throw_at)
                 throw std::runtime_error("a source threw");
             if (!sink(script->rows[i])) {
@@ -790,6 +796,10 @@ SourceSpec scripted(std::string id, Family family, std::string impl, std::shared
                 return e;
             }
             ++e.rows;
+        }
+        if (!script->miss.empty() && script->miss_after >= script->rows.size()) { // the call after the last row
+            e.unanswered = script->miss;
+            return e;
         }
         e.tally.add(script->state, script->why);
         return e;
@@ -1589,6 +1599,56 @@ TEST_CASE("protocols driver: a binding unreadable in one slice is that slice's g
     REQUIRE(clean.size() >= 2);
     CHECK(last_coverage(clean).find("|t.b|file|complete|") != std::string::npos);
     CHECK(clean.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("protocols driver: a call that did not answer ends the slice at its source, and answering at the next slice leaves no gap",
+          "[protocols][action][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        for (const std::size_t before : {std::size_t{0}, std::size_t{2}}) { // rows the source gave ahead of the call
+            INFO(cause << " after " << before << " rows");
+            World w;
+            auto script = rows_script(3);
+            script->miss = cause;
+            script->miss_after = before;
+            w.plan = {scripted("t.a", Family::tls, "a", script), scripted("t.b", Family::tls, "b", rows_script(2, "b"))};
+            const Answer first = w.run();
+            CHECK(first.with("proto|").size() == before);
+            CHECK(first.first("coverage|").find("|t.a|file|continuing|-|") != std::string::npos);
+            CHECK(first.with("coverage|").size() == 1); // the source after it is not read in this slice
+            CHECK(first.trailer.ends_with("|coverage=partial|gaps=0|not_attempted=0"));
+            CHECK_FALSE(first.slice_gap);
+            REQUIRE_FALSE(first.cursor.empty());
+            script->miss = {}; // the call answers now
+            const Answer second = w.run(first.cursor);
+            CHECK(second.with("proto|").size() == 5 - before); // the rest of the source and all of the next
+            CHECK(second.first("coverage|").find("|t.a|file|complete|") != std::string::npos);
+            CHECK(second.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+            CHECK_FALSE(second.slice_gap);
+            CHECK(second.cursor.empty());
+        }
+    }
+}
+
+TEST_CASE("protocols driver: a call that does not answer at two slices is inaccessible with its cause, one gap, and the cursor moves on",
+          "[protocols][action][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        INFO(cause);
+        World w;
+        auto script = rows_script(3);
+        script->miss = cause;
+        script->miss_after = 2;
+        w.plan = {scripted("t.a", Family::tls, "a", script), scripted("t.b", Family::tls, "b", rows_script(2, "b"))};
+        const Answer first = w.run();
+        REQUIRE_FALSE(first.cursor.empty());
+        const Answer second = w.run(first.cursor); // the same call, the same miss
+        CHECK(second.with("proto|").size() == 2); // the next source is read; the missed source gives nothing new
+        CHECK(second.first("coverage|").find(std::string("|t.a|file|inaccessible|") + std::string(cause) + "|") != std::string::npos);
+        CHECK(second.with("coverage|").size() == 2);
+        CHECK(second.trailer.ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+        CHECK(second.slice_gap);
+        CHECK(second.cursor.empty());
+        CHECK(script->reads == 2); // asked once more, never a third time
+    }
 }
 
 TEST_CASE("protocols driver: a binding refused by the byte budget does not carry its gap, a row written does",

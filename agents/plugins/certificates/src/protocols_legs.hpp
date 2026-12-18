@@ -21,8 +21,9 @@
 // never interrupted: a read can run one chunk call past the slice deadline, and a listing is one walker
 // call on the action thread with no deadline of its own (a dead mount nothing names can hold it). A read
 // the slice clock cuts between chunks interrupts the source with no change of coverage. A bounded call
-// that did not answer ends the source: inaccessible, the call's own cause (deadline_exceeded,
-// call_in_progress or abandoned_call_pending), and no further file or listing call.
+// that did not answer ends the source with the call's own cause (deadline_exceeded, call_in_progress or
+// abandoned_call_pending) in SourceEnd::unanswered, no coverage status of its own and no further file or listing
+// call: the driver asks the source again at the next slice.
 //
 // MOUNTS. The shells build the boundaries on the host's mount table. A table that cannot be read in
 // full is not an empty host: every read and every listing then answers mount_table_unreadable
@@ -103,7 +104,8 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 /// moved while it was read, so none of it is used. Both are read failures, never an absent file.
 /// `link`: the path is a link (or a link lies on it), which the reader never follows.
 /// `invalid`: a spelling the reader refuses (a `.` component, a filesystem root).
-/// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
+/// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops and names the cause
+/// (SourceEnd::unanswered).
 /// `out_of_time`: the slice clock ended the read between two chunks; the source is interrupted, not failed.
 enum class ReadStatus {
     ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, link, invalid, unanswered, out_of_time,
@@ -170,6 +172,8 @@ struct SourceEnd {
     /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
     /// and a libxml2 document are not counted.
     std::size_t peak_buffer_bytes = 0;
+    /// ParseEnd::unanswered: the cause of the boundary call that did not answer, empty when every call did.
+    std::string_view unanswered{};
 
     [[nodiscard]] CoverageState state() const noexcept { return tally.state(); }
     /// The first reason the source met, empty when it met none.
@@ -598,8 +602,8 @@ public:
     /// Decode::text its UTF-8 byte-order mark is stripped and UTF-16 or binary text is not given to `use`
     /// (partial, unsupported_encoding, so no parser adds a default row for it). Returns false
     /// when the collection must stop. An absent file is not an error (callers name their candidates). A
-    /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
-    /// further file call. `named`: a path a config file names (an include), or one a listing returned, spends
+    /// read the bounded call did not answer ends the source with the call's own cause in SourceEnd::unanswered, and
+    /// no further file call. `named`: a path a config file names (an include), or one a listing returned, spends
     /// the file bound whether or not it is there, and a file that is not there ends the source partial
     /// (named_file_absent); a plan candidate that was never listed does neither (the candidate list is its own
     /// bound, and its absence is the host not having the product).
@@ -659,7 +663,7 @@ public:
             return true;
         case ReadStatus::unanswered:
             files_dead_ = true; // a dead mount or a held slot answers the next file the same way
-            end_.note(CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(fr.answer)));
+            end_.unanswered = yuzu::agent::bounded_cause(fr.answer);
             return false;
         case ReadStatus::out_of_time: // the slice ended mid-file: no coverage change, the source resumes later
             end_.interrupted = true;
@@ -722,7 +726,7 @@ public:
             return std::nullopt;
         case ListStatus::unanswered:
             files_dead_ = true;
-            end_.note(CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(r.answer)));
+            end_.unanswered = yuzu::agent::bounded_cause(r.answer);
             return std::nullopt;
         case ListStatus::ok:
             break;
@@ -820,8 +824,8 @@ public:
         };
     }
 
-    /// One registry call: nullopt when it was not made or did not answer (noted with the call's own cause,
-    /// bounded_cause). A missing key (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3) is an empty answer; any
+    /// One registry call: nullopt when it was not made or did not answer (the call's own cause, bounded_cause, is
+    /// SourceEnd::unanswered). A missing key (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3) is an empty answer; any
     /// other error on the key is `unreadable`; a child cap is a reason. What a child or a value reports of
     /// itself is for the parser (detail::child_state, reg_probe): only error 2 there means absent.
     [[nodiscard]] std::optional<yuzu::agent::win::RegRead> reg(const yuzu::agent::win::RegRequest& req) {
@@ -830,7 +834,7 @@ public:
         auto r = b_.read_reg(req);
         if (r.status != yuzu::agent::BoundedStatus::Completed) {
             reg_dead_ = true; // an unanswered call: every later one would be refused the same way
-            end_.note(CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(r.status)));
+            end_.unanswered = yuzu::agent::bounded_cause(r.status);
             return std::nullopt;
         }
         if (r.win_error == detail::kErrorFileNotFound || r.win_error == detail::kErrorPathNotFound)
@@ -849,9 +853,9 @@ public:
     [[nodiscard]] SourceEnd finish(bool file_source) {
         // The row cap stops the parse through the sink's refusal, but it is a final end, not an interruption.
         const bool interrupted = end_.interrupted && !capped_;
-        if (file_source && !present_ && end_.state() == CoverageState::complete && !interrupted)
+        if (file_source && !present_ && end_.state() == CoverageState::complete && !interrupted && end_.unanswered.empty())
             end_.tally.add(CoverageState::complete, reason::absent);
-        return SourceEnd{end_.tally, interrupted, rows_, peak_};
+        return SourceEnd{end_.tally, interrupted, rows_, peak_, end_.unanswered};
     }
 
 private:
