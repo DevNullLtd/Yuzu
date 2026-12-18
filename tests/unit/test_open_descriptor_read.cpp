@@ -39,17 +39,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <fstream>
 #include <future>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <yuzu/agent/scoped_fd.hpp>
@@ -63,6 +68,14 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <semaphore.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/proc_info.h>
+#endif
 #endif
 
 using namespace std::chrono_literals;
@@ -693,5 +706,263 @@ TEST_CASE("a descriptor directory that is a link when the reader opens it is ref
 }
 
 #endif
+
+#if defined(__APPLE__)
+
+// ---------------------------------------------------------------------------------------------
+// #10227: what libproc answers for a live descriptor of every kind. Hidden (`[.]`): a measurement
+// that prints a table (ADR-3012 D4), not a regression test, so no count here is an assertion except
+// that a fixture the case holds is listed with its own type on both passes. The reader makes three
+// asks (vnode, socket, pipe) and drops a row whose ask answers EBADF or ENOTSUP as `vanished`; the
+// table says whether a descriptor that is still listed ever answers either, per kind, over this
+// process's own fixtures and over every process of the host. Run as a user and as root.
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+struct Answer {
+    std::uint32_t type = 0;
+    int err = 0; // errno of the ask the reader makes for this type; 0 when answered or no ask is made
+};
+using Pass = std::map<std::int32_t, Answer>; // descriptor number -> answer
+
+// The ask the reader makes for a descriptor of this type (flavour and size as the reader has them).
+int reader_ask_errno(int pid, const proc_fdinfo& entry) {
+    errno = 0;
+    int got = -1;
+    int want = 0;
+    switch (entry.proc_fdtype) {
+    case PROX_FDTYPE_VNODE: {
+        vnode_fdinfowithpath info{};
+        want = static_cast<int>(sizeof info);
+        got = ::proc_pidfdinfo(pid, entry.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, want);
+        break;
+    }
+    case PROX_FDTYPE_SOCKET: {
+        socket_fdinfo info{};
+        want = static_cast<int>(sizeof info);
+        got = ::proc_pidfdinfo(pid, entry.proc_fd, PROC_PIDFDSOCKETINFO, &info, want);
+        break;
+    }
+    case PROX_FDTYPE_PIPE: {
+        pipe_fdinfo info{};
+        want = static_cast<int>(sizeof info);
+        got = ::proc_pidfdinfo(pid, entry.proc_fd, PROC_PIDFDPIPEINFO, &info, want);
+        break;
+    }
+    default:
+        return 0; // the reader labels every other kind from its type alone
+    }
+    return got >= want ? 0 : (errno != 0 ? errno : EIO);
+}
+
+// One pass over one process; nullopt with the errno when libproc refuses the list itself.
+std::optional<Pass> pass_over(int pid, int& list_err) {
+    errno = 0;
+    const int bytes = ::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nullptr, 0);
+    if (bytes < 0 || (bytes == 0 && errno != 0)) {
+        list_err = errno != 0 ? errno : EIO;
+        return std::nullopt;
+    }
+    std::vector<proc_fdinfo> entries(static_cast<std::size_t>(bytes) / PROC_PIDLISTFD_SIZE + 32);
+    errno = 0;
+    const int filled = ::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, entries.data(),
+                                      static_cast<int>(entries.size() * PROC_PIDLISTFD_SIZE));
+    if (filled < 0 || (filled == 0 && errno != 0)) {
+        list_err = errno != 0 ? errno : EIO;
+        return std::nullopt;
+    }
+    Pass pass;
+    const std::size_t count =
+        std::min(static_cast<std::size_t>(filled) / PROC_PIDLISTFD_SIZE, entries.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        const int err = reader_ask_errno(pid, entries[i]);
+        pass[entries[i].proc_fd] = {entries[i].proc_fdtype, err};
+    }
+    return pass;
+}
+
+const char* kind_name(std::uint32_t type) {
+    switch (type) {
+    case PROX_FDTYPE_ATALK: return "atalk";
+    case PROX_FDTYPE_VNODE: return "vnode";
+    case PROX_FDTYPE_SOCKET: return "socket";
+    case PROX_FDTYPE_PSHM: return "pshm";
+    case PROX_FDTYPE_PSEM: return "psem";
+    case PROX_FDTYPE_KQUEUE: return "kqueue";
+    case PROX_FDTYPE_PIPE: return "pipe";
+    case PROX_FDTYPE_FSEVENTS: return "fsevents";
+    case PROX_FDTYPE_NETPOLICY: return "netpolicy";
+    case PROX_FDTYPE_CHANNEL: return "channel";
+    case PROX_FDTYPE_NEXUS: return "nexus";
+    default: return "unknown";
+    }
+}
+
+bool reader_asks(std::uint32_t type) {
+    return type == PROX_FDTYPE_VNODE || type == PROX_FDTYPE_SOCKET || type == PROX_FDTYPE_PIPE;
+}
+
+constexpr std::uint32_t kMeasuredTypes[] = {
+    PROX_FDTYPE_ATALK,    PROX_FDTYPE_VNODE,     PROX_FDTYPE_SOCKET,   PROX_FDTYPE_PSHM,
+    PROX_FDTYPE_PSEM,     PROX_FDTYPE_KQUEUE,    PROX_FDTYPE_PIPE,     PROX_FDTYPE_FSEVENTS,
+    PROX_FDTYPE_NETPOLICY, PROX_FDTYPE_CHANNEL,  PROX_FDTYPE_NEXUS};
+
+// Per kind, over the descriptors listed on pass 1: those still listed with the same type on pass 2
+// (`live`), and for those, the reader's ask answering each error on pass 1, on both passes, or any
+// other error.
+struct Tally {
+    std::size_t live = 0, asked = 0, ebadf = 0, ebadf_both = 0, enotsup = 0, enotsup_both = 0,
+                other_err = 0;
+    std::size_t gone_after_error = 0; // answered EBADF or ENOTSUP on pass 1, not listed on pass 2
+    std::map<int, std::size_t> other_errnos; // the errno of each other_err
+};
+
+void tally_pass(const Pass& first, const Pass& second, std::map<std::uint32_t, Tally>& out) {
+    for (const auto& [fd, a] : first) {
+        const auto again = second.find(fd);
+        const bool live = again != second.end() && again->second.type == a.type;
+        Tally& t = out[a.type];
+        const bool gone_error = !live && (a.err == EBADF || a.err == ENOTSUP);
+        if (gone_error)
+            ++t.gone_after_error;
+        if (!live)
+            continue;
+        ++t.live;
+        if (reader_asks(a.type))
+            ++t.asked;
+        if (a.err == EBADF) {
+            ++t.ebadf;
+            t.ebadf_both += again->second.err == EBADF;
+        } else if (a.err == ENOTSUP) {
+            ++t.enotsup;
+            t.enotsup_both += again->second.err == ENOTSUP;
+        } else if (a.err != 0) {
+            ++t.other_err;
+            ++t.other_errnos[a.err];
+        }
+    }
+}
+
+void print_table(const char* scope, const std::map<std::uint32_t, Tally>& tallies) {
+    for (const std::uint32_t type : kMeasuredTypes) {
+        const auto it = tallies.find(type);
+        if (it == tallies.end() || it->second.live == 0) {
+            std::printf("measure: scope=%s kind=%s live=0 not_covered\n", scope, kind_name(type));
+            continue;
+        }
+        const Tally& t = it->second;
+        std::printf("measure: scope=%s kind=%s live=%zu asked=%zu ebadf=%zu ebadf_both=%zu "
+                    "enotsup=%zu enotsup_both=%zu other_err=%zu gone_after_error=%zu\n",
+                    scope, kind_name(type), t.live, t.asked, t.ebadf, t.ebadf_both, t.enotsup,
+                    t.enotsup_both, t.other_err, t.gone_after_error);
+        for (const auto& [err, n] : t.other_errnos)
+            std::printf("measure: scope=%s kind=%s other_errno=%d count=%zu\n", scope,
+                        kind_name(type), err, n);
+    }
+    for (const auto& [type, t] : tallies)
+        if (std::string_view{kind_name(type)} == "unknown")
+            std::printf("measure: scope=%s kind=unknown type=%u live=%zu ebadf=%zu enotsup=%zu\n",
+                        scope, type, t.live, t.ebadf, t.enotsup);
+}
+
+} // namespace
+
+TEST_CASE("libproc answers for a live descriptor of every kind (#10227 measurement)",
+          "[.][open_descriptors_measure][agent]") {
+    const int self = static_cast<int>(::getpid());
+    int list_err = 0;
+    const auto before = pass_over(self, list_err);
+    REQUIRE(before.has_value());
+
+    // One live descriptor of each kind that needs no private interface. fsevents has none: its
+    // clone ioctl is private, so it is counted in the host sweep (fseventsd holds them; as root).
+    const auto path = yuzu::test::unique_temp_path("yuzu_test_open_measure-");
+    yuzu::test::ScopeExit remove_file{[&] {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }};
+    yuzu::agent::ScopedFd file(::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600));
+    REQUIRE(file.valid());
+    int pipe_ends[2];
+    REQUIRE(::pipe(pipe_ends) == 0);
+    yuzu::agent::ScopedFd pipe_read(pipe_ends[0]), pipe_write(pipe_ends[1]);
+    yuzu::agent::ScopedFd tcp(::socket(AF_INET, SOCK_STREAM, 0)), udp(::socket(AF_INET, SOCK_DGRAM, 0));
+    REQUIRE((tcp.valid() && udp.valid()));
+    yuzu::agent::ScopedFd queue(::kqueue());
+    REQUIRE(queue.valid());
+    // Names are salted with the pid and unlinked at once, so two runs never meet.
+    const std::string shm_name = "/yuzu_test_m" + std::to_string(self);
+    yuzu::agent::ScopedFd shm(::shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    REQUIRE(shm.valid());
+    ::shm_unlink(shm_name.c_str());
+    const std::string sem_name = "/yuzu_test_s" + std::to_string(self);
+    sem_t* const sem = ::sem_open(sem_name.c_str(), O_CREAT | O_EXCL, 0600, 0);
+    REQUIRE(sem != SEM_FAILED);
+    ::sem_unlink(sem_name.c_str());
+    yuzu::test::ScopeExit close_sem{[&] { ::sem_close(sem); }};
+
+    const auto first = pass_over(self, list_err);
+    REQUIRE(first.has_value());
+    const auto second = pass_over(self, list_err);
+    REQUIRE(second.has_value());
+    const struct {
+        int fd;
+        std::uint32_t type;
+    } fixtures[] = {{file.get(), PROX_FDTYPE_VNODE},       {pipe_read.get(), PROX_FDTYPE_PIPE},
+                    {pipe_write.get(), PROX_FDTYPE_PIPE},  {tcp.get(), PROX_FDTYPE_SOCKET},
+                    {udp.get(), PROX_FDTYPE_SOCKET},       {queue.get(), PROX_FDTYPE_KQUEUE},
+                    {shm.get(), PROX_FDTYPE_PSHM}};
+    for (const auto& fixture : fixtures)
+        for (const Pass* pass : {&*first, &*second}) {
+            const auto it = pass->find(fixture.fd);
+            REQUIRE(it != pass->end());
+            CHECK(it->second.type == fixture.type);
+        }
+    // sem_open hands back no descriptor number: the semaphore is the one new PSEM entry.
+    std::size_t new_psem = 0;
+    for (const auto& [fd, a] : *first)
+        new_psem += a.type == PROX_FDTYPE_PSEM && !before->contains(fd) && second->contains(fd);
+    CHECK(new_psem >= 1);
+
+    std::map<std::uint32_t, Tally> own;
+    tally_pass(*first, *second, own);
+    print_table("own", own);
+
+    // The sweep: every process the host lists, twice, a full pass apart.
+    const int count = ::proc_listallpids(nullptr, 0);
+    REQUIRE(count > 0);
+    std::vector<int> pids(static_cast<std::size_t>(count) + 64);
+    const int filled = ::proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(int)));
+    REQUIRE(filled > 0);
+    pids.resize(static_cast<std::size_t>(filled));
+    std::map<int, Pass> pass_one;
+    std::size_t refused = 0, refused_eperm = 0, refused_esrch = 0;
+    for (const int pid : pids) {
+        if (pid == 0)
+            continue;
+        if (auto pass = pass_over(pid, list_err)) {
+            pass_one.emplace(pid, std::move(*pass));
+        } else {
+            ++refused;
+            refused_eperm += list_err == EPERM;
+            refused_esrch += list_err == ESRCH;
+        }
+    }
+    std::map<std::uint32_t, Tally> sweep;
+    std::size_t listed_twice = 0;
+    for (const auto& [pid, one] : pass_one) {
+        if (const auto two = pass_over(pid, list_err)) {
+            ++listed_twice;
+            tally_pass(one, *two, sweep);
+        }
+    }
+    std::printf("measure: uid=%d euid=%d pids=%zu listed_twice=%zu list_refused=%zu eperm=%zu "
+                "esrch=%zu\n",
+                static_cast<int>(::getuid()), static_cast<int>(::geteuid()), pids.size(),
+                listed_twice, refused, refused_eperm, refused_esrch);
+    print_table("sweep", sweep);
+}
+
+#endif // __APPLE__
 
 #endif
