@@ -1592,7 +1592,7 @@ TEST_CASE("workflow execute: a four-eyes refusal at send time writes a denied ro
         INFO(row.token << " retries=" << row.retries);
         Fx f;
         f.step_ids = {"i-ro", "i-change", "i-ro2"};
-        f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+        f.defs["i-change"] = def("i-change", "files", "create_temp");
         f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
         f.step_retries = {{0, 0}, {row.retries, 0}, {0, 0}};
         f.engine_retries = row.retries;
@@ -1676,7 +1676,7 @@ TEST_CASE("workflow execute: a four-eyes refusal that a retry gets past does not
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1713,7 +1713,7 @@ TEST_CASE(
     "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1749,7 +1749,7 @@ TEST_CASE("workflow execute: a refusal a retry got past, then a refusal that sta
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2", "i-ro3"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.defs["i-ro3"] = def("i-ro3", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}, {0, 0}};
@@ -1798,7 +1798,7 @@ TEST_CASE("workflow execute: a four-eyes stop that sent something names the last
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1849,7 +1849,7 @@ TEST_CASE("workflow execute: a server stop outranks a four-eyes stop on the answ
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1885,7 +1885,7 @@ TEST_CASE("workflow execute: a shutdown during a four-eyes retry wait with nothi
           "[workflow][twin][security][authorize][four_eyes][outcome][metrics]") {
     Fx f;
     f.step_ids = {"i-change"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.step_retries = {{1, 0}};
     f.engine_retries = 1;
     f.interrupt_during_retry_wait = true;
