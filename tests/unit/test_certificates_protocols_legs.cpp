@@ -274,7 +274,7 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
         std::vector<std::pair<std::string, std::string>> out;
         for (const auto& s : plan)
             if (s.source_kind == "unsupported")
-                out.emplace_back(std::string(s.id), collect_source(s, Boundaries{}, [](const Row&) { return true; }).reason.str());
+                out.emplace_back(std::string(s.id), collect_source(s, Boundaries{}, [](const Row&) { return true; }).reason().str());
         return out;
     };
     using Pairs = std::vector<std::pair<std::string, std::string>>;
@@ -295,17 +295,17 @@ TEST_CASE("protocols legs: every source over empty boundaries ends with a covera
             CHECK_FALSE(g.end.interrupted);
             CHECK(g.end.rows == g.rows.size());
             if (s.source_kind == "unsupported") {
-                CHECK(g.end.state == CoverageState::unsupported);
+                CHECK(g.end.state() == CoverageState::unsupported);
                 CHECK(f.calls.empty());
             } else if (s.source_kind == "file") {
-                CHECK((g.end.state == CoverageState::complete || g.end.state == CoverageState::unsupported));
+                CHECK((g.end.state() == CoverageState::complete || g.end.state() == CoverageState::unsupported));
             }
         }
     Fake f;
     const auto g = collect(find(plan_windows(), "win.ldaps"), f);
-    CHECK(g.end.reason == reason::implicit_certificate_selection);
-    CHECK(collect(find(plan_windows(), "win.nginx"), f).end.reason == reason::no_fixed_location);
-    CHECK(collect(find(plan_windows(), "win.ipsec"), f).end.reason == reason::ipsec_policy_format);
+    CHECK(g.end.reason() == reason::implicit_certificate_selection);
+    CHECK(collect(find(plan_windows(), "win.nginx"), f).end.reason() == reason::no_fixed_location);
+    CHECK(collect(find(plan_windows(), "win.ipsec"), f).end.reason() == reason::ipsec_policy_format);
 }
 
 TEST_CASE("protocols legs: an absent file is complete with reason absent, an unreadable one is inaccessible",
@@ -313,36 +313,36 @@ TEST_CASE("protocols legs: an absent file is complete with reason absent, an unr
     Fake f;
     const auto& sshd = find(plan_linux(), "linux.sshd");
     auto g = collect(sshd, f);
-    CHECK(g.end.state == CoverageState::complete);
-    CHECK(g.end.reason == reason::absent);
+    CHECK(g.end.state() == CoverageState::complete);
+    CHECK(g.end.reason() == reason::absent);
     CHECK(g.rows.empty()); // no file, no evidence: a default row would claim an sshd that was never seen
 
     f.file_status["/etc/ssh/sshd_config"] = ReadStatus::unreadable;
     g = collect(sshd, f);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::unreadable);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::unreadable);
     CHECK(g.rows.empty());
 
     f.file_status["/etc/ssh/sshd_config"] = ReadStatus::refused_mount;
-    CHECK(collect(sshd, f).end.reason == reason::refused_mount);
+    CHECK(collect(sshd, f).end.reason() == reason::refused_mount);
 
     f.file_status["/etc/ssh/sshd_config"] = ReadStatus::mount_table_unreadable;
     g = collect(sshd, f);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::mount_table_unreadable);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::mount_table_unreadable);
 
     f.file_status["/etc/ssh/sshd_config"] = ReadStatus::over_bound;
     g = collect(sshd, f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::config_over_parse_bound);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::config_over_parse_bound);
 
     // a listing refused for want of a mount table is its own reason too
     Fake d;
     d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
     d.dir_status["/etc/nginx/conf.d"] = ListStatus::mount_table_unreadable;
     g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::mount_table_unreadable);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::mount_table_unreadable);
 }
 
 TEST_CASE("protocols legs: a read the bounded call did not answer ends the source with the call's own cause",
@@ -360,8 +360,8 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
         f.file_answer["/etc/ssh/b.conf"] = how;
         const auto g = collect(find(plan_linux(), "linux.sshd"), f);
         INFO(token);
-        CHECK(g.end.state == CoverageState::inaccessible);
-        CHECK(g.end.reason.view() == token);
+        CHECK(g.end.state() == CoverageState::inaccessible);
+        CHECK(g.end.reason().view() == token);
         CHECK_FALSE(g.end.interrupted);
         CHECK(f.calls == std::vector<std::string>{"read /etc/ssh/sshd_config", "read /etc/ssh/a.conf", "read /etc/ssh/b.conf"});
         REQUIRE(g.rows.size() == 1);
@@ -376,7 +376,7 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
     d.dirs["/etc/nginx/conf.d"] = {"x.conf"};
     d.files["/etc/nginx/conf.d/x.conf"] = "http { }\n";
     const auto g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.reason.view() == "call_in_progress");
+    CHECK(g.end.reason().view() == "call_in_progress");
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "read /etc/nginx/a.conf"});
 }
 
@@ -390,8 +390,8 @@ TEST_CASE("protocols legs: a read the slice clock cut interrupts the source and 
     f.file_status["/etc/ssh/b.conf"] = ReadStatus::out_of_time; // the read of the LAST boundary call of the slice
     const auto g = collect(find(plan_linux(), "linux.sshd"), f);
     CHECK(g.end.interrupted);
-    CHECK(g.end.state == CoverageState::complete); // no gap: the source is resumed, not closed
-    CHECK(g.end.reason.empty());
+    CHECK(g.end.state() == CoverageState::complete); // no gap: the source is resumed, not closed
+    CHECK(g.end.reason().empty());
     CHECK(f.calls == std::vector<std::string>{"read /etc/ssh/sshd_config", "read /etc/ssh/a.conf", "read /etc/ssh/b.conf"});
 
     // a single-file source cut mid-read is interrupted too, never `absent` and never a gap
@@ -399,8 +399,8 @@ TEST_CASE("protocols legs: a read the slice clock cut interrupts the source and 
     one.file_status["/etc/ssh/sshd_config"] = ReadStatus::out_of_time;
     const auto h = collect(find(plan_linux(), "linux.sshd"), one);
     CHECK(h.end.interrupted);
-    CHECK(h.end.state == CoverageState::complete);
-    CHECK(h.end.reason.empty());
+    CHECK(h.end.state() == CoverageState::complete);
+    CHECK(h.end.reason().empty());
     CHECK(h.rows.empty());
 }
 
@@ -413,8 +413,8 @@ TEST_CASE("protocols legs: a matching link, mount point or special file is a cov
     f.files["/etc/nginx/sites-enabled/plain"] = "http { ssl_protocols TLSv1; }\n";
     f.skipped["/etc/nginx/sites-enabled"] = {{"default", reason::link_not_followed}};
     auto g = collect(find(plan_linux(), "linux.nginx"), f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::link_not_followed);
     CHECK(g.rows.size() == 1); // what could be read still is
     CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/nginx/sites-enabled/default") == 0);
 
@@ -423,12 +423,12 @@ TEST_CASE("protocols legs: a matching link, mount point or special file is a cov
     m.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
     m.dirs["/etc/nginx/conf.d"] = {};
     m.skipped["/etc/nginx/conf.d"] = {{"README", reason::link_not_followed}, {"a.conf", reason::refused_mount}};
-    CHECK(collect(find(plan_linux(), "linux.nginx"), m).end.reason == reason::refused_mount);
+    CHECK(collect(find(plan_linux(), "linux.nginx"), m).end.reason() == reason::refused_mount);
     m.skipped["/etc/nginx/conf.d"] = {{"b.conf", reason::not_regular}};
-    CHECK(collect(find(plan_linux(), "linux.nginx"), m).end.reason == reason::not_regular);
+    CHECK(collect(find(plan_linux(), "linux.nginx"), m).end.reason() == reason::not_regular);
     m.skipped["/etc/nginx/conf.d"] = {{"README", reason::link_not_followed}};
     g = collect(find(plan_linux(), "linux.nginx"), m);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
 
     // a link in the place of a wildcard directory component (/usr/lib/jvm/<jdk>/...)
     Fake j;
@@ -436,8 +436,8 @@ TEST_CASE("protocols legs: a matching link, mount point or special file is a cov
     j.skipped["/usr/lib/jvm"] = {{"java-17-openjdk-amd64", reason::link_not_followed}};
     j.files["/usr/lib/jvm/java-1.17.0-openjdk-amd64/conf/security/java.security"] = "jdk.tls.disabledAlgorithms=SSLv3\n";
     g = collect(find(plan_linux(), "linux.java"), j);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::link_not_followed);
     CHECK(g.rows.size() == 1);
 
     // a spelling the reader refuses, in an include: a refused path, not an absent file and not `unreadable`
@@ -445,15 +445,15 @@ TEST_CASE("protocols legs: a matching link, mount point or special file is a cov
     odd.files["/etc/nginx/nginx.conf"] = nginx_with_include("/etc/./x.conf");
     odd.file_status["/etc/./x.conf"] = ReadStatus::invalid;
     g = collect(find(plan_linux(), "linux.nginx"), odd);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_path_refused);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_path_refused);
 
     // a single file the reader answers `link` to
     Fake s;
     s.file_status["/etc/ssh/sshd_config"] = ReadStatus::link;
     g = collect(find(plan_linux(), "linux.sshd"), s);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::link_not_followed);
     CHECK(g.rows.empty());
 }
 
@@ -462,13 +462,13 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     f.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
     f.dir_status["/etc/nginx/conf.d"] = ListStatus::link;
     auto g = collect(find(plan_linux(), "linux.nginx"), f);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::link_not_followed);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::link_not_followed);
 
     f.dir_status["/etc/nginx/conf.d"] = ListStatus::invalid; // a spelling the reader refuses: never `absent`
     g = collect(find(plan_linux(), "linux.nginx"), f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_path_refused);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_path_refused);
 
     // an unanswered listing call stops the source: no later include is read or listed
     Fake d;
@@ -478,8 +478,8 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     d.dir_status["/etc/nginx/conf.d"] = ListStatus::unanswered;
     d.dir_answer["/etc/nginx/conf.d"] = Bounded::Abandoned;
     g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason.view() == "abandoned_call_pending");
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason().view() == "abandoned_call_pending");
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "list /etc/nginx/conf.d"});
 }
 
@@ -491,8 +491,8 @@ TEST_CASE("protocols legs: crypto-policies is three sources of one family and on
         Fake f;
         const auto g = collect(find(plan_linux(), id), f);
         INFO(id);
-        CHECK(g.end.state == CoverageState::unsupported);
-        CHECK(g.end.reason == reason::no_system_policy_file);
+        CHECK(g.end.state() == CoverageState::unsupported);
+        CHECK(g.end.reason() == reason::no_system_policy_file);
     }
 
     Fake f;
@@ -501,12 +501,12 @@ TEST_CASE("protocols legs: crypto-policies is three sources of one family and on
     f.files["/etc/crypto-policies/back-ends/opensshserver.config"] = "MACs hmac-sha2-256\n";
     f.files["/etc/crypto-policies/back-ends/libreswan.config"] = "conn %default\n  ike=aes256-sha2\n";
     const auto t = collect(find(plan_linux(), tls), f);
-    CHECK(t.end.state == CoverageState::complete);
+    CHECK(t.end.state() == CoverageState::complete);
     REQUIRE(t.rows.size() == 1); // only TLS rows: the other back-ends are other sources
     CHECK(t.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
 
     const auto h = collect(find(plan_linux(), ssh), f);
-    CHECK(h.end.state == CoverageState::complete);
+    CHECK(h.end.state() == CoverageState::complete);
     REQUIRE(h.rows.size() == 2);
     CHECK(h.rows[0].starts_with("proto|ssh|openssh|client|explicit|linux.crypto_policies_ssh|"));
     CHECK(h.rows[0].find("|ciphers|aes256-ctr") != std::string::npos);
@@ -514,7 +514,7 @@ TEST_CASE("protocols legs: crypto-policies is three sources of one family and on
     CHECK(h.rows[1].find("|macs|hmac-sha2-256") != std::string::npos);
 
     const auto i = collect(find(plan_linux(), ipsec), f);
-    CHECK(i.end.state == CoverageState::complete);
+    CHECK(i.end.state() == CoverageState::complete);
     REQUIRE(i.rows.size() == 1);
     CHECK(i.rows[0].starts_with("proto|ipsec|libreswan|both|explicit|linux.crypto_policies_ipsec|"));
 
@@ -526,8 +526,8 @@ TEST_CASE("protocols legs: crypto-policies is three sources of one family and on
         link.file_status[path] = ReadStatus::link;
         const auto g = collect(find(plan_linux(), id), link);
         INFO(id);
-        CHECK(g.end.state == CoverageState::inaccessible);
-        CHECK(g.end.reason == reason::link_not_followed);
+        CHECK(g.end.state() == CoverageState::inaccessible);
+        CHECK(g.end.reason() == reason::link_not_followed);
     }
 }
 
@@ -556,39 +556,39 @@ TEST_CASE("protocols legs: permission_denied and changed end a file, a listing a
         Fake f;
         f.file_status["/etc/ssh/sshd_config"] = status;
         const auto g = collect(sshd, f);
-        CHECK(g.end.state == CoverageState::inaccessible);
-        CHECK(g.end.reason == token);
+        CHECK(g.end.state() == CoverageState::inaccessible);
+        CHECK(g.end.reason() == token);
         CHECK(g.rows.empty());
     }
     Fake whole; // the control: the same source read whole is complete
     whole.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
-    CHECK(collect(sshd, whole).end.state == CoverageState::complete);
+    CHECK(collect(sshd, whole).end.state() == CoverageState::complete);
 
     Fake d; // a listing the OS refused to the agent
     d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
     d.dir_status["/etc/nginx/conf.d"] = ListStatus::permission_denied;
     auto g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::permission_denied);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::permission_denied);
     Fake listed; // the control: the listing answers
     listed.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
     listed.dirs["/etc/nginx/conf.d"] = {};
-    CHECK(collect(find(plan_linux(), "linux.nginx"), listed).end.state == CoverageState::complete);
+    CHECK(collect(find(plan_linux(), "linux.nginx"), listed).end.state() == CoverageState::complete);
 
     const std::string ciphers = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers";
     Fake r; // a registry KEY the agent may not read
     r.regs[ciphers] = reg_children({});
     r.regs[ciphers].win_error = 5;
     g = collect(find(plan_windows(), "win.schannel.ciphers"), r);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::permission_denied);
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::permission_denied);
     Fake other; // any other error on the key stays unreadable
     other.regs[ciphers] = reg_children({});
     other.regs[ciphers].win_error = 1117;
-    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), other).end.reason == reason::unreadable);
+    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), other).end.reason() == reason::unreadable);
     Fake ok; // the control: the key reads
     ok.regs[ciphers] = reg_children({child("RC4 128/128", {dword("Enabled", 0)})});
-    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), ok).end.state == CoverageState::complete);
+    CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), ok).end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols legs: an include cycle stops at kMaxSourceRows with partial source_row_cap, and the sink saw exactly the cap",
@@ -602,8 +602,8 @@ TEST_CASE("protocols legs: an include cycle stops at kMaxSourceRows with partial
     const auto g = collect(find(plan_linux(), "linux.nginx"), f);
     CHECK(g.rows.size() == kMaxSourceRows);
     CHECK(g.end.rows == kMaxSourceRows);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::source_row_cap);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::source_row_cap);
     CHECK_FALSE(g.end.interrupted); // a final end, not a stop to resume
 
     // control: one pass of the same file, with no cycle, is under the cap and complete
@@ -611,7 +611,7 @@ TEST_CASE("protocols legs: an include cycle stops at kMaxSourceRows with partial
     once.files["/etc/nginx/nginx.conf"] = conf.substr(0, conf.find("include ")) + "}\n";
     const auto h = collect(find(plan_linux(), "linux.nginx"), once);
     CHECK(h.rows.size() == 6000);
-    CHECK(h.end.state == CoverageState::complete);
+    CHECK(h.end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols legs: SourceEnd::rows counts the rows the sink accepted, not the one it refused", "[protocols][legs]") {
@@ -640,8 +640,8 @@ TEST_CASE("protocols legs: 64 oversize includes cause at most kMaxOversizeReads 
     const auto big_reads = std::count_if(f.calls.begin(), f.calls.end(),
                                          [](const std::string& c) { return c.starts_with("read /etc/nginx/big"); });
     CHECK(static_cast<std::size_t>(big_reads) == kMaxOversizeReads);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::config_over_parse_bound);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::config_over_parse_bound);
 
     // control: the same includes, each a small file, are all read
     Fake small;
@@ -662,7 +662,7 @@ TEST_CASE("protocols legs: source_outcome reads an interrupted complete source a
     for (const auto state : {CoverageState::partial, CoverageState::inaccessible, CoverageState::unsupported,
                              CoverageState::not_attempted}) {
         e.interrupted = false;
-        e.state = state;
+        e.tally = ended_in(state, {}).tally;
         CHECK(source_outcome(e) != SourceOutcome::complete);
         CHECK(source_outcome(e) != SourceOutcome::continuing);
         e.interrupted = true;
@@ -686,8 +686,8 @@ TEST_CASE("protocols legs: a registry child listing cut at the cap yields regist
     Fake f;
     f.regs[tls10] = reg_children({child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})}, true);
     const auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::registry_child_cap);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::registry_child_cap);
     for (const auto& row : g.rows)
         if (row.find("TLS 1.0") != std::string::npos)
             CHECK(row.find("|server|") == std::string::npos); // no default row invents the Server role
@@ -720,7 +720,7 @@ TEST_CASE("protocols legs: every reason a source ends with is in the shared reas
                 };
                 const auto end = collect_source(spec, denied, [](const Row&) { return true; });
                 INFO(spec.id);
-                CHECK((end.reason.empty() || sc::is_reason(end.reason.view())));
+                CHECK((end.reason().empty() || sc::is_reason(end.reason().view())));
             }
         }
     }
@@ -738,8 +738,8 @@ TEST_CASE("protocols legs: a registry that does not answer, and the 256-child ca
         f.reg_status = how;
         const auto u = collect(find(plan_windows(), "win.schannel.protocols"), f);
         INFO(token);
-        CHECK(u.end.state == CoverageState::inaccessible);
-        CHECK(u.end.reason.view() == token);
+        CHECK(u.end.state() == CoverageState::inaccessible);
+        CHECK(u.end.reason().view() == token);
         CHECK(f.calls.size() == 1);
     }
     Got g;
@@ -748,15 +748,15 @@ TEST_CASE("protocols legs: a registry that does not answer, and the 256-child ca
     c.regs["SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers"] =
         reg_children({child("RC4 128/128", {dword("Enabled", 0)})}, true);
     g = collect(find(plan_windows(), "win.schannel.ciphers"), c);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::registry_child_cap);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::registry_child_cap);
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("|cipher=RC4 128/128|enabled|no") != std::string::npos);
 
     // An absent protocol key is one default row per protocol and claims nothing.
     Fake e;
     g = collect(find(plan_windows(), "win.schannel.protocols"), e);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     REQUIRE(g.rows.size() == 10);
     CHECK(g.rows[0].find("|default|") != std::string::npos);
     CHECK(g.rows[0].find("os_default") != std::string::npos);
@@ -770,8 +770,8 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     Fake c;
     c.regs[tls10] = reg_children({refused, child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
     const auto g = collect(find(plan_windows(), "win.schannel.protocols"), c);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::permission_denied); // ERROR_ACCESS_DENIED names itself
+    CHECK(g.end.state() == CoverageState::inaccessible);
+    CHECK(g.end.reason() == reason::permission_denied); // ERROR_ACCESS_DENIED names itself
     // a default row of the refused role: scope `protocol=TLS 1.0`, role client, origin default
     const auto client_defaults = [](const Got& got) {
         return std::count_if(got.rows.begin(), got.rows.end(), [](const std::string& row) {
@@ -791,7 +791,7 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     Fake d;
     d.regs[tls10] = reg_children({gone, child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
     const auto h = collect(find(plan_windows(), "win.schannel.protocols"), d);
-    CHECK(h.end.state == CoverageState::complete);
+    CHECK(h.end.state() == CoverageState::complete);
 
     // An RDP value refused: unreadable, no default row.
     win::RegValue denied;
@@ -800,8 +800,8 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     Fake r;
     r.regs["SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp"] = reg_children({child("", {denied})});
     const auto q = collect(find(plan_windows(), "win.rdp"), r);
-    CHECK(q.end.state == CoverageState::inaccessible);
-    CHECK(q.end.reason == reason::unreadable);
+    CHECK(q.end.state() == CoverageState::inaccessible);
+    CHECK(q.end.reason() == reason::unreadable);
     REQUIRE(!q.rows.empty());
     CHECK(q.rows[0].find("|rdp-tcp|security_layer|unreadable") != std::string::npos);
 }
@@ -842,8 +842,8 @@ TEST_CASE("protocols legs: the SQL Server instance key is host data taken only t
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("instance=MSSQL16.MSSQLSERVER|force_encryption|yes") != std::string::npos);
     // Two names the report will not put into a path were refused, and the source says so.
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::malformed_config);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::malformed_config);
 }
 
 TEST_CASE("protocols legs: a refused SQL Server instance name or key is a coverage reason and the next instance is still read",
@@ -857,8 +857,8 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
     const auto g = collect(find(plan_windows(), "win.sqlserver"), a);
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("instance=MSSQL16.OK|force_encryption|yes") != std::string::npos);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::malformed_config);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::malformed_config);
 
     // An instance key the registry refuses (win_error 5) does not hide the next instance.
     Fake b;
@@ -871,8 +871,8 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
     const auto h = collect(find(plan_windows(), "win.sqlserver"), b);
     REQUIRE(h.rows.size() == 1);
     CHECK(h.rows[0].find("instance=MSSQL16.B|force_encryption|no") != std::string::npos);
-    CHECK(h.end.state == CoverageState::inaccessible);
-    CHECK(h.end.reason == reason::permission_denied);
+    CHECK(h.end.state() == CoverageState::inaccessible);
+    CHECK(h.end.reason() == reason::permission_denied);
     CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL15.A"),
                                               "reg " + netlib("MSSQL16.B")});
 
@@ -900,7 +900,7 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     only64.regs[root] = reg_children({child("MSSQL16.SIXTYFOUR")});
     only64.regs[netlib("MSSQL16.SIXTYFOUR")] = with_one_value(1);
     const auto a = collect(find(plan_windows(), "win.sqlserver"), only64);
-    CHECK(a.end.state == CoverageState::complete);
+    CHECK(a.end.state() == CoverageState::complete);
     CHECK(instance_rows(a, "MSSQL16.SIXTYFOUR") == 1);
     CHECK(only64.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SIXTYFOUR")});
 
@@ -909,7 +909,7 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     only32.regs32[root] = reg_children({child("MSSQL12.THIRTYTWO")});
     only32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
     const auto b = collect(find(plan_windows(), "win.sqlserver"), only32);
-    CHECK(b.end.state == CoverageState::complete);
+    CHECK(b.end.state() == CoverageState::complete);
     REQUIRE(instance_rows(b, "MSSQL12.THIRTYTWO") == 1);
     CHECK(only32.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg32 " + netlib("MSSQL12.THIRTYTWO")});
     const auto row32 = *std::find_if(b.rows.begin(), b.rows.end(), [](const std::string& r) { return r.find("instance=") != std::string::npos; });
@@ -921,8 +921,8 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     bad32.regs32[root] = reg_children({child("MSSQL12.#X"), child("MSSQL12.THIRTYTWO")});
     bad32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
     const auto g32 = collect(find(plan_windows(), "win.sqlserver"), bad32);
-    CHECK(g32.end.state == CoverageState::partial);
-    CHECK(g32.end.reason == reason::malformed_config);
+    CHECK(g32.end.state() == CoverageState::partial);
+    CHECK(g32.end.reason() == reason::malformed_config);
     CHECK(instance_rows(g32, "MSSQL12.THIRTYTWO") == 1);
     CHECK(bad32.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg32 " + netlib("MSSQL12.THIRTYTWO")});
 
@@ -933,7 +933,7 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     both.regs[netlib("MSSQL16.SHARED")] = with_one_value(1);
     both.regs32[netlib("MSSQL12.ONLY32")] = with_one_value(0);
     const auto c = collect(find(plan_windows(), "win.sqlserver"), both);
-    CHECK(c.end.state == CoverageState::complete);
+    CHECK(c.end.state() == CoverageState::complete);
     CHECK(instance_rows(c, "MSSQL16.SHARED") == 1);
     CHECK(instance_rows(c, "MSSQL12.ONLY32") == 1);
     CHECK(both.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SHARED"),
@@ -948,8 +948,8 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     refused.win_error = 5;
     denied.regs32[root] = refused;
     const auto d = collect(find(plan_windows(), "win.sqlserver"), denied);
-    CHECK(d.end.state == CoverageState::inaccessible);
-    CHECK(d.end.reason == reason::permission_denied);
+    CHECK(d.end.state() == CoverageState::inaccessible);
+    CHECK(d.end.reason() == reason::permission_denied);
     CHECK(instance_rows(d, "MSSQL16.SIXTYFOUR") == 1);
 }
 
@@ -967,7 +967,7 @@ TEST_CASE("protocols legs: IIS bindings join HTTP.sys through the registry and t
     hash.bytes.assign(20, 0xAB);
     f.regs["SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\SslBindingInfo"] = reg_children({child("0.0.0.0:443", {hash})});
     const auto g = collect(find(plan_windows(), "win.iis"), f);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("|sha1|abababababababababababababababababababab|") != std::string::npos);
 
@@ -976,8 +976,8 @@ TEST_CASE("protocols legs: IIS bindings join HTTP.sys through the registry and t
     b.windir.clear();
     const RowSink sink = [](const Row&) { return true; };
     const auto end = collect_source(find(plan_windows(), "win.iis"), b, sink);
-    CHECK(end.state == CoverageState::not_attempted);
-    CHECK(end.reason == reason::path_unresolved);
+    CHECK(end.state() == CoverageState::not_attempted);
+    CHECK(end.reason() == reason::path_unresolved);
     CHECK(none.calls.empty());
 }
 
@@ -988,8 +988,8 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     for (int i = 1; i <= 6; ++i)
         f.files["/etc/nginx/n" + std::to_string(i) + ".conf"] = nginx_with_include("n" + std::to_string(i + 1) + ".conf");
     auto g = collect(find(plan_linux(), "linux.nginx"), f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_depth);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_depth);
     // main + 4 levels of include were read, the fifth was not
     CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 5);
 
@@ -1003,8 +1003,8 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
         many.files[std::string("/etc/nginx/conf.d/") + name] = "http { }\n";
     }
     g = collect(find(plan_linux(), "linux.nginx"), many);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_files);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_files);
     // the main file and the glob's listing each took one unit of the bound, so 62 of the matches were read
     CHECK(std::count_if(many.calls.begin(), many.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 63);
 
@@ -1019,8 +1019,8 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     }
     absent.files["/etc/nginx/nginx.conf"] = includes + "}\n";
     g = collect(find(plan_linux(), "linux.nginx"), absent);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::named_file_absent);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::named_file_absent);
     CHECK(std::count_if(absent.calls.begin(), absent.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
 
     // a listing that was cut
@@ -1030,12 +1030,12 @@ TEST_CASE("protocols legs: include depth, the file count and a truncated listing
     cut.truncated_dirs = {"/etc/nginx/conf.d"};
     cut.files["/etc/nginx/conf.d/a.conf"] = "http { }\n";
     g = collect(find(plan_linux(), "linux.nginx"), cut);
-    CHECK(g.end.reason == reason::include_entries);
+    CHECK(g.end.reason() == reason::include_entries);
 
     // an include the grammar cannot resolve
     Fake odd;
     odd.files["/etc/nginx/nginx.conf"] = nginx_with_include("~/x.conf");
-    CHECK(collect(find(plan_linux(), "linux.nginx"), odd).end.reason == reason::include_unsupported);
+    CHECK(collect(find(plan_linux(), "linux.nginx"), odd).end.reason() == reason::include_unsupported);
 }
 
 TEST_CASE("protocols legs: a file a config names, or a listing returned, that is not there is never a complete source",
@@ -1044,8 +1044,8 @@ TEST_CASE("protocols legs: a file a config names, or a listing returned, that is
     Fake single;
     single.files["/etc/nginx/nginx.conf"] = nginx_with_include("gone.conf");
     auto g = collect(find(plan_linux(), "linux.nginx"), single);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::named_file_absent);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::named_file_absent);
 
     // A glob match the listing returned and the read then found gone.
     Fake glob;
@@ -1053,25 +1053,25 @@ TEST_CASE("protocols legs: a file a config names, or a listing returned, that is
     glob.dirs["/etc/nginx/conf.d"] = {"a.conf", "b.conf"};
     glob.files["/etc/nginx/conf.d/a.conf"] = "http { }\n"; // b.conf vanished between the listing and its read
     g = collect(find(plan_linux(), "linux.nginx"), glob);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::named_file_absent);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::named_file_absent);
 
     // A plan candidate whose LEAF is a wildcard came from a listing too.
     Fake leaf;
     leaf.dirs["/etc/wpa_supplicant"] = {"a.conf"}; // listed, then gone
     g = collect(find(plan_linux(), "linux.wpa_supplicant"), leaf);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::named_file_absent);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::named_file_absent);
 
     // A plan candidate that was never listed may simply be absent, and so may a wildcard in a directory part.
     Fake none;
     g = collect(find(plan_linux(), "linux.nginx"), none);
-    CHECK(g.end.state == CoverageState::complete);
-    CHECK(g.end.reason == reason::absent);
+    CHECK(g.end.state() == CoverageState::complete);
+    CHECK(g.end.reason() == reason::absent);
     Fake jvm;
     jvm.subdirs["/usr/lib/jvm"] = {"jdk-17"}; // the tail java.security is fixed, not listed
     g = collect(find(plan_linux(), "linux.java"), jvm);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols legs: a listing is matched without regard to ASCII case on macOS and Windows, with it on Linux",
@@ -1118,8 +1118,8 @@ TEST_CASE("protocols legs: every include glob spends the file bound, and a huge 
         conf += " include /gone/" + std::to_string(i) + "/*.conf;\n";
     f.files["/etc/nginx/nginx.conf"] = conf + "}\n";
     const auto g = collect(find(plan_linux(), "linux.nginx"), f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_files);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_files);
     // the main file took one unit, so 63 listings, and the rest made no call
     CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("list "); }) ==
           static_cast<long>(kMaxSourceFiles - 1));
@@ -1128,8 +1128,8 @@ TEST_CASE("protocols legs: every include glob spends the file bound, and a huge 
     Fake h;
     h.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/" + std::string(kMaxGlobLeafBytes + 1, 'a') + "*.conf");
     const auto hg = collect(find(plan_linux(), "linux.nginx"), h);
-    CHECK(hg.end.state == CoverageState::partial);
-    CHECK(hg.end.reason == reason::include_unsupported);
+    CHECK(hg.end.state() == CoverageState::partial);
+    CHECK(hg.end.reason() == reason::include_unsupported);
     CHECK(std::count_if(h.calls.begin(), h.calls.end(), [](const auto& c) { return c.starts_with("list "); }) == 0);
 
     // At the cap exactly is still listed.
@@ -1160,32 +1160,32 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     CHECK(g.rows[0].find("|tls-version-min|1.2") != std::string::npos);
     CHECK(g.rows[1].find("|server|explicit|") != std::string::npos); // the first directive was not mangled
     CHECK(g.rows[1].find("|tls-version-min|1.3") != std::string::npos);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     // The mark is skipped by view, so what follows it is still judged: a mark and then a NUL byte is binary.
     Fake bn;
     bn.files["/etc/ssh/sshd_config"] = std::string("\xEF\xBB\xBF" "Ciphers a\0b\n", 15);
-    CHECK(collect(find(plan_linux(), "linux.sshd"), bn).end.reason == reason::unsupported_encoding);
+    CHECK(collect(find(plan_linux(), "linux.sshd"), bn).end.reason() == reason::unsupported_encoding);
 
     // A UTF-16 sshd_config is not parsed: partial, no rows and no default rows.
     Fake u;
     u.files["/etc/ssh/sshd_config"] = utf16le("Ciphers aes256-ctr\n");
     const auto ug = collect(find(plan_linux(), "linux.sshd"), u);
     CHECK(ug.rows.empty());
-    CHECK(ug.end.state == CoverageState::partial);
-    CHECK(ug.end.reason == reason::unsupported_encoding);
+    CHECK(ug.end.state() == CoverageState::partial);
+    CHECK(ug.end.reason() == reason::unsupported_encoding);
     Fake be;
     be.files["/etc/ssh/sshd_config"] = std::string("\xFE\xFF\0C", 4);
-    CHECK(collect(find(plan_linux(), "linux.sshd"), be).end.reason == reason::unsupported_encoding);
+    CHECK(collect(find(plan_linux(), "linux.sshd"), be).end.reason() == reason::unsupported_encoding);
     // ...and so is a file with a NUL byte and no mark.
     Fake n;
     n.files["/etc/ssh/sshd_config"] = std::string("Ciphers a\0b\n", 12);
     const auto ng = collect(find(plan_linux(), "linux.sshd"), n);
     CHECK(ng.rows.empty());
-    CHECK(ng.end.reason == reason::unsupported_encoding);
+    CHECK(ng.end.reason() == reason::unsupported_encoding);
     // A plain file is unaffected.
     Fake p;
     p.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
-    CHECK(collect(find(plan_linux(), "linux.sshd"), p).end.state == CoverageState::complete);
+    CHECK(collect(find(plan_linux(), "linux.sshd"), p).end.state() == CoverageState::complete);
 
     // XML sources are exempt: libxml2 reads a UTF-16 profile (with its mark) itself.
     Fake m;
@@ -1195,7 +1195,7 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     m.files[wlan + "\\guid\\p.xml"] = utf16le("<WLANProfile><EapMethod><Type>13</Type></EapMethod></WLANProfile>");
     const auto mg = collect(find(plan_windows(), "win.wlan"), m);
     REQUIRE(mg.rows.size() == 1);
-    CHECK(mg.end.state == CoverageState::complete);
+    CHECK(mg.end.state() == CoverageState::complete);
 }
 
 namespace {
@@ -1205,6 +1205,20 @@ bool has_default(const Got& g) {
 }
 } // namespace
 
+TEST_CASE("protocols legs: a source that met several reasons ends with each of them, counted, in the order it met them",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssh/sshd_config"] = "Include a.conf b.conf c.conf d.conf\n";
+    f.files["/etc/ssh/a.conf"] = "Ciphers aes256-ctr\n";
+    f.file_status["/etc/ssh/b.conf"] = ReadStatus::permission_denied;
+    f.files["/etc/ssh/c.conf"] = std::string("\xFF\xFE", 2) + std::string("C\0i\0", 4); // UTF-16: not read as text
+    f.file_status["/etc/ssh/d.conf"] = ReadStatus::permission_denied;
+    const auto g = collect(find(plan_linux(), "linux.sshd"), f);
+    CHECK(g.end.state() == CoverageState::inaccessible); // the first gap's state
+    CHECK(g.end.reason() == reason::permission_denied);   // the first reason met
+    CHECK(g.end.tally.reasons() == "permission_denied*2,unsupported_encoding");
+}
+
 TEST_CASE("protocols legs: a default row is claimed only for a source that was read whole", "[protocols][legs]") {
     // `broken` ends the source in `state` for `why` and must yield no default row (that part of the source may
     // set the key); `whole` is the same source fully read, and must still yield one.
@@ -1212,11 +1226,11 @@ TEST_CASE("protocols legs: a default row is claimed only for a source that was r
                           Reason why, Fake& whole) {
         INFO(id << ": " << why.view());
         const auto b = collect(find(plan, id), broken);
-        CHECK(b.end.state == state);
-        CHECK(b.end.reason == why);
+        CHECK(b.end.state() == state);
+        CHECK(b.end.reason() == why);
         CHECK_FALSE(has_default(b));
         const auto w = collect(find(plan, id), whole);
-        CHECK(w.end.state == CoverageState::complete);
+        CHECK(w.end.state() == CoverageState::complete);
         CHECK(has_default(w));
     };
     const auto utf16 = [](std::string_view ascii) {
@@ -1311,12 +1325,12 @@ TEST_CASE("protocols legs: a distribution's default link is named link_not_follo
     const auto linked = [](const SourceSpec& spec, Fake& broken, Fake& regular, std::string_view id) {
         INFO(id);
         const auto b = collect(spec, broken);
-        CHECK(b.end.reason == reason::link_not_followed);
-        CHECK(b.end.state != CoverageState::complete);
+        CHECK(b.end.reason() == reason::link_not_followed);
+        CHECK(b.end.state() != CoverageState::complete);
         CHECK_FALSE(has_default(b));
         const auto r = collect(spec, regular);
-        CHECK(r.end.state == CoverageState::complete);
-        CHECK(r.end.reason != reason::link_not_followed);
+        CHECK(r.end.state() == CoverageState::complete);
+        CHECK(r.end.reason() != reason::link_not_followed);
         return r;
     };
 
@@ -1448,8 +1462,8 @@ TEST_CASE("protocols legs: a parser that ends its source at a state bound stops 
     f.files["/etc/nginx/nginx.conf"] = "http { include big.conf; ssl_protocols TLSv1.3; }\n";
     f.files["/etc/nginx/big.conf"] = words + ";\n";
     const auto g = collect(find(plan_linux(), "linux.nginx"), f);
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::config_over_parse_bound);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::config_over_parse_bound);
     CHECK_FALSE(g.end.interrupted);
     CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
 }
@@ -1458,8 +1472,8 @@ TEST_CASE("protocols legs: WinRM is unsupported with its closed reason and makes
     Fake f;
     f.regs["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"] = reg_children({child("*+HTTP")});
     const auto g = collect(find(plan_windows(), "win.winrm"), f);
-    CHECK(g.end.state == CoverageState::unsupported);
-    CHECK(g.end.reason == reason::winrm_listener_format);
+    CHECK(g.end.state() == CoverageState::unsupported);
+    CHECK(g.end.reason() == reason::winrm_listener_format);
     CHECK(g.rows.empty());
     CHECK(f.calls.empty()); // nothing is read for a layout nobody has seen
     CHECK(find(plan_windows(), "win.winrm").source_kind == "unsupported");
@@ -1490,8 +1504,8 @@ TEST_CASE("protocols legs: a private-key directive is never followed and a dot-d
         CHECK(c.find("..") == std::string::npos);
         CHECK(c.find("a.pem") == std::string::npos); // the certificate is a reference: the leg never reads it
     }
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_path_refused);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_path_refused);
     CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 1);
     CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("list "); }) == 0);
     CHECK(f.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"});
@@ -1502,8 +1516,8 @@ TEST_CASE("protocols legs: a private-key directive is never followed and a dot-d
     only_glob.dirs["/etc/shadow.d"] = {"a.conf"};
     const auto h = collect(find(plan_linux(), "linux.nginx"), only_glob);
     CHECK(only_glob.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"});
-    CHECK(h.end.state == CoverageState::partial);
-    CHECK(h.end.reason == reason::include_path_refused);
+    CHECK(h.end.state() == CoverageState::partial);
+    CHECK(h.end.reason() == reason::include_path_refused);
 
     Fake s;
     s.files["/etc/ssh/sshd_config"] = "HostKey /etc/ssh/ssh_host_ed25519_key\nInclude ../x.conf\n";
@@ -1523,8 +1537,8 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
         " include /etc/swanctl/private/*;\n include keys.key/y.conf;\n}\n";
     auto g = collect(find(plan_linux(), "linux.nginx"), f);
     CHECK(f.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"}); // no read, no listing, no typing
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_path_refused);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_path_refused);
 
     // The other spellings of a key store: RHEL's and Libreswan's private directories, the swanctl key
     // directories, a host key and a privkey PEM leaf (each a different layout of the same kind of file).
@@ -1575,8 +1589,8 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
         const auto h = collect(find(plan_macos(), "mac.sshd"), m);
         INFO(inc);
         CHECK(m.calls == std::vector<std::string>{"read /private/etc/ssh/sshd_config"});
-        CHECK(h.end.state == CoverageState::partial);
-        CHECK(h.end.reason == reason::include_path_refused);
+        CHECK(h.end.state() == CoverageState::partial);
+        CHECK(h.end.reason() == reason::include_path_refused);
     }
 
     // The other key-store spellings, each through the leg: refused before any call.
@@ -1587,8 +1601,8 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
         const auto h = collect(find(plan_linux(), "linux.sshd"), o);
         INFO(inc);
         CHECK(o.calls == std::vector<std::string>{"read /etc/ssh/sshd_config"});
-        CHECK(h.end.state == CoverageState::partial);
-        CHECK(h.end.reason == reason::include_path_refused);
+        CHECK(h.end.state() == CoverageState::partial);
+        CHECK(h.end.reason() == reason::include_path_refused);
     }
 
     // Windows: case-insensitive, both separators
@@ -1598,8 +1612,8 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
         const auto h = collect(find(plan_windows(), "win.sshd"), w);
         INFO(inc);
         CHECK(w.calls == std::vector<std::string>{"read C:\\ProgramData\\ssh\\sshd_config"});
-        CHECK(h.end.state == CoverageState::partial);
-        CHECK(h.end.reason == reason::include_path_refused);
+        CHECK(h.end.state() == CoverageState::partial);
+        CHECK(h.end.reason() == reason::include_path_refused);
     }
 }
 
@@ -1618,15 +1632,15 @@ TEST_CASE("protocols legs: a Windows include may not name a data stream, and a n
         "Include C:/ProgramData/ssh/x.conf:s\nInclude C:/ProgramData/ssh/d:s/*.conf\n";
     auto g = collect(find(plan_windows(), "win.sshd"), f);
     CHECK(f.calls == std::vector<std::string>{"read C:\\ProgramData\\ssh\\sshd_config"}); // no read, no listing
-    CHECK(g.end.state == CoverageState::partial);
-    CHECK(g.end.reason == reason::include_path_refused);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::include_path_refused);
 
     // the same include without the stream is read at its path
     Fake ok;
     ok.files["C:\\ProgramData\\ssh\\sshd_config"] = "Include C:/ProgramData/ssh/x.conf\n";
     ok.files["C:/ProgramData/ssh/x.conf"] = "Ciphers a\n";
     g = collect(find(plan_windows(), "win.sshd"), ok);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     CHECK(ok.calls.back() == "read C:/ProgramData/ssh/x.conf");
     CHECK(std::any_of(g.rows.begin(), g.rows.end(), [](const auto& r) { return r.find("|ciphers|a") != std::string::npos; }));
 
@@ -1635,7 +1649,7 @@ TEST_CASE("protocols legs: a Windows include may not name a data stream, and a n
     p.files["/etc/ssh/sshd_config"] = "Include /etc/ssh/a:b.conf\n";
     p.files["/etc/ssh/a:b.conf"] = "Ciphers a\n";
     g = collect(find(plan_linux(), "linux.sshd"), p);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     CHECK(std::any_of(g.rows.begin(), g.rows.end(), [](const auto& r) { return r.find("|ciphers|a") != std::string::npos; }));
 }
 
@@ -1736,8 +1750,8 @@ TEST_CASE("protocols legs: a clock that has run out makes no listing call and no
         w.files[std::string("/etc/openvpn/") + name] = "tls-version-min 1.2\n";
     }
     const auto c = collect(find(plan_linux(), "linux.openvpn"), w);
-    CHECK(c.end.state == CoverageState::partial);
-    CHECK(c.end.reason == reason::include_files);
+    CHECK(c.end.state() == CoverageState::partial);
+    CHECK(c.end.reason() == reason::include_files);
     CHECK(std::count_if(w.calls.begin(), w.calls.end(), [](const auto& call) { return call.starts_with("read "); }) ==
           static_cast<long>(kMaxSourceFiles));
 }
@@ -1755,7 +1769,7 @@ TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffe
         f.files[std::string("/etc/openvpn/") + name] = big;
     }
     const auto g = collect(find(plan_linux(), "linux.openvpn"), f);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     CHECK(g.end.peak_buffer_bytes == big.size()); // one buffer, never two
     CHECK(g.rows.size() > 64 * 250); // every line of every file was a row
     // rows were delivered before the next file was read: between two reads there is always a row
@@ -1777,7 +1791,7 @@ TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffe
         n.files["/etc/nginx/n" + std::to_string(i) + ".conf"] = "# " + pad + "\ninclude n" + std::to_string(i + 1) + ".conf;\n";
     n.files["/etc/nginx/n4.conf"] = "# " + pad + "\nhttp { ssl_protocols TLSv1; }\n";
     const auto h = collect(find(plan_linux(), "linux.nginx"), n);
-    CHECK(h.end.state == CoverageState::complete);
+    CHECK(h.end.state() == CoverageState::complete);
     CHECK(h.end.peak_buffer_bytes <= 5 * (pad.size() + 64));
     CHECK(h.end.peak_buffer_bytes >= 4 * pad.size());
 }
@@ -1843,8 +1857,8 @@ TEST_CASE("protocols legs: stock macOS ssh configs are read at the /private form
         // incomplete source states no default), and the listing and every read were made at the /private form.
         auto linked = make(true);
         const auto g = collect(find(plan_macos(), s.id), linked);
-        CHECK(g.end.state == CoverageState::inaccessible);
-        CHECK(g.end.reason == reason::link_not_followed);
+        CHECK(g.end.state() == CoverageState::inaccessible);
+        CHECK(g.end.reason() == reason::link_not_followed);
         CHECK(g.rows.empty());
         CHECK(linked.calls == std::vector<std::string>{"read " + main, "list " + dir, "read " + dropin,
                                                        "read /private/etc/ssh/crypto.conf"});
@@ -1853,7 +1867,7 @@ TEST_CASE("protocols legs: stock macOS ssh configs are read at the /private form
         // keys (this fails if any /etc spelling were read, since each of them answers `link`).
         auto plain = make(false);
         const auto h = collect(find(plan_macos(), s.id), plain);
-        CHECK(h.end.state == CoverageState::complete);
+        CHECK(h.end.state() == CoverageState::complete);
         for (const std::string key : {"|ciphers|", "|kexalgorithms|", "|macs|"}) {
             INFO(key);
             CHECK(std::any_of(h.rows.begin(), h.rows.end(), [&](const std::string& row) {
@@ -1868,8 +1882,8 @@ TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and th
           "[protocols][legs]") {
     Fake f;
     const auto g = collect(find(plan_macos(), "mac.profiles"), f);
-    CHECK(g.end.state == CoverageState::unsupported);
-    CHECK(g.end.reason == reason::profiles_not_readable);
+    CHECK(g.end.state() == CoverageState::unsupported);
+    CHECK(g.end.reason() == reason::profiles_not_readable);
     CHECK(find(plan_macos(), "mac.profiles").source_kind == "unsupported");
     CHECK_FALSE(g.end.interrupted);
     CHECK(g.rows.empty());
@@ -1881,8 +1895,8 @@ TEST_CASE("protocols legs: mac.profiles is unsupported and makes no call, and th
     m.dirs["/Library/Managed Preferences"] = {"com.example.plist"};
     m.files["/Library/Managed Preferences/com.example.plist"] = "bplist00\x01\x02";
     const auto h = collect(find(plan_macos(), "mac.managed_prefs"), m);
-    CHECK(h.end.state == CoverageState::unsupported);
-    CHECK(h.end.reason == reason::binary_plist_unsupported);
+    CHECK(h.end.state() == CoverageState::unsupported);
+    CHECK(h.end.reason() == reason::binary_plist_unsupported);
     CHECK(h.rows.empty());
     CHECK(m.calls.empty());
     CHECK(find(plan_macos(), "mac.managed_prefs").source_kind == "unsupported");
@@ -2257,12 +2271,12 @@ TEST_CASE("protocols legs: a directory's mount is judged by the reader on the sp
     b.list_dir = [&](const std::string& dir, std::size_t max) { return list_config_dir(ops, dir, max, nfs, reader); };
     const RowSink sink = [](const Row&) { return true; };
     auto end = collect_source(find(plan_linux(), "linux.nginx"), b, sink);
-    CHECK(end.state == CoverageState::inaccessible);
-    CHECK(end.reason == reason::refused_mount);
+    CHECK(end.state() == CoverageState::inaccessible);
+    CHECK(end.reason() == reason::refused_mount);
     f.files["/etc/nginx/nginx.conf"] = nginx_with_include("/etc/./conf.d/*.conf");
     end = collect_source(find(plan_linux(), "linux.nginx"), b, sink);
-    CHECK(end.state == CoverageState::partial);
-    CHECK(end.reason == reason::include_path_refused);
+    CHECK(end.state() == CoverageState::partial);
+    CHECK(end.reason() == reason::include_path_refused);
 }
 
 #if !defined(_WIN32)
@@ -2324,8 +2338,8 @@ TEST_CASE("protocols legs: a mount table that could not be read refuses every re
     b.out_of_time = [] { return false; };
     const RowSink sink = [](const Row&) { return true; };
     const auto end = collect_source(find(plan_linux(), "linux.sshd"), b, sink);
-    CHECK(end.state == CoverageState::inaccessible);
-    CHECK(end.reason == reason::mount_table_unreadable);
+    CHECK(end.state() == CoverageState::inaccessible);
+    CHECK(end.reason() == reason::mount_table_unreadable);
     CHECK(reader.paths.empty());
     CHECK(listed == 0);
 }
@@ -2377,7 +2391,7 @@ TEST_CASE("protocols legs: a wildcard directory component lists directories, the
     for (const auto& p : {"{a-guid}\\p1.xml", "{a-guid}\\p2.xml", "{b-guid}\\p3.xml"})
         f.files[base + "\\" + p] = xml;
     const auto g = collect(find(plan_windows(), "win.wlan"), f);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
     CHECK(g.rows.size() == 3);
     std::vector<std::string> reads;
     for (const auto& c : f.calls)
@@ -2397,8 +2411,8 @@ TEST_CASE("protocols legs: candidates that are not there do not spend the file b
     }
     f.files["/usr/lib/jvm/jdk-39/conf/security/java.security"] = "jdk.tls.disabledAlgorithms=SSLv3\n";
     const auto g = collect(find(plan_linux(), "linux.java"), f);
-    CHECK(g.end.state == CoverageState::complete);
-    CHECK(g.end.reason.empty());
+    CHECK(g.end.state() == CoverageState::complete);
+    CHECK(g.end.reason().empty());
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("jdk.tls.disabledalgorithms|SSLv3") != std::string::npos);
 }
@@ -2555,8 +2569,8 @@ TEST_CASE("protocols legs: an include at a drive root is not listed on a drive t
         CHECK(leg.asked == std::vector<char>{'C'});
         CHECK_FALSE(has_call(f, "read C:/a.conf"));
         CHECK_FALSE(has_row(g, "|ciphers|aes256-ctr"));
-        CHECK(g.end.state == CoverageState::inaccessible);
-        CHECK(g.end.reason == reason::unreadable);
+        CHECK(g.end.state() == CoverageState::inaccessible);
+        CHECK(g.end.reason() == reason::unreadable);
     }
 }
 
@@ -2588,15 +2602,15 @@ TEST_CASE("protocols legs: a drive root listing is cut at 256 names and a cut ro
     const auto cut = root_of(names_past_the_cut);
     CHECK(cut.second);
     CHECK(has_row(cut.first, "|ciphers|aes256-ctr"));
-    CHECK(cut.first.end.state == CoverageState::partial);
-    CHECK(cut.first.end.reason == reason::include_entries);
+    CHECK(cut.first.end.state() == CoverageState::partial);
+    CHECK(cut.first.end.reason() == reason::include_entries);
 
     // Control: a root of exactly 256 names is whole.
     const auto whole = root_of(names_at_the_cut);
     CHECK(whole.second);
     CHECK(has_row(whole.first, "|ciphers|aes256-ctr"));
-    CHECK_FALSE(whole.first.end.reason == reason::include_entries);
-    CHECK(whole.first.end.state == CoverageState::complete);
+    CHECK_FALSE(whole.first.end.reason() == reason::include_entries);
+    CHECK(whole.first.end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols legs: the Windows client source reads an include at a drive root too",

@@ -160,10 +160,7 @@ struct Mapped {
 /// Ends a source that had a binding it could not find out about partial, binding_unresolved, unless it already
 /// ended for a reason of its own (the first reason stays).
 inline void note_binding_unresolved(SourceEnd& e) {
-    if (e.state == CoverageState::complete) {
-        e.state = CoverageState::partial;
-        e.reason = reason::binding_unresolved;
-    }
+    e.tally.add(CoverageState::partial, reason::binding_unresolved);
 }
 
 // ---------------------------------------------------------------------------
@@ -519,8 +516,7 @@ namespace detail {
 
 struct Covered {
     std::string_view id, kind;
-    CoverageState state = CoverageState::complete;
-    Reason why;
+    ::yuzu::shared::cert::CoverageTally tally;
     std::size_t rows = 0;
 };
 
@@ -673,10 +669,10 @@ struct Covered {
         } catch (...) {
             threw = true;
         }
-        const auto own_gap = [&] { return sc::is_gap(end.state) && !end.reason.empty(); }; // a reason of its own
-        const auto close_source = [&](CoverageState state, Reason why) { // this source is over; the next is next
-            covered.push_back({spec.id, spec.source_kind, state, why, written});
-            if (sc::is_gap(state))
+        const auto own_gap = [&] { return sc::is_gap(end.state()) && !end.reason().empty(); }; // a reason of its own
+        const auto close_source = [&](const sc::CoverageTally& tally) { // this source is over; the next is next
+            covered.push_back({spec.id, spec.source_kind, tally, written});
+            if (sc::is_gap(tally.state()))
                 ++gaps;
             next.source_index = static_cast<std::uint32_t>(si + 1);
             next.row_index = 0;
@@ -686,11 +682,11 @@ struct Covered {
         // a source that is over without a validated prefix, or whose prefix changed: its own reason when it has one
         const auto close_changed = [&] {
             const bool own = own_gap();
-            close_source(own ? end.state : CoverageState::partial, own ? end.reason : Reason{reason::source_changed});
+            close_source(own ? end.tally : ended_in(CoverageState::partial, reason::source_changed).tally);
         };
 
         if (threw) {
-            close_source(CoverageState::partial, reason::source_failed);
+            close_source(ended_in(CoverageState::partial, reason::source_failed).tally);
             continue;
         }
         const bool clock_stop = stop == Stop::clock || (stop == Stop::none && source_outcome(end) == SourceOutcome::continuing);
@@ -699,12 +695,12 @@ struct Covered {
         } else if (clock_stop || stop == Stop::budget) {
             const bool own = own_gap();
             if (resumed && written == 0) { // NO PROGRESS: this slice moved the cursor nowhere, so the source ends here
-                close_source(own ? end.state : CoverageState::partial, own ? end.reason : Reason{reason::source_work_budget});
+                close_source(own ? end.tally : ended_in(CoverageState::partial, reason::source_work_budget).tally);
                 if (si + 1 < selected.size())
                     ended = true; // the clock (or the budget) is spent: the next source starts the next slice
             } else {
-                covered.push_back({spec.id, spec.source_kind, own ? end.state : CoverageState::continuing,
-                                   own ? end.reason : Reason{}, written});
+                covered.push_back({spec.id, spec.source_kind,
+                                   own ? end.tally : ended_in(CoverageState::continuing, Reason{}).tally, written});
                 next.source_index = static_cast<std::uint32_t>(si);
                 next.row_index = static_cast<std::uint32_t>(index);
                 next.unresolved = unresolved;
@@ -716,15 +712,15 @@ struct Covered {
         } else {
             if (unresolved)
                 note_binding_unresolved(end);
-            close_source(end.state, end.reason);
+            close_source(end.tally);
         }
     }
 
     // coverage rows (their room was reserved), the cursor, the trailer
     result.slice_gap = std::ranges::any_of(
-        covered, [](const detail::Covered& c) { return sc::is_gap(c.state); });
+        covered, [](const detail::Covered& c) { return sc::is_gap(c.tally.state()); });
     for (const auto& c : covered)
-        write(sc::coverage_row(c.id, c.kind, sc::token(c.state), c.why.view(), c.rows, "rows"));
+        write(sc::coverage_row(c.id, c.kind, sc::token(c.tally.state()), c.tally.reasons(), c.rows, "rows"));
     next.gaps = gaps;
     next.sequence = cur.sequence + 1;
     if (ended) {

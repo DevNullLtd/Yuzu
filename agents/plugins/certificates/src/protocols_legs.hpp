@@ -164,14 +164,24 @@ struct Boundaries {
 };
 
 struct SourceEnd {
-    CoverageState state = CoverageState::complete;
-    Reason reason;
+    ::yuzu::shared::cert::CoverageTally tally; ///< every status the source met, in first-met order
     bool interrupted = false;
     std::size_t rows = 0; ///< rows the sink ACCEPTED (a row it refused is not counted)
     /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
     /// and a libxml2 document are not counted.
     std::size_t peak_buffer_bytes = 0;
+
+    [[nodiscard]] CoverageState state() const noexcept { return tally.state(); }
+    /// The first reason the source met, empty when it met none.
+    [[nodiscard]] Reason reason() const noexcept { return tally.first_reason(); }
 };
+
+/// A source that ended in one state for one reason.
+[[nodiscard]] inline SourceEnd ended_in(CoverageState state, Reason why) {
+    SourceEnd e;
+    e.tally.add(state, why);
+    return e;
+}
 
 using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
 
@@ -184,7 +194,7 @@ enum class SourceOutcome { complete, partial, inaccessible, unsupported, not_att
 [[nodiscard]] constexpr SourceOutcome source_outcome(const SourceEnd& e) noexcept {
     if (e.interrupted)
         return SourceOutcome::continuing;
-    switch (e.state) {
+    switch (e.state()) {
     case CoverageState::complete: return SourceOutcome::complete;
     case CoverageState::partial: return SourceOutcome::partial;
     case CoverageState::inaccessible: return SourceOutcome::inaccessible;
@@ -841,9 +851,9 @@ public:
     [[nodiscard]] SourceEnd finish(bool file_source) {
         // The row cap stops the parse through the sink's refusal, but it is a final end, not an interruption.
         const bool interrupted = end_.interrupted && !capped_;
-        if (file_source && !present_ && end_.state == CoverageState::complete && !interrupted)
-            end_.reason = reason::absent;
-        return SourceEnd{end_.state, end_.reason, interrupted, rows_, peak_};
+        if (file_source && !present_ && end_.state() == CoverageState::complete && !interrupted)
+            end_.tally.add(CoverageState::complete, reason::absent);
+        return SourceEnd{end_.tally, interrupted, rows_, peak_};
     }
 
 private:
@@ -914,7 +924,7 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
                                                    Reason why) {
     auto s = spec_of(id, f, impl, "unsupported");
     s.collect = [why](const Boundaries&, const RowSink&) {
-        return SourceEnd{CoverageState::unsupported, why, false, 0, 0};
+        return ended_in(CoverageState::unsupported, why);
     };
     return s;
 }
@@ -1039,10 +1049,8 @@ inline FileParse crypto_policies_ipsec_parse() {
     auto s = file_source(id, f, impl, std::move(patterns), std::move(parse));
     s.collect = [inner = std::move(s.collect)](const Boundaries& b, const RowSink& sink) {
         auto e = inner(b, sink);
-        if (e.state == CoverageState::complete && e.reason == reason::absent) {
-            e.state = CoverageState::unsupported;
-            e.reason = reason::no_system_policy_file;
-        }
+        if (e.state() == CoverageState::complete && e.reason() == reason::absent)
+            e.tally = ended_in(CoverageState::unsupported, reason::no_system_policy_file).tally;
         return e;
     };
     return s;
@@ -1419,7 +1427,7 @@ inline SourceSpec sqlserver() {
 /// Reads one source (and only that one), streaming its rows to the sink, and says how it ended.
 [[nodiscard]] inline SourceEnd collect_source(const SourceSpec& spec, const Boundaries& b, const RowSink& sink) {
     if (!spec.collect)
-        return SourceEnd{CoverageState::not_attempted, reason::unreadable, false, 0, 0};
+        return ended_in(CoverageState::not_attempted, reason::unreadable);
     return spec.collect(b, sink);
 }
 

@@ -140,7 +140,7 @@ TEST_CASE("protocols servers: nginx scopes each server block and binds the TLSv1
         REQUIRE(parse_nginx_conf(kNginx, f, st, out, inc));
         REQUIRE(finish_nginx_conf(f, st, out));
     });
-    CHECK(r.end.state == CoverageState::complete);
+    CHECK(r.end.state() == CoverageState::complete);
     REQUIRE(asked.size() == 1);
 
     std::vector<std::string> flat;
@@ -230,12 +230,12 @@ TEST_CASE("protocols servers: an unterminated nginx block is a coverage reason, 
         REQUIRE(parse_nginx_conf("http {\n server {\n  ssl_protocols TLSv1;\n", f, st, out, nullptr));
         REQUIRE(finish_nginx_conf(f, st, out));
     });
-    CHECK(r.end.state == CoverageState::partial);
-    CHECK(r.end.reason == reason::malformed_config);
+    CHECK(r.end.state() == CoverageState::partial);
+    CHECK(r.end.reason() == reason::malformed_config);
 
     NginxState st2;
     auto r2 = run([&](Emitter& out) { REQUIRE(parse_nginx_conf("http { } }\n", f, st2, out, nullptr)); });
-    CHECK(r2.end.reason == reason::malformed_config);
+    CHECK(r2.end.reason() == reason::malformed_config);
 }
 
 TEST_CASE("protocols servers: a block's scope is its ordinal in the source, so two included files cannot share one",
@@ -314,8 +314,8 @@ TEST_CASE("protocols servers: a pending nginx binding is bounded before it is ke
         held += b.ref.capacity() + b.scope.capacity() + b.locator.capacity() + b.endpoint.capacity();
     }
     CHECK(held < 63 * 1024);
-    CHECK(r.end.state == CoverageState::partial);
-    CHECK(r.end.reason == reason::value_over_bound);
+    CHECK(r.end.state() == CoverageState::partial);
+    CHECK(r.end.reason() == reason::value_over_bound);
 
     // The 65th reference of one block is a named reason and is not kept; the first 64 are.
     std::string many = "http { server { listen 443 ssl;\n";
@@ -325,15 +325,15 @@ TEST_CASE("protocols servers: a pending nginx binding is bounded before it is ke
     NginxState st2;
     const auto m = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(many, f, st2, out, nullptr)); });
     CHECK(m.rows.size() == kMaxPendingRefs);
-    CHECK(m.end.state == CoverageState::partial);
-    CHECK(m.end.reason == reason::block_ref_cap);
+    CHECK(m.end.state() == CoverageState::partial);
+    CHECK(m.end.reason() == reason::block_ref_cap);
 }
 
 TEST_CASE("protocols servers: nginx and Apache parser state is bounded when captured, and one more ends the source",
           "[protocols][servers]") {
     const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
     const auto ends_partial = [](const Run& r) {
-        return r.end.state == CoverageState::partial && r.end.reason == reason::config_over_parse_bound;
+        return r.end.state() == CoverageState::partial && r.end.reason() == reason::config_over_parse_bound;
     };
 
     // A file of bare `{`: the stack stops at kMaxBlockDepth, not at the file's size.
@@ -350,7 +350,7 @@ TEST_CASE("protocols servers: nginx and Apache parser state is bounded when capt
         deep += "location /a { ";
     NginxState at;
     const auto ok = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(deep, f, at, out, nullptr)); });
-    CHECK(ok.end.state == CoverageState::complete);
+    CHECK(ok.end.state() == CoverageState::complete);
     NginxState over;
     const auto o = run([&](Emitter& out) { CHECK_FALSE(parse_nginx_conf(deep + "location /b { ", f, over, out, nullptr)); });
     CHECK(ends_partial(o));
@@ -367,7 +367,7 @@ TEST_CASE("protocols servers: nginx and Apache parser state is bounded when capt
     for (std::size_t i = 1; i < kMaxStatementWords; ++i)
         fit += " TLSv1.2";
     const auto wf = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(fit + ";\n", f, st_fit, out, nullptr)); });
-    CHECK(wf.end.state == CoverageState::complete);
+    CHECK(wf.end.state() == CoverageState::complete);
 
     // A name kept (a block name, the first listen argument) over kMaxProtoMetaBytes ends the source.
     NginxState st_name;
@@ -497,7 +497,7 @@ TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and ke
         REQUIRE(parse_apache_conf(conf, f, st, out, inc));
         REQUIRE(finish_apache_conf(f, st, out));
     });
-    CHECK(r.end.state == CoverageState::complete);
+    CHECK(r.end.state() == CoverageState::complete);
     REQUIRE(r.rows.size() == 7);
     CHECK(S(r.rows[0]).scope == "global");
     CHECK(S(r.rows[0]).value == "all -SSLv3");
@@ -533,7 +533,7 @@ TEST_CASE("protocols servers: an Apache TLS host that never sets SSLProtocol get
         REQUIRE(parse_apache_conf("<VirtualHost *:443>\n</Directory>\n", f, st2, out, nullptr));
         REQUIRE(finish_apache_conf(f, st2, out));
     });
-    CHECK(r2.end.reason == reason::malformed_config);
+    CHECK(r2.end.reason() == reason::malformed_config);
 }
 
 TEST_CASE("protocols servers: IIS https bindings join HTTP.sys records by endpoint", "[protocols][servers]") {
@@ -564,7 +564,7 @@ TEST_CASE("protocols servers: IIS https bindings join HTTP.sys records by endpoi
         "</bindings></site></sites></system.applicationHost></configuration>\n";
     const auto f = ctx("win.iis", "schannel:iis", "C:\\Windows\\System32\\inetsrv\\config\\applicationHost.config");
     const auto r = run([&](Emitter& out) { REQUIRE(parse_iis_application_host(xml, f, ip, sni, out)); });
-    CHECK(r.end.state == CoverageState::complete);
+    CHECK(r.end.state() == CoverageState::complete);
     REQUIRE(r.rows.size() == 4);
     CHECK(B(r.rows[0]).ref == kSha1Hex);
     CHECK(B(r.rows[0]).ref_kind == RefKind::sha1);
@@ -608,21 +608,21 @@ TEST_CASE("protocols servers: malformed or hostile XML is a coverage reason, nev
     const auto f = ctx("win.iis", "schannel:iis", "applicationHost.config");
     const auto bad = run([&](Emitter& out) { REQUIRE(parse_iis_application_host("<configuration><sites>", f, {}, {}, out)); });
     CHECK(bad.rows.empty());
-    CHECK(bad.end.state == CoverageState::partial);
-    CHECK(bad.end.reason == reason::malformed_xml);
+    CHECK(bad.end.state() == CoverageState::partial);
+    CHECK(bad.end.reason() == reason::malformed_xml);
 
     const auto dtd = run([&](Emitter& out) {
         REQUIRE(parse_iis_application_host("<?xml version=\"1.0\"?><!DOCTYPE c [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><configuration/>",
                                            f, {}, {}, out));
     });
-    CHECK(dtd.end.reason == reason::malformed_xml);
+    CHECK(dtd.end.reason() == reason::malformed_xml);
 
     const auto wrong = run([&](Emitter& out) { REQUIRE(parse_iis_application_host("<other/>", f, {}, {}, out)); });
-    CHECK(wrong.end.reason == reason::malformed_xml);
+    CHECK(wrong.end.reason() == reason::malformed_xml);
 
     const std::string big = "<configuration>" + std::string(kMaxXmlBytes, ' ') + "</configuration>";
     const auto over = run([&](Emitter& out) { REQUIRE(parse_iis_application_host(big, f, {}, {}, out)); });
-    CHECK(over.end.reason == reason::config_over_parse_bound);
+    CHECK(over.end.reason() == reason::config_over_parse_bound);
 }
 
 TEST_CASE("protocols servers: HTTP.sys records become sha1 bindings carrying their store", "[protocols][servers]") {
@@ -667,7 +667,7 @@ TEST_CASE("protocols servers: RDP and SQL Server records", "[protocols][servers]
     CHECK(S(none.rows[0]).origin == Origin::default_);
     CHECK(B(none.rows[1]).ref_kind == RefKind::none);
     CHECK(B(none.rows[1]).resolve == Resolve::unsupported_ref);
-    CHECK(none.end.state == CoverageState::complete);
+    CHECK(none.end.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols servers: a value or key that could not be read is never a default or a no-certificate binding",
@@ -700,8 +700,8 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     CHECK(S(r1.rows[1]).origin == Origin::default_); // 2 is absence
     CHECK(count(r1, Origin::default_) == 1);
     CHECK(bindings(r1) == 0);
-    CHECK(r1.end.state == CoverageState::inaccessible);
-    CHECK(r1.end.reason == reason::unreadable);
+    CHECK(r1.end.state() == CoverageState::inaccessible);
+    CHECK(r1.end.reason() == reason::unreadable);
     // A wrong-type number is invalid_type; a hash that is not a SHA-1 is an unresolvable binding.
     const auto r2 = run([&](Emitter& out) {
         REQUIRE(parse_rdp(rdp, key("", {sz("SecurityLayer", "2"), sz("SSLCertificateSHA1Hash", "nope")}), out));
@@ -710,7 +710,7 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     CHECK(S(r2.rows[0]).origin == Origin::unknown);
     CHECK(B(r2.rows.back()).ref_kind == RefKind::none);
     CHECK(B(r2.rows.back()).resolve == Resolve::unsupported_ref);
-    CHECK(r2.end.state == CoverageState::complete);
+    CHECK(r2.end.state() == CoverageState::complete);
 
     // SQL Server: a refused ForceEncryption and Certificate; and a refused instance key's values.
     const auto sqlf = ctx("win.sqlserver", "schannel:sqlserver", "k");
@@ -720,13 +720,13 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     REQUIRE(s1.rows.size() == 1);
     CHECK(S(s1.rows[0]).value == "unreadable");
     CHECK(count(s1, Origin::default_) == 0);
-    CHECK(s1.end.state == CoverageState::inaccessible);
+    CHECK(s1.end.state() == CoverageState::inaccessible);
     const auto s2 = run([&](Emitter& out) {
         REQUIRE(parse_sql_server(sqlf, "MSSQLSERVER", key("", {failed("ForceEncryption", NOT_FOUND), failed("Certificate", NOT_FOUND)}), out));
     });
     REQUIRE(s2.rows.size() == 1); // both absent: the default row and no binding
     CHECK(S(s2.rows[0]).origin == Origin::default_);
-    CHECK(s2.end.state == CoverageState::complete);
+    CHECK(s2.end.state() == CoverageState::complete);
 
     // HTTP.sys: a refused record has no row; a record whose hash value failed has none; a wrong hash is unresolvable.
     const auto hs_children = std::vector<win::RegKeyValues>{
@@ -746,7 +746,7 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     CHECK(B(h.rows[0]).ref_kind == RefKind::none);
     CHECK(B(h.rows[0]).resolve == Resolve::unsupported_ref);
     CHECK(B(h.rows[1]).ref == kSha1Hex);
-    CHECK(h.end.state == CoverageState::inaccessible);
+    CHECK(h.end.state() == CoverageState::inaccessible);
 
     // The IIS join over an unreadable record claims no certificate for the site binding.
     const std::string xml =
@@ -758,9 +758,9 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
                                            std::span<const HttpSysRecord>(recs.data(), 1), {}, out));
     });
     CHECK(iis.rows.empty());
-    CHECK(iis.end.state == CoverageState::inaccessible);
-    CHECK(iis.end.reason == reason::permission_denied); // the HTTP.sys key answered 5, as win.httpsys reports it
-    CHECK(h.end.reason == reason::permission_denied);   // the same refused key, read by the HTTP.sys source
+    CHECK(iis.end.state() == CoverageState::inaccessible);
+    CHECK(iis.end.reason() == reason::permission_denied); // the HTTP.sys key answered 5, as win.httpsys reports it
+    CHECK(h.end.reason() == reason::permission_denied);   // the same refused key, read by the HTTP.sys source
 
     // the control: a record whose key opened but whose hash value could not be read is `unreadable`, for both
     const std::string xml2 =
@@ -772,7 +772,7 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
                                            std::span<const HttpSysRecord>(recs.data() + 1, 1), {}, out));
     });
     CHECK(iis2.rows.empty());
-    CHECK(iis2.end.reason == reason::unreadable);
+    CHECK(iis2.end.reason() == reason::unreadable);
 }
 
 TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL, a parent reference and an over-long name",
@@ -800,7 +800,7 @@ TEST_CASE("protocols servers: an ssl_conf_command or SSLOpenSSLConfCmd value tha
     const auto check = [](const Run& r, std::string_view key, std::string_view where) {
         INFO(where);
         REQUIRE(r.rows.size() == 1);
-        CHECK(r.end.state == CoverageState::complete);
+        CHECK(r.end.state() == CoverageState::complete);
         const auto& s = S(r.rows[0]);
         CHECK(s.key == key);
         CHECK(s.value == "-");
@@ -875,7 +875,7 @@ TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash ngin
             REQUIRE(parse_nginx_conf("http { server { " + directive + " } }\n", f, st, out, nullptr));
         });
         REQUIRE(r.rows.size() == 1);
-        CHECK(r.end.state == CoverageState::complete);
+        CHECK(r.end.state() == CoverageState::complete);
         return S(r.rows[0]).value;
     };
     // The pairs sit in a table, not in CHECK arguments: MSVC mis-scans a raw string that holds a quote inside a macro.
@@ -906,7 +906,7 @@ TEST_CASE("protocols servers: a quoted Apache argument keeps every backslash but
         ApacheState st;
         const auto r = run([&](Emitter& out) { REQUIRE(parse_apache_conf(directive + "\n", f, st, out, nullptr)); });
         REQUIRE(r.rows.size() == 1);
-        CHECK(r.end.state == CoverageState::complete);
+        CHECK(r.end.state() == CoverageState::complete);
         return S(r.rows[0]).value;
     };
     // The pairs sit in a table, not in CHECK arguments: MSVC mis-scans a raw string that holds a quote inside a macro.
@@ -933,8 +933,8 @@ TEST_CASE("protocols servers: an unterminated Apache quote drops the line and en
         // the quote on the first line is never closed: no row may be made of the swallowed rest of the line
         REQUIRE(parse_apache_conf("SSLCipherSuite \"HIGH:!aNULL\nSSLProtocol all -SSLv3\n", f, st, out, nullptr));
     });
-    CHECK(r.end.state == CoverageState::partial);
-    CHECK(r.end.reason == reason::malformed_config);
+    CHECK(r.end.state() == CoverageState::partial);
+    CHECK(r.end.reason() == reason::malformed_config);
     REQUIRE(r.rows.size() == 1); // the next line is its own line and is read
     CHECK(S(r.rows[0]).key == "sslprotocol");
 
@@ -943,14 +943,14 @@ TEST_CASE("protocols servers: an unterminated Apache quote drops the line and en
     const auto s = run([&](Emitter& out) {
         REQUIRE(parse_apache_conf("<VirtualHost \"*:443>\nSSLProtocol all\n</VirtualHost>\n", f, st2, out, nullptr));
     });
-    CHECK(s.end.state == CoverageState::partial);
-    CHECK(s.end.reason == reason::malformed_config);
+    CHECK(s.end.state() == CoverageState::partial);
+    CHECK(s.end.reason() == reason::malformed_config);
 
     // the control: the same directives with the quote closed end complete and make both rows
     ApacheState st3;
     const auto c = run([&](Emitter& out) {
         REQUIRE(parse_apache_conf("SSLCipherSuite \"HIGH:!aNULL\"\nSSLProtocol all -SSLv3\n", f, st3, out, nullptr));
     });
-    CHECK(c.end.state == CoverageState::complete);
+    CHECK(c.end.state() == CoverageState::complete);
     CHECK(c.rows.size() == 2);
 }

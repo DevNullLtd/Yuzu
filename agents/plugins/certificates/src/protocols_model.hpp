@@ -288,16 +288,12 @@ inline constexpr Reason abandoned_call_pending = "abandoned_call_pending";
 /// How one parser (or one source) ended. A non-complete state keeps its FIRST reason.
 struct ParseEnd {
     bool interrupted = false; ///< the sink answered false, or the clock ran out
-    CoverageState state = CoverageState::complete;
-    Reason reason;
+    ::yuzu::shared::cert::CoverageTally tally; ///< every status the source met, in first-met order
 
-    void note(CoverageState s, Reason r) {
-        if (state == CoverageState::complete) {
-            state = s;
-            reason = r;
-        }
-    }
+    void note(CoverageState s, Reason r) { tally.add(s, r); }
     void partial(Reason r) { note(CoverageState::partial, r); }
+    [[nodiscard]] CoverageState state() const noexcept { return tally.state(); }
+    [[nodiscard]] Reason reason() const noexcept { return tally.first_reason(); }
 };
 
 // ---------------------------------------------------------------------------
@@ -583,7 +579,7 @@ namespace detail {
 /// inferred from a whole file goes through here; a default that is the answer of one registry read does not.
 [[nodiscard]] inline bool emit_default_if_complete(Emitter& out, const FileCtx& f, Role role, std::string scope,
                                                    std::string key, std::string_view value) {
-    if (out.end().state != CoverageState::complete)
+    if (out.end().state() != CoverageState::complete)
         return true; // (an interrupted emitter refuses the row itself)
     return out.emit(make_default(f, role, std::move(scope), std::move(key), value));
 }

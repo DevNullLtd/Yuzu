@@ -109,8 +109,8 @@ TEST_CASE("protocols model: a value over the bound is dashed with its length and
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].find("|;value_bytes=") == std::string::npos);
     CHECK(rows[0].find("system_default_sect;value_bytes=16385|minprotocol|-") != std::string::npos);
-    CHECK(end.state == CoverageState::partial);
-    CHECK(end.reason == reason::value_over_bound);
+    CHECK(end.state() == CoverageState::partial);
+    CHECK(end.reason() == reason::value_over_bound);
 
     // exactly at the bound is kept
     auto ok = sample_setting();
@@ -118,7 +118,7 @@ TEST_CASE("protocols model: a value over the bound is dashed with its length and
     ParseEnd end2;
     Emitter out2(sink, end2);
     REQUIRE(out2.emit(ok));
-    CHECK(end2.state == CoverageState::complete);
+    CHECK(end2.state() == CoverageState::complete);
 }
 
 TEST_CASE("protocols model: an over-bound reference or meta field is bounded the same way", "[protocols][model]") {
@@ -432,8 +432,8 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     CHECK(as_setting(v.rows[1]).origin == Origin::explicit_); // the other value of the same key is still read
     for (const auto& row : v.rows)
         CHECK(as_setting(row).origin != Origin::default_);
-    CHECK(v.end.state == CoverageState::inaccessible);
-    CHECK(v.end.reason == reason::unreadable);
+    CHECK(v.end.state() == CoverageState::inaccessible);
+    CHECK(v.end.reason() == reason::unreadable);
 
     // The same value absent (win_error 2) is still the OS default, and the source stays complete.
     const std::vector<win::RegKeyValues> value_absent = {
@@ -442,7 +442,7 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     const auto a = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", value_absent, out)); });
     REQUIRE(a.rows.size() == 4);
     CHECK(as_setting(a.rows[0]).origin == Origin::default_);
-    CHECK(a.end.state == CoverageState::complete);
+    CHECK(a.end.state() == CoverageState::complete);
 
     // A child refused (win_error 5): both its keys are unreadable, the other role is read, no default row.
     const std::vector<win::RegKeyValues> child_refused = {child_err("Client", ACCESS_DENIED),
@@ -454,7 +454,7 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     CHECK(as_setting(c.rows[0]).value == "unreadable");
     CHECK(as_setting(c.rows[1]).key == "disabled_by_default");
     CHECK(as_setting(c.rows[1]).value == "unreadable");
-    CHECK(c.end.state == CoverageState::inaccessible);
+    CHECK(c.end.state() == CoverageState::inaccessible);
 
     // A child deleted since it was listed (win_error 2) is not there: the role gets its default row.
     const std::vector<win::RegKeyValues> child_gone = {child_err("Client", NOT_FOUND),
@@ -463,7 +463,7 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     REQUIRE(g.rows.size() == 3);
     CHECK(as_setting(g.rows[2]).role == Role::client);
     CHECK(as_setting(g.rows[2]).origin == Origin::default_);
-    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.state() == CoverageState::complete);
 
     // Algorithms: a refused child and a refused value; and a branch with no child is one default row.
     const auto alg = ctx("win.schannel.ciphers", "schannel", "SYSTEM\\x\\Ciphers");
@@ -478,7 +478,7 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     CHECK(as_setting(ar.rows[0]).scope == "cipher=RC4 128/128");
     CHECK(as_setting(ar.rows[0]).value == "unreadable");
     CHECK(as_setting(ar.rows[1]).value == "unreadable");
-    CHECK(ar.end.state == CoverageState::inaccessible);
+    CHECK(ar.end.state() == CoverageState::inaccessible);
     const auto none = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(alg, "cipher", {}, out)); });
     REQUIRE(none.rows.size() == 1);
     CHECK(as_setting(none.rows[0]).origin == Origin::default_);
@@ -499,7 +499,7 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     CHECK(as_setting(o.rows[0]).value == "unreadable");
     CHECK(as_setting(o.rows[0]).origin == Origin::unknown);
     CHECK(as_setting(o.rows[1]).origin == Origin::default_);
-    CHECK(o.end.state == CoverageState::inaccessible);
+    CHECK(o.end.state() == CoverageState::inaccessible);
 }
 
 TEST_CASE("protocols tls: SCHANNEL ciphers and the suite order from policy and local configuration",
@@ -611,8 +611,8 @@ TEST_CASE("protocols tls: an openssl.cnf whose section comes before the line tha
         "[ssl_sect]\nsystem_default = system_default_sect\n"
         "[openssl_init]\nssl_conf = ssl_sect\n");
     CHECK(reversed.rows.empty()); // nothing was read, and no default row claims the library's own
-    CHECK(reversed.end.state == CoverageState::partial);
-    CHECK(reversed.end.reason == reason::unsupported_layout);
+    CHECK(reversed.end.state() == CoverageState::partial);
+    CHECK(reversed.end.reason() == reason::unsupported_layout);
 
     // Only the last link reversed: the settings section is defined before the ssl_conf section names it.
     const auto late = parse(
@@ -621,23 +621,23 @@ TEST_CASE("protocols tls: an openssl.cnf whose section comes before the line tha
         "[system_default_sect]\nMinProtocol = TLSv1.2\n"
         "[ssl_sect]\nsystem_default = system_default_sect\n");
     CHECK(late.rows.empty());
-    CHECK(late.end.reason == reason::unsupported_layout);
+    CHECK(late.end.reason() == reason::unsupported_layout);
 
     // The ordered layout every shipped file uses is unchanged: its rows, a complete source.
     const auto ordered = parse(kOpensslMain);
     REQUIRE(ordered.rows.size() == 2);
-    CHECK(ordered.end.state == CoverageState::complete);
+    CHECK(ordered.end.state() == CoverageState::complete);
 
     // Headers of sections nothing names are only remembered, never a reason; past the cap the layout check
     // is no longer complete and the source says so.
     std::string many = "openssl_conf = a\n";
     for (std::size_t i = 0; i < kMaxOpensslPassedSections; ++i)
         many += "[extra" + std::to_string(i) + "]\nx = 1\n";
-    CHECK(parse(many).end.state == CoverageState::complete);
+    CHECK(parse(many).end.state() == CoverageState::complete);
     many += "[one_too_many]\n";
     const auto over = parse(many);
-    CHECK(over.end.state == CoverageState::partial);
-    CHECK(over.end.reason == reason::config_over_parse_bound);
+    CHECK(over.end.state() == CoverageState::partial);
+    CHECK(over.end.reason() == reason::config_over_parse_bound);
 }
 
 TEST_CASE("protocols tls: each crypto-policies back-end that carries TLS settings", "[protocols][tls]") {
@@ -709,8 +709,8 @@ TEST_CASE("protocols tls: the two name-copying parsers emit what an administrato
     });
     REQUIRE(big_policy.rows.size() == 1);
     CHECK(as_setting(big_policy.rows[0]).value == "-");
-    CHECK(big_policy.end.state == CoverageState::partial);
-    CHECK(big_policy.end.reason == reason::value_over_bound);
+    CHECK(big_policy.end.state() == CoverageState::partial);
+    CHECK(big_policy.end.reason() == reason::value_over_bound);
     const auto big_gnu = run([&](Emitter& out) {
         REQUIRE(parse_gnutls_config("[priorities]\nSYSTEM=" + big + "\n",
                                     ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/gnutls.config"),
@@ -718,8 +718,8 @@ TEST_CASE("protocols tls: the two name-copying parsers emit what an administrato
     });
     REQUIRE(big_gnu.rows.size() == 1);
     CHECK(as_setting(big_gnu.rows[0]).value == "-");
-    CHECK(big_gnu.end.state == CoverageState::partial);
-    CHECK(big_gnu.end.reason == reason::value_over_bound);
+    CHECK(big_gnu.end.state() == CoverageState::partial);
+    CHECK(big_gnu.end.reason() == reason::value_over_bound);
 }
 
 TEST_CASE("protocols tls: GnuTLS overrides keep only their allow-listed keys", "[protocols][tls]") {
@@ -817,7 +817,7 @@ TEST_CASE("protocols tls: java.security splits a property at an unescaped =, : o
         CHECK(as_setting(r.rows[0]).key == "jdk.tls.disabledalgorithms");
         CHECK(as_setting(r.rows[0]).origin == Origin::explicit_);
         CHECK(as_setting(r.rows[0]).value == c.value);
-        CHECK(r.end.state == CoverageState::complete);
+        CHECK(r.end.state() == CoverageState::complete);
     }
     // a backslash escapes a separator inside the key (it does not end it): no allow-listed key is seen
     const auto escaped = run([&](Emitter& out) { REQUIRE(parse_java_security("jdk.tls.disabled\\ Algorithms=SSLv3\n", f, out)); });
@@ -882,6 +882,6 @@ TEST_CASE("protocols tls: a value over kMaxProtoValueBytes is dashed with its le
     REQUIRE(r.rows.size() == 1);
     CHECK(as_setting(r.rows[0]).value == "-");
     CHECK(as_setting(r.rows[0]).scope.find("value_bytes=16394") != std::string::npos);
-    CHECK(r.end.state == CoverageState::partial);
-    CHECK(r.end.reason == reason::value_over_bound);
+    CHECK(r.end.state() == CoverageState::partial);
+    CHECK(r.end.reason() == reason::value_over_bound);
 }

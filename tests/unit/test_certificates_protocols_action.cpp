@@ -718,14 +718,14 @@ TEST_CASE("protocols resolver: a reference named twice in a slice is one boundar
 TEST_CASE("protocols resolver: an unresolved binding makes its source partial, binding_unresolved, once", "[protocols][action]") {
     SourceEnd complete;
     note_binding_unresolved(complete);
-    CHECK(complete.state == CoverageState::partial);
-    CHECK(complete.reason == reason::binding_unresolved);
-    SourceEnd own; // the first reason stays
-    own.state = CoverageState::inaccessible;
-    own.reason = reason::permission_denied;
+    CHECK(complete.state() == CoverageState::partial);
+    CHECK(complete.reason() == reason::binding_unresolved);
+    SourceEnd own; // its own gap leads, and the binding is named after it
+    own.tally.add(CoverageState::inaccessible, reason::permission_denied);
     note_binding_unresolved(own);
-    CHECK(own.state == CoverageState::inaccessible);
-    CHECK(own.reason == reason::permission_denied);
+    CHECK(own.state() == CoverageState::inaccessible);
+    CHECK(own.reason() == reason::permission_denied);
+    CHECK(own.tally.reasons() == "permission_denied,binding_unresolved");
     for (const auto token : kResolveTokens)
         CHECK(!token.empty());
     CHECK(kResolveTokens.size() == 10);
@@ -792,8 +792,7 @@ SourceSpec scripted(std::string id, Family family, std::string impl, std::shared
             }
             ++e.rows;
         }
-        e.state = script->state;
-        e.reason = script->why;
+        e.tally.add(script->state, script->why);
         return e;
     };
     return spec;

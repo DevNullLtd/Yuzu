@@ -169,6 +169,8 @@ public:
     [[nodiscard]] bool gap() const noexcept { return gap_state_.has_value(); }
     [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
     [[nodiscard]] bool more() const noexcept { return more_; }
+    /// The first reason met, empty when none.
+    [[nodiscard]] Reason first_reason() const noexcept { return entries_.empty() ? Reason{} : entries_.front().reason; }
 
     /// The coverage row's reasons column: `-`, or the tokens comma-joined, each `*<count>` when met more than once.
     [[nodiscard]] std::string reasons() const {
