@@ -177,5 +177,5 @@ store|entries|0
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_imprint.hpp`
 - Tests: `tests/test_imprint_definition.py` · `tests/test_imprint_source_tripwire.py` · `tests/unit/test_imprint_baseline.cpp` · `tests/unit/test_imprint_budget.cpp` · `tests/unit/test_imprint_db.cpp` · `tests/unit/test_imprint_evidence.cpp` · `tests/unit/test_imprint_exclusions.cpp` · `tests/unit/test_imprint_fs_posix.cpp` · `tests/unit/test_imprint_fs_win.cpp` · `tests/unit/test_imprint_local_dispatcher.cpp` · `tests/unit/test_imprint_verdict.cpp` · `tests/unit/test_imprint_volumes.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/20261213-adr-imprint-and-renumber.changed.md` · `changelog.d/20261213-imprint-plugin-skeleton.added.md` · `changelog.d/20261214-imprint-baseline.added.md`
+- Changelog: `changelog.d/20261213-adr-imprint-and-renumber.changed.md` · `changelog.d/20261213-imprint-plugin-skeleton.added.md` · `changelog.d/20261214-imprint-baseline.added.md` · `changelog.d/20261217-imprint-reconcile-coverage.added.md`
 <!-- END GENERATED -->

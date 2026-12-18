@@ -346,7 +346,8 @@
     "changelog": [
       "changelog.d/20261213-adr-imprint-and-renumber.changed.md",
       "changelog.d/20261213-imprint-plugin-skeleton.added.md",
-      "changelog.d/20261214-imprint-baseline.added.md"
+      "changelog.d/20261214-imprint-baseline.added.md",
+      "changelog.d/20261217-imprint-reconcile-coverage.added.md"
     ],
     "definitions": [
       "content/definitions/imprint.yaml"
