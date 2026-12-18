@@ -11,7 +11,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
       walk_read.hpp or
-      agents/core/src/device_load_read.hpp;
+      agents/core/src/device_load_read.hpp or agents/core/src/open_descriptor_hash_seam.hpp;
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -36,15 +36,19 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
-  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) in a
-      plugin: it hashes a handle the caller already holds, bounded and cancellable, and no plugin
-      names it (agent core's walk_read.cpp calls it), so ALLOWED holds no entry for it; a plugin that
-      first does adds its file here, on purpose, in the change that adds the consumer;
+  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) or of
+      `hash_open_descriptor` (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first
+      hashes a handle the caller already holds, bounded and cancellable, and no plugin names it (agent core's
+      walk_read.cpp calls it); the second hashes the file behind a descriptor of another process and no plugin
+      names it yet; so ALLOWED holds no entry for either; a plugin that first does adds its file here, on
+      purpose, in the change that adds the consumer;
   (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
       unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
-      spdlog (a failure is a typed outcome, never a log line per file), and the production signature
-      of hash_file_handle_bounded takes no std::function and no default argument (ADR-3008 D5);
+      spdlog (a failure is a typed outcome, never a log line per file), and the production signatures
+      of hash_file_handle_bounded and hash_held_file_on_worker (the body the descriptor hash shares, declared in
+      win_held_file.hpp and defined in win_file_hash.cpp) take no std::function and no default argument
+      (ADR-3008 D5);
   (k) no spelling of `read_tag_ea_bounded` or `write_tag_ea_bounded` (agents/core/include/yuzu/agent/win_file_ea.hpp)
       in a plugin: they read and write one extended attribute of a handle the caller already holds, and no plugin
       consumes them yet, so ALLOWED holds no entry for either; the file that first does adds one here, on purpose,
@@ -93,7 +97,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       builds a buffer; an item's label_over_bound is set from that state of its label, and both trust-settings
       constraint texts keep the cut add_constraint_text reports;
   (t) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
-      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot.
+      nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot;
+  (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
+      of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
+      export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
+      gated in tests/test_open_descriptors_lexical.py.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -244,7 +252,7 @@ DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
-HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_open_descriptor)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
 PLUGIN_FLAG_DIRS = ("imprint/",)
 SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
@@ -264,7 +272,14 @@ HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.c
 HANDLE_HASH_FORBIDDEN = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|SeBackupPrivilege|SE_BACKUP_NAME|"
     r"LookupPrivilegeValue[AW]?|RtlAdjustPrivilege|SetFilePointer(?:Ex)?|spdlog)\b")
-HANDLE_HASH_SIGNATURE = re.compile(r"\bhash_file_handle_bounded\s*\([^)]*(std::function|=)")
+HANDLE_HASH_SIGNATURE = re.compile(r"\b(?:hash_file_handle_bounded|hash_held_file_on_worker)\s*\([^)]*(std::function|=)")
+# (j): the body the descriptor hash shares is declared in win_held_file.hpp and defined in win_file_hash.cpp.
+HASH_HELD_DECLARATION = re.compile(r"\bhash_held_file_on_worker\s*\([^)]*\)\s*;")
+HASH_HELD_DEFINITION = re.compile(r"\bhash_held_file_on_worker\s*\([^)]*\)\s*\{")
+# (u): agent-core's descriptor hash, relative to agents/core. hash_open_descriptor_for_test is the seam, which takes a
+# std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
+DESCRIPTOR_HASH_UNIT = ("include/yuzu/agent/open_descriptor_hash.hpp", "src/open_descriptor_hash.cpp")
+DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::function|=)")
 # (p): agent-core's profile list read, relative to agents/core. read_profile_list_for_test is the seam, which may take a
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
@@ -350,7 +365,7 @@ def seams():
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       headers / "walk_read.hpp",
-                      core / "src" / "device_load_read.hpp")
+                      core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -446,7 +461,7 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT)}
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT)}
 
 
 def file_ea_problems(core_srcs):
@@ -488,9 +503,11 @@ def file_ea_problems(core_srcs):
 
 def core_problems(core_srcs):
     """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (p): the profile
-    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook."""
+    list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
+    hash's signature."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT)
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
+                         *DESCRIPTOR_HASH_UNIT)
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -506,6 +523,12 @@ def core_problems(core_srcs):
             if rel.endswith("win_file_hash.cpp") and not re.search(
                     r"\bmake_hash_cancel_flag\s*\(\s*\)\s*\{[^{}]*\bmake_shared<\s*std::atomic<bool>\s*>", code):
                 found.append(f"{rel}: does not define make_hash_cancel_flag(): agent-core makes the cancel flag (ADR-3008 D3)")
+            if rel == HELD_FILE and not HASH_HELD_DECLARATION.search(code):
+                found.append(f"{rel}: does not declare hash_held_file_on_worker, the body the descriptor hash shares "
+                             "(ADR-3008 D6)")
+            if rel.endswith("win_file_hash.cpp") and not HASH_HELD_DEFINITION.search(code):
+                found.append(f"{rel}: does not define hash_held_file_on_worker, the body the descriptor hash shares "
+                             "(ADR-3008 D6)")
             if rel == HELD_FILE:
                 for m in HELD_FILE_FORBIDDEN.finditer(code):
                     found.append(f"{rel}: spells {m[1]}: the helper that makes the duplicate opens nothing of its own and "
@@ -517,7 +540,11 @@ def core_problems(core_srcs):
                              "from a moved argument: a second owner of the handles can close them on the calling "
                              "thread, after the worker is done (ADR-3008 D3)")
             for m in HANDLE_HASH_SIGNATURE.finditer(code):
-                found.append(f"{rel}: hash_file_handle_bounded takes {m[1]!r}: an exported production function "
+                found.append(f"{rel}: a handle hash function takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in DESCRIPTOR_HASH_UNIT:
+            for m in DESCRIPTOR_HASH_SIGNATURE.finditer(code):
+                found.append(f"{rel}: hash_open_descriptor takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in PROFILE_LIST_UNIT:
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
@@ -587,6 +614,9 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("read_macos_firmlinks_for_test", self.seams)
         self.assertIn("hash_file_handle_for_test", self.seams)
+        self.assertIn("hash_open_descriptor_for_test", self.seams)
+        self.assertIn("hash_pinned_source_for_test", self.seams)
+        self.assertIn("set_descriptor_hash_dataless_guard_failure_for_test", self.seams)
         self.assertIn("set_walk_read_hook_for_test", self.seams)
         self.assertIn("hash_file_handle_setup_for_test", self.seams)
         self.assertIn("read_tag_ea_for_test", self.seams)
@@ -633,6 +663,14 @@ class BoundedOsCall(unittest.TestCase):
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_bounded(h, 1, d, c, m);",
              "names hash_file_handle_bounded"),
+            (new, "auto r = yuzu::agent::hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            ("imprint/src/imprint_plugin.cpp", "auto r = yuzu::agent::hash_open_descriptor(q, d);",
+             "names hash_open_descriptor"),
+            (new, "auto r = yuzu::agent::hash_open_descriptor_for_test(s, b, q, d);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::hash_pinned_source_for_test(s, src, q, d);", "seam for test binaries"),
+            (new, "yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(true);",
+             "seam for test binaries"),
             # an unbounded registry walk of the profile list or the loaded user hives in a certificates file
             ("certificates/src/certificates_scan_win.cpp", "auto l = yuzu::win::enumerate_profile_list();",
              "names enumerate_profile_list"),
@@ -794,6 +832,10 @@ class BoundedOsCall(unittest.TestCase):
             (held, "spdlog::warn(\"{}\", 1);", "spells spdlog"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, std::function<void()> f);", "std::function"),
             (header, "YUZU_EXPORT int hash_file_handle_bounded(void* h, int n = 3);", "'='"),
+            (held, "HandleHashResult hash_held_file_on_worker(HANDLE h, std::function<void()> f);", "std::function"),
+            (held, "HandleHashResult hash_held_file_on_worker(HANDLE h, const HeldHashCache* c = nullptr);", "'='"),
+            (source, "HandleHashResult hash_held_file_on_worker(HANDLE h, std::function<void()> f) { return {}; }",
+             "std::function"),
         ):
             with self.subTest(line=line):
                 got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
@@ -811,6 +853,36 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertEqual(len(got), 1, got)
                 self.assertIn("does not take a move-only handle", got[0])
         for rel in HANDLE_HASH_UNIT:  # a missing file is flagged
+            with self.subTest(missing=rel):
+                got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
+        # the body the descriptor hash shares is declared in the held-file header and defined with the hash
+        for rel in (held, source):
+            weakened = self.core[rel].replace("hash_held_file_on_worker", "hash_other_file_on_worker")
+            with self.subTest(body=rel):
+                self.assertNotEqual(weakened, self.core[rel])
+                got = core_problems({**self.core, rel: weakened})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and "hash_held_file_on_worker" in got[0], got)
+
+    def test_selftest_the_descriptor_hash_takes_no_default_or_function(self):
+        for rel in DESCRIPTOR_HASH_UNIT:
+            for line, needle in (
+                ("YUZU_EXPORT int hash_open_descriptor(int r, std::function<void()> f);", "std::function"),
+                ("YUZU_EXPORT int hash_open_descriptor(int r, int d = 3);", "'='"),
+            ):
+                with self.subTest(rel=rel, line=line):
+                    got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function; a comment or a literal is not a signature
+        quiet = ("// hash_open_descriptor(int r, std::function<void()> f = {})\n"
+                 'auto s = "hash_open_descriptor(int d = 3)";\n'
+                 "YUZU_EXPORT int hash_open_descriptor_for_test(int s, std::function<void()> b, int d = 3);\n")
+        for rel in DESCRIPTOR_HASH_UNIT:
+            self.assertEqual(core_problems({**self.core, rel: self.core[rel] + quiet}), [])
+        for rel in DESCRIPTOR_HASH_UNIT:  # a missing file is flagged
             with self.subTest(missing=rel):
                 got = core_problems({k: v for k, v in self.core.items() if k != rel})
                 self.assertEqual(len(got), 1, got)
@@ -1063,6 +1135,8 @@ class BoundedOsCall(unittest.TestCase):
                 'void l() { read_macos_firmlinks_x(); my_read_macos_firmlinks(); }\n'
                 '// hash_file_handle_bounded(h, 1, d, c, m)\nauto hy = "hash_file_handle_bounded(";\n'
                 'void hk() { my_hash_file_handle_bounded_x(); }\n'
+                '// hash_open_descriptor(q, d)\nauto hz = "hash_open_descriptor(";\n'
+                'void hd() { my_hash_open_descriptor(); hash_open_descriptors(); }\n'
                 '// read_tag_ea_bounded(h, d) write_tag_ea_bounded(h, v, s, d)\nauto tz = "write_tag_ea_bounded(";\n'
                 'void tl() { my_read_tag_ea_bounded_x(); write_tag_ea_bounded_x(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
