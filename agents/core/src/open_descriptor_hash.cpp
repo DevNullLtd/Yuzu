@@ -49,6 +49,20 @@
 #include <climits>
 #include <cstring>
 #include <vector>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "open_descriptor_reopen_win.hpp"
+#include "win_held_file.hpp"
+
+#include <array>
+#include <cstddef>
 #endif
 
 namespace yuzu::agent {
@@ -414,6 +428,106 @@ private:
         return refusal(sh::DescriptorHashOutcome::exited, ESRCH);
     MacHashBinding binding(static_cast<int>(request.pid));
     return run_pinned(binding.source(), request, stop_at);
+}
+
+#elif defined(_WIN32)
+
+/// The cause a hash of the held file ended with, as a descriptor outcome. A refusal for rights or for another
+/// holder keeps its own cause; the open and the read that failed for another reason are `read_failed` (the
+/// caller keeps the code).
+[[nodiscard]] constexpr sh::DescriptorHashOutcome descriptor_outcome_of(win::HandleHashOutcome why) noexcept {
+    using H = win::HandleHashOutcome;
+    using D = sh::DescriptorHashOutcome;
+    switch (why) {
+    case H::ok: return D::ok;
+    case H::oversize: return D::too_large;
+    case H::not_regular:
+    case H::link: return D::not_regular;
+    case H::placeholder: return D::placeholder;
+    case H::changed: return D::changed;
+    case H::sharing_violation: return D::sharing_violation;
+    case H::access_denied: return D::permission_denied;
+    case H::timeout: return D::timeout;
+    case H::read_failed:
+    case H::reopen_failed: return D::read_failed;
+    case H::unsupported: return D::unsupported;
+    case H::cancelled:
+    case H::unknown: return D::failed;
+    }
+    return D::failed;
+}
+
+/// The longest name the OS can give a file, in UTF-16 units: the buffer for a name is this size and is never resized.
+constexpr std::size_t kMaxNameUnits = 32768;
+
+/// Why the agent's own handle (the attribute-only reopen) is not hashed, from what the handle says about itself
+/// and before any data-right open or cache lookup; nothing when it may be. In this order: a volume that is not
+/// NTFS is `unverifiable_filesystem` (a remote volume was refused by the reopen); a name that is not the file's
+/// default data stream is `named_stream`. A query that fails, or a name that does not fit, is `failed` with its code.
+[[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own) {
+    wchar_t volume[MAX_PATH + 1] = {};
+    if (!::GetVolumeInformationByHandleW(own, nullptr, 0, nullptr, nullptr, nullptr, volume,
+                                         static_cast<DWORD>(std::size(volume))))
+        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
+    std::string volume_name;
+    for (const wchar_t* c = volume; *c != L'\0'; ++c)
+        volume_name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+    if (!sh::stamp_trusted_windows_volume(volume_name))
+        return refusal(sh::DescriptorHashOutcome::unverifiable_filesystem);
+
+    alignas(FILE_NAME_INFO) std::array<unsigned char, sizeof(FILE_NAME_INFO) + kMaxNameUnits * sizeof(WCHAR)> buffer{};
+    if (!::GetFileInformationByHandleEx(own, FileNameInfo, buffer.data(), static_cast<DWORD>(buffer.size())))
+        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
+    const auto* info = reinterpret_cast<const FILE_NAME_INFO*>(buffer.data());
+    if (info->FileNameLength % sizeof(WCHAR) != 0 || info->FileNameLength > kMaxNameUnits * sizeof(WCHAR))
+        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(ERROR_INSUFFICIENT_BUFFER));
+    std::u16string name;
+    for (std::size_t i = 0; i < info->FileNameLength / sizeof(WCHAR); ++i)
+        name.push_back(static_cast<char16_t>(info->FileName[i]));
+    if (!sh::names_default_stream(name))
+        return refusal(sh::DescriptorHashOutcome::named_stream);
+    return std::nullopt;
+}
+
+/// The hash on Windows, until `stop_at`: the attribute-only reopen of the listed handle is the one call that
+/// reaches into the other process (it runs in open_descriptor_read_win.cpp); every decision after it is made on
+/// the agent's own handle. The cache is asked inside the shared hash body, after the data-right open and its
+/// checks, keyed on the identity of the file that open returned.
+[[nodiscard]] DescriptorHashRead hash_descriptor_os(const DescriptorHashRequest& request,
+                                                    std::chrono::steady_clock::time_point stop_at,
+                                                    [[maybe_unused]] bool dataless_guard_failed) {
+    const detail::ReopenedFile reopened =
+        detail::reopen_descriptor_file(request.pid, request.start_token, request.descriptor, stop_at);
+    if (reopened.outcome != sh::DescriptorHashOutcome::ok)
+        return refusal(reopened.outcome, static_cast<int>(reopened.win32));
+    const HANDLE own = reopened.file.get();
+    if (auto refused = refuse_own_handle(own))
+        return *refused;
+
+    g_action_cache.adopt(request.action_token);
+    const std::uint64_t token = request.action_token;
+    bool from_cache = false; // the hooks run on this thread, inside the call below
+    const win::detail::HeldHashCache cache{
+        .lookup = [token, &from_cache](const sh::fs_read::FileStamp& stamp) {
+            auto hit = g_action_cache.lookup(token, sh::descriptor_identity_key(stamp));
+            from_cache = hit.has_value();
+            return hit;
+        },
+        .store = [token](const sh::fs_read::FileStamp& stamp, const std::string& hex) {
+            g_action_cache.remember(token, sh::descriptor_identity_key(stamp), hex);
+        }};
+    const win::HandleHashResult hashed =
+        win::detail::hash_held_file_on_worker(own, request.max_bytes, stop_at, nullptr, token != 0 ? &cache : nullptr);
+    DescriptorHashRead out;
+    out.outcome = descriptor_outcome_of(hashed.outcome);
+    out.error = static_cast<int>(hashed.os_error);
+    out.bytes = hashed.bytes_hashed;
+    if (out.outcome == sh::DescriptorHashOutcome::ok) {
+        out.hex = hashed.hex;
+        out.identity = hashed.stamp;
+        out.from_cache = from_cache;
+    }
+    return out;
 }
 
 #else
