@@ -81,6 +81,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -365,10 +366,6 @@ inline constexpr std::string_view kProtocolsCursorLabel = "yuzu.certificates.pro
 inline constexpr unsigned char kProtocolsCursorVersion = 1;
 inline constexpr std::size_t kMaxProtocolsCursorBytes = 1024;
 
-// A fresh slice always has room for one row, a coverage row and the tail, so a slice that wrote nothing past
-// its cursor can only be one the clock ended: no cursor can repeat for ever.
-static_assert(kMaxProtoRowBytes + 1 + sc::kCoverageRowBytes + sc::kTailReserve <= sc::kSliceBytes);
-
 struct ProtoRequest {
     std::string family;         ///< empty (every family), tls, ssh or ipsec
     std::string implementation; ///< empty (every implementation) or one a plan names
@@ -520,6 +517,181 @@ struct Covered {
 }
 
 } // namespace detail
+
+// ---------------------------------------------------------------------------
+// The sources of the driver
+// ---------------------------------------------------------------------------
+// Each selected SourceSpec is one cd::Source of cd::run_slice (certificates_discover.hpp), so protocols pages, counts,
+// seals its cursor and answers its trailer as every other action does. A read collects the source ONCE, skips the
+// rows the position names, resolves the bindings of the rows past it and returns them as text items.
+
+// A fresh slice always has room for one row, a coverage row and the tail, so a slice that wrote nothing past
+// its cursor can only be one the clock ended: no cursor can repeat for ever.
+static_assert(kMaxProtoRowBytes + 1 + sc::kCoverageRowBytes + sc::kTailReserve <= sc::kSliceBytes);
+
+/// Where a source stands: the index of the first row not yet delivered and the digest of the leg's rows before it AS THE
+/// LEG EMITTED THEM, before resolution (a resolve answer may differ between slices and must not read as a changed
+/// source). Row 0 is the empty position.
+struct ProtoPosition {
+    std::uint32_t row = 0;
+    std::array<unsigned char, 16> digest{};
+};
+
+[[nodiscard]] inline std::string encode_position(std::uint32_t row, const std::array<unsigned char, 16>& digest) {
+    std::string out;
+    if (row == 0)
+        return out;
+    detail::put_be(out, row, 4);
+    out.append(reinterpret_cast<const char*>(digest.data()), digest.size());
+    return out;
+}
+
+[[nodiscard]] inline std::optional<ProtoPosition> decode_position(std::string_view text) {
+    ProtoPosition p;
+    if (text.empty())
+        return p;
+    std::size_t at = 0;
+    const auto row = detail::get_be(text, at, 4);
+    if (!row || *row == 0 || text.size() - at != p.digest.size())
+        return std::nullopt;
+    p.row = static_cast<std::uint32_t>(*row);
+    std::copy_n(text.data() + at, p.digest.size(), p.digest.begin());
+    return p;
+}
+
+/// What the sources of one slice share: the boundaries, the facts of the references resolved so far and whether the
+/// slice has read a source yet (the slice's first read is the one that must move the cursor).
+struct SliceState {
+    Boundaries bd;
+    ResolveMemo memo;
+    bool read_yet = false;
+    SliceState(Boundaries b, bool macos, bool windows) : bd(std::move(b)), memo(macos, windows) {}
+};
+
+namespace detail {
+
+/// One read of a source: its rows past `position`, as text items, up to `max_bytes`.
+///  - The prefix the position names is counted and digested, never resolved: a digest that differs, or a source that
+///    ends before it, is `partial|source_changed` (the source's own gap when it has one).
+///  - Every row a read collected is returned even when the clock ran out meanwhile (finding R1). A read the clock cut
+///    is `interrupted` and its end position follows the rows it holds; when it is the slice's first read and holds no
+///    row the source ends `partial|source_work_budget` (its own gap when it has one), so no cursor repeats.
+///  - A source that throws is `partial|source_failed`, the rows it gave before kept; an unresolved binding is the
+///    item's own gap, counted when its row is written.
+[[nodiscard]] inline ::yuzu::certificates_discover::Chunk read_protocol_source(const SourceSpec& spec, SliceState& slice,
+                                                                              const std::string& position,
+                                                                              std::size_t max_bytes) {
+    namespace cd = ::yuzu::certificates_discover;
+    cd::Chunk chunk;
+    const bool first_read = !std::exchange(slice.read_yet, true);
+    const auto from = decode_position(position);
+    if (!from) { // a position this plugin sealed that it cannot read: the source is not what the cursor saw
+        chunk.tally.add(CoverageState::partial, reason::source_changed);
+        return chunk;
+    }
+    const Boundaries& bd = slice.bd;
+    ::yuzu::shared::Sha256 running; // the leg's rows 0..index-1, before resolution
+    std::size_t index = 0, bytes = 0;
+    bool validated = from->row == 0;
+    enum class Stop { none, mismatch, size, clock } stop = Stop::none;
+    const RowSink sink = [&](const Row& row) {
+        const std::string text = format_row(row);
+        const auto before = digest_of(running);
+        const auto absorb = [&] {
+            running.update(text.data(), text.size());
+            running.update("\n", 1);
+            ++index;
+        };
+        if (index < from->row) { // the prefix: counted and digested, never resolved or returned
+            absorb();
+            if (index == from->row) {
+                if (digest_of(running) != from->digest) {
+                    stop = Stop::mismatch;
+                    return false;
+                }
+                validated = true;
+            }
+            return true;
+        }
+        if (bytes >= max_bytes && !chunk.items.empty()) {
+            stop = Stop::size;
+            return false;
+        }
+        if (bd.out_of_time && bd.out_of_time()) {
+            stop = Stop::clock;
+            return false;
+        }
+        Row out = row;
+        std::optional<sc::SourceStatus> gap;
+        if (auto* binding = std::get_if<Binding>(&out)) {
+            const auto r = resolve_binding(*binding, bd, slice.memo);
+            if (r.out_of_time) {
+                stop = Stop::clock;
+                return false;
+            }
+            if (r.gap)
+                gap = sc::SourceStatus{CoverageState::partial, reason::binding_unresolved};
+        }
+        cd::Item item;
+        item.row = format_row(out);
+        item.position_before = encode_position(static_cast<std::uint32_t>(index), before);
+        item.gap = std::move(gap);
+        bytes += item.row.size() + 1;
+        chunk.items.push_back(std::move(item));
+        absorb();
+        return true;
+    };
+
+    SourceEnd end;
+    try {
+        end = collect_source(spec, bd, sink);
+    } catch (...) {
+        chunk.tally.add(CoverageState::partial, reason::source_failed);
+        return chunk;
+    }
+    const bool own = sc::is_gap(end.state()) && !end.reason().empty(); // a reason of its own
+    const bool cut = stop == Stop::size || stop == Stop::clock || (stop == Stop::none && end.interrupted);
+    if (stop == Stop::mismatch || (!cut && !validated)) { // the prefix changed, or the source ends before it: truncated or replaced
+        chunk.items.clear();
+        if (own)
+            chunk.tally = end.tally;
+        else
+            chunk.tally.add(CoverageState::partial, reason::source_changed);
+        return chunk;
+    }
+    if (!cut) {
+        chunk.tally = end.tally;
+        return chunk;
+    }
+    chunk.finished = false;
+    chunk.end_position = chunk.items.empty() ? position : encode_position(static_cast<std::uint32_t>(index), digest_of(running));
+    if (stop == Stop::size) // the next read starts at the row that did not fit, and its tally is the whole source's
+        return chunk;
+    chunk.tally = end.tally;
+    if (first_read && chunk.items.empty()) { // NO PROGRESS: the slice's first read moved nothing, so the source ends here
+        chunk.finished = true;
+        chunk.end_position.clear();
+        if (!own)
+            chunk.tally = ended_in(CoverageState::partial, reason::source_work_budget).tally;
+        return chunk;
+    }
+    chunk.interrupted = true;
+    return chunk;
+}
+
+} // namespace detail
+
+/// A selected source as a driver source: `slice` is the state of the slice that reads it.
+[[nodiscard]] inline ::yuzu::certificates_discover::Source protocol_source(const SourceSpec& spec, std::shared_ptr<SliceState> slice) {
+    ::yuzu::certificates_discover::Source s;
+    s.id = std::string(spec.id);
+    s.kind = std::string(spec.source_kind);
+    s.unit = "rows";
+    s.read = [spec, slice](const std::string& position, std::size_t, std::size_t max_bytes) {
+        return detail::read_protocol_source(spec, *slice, position, max_bytes);
+    };
+    return s;
+}
 
 /// Writes one slice of the answer through `write` (no newline: the caller adds it).
 [[nodiscard]] inline SliceResult run_protocols_slice(const ProtoEnv& env, const RowWriter& write) {

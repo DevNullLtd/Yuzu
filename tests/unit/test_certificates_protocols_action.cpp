@@ -1797,3 +1797,239 @@ TEST_CASE("protocols driver: no key and boundaries that cannot be built are inte
     CHECK(b.with("proto|").empty());
     CHECK(read->reads == 0);
 }
+
+// ---------------------------------------------------------------------------
+// The sources of the driver: one read of a protocols source as text items
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::shared_ptr<SliceState> slice_state(Fake& fake, std::function<bool()> out_of_time = {}) {
+    Boundaries b = fake.boundaries();
+    if (out_of_time)
+        b.out_of_time = std::move(out_of_time);
+    return std::make_shared<SliceState>(std::move(b), false, false);
+}
+
+/// The digest a position carries for the first `n` rows of a script: the leg's rows as emitted, a newline after each.
+std::array<unsigned char, 16> digest_of_rows(const Script& s, std::size_t n) {
+    ::yuzu::shared::Sha256 h;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string text = format_row(s.rows[i]);
+        h.update(text.data(), text.size());
+        h.update("\n", 1);
+    }
+    return detail::digest_of(h);
+}
+
+std::string position_of(const Script& s, std::size_t row) {
+    return encode_position(static_cast<std::uint32_t>(row), digest_of_rows(s, row));
+}
+
+std::vector<std::string> texts(const cd::Chunk& c) {
+    std::vector<std::string> out;
+    for (const auto& item : c.items)
+        out.push_back(item.row);
+    return out;
+}
+
+std::vector<std::string> rows_of(const Script& s, std::size_t from, std::size_t to) {
+    std::vector<std::string> out;
+    for (std::size_t i = from; i < to; ++i)
+        out.push_back(format_row(s.rows[i]));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("protocols position: row 0 is empty, a position round-trips, and a malformed one is refused", "[protocols][source]") {
+    std::array<unsigned char, 16> d{};
+    d.fill(0xAB);
+    CHECK(encode_position(0, d).empty());
+    const std::string text = encode_position(7, d);
+    CHECK(text.size() == 20);
+    const auto back = decode_position(text);
+    REQUIRE(back);
+    CHECK(back->row == 7);
+    CHECK(back->digest == d);
+    REQUIRE(decode_position(""));
+    CHECK(decode_position("")->row == 0);
+    CHECK_FALSE(decode_position(text.substr(0, 19)));
+    CHECK_FALSE(decode_position(text + "x"));
+    CHECK_FALSE(decode_position(std::string(20, '\0'))); // row 0 has no digest to compare
+}
+
+TEST_CASE("protocols source: a read returns every row as a text item at the position a re-read starts from",
+          "[protocols][source]") {
+    auto script = rows_script(3);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto source = protocol_source(spec, slice_state(fake));
+    CHECK(source.id == "t.one");
+    CHECK(source.kind == "file");
+    CHECK(source.unit == "rows");
+    const auto c = source.read("", 100, 1u << 20);
+    CHECK(c.ok);
+    CHECK(c.finished);
+    CHECK_FALSE(c.interrupted);
+    CHECK(texts(c) == rows_of(*script, 0, 3));
+    for (std::size_t i = 0; i < c.items.size(); ++i) {
+        CHECK(c.items[i].position_before == position_of(*script, i));
+        CHECK_FALSE(c.items[i].gap);
+    }
+    CHECK(c.tally.state() == CoverageState::complete);
+    CHECK(script->reads == 1);
+}
+
+TEST_CASE("protocols source: a resumed read skips the prefix its digest names and a changed prefix is source_changed",
+          "[protocols][source]") {
+    auto script = rows_script(3);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto source = protocol_source(spec, slice_state(fake));
+    const std::string from = position_of(*script, 2);
+    auto c = source.read(from, 100, 1u << 20);
+    CHECK(texts(c) == rows_of(*script, 2, 3));
+    CHECK(c.items.front().position_before == from);
+    CHECK(c.finished);
+
+    script->rows[0] = setting_row("changed"); // the prefix differs
+    c = source.read(from, 100, 1u << 20);
+    CHECK(c.items.empty());
+    CHECK(c.finished);
+    CHECK(c.tally.state() == CoverageState::partial);
+    CHECK(c.tally.reasons() == "source_changed");
+
+    script->rows = {setting_row("k0")}; // the source ends before the row the position names
+    c = source.read(from, 100, 1u << 20);
+    CHECK(c.items.empty());
+    CHECK(c.tally.reasons() == "source_changed");
+
+    script->state = CoverageState::inaccessible; // ... or for a reason of its own, which stays
+    script->why = Reason{"permission_denied"};
+    c = source.read(from, 100, 1u << 20);
+    CHECK(c.tally.state() == CoverageState::inaccessible);
+    CHECK(c.tally.reasons() == "permission_denied");
+
+    CHECK(source.read("not a position", 100, 1u << 20).tally.reasons() == "source_changed");
+}
+
+TEST_CASE("protocols source: a read cut by its byte room ends at the row that did not fit and the next read starts there",
+          "[protocols][source]") {
+    auto script = rows_script(5);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto source = protocol_source(spec, slice_state(fake));
+    const std::size_t line = format_row(script->rows[0]).size() + 1;
+    const auto first = source.read("", 100, 2 * line);
+    CHECK(texts(first) == rows_of(*script, 0, 2));
+    CHECK_FALSE(first.finished);
+    CHECK_FALSE(first.interrupted);
+    CHECK(first.end_position == position_of(*script, 2));
+    CHECK(first.tally.entries().empty()); // the read that finishes the source answers for the whole of it
+    const auto rest = source.read(first.end_position, 100, 100 * line);
+    CHECK(texts(rest) == rows_of(*script, 2, 5));
+    CHECK(rest.finished);
+    // a room smaller than one row still returns one, so a read always moves
+    CHECK(source.read("", 100, 1).items.size() == 1);
+}
+
+TEST_CASE("protocols source: the rows a read collected are returned when the clock ran out, and the first read always moves",
+          "[protocols][source]") {
+    auto script = rows_script(5);
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    {   // the clock runs out after one row (the source asks it before a row and the sink asks it again)
+        std::size_t asks = 0;
+        const auto source = protocol_source(spec, slice_state(fake, [&] { return ++asks > 3; }));
+        const auto c = source.read("", 100, 1u << 20);
+        CHECK(texts(c) == rows_of(*script, 0, 1)); // finding R1: the row it collected is not thrown away
+        CHECK(c.interrupted);
+        CHECK_FALSE(c.finished);
+        CHECK(c.end_position == position_of(*script, 1));
+    }
+    {   // the slice's first read, cut before any row past the prefix: its source ends and the cursor moves on
+        const auto source = protocol_source(spec, slice_state(fake, [] { return true; }));
+        const auto c = source.read(position_of(*script, 2), 100, 1u << 20);
+        CHECK(c.items.empty());
+        CHECK(c.finished);
+        CHECK_FALSE(c.interrupted);
+        CHECK(c.tally.state() == CoverageState::partial);
+        CHECK(c.tally.reasons() == "source_work_budget");
+        // a later read of the slice, cut the same way, stays where it was and is read first by the next slice
+        const auto again = source.read(position_of(*script, 2), 100, 1u << 20);
+        CHECK(again.items.empty());
+        CHECK(again.interrupted);
+        CHECK_FALSE(again.finished);
+        CHECK(again.end_position == position_of(*script, 2));
+    }
+    {   // a source that has a gap of its own keeps it instead of source_work_budget
+        auto own = scripted("t.own", Family::tls, "beta", rows_script(2));
+        own.collect = [](const Boundaries&, const RowSink&) {
+            SourceEnd e;
+            e.tally.add(CoverageState::inaccessible, Reason{"permission_denied"});
+            e.interrupted = true;
+            return e;
+        };
+        const auto source = protocol_source(own, slice_state(fake));
+        const auto c = source.read("", 100, 1u << 20);
+        CHECK(c.finished);
+        CHECK(c.tally.state() == CoverageState::inaccessible);
+        CHECK(c.tally.reasons() == "permission_denied");
+    }
+}
+
+TEST_CASE("protocols source: a source that throws is source_failed with the rows it gave kept", "[protocols][source]") {
+    auto script = rows_script(4);
+    script->throw_at = 2;
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto source = protocol_source(spec, slice_state(fake));
+    const auto c = source.read("", 100, 1u << 20);
+    CHECK(texts(c) == rows_of(*script, 0, 2));
+    CHECK(c.finished);
+    CHECK(c.tally.state() == CoverageState::partial);
+    CHECK(c.tally.reasons() == "source_failed");
+}
+
+TEST_CASE("protocols source: a binding it could not resolve carries its own gap and a resolved one does not",
+          "[protocols][source]") {
+    const std::string unreadable = "0102030000000000000000000000000000000000";
+    const std::string present = "0102030000000000000000000000000000000001";
+    Fake fake;
+    fake.stores["MY/" + unreadable] = failed_find(5, 0); // the open was refused: the store could not be read
+    fake.stores["MY/" + present] = found(std::string(kLeafId));
+    auto spec = scripted("t.bind", Family::tls, "alpha", rows_script(0));
+    spec.collect = [&](const Boundaries&, const RowSink& sink) {
+        SourceEnd e;
+        for (const auto& hex : {unreadable, present})
+            if (sink(sha1_binding_of(hex)))
+                ++e.rows;
+        return e;
+    };
+    const auto source = protocol_source(spec, slice_state(fake));
+    const auto c = source.read("", 100, 1u << 20);
+    REQUIRE(c.items.size() == 2);
+    REQUIRE(c.items[0].gap);
+    CHECK(c.items[0].gap->state == CoverageState::partial);
+    CHECK(c.items[0].gap->reason.view() == "binding_unresolved");
+    CHECK(c.items[0].row.contains("unreadable"));
+    CHECK_FALSE(c.items[1].gap);
+    CHECK(c.items[1].row.contains(kLeafId));
+    CHECK(c.tally.state() == CoverageState::complete); // the gap is the item's: counted only when its row is written
+}
+
+TEST_CASE("protocols source: the source's own tally is handed over with its counts", "[protocols][source]") {
+    auto spec = scripted("t.count", Family::tls, "alpha", rows_script(0));
+    spec.collect = [](const Boundaries&, const RowSink&) {
+        SourceEnd e;
+        e.tally.add(CoverageState::partial, Reason{"value_over_bound"});
+        e.tally.add(CoverageState::partial, Reason{"value_over_bound"});
+        e.tally.add(CoverageState::complete, Reason{"absent"});
+        return e;
+    };
+    Fake fake;
+    const auto c = protocol_source(spec, slice_state(fake)).read("", 100, 1u << 20);
+    CHECK(c.tally.state() == CoverageState::partial);
+    CHECK(c.tally.reasons() == "value_over_bound*2,absent");
+}
