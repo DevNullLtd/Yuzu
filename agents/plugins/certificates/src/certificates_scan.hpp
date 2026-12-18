@@ -996,10 +996,17 @@ struct LocalUser {
     for (const LocalUser& u : users) {
         for (const RootSpec& r : kLinuxUserRoots)
             out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
-        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[0].path), kLinuxUserKeyRoots[0].depth, u.name,
-                       ssh::ssh_user_dir_admit, true, u.uid});
-        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[1].path), kLinuxUserKeyRoots[1].depth, u.name,
-                       ssh::gnupg_dir_admit, false, u.uid});
+        out.push_back({.path = u.home + "/" + std::string(kLinuxUserKeyRoots[0].path),
+                       .depth = kLinuxUserKeyRoots[0].depth,
+                       .user = u.name,
+                       .admit = ssh::ssh_user_dir_admit,
+                       .key_sibling = true,
+                       .owner = u.uid});
+        out.push_back({.path = u.home + "/" + std::string(kLinuxUserKeyRoots[1].path),
+                       .depth = kLinuxUserKeyRoots[1].depth,
+                       .user = u.name,
+                       .admit = ssh::gnupg_dir_admit,
+                       .owner = u.uid});
     }
     return out;
 }

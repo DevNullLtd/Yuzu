@@ -3822,8 +3822,10 @@ namespace {
 constexpr std::uint64_t kAliceUid = 1000;
 constexpr std::uint64_t kBobUid = 2000; ///< another account: neither root nor the owner of the home
 
-const scan::ScanRoot kSshRoot{"/home/alice/.ssh", 1, "alice", yuzu::certificates_ssh_openpgp::ssh_user_dir_admit, true, 1000};
-const scan::ScanRoot kGnupgRoot{"/home/alice/.gnupg", 1, "alice", yuzu::certificates_ssh_openpgp::gnupg_dir_admit, false, 1000};
+const scan::ScanRoot kSshRoot{.path = "/home/alice/.ssh", .depth = 1, .user = "alice",
+                              .admit = yuzu::certificates_ssh_openpgp::ssh_user_dir_admit, .key_sibling = true, .owner = 1000};
+const scan::ScanRoot kGnupgRoot{.path = "/home/alice/.gnupg", .depth = 1, .user = "alice",
+                                .admit = yuzu::certificates_ssh_openpgp::gnupg_dir_admit, .owner = 1000};
 const auto kAliceAccounts = accounts_for({{"alice", "/home/alice", 1000}}); ///< the account both dedicated roots belong to
 
 /// Marks a file's stamp as the account's own, with one link.
