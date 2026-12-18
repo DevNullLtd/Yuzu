@@ -39,6 +39,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_openpgp.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -58,7 +59,7 @@ using Bytes = std::vector<unsigned char>;
 namespace {
 
 cert::Sha1HexFn sha1() {
-    return [](std::span<const unsigned char> d) { return yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d); };
+    return [](std::span<const unsigned char> d) { return yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d); };
 }
 
 std::span<const unsigned char> sp(const Bytes& b) {
@@ -118,7 +119,7 @@ KeyPkt make_key(unsigned tag, std::uint32_t created, unsigned char fill = 0xAB) 
     k.packet = bld::packet(tag, body);
     Bytes buf{0x99, static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size() & 0xFF)};
     buf.insert(buf.end(), body.begin(), body.end());
-    const auto hex = *yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), sp(buf));
+    const auto hex = *yuzu::cert_x509::detail::digest_hex(EVP_sha1(), sp(buf));
     for (std::size_t i = 0; i < 20; ++i)
         k.fingerprint.push_back(static_cast<unsigned char>(std::stoi(hex.substr(2 * i, 2), nullptr, 16)));
     k.key_id.assign(k.fingerprint.begin() + 12, k.fingerprint.end());
@@ -981,6 +982,48 @@ TEST_CASE("cert_openpgp: sniff: a tag 6 version 4 header hits, a tag 5 header an
     CHECK_FALSE(cert::openpgp_public_magic("ssh-ed25519 AAAA"));
     CHECK_FALSE(cert::openpgp_public_magic(""));
     CHECK_FALSE(cert::openpgp_public_magic(head(Bytes{0xC6})));
+}
+
+TEST_CASE("cert_openpgp: the budget: a stop in the framing delivers nothing, a stop in the split keeps the certificates split so far",
+          "[cert_openpgp][budget]") {
+    const Bytes bob = bytes_of(fx::kBob.binary);
+    const Bytes stream = cat({bob, bob, bob});
+    auto count = cert::production_budget({}, {});
+    REQUIRE(cert::frame_openpgp_stream(sp(stream), count).whole);
+    const std::uint64_t frame_steps = count.steps();
+    auto one = cert::production_budget({}, {});
+    REQUIRE(cert::frame_openpgp_stream(sp(bob), one).whole);
+    const std::uint64_t per_cert = one.steps();
+    REQUIRE(frame_steps == 3 * per_cert);
+
+    SECTION("a stop in the framing: the stream is not proven free of a secret packet, so nothing is delivered") {
+        cert::Budget budget(cert::BudgetLimits{.steps = frame_steps - 1}, {}, std::nullopt, {});
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.empty());
+        CHECK(split.capped);
+        CHECK(split.refused == 0); // never read as an unframed stream
+        CHECK_FALSE(split.secret_seen);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+        cert::Budget again(cert::BudgetLimits{.steps = frame_steps - 1}, {}, std::nullopt, {});
+        const auto framing = cert::frame_openpgp_stream(sp(stream), again);
+        CHECK(framing.stopped);
+        CHECK_FALSE(framing.whole);
+    }
+    SECTION("a stop in the split, after the stream framed whole with no secret seen, keeps what was split") {
+        cert::Budget budget(cert::BudgetLimits{.steps = frame_steps + per_cert + 1}, {}, std::nullopt, {});
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.size() == 1);
+        CHECK(split.capped);
+        CHECK(split.refused == 0);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+    }
+    SECTION("an action stop is the deadline reason") {
+        auto budget = cert::production_budget({}, [] { return true; });
+        const auto split = cert::split_openpgp_keyring(sp(stream), budget);
+        CHECK(split.certs.empty());
+        CHECK(split.capped);
+        CHECK(cert::budget_reason(budget.stopped()) == "deadline_exceeded");
+    }
 }
 
 TEST_CASE("cert_openpgp: caps: more certificates than max_certs, and more than 4096 packets in one certificate", "[cert_openpgp]") {

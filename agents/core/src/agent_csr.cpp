@@ -96,13 +96,19 @@ std::optional<std::string> to_pem(Fn&& write_fn, std::string_view ctx, bool sens
 
 constexpr std::size_t kMaxPemSize = 1024 * 1024; // 1 MiB — far above any cert/key
 
+/// The PEM password callback of every read here, and it refuses: a null callback makes OpenSSL ask the terminal or
+/// standard input for a passphrase when a block carries an encryption header. Such a block fails to read.
+int refuse_pem_password(char*, int, int, void*) noexcept {
+    return 0;
+}
+
 X509_ptr load_cert(std::string_view pem) {
     if (pem.empty() || pem.size() > kMaxPemSize)
         return nullptr;
     BIO_ptr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
     if (!bio)
         return nullptr;
-    return X509_ptr{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+    return X509_ptr{PEM_read_bio_X509(bio.get(), nullptr, refuse_pem_password, nullptr)};
 }
 
 EVP_PKEY_ptr load_private_key(std::string_view pem) {
@@ -111,9 +117,8 @@ EVP_PKEY_ptr load_private_key(std::string_view pem) {
     BIO_ptr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
     if (!bio)
         return nullptr;
-    // No-op passphrase callback: an encrypted key must fail to load, never prompt a tty.
-    return EVP_PKEY_ptr{PEM_read_bio_PrivateKey(
-        bio.get(), nullptr, [](char*, int, int, void*) { return 0; }, nullptr)};
+    // an encrypted key must fail to load, never prompt a tty
+    return EVP_PKEY_ptr{PEM_read_bio_PrivateKey(bio.get(), nullptr, refuse_pem_password, nullptr)};
 }
 
 std::optional<std::chrono::system_clock::time_point> from_asn1_time(const ASN1_TIME* at) {
