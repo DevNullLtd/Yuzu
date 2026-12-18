@@ -2196,6 +2196,28 @@ TEST_CASE("carried layers: a metadata read the stop cuts is delivered as stopped
     CHECK(whole.bytes == tree.files[file]);
 }
 
+TEST_CASE("carried layers: a metadata read the pace cut is delivered as stopped, never as a failed read",
+          "[certificates_carried][layers]") {
+    const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
+    const std::string body = "{\"Repositories\":{}}" + std::string(cd::kFileChunkBytes + cd::kFileChunkBytes / 2, ' ');
+    // the pace sleeps past the action's deadline: the stop is up when it returns, and the paced read answers `busy` at once
+    const auto run = [&](std::size_t pace_at) {
+        Tree tree;
+        as_root(tree);
+        tree.files[file] = body;
+        bool stop_now = false;
+        std::size_t paces = 0;
+        cd::FileLeg raw = tree.leg();
+        raw.stop = [&stop_now] { return stop_now; };
+        const cd::FileLeg leg = cd::paced(raw, [&] { stop_now = ++paces == pace_at; });
+        const layers::StoreFs fs = scan::layer_store_fs(leg, [&stop_now] { return stop_now; });
+        return fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state;
+    };
+    CHECK(run(1) == layers::ReadState::stopped); // the first chunk call of the first read
+    CHECK(run(3) == layers::ReadState::stopped); // the first chunk call of the second read, which compares the file
+    CHECK(run(0) == layers::ReadState::ok);      // the control: the pace never cuts
+}
+
 TEST_CASE("carried layers: a metadata file of several chunk calls is read twice and compared (ADR-3010 D10f)",
           "[certificates_carried][layers]") {
     const std::string file = "/var/lib/docker/image/overlay2/repositories.json";

@@ -5276,28 +5276,41 @@ TEST_CASE("scan passwd: a read that never answers is one users row with its caus
     SECTION("a file that answers is read whole") {
         FakeTree tree;
         tree.files["/etc/passwd"] = passwd;
-        const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+        const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now, {});
         REQUIRE(read.text.has_value());
         CHECK(*read.text == passwd);
         CHECK(read.cause.empty());
     }
 
+    SECTION("a stop that is up cuts the read: no text, the action's deadline as the cause, and no chunk call") {
+        FakeTree tree;
+        tree.files["/etc/passwd"] = passwd;
+        const cd::SmallFileRead cut = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now, [] { return true; });
+        CHECK_FALSE(cut.text.has_value());
+        CHECK(cut.cause == "deadline_exceeded");
+        CHECK(tree.reads.empty());
+        // the control: a stop that stays down reads the file whole
+        const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now, [] { return false; });
+        REQUIRE(read.text.has_value());
+        CHECK(*read.text == passwd);
+    }
+
     SECTION("a file at the cap is whole, one byte more is no text") {
         FakeTree tree;
         tree.files["/etc/passwd"] = std::string(64, 'a');
-        CHECK(cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now).text.has_value());
+        CHECK(cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now, {}).text.has_value());
         tree.files["/etc/passwd"] = std::string(65, 'a');
-        const cd::SmallFileRead over = cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now);
+        const cd::SmallFileRead over = cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now, {});
         CHECK_FALSE(over.text.has_value());
         CHECK(over.cause.empty());
     }
 
     SECTION("a file that is absent or refused is no text and no cause") {
         FakeTree tree;
-        CHECK_FALSE(cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now).text.has_value());
+        CHECK_FALSE(cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now, {}).text.has_value());
         tree.files["/etc/passwd"] = passwd;
         tree.deny.insert("/etc/passwd");
-        const cd::SmallFileRead refused = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+        const cd::SmallFileRead refused = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now, {});
         CHECK_FALSE(refused.text.has_value());
         CHECK(refused.cause.empty());
     }
@@ -5307,7 +5320,7 @@ TEST_CASE("scan passwd: a read that never answers is one users row with its caus
             FakeTree tree;
             tree.files["/etc/passwd"] = passwd;
             tree.unanswered["/etc/passwd"] = cause;
-            const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+            const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now, {});
             CHECK_FALSE(read.text.has_value());
             CHECK(read.cause == cause);
             CHECK(tree.unanswered_calls == 1);

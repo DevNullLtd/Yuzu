@@ -1418,6 +1418,10 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
         case cd::rd::ReadStop::complete:
         case cd::rd::ReadStop::budget_bytes: break;
         case cd::rd::ReadStop::failed:
+            if (stop && stop()) { // a read the stop cut after the pace answers `busy`: a cut, never a verdict on the file
+                out.state = layers::ReadState::stopped;
+                return out;
+            }
             out.state = read.status == cd::rd::ReadStatus::not_found           ? layers::ReadState::absent
                         : read.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
                                                                                 : layers::ReadState::failed;
@@ -1443,6 +1447,10 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             case cd::rd::ReadStop::complete:
             case cd::rd::ReadStop::budget_bytes: break;
             case cd::rd::ReadStop::failed:
+                if (stop && stop()) {
+                    out.state = layers::ReadState::stopped;
+                    return out;
+                }
                 out.state = again.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
                             : (again.status == cd::rd::ReadStatus::not_found || again.status == cd::rd::ReadStatus::link ||
                                again.status == cd::rd::ReadStatus::not_regular || again.status == cd::rd::ReadStatus::changed)

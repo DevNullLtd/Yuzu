@@ -109,16 +109,18 @@ struct SmallFileRead {
     std::string cause;
 };
 
-/// A file of at most `cap` bytes read whole through `read_chunk`, one deadline over all its chunks. A read that is
-/// partial, over the cap or failed returns no text: a part of the file is never an answer.
+/// A file of at most `cap` bytes read whole through `read_chunk`, one deadline over all its chunks and the action's
+/// `stop` asked before each chunk. A read that is partial, over the cap or failed returns no text: a part of the file is
+/// never an answer. A read the stop cut did not answer: its cause is `deadline_exceeded`, the action's own deadline.
 [[nodiscard]] inline SmallFileRead read_small_file(const std::string& path, std::size_t cap, const ChunkReadFn& read_chunk,
-                                                   const std::function<std::chrono::steady_clock::time_point()>& now) {
+                                                   const std::function<std::chrono::steady_clock::time_point()>& now,
+                                                   const std::function<bool()>& stop) {
     rd::ReadBudget budget;
     budget.max_bytes = cap + 1; // one byte past the cap: its arrival proves the file is over it
     budget.chunk_bytes = kFileChunkBytes;
     budget.deadline = now() + kFileReadDeadline;
     const rd::ReadResult r = rd::read_bounded(
-        [&](std::uint64_t offset, std::size_t n) { return read_chunk(path, offset, n); }, 0, budget, now);
+        [&](std::uint64_t offset, std::size_t n) { return read_chunk(path, offset, n); }, 0, budget, now, stop);
     SmallFileRead out;
     switch (r.stop) {
     case rd::ReadStop::complete:
@@ -129,9 +131,9 @@ struct SmallFileRead {
         if (r.status == rd::ReadStatus::unanswered)
             out.cause = std::string(r.cause);
         break;
-    case rd::ReadStop::budget_time: out.cause = "deadline_exceeded"; break;
-    case rd::ReadStop::budget_bytes:
-    case rd::ReadStop::stopped: break;
+    case rd::ReadStop::budget_time:
+    case rd::ReadStop::stopped: out.cause = "deadline_exceeded"; break;
+    case rd::ReadStop::budget_bytes: break;
     }
     return out;
 }
