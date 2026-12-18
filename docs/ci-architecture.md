@@ -4002,7 +4002,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A, B, D, E and F 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D, E, F and G 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -4011,7 +4011,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2) and F (#7877 R3 A-9) have the same 240 s and 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2), F (#7877 R3 A-9) and G (the Imprint cases) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -4028,7 +4028,7 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A, B, D, E and F, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D, E, F and G, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
 count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, and agent shard F, #7877 R3 A-9, one more, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
@@ -5359,9 +5359,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is six entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E and F 240 s;
+240 s budget) is seven entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F and G 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5517,10 +5517,23 @@ direct-child change of the node every chain shares (the exception is the first c
 notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
 a new class of exposure, but the entry has not been run concurrently with the other shards.
 
+Shard G is the dedicated `[imprint]` shard for the Imprint plugin's cases, carved first, ahead of E, F and D. A new Imprint
+case MUST carry `[imprint]` (a case that does not runs in shard C, the complement). The set opens a SQLite file for
+each case, which costs most on Windows, and shard C sat at 444 s to 480 s of its 480 s on the Windows MSVC debug leg, so
+the cases do not join it. G is non-empty on every platform. The budget is at most 120 s standalone on the rig (50% of
+240 s); past that G is split, never given a longer timeout. Measured, with scope: on a Mac (macOS debug, a build of
+`ea647e47d8`, not a CI runner) 320 `[imprint]` cases ran in 16.7 s standalone and the meson entry took 47 s with other
+work on the host. The Windows MSVC debug figure for G is not measured: the only Windows reading is from before the carve
+(270 Imprint cases took 38.8 s of the 473 s shard C ran in one lab run of `35cd3623c9`, about 8%, on a host that also ran a
+build and a Linux leg, where the cases common to that run and to two lab runs of `dev` took 1.26 to 1.32 times as long), so it is
+likely an overestimate of the cost the carve moves, and not G's own time. The first Windows CI run of G replaces this paragraph's
+figure.
+
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards D, E and F, which are carved first, in the order E, F, D: every
-other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
+tags (except the dedicated shards G, D, E and F, which are carved first, in the order G, E, F, D: G holds the
+`[imprint]` cases and every other shard carries `~[imprint]`, so an `[imprint]` case runs in G whatever other tags it has;
+every shard but G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[imprint]` runs in E whatever other
 tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
 `[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
 `[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT
