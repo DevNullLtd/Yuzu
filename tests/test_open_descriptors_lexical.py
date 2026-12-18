@@ -92,8 +92,8 @@ OWN_WALK = re.compile(r"\b(opendir|fdopendir|readdir|readdir_r|closedir|scandir|
 LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem|fdinfo)"')
 READLINKAT_CALL = re.compile(r"\breadlinkat\s*\(")
 STATX_CALL = re.compile(r"\bstatx\s*\(")
-STATX_NAME = re.compile(r"\b(?:AT_)?STATX_\w+")
-STATX_ALLOWED = {"STATX_TYPE", "STATX_INO", "STATX_NLINK", "AT_STATX_DONT_SYNC"}
+STATX_NAME = re.compile(r"\b(?:AT_)?STATX_\w+|\bAT_(?:NO_AUTOMOUNT|EMPTY_PATH|SYMLINK_NOFOLLOW|SYMLINK_FOLLOW)\b")
+STATX_ALLOWED = {"STATX_TYPE", "STATX_INO", "STATX_NLINK", "AT_STATX_DONT_SYNC", "AT_NO_AUTOMOUNT"}
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
 HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
 DEFAULT_ARGUMENT = re.compile(r"\bread_open_descriptors\s*\([^;{]*=")
@@ -109,7 +109,8 @@ NAMED_PID_HIDEPID = re.compile(
     r"sh::ProcVisibility::visible\s*\)\s*;")
 NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
           "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
-          "stx_mask", "run_bounded_read", "proc_visibility", "read_windows_descriptors")
+          "stx_mask", "AT_NO_AUTOMOUNT", "run_bounded_read", "proc_visibility",
+          "read_windows_descriptors")
 WINDOWS_FORWARD = re.compile(r"\breturn\s+detail::read_windows_descriptors\s*\(\s*only\s*,\s*started"
                              r"\s*,\s*deadline\s*\)\s*;")
 PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
@@ -632,6 +633,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a size field", add("auto m = STATX_SIZE;"), "asks statx for STATX_SIZE"),
         ("a syncing statx", swap("AT_STATX_DONT_SYNC", "AT_STATX_FORCE_SYNC"),
          "asks statx for AT_STATX_FORCE_SYNC"),
+        ("a statx that may trigger an automount", swap("AT_NO_AUTOMOUNT", "0"), "AT_NO_AUTOMOUNT"),
+        ("a statx on the empty path", swap("AT_NO_AUTOMOUNT", "AT_EMPTY_PATH"),
+         "asks statx for AT_EMPTY_PATH"),
+        ("a statx that follows no link", add("int f = AT_SYMLINK_NOFOLLOW;"),
+         "asks statx for AT_SYMLINK_NOFOLLOW"),
         ("no mask use", swap("stx_mask", "stx_unused"), "stx_mask"),
         ("no no-follow route", swap("bind_proc_dir", "bind_path"), "no-follow"),
         ("a second mountinfo", add('x = "mountinfo";'), "exactly once"),

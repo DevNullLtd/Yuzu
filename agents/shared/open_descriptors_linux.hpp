@@ -103,6 +103,22 @@ inline int errno_of(const RawRead& read) {
     return read.error == RawRead::Err::io && read.err != 0 ? read.err : EIO;
 }
 
+/// How many more times a source call is made after it answers EINTR (a signal landed in it: the
+/// call has said nothing about the descriptor). The call after the last one that still answers
+/// EINTR is the ordinary errno path.
+inline constexpr int kInterruptedReadRetries = 3;
+static_assert(kInterruptedReadRetries > 0);
+
+/// Makes `call` (a source call whose answer carries `err`) and, while it answers EINTR, up to
+/// kInterruptedReadRetries more times.
+template <typename Call>
+auto retry_interrupted(Call&& call) {
+    auto answer = call();
+    for (int retries = 0; answer.err == EINTR && retries < kInterruptedReadRetries; ++retries)
+        answer = call();
+    return answer;
+}
+
 } // namespace detail
 
 /// A pid whose /proc/<pid> directory could not be opened. "No such file" is the answer for a pid
@@ -169,7 +185,8 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
     if (detail::leaving(*opening))
         return finish(opening->num_threads.value_or(0) > 1 ? leader_exited : exited);
 
-    const LinuxFdList list = source.list_fds(budget.per_process);
+    const LinuxFdList list =
+        detail::retry_interrupted([&] { return source.list_fds(budget.per_process); });
     if (list.err != 0 && !list.enumeration_error) { // /proc/<pid>/fd would not open
         errors.note(list.err);
         return finish(detail::outcome_after_open(linux_errno_cause(list.err)));
@@ -197,7 +214,7 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
             break;
         }
         const std::uint32_t fd = list.fds[i];
-        const LinuxFdLink link = source.readlink(fd);
+        const LinuxFdLink link = detail::retry_interrupted([&] { return source.readlink(fd); });
         if (link.err != 0) {
             if (linux_errno_cause(link.err) == FieldCause::exited) {
                 ++out.vanished;
@@ -207,7 +224,7 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
             }
             continue;
         }
-        const LinuxFdStat st = source.stat(fd);
+        const LinuxFdStat st = detail::retry_interrupted([&] { return source.stat(fd); });
         if (st.err != 0 || (st.mask & (kStatxType | kStatxIno)) != (kStatxType | kStatxIno)) {
             if (st.err != 0 && linux_errno_cause(st.err) == FieldCause::exited) {
                 ++out.vanished;

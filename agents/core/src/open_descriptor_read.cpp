@@ -270,8 +270,10 @@ private:
         errno = 0;
         // No AT_SYMLINK_NOFOLLOW: the entry is a link to the object, and the object is what is
         // described. AT_STATX_DONT_SYNC asks for cached attributes where the filesystem has them; it
-        // is not a bound on the call.
-        if (::statx(fd_dir_.dir.fd(), std::to_string(fd).c_str(), AT_STATX_DONT_SYNC,
+        // is not a bound on the call. AT_NO_AUTOMOUNT: an entry that names an automount point is
+        // described, never mounted.
+        if (::statx(fd_dir_.dir.fd(), std::to_string(fd).c_str(),
+                    AT_STATX_DONT_SYNC | AT_NO_AUTOMOUNT,
                     STATX_TYPE | STATX_INO | STATX_NLINK, &stx) != 0) {
             out.err = failed_errno();
             return out;
