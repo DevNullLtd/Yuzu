@@ -315,13 +315,34 @@ stable_after(const PosixFileFacts& before, const PosixFileFacts& after, std::uin
                              stamp.ctime_s, stamp.ctime_ns);
 }
 
+/// The same key from the facts of a stat: what the flow over a pinned descriptor keys its cache on.
+[[nodiscard]] inline std::string descriptor_identity_key(const PosixFileFacts& f) {
+    return identity_key_text(f.dev, f.ino, f.size, f.mtime_s, f.mtime_ns, f.ctime_s, f.ctime_ns);
+}
+
+/// The stamp of a file from the facts of a stat (the values stamps compare; the information-only fields are
+/// left absent).
+[[nodiscard]] inline fs_read::FileStamp file_stamp_of(const PosixFileFacts& f) noexcept {
+    fs_read::FileStamp stamp;
+    stamp.dev = f.dev;
+    stamp.id = f.ino;
+    stamp.size = f.size;
+    stamp.mtime_s = f.mtime_s;
+    stamp.mtime_ns = f.mtime_ns;
+    stamp.ctime_s = f.ctime_s;
+    stamp.ctime_ns = f.ctime_ns;
+    return stamp;
+}
+
 /// One hash of an open file. `hex` is set only with `ok`; `err` is the errno of a call that failed.
+/// `from_cache`: the digest is a cached one and nothing was read.
 struct StableHash {
     DescriptorHashOutcome outcome{DescriptorHashOutcome::failed};
     int err{0};
     std::string hex;
     std::uint64_t bytes{0};
     PosixFileFacts facts; ///< the file as it was before the read
+    bool from_cache{false};
 };
 
 /// The read and the check after it, for a file that passed every refusal before the read:
@@ -483,16 +504,26 @@ struct DescriptorHashSource {
     std::function<PosixFileFacts()> restat;              ///< the data descriptor's stat, again
 };
 
+/// A digest cache keyed on the identity of the OPENED file (descriptor_identity_key of its data stat), never on
+/// a descriptor number or a path. The flow asks it at one point: after every refusal and the data open's own
+/// checks, before the first read, so a hit never skips an answer a read would have given. It stores only `ok`.
+struct DescriptorHashCache {
+    std::function<std::optional<std::string>(const PosixFileFacts& data)> lookup;
+    std::function<void(const PosixFileFacts& data, const std::string& hex)> remember;
+};
+
 /// What one request asks for, in the order the flow refuses it: the process is the one listed (a
 /// differing start stamp is `pid_reused`, and nothing else is asked), the descriptor can be pinned,
 /// its name is not anonymous memory (`/memfd:`), it is not a fork of a file, it is a regular file,
 /// it is the object the listing saw (`expected_object_id` is an inode, 0 for not checked), and
 /// stable_before allows it. Only then is the data opened, and the data's stat must equal the pin's:
-/// a swap between the two is `changed`. Every outcome but `ok` has no digest, and `ok` always has.
+/// a swap between the two is `changed`. A `cache` (may be null) is asked then, with the data stat, and a hit is
+/// `ok` with no read. Every outcome but `ok` has no digest, and `ok` always has.
 [[nodiscard]] inline StableHash
 hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_token,
                        std::uint64_t descriptor, std::uint64_t expected_object_id,
-                       std::uint64_t max_bytes, HashClock::time_point deadline) {
+                       std::uint64_t max_bytes, HashClock::time_point deadline,
+                       const DescriptorHashCache* cache = nullptr) {
     StableHash out;
     const auto refuse = [&out](DescriptorHashOutcome outcome, int err = 0) {
         out.outcome = outcome;
@@ -526,12 +557,23 @@ hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_t
         return refuse(posix_hash_outcome(HashStage::open, data.err), data.err);
     if (!same_file_state(pinned.facts, data.facts))
         return refuse(DescriptorHashOutcome::changed);
-    return hash_then_check(
+    if (cache && cache->lookup) {
+        if (auto hit = cache->lookup(data.facts)) {
+            out.outcome = DescriptorHashOutcome::ok;
+            out.hex = std::move(*hit);
+            out.from_cache = true;
+            return out;
+        }
+    }
+    StableHash hashed = hash_then_check(
         std::move(out), [&source] { return source.restat(); },
         [&source](unsigned char* buf, std::size_t len) -> long long {
             return source.read(std::span<unsigned char>{buf, len});
         },
         max_bytes, deadline);
+    if (cache && cache->remember && hashed.outcome == DescriptorHashOutcome::ok)
+        cache->remember(data.facts, hashed.hex);
+    return hashed;
 }
 
 } // namespace yuzu::shared

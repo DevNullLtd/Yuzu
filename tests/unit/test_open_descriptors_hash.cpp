@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -523,6 +524,109 @@ TEST_CASE("pinned descriptor: a file swapped or written between the pin and the 
     Process short_read; // the file ended before its size
     short_read.left = 60;
     CHECK(short_read.hash().outcome == changed);
+}
+
+// ── the cache the flow asks ─────────────────────────────────────────────────
+
+namespace {
+
+/// A cache that records what the flow asked and stored, and answers `hit` for a lookup.
+struct Recorder {
+    std::optional<std::string> hit;
+    int lookups{0};
+    std::vector<std::string> keys;
+    std::vector<std::string> stored;
+    DescriptorHashCache cache() {
+        return {.lookup =
+                    [this](const PosixFileFacts& data) {
+                        ++lookups;
+                        keys.push_back(descriptor_identity_key(data));
+                        return hit;
+                    },
+                .remember = [this](const PosixFileFacts&, const std::string& hex) { stored.push_back(hex); }};
+    }
+};
+
+StableHash hash_with(Process& p, const DescriptorHashCache& cache, std::uint64_t max_bytes = 1 << 20) {
+    return hash_pinned_descriptor(p.source(), kStart, kDescriptor, kInode, max_bytes, HashClock::now() + kFar,
+                                  &cache);
+}
+
+} // namespace
+
+TEST_CASE("pinned descriptor: a cache hit is asked after the data open and reads nothing",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process p;
+    Recorder recorder;
+    recorder.hit = std::string(64, 'c');
+    const auto cache = recorder.cache();
+    const auto hashed = hash_with(p, cache);
+    CHECK(hashed.outcome == ok);
+    CHECK(hashed.hex == std::string(64, 'c'));
+    CHECK(hashed.from_cache);
+    CHECK(hashed.bytes == 0);
+    CHECK(p.opens == 1); // the data open and its checks come first
+    CHECK(p.reads == 0);
+    CHECK(p.stats == 0);
+    REQUIRE(recorder.keys.size() == 1);
+    CHECK(recorder.keys[0] == descriptor_identity_key(p.data.facts)); // the data stat is the identity
+    CHECK(recorder.stored.empty()); // a hit stores nothing
+
+    // No cache, and a cache with no hooks, hash as before.
+    Process none;
+    CHECK(hash_pinned_descriptor(none.source(), kStart, kDescriptor, kInode, 1 << 20, HashClock::now() + kFar)
+              .from_cache == false);
+    Process empty_hooks;
+    const DescriptorHashCache inert;
+    CHECK(hash_with(empty_hooks, inert).hex == zeros_digest(100));
+}
+
+TEST_CASE("pinned descriptor: a hit never skips a refusal or a failed open",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    const auto asked = [](auto&& arrange, std::uint64_t max_bytes = 1 << 20) {
+        Process p;
+        arrange(p);
+        Recorder recorder;
+        recorder.hit = std::string(64, 'd');
+        const auto cache = recorder.cache();
+        const auto hashed = hash_with(p, cache, max_bytes);
+        CHECK_FALSE(hashed.from_cache);
+        CHECK(hashed.hex.empty());
+        CHECK(recorder.lookups == 0);
+        return hashed.outcome;
+    };
+    CHECK(asked([](Process&) {}, 99) == too_large); // a smaller limit than the file
+    CHECK(asked([](Process& p) { p.pin.fs_trusted = false; }) == unverifiable_filesystem);
+    CHECK(asked([](Process& p) { p.pin.named_fork = true; }) == named_stream);
+    CHECK(asked([](Process& p) { p.data.err = EACCES; }) == permission_denied);
+    CHECK(asked([](Process& p) { p.data.err = ENOENT; }) == path_unavailable);
+    CHECK(asked([](Process& p) { p.data.facts.ino = kInode + 1; }) == changed);
+}
+
+TEST_CASE("pinned descriptor: only an ok digest is remembered",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process good;
+    Recorder first;
+    const auto good_cache = first.cache();
+    CHECK(hash_with(good, good_cache).outcome == ok);
+    CHECK(first.lookups == 1);
+    REQUIRE(first.stored.size() == 1);
+    CHECK(first.stored[0] == zeros_digest(100));
+
+    Process written; // written during the read
+    written.after.ctime_ns += 1;
+    Recorder second;
+    const auto written_cache = second.cache();
+    CHECK(hash_with(written, written_cache).outcome == changed);
+    CHECK(second.stored.empty());
+
+    Process timed;
+    Recorder third;
+    const auto timed_cache = third.cache();
+    CHECK(hash_pinned_descriptor(timed.source(), kStart, kDescriptor, kInode, 1 << 20,
+                                 HashClock::now() - std::chrono::seconds{1}, &timed_cache)
+              .outcome == timeout);
+    CHECK(third.stored.empty());
 }
 
 // ── the key of the cache ────────────────────────────────────────────────────
