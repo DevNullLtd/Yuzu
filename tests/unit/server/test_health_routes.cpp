@@ -1147,6 +1147,33 @@ TEST_CASE("health_routes: a null or not-open outbound_connection_store fails /re
     }
 }
 
+TEST_CASE("health_routes[pg]: an opened, migrated outbound_connection_store is ok on /health and "
+          "not listed by /readyz",
+          "[server][pg][routes][health_routes][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    yuzu::test::TempDir keys;
+    yuzu::server::FileKeyProvider provider(keys.path);
+    yuzu::server::pg::SecretCodec codec(provider);
+    const outbound::DefinitionCatalogue catalogue{{}};
+    outbound::OutboundConnectionStore store{pool, codec, catalogue};
+    REQUIRE(store.is_open());
+    Harness h;
+    h.session_present = false;
+    h.outbound_connection_store = &store;
+    h.wire();
+    const auto health = h.sink.Get("/health");
+    REQUIRE(health);
+    const auto body = json::parse(health->body);
+    REQUIRE(body["stores"].contains("outbound_connection_store"));
+    CHECK(body["stores"]["outbound_connection_store"] == "ok");
+    // Other stores are not wired in this harness, so /readyz is 503, but not on account of this one.
+    const auto ready = h.sink.Get("/readyz");
+    REQUIRE(ready);
+    const auto failed = json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
+    CHECK(std::find(failed.begin(), failed.end(), "outbound_connection_store") == failed.end());
+}
+
 // ── ADR-3006: the enablement store on /readyz and /healthz ──────────────
 
 namespace {
