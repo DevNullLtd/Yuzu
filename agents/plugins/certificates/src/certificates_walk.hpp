@@ -226,10 +226,26 @@ using scan::without_volume;
 /// mount the walk did not see could be a network mount, so it plans nothing and volumes_of gives the one failed note;
 /// otherwise the plan is built from "/" and judged by volumes_of. Both POSIX shells make this one call over
 /// fsw::read_mount_table.
-[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os) {
+///
+/// On Linux a bind mount of one FILE (a container's /etc/hosts, a CA bundle mounted into it) is no volume: it would be a
+/// unit whose root is no directory, and its mount point would be pruned from the unit that holds it, so the file is read by
+/// nobody. `is_file_mount` (the shell's answer for a mount point, by the walk's own root state) drops such a mount of a
+/// local filesystem from the table before the plan is built, and the unit that holds the file reads it like any other file.
+/// A mount of a type the plan refuses stays in the table: its note and its prune are what keep the walk off it.
+[[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
+                                                  const std::function<bool(const std::string& mount_point)>& is_file_mount = {}) {
     std::optional<fsr::VolumePlan> plan;
-    if (table && table->malformed == 0)
-        plan = fsr::build_plan(*table, "/", os);
+    if (table && table->malformed == 0) {
+        if (os == fsr::Os::linux_os && is_file_mount) {
+            yuzu::shared::MountTable kept = *table;
+            std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
+                return yuzu::shared::is_searchable_local_fstype(e.fstype) && is_file_mount(e.mount_point);
+            });
+            plan = fsr::build_plan(kept, "/", os);
+        } else {
+            plan = fsr::build_plan(*table, "/", os);
+        }
+    }
     return volumes_of(plan, os);
 }
 

@@ -17,7 +17,10 @@ WalkVolumes read_walk_volumes() {
     // volumes_of_table decides what a table that was not read, or holds a line that yielded no entry, plans: nothing.
     // More mount points than the reader keeps (fsw::kMaxKeptMounts, the bound the file search holds) is not read: the
     // plan is built on the command thread and its cost grows with the square of the entries.
-    return volumes_of_table(fsw::read_mount_table({}), fsr::Os::linux_os);
+    // A mount point that is no directory (a bind mount of one file) is no volume: the shared leg's own root state says so.
+    return volumes_of_table(fsw::read_mount_table({}), fsr::Os::linux_os, [](const std::string& mount_point) {
+        return fsw::PosixFs{}.root_state(mount_point) == fsw::RootState::not_a_directory;
+    });
 }
 
 cd::FileLeg make_walk_leg(const WalkUnit& unit, const std::function<bool()>& stop) {

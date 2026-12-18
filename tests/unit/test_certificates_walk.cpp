@@ -542,6 +542,37 @@ TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itsel
     CHECK_FALSE(cw::in_user_dir("/home/alice", v));
 }
 
+TEST_CASE("walk plan: a Linux bind mount of one file is no unit and is not pruned from the unit that holds it",
+          "[certificates_walk][plan]") {
+    // a container's /etc/hosts and a CA bundle mounted into it: the mount point is a file
+    yuzu::shared::MountTable table;
+    table.entries = {mount("/", "ext4", 1), mount("/etc/hosts", "ext4", 2, "/var/lib/c/hosts"),
+                     mount("/etc/ssl/certs/ca.crt", "ext4", 2, "/srv/ca.crt"), mount("/data", "ext4", 3),
+                     mount("/proc/x", "tmpfs", 4)};
+    std::vector<std::string> asked;
+    const auto is_file = [&asked](const std::string& point) {
+        asked.push_back(point);
+        return point == "/etc/hosts" || point == "/etc/ssl/certs/ca.crt" || point == "/proc/x";
+    };
+    const auto v = cw::volumes_of_table(table, fsr::Os::linux_os, is_file);
+    CHECK(unit_paths(v) == std::vector<std::string>{"/", "/data"});
+    // the files are left to the walk of /, which reads them; a mount of a type the plan refuses stays pruned and named
+    CHECK(v.units[0].prune == std::vector<std::string>{"/data", "/proc/x"});
+    CHECK(note_named(v, "walk:/etc/hosts") == nullptr);
+    CHECK(note_named(v, "walk:/proc/x") != nullptr);
+    CHECK(std::ranges::find(asked, "/proc/x") == asked.end()); // only a mount of a local type is asked about
+    // the controls: no predicate keeps every mount as the table lists it, and macOS asks none
+    CHECK(unit_paths(cw::volumes_of_table(table, fsr::Os::linux_os)) ==
+          std::vector<std::string>{"/", "/data", "/etc/hosts", "/etc/ssl/certs/ca.crt"});
+    asked.clear();
+    (void)cw::volumes_of_table(table, fsr::Os::macos, is_file);
+    CHECK(asked.empty()); // a file mount is a Linux case: macOS asks nothing
+    // a table that was not read is still the one failed note, with nothing asked
+    asked.clear();
+    CHECK(note_named(cw::volumes_of_table(std::nullopt, fsr::Os::linux_os, is_file), "walk:mounts") != nullptr);
+    CHECK(asked.empty());
+}
+
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);
