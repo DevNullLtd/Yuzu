@@ -431,7 +431,7 @@ writes succeed, rows plus suppressed equal refused. The counters are telemetry (
 replica, reset on restart), requests refused by an earlier check (kill switch,
 `Origin`, protocol version, the streaming-off `405`, the same-site gate) are not
 counted here, and a failed audit write does not change the refusal.
-Stream liveness is principal-level: the class is checked when the stream attaches and is not re-derived from the live credential afterwards (the per-tick credential recheck compares the principal only, and the per-tick session check compares the class captured at attach).
+Stream liveness follows the attach credential: the class is checked when the stream attaches, the per-tick credential recheck answers for the credential the stream was opened with, and the per-tick session check compares the class captured at attach.
 Further residuals: a class switch strands the old-class sessions against the
 per-principal cap (fixed at 8, no flag) for up to the 30-minute idle TTL (longer while
 a stream stays attached, because the stream's per-tick liveness check keeps the
