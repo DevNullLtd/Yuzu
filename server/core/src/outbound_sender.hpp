@@ -8,7 +8,7 @@
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; reauthorise on one
 /// snapshot of the connection; re-validate the row; open the credential; render; prepare and
-/// inject; the intent audit row; the intent insert; the pre-send recheck; the send; classify; wipe;
+/// inject; the intent audit row; the intent insert; the pre-send recheck; the send; wipe; classify;
 /// settle; the outcome audit row. Nothing before the intent insert writes a byte to the network,
 /// and a refusal before it leaves no attempt row. An exception after the intent insert is
 /// ambiguous.

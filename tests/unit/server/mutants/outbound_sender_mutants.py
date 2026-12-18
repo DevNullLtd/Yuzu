@@ -101,7 +101,9 @@ MUTANTS = [
          'audit_owed = r.audit_owed" +\n            ", attempt_token = NULL')]),
     ("23-reclaim-fence-removed", "outbound_request_store.cpp", [
         ('fence_sql(fence) +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";',
-         'std::string{"true"} +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";')]),
+         'std::string{"true"} +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";'),
+        # the move statement carries the fence too: both are removed
+        ('fence_sql(fence) + " RETURNING r.state";', 'std::string{"true"} + " RETURNING r.state";')]),
     ("24-recheck-ignores-leadership", "outbound_sender.cpp", [
         ("if (!leading || stopping || !room) {", "if (stopping || !room) {")]),
     ("25-recheck-ignores-claim-room", "outbound_sender.cpp", [
