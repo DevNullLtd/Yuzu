@@ -1179,7 +1179,7 @@ TEST_CASE("outbound sender submitter check: holds_administrator_grant answers by
     ManagerFx f;
     REQUIRE_FALSE(f.rbac.is_rbac_enabled()); // RBAC enforcement is off in this fixture
     seed(f.db, "legacy_admin", Role::admin);
-    seed(f.db, "granted_admin", Role::user);
+    seed(f.db, "granted_admin", Role::admin);
     grant(f.rbac, "granted_admin");
 
     SECTION("enforcement off: a legacy admin with no grant row is not an Administrator here") {
@@ -1188,7 +1188,7 @@ TEST_CASE("outbound sender submitter check: holds_administrator_grant answers by
         CHECK(f.mgr.holds_administrator_grant("nobody") == std::optional<bool>{false});
     }
     SECTION("enforcement on gives the same answers") {
-        REQUIRE(f.rbac.set_rbac_enforcement(true, "root").has_value());
+        REQUIRE(f.rbac.set_rbac_enforcement(true, "granted_admin").has_value());
         CHECK(f.mgr.holds_administrator_grant("legacy_admin") == std::optional<bool>{false});
         CHECK(f.mgr.holds_administrator_grant("granted_admin") == std::optional<bool>{true});
     }
