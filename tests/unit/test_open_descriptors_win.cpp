@@ -678,6 +678,31 @@ TEST_CASE("race W8: a refused duplicate gives no row, is counted and reaches the
     CHECK(list.refused == 1);
 }
 
+TEST_CASE("one refused duplicate among three makes the process partial and keeps the other two",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(3);
+    fx.answers[8] = {kWinAccessDenied, false, {}};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 1);
+    CHECK(p.rows[0].number == 4);
+    CHECK(p.rows[1].number == 12);
+    CHECK(p.error == static_cast<int>(kWinAccessDenied));
+}
+
+TEST_CASE("a refusal before the process exits during the walk reports no refused count",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(3);
+    fx.answers[8] = {kWinAccessDenied, false, {}};
+    fx.lives = {{0, kCreated, 0}, {0, kCreated, kCreated + 5}}; // exited by the closing sample
+    const auto p = fx.run();
+    CHECK(p.outcome == ProcessOutcome::changed_during_read);
+    CHECK(p.rows.empty());
+    CHECK(p.refused == 0);
+    CHECK(p.vanished == 0);
+}
+
 TEST_CASE("race W9: a stalled handle keeps a row and the next one is still described",
           "[open_descriptors][agent]") {
     Fixture fx;

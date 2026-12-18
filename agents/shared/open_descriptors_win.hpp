@@ -397,7 +397,8 @@ struct WinHandleSource {
 //                                                         is described, all from one duplicate
 //   W8  the duplicate is refused                          no row, refused, a partial outcome
 //   W9  the describe does not answer                      a row of kind other, stalled
-//   W10 the process exits or changes before the closing sample   changed_during_read, no rows
+//   W10 the process exits or changes before the closing sample   changed_during_read, no rows, no
+//                                                         refused count
 //   W11 a handle opens after the handle snapshot          not listed
 //   W12 the pid is not in the process snapshot            exited
 // The endpoint tables are read after the process snapshot and before any closing sample, so an
@@ -420,7 +421,9 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
     const auto finish = [&](ProcessOutcome outcome) {
         out.outcome = outcome;
         out.error = static_cast<int>(errors.first);
-        out.refused = errors.refused;
+        // A refusal during the walk of a process that then changed or exited is not a fact about
+        // its descriptors: only an outcome with rows, or the open's own refusal, carries the count.
+        out.refused = outcome_has_rows(outcome) || outcome == refused ? errors.refused : 0;
         if (!outcome_has_rows(outcome)) {
             account.give_back();
             out.rows.clear();
