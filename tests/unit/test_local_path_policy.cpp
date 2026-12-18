@@ -1593,6 +1593,14 @@ bool make_oversize_sleep(const fs::path& dest) {
     return !ec;
 }
 
+// Whether the filesystem `path` is on keeps a stamp every write moves. A stable hash of an image on any other
+// filesystem reads hash_unavailable:unverifiable_filesystem, so a case asserts the digest only where it is
+// trusted and the marker where it is not, and says which one it ran.
+bool image_stamp_trusted(const std::string& path) {
+    const yuzu::shared::ScopedFile fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    return fd.valid() && yuzu::shared::posix_fs_trusted(fd.fd());
+}
+
 } // namespace
 
 // One dispatch per action (procfetch, list_hashed, list_tree): each is a whole-box hash, so the
@@ -1656,19 +1664,31 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     CHECK(tree.rc == 0);
     REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
     const std::string sha256 = processes_sha256_of(hashed.captured, child.pid());
-    CHECK(is_lower_hex(sha256, 64));
-    // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
-    CHECK(sha256 == want);
     const auto t = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
     REQUIRE(t.size() >= 6);
-    CHECK(t[4] == want);
+    const bool trusted = image_stamp_trusted(exe);
+    WARN("processes child image " << exe << ": its filesystem is "
+                                  << (trusted ? "trusted, so the digest is asserted"
+                                              : "not trusted, so hash_unavailable:unverifiable_filesystem is asserted"));
+    if (trusted) {
+        CHECK(is_lower_hex(sha256, 64));
+        // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
+        CHECK(sha256 == want);
+        CHECK(t[4] == want);
+    } else {
+        CHECK(sha256 == "hash_unavailable:unverifiable_filesystem");
+        CHECK(t[4] == "hash_unavailable:unverifiable_filesystem");
+    }
     if (!big_running)
         SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
     REQUIRE(big_child->exec_done(big.string()));
-    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == "hash_unavailable:too_large");
+    // The cap is judged after the filesystem: a sparse image on an untrusted one reads the filesystem's marker.
+    const char* const over = image_stamp_trusted(big.string()) ? "hash_unavailable:too_large"
+                                                               : "hash_unavailable:unverifiable_filesystem";
+    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == over);
     const auto bt = split_bar(row_starting(tree.captured, "proc|" + std::to_string(big_child->pid()) + "|"));
     REQUIRE(bt.size() >= 6);
-    CHECK(bt[4] == "hash_unavailable:too_large");
+    CHECK(bt[4] == over);
 }
 
 #endif // __linux__

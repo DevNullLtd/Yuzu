@@ -21,8 +21,9 @@
 
 #include "processes_rows.hpp"
 
-#include <bounded_file_hash.hpp> // yuzu::shared::hash_fd_regular (Linux image hash)
-#include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers
+#include <bounded_file_hash.hpp> // yuzu::shared::ScopedFile (the image descriptor)
+#include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers + stable_hash_field
+#include <open_descriptors_hash.hpp> // yuzu::shared::hash_fd_stable (image hash: refuses what it cannot vouch for)
 #include <proc_stat.hpp>           // parse_stat_start_ticks / same_process: detect a recycled pid
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
 #ifndef _WIN32
@@ -325,18 +326,14 @@ ImageHash hash_linux_image(unsigned long pid, std::chrono::steady_clock::time_po
         out.hash = std::move(*hit);
         return out;
     }
-    auto r = yuzu::shared::hash_fd_regular(fd.fd(), kMaxImageHashBytes, deadline);
-    if (r.status == yuzu::shared::HashStatus::ok) {
-        out.hash = std::move(r.hex);
+    // The hash of the opened image: refused before its first read when the filesystem's stamp does not move
+    // with every write or the image is over the cap (never truncated), and given only when the stamp after
+    // the read is the stamp before it. Each refusal has its marker (stable_hash_field), never an empty hash
+    // (which means unreadable or not a regular file); only a digest is cached.
+    const auto r = yuzu::shared::hash_fd_stable(fd.fd(), kMaxImageHashBytes, deadline);
+    out.hash = yuzu::shared::stable_hash_field(r);
+    if (r.outcome == yuzu::shared::DescriptorHashOutcome::ok)
         cache->put(out.key, out.hash);
-    } else if (r.status == yuzu::shared::HashStatus::timeout) {
-        // The cooperative per-image deadline: the same marker a helper that did not finish reads,
-        // never an empty hash (which means unreadable or not a regular file).
-        out.hash = yuzu::shared::kHashUnavailableTimeout;
-    } else if (r.status == yuzu::shared::HashStatus::oversize) {
-        // Over the 512 MiB cap: refused, never truncated, and said so (not an empty hash). Not cached.
-        out.hash = yuzu::shared::kHashUnavailableTooLarge;
-    }
     return out;
 }
 
