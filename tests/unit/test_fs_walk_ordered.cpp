@@ -2964,7 +2964,7 @@ TEST_CASE("walk_ordered page hooks: a slice that ends inside a page reports how 
     CHECK(log.events == Strs{"before /r", "after /r||a,b,c,d|cut|b|last"});
 }
 
-TEST_CASE("walk_ordered page hooks: a page one of whose subdirectories the slice ended inside is not reported",
+TEST_CASE("walk_ordered page hooks: a page one of whose subdirectories the slice ended inside is reported through it",
           "[fs_walk][paged][hooks]") {
     Rig r;
     r.dir("/r", {F("a"), D("d"), F("z")});
@@ -2977,12 +2977,32 @@ TEST_CASE("walk_ordered page hooks: a page one of whose subdirectories the slice
     lim.max_rows = 3; // a, d and x: the slice ends after x, inside d
     const auto res = slice_hooked(r, {}, lim, h);
     CHECK(res.stop == Stop::section_rows);
-    CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d||x,y|cut|x|last"});
+    // The root page is reported through d: a and d were seen, so a name stored between them is absent.
+    CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d||x,y|cut|x|last", "after /r||a,d,z|cut|d|last"});
     // The next slice resumes inside d: d's rest is reported, then the root page from d (inclusive: the frame).
     log.events.clear();
     const auto next = slice_hooked(r, res.position, paged(10), h);
     CHECK(next.stop == Stop::complete);
     CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d|x|y|whole|y|last", "after /r|d=|d,z|whole|z|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a slice that ends inside nested subdirectories reports each level through its child",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), F("z")});
+    r.dir("/r/d", {D("e"), F("x")});
+    r.dir("/r/d/e", {F("p"), F("q")});
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/d"] = {1, 6};
+    r.ids["/r/d/e"] = {1, 7};
+    HookLog log;
+    const auto h = log.hooks();
+    auto lim = paged(10);
+    lim.max_rows = 4; // a, d, e and p: the slice ends after p, inside e inside d
+    const auto res = slice_hooked(r, {}, lim, h);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(log.events == Strs{"before /r", "before /r/d", "before /r/d/e", "after /r/d/e||p,q|cut|p|last",
+                             "after /r/d||e,x|cut|e|last", "after /r||a,d,z|cut|d|last"});
 }
 
 TEST_CASE("walk_ordered page hooks: a page the walker refuses is reported to neither hook",

@@ -549,7 +549,8 @@ using OrderedVisit =
 
 /// One page of a paged directory the walker accepted, handed to OrderedPageHooks::after. The page holds the names
 /// above `floor` (at it, when inclusive), sorted by name bytes with a repeated name dropped. `whole`: every entry
-/// of it was walked. Otherwise the slice ended inside it and `through` is the last name completed (empty: none).
+/// of it was walked. Otherwise the slice ended inside it and `through` is the last name completed, or the name of
+/// the subdirectory the slice ended inside (empty: none).
 /// `last`: no further page of the directory follows, so a whole page covers every name above the floor.
 struct OrderedPage {
     const std::string& dir;
@@ -564,8 +565,9 @@ struct OrderedPage {
 /// A page the walker refuses (an error, an interrupted read, a truncated page with no file id, another device, one
 /// over the retained-bytes bound) is reported to neither hook. `before` runs before a page's entries are walked,
 /// with `begins_again` true when the directory's identity changed and the walk of it starts again from its first
-/// name. `after` runs when the walk leaves the page, and not at all for a page one of whose subdirectories the
-/// slice ended inside: the position sits below it and the next slice lists it again.
+/// name. `after` runs when the walk leaves the page. A page one of whose subdirectories the slice ended inside is
+/// reported as cut, through that subdirectory's name: every name below it was seen, and the next slice lists the
+/// page again from the subdirectory's name (inclusive), so no name below it would otherwise be asked for.
 struct OrderedPageHooks {
     std::function<void(const std::string& dir, bool begins_again)> before;
     std::function<void(const OrderedPage& page)> after;
@@ -888,8 +890,12 @@ private:
             std::string through;
             bool inside_child = false;
             const bool done = walk_entries(path, depth, lr, on_path, through, inside_child); // sorts lr.entries in place
-            if (hooks_ != nullptr && hooks_->after && !inside_child)
-                hooks_->after({path, floor, lr.entries, done, through, !lr.truncated});
+            if (hooks_ != nullptr && hooks_->after) {
+                // A slice that ended inside a subdirectory has seen every name of the page below its name: the
+                // page is reported through that name (the frame the walker just entered or resumed).
+                const std::string& reported = inside_child ? stack_[depth].name : through;
+                hooks_->after({path, floor, lr.entries, done, reported, !lr.truncated});
+            }
             const std::string last = lr.entries.empty() ? std::string{} : lr.entries.back().name;
             retained_ -= charge;
             if (!done)
@@ -904,7 +910,7 @@ private:
     }
 
     /// `through` receives the last name of the page completed, and `inside_child` says the slice ended inside a
-    /// subdirectory of it (the page is then not complete and is not reported).
+    /// subdirectory of it (the page is then not complete; its frame is the last one of `stack_`).
     bool walk_entries(const std::string& path, std::size_t depth, ListResult& lr, bool on_path, std::string& through,
                       bool& inside_child) {
         // Never trusted to arrive sorted; a repeated name keeps its first entry. An entry the leg cannot

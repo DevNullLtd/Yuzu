@@ -835,6 +835,38 @@ TEST_CASE("imprint baseline: a walk over a volume removes the names it does not 
     CHECK(*r.db->entry_count() == 0);
 }
 
+TEST_CASE("imprint baseline: a name deleted before a directory the slice ended inside is removed in that slice",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    r.add_file("/r/d/x", 13);
+    r.add_file("/r/d/y", 14);
+    r.add_file("/r/z", 15);
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 5);
+
+    r.remove("/r/a");
+    r.rewalk();
+    bool halt = false;
+    int stamped = 0;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&] {
+        if (++stamped == 2)
+            halt = true; // b, then x: the slice ends inside /r/d
+    };
+    CHECK(r.slice() == SliceOutcome::more);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    // The page of /r was seen through d: a is gone though the pass has not reached z.
+    CHECK(*r.db->entry_count() == 4);
+
+    halt = false;
+    r.enumerate_all();
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(*r.db->entry_count() == 4);
+}
+
 TEST_CASE("imprint baseline: an unreadable directory keeps its rows and gets its failed row", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/a/x", 11);
