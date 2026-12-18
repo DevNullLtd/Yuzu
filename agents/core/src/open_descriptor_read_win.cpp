@@ -191,6 +191,8 @@ static_assert(sizeof(MIB_TCP6ROW_OWNER_PID) == kWinTables[1].row);
 static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, ucLocalAddr) == kWinTables[1].local_addr);
 static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwLocalPort) == kWinTables[1].local_port);
 static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwOwningPid) == kWinTables[1].pid);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwLocalScopeId) == kWinTables[1].local_scope);
+static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwRemoteScopeId) == kWinTables[1].remote_scope);
 static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, ucRemoteAddr) == kWinTables[1].remote_addr);
 static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwRemotePort) == kWinTables[1].remote_port);
 static_assert(offsetof(MIB_TCP6ROW_OWNER_PID, dwState) == kWinTables[1].state);
@@ -202,6 +204,7 @@ static_assert(sizeof(MIB_UDP6ROW_OWNER_PID) == kWinTables[3].row);
 static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, ucLocalAddr) == kWinTables[3].local_addr);
 static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, dwLocalPort) == kWinTables[3].local_port);
 static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, dwOwningPid) == kWinTables[3].pid);
+static_assert(offsetof(MIB_UDP6ROW_OWNER_PID, dwLocalScopeId) == kWinTables[3].local_scope);
 static_assert(offsetof(MIB_TCPTABLE_OWNER_PID, table) == sizeof(DWORD));
 static_assert(offsetof(MIB_TCP6TABLE_OWNER_PID, table) == sizeof(DWORD));
 static_assert(offsetof(MIB_UDPTABLE_OWNER_PID, table) == sizeof(DWORD));
@@ -223,7 +226,7 @@ template <class Call> std::vector<unsigned char> fetch_owner_pid_table(const Cal
     return {};
 }
 
-/// The 4 or 16 address bytes of a table row as text.
+/// The 4 or 16 address bytes of a table row as text; a zone id is the table parser's to add.
 std::string address_text(std::span<const unsigned char> bytes) {
     in6_addr address{}; // room for either family
     std::memcpy(&address, bytes.data(), bytes.size());

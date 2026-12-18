@@ -424,11 +424,14 @@ struct Tables {
         port_at(tcp.bytes, at + 16, 443);
         put<std::uint32_t>(tcp.bytes, at + 20, pid);
     }
-    void add_tcp6(std::uint32_t pid, std::uint16_t port, std::uint32_t state = 2) {
+    void add_tcp6(std::uint32_t pid, std::uint16_t port, std::uint32_t state = 2,
+                  std::uint32_t local_scope = 0, std::uint32_t remote_scope = 0) {
         const std::size_t at = tcp6.add();
         tcp6.bytes[at] = 30;
+        put<std::uint32_t>(tcp6.bytes, at + 16, local_scope);
         port_at(tcp6.bytes, at + 20, port);
         tcp6.bytes[at + 24] = 40;
+        put<std::uint32_t>(tcp6.bytes, at + 40, remote_scope);
         port_at(tcp6.bytes, at + 44, 8443);
         put<std::uint32_t>(tcp6.bytes, at + 48, state);
         put<std::uint32_t>(tcp6.bytes, at + 52, pid);
@@ -439,9 +442,10 @@ struct Tables {
         port_at(udp.bytes, at + 4, port);
         put<std::uint32_t>(udp.bytes, at + 8, pid);
     }
-    void add_udp6(std::uint32_t pid, std::uint16_t port) {
+    void add_udp6(std::uint32_t pid, std::uint16_t port, std::uint32_t local_scope = 0) {
         const std::size_t at = udp6.add();
         udp6.bytes[at] = 60;
+        put<std::uint32_t>(udp6.bytes, at + 16, local_scope);
         port_at(udp6.bytes, at + 20, port);
         put<std::uint32_t>(udp6.bytes, at + 24, pid);
     }
@@ -501,6 +505,40 @@ TEST_CASE("endpoint tables: each of the four layouts", "[open_descriptors][agent
         CHECK(udp.remote_port == 0);
         CHECK(udp.state.empty());
     }
+}
+
+TEST_CASE("endpoint tables: an IPv6 zone id follows its address, so two interfaces differ",
+          "[open_descriptors][agent]") {
+    Tables t;
+    t.add_tcp6(1, 80, 5, 12, 7); // a link-local pair: both addresses carry their zone
+    t.add_tcp6(1, 80, 5, 13, 7); // the same address and port on another interface
+    t.add_tcp6(2, 80, 5);        // a global address: scope 0, no zone
+    t.add_tcp6(3, 80, 2, 12, 9); // a listener: the zero peer takes no zone
+    t.add_udp6(4, 53, 12);
+    t.add_udp6(4, 53, 0);
+    t.add_tcp(5, 80);            // IPv4 has no zone
+    const auto got = parse_win_endpoint_tables(t.spans(), address_text);
+    REQUIRE(got.rows.size() == 7);
+    CHECK(got.endpoints_of(1)[0].endpoint.local_addr == "16:30%12");
+    CHECK(got.endpoints_of(1)[0].endpoint.remote_addr == "16:40%7");
+    CHECK(got.endpoints_of(1)[1].endpoint.local_addr == "16:30%13");
+    CHECK(got.endpoints_of(1)[0].endpoint.local_addr != got.endpoints_of(1)[1].endpoint.local_addr);
+    CHECK(got.endpoints_of(2)[0].endpoint.local_addr == "16:30");
+    CHECK(got.endpoints_of(2)[0].endpoint.remote_addr == "16:40");
+    CHECK(got.endpoints_of(3)[0].endpoint.local_addr == "16:30%12");
+    CHECK(got.endpoints_of(3)[0].endpoint.remote_addr == "16:0");
+    CHECK(got.endpoints_of(4)[0].endpoint.local_addr == "16:60%12");
+    CHECK(got.endpoints_of(4)[1].endpoint.local_addr == "16:60");
+    CHECK(got.endpoints_of(5)[0].endpoint.local_addr == "4:10");
+    CHECK(got.endpoints_of(5)[0].endpoint.remote_addr == "4:20");
+}
+
+TEST_CASE("endpoint zone: a scope adds %<id> to the text and zero adds nothing",
+          "[open_descriptors][agent]") {
+    CHECK(win_zoned_address("fe80::1", 12) == "fe80::1%12");
+    CHECK(win_zoned_address("fe80::1", 4294967295U) == "fe80::1%4294967295");
+    CHECK(win_zoned_address("::ffff:10.0.0.1", 0) == "::ffff:10.0.0.1"); // v4-mapped, no zone
+    CHECK(win_zoned_address("2001:db8::2", 0) == "2001:db8::2");
 }
 
 TEST_CASE("endpoint tables: one pid keeps every endpoint it owns, and only its own",

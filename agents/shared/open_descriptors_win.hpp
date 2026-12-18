@@ -308,18 +308,27 @@ struct WinTableLayout {
     std::size_t row, address_bytes, local_addr, local_port, pid;
     bool tcp;
     std::size_t remote_addr, remote_port, state;
+    std::size_t local_scope, remote_scope; ///< the IPv6 zone ids; unread for a 4-byte address
 };
 inline constexpr std::array<WinTableLayout, 4> kWinTables{{
-    {"tcp", 24, 4, 4, 8, 20, true, 12, 16, 0},
-    {"tcp6", 56, 16, 0, 20, 52, true, 24, 44, 48},
-    {"udp", 12, 4, 0, 4, 8, false, 0, 0, 0},
-    {"udp6", 28, 16, 0, 20, 24, false, 0, 0, 0},
+    {"tcp", 24, 4, 4, 8, 20, true, 12, 16, 0, 0, 0},
+    {"tcp6", 56, 16, 0, 20, 52, true, 24, 44, 48, 16, 40},
+    {"udp", 12, 4, 0, 4, 8, false, 0, 0, 0, 0, 0},
+    {"udp6", 28, 16, 0, 20, 24, false, 0, 0, 0, 16, 0},
 }};
 
 } // namespace detail
 
 /// Renders the 4 or 16 address bytes of a row.
 using WinAddressText = std::function<std::string(std::span<const unsigned char>)>;
+
+/// An IPv6 address as text with its zone: `%<scope id>` for a non-zero scope, so two link-local
+/// endpoints on different interfaces are not equal. A zero scope adds nothing.
+inline std::string win_zoned_address(std::string text, std::uint32_t scope) {
+    if (scope != 0)
+        text += '%' + std::to_string(scope);
+    return text;
+}
 
 /// `tables` in the order TCP, TCP6, UDP, UDP6; an empty span is a table that could not be read.
 inline WinEndpointTables
@@ -347,7 +356,12 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
             WinEndpoint found;
             found.pid = detail::load_at<std::uint32_t>(row, at.pid);
             found.endpoint.proto = at.proto;
+            const bool ipv6 = at.address_bytes == 16;
             found.endpoint.local_addr = text(row.subspan(at.local_addr, at.address_bytes));
+            if (ipv6)
+                found.endpoint.local_addr = win_zoned_address(
+                    std::move(found.endpoint.local_addr),
+                    detail::load_at<std::uint32_t>(row, at.local_scope));
             found.endpoint.local_port = port(at.local_port);
             // A UDP row leaves the remote empty: its table has none.
             if (at.tcp) {
@@ -359,6 +373,10 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
                 found.endpoint.remote_addr =
                     text(listening ? std::span<const unsigned char>{kNoPeer}.first(at.address_bytes)
                                    : row.subspan(at.remote_addr, at.address_bytes));
+                if (ipv6 && !listening)
+                    found.endpoint.remote_addr = win_zoned_address(
+                        std::move(found.endpoint.remote_addr),
+                        detail::load_at<std::uint32_t>(row, at.remote_scope));
                 found.endpoint.remote_port = listening ? 0 : port(at.remote_port);
             }
             out.rows.push_back(std::move(found));
