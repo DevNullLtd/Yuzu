@@ -248,6 +248,16 @@ WIN_CAP_VALUE = re.compile(r"\bkMaxParkedDescriptorProbes\s*=\s*32\s*;")
 WIN_STALL_VALUE = re.compile(r"\bkDescriptorProbeStall\s*\{\s*250\s*\}\s*;")
 # A running process leaves its exit time unwritten.
 WIN_ZEROED = re.compile(r"\bFILETIME\s+created\s*\{\s*\}\s*,\s*exited\s*\{\s*\}")
+# The exit code decides whether a process ran at the sample, and the exit time is read, once, only
+# for one whose code says it exited (GetProcessTimes leaves it undefined for a running process).
+WIN_EXIT_CODE = re.compile(
+    r"\bDWORD\s+code\s*=\s*0\s*;\s*if\s*\(\s*!\s*::\s*GetExitCodeProcess\s*\(\s*process\s*\.\s*get"
+    r"\s*\(\s*\)\s*,\s*&code\s*\)\s*\)\s*return\s*\{\s*\.err\s*=\s*::\s*GetLastError\s*\(\s*\)\s*\}\s*;")
+WIN_EXIT_STAMP = re.compile(
+    r"\bcode\s*==\s*STILL_ACTIVE\s*\?\s*0\s*:\s*std::max\s*<\s*std::uint64_t\s*>\s*\(\s*"
+    r"filetime_bits\s*\(\s*exited\s*\)\s*,\s*1\s*\)")
+WIN_EXIT_ORDER = re.compile(
+    r"\A(?:(?!\bfiletime_bits\s*\(\s*exited\s*\)).)*\bGetExitCodeProcess\b", re.S)
 # Both are read after the process snapshot, before any process is opened.
 WIN_ORDER = re.compile(r"\bfetch_system_process_snapshot\s*\(\s*\).*?\bread_endpoint_tables\s*\(\s*\)"
                        r".*?\bfetch_system_handle_snapshot\s*\(\s*\*\s*nt\s*\)", re.S)
@@ -299,6 +309,12 @@ def win_findings(win: str) -> list[str]:
     once(WIN_CAP_VALUE, "the parked cap is 32")
     once(WIN_STALL_VALUE, "the stall wait is 250 ms")
     once(WIN_ZEROED, "the exit time is zeroed before an identity sample")
+    once(r"\bGetExitCodeProcess\b", "one GetExitCodeProcess")
+    once(WIN_EXIT_CODE, "the exit code is asked, and its failure ends the sample")
+    once(WIN_EXIT_STAMP, "the exit time is taken only when the code says exited, and never zero")
+    once(r"\bfiletime_bits\s*\(\s*exited\s*\)", "the exit time is read once")
+    if not WIN_EXIT_ORDER.search(ident):
+        out.append(f"{WIN_TU}: the exit code is asked before the exit time is read")
     if not WIN_ORDER.search(ident):
         out.append(f"{WIN_TU}: the endpoint tables and the handle snapshot follow the process snapshot")
     once(r"\bCreateFile\w*", "one file open")
@@ -386,6 +402,17 @@ def win_self_check(win: str) -> list[str]:
              swap("nt.query_system(kSystemExtendedHandleInformation,", "nt.query_system(64,"), "names that class"),
             ("a hand release", add("close_handle_(raw);"), "names close_handle_("),
             ("an unzeroed exit time", swap("exited{},", "exited,"), "is zeroed"),
+            ("no exit code asked", swap("::GetExitCodeProcess(", "::GetExitCodeThread("),
+             "one GetExitCodeProcess"),
+            ("the exit code test removed", swap("code == STILL_ACTIVE ? 0 :", "false ? 0 :"),
+             "only when the code says exited"),
+            ("the exit time read before the exit code",
+             swap("DWORD code = 0;", "auto early = filetime_bits(exited); DWORD code = 0;"),
+             "asked before the exit time"),
+            ("a second exit time read", add("auto again = filetime_bits(exited);"),
+             "the exit time is read once"),
+            ("a zero exit stamp", swap("std::max<std::uint64_t>(filetime_bits(exited), 1)", "filetime_bits(exited)"),
+             "never zero"),
             ("no endpoint tables after the processes", swap("tables = read_endpoint_tables()", "tables = no_tables"),
              "follow the process snapshot"),
             ("a destroyed registry", swap("*new std::shared_ptr<ProbeRegistry>", "std::shared_ptr<ProbeRegistry>"),

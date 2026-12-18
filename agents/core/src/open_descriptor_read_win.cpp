@@ -42,6 +42,7 @@
 #include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 #include <open_descriptors_win.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -317,11 +318,19 @@ struct ProcessBinding {
     }
 
     sh::WinLife life() const {
-        // Zeroed: the call leaves the exit time of a running process undefined.
+        // The exit code decides whether the process ran at the sample (a process that exited with
+        // STILL_ACTIVE itself reads as running). GetProcessTimes leaves the exit time of a running
+        // process undefined, so that time is read only for a process whose code says it exited.
+        DWORD code = 0;
+        if (!::GetExitCodeProcess(process.get(), &code))
+            return {.err = ::GetLastError()};
         FILETIME created{}, exited{}, kernel{}, user{};
         if (!::GetProcessTimes(process.get(), &created, &exited, &kernel, &user))
             return {.err = ::GetLastError()};
-        return {.created = filetime_bits(created), .exited = filetime_bits(exited)};
+        // A stamp of 0 would read as running, so an exited process never reports one.
+        const std::uint64_t stamp =
+            code == STILL_ACTIVE ? 0 : std::max<std::uint64_t>(filetime_bits(exited), 1);
+        return {.created = filetime_bits(created), .exited = stamp};
     }
 };
 

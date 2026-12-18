@@ -420,7 +420,7 @@ struct WinErrorLog {
 struct WinLife {
     std::uint32_t err{0};
     std::uint64_t created{0};
-    std::uint64_t exited{0}; ///< 0 while it runs: the reader zeroes it before the call
+    std::uint64_t exited{0}; ///< 0 while it runs, by the exit code; never 0 for a process that exited
 };
 
 /// What one handle answered. `stalled`: the describe gave no answer, so `facts` is not read.
