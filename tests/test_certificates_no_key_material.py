@@ -979,8 +979,10 @@ GOVERNED_ANSWER = re.compile(r"\bvoid\s+governed_answer\s*\([^)]*\)\s*noexcept\s
 GOVERNED_ANSWER_PINS = (
     (re.compile(r"\bcertificates_governor::log_answer\s*\(\s*action\s*,\s*result\.status\s*,\s*result\.reason\s*,\s*held\s*\)"),
      "the answer's log line (log_answer(action, status, reason, the holder's age))"),
-    (re.compile(r"\bg_heartbeat\.count_answer\s*\(\s*result\.status\s*,\s*result\.reason\s*,\s*!\s*result\.slice_gap\s*\)"),
-     "the answer's counter (count_answer(status, reason, !slice_gap): this slice's gap, not the cursor's)"),
+    (re.compile(r"\bcertificates_governor::log_unanswered\s*\(\s*action\s*,\s*result\.unanswered\s*\)"),
+     "the line of a read that did not answer (log_unanswered(action, the cause))"),
+    (re.compile(r"\bg_heartbeat\.count_answer\s*\(\s*result\.status\s*,\s*result\.reason\s*,\s*result\.whole\s*\(\s*\)\s*\)"),
+     "the answer's counter (count_answer(status, reason, whole()): this slice's gap and unanswered read, not the cursor's)"),
 )
 GOVERNED_CALL = ((re.compile(r"\bgoverned_answer\s*\("), "a call of governed_answer"),)
 GOVERNED_CALLERS = ((RUN_ACTION, "run_action"),)
@@ -2106,7 +2108,8 @@ def self_check() -> list[str]:
     governed_good = (
         "void governed_answer(std::string_view action, const R& result) noexcept {\n"
         "    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);\n"
-        "    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);\n"
+        "    yuzu::certificates_governor::log_unanswered(action, result.unanswered);\n"
+        "    g_heartbeat.count_answer(result.status, result.reason, result.whole());\n"
         "}\n"
         "int run_action(const ActionDescriptor& action, C* c, yuzu::Params params) noexcept {\n"
         "    governed_answer(action.label, result, stamp.held_for());\n}\n"
@@ -2121,7 +2124,8 @@ def self_check() -> list[str]:
     if governed_findings(PLUGIN_FILE, governed_good + "// " + stray):
         errs.append("self-check: flagged a load check named in a comment")
     for line in ("    yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);\n",
-                 "    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);\n",
+                 "    yuzu::certificates_governor::log_unanswered(action, result.unanswered);\n",
+                 "    g_heartbeat.count_answer(result.status, result.reason, result.whole());\n",
                  "    governed_answer(action.label, result, stamp.held_for());\n"):
         for hidden in ("", "    // " + line.strip() + "\n"):
             if not governed_findings(PLUGIN_FILE, governed_good.replace(line, hidden)):

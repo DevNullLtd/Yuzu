@@ -20,8 +20,9 @@
 // own KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a
 // total changes; a write the host refuses is made again with the next count. A key is absent until its event happens.
 // A count is a number: no path, cursor, row text or reason string.
-// `ok` and `gapped` are judged per slice: by the gaps that slice's own rows name, not by the trailer's `coverage`, which
-// also carries the gaps of prior slices. A continuation answered `busy` with the cause of a plan read that did not
+// `ok` and `gapped` are judged per slice (SliceResult::whole): by the gaps that slice's own rows name, not by the
+// trailer's `coverage`, which also carries the gaps of prior slices, and a slice a read of which did not answer is
+// `gapped` and writes one `unanswered|<cause>` line (log_unanswered). A continuation answered `busy` with the cause of a plan read that did not
 // answer (certificates_discover.hpp, Source::unanswered) names that read's cause (`deadline_exceeded`, `call_in_progress`
 // or `abandoned_call_pending`), which is a coverage reason and never an admission's: no counter holds it.
 #pragma once
@@ -166,6 +167,19 @@ inline void log_answer(std::string_view action, std::string_view status, std::st
         }
         const bool refused_by_slot = status == "busy" && reason == busy::kActionInProgress;
         log_event(action, token, refused_by_slot ? held : std::nullopt);
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+}
+
+/// The line for a slice a read of which did not answer: `unanswered|<cause>`, the cause one of the bounded-call tokens
+/// (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`). It is how a content reader that holds its slot, or
+/// a mount that does not answer, shows in the log, since the next slice's coverage row is the only other place the cause is
+/// named. One line per slice.
+inline void log_unanswered(std::string_view action, std::string_view cause) noexcept {
+    try {
+        std::string token = "unanswered|";
+        token += cause;
+        log_event(action, token);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }

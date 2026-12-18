@@ -246,7 +246,7 @@ TEST_CASE("pipeline table: every source state gives one verdict through discover
 
             // the counter: the slice's own gap flag decides ok against gapped
             CHECK(a.result.slice_gap == c.slice_gap);
-            CHECK(gov::outcome_of(a.result.status, a.result.reason, !a.result.slice_gap) == std::optional<gov::Outcome>{c.outcome});
+            CHECK(gov::outcome_of(a.result.status, a.result.reason, a.result.whole()) == std::optional<gov::Outcome>{c.outcome});
         }
     }
 }

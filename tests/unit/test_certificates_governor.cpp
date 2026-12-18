@@ -102,6 +102,19 @@ TEST_CASE("governor log: one fixed line per event, the action and the token only
     CHECK((bare[at + head.size()] == '\n' || bare[at + head.size()] == '\r'));
 }
 
+TEST_CASE("governor log: a slice a read of which did not answer writes one info line with the cause and nothing else",
+          "[certificates_governor][log]") {
+    for (const char* cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        const std::string out = logged_at(spdlog::level::info, [&] { cg::log_unanswered("walk", cause); });
+        INFO(cause);
+        CHECK(out.find(std::string("certificates: walk unanswered|") + cause) != std::string::npos);
+        CHECK(std::ranges::count(out, '\n') == 1);
+    }
+    // the cause is a log token: text that is not plain lower-case words is logged as `unlisted`
+    CHECK(logged_at(spdlog::level::info, [] { cg::log_unanswered("walk", "/etc/passwd secret"); }).find("unlisted") != std::string::npos);
+    CHECK(logged_at(spdlog::level::info, [] { cg::log_unanswered("walk", "/etc/passwd secret"); }).find("passwd") == std::string::npos);
+}
+
 TEST_CASE("governor hold stamp: a refused call reads how long the holder has had the slot", "[certificates_governor]") {
     using std::chrono::milliseconds;
     using std::chrono::seconds;

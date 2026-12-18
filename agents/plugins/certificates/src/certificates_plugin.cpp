@@ -2363,11 +2363,14 @@ yuzu::certificates_governor::HeldSince& held_since(yuzu::agent::ActionSlotId id)
     return g_held_since[static_cast<std::size_t>(id)];
 }
 
-/// The one place a call's answer is governed after the slice: its log line and its counter.
+/// The one place a call's answer is governed after the slice: its log line, the line of a read that did not answer, and
+/// its counter.
 void governed_answer(std::string_view action, const yuzu::certificates_discover::SliceResult& result,
                      std::optional<std::chrono::milliseconds> held) noexcept {
     yuzu::certificates_governor::log_answer(action, result.status, result.reason, held);
-    g_heartbeat.count_answer(result.status, result.reason, !result.slice_gap);
+    if (!result.unanswered.empty())
+        yuzu::certificates_governor::log_unanswered(action, result.unanswered);
+    g_heartbeat.count_answer(result.status, result.reason, result.whole());
 }
 
 /// What the one action runner hands an action's body: the call, its parameters, the family slot it holds (or was refused)
