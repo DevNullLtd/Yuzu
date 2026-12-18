@@ -979,7 +979,7 @@ walk it) walks no drive and says so in the note `walk:profiles`.
 releases it, and the four slots are independent, so a held `scan` does not refuse a `discover`. A call that finds its
 slot held is answered `busy` with the reason `action_in_progress`, is never queued, and reads no load. The device-load
 check comes second, only for a call the slot admitted: a device it reads busy answers `busy` with the reason
-`device_busy`. The check is baselined, because a processor or disk rate needs two readings: a call that gets past the
+`device_busy`, as it does for a device whose load reading did not finish (an unknown load is not a clear one). The check is baselined, because a processor or disk rate needs two readings: a call that gets past the
 slot waits about one second (the precheck window) before it reads anything. Either answer carries the cursor the call
 was given, builds no plan and reads nothing. The file search's slice governor paces every listing and read of a walk
 at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds, and `discover`,
