@@ -186,17 +186,30 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     if (removals_unread)
         return SliceOutcome::store_error;
     // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
-    // is a stall of this position; at kMaxStalls the slice is kept, its gap with it, so the walk moves past what
-    // does not answer. (A shutdown also ends a wait at TimedOut: no stall.)
-    if (const Unanswered missed = unanswered(); missed != Unanswered::none) {
-        const bool stalled = missed == Unanswered::timed_out && !ctx.stop();
+    // is a deadline stall of this position, counted in `stalls`; at kMaxStalls the slice is kept, its gap with
+    // it, so the walk moves past what does not answer. (A shutdown also ends a wait at TimedOut: no stall.) A
+    // slice that answered and moved nothing is counted apart, in `idle_slices`, against the same limit.
+    const Unanswered missed = unanswered();
+    const bool stalled = missed == Unanswered::timed_out && !ctx.stop();
+    if (missed != Unanswered::none) {
         if (!stalled || (*stored)->stalls + 1 < kMaxStalls) {
             spdlog::warn("Imprint: a read of a volume did not answer; the slice was not stored");
             if (stalled) {
                 BaselineProgress held = **stored;
                 ++held.stalls;
-                if (const auto counted = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, held, ctx.now); !counted)
+                const auto counted = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, held, ctx.now);
+                if (!counted) {
                     spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
+                    return SliceOutcome::store_error;
+                }
+                switch (*counted) {
+                case EnumerationStore::stored:
+                    break;
+                case EnumerationStore::stale:
+                    return SliceOutcome::stale;
+                case EnumerationStore::no_space:
+                    return SliceOutcome::no_space; // the count is not stored: it is no progress either
+                }
             }
             return SliceOutcome::unanswered;
         }
@@ -242,9 +255,10 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         next.phase = BaselinePhase::enumerated;
         next.walk_cursor.clear();
         next.stalls = 0;
+        next.idle_slices = 0;
         outcome = SliceOutcome::finished;
     } else if (!walked.advanced && !walked.restarted && !position_lost) {
-        if (!ended_by_us && ++next.stalls >= kMaxStalls) {
+        if (!ended_by_us && ++(stalled ? next.stalls : next.idle_slices) >= kMaxStalls) {
             note(unit.mount_path, CoverageKind::gap, "walk_stalled", 0);
             next.phase = BaselinePhase::enumerated;
             outcome = SliceOutcome::stalled;
@@ -258,6 +272,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
             return SliceOutcome::store_error;
         }
         next.stalls = 0;
+        next.idle_slices = 0;
     }
     if (outcome == SliceOutcome::more && governor.yield_due())
         outcome = SliceOutcome::yielded;

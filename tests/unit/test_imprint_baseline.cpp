@@ -1053,10 +1053,56 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
         const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov);
         INFO(attempt);
         CHECK(out == (attempt < 3 ? SliceOutcome::more : SliceOutcome::stalled));
-        CHECK(r.progress().stalls == (attempt < 3 ? attempt : 3));
+        CHECK(r.progress().idle_slices == attempt); // slices that moved nothing, apart from deadline stalls
+        CHECK(r.progress().stalls == 0);
     }
     CHECK(r.progress().phase == BaselinePhase::enumerated);
     CHECK(has(r.coverage_of_volume(), "gap walk_stalled /r"));
+}
+
+TEST_CASE("imprint baseline: two deadline stalls and one idle slice do not end the walk", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.add_file("/r/slow/x", 2);
+    r.silent_dirs = {"/r/slow"};
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        CHECK(r.slice() == SliceOutcome::unanswered);
+        CHECK(r.progress().stalls == attempt);
+    }
+    // the volume answers again; one slice then runs out of time before it moves
+    r.silent_dirs.clear();
+    r.limits.slice = 1ms;
+    auto gov = r.governor();
+    r.tree.clock += 10ms;
+    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov) == SliceOutcome::more);
+    CHECK(r.progress().stalls == 2);
+    CHECK(r.progress().idle_slices == 1);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK_FALSE(has(r.coverage_of_volume(), "gap walk_stalled /r"));
+    // a slice that moves clears both counts
+    r.limits.slice = 1000ms;
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(r.progress().stalls == 0);
+    CHECK(r.progress().idle_slices == 0);
+}
+
+TEST_CASE("imprint baseline: a store that refuses the stall count ends the slice as full, not unanswered",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/slow/x", 2);
+    r.silent_dirs = {"/r/slow"};
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw,
+                             "CREATE TRIGGER yuzu_test_full BEFORE UPDATE ON baseline_progress WHEN "
+                             "NEW.stalls <> OLD.stalls BEGIN "
+                             "SELECT RAISE(ABORT, 'database or disk is full'); END",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    CHECK(r.slice() == SliceOutcome::no_space);
+    CHECK(r.progress().stalls == 0);
 }
 
 TEST_CASE("imprint baseline: a stop that ends a slice before it moves is not a stall", "[imprint][baseline]") {
