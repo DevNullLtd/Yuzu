@@ -2906,6 +2906,121 @@ TEST_CASE("walk_ordered paged: the row cap that turns true between two pages end
     CHECK(visited == 25);
 }
 
+// ---- the page hooks (OrderedPageHooks) ----
+
+namespace {
+
+/// What the page hooks saw: `before` as "dir/begins_again", `after` as "dir|floor|names|whole|through|last".
+struct HookLog {
+    Strs events;
+    OrderedPageHooks hooks() {
+        OrderedPageHooks h;
+        h.before = [this](const std::string& dir, bool again) {
+            events.push_back("before " + dir + (again ? " again" : ""));
+        };
+        h.after = [this](const OrderedPage& p) {
+            std::string names;
+            for (const auto& e : p.entries)
+                names += (names.empty() ? "" : ",") + e.name;
+            events.push_back("after " + p.dir + "|" + p.floor.name + (p.floor.inclusive ? "=" : "") + "|" + names +
+                             "|" + (p.whole ? "whole" : "cut") + "|" + p.through + "|" + (p.last ? "last" : "more"));
+        };
+        return h;
+    }
+};
+
+OrderedResult slice_hooked(Rig& r, const fsr::Position& resume, const WalkLimits& lim, const OrderedPageHooks& h,
+                           std::chrono::milliseconds budget = 1h) {
+    auto ops = r.ops();
+    return walk_ordered("/r", resume, lim, ops, r.fs.clock + budget, r.visitor(), kMaxOrderedRetainedBytes, {}, &h);
+}
+
+} // namespace
+
+TEST_CASE("walk_ordered page hooks: each page of a paged directory is reported whole, in order, with its floor",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), F("b"), F("c"), F("d"), F("e")});
+    r.ids["/r"] = {1, 5};
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = slice_hooked(r, {}, paged(2), h);
+    CHECK(res.stop == Stop::complete);
+    CHECK(log.events == Strs{"before /r", "after /r||a,b|whole|b|more", "before /r",
+                             "after /r|b|c,d|whole|d|more", "before /r", "after /r|d|e|whole|e|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a slice that ends inside a page reports how far it got",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), F("b"), F("c"), F("d")});
+    r.ids["/r"] = {1, 5};
+    HookLog log;
+    const auto h = log.hooks();
+    auto lim = paged(4);
+    lim.max_rows = 2;
+    const auto res = slice_hooked(r, {}, lim, h);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(log.events == Strs{"before /r", "after /r||a,b,c,d|cut|b|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a page one of whose subdirectories the slice ended inside is not reported",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), F("z")});
+    r.dir("/r/d", {F("x"), F("y")});
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/d"] = {1, 6};
+    HookLog log;
+    const auto h = log.hooks();
+    auto lim = paged(10);
+    lim.max_rows = 3; // a, d and x: the slice ends after x, inside d
+    const auto res = slice_hooked(r, {}, lim, h);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d||x,y|cut|x|last"});
+    // The next slice resumes inside d: d's rest is reported, then the root page from d (inclusive: the frame).
+    log.events.clear();
+    const auto next = slice_hooked(r, res.position, paged(10), h);
+    CHECK(next.stop == Stop::complete);
+    CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d|x|y|whole|y|last", "after /r|d=|d,z|whole|z|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a page the walker refuses is reported to neither hook",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {D("bad"), F("a")}); // /r/bad has no listing: MemTree reports an error
+    r.ids["/r"] = {1, 5};
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = slice_hooked(r, {}, paged(10), h);
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"dir_unreadable /r/bad"});
+    CHECK(log.events == Strs{"before /r", "after /r||a,bad|whole|bad|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a directory replaced between two pages begins again",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    paged_root(r, 25);
+    int calls = 0;
+    auto ops = r.ops();
+    const auto inner = ops.list_page;
+    ops.list_page = [&](const std::string& d, const ListFloor& floor, std::size_t cap,
+                        const std::function<bool()>& stop) {
+        ListResult page = inner(d, floor, cap, stop);
+        if (++calls == 2)
+            page.file_id = 99; // another directory on the second page: a restart
+        return page;
+    };
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes, {}, &h);
+    CHECK(res.restarted);
+    REQUIRE(log.events.size() >= 4);
+    CHECK(log.events[0] == "before /r");
+    CHECK(log.events[2] == "before /r again"); // the page after the replacement starts the directory again
+}
+
 namespace {
 template <class T> concept HasRowsPerAnchor = requires(T t) { t.max_rows_per_anchor; };
 template <class T> concept HasDirsExcluded = requires(T t) { t.dirs_excluded; };
