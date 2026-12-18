@@ -485,7 +485,13 @@ TEST_CASE("request store[pg]: metrics follow the queue", "[pg][outbound_request]
 
 TEST_CASE("request store[pg]: the constraints refuse an impossible row", "[pg][outbound_request]") {
     Fixture f;
-    const auto insert = [&](const std::string& cols, const std::string& vals) {
+    // A row that is valid but for what `cols` and `vals` add; state is `pending` unless they set
+    // it, so a refusal is the named constraint's and not a missing state.
+    const auto insert = [&](std::string cols, std::string vals) {
+        if (cols.find("state") == std::string::npos) {
+            cols += ", state";
+            vals += ", 'pending'";
+        }
         return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
                "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
                "body_bytes, expires_at" +
@@ -496,7 +502,7 @@ TEST_CASE("request store[pg]: the constraints refuse an impossible row", "[pg][o
                vals + ")";
     };
     // The control: a plain pending row is accepted.
-    CHECK_FALSE(sql_refused(f.dsn(), insert(", state", ", 'pending'")));
+    CHECK_FALSE(sql_refused(f.dsn(), insert("", "")));
     // sending needs both a token and a claim time, and only sending has them.
     CHECK(sql_refused(f.dsn(), insert(", state", ", 'sending'")));
     CHECK(sql_refused(f.dsn(), insert(", state, attempt_token", ", 'sending', gen_random_uuid()")));

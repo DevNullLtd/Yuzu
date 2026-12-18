@@ -176,7 +176,7 @@ TEST_CASE("pack digest: the SHA-256 of the pack bytes", "[outbound_request]") {
     CHECK(pack->digest() == *sha256_bytes(json));
     // The same version with one byte of text changed is another pack digest.
     std::string edited = json;
-    edited.replace(edited.find("Example API guide"), 7, "Example");
+    edited.replace(edited.find("24 hours"), 8, "12 hours");
     auto other = parse_pack(edited);
     REQUIRE(other.has_value());
     CHECK(other->version() == pack->version());
