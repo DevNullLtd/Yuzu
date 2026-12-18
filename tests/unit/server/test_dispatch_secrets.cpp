@@ -368,7 +368,7 @@ TEST_CASE("[dispatch_secrets] every secret reason has a label and an operator-re
     CHECK(to_string(DispatchDenialReason::SecretNotConfigured) == "secret_not_configured");
     CHECK(to_string(DispatchDenialReason::SecretUnavailable) == "secret_unavailable");
     CHECK(to_string(DispatchDenialReason::SecretNotUtf8) == "secret_not_utf8");
-    CHECK(kAllDispatchDenialReasons.size() == 9);
+    CHECK(kAllDispatchDenialReasons.size() == 11); // + the two four-eyes reasons (#6498)
 
     const DispatchDenial nc{DispatchDenialReason::SecretNotConfigured, "PluginSecret",
                             authz::Operation::Read};

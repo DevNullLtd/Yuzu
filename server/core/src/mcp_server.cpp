@@ -1644,7 +1644,10 @@ static const ToolDef kTools[] = {
      "own approval instead), and you must be allowed to dispatch its plugin.action (RBAC, the "
      "action's admin-or-approval gate, the action's kill switch): if not, the whole call is "
      "refused with a permission error (-32003), reason dispatch_denied, naming the step, permanently for you (retrying "
-     "will not help) and nothing is sent. An approval ticket for this call does NOT lift either "
+     "will not help) and nothing is sent. A step that changes a device while four-eyes is enforcing is "
+     "refused under its own reason instead: second_person_required (-32003, permanent) or, when the "
+     "server could not read its four-eyes state, four_eyes_state_unknown (-32603, retry_after_ms "
+     "5000). An approval ticket for this call does NOT lift either "
      "check. A Destructive-classified step needs the explicit agent_ids (always true here) and "
      "at least one of them visible to you, else the call is refused; a Forensics step needs "
      "exactly one agent id. A step whose plugin.action is not in the capability catalogue "
@@ -1706,9 +1709,12 @@ static const ToolDef kTools[] = {
      "Otherwise, when something was sent, status is \"partial\" (some step's final attempt reached "
      "nobody, or the engine did not complete after a send) or \"aborted\" (a step was refused at send time "
      "because its definition changed (later steps still run when it was an onFailure continue "
-     "step), or the run reached its 60 second deadline, reason deadline_exceeded, or the "
+     "step), or the four-eyes check refused a step at send time, reason second_person_required or "
+     "four_eyes_state_unknown (the run stops at that step whatever its onFailure says: the steps "
+     "after it are skipped, the steps before it stay applied, and running again repeats them), or "
+     "the run reached its 60 second deadline, reason deadline_exceeded, or the "
      "credential check stopped it, reason credential_revoked or credential_indeterminate; the "
-     "rest did not run for those two) or \"interrupted\" (the server began stopping: "
+     "rest did not run for the deadline and the credential stop) or \"interrupted\" (the server began stopping: "
      "reason server_shutdown, the unstarted steps are skipped, and this holds even when nothing "
      "was sent), with run_status (the engine's own "
      "status), message, retryable false and retry_after_ms null: the run is NOT a success and "
@@ -1723,8 +1729,11 @@ static const ToolDef kTools[] = {
      "\"target_resolution_failed\", \"late_denied\", "
      "\"definition_changed\", \"deadline_exceeded\" (the 60 second budget ended the run before "
      "any step reached an agent), \"run_failed\" (the engine closed the run without a single "
-     "dispatch attempt), or one of five chokepoint refusals that are not a permission verdict, "
-     "each under its own token: \"secret_not_configured\" (a step's action takes a stored secret "
+     "dispatch attempt), or one of seven chokepoint refusals that are not a permission verdict, "
+     "each under its own token: \"second_person_required\" (four-eyes is enforcing and the "
+     "step changes a device), \"four_eyes_state_unknown\" (the server could not read its "
+     "four-eyes state: the step's retry policy tries again before the run reports it), "
+     "\"secret_not_configured\" (a step's action takes a stored secret "
      "and its reference names none), \"secret_unavailable\" (the stored secret could not be "
      "read: the step's retry policy tries again before the run reports it), \"secret_not_utf8\" "
      "(the stored secret is not valid UTF-8 text and cannot be delivered), \"unclassified\" and "
@@ -1748,7 +1757,7 @@ static const ToolDef kTools[] = {
      R"j("idempotent_replay":{"type":"boolean","description":"Present (true) only when the idempotency_key was already bound to a run and this call sent nothing: the other fields then describe that run, thinly (status, started_at, message), and steps and late_denied are absent"},)j"
      R"j("started_at":{"type":"integer","description":"Present only on an idempotent replay: when the run started, epoch seconds"},)j"
      R"j("workflow_id":{"type":"string"},)j"
-     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed, secret_not_configured, secret_unavailable, secret_not_utf8, unclassified, ambiguous). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
+     R"j("status":{"type":"string","description":"The engine's recorded status (completed, failed, ...), partial, aborted or interrupted for a run that sent something and did not succeed, or the zero-reach cause token when no step reached any agent (one of dispatch_denied, containment_unreadable, route_unreadable, os_gate_unreadable, target_resolution_failed, no_agents_reached, quarantined, plugin_not_found, kill_switched_os, no_targets, late_denied, definition_changed, deadline_exceeded, run_failed, second_person_required, four_eyes_state_unknown, secret_not_configured, secret_unavailable, secret_not_utf8, unclassified, ambiguous). On an idempotent replay: the first answer's class judged from the stored steps, never from the engine's status alone: completed (only for a run that succeeded), partial, failed, aborted or interrupted (each retryable false), running (retry_after_ms 2000: poll, never re-send) or indeterminate (a run still running long after it started, or a completed run whose stored steps cannot prove its outcome; retryable false)"},)j"
      R"j("late_denied":{"type":"boolean","description":"True when a step was refused at send time because its definition changed after the precheck"},)j"
      R"j("steps":{"type":"array","items":{"type":"object","properties":{"instruction_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"The 1-based send attempt of this step this entry records: a retry has the next number and the next step starts again at 1. A step is judged by its last attempt"},"command_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":0},"reason":{"type":"string","description":"Present when agents_reached is 0"},"retryable":{"type":"boolean"},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["instruction_id","command_id","agents_reached"]}},)j"
      R"j("remediation":{"type":"string","description":"Present on an idempotent replay of every status but completed and running, and when no step reached any agent (use a new idempotency key (MCP: a new approval) for another run). A replay's text says a step recorded pending or skipped may still have been sent"},)j"
@@ -3516,21 +3525,27 @@ static const ToolDef kTools[] = {
      "ticket) and read authority are separate: a caller without Forensics:Read gets an EMPTY "
      "result that looks like a run still in flight, so confirm that grant before polling for such "
      "a pair. "
-     "DENIAL DISCRIMINATION (#3687): a dispatch-authorization denial is a JSON-RPC error whose "
-     "error.data.reason is one of the six machine-readable values \"unclassified\", "
-     "\"ambiguous\", \"anonymous_operator\", \"forbidden\", \"approval_required\", "
-     "\"kill_switched\" - branch on this field, not on error.message text, which is prose and may "
-     "change. "
+     "DENIAL DISCRIMINATION (#3687): a dispatch-authorization denial, decided before anything is "
+     "sent, is a JSON-RPC error whose error.data.reason is one of the machine-readable values "
+     "\"unclassified\", \"ambiguous\", \"anonymous_operator\", \"forbidden\", "
+     "\"approval_required\", \"kill_switched\", \"second_person_required\" (four-eyes is "
+     "enforcing and the action changes a device: no grant lifts it and this build has no way to "
+     "approve one; permanent, retry_after_ms null) or \"four_eyes_state_unknown\" (the server "
+     "could not read its four-eyes state, so it refuses every device change; transient, "
+     "retry_after_ms 5000) - branch on this field, not on error.message text, which is prose and "
+     "may change. "
      "ZERO-AGENTS DISCRIMINATION (#3424/#3511): a SUCCESS envelope with agents_reached=0 also "
      "carries a status enum, not just \"no_agents_reached\" - branch on status, not message text. "
-     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time, after the "
-     "authorization check above passed) always carries a reason, one of the nine denial reasons: "
-     "the six above, \"secret_not_configured\" (the action takes a stored secret and the "
-     "reference you named is not a configured secret: a caller mistake), "
-     "\"secret_unavailable\" (the stored secret could not be read) and "
-     "\"secret_not_utf8\" (the stored secret is not valid UTF-8 text). It is PERMANENT "
-     "(retry_after_ms null) except \"secret_unavailable\", which is transient "
-     "(retry_after_ms 5000); its message holds the remediation. "
+     "\"dispatch_denied\" (the dispatch chokepoint refused the command at send time) always "
+     "carries a reason, one of the eleven denial reasons: the eight above, which the check above "
+     "normally answers first (as the JSON-RPC error, so the two four-eyes reasons usually reach "
+     "you that way and arrive here only when the four-eyes state changed between the check and the "
+     "send), \"secret_not_configured\" (the action takes a stored secret and the reference you "
+     "named is not a configured secret: a caller mistake), \"secret_unavailable\" (the stored "
+     "secret could not be read) and \"secret_not_utf8\" (the stored secret is not valid UTF-8 "
+     "text). It is PERMANENT (retry_after_ms null) except \"secret_unavailable\" and "
+     "\"four_eyes_state_unknown\", which are transient (retry_after_ms 5000); its message holds "
+     "the remediation. "
      "\"invalid_scope\" and \"quarantined\" and \"plugin_not_found\" and \"kill_switched_os\" are "
      "PERMANENT: retrying "
      "the same request will not help (retry_after_ms is null on all four) - \"kill_switched_os\" "
@@ -3599,7 +3614,7 @@ static const ToolDef kTools[] = {
      // mixed failure never has to infer a count from which branch matched.
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"plugin":{"type":"string"},"action":{"type":"string"}},"required":["command_id","execution_id","agents_reached","plugin","action"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable","secret_not_utf8"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
+     R"j({"type":"object","properties":{"status":{"const":"dispatch_denied"},"reason":{"enum":["unclassified","ambiguous","anonymous_operator","forbidden","approval_required","kill_switched","secret_not_configured","secret_unavailable","secret_not_utf8","second_person_required","four_eyes_state_unknown"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"enum":[null,5000]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","reason","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"invalid_scope"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":null},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"containment_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"route_unreadable"},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"const":5000},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0}},"required":["status","command_id","execution_id","agents_reached","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false},)j"
@@ -3665,17 +3680,23 @@ static const ToolDef kTools[] = {
      "time), invalid_scope, quarantined, plugin_not_found, kill_switched_os and no_targets are "
      "PERMANENT (retry_after_ms is null; retrying the same request cannot help), with one "
      "exception: a dispatch_denied whose reason is secret_unavailable (the stored secret the "
-     "action takes could not be read) is transient (retry_after_ms 5000). A dispatch_denied "
+     "action takes could not be read) or four_eyes_state_unknown is transient (retry_after_ms 5000). A dispatch_denied "
      "that is not a permission verdict also carries a reason key, and its message holds the "
      "remediation: secret_not_configured (the secret reference names no configured secret, a "
      "caller mistake), secret_not_utf8 (the stored secret is not valid UTF-8 text), "
-     "secret_unavailable, and unclassified or ambiguous (the action left the "
-     "catalogue between the check and the send); only secret_unavailable is retryable. "
+     "secret_unavailable, and unclassified or ambiguous (the action left the catalogue between "
+     "the check and the send); of these, only secret_unavailable is retryable. The two "
+     "four-eyes reasons, second_person_required (four-eyes is enforcing and the action changes a "
+     "device; no grant lifts it; permanent) and four_eyes_state_unknown (the server could not "
+     "read its four-eyes state; transient, retry_after_ms 5000), usually arrive earlier as the "
+     "JSON-RPC error below and reach this envelope only when the four-eyes state changed between "
+     "the check and the send. "
      "target_resolution_failed, containment_unreadable, route_unreadable, os_gate_unreadable and "
      "no_agents_reached are transient (retry_after_ms 5000). no_targets means nothing you may "
      "dispatch to matched (scope and broadcast consider only connected agents). A dispatch-authorization denial is a JSON-RPC error whose "
      "error.data.reason is one of unclassified, ambiguous, anonymous_operator, forbidden, "
-     "approval_required, kill_switched, or permission_revoked (-32003, permanent): the "
+     "approval_required, kill_switched, second_person_required, four_eyes_state_unknown "
+     "(-32603 with retry_after_ms 5000), or permission_revoked (-32003, permanent): the "
      "permission, the credential or the administrator standing a role-gated definition requires "
      "was withdrawn after the 'requested' row; nothing was dispatched and the execution row is "
      "cancelled. A per-device definition takes the ADR-1007 concurrency "
@@ -3710,7 +3731,7 @@ static const ToolDef kTools[] = {
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"audit_persisted":{"const":false}},"required":["command_id","execution_id","agents_reached","definition_id","plugin","action"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"pending_approval"},"approval_id":{"type":"string"},"approval_mode":{"type":"string"},"definition_id":{"type":"string"},"audit_persisted":{"const":false}},"required":["status","approval_id","approval_mode","definition_id"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable","secret_not_utf8"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
+     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable","secret_not_utf8","second_person_required","four_eyes_state_unknown"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
      R"j(]})j"},
 
     // ── Live-query bundle (ADR-0011) — MCP/REST parity for /api/v1/bundles ─────
@@ -3727,7 +3748,10 @@ static const ToolDef kTools[] = {
      "(plugin,action). Mirrors POST /api/v1/bundles. Requires Execution:Execute. A "
      "service-scoped token is also held to its ITServiceOwner ceiling for Execution:Execute and for every "
      "step; one step outside it refuses the whole call before anything is sent (-32003), so this "
-     "tool is not a way around a token's ceiling.",
+     "tool is not a way around a token's ceiling. While four-eyes is enforcing, a step that "
+     "changes a device refuses the whole call and nothing is sent: second_person_required "
+     "(-32003, permanent; no grant lifts it) or, when the server could not read its four-eyes "
+     "state, four_eyes_state_unknown (-32603, retry_after_ms 5000); data.reason names which.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"description":"The single target device — a bundle targets one device"},)j"
      R"j("steps":{"type":"array","minItems":1,"maxItems":32,"description":"1-32 plugin actions to fan out","items":{"type":"object","properties":{)j"
@@ -4306,7 +4330,10 @@ static const ToolDef kTools[] = {
      "gateway-attached agent the frame is only queued; confirming isolation requires a follow-up "
      "firewall.quarantine_status read returning status|active. The whitelist is at most 32 bare "
      "IPv4 or IPv6 addresses. A record whose release was requested reads status releasing; a "
-     "call on it is refused until the device confirms the release.",
+     "call on it is refused until the device confirms the release. While four-eyes is "
+     "enforcing, the call is refused before any record is written: second_person_required "
+     "(-32003, permanent; no grant lifts it) or, when the server could not read its four-eyes "
+     "state, four_eyes_state_unknown (-32603, retry_after_ms 5000); data.reason names which.",
      R"j({"type":"object","properties":{)j"
      // #2444 item 1: mirror the handler's own limits so an oversized/off-charset
      // reason or whitelist is refused by schema instead of burning an
@@ -10502,8 +10529,14 @@ McpServer::HandlerFn McpServer::build_handler(
                         text_code = kInternalError;
                         break;
                     }
-                    std::string data = R"({"correlation_id":")" + cid +
-                                       R"(","retry_after_ms":null,"remediation":)";
+                    // A failed read (`secret_unavailable`, `four_eyes_state_unknown`) is retryable and
+                    // carries the hint the send-time answer carries; the rest carry none.
+                    const std::string retry_after_json =
+                        yuzu::server::zero_reach_denial(denial.reason).retryable
+                            ? std::to_string(yuzu::server::kRetryableDenialRetryAfterMs)
+                            : std::string("null");
+                    std::string data = R"({"correlation_id":")" + cid + R"(","retry_after_ms":)" +
+                                       retry_after_json + R"(,"remediation":)";
                     data += text.remediation.empty() ? std::string("null")
                                                      : json_quoted_string(text.remediation);
                     data += R"(,"reason":")" + std::string(reason_label) + R"(")";
@@ -11263,6 +11296,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     // stable token a worker branches on.
                     res.set_content(a4_error(kPermissionDenied, out.message, out.remediation, -1,
                                              cid, audit_ok, out.reason),
+                                    "application/json");
+                    return;
+                case WES::kDispatchDeniedRetryable:
+                    // A read failed (the four-eyes state): nothing was sent and a later attempt
+                    // can succeed, so it carries the hint the send-time refusal carries.
+                    res.set_content(a4_error(kInternalError, out.message, out.remediation,
+                                             yuzu::server::kRetryableDenialRetryAfterMs, cid,
+                                             audit_ok, out.reason),
                                     "application/json");
                     return;
                 case WES::kRunCapReached:
@@ -28840,7 +28881,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     // status `dispatch_denied` with its reason, never
                     // `no_agents_reached`. The same arm carries the three ADR-3011
                     // secret refusals, which the dry run cannot see (it
-                    // evaluates no parameters), so nine reasons reach it.
+                    // evaluates no parameters), and the two four-eyes refusals
+                    // (`second_person_required`, `four_eyes_state_unknown`), which
+                    // the dry run decides first and which reach this arm only
+                    // when the four-eyes mode changes between the dry run and
+                    // the send, so eleven reasons reach it.
                     //
                     // PRIORITY, matching /api/command's own cascade
                     // (command_routes.cpp): containment_unreadable first (a
@@ -28872,7 +28917,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         zero_status = "dispatch_denied";
                         zero_message = text.message + ". " + text.remediation;
                         zero_retry_after_ms_json =
-                            zero_reach_denial(denial.reason).retryable ? "5000" : "null";
+                            zero_reach_denial(denial.reason).retryable
+                                ? std::to_string(kRetryableDenialRetryAfterMs)
+                                : "null";
                     } else if (dispatch_outcome.scope_parse_error) {
                         // #3424/#3511 fix-round (PR review): this field has
                         // existed since #881/dispatch_scope_ladder.hpp, set by

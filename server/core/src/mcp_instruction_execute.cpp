@@ -197,7 +197,7 @@ Rendered render_outcome(const Outcome& o, const std::string& cid) {
         if (z->cause == ZeroReachCause::Denied && z->denial) {
             const auto d = zero_reach_denial(z->denial->reason);
             retry = d.retryable;
-            if (d.cls != DispatchDenialClass::kPermissionDenied) {
+            if (!is_grant_verdict(z->denial->reason)) {
                 reason = std::string(d.token);
                 if (!z->remediation.empty())
                     message += ". " + z->remediation;
@@ -211,7 +211,8 @@ Rendered render_outcome(const Outcome& o, const std::string& cid) {
                          {"plugin", z->plugin},
                          {"action", z->action},
                          {"message", message},
-                         {"retry_after_ms", retry ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                         {"retry_after_ms", retry ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                : nlohmann::json(nullptr)},
                          {"agents_quarantined", z->agents_quarantined},
                          {"agents_unknown_plugin", z->agents_unknown_plugin},
                          {"agents_kill_switched_os", z->agents_kill_switched_os}};
