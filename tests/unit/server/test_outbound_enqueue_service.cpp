@@ -16,6 +16,7 @@
 
 using namespace yuzu::server::outbound;
 using Err = RequestError;
+using yuzu::test::error_of;
 
 namespace {
 
@@ -195,7 +196,7 @@ TEST_CASE("submit: every refusal stores nothing and writes no audit row, in orde
         c.arrange(rig, r);
         const auto out = rig.service.submit(r);
         REQUIRE_FALSE(out.has_value());
-        CHECK(out.error() == c.expect);
+        CHECK(error_of(out) == c.expect);
         CHECK(rig.backend.stored.empty());
         CHECK(rig.rows.empty());
     }
@@ -207,16 +208,16 @@ TEST_CASE("submit: the checks run in a fixed order", "[outbound_enqueue]") {
     auto r = rig.request();
     r.submitter.clear();
     r.pack = "nope";
-    CHECK(rig.service.submit(r).error() == Err::BadSubmitter);
+    CHECK(error_of(rig.service.submit(r)) == Err::BadSubmitter);
     r = rig.request();
     r.pack = "nope";
-    CHECK(rig.service.submit(r).error() == Err::UnknownDefinition);
+    CHECK(error_of(rig.service.submit(r)) == Err::UnknownDefinition);
     CHECK(rig.backend.connection_reads == 0);
     // The connection before the variables.
     r = rig.request();
     rig.backend.conn->paused = true;
     r.variables.clear();
-    CHECK(rig.service.submit(r).error() == Err::ConnectionPaused);
+    CHECK(error_of(rig.service.submit(r)) == Err::ConnectionPaused);
 }
 
 TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbound_enqueue]") {
@@ -246,7 +247,7 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
         r.variables["v" + std::to_string(i)] = std::string(4096, '\x01');
     const auto out = rig.service.submit(r);
     REQUIRE_FALSE(out.has_value());
-    CHECK(out.error() == Err::BodyTooLarge);
+    CHECK(error_of(out) == Err::BodyTooLarge);
     CHECK(rig.backend.stored.empty());
     CHECK(rig.rows.empty());
     // The same definition with small values is accepted.
@@ -260,7 +261,7 @@ TEST_CASE("submit: an attempted-audit failure queues nothing", "[outbound_enqueu
     rig.audit_ok = false;
     const auto out = rig.service.submit(rig.request());
     REQUIRE_FALSE(out.has_value());
-    CHECK(out.error() == Err::AuditUnavailable);
+    CHECK(error_of(out) == Err::AuditUnavailable);
     CHECK(rig.backend.stored.empty());
 }
 
@@ -271,7 +272,7 @@ TEST_CASE("submit: a service with no audit sink queues nothing", "[outbound_enqu
     Rig probe;
     const auto out = service.submit(probe.request());
     REQUIRE_FALSE(out.has_value());
-    CHECK(out.error() == Err::AuditUnavailable);
+    CHECK(error_of(out) == Err::AuditUnavailable);
     CHECK(backend.stored.empty());
 }
 
@@ -303,7 +304,7 @@ TEST_CASE("submit: a store refusal is passed on and its outcome row says failure
         rig.backend.result = std::unexpected(e);
         const auto out = rig.service.submit(rig.request());
         REQUIRE_FALSE(out.has_value());
-        CHECK(out.error() == e);
+        CHECK(error_of(out) == e);
         REQUIRE(rig.rows.size() == 2);
         CHECK(rig.rows[0].result == "attempted");
         CHECK(rig.rows[1].result == "failure");

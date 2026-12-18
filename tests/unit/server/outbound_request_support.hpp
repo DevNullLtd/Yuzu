@@ -7,10 +7,22 @@
 #include "outbound_pack.hpp"
 #include "outbound_request.hpp"
 
+#include <catch2/catch_tostring.hpp>
+
+#include <expected>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace Catch {
+/// A digest prints as hex, so a failed comparison is readable text and not raw bytes.
+template <> struct StringMaker<::yuzu::server::outbound::Sha256Digest> {
+    static std::string convert(const ::yuzu::server::outbound::Sha256Digest& digest) {
+        return ::yuzu::server::outbound::to_hex(digest);
+    }
+};
+} // namespace Catch
 
 namespace yuzu::test {
 
@@ -40,6 +52,13 @@ request_catalogue(const std::string& json = request_pack_json()) {
         throw std::runtime_error("fixture pack refused at " + pack.error().where);
     packs.push_back(std::move(*pack));
     return outbound::DefinitionCatalogue{std::move(packs)};
+}
+
+/// The refusal of `result`, or kCount when it holds a value: a check on it fails, where
+/// `result.error()` of a value would abort the test run.
+template <class T>
+inline outbound::RequestError error_of(const std::expected<T, outbound::RequestError>& result) {
+    return result ? outbound::RequestError::kCount : result.error();
 }
 
 /// A connection that allows both definitions.

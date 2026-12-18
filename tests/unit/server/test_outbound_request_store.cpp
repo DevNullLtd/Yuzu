@@ -39,6 +39,7 @@ using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
 using Err = RequestError;
+using yuzu::test::error_of;
 using S = RequestState;
 
 namespace {
@@ -149,11 +150,11 @@ TEST_CASE("request store: a store that did not open refuses everything", "[outbo
     REQUIRE_FALSE(store.is_open());
     yuzu::MetricsRegistry metrics;
     store.set_metrics(&metrics);
-    CHECK(store.enqueue(make("k")).error() == Err::Unavailable);
-    CHECK(store.get("11111111-2222-3333-4444-555555555555").error() == Err::Unavailable);
-    CHECK(store.list_by_state(S::Pending, 10).error() == Err::Unavailable);
-    CHECK(store.count_queue().error() == Err::Unavailable);
-    CHECK(store.expire_due(10).error() == Err::Unavailable);
+    CHECK(error_of(store.enqueue(make("k"))) == Err::Unavailable);
+    CHECK(error_of(store.get("11111111-2222-3333-4444-555555555555")) == Err::Unavailable);
+    CHECK(error_of(store.list_by_state(S::Pending, 10)) == Err::Unavailable);
+    CHECK(error_of(store.count_queue()) == Err::Unavailable);
+    CHECK(error_of(store.expire_due(10)) == Err::Unavailable);
     // The closed label sets are pre-seeded, one series per state, at zero.
     const std::string text = metrics.serialize();
     for (std::size_t i = 0; i < kRequestStateCount; ++i)
@@ -227,9 +228,9 @@ TEST_CASE("request store[pg]: the default lifetime is applied", "[pg][outbound_r
     CHECK_FALSE(rec->caller_key.has_value());
     auto bad = make("x");
     bad.ttl = std::chrono::seconds{0};
-    CHECK(f.store->enqueue(bad).error() == Err::BadTtl);
+    CHECK(error_of(f.store->enqueue(bad)) == Err::BadTtl);
     bad.ttl = kMaxTtl + std::chrono::seconds{1};
-    CHECK(f.store->enqueue(bad).error() == Err::BadTtl);
+    CHECK(error_of(f.store->enqueue(bad)) == Err::BadTtl);
     CHECK(f.count() == "1");
 }
 
@@ -256,7 +257,7 @@ TEST_CASE("request store[pg]: the same key with another payload is a conflict",
           "[pg][outbound_request]") {
     Fixture f;
     REQUIRE(f.store->enqueue(make("k1", "alice", "one")).has_value());
-    CHECK(f.store->enqueue(make("k1", "alice", "two")).error() == Err::KeyConflict);
+    CHECK(error_of(f.store->enqueue(make("k1", "alice", "two"))) == Err::KeyConflict);
     CHECK(f.count() == "1");
 }
 
@@ -369,7 +370,7 @@ TEST_CASE("request store[pg]: the cap counts the four queued states and no other
     for (const char* state : {"sending", "retry_wait", "needs_resolution"}) {
         Fixture g;
         g.sql(bulk_insert(kMaxQueuedRequests, state, 1, state));
-        CHECK(g.store->enqueue(make("full")).error() == Err::QueueFull);
+        CHECK(error_of(g.store->enqueue(make("full"))) == Err::QueueFull);
     }
 }
 
@@ -383,8 +384,8 @@ TEST_CASE("request store[pg]: an idempotent retry is answered even when the queu
     REQUIRE(retry.has_value());
     CHECK(retry->existing);
     CHECK(retry->id == first->id);
-    CHECK(f.store->enqueue(make("new-key")).error() == Err::QueueFull);
-    CHECK(f.store->enqueue(make("again", "alice", "different")).error() == Err::KeyConflict);
+    CHECK(error_of(f.store->enqueue(make("new-key"))) == Err::QueueFull);
+    CHECK(error_of(f.store->enqueue(make("again", "alice", "different"))) == Err::KeyConflict);
 }
 
 TEST_CASE("request store[pg]: expire_due expires only unsent due requests",
@@ -411,15 +412,15 @@ TEST_CASE("request store[pg]: expire_due expires only unsent due requests",
     std::vector<std::string> want{ids[0], ids[1]};
     std::sort(want.begin(), want.end());
     CHECK(*expired == want);
-    CHECK(f.store->get(ids[0])->state == S::Expired);
-    CHECK(f.store->get(ids[0])->outcome_reason == "expired_unsent");
-    CHECK(f.store->get(ids[1])->state == S::Expired);
-    CHECK(f.store->get(ids[2])->state == S::Sending);
-    CHECK(f.store->get(ids[3])->state == S::NeedsResolution);
-    CHECK(f.store->get(ids[4])->state == S::Delivered);
-    CHECK(f.store->get(ids[5])->state == S::Pending);
+    CHECK(f.store->get(ids[0]).value().state == S::Expired);
+    CHECK(f.store->get(ids[0]).value().outcome_reason == "expired_unsent");
+    CHECK(f.store->get(ids[1]).value().state == S::Expired);
+    CHECK(f.store->get(ids[2]).value().state == S::Sending);
+    CHECK(f.store->get(ids[3]).value().state == S::NeedsResolution);
+    CHECK(f.store->get(ids[4]).value().state == S::Delivered);
+    CHECK(f.store->get(ids[5]).value().state == S::Pending);
     // Nothing left to do, and no attempt row was written.
-    CHECK(f.store->expire_due(100)->empty());
+    CHECK(f.store->expire_due(100).value().empty());
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "0");
 }
 
@@ -429,10 +430,10 @@ TEST_CASE("request store[pg]: expire_due honours its limit and runs again",
     f.sql(bulk_insert(5, "pending", 1));
     f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '2 hours', "
           "expires_at = now() - interval '1 hour'");
-    CHECK(f.store->expire_due(2)->size() == 2);
-    CHECK(f.store->expire_due(2)->size() == 2);
-    CHECK(f.store->expire_due(2)->size() == 1);
-    CHECK(f.store->expire_due(2)->empty());
+    CHECK(f.store->expire_due(2).value().size() == 2);
+    CHECK(f.store->expire_due(2).value().size() == 2);
+    CHECK(f.store->expire_due(2).value().size() == 1);
+    CHECK(f.store->expire_due(2).value().empty());
     CHECK(f.count("state = 'expired'") == "5");
 }
 
@@ -442,16 +443,16 @@ TEST_CASE("request store[pg]: reads", "[pg][outbound_request]") {
     const auto b = f.store->enqueue(make("r2"));
     const auto c = f.store->enqueue(make("r3"));
     REQUIRE((a && b && c));
-    CHECK(f.store->get("not-a-uuid").error() == Err::BadId);
-    CHECK(f.store->get("00000000-0000-0000-0000-000000000000").error() == Err::NotFound);
+    CHECK(error_of(f.store->get("not-a-uuid")) == Err::BadId);
+    CHECK(error_of(f.store->get("00000000-0000-0000-0000-000000000000")) == Err::NotFound);
     const auto list = f.store->list_by_state(S::Pending, 2);
     REQUIRE(list.has_value());
     REQUIRE(list->size() == 2);
     CHECK(list->at(0).id == a->id);
     CHECK(list->at(1).id == b->id);
     CHECK_FALSE(list->at(0).variables.has_value());
-    CHECK(f.store->list_by_state(S::Delivered, 10)->empty());
-    CHECK(f.store->list_by_state(S::kCount, 10).error() == Err::DbError);
+    CHECK(f.store->list_by_state(S::Delivered, 10).value().empty());
+    CHECK(error_of(f.store->list_by_state(S::kCount, 10)) == Err::DbError);
     f.sql("UPDATE outbound_request_store.request SET body_bytes = 40");
     const auto counts = f.store->count_queue();
     REQUIRE(counts.has_value());
@@ -471,7 +472,7 @@ TEST_CASE("request store[pg]: metrics follow the queue", "[pg][outbound_request]
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 25);
     f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '2 hours', "
           "expires_at = now() - interval '1 hour'");
-    REQUIRE(f.store->expire_due(10)->size() == 1);
+    REQUIRE(f.store->expire_due(10).value().size() == 1);
     CHECK(
         f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "expired"}}).value() ==
         1);
@@ -591,7 +592,7 @@ TEST_CASE("request store[pg]: a damaged schema leaves the store closed", "[pg][o
         f.sql(damage.sql);
         OutboundRequestStore reopened{*f.pool};
         CHECK_FALSE(reopened.is_open());
-        CHECK(reopened.enqueue(make("x")).error() == Err::Unavailable);
+        CHECK(error_of(reopened.enqueue(make("x"))) == Err::Unavailable);
     }
 }
 
@@ -609,7 +610,7 @@ TEST_CASE("request store[pg]: enqueue gives up when the enqueue lock is held",
     const auto out = f.store->enqueue(make("busy"));
     const auto waited = std::chrono::steady_clock::now() - begun;
     REQUIRE_FALSE(out.has_value());
-    CHECK(out.error() == Err::Busy);
+    CHECK(error_of(out) == Err::Busy);
     CHECK(waited >= std::chrono::milliseconds{1500});
     CHECK(waited < std::chrono::seconds{4});
     CHECK(f.count() == "0");
@@ -638,10 +639,10 @@ TEST_CASE("request store[pg]: no request value reaches the log", "[pg][outbound_
     // Break the schema under the open store so every statement fails.
     f.sql("DROP TABLE outbound_request_store.attempt; DROP TABLE outbound_request_store.request");
     auto req = make("secret-caller-key", "secret-submitter", "secret-payload-text");
-    CHECK(f.store->enqueue(req).error() == Err::DbError);
-    CHECK(f.store->get("11111111-2222-3333-4444-555555555555").error() == Err::DbError);
-    CHECK(f.store->list_by_state(S::Pending, 5).error() == Err::DbError);
-    CHECK(f.store->expire_due(5).error() == Err::DbError);
+    CHECK(error_of(f.store->enqueue(req)) == Err::DbError);
+    CHECK(error_of(f.store->get("11111111-2222-3333-4444-555555555555")) == Err::DbError);
+    CHECK(error_of(f.store->list_by_state(S::Pending, 5)) == Err::DbError);
+    CHECK(error_of(f.store->expire_due(5)) == Err::DbError);
     spdlog::set_default_logger(previous);
     const std::string log = captured.str();
     CHECK_FALSE(log.empty());
