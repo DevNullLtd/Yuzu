@@ -366,12 +366,11 @@ inline constexpr std::string_view kProtocolsCursorLabel = "yuzu.certificates.pro
 inline constexpr unsigned char kProtocolsCursorVersion = 1;
 inline constexpr std::size_t kMaxProtocolsCursorBytes = 1024;
 
-struct ProtoRequest {
+/// The driver's request (cursor, query hash and a closed `error` token: bad_family, unknown_implementation) with the two
+/// parameters protocols adds.
+struct ProtoRequest : ::yuzu::certificates_discover::Request {
     std::string family;         ///< empty (every family), tls, ssh or ipsec
     std::string implementation; ///< empty (every implementation) or one a plan names
-    std::string cursor;
-    std::array<unsigned char, 16> query_hash{}; ///< of the canonical request without the cursor
-    std::string error; ///< a closed token (bad_family, unknown_implementation); empty when valid
 };
 
 namespace detail {
@@ -691,6 +690,35 @@ namespace detail {
         return detail::read_protocol_source(spec, *slice, position, max_bytes);
     };
     return s;
+}
+
+/// The driver's env for one protocols call: the stage's plan builds the boundaries (a throw is the driver's
+/// `plan_failed`) and the sources the request selects over them, the clock is the slice's work deadline, and the cursor is
+/// the driver's under a label of its own. A source is read once per slice, so the read's room is the slice's.
+[[nodiscard]] inline ::yuzu::certificates_discover::SliceEnv protocols_slice_env(const ProtoEnv& env) {
+    namespace cd = ::yuzu::certificates_discover;
+    const auto slice = std::make_shared<SliceState>(Boundaries{}, env.macos, env.windows);
+    cd::SliceEnv out;
+    out.request = env.request;
+    out.key.value = env.key.value;
+    out.make_plan = [plan = env.plan, request = env.request, make = env.make_boundaries, clock = env.clock, work = env.work, slice] {
+        const auto selected = select_sources(plan, *request);
+        std::vector<cd::Source> sources;
+        if (selected.empty())
+            return sources; // a family or implementation this OS has no source for: nothing to read, nothing to build
+        slice->bd = make(clock() + work);
+        for (const SourceSpec* spec : selected)
+            sources.push_back(protocol_source(*spec, slice));
+        return sources;
+    };
+    out.stop = [slice] { return slice->bd.out_of_time && slice->bd.out_of_time(); };
+    out.slice_bytes = env.slice_bytes;
+    out.tail_reserve = env.tail_reserve;
+    out.chunk_bytes = env.slice_bytes - env.tail_reserve;
+    out.cursor.label = kProtocolsCursorLabel;
+    out.trailer_kind = "protocols";
+    out.busy_reason = env.busy_reason;
+    return out;
 }
 
 /// Writes one slice of the answer through `write` (no newline: the caller adds it).

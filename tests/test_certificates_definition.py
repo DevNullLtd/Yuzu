@@ -170,7 +170,8 @@ class CertificatesDiscoverColumns(unittest.TestCase):
             with self.subTest(kind=kind):
                 if kind == "discover":  # the one trailer builder takes its kind; the driver names it
                     self.assertIn("std::string row(kind);", text)
-                    self.assertIn('trailer_row("discover"', _text(DISCOVER), "the driver does not write the discover trailer")
+                    self.assertIn('std::string_view trailer_kind = "discover";', _text(DISCOVER), "the driver does not name the discover trailer")
+                    self.assertIn("trailer_row(kind,", _text(DISCOVER), "the driver does not write the trailer from its kind")
                     continue
                 self.assertRegex(text, rf'std::string row = "{kind}"', f"no writer starts a `{kind}` row")
 
@@ -383,7 +384,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
         self.assertIn('std::string r = "binding|"', model)
         self.assertIn('std::string row = "coverage"', _text(CERT_ROWS))
         self.assertIn('std::string row = "cursor"', _text(CERT_ROWS))
-        self.assertIn('trailer_row("protocols"', action)
+        self.assertIn('out.trailer_kind = "protocols";', action)
 
     def test_each_column_names_every_kind_that_fills_it(self):
         columns = {c["name"]: c for c in _protocols()["spec"]["result"]["columns"]}

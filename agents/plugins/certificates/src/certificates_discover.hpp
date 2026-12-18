@@ -1847,6 +1847,8 @@ struct SliceEnv {
     std::size_t chunk_bytes = kChunkBytes;
     std::vector<Stage> stages{}; ///< empty: one bound stage of `make_plan`
     CursorShape cursor{};
+    /// The kind column of the trailer: `discover` for discover, scan and walk, `protocols` for protocols.
+    std::string_view trailer_kind = "discover";
     /// Asked once, after the cursor checks and before any plan is built: a token ends the slice as
     /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice. The one place a
     /// call is refused for another call or for the device's load (certificates_governor.hpp).
@@ -1879,14 +1881,15 @@ struct SliceAnswer {
     SliceResult result;
     const RowWriter& write;
     const Request& req;
+    std::string_view kind;
     std::string q8;
 
     SliceAnswer(const SliceEnv& env, const RowWriter& w)
-        : write(w), req(*env.request),
+        : write(w), req(*env.request), kind(env.trailer_kind),
           q8(sc::der::hex(std::span<const unsigned char>(env.request->query_hash.data(), 4))) {}
 
     void trailer(std::string_view status, std::string_view reason, std::uint64_t seq, const sc::TrailerCounts& counts = {}) {
-        write(sc::trailer_row("discover", status, reason, seq, q8, req.as_of, counts));
+        write(sc::trailer_row(kind, status, reason, seq, q8, req.as_of, counts));
         result.status = std::string(status);
         result.reason = std::string(reason);
     }

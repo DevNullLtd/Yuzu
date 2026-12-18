@@ -2525,7 +2525,8 @@ int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
     };
     env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
     env.clock = [] { return std::chrono::steady_clock::now(); };
-    const auto result = cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); });
+    const auto result = yuzu::certificates_discover::run_slice(
+        cp::protocols_slice_env(env), [&](std::string_view row) { ctx.write_output(std::string(row)); });
     governed_answer("protocols", result, stamp.held_for());
     return result.exit_code;
 }

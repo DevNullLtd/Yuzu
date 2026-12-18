@@ -889,7 +889,7 @@ struct World {
         env.slice_bytes = slice_bytes;
         env.tail_reserve = tail_reserve;
         Answer a;
-        const auto res = run_protocols_slice(env, [&](std::string_view row) {
+        const auto res = cd::run_slice(protocols_slice_env(env), [&](std::string_view row) {
             a.lines.emplace_back(row);
             if (row.starts_with("cursor|"))
                 a.cursor = std::string(row.substr(7));
@@ -965,7 +965,7 @@ TEST_CASE("protocols request: an implementation known on another OS answers ok w
     CHECK(a.trailer.starts_with("protocols|ok|no_source_here|"));
     CHECK(a.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(w.boundary_builds == 0);
-    CHECK(w.busy_reads == 0);
+    CHECK(w.busy_reads == 1); // the device-load check comes first, as for every action; no plan or boundary follows it
 }
 
 TEST_CASE("protocols request: sources are selected by their family and implementation alone", "[protocols][action]") {
@@ -1013,7 +1013,7 @@ TEST_CASE("protocols cursor: a forged, foreign or other-query cursor is bad_curs
     w.small_slice(5);
     const auto first = w.run();
     REQUIRE_FALSE(first.cursor.empty());
-    REQUIRE(first.cursor.starts_with("cp1."));
+    REQUIRE(first.cursor.starts_with("cd1."));
     const std::size_t builds_before = w.boundary_builds;
 
     const auto refused = [&](const std::string& cursor, World& world) {
@@ -1027,7 +1027,7 @@ TEST_CASE("protocols cursor: a forged, foreign or other-query cursor is bad_curs
     std::string tampered = first.cursor;
     tampered.back() = tampered.back() == '0' ? '1' : '0';
     refused(tampered, w);
-    refused("cp1.AAAA.00000000000000000000000000000000", w);
+    refused("cd1.AAAA.00000000000000000000000000000000", w);
     st::Key other{};
     other.fill(9); // a cursor from another process
     World foreign;
@@ -1505,7 +1505,7 @@ TEST_CASE("protocols driver: a binding whose read could not find out ends its so
     CHECK(n.run().first("coverage|").find("|t.n|file|complete|") != std::string::npos);
 }
 
-TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byte above 1 is bad_cursor",
+TEST_CASE("protocols driver: a binding unreadable in one slice is that slice's gap, and the answer stays partial to its end",
           "[protocols][action]") {
     // the binding that cannot be read is written in slice 1; the source ends in a later slice
     World w;
@@ -1515,9 +1515,11 @@ TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byt
     slice_of_bindings(w, 3);
     const auto slices = w.run_all();
     REQUIRE(slices.size() >= 2);
-    CHECK(slices.front().first("coverage|").find("|continuing|-|") != std::string::npos); // slice 1 only continues
-    CHECK(last_coverage(slices).find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
-    CHECK(slices.back().trailer.contains("|coverage=partial|"));
+    CHECK(slices.front().first("coverage|").find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
+    CHECK(slices.front().slice_gap);
+    CHECK(last_coverage(slices).find("|t.b|file|complete|") != std::string::npos); // that slice read no unreadable binding
+    CHECK_FALSE(slices.back().slice_gap);
+    CHECK(slices.back().trailer.ends_with("|coverage=partial|gaps=1|not_attempted=0")); // counted once, through the cursor
     CHECK(data_rows(slices).size() == 6); // every binding exactly once
 
     // the control: the same plan with every certificate readable ends complete
@@ -1528,30 +1530,6 @@ TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byt
     REQUIRE(clean.size() >= 2);
     CHECK(last_coverage(clean).find("|t.b|file|complete|") != std::string::npos);
     CHECK(clean.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
-
-    // a cursor sealed with an unresolved byte of 2 is refused before any boundary call; 1 and 0 are believed
-    const auto query = parse_protocols_request([](std::string_view) { return std::string{}; }).query_hash;
-    const auto cursor_with = [&](unsigned char flag) {
-        std::string body;
-        body += static_cast<char>(kProtocolsCursorVersion);
-        body.append(reinterpret_cast<const char*>(query.data()), query.size());
-        body.append(8 + 4 + 4 + 4, '\0');
-        body += static_cast<char>(flag);
-        body.append(16, '\0');
-        return st::seal(kProtocolsCursorPrefix, kProtocolsCursorLabel, body, w.key);
-    };
-    World v;
-    v.plan = {scripted("t.b", Family::tls, "a", bindings_script(v, 2))};
-    const auto bad = v.run(cursor_with(2));
-    CHECK(bad.trailer.starts_with("protocols|invalid|bad_cursor|"));
-    CHECK(bad.exit_code == 1);
-    CHECK(v.boundary_builds == 0);
-    for (const unsigned char flag : {0, 1}) {
-        World g;
-        g.plan = {scripted("t.b", Family::tls, "a", bindings_script(g, 2))};
-        INFO(static_cast<int>(flag));
-        CHECK(g.run(cursor_with(flag)).exit_code == 0);
-    }
 }
 
 TEST_CASE("protocols driver: a binding refused by the byte budget does not carry its gap, a row written does",
@@ -1625,63 +1603,65 @@ TEST_CASE("protocols cursor: every field survives a seal and an open", "[protoco
     CHECK_FALSE(decode_cursor(encode_cursor(c, key), key)->unresolved);
 }
 
-TEST_CASE("protocols cursor: a body that passes the mac but is malformed is bad_cursor before any boundary call",
+TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cursor, one that fits is believed",
           "[protocols][action]") {
     World w;
     w.plan = {scripted("t.a", Family::tls, "a", rows_script(2))};
-    const auto query = parse_protocols_request([](std::string_view) { return std::string{}; }).query_hash;
-    // a well-formed body, then each way to break it under the same key
-    const auto body_with = [&](unsigned char version, std::uint32_t source_index, unsigned char flag, std::size_t digest_len) {
-        std::string body;
-        body += static_cast<char>(version);
-        body.append(reinterpret_cast<const char*>(query.data()), query.size());
-        body.append(8, '\0');                                  // sequence
-        body.append(4, '\0');                                  // gaps
-        for (int i = 3; i >= 0; --i)                           // source_index
-            body += static_cast<char>((source_index >> (8 * i)) & 0xFF);
-        body.append(4, '\0');                                  // row_index
-        body += static_cast<char>(flag);
-        body.append(digest_len, '\0');
-        return body;
-    };
+    const auto req = parse_protocols_request([](std::string_view) { return std::string{}; });
+    std::vector<cd::Source> sources; // what the driver hashes: the ids of the selected sources
+    for (const SourceSpec* spec : select_sources(w.plan, req))
+        sources.push_back(protocol_source(*spec, std::make_shared<SliceState>(Boundaries{}, false, false)));
+    cd::CursorState good;
+    good.query = req.query_hash;
+    good.plan = cd::plan_hash(sources);
+    const cd::CursorShape shape{.label = kProtocolsCursorLabel};
     std::size_t boundary_builds = 0, busy_reads = 0; ///< of the last answer
-    const auto answer = [&](const std::string& body) {
+    const auto answer = [&](const cd::CursorState& state) {
         World v;
         v.plan = w.plan;
         v.key = w.key;
-        const auto a = v.run(st::seal(kProtocolsCursorPrefix, kProtocolsCursorLabel, body, w.key));
+        const auto a = v.run(cd::encode_cursor(state, w.key, shape));
         boundary_builds = v.boundary_builds;
         busy_reads = v.busy_reads;
         return a;
     };
-    // the control: the well-formed body is believed (source 0 of 1), so the boundaries ARE built for it
-    CHECK(answer(body_with(kProtocolsCursorVersion, 0, 0, 16)).exit_code == 0);
+    // the control: source 0 of 1 under this plan is believed, so the boundaries ARE built for it
+    CHECK(answer(good).exit_code == 0);
     CHECK(boundary_builds == 1);
+    // the last source's end (one past it) is the index the driver accepts and has nothing to read at
+    cd::CursorState end = good;
+    end.source_index = 1;
+    const auto done = answer(end);
+    CHECK(done.exit_code == 0);
+    CHECK(done.with("proto|").empty());
+
     struct Case {
         const char* what;
-        std::string body;
+        cd::CursorState state;
+        bool before_any_build; ///< refused before the plan, so before any boundary
     };
-    const std::vector<Case> bad{
-        {"another version", body_with(kProtocolsCursorVersion + 1, 0, 0, 16)},
-        {"a flag above 1", body_with(kProtocolsCursorVersion, 0, 2, 16)},
-        {"a source past the selected ones", body_with(kProtocolsCursorVersion, 2, 0, 16)},
-        {"a digest one byte short", body_with(kProtocolsCursorVersion, 0, 0, 15)},
-        {"a digest one byte long", body_with(kProtocolsCursorVersion, 0, 0, 17)},
-        {"no body at all", std::string{}},
-        {"a version and nothing after", std::string(1, static_cast<char>(kProtocolsCursorVersion))},
-        {"a query and nothing after", body_with(kProtocolsCursorVersion, 0, 0, 0).substr(0, 17)},
-        {"a body over the cursor bound", std::string(kMaxProtocolsCursorBytes + 1, 'x')},
-    };
+    std::vector<Case> bad;
+    cd::CursorState other_plan = good;
+    other_plan.plan[0] ^= 1;
+    bad.push_back({"another plan", other_plan, false});
+    cd::CursorState past = good;
+    past.source_index = 2;
+    bad.push_back({"a source past the selected ones", past, false});
+    cd::CursorState other_query = good;
+    other_query.query[0] ^= 1;
+    bad.push_back({"another query", other_query, true});
+    cd::CursorState stage = good;
+    stage.stage = 1;
+    bad.push_back({"a stage past the only one", stage, true});
     for (const auto& c : bad) {
         INFO(c.what);
-        const auto a = answer(c.body);
+        const auto a = answer(c.state);
         CHECK(a.exit_code == 1);
         CHECK(a.trailer.starts_with("protocols|invalid|bad_cursor|"));
-        CHECK(boundary_builds == 0); // refused before any boundary call
-        CHECK(busy_reads == 0);
+        CHECK(busy_reads == (c.before_any_build ? 0u : 1u)); // the device-load check is after the cursor's own checks
+        if (c.before_any_build)
+            CHECK(boundary_builds == 0);
     }
-    // the last row of the plan (one past the last source) is the one index decode accepts and the driver never writes
-    CHECK(answer(body_with(kProtocolsCursorVersion, 1, 0, 16)).exit_code == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1690,7 +1670,8 @@ TEST_CASE("protocols cursor: a body that passes the mac but is malformed is bad_
 
 TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fresh slice the clock ended at once closes its source",
           "[protocols][action]") {
-    // the clock is asked twice per row by the scripted source and its sink: 5 asks let two rows through
+    // the driver asks the clock once before the read and the scripted source and its sink twice per row: 5 asks let two
+    // rows through, and the row the clock cut is not lost (finding R1)
     World w;
     auto script = rows_script(6);
     w.plan = {scripted("t.a", Family::tls, "a", script), scripted("t.b", Family::tls, "b", rows_script(1, "b"))};
@@ -1710,11 +1691,11 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
     CHECK(data_rows(all).size() == 7);
     CHECK(all.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 
-    // a clock that is out before the first row of a fresh slice: nothing is written and the source is closed
+    // a clock that is out when the slice's first read starts: nothing is written and the source is closed
     // source_work_budget (no cursor may repeat), with the next source named
     World f;
     f.plan = {scripted("t.a", Family::tls, "a", rows_script(3)), scripted("t.b", Family::tls, "b", rows_script(1, "b"))};
-    f.out_of_time_after = 0;
+    f.out_of_time_after = 1; // the driver's own ask before the read passes; the source's first ask does not
     const auto fresh = f.run();
     CHECK(fresh.with("proto|").empty());
     CHECK(fresh.first("coverage|").find("|t.a|file|partial|source_work_budget|") != std::string::npos);
@@ -1724,6 +1705,19 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
     CHECK(next.with("proto|").size() == 1);
     CHECK(next.cursor.empty());
     CHECK(next.trailer.contains("|coverage=partial|")); // the closed source was a gap
+
+    // the same for a first read that resumes a source: the slice moves past it, never to the cursor it was given
+    World r;
+    r.plan = {scripted("t.a", Family::tls, "a", rows_script(6)), scripted("t.b", Family::tls, "b", rows_script(1, "b"))};
+    r.small_slice(3);
+    const auto begun = r.run();
+    REQUIRE_FALSE(begun.cursor.empty());
+    r.out_of_time_after = 1;
+    const auto resumed = r.run(begun.cursor);
+    CHECK(resumed.with("proto|").empty());
+    CHECK(resumed.first("coverage|").find("|t.a|file|partial|source_work_budget|") != std::string::npos);
+    REQUIRE_FALSE(resumed.cursor.empty());
+    CHECK(resumed.cursor != begun.cursor); // no cursor is answered twice
 }
 
 TEST_CASE("protocols busy: a held family slot answers call_in_progress with no load reading, and no boundary is built",
@@ -1792,7 +1786,7 @@ TEST_CASE("protocols driver: no key and boundaries that cannot be built are inte
     boom.plan = {scripted("t.a", Family::tls, "a", read)};
     boom.throw_boundaries = true;
     const auto b = boom.run();
-    CHECK(b.trailer.starts_with("protocols|internal_error|boundaries_failed|"));
+    CHECK(b.trailer.starts_with("protocols|internal_error|plan_failed|"));
     CHECK(b.trailer.contains("|coverage=partial|"));
     CHECK(b.with("proto|").empty());
     CHECK(read->reads == 0);
