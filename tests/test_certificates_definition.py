@@ -240,7 +240,7 @@ class CertificatesDiscoverParameters(unittest.TestCase):
         names = re.search(r"kKindNames\s*=\s*\{([^}]*)\}", _text(CERT_OBJECT))
         self.assertTrue(names, "kKindNames not found in cert_object.hpp")
         self.assertEqual(props["kind"]["validation"]["enum"], re.findall(r'"([^"]+)"', names.group(1)))
-        self.assertIn("kind_from_name(detail::lower(v))", filt)
+        self.assertIn("kind_from_name(ascii_lower(v))", filt)
         self.assertEqual(props["key_present"]["validation"]["enum"], ["true", "false", "present", "none", "unknown"])
         for spelling in ("true", "present", "false", "none", "unknown"):
             with self.subTest(spelling=spelling):
