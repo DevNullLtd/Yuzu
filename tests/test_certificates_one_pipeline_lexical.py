@@ -9,9 +9,14 @@ reached by indirection is not caught):
   1. the spellings of the removed pipeline are gone: run_protocols_slice, ProtoCursor, protocols_trailer_row and
      the `cp1` cursor prefix;
   2. each of `is_gap`, `trailer_row` and `status_source` has exactly one definition in the certificate sources
-     (agents/plugins/certificates/src and agents/shared/cert_*.hpp).
+     (agents/plugins/certificates/src and agents/shared/cert_*.hpp);
+  3. every token of the closed reason table (kReasons in cert_coverage.hpp) has an emit site: a quoted spelling or a
+     use of its `reason::` constant outside the table and the constant's own definition, or a refusal token the
+     walk takes from the shared volume plan (`to_token(r.reason)`). The README's list is the table element for
+     element (tests/test_certificates_definition.py), so a token cannot be listed there and emitted nowhere.
 A definition is a function named so whose parameter list is followed by a body.
-The self-test plants each forbidden spelling and each second definition and requires it be named.
+The self-test plants each forbidden spelling, each second definition and a table token with no emit site and
+requires each be named.
 """
 import pathlib
 import re
@@ -24,6 +29,7 @@ import cpp_lex_helper as lexh  # noqa: E402
 AGENTS = ROOT / "agents"
 CERT_SOURCES = [ROOT / "agents/plugins/certificates/src", ROOT / "agents/shared"]
 CPP_SUFFIXES = {".hpp", ".cpp", ".h", ".mm"}
+PLAN_REASONS = ROOT / "agents/shared/file_search_coverage.hpp"  # the walk's volume plan names its refusals
 
 # the spellings of the removed pipeline
 REMOVED = [
@@ -81,8 +87,37 @@ def check(files: list[pathlib.Path], cert_files: list[pathlib.Path], read=lambda
     return errs
 
 
+_TABLE = re.compile(r"kReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;")
+_CONSTANT = re.compile(r'inline constexpr Reason (\w+) = "(\w+)";')
+
+
+def unemitted_reasons(texts: dict[str, str], plan_text: str) -> list[str]:
+    """The tokens of the closed reason table that no code emits. `texts` maps a certificate source's file name to
+    its lexed text; `plan_text` is the shared volume plan's, whose refusal tokens the walk passes on."""
+    table = _TABLE.search(texts.get("cert_coverage.hpp", ""))
+    if not table:
+        return ["cert_coverage.hpp: no kReasons table found"]
+    tokens = re.findall(r'"(\w+)"', table.group(1))
+    body = "\n".join(texts.values()).replace(table.group(0), "")
+    constants = {tok: name for name, tok in _CONSTANT.findall(body)}
+    body = _CONSTANT.sub("", body)
+    plan: set[str] = set()
+    if "to_token(r.reason)" in texts.get("certificates_walk.hpp", ""):
+        reasons = plan_text.partition("to_token(Reason")[2].partition("[[nodiscard]]")[0]
+        plan = set(re.findall(r'return "(\w+)";', reasons))
+    return [
+        f"{tok}: a token of the closed reason table that no code emits (remove it from kReasons and the README, or emit it)"
+        for tok in tokens
+        if f'"{tok}"' not in body
+        and not (tok in constants and re.search(rf"\breason::{constants[tok]}\b", body))
+        and tok not in plan
+    ]
+
+
 def scan() -> list[str]:
-    return check(_paths([AGENTS]), _cert_sources())
+    texts = {p.name: lexh.lex(p.read_text(errors="replace")) for p in _cert_sources()}
+    plan = lexh.lex(PLAN_REASONS.read_text(errors="replace"))
+    return check(_paths([AGENTS]), _cert_sources()) + unemitted_reasons(texts, plan)
 
 
 def self_check() -> list[str]:
@@ -110,6 +145,20 @@ def self_check() -> list[str]:
         missing = {fake: base[fake].replace(one[name], "")}
         if not any("0 definitions" in e and name in e for e in check([fake], [fake], reader(missing))):
             errs.append(f"self-check: did not name the absence of {name}")
+    table = 'inline constexpr std::array<std::string_view, 3> kReasons = {"seen", "named", "planned"};\n'
+    user = 'void f() { emit("seen"); }\ninline constexpr Reason named = "named";\n'
+    texts = {"cert_coverage.hpp": table, "user.hpp": user}
+    plan = 'to_token(Reason r) { return "planned"; }\n[[nodiscard]] x\nreturn "other";\n'
+    got = unemitted_reasons(texts, plan)
+    if [g.split(":")[0] for g in got] != ["named", "planned"]:
+        errs.append(f"self-check: did not name a constant nothing uses and a plan token the walk does not pass on: {got}")
+    texts["user.hpp"] = user + "void g() { emit(reason::named); }\n"
+    texts["certificates_walk.hpp"] = "x = fsr::to_token(r.reason);\n"
+    if unemitted_reasons(texts, plan):
+        errs.append(f"self-check: named an emitted token: {unemitted_reasons(texts, plan)}")
+    commented = {"cert_coverage.hpp": table, "user.hpp": lexh.lex('emit("seen"); // "named" "planned"\n')}
+    if len(unemitted_reasons(commented, "")) != 2:
+        errs.append("self-check: counted a token named only in a comment")
     return errs
 
 
