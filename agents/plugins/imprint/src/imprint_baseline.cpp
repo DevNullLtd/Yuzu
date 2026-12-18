@@ -590,24 +590,13 @@ PolicyChange apply_policy_change(const StepCtx& ctx, const SyncedUnit& volume, c
     }
     if (*root_row && whole)
         targets.push_back(**root_row);
-    for (const int64_t row : targets) {
-        for (bool done = false; !done;) {
-            if (ctx.stop())
-                return PolicyChange::more;
-            const auto step = ctx.db.purge_dir(ctx.fence, volume.volume_id, row, whole, kPurgeBatchRows);
-            if (!step)
-                return failed(step.error());
-            if (step->stale)
-                return PolicyChange::stale;
-            done = step->done;
-        }
-    }
-
     BaselineProgress fresh;
     fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
     fresh.policy = ctx.fence.policy;
     fresh.volume_identity = held.volume_identity;
-    const auto written = ctx.db.apply_exclusion_change(ctx.fence, volume.volume_id, fresh, notes, ctx.now);
+    // The new list, its coverage rows and the marks on what it covers are ONE fenced write: whatever stops the
+    // removal afterwards, a list put back differs from the stored one and the volume is walked again.
+    const auto written = ctx.db.apply_exclusion_change(ctx.fence, volume.volume_id, fresh, notes, targets, ctx.now);
     if (!written)
         return failed(written.error());
     return *written == FencedWrite::stale ? PolicyChange::stale : PolicyChange::applied;
@@ -678,6 +667,29 @@ RoomMade make_room_for(const StepCtx& ctx) {
 
 namespace {
 
+/// Removes ONE batch of a doomed subtree, from the first stored volume that holds one. `applied`: none is left.
+PolicyChange purge_doomed_batch(const StepCtx& ctx) {
+    const auto stored = ctx.db.volumes();
+    if (!stored) {
+        spdlog::warn("Imprint: the stored volumes could not be read for a removal: {}", stored.error());
+        return PolicyChange::store_error;
+    }
+    for (const VolumeRecord& volume : *stored) {
+        if (ctx.stop())
+            return PolicyChange::more;
+        const auto step = ctx.db.purge_doomed(ctx.fence, volume.volume_id, kPurgeBatchRows);
+        if (!step) {
+            spdlog::warn("Imprint: a removal could not be applied: {}", step.error());
+            return PolicyChange::store_error;
+        }
+        if (step->stale)
+            return PolicyChange::stale;
+        if (step->removed > 0 || !step->done)
+            return PolicyChange::more; // one batch a step: the budget is enforced before the next
+    }
+    return PolicyChange::applied;
+}
+
 TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracker& load, const Settings& settings) {
     const FoldFn fold = fold_for(kHostOs);
     const ExclusionPolicy policy{settings.excluded_dirs, ctx.boundary.store_dirs, fold};
@@ -686,6 +698,16 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     // Nothing is walked until what the list covers is removed, from every stored volume: one the device no
     // longer shows, or whose root cannot be read this step, is brought to the list by row like any other.
     switch (apply_policy_changes(ctx, plan, settings.excluded_dirs, fold)) {
+    case PolicyChange::applied:
+        break;
+    case PolicyChange::more:
+    case PolicyChange::stale:
+        return TickOutcome::more;
+    case PolicyChange::store_error:
+        return TickOutcome::store_error;
+    }
+    // What was marked for removal goes, a bounded batch a step, before any volume is walked again.
+    switch (purge_doomed_batch(ctx)) {
     case PolicyChange::applied:
         break;
     case PolicyChange::more:

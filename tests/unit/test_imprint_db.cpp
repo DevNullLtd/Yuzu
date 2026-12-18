@@ -2184,7 +2184,7 @@ TEST_CASE("imprint db: an exclusion change replaces the operator's rows and rest
     fresh.policy = fence.policy;
     fresh.volume_identity = "id";
     const std::vector<CoverageNote> now_excluded{{"/new", CoverageKind::excluded, "operator_excluded", 1}};
-    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, now_excluded, 9) == FencedWrite::stored);
+    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, now_excluded, {}, 9) == FencedWrite::stored);
     std::vector<std::string> left;
     for (const auto& c : *s.db->coverage(s.volume))
         left.push_back(c.scope_path + " " + c.reason);
@@ -2197,7 +2197,7 @@ TEST_CASE("imprint db: an exclusion change replaces the operator's rows and rest
     SettingsChange list;
     list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE(s.db->update_settings(list).has_value());
-    CHECK(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, 10) == FencedWrite::stale);
+    CHECK(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, {}, 10) == FencedWrite::stale);
     CHECK(s.db->coverage(s.volume)->size() == 3);
 }
 

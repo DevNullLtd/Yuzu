@@ -572,11 +572,12 @@ public:
     mark_digest_pass(const WriteFence& fence, DigestPass which, int64_t now);
     /// Ends an exclusion change on one volume, in ONE transaction behind the fence: the volume's rows for
     /// directories the operator excluded are replaced by `excluded` (one per entry of the list that falls
-    /// on the volume), and its walk starts again from `fresh`, the position under the new list. A stale
-    /// fence stores nothing and leaves the volume as it was.
+    /// on the volume), its walk starts again from `fresh`, the position under the new list, and each row in
+    /// `doomed` is marked as the top of a subtree still to be removed. A stale fence stores nothing and
+    /// leaves the volume as it was.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     apply_exclusion_change(const WriteFence& fence, int64_t volume_id, const BaselineProgress& fresh,
-                           std::span<const CoverageNote> excluded, int64_t now);
+                           std::span<const CoverageNote> excluded, std::span<const int64_t> doomed, int64_t now);
     /// Up to `limit` stored directories directly below `parent_dir_row` whose names sort after
     /// `after_name`, in name order. Names are stored byte for byte: a caller that matches under a
     /// folding rule pages through them and compares folded names itself.

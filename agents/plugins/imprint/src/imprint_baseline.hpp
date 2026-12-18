@@ -449,19 +449,19 @@ enum class BatchOutcome {
 // ---- an exclusion change ----
 
 enum class PolicyChange {
-    applied,     // what the new list covers is removed and the walk starts again under it
-    more,        // a stop arrived: the volume still holds the old list's text, so the next step carries on
-    stale,       // the settings changed under the purge: nothing more was stored
+    applied,     // the new list is stored, what it covers is marked for removal and the walk starts again under it
+    more,        // a stop arrived, or a removal has batches left: the next step carries on
+    stale,       // the settings changed under the change: nothing more was stored
     store_error, // the store failed
 };
 
-/// Applies a changed exclusion list to one volume whose walk position holds the old list's text: what the
-/// new list covers is removed by row (the volume's root emptied for a list entry that holds the whole
-/// volume; for one below it, every stored directory its components name, a case-folding volume's several
-/// spellings included), in bounded batches with a stop read between them. Only when every purge has ended
-/// does one fenced write replace the volume's operator-exclusion rows with the new list's, one per entry in
-/// the operator's spelling, and start the walk again under the new text. A directory the list drops keeps no
-/// row of its own. A volume holding nothing needs no purge.
+/// Applies a changed exclusion list to one volume whose walk position holds the old list's text. What the new
+/// list covers is found by row (the volume's root for a list entry that holds the whole volume; for one below it,
+/// every stored directory its components name, a case-folding volume's several spellings included), with a stop
+/// read between pages. Then ONE fenced write stores the new text as the volume's position (the walk starts again
+/// under it), replaces its operator-exclusion rows with the new list's, one per entry in the operator's spelling,
+/// and marks each found directory for removal. The removal itself runs from the step, a bounded batch at a time.
+/// A directory the list drops keeps no row of its own. A volume holding nothing marks nothing.
 [[nodiscard]] PolicyChange apply_policy_change(const StepCtx& ctx, const SyncedUnit& volume,
                                                const BaselineProgress& held,
                                                const std::vector<std::string>& excluded_dirs, const FoldFn& fold);

@@ -536,6 +536,18 @@ struct Rig {
     }
     StepState step_state;
     TickOutcome step() { return baseline_step(*db, boundary, step_state, stop, now); }
+    /// A removal an exclusion change marked and the steps have not finished.
+    bool removal_marked() { return text("SELECT count(*) FROM dirs WHERE doomed = 1") != "0"; }
+    /// Runs the removal under `with` until nothing is marked (bounded).
+    void drain(const WriteFence& with) {
+        for (int i = 0; i < 200 && removal_marked(); ++i)
+            REQUIRE(db->purge_doomed(with, volume_id, kPurgeBatchRows).has_value());
+    }
+    /// Steps until the removal is finished (bounded).
+    void finish_removal() {
+        for (int i = 0; i < 200 && removal_marked(); ++i)
+            (void)step();
+    }
     std::set<int64_t> unsynced; // volumes a step did not confirm; the rest count as synced
     BatchOutcome batch() {
         std::vector<SyncedUnit> synced;
@@ -1893,6 +1905,7 @@ TEST_CASE("imprint baseline: an entry that holds the whole volume empties it whe
         set_excluded(r, {entry});
         INFO(entry);
         (void)r.step();
+        r.finish_removal();
         CHECK(*r.db->entry_count() == 0);
         CHECK(r.progress().phase == BaselinePhase::enumerated);
         CHECK(r.progress().policy == canonical_text({entry}));
@@ -1918,6 +1931,7 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
     CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {"/r/SKIP"},
                              fold_for(Os::linux_os)) ==
           PolicyChange::applied);
+    r.drain(fence);
     CHECK(names_in(r) == "x,y,z");
 
     // the folding rule finds both
@@ -1925,6 +1939,7 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
     CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 7, r.stop}, volume, held, {"/r/SKIP"},
                              fold_for(Os::macos)) ==
           PolicyChange::applied);
+    r.drain(fence);
     CHECK(names_in(r) == "z");
 }
 
@@ -1949,6 +1964,7 @@ TEST_CASE("imprint baseline: an entry under a mount nested after its rows were s
 
         CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {entry},
                                   fold_for(Os::linux_os)) == PolicyChange::applied);
+        r.drain(fence);
         CHECK(names_in(r) == (std::string{entry} == "/r/data" ? "z" : "y,z")); // the stored rows are gone
         CHECK(r.progress().policy == canonical_text({entry}));                  // and the new list is the position's
         const auto rows = r.coverage_of_volume(); // the nested unit reports the entry, not this volume
@@ -1956,15 +1972,35 @@ TEST_CASE("imprint baseline: an entry under a mount nested after its rows were s
     }
 }
 
-TEST_CASE("imprint baseline: a stop between purge batches leaves the old list on the position and the next step resumes",
+TEST_CASE("imprint baseline: the new list is stored before the first purge batch, so a stop and the list put back return the names",
           "[imprint][baseline][policy]") {
+    const auto fixture = [](Rig& r) {
+        r.listing_ids["/r"] = 77;
+        for (int i = 0; i < 1100; ++i)
+            r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+        r.add_file("/r/keep", 1);
+        r.enumerate_all();
+        REQUIRE(*r.db->entry_count() == 1101);
+    };
+    const auto walked_again = [](Rig& r) {
+        (void)r.step(); // the change is stored and marked by the first step
+        for (int i = 0; i < 200 && (r.removal_marked() || r.progress().phase != BaselinePhase::enumerated); ++i)
+            (void)r.step();
+        return r.progress().phase == BaselinePhase::enumerated && !r.removal_marked();
+    };
+    {
+        // The fixture reaches enumerated with no stop: the removal runs, the list is lifted, the walk returns the names.
+        Rig clean;
+        fixture(clean);
+        set_excluded(clean, {"/r/skip"});
+        REQUIRE(walked_again(clean));
+        REQUIRE(names_in(clean) == "keep");
+        set_excluded(clean, {});
+        REQUIRE(walked_again(clean));
+        REQUIRE(*clean.db->entry_count() == 1101);
+    }
     Rig r;
-    r.listing_ids["/r"] = 77;
-    for (int i = 0; i < 1100; ++i)
-        r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
-    r.add_file("/r/keep", 1);
-    r.enumerate_all();
-    REQUIRE(*r.db->entry_count() == 1101);
+    fixture(r);
     set_excluded(r, {"/r/skip"});
     r.stop = [&r] {
         const auto left = *r.db->entry_count();
@@ -1972,12 +2008,16 @@ TEST_CASE("imprint baseline: a stop between purge batches leaves the old list on
     };
     CHECK(r.step() == TickOutcome::more);
     CHECK(*r.db->entry_count() > 1);
-    CHECK(r.progress().policy == canonical_text({})); // still the old list
+    CHECK(*r.db->entry_count() < 1101);
+    CHECK(r.progress().policy == canonical_text({"/r/skip"})); // stored before the first batch
+    CHECK(r.removal_marked());
 
+    // The list is put back while the removal is half done: it differs from the stored one, so the volume is walked again.
     r.stop = [] { return false; };
-    CHECK(r.step() == TickOutcome::more);
-    CHECK(names_in(r) == "keep");
-    CHECK(r.progress().policy == canonical_text({"/r/skip"}));
+    set_excluded(r, {});
+    REQUIRE(walked_again(r));
+    CHECK(*r.db->entry_count() == 1101);
+    CHECK(r.progress().policy == canonical_text({}));
 }
 
 TEST_CASE("imprint baseline: a switch turned off during a purge ends it with nothing more removed",
@@ -1988,9 +2028,10 @@ TEST_CASE("imprint baseline: a switch turned off during a purge ends it with not
         r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
     r.enumerate_all();
     set_excluded(r, {"/r/skip"});
-    int asked = 0;
+    bool off_done = false;
     r.stop = [&] {
-        if (++asked == 5) { // after the first purge batch
+        if (!off_done && *r.db->entry_count() < 1100) { // after the first purge batch
+            off_done = true;
             SettingsChange off;
             off.enabled = false;
             REQUIRE(r.db->update_settings(off).has_value());
@@ -2001,8 +2042,8 @@ TEST_CASE("imprint baseline: a switch turned off during a purge ends it with not
     const auto left = *r.db->entry_count();
     CHECK(left > 0);
     CHECK(left < 1100);
-    CHECK(r.progress().policy == canonical_text({})); // the new list was never stored
-    CHECK(r.step() == TickOutcome::idle);             // off: nothing at all
+    CHECK(r.progress().policy == canonical_text({"/r/skip"})); // stored before the first batch
+    CHECK(r.step() == TickOutcome::idle);                      // off: nothing at all
     CHECK(*r.db->entry_count() == left);
 }
 
@@ -2021,7 +2062,7 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
     };
     set_excluded(r, {"/r"});
     (void)r.step();
-    (void)r.step();
+    r.finish_removal();
     CHECK(r.tree.listed.empty());
     CHECK(r.opened_units == 0);
     CHECK(*r.db->entry_count() == 0); // what the list covers is still removed, by row
