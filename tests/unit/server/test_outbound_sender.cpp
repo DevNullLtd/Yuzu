@@ -151,7 +151,7 @@ public:
         if (!credential)
             return std::unexpected(credential.error());
         const std::string text = kSecret;
-        SecureBuffer buf(text.size());
+        yuzu::server::SecureBuffer buf(text.size());
         std::copy(text.begin(), text.end(), buf.data());
         return OpenedCredential{std::move(buf), 0, 0, 0, text.size()};
     }

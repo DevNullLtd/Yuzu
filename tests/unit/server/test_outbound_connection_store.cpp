@@ -55,16 +55,6 @@ std::string str(std::span<const std::uint8_t> bytes) {
     return std::string{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
 }
 
-std::string hex(std::string_view bytes) {
-    static constexpr char kDigits[] = "0123456789abcdef";
-    std::string out;
-    for (const char c : bytes) {
-        out.push_back(kDigits[static_cast<std::uint8_t>(c) >> 4]);
-        out.push_back(kDigits[static_cast<std::uint8_t>(c) & 0xF]);
-    }
-    return out;
-}
-
 constexpr const char* kDegrade = "yuzu_server_outbound_connection_read_degrade_total";
 
 const DefinitionCatalogue& catalogue() {
@@ -1369,7 +1359,7 @@ TEST_CASE("connection store[pg]: a connection with 256 allowed definitions opens
           "[pg][outbound_connection]") {
     Fixture f;
     auto spec = spec_for(AuthScheme::BearerStatic);
-    spec.allowed = bulk_refs(256);
+    spec.allowed = yuzu::test::bulk_refs(256);
     const auto id = f.create(spec);
     // The statement-level split (the blob is not joined onto the definition rows) is checked by
     // the mutation suite's source scan, not here: this asserts only the result.
