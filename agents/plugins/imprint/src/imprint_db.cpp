@@ -1643,6 +1643,8 @@ ImprintDb::begin_pass(const WriteFence& fence, int64_t volume_id, std::string_vi
                                fresh.pass);
             !r)
             return std::unexpected(std::move(r.error()));
+        if (auto r = settle_volume_locked(volume_id, now); !r) // a volume reads current only while no pass walks
+            return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
     });
 }
@@ -1778,6 +1780,12 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
                 !r)
                 return std::unexpected(std::move(r.error()));
         }
+        // A note, a mark, a progress row or a retracted gap can change what the volume's facts say.
+        if (to || sync.progress || !sync.doomed.empty() || !sync.notes.empty() || sync.retract_root_unreadable ||
+            sync.retract_plan_partial || sync.recount) {
+            if (auto r = settle_volume_locked(id, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
         return VolumeSynced{false, id};
     });
 }
@@ -1808,6 +1816,8 @@ ImprintDb::apply_exclusion_change(const WriteFence& fence, int64_t volume_id, co
         if (auto r = write_progress_locked(volume_id, fresh, now); !r)
             return std::unexpected(std::move(r.error()));
         if (auto r = doom_dirs_locked(volume_id, doomed); !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = settle_volume_locked(volume_id, now); !r) // the walk starts again, with its marks set
             return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
     });
@@ -2050,6 +2060,8 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                                volume_id, next.pass);
             !r)
             return fail(std::move(r.error()));
+        if (auto r = settle_volume_locked(volume_id, now); !r)
+            return fail(std::move(r.error()));
     }
     if (auto c = txn->commit(); !c)
         return fail(std::move(c.error()));
@@ -2216,7 +2228,7 @@ std::expected<void, std::string> ImprintDb::doom_dirs_locked(int64_t volume_id, 
 }
 
 std::expected<FencedWrite, std::string> ImprintDb::doom_dirs(const WriteFence& fence, int64_t volume_id,
-                                                             std::span<const int64_t> dir_rows) {
+                                                             std::span<const int64_t> dir_rows, int64_t now) {
     return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
@@ -2225,12 +2237,14 @@ std::expected<FencedWrite, std::string> ImprintDb::doom_dirs(const WriteFence& f
             return FencedWrite::stale;
         if (auto r = doom_dirs_locked(volume_id, dir_rows); !r)
             return std::unexpected(std::move(r.error()));
+        if (auto r = settle_volume_locked(volume_id, now); !r)
+            return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
     });
 }
 
 std::expected<PurgeStep, std::string> ImprintDb::purge_doomed(const WriteFence& fence, int64_t volume_id,
-                                                              int64_t max_rows) {
+                                                              int64_t max_rows, int64_t now) {
     return in_write_txn([&]() -> std::expected<PurgeStep, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
@@ -2269,6 +2283,10 @@ std::expected<PurgeStep, std::string> ImprintDb::purge_doomed(const WriteFence& 
         if (!more)
             return std::unexpected(std::move(more.error()));
         step.done = more->front().first == 0;
+        if (step.done) {
+            if (auto r = settle_volume_locked(volume_id, now); !r)
+                return std::unexpected(std::move(r.error()));
+        }
         return step;
     });
 }
@@ -2428,17 +2446,23 @@ ImprintDb::admit(const WriteFence& fence, int64_t volume_id, std::optional<int64
             return std::optional<IndexingState>{};
         const IndexingState decision = indexing_state_locked(**settings, free_disk_bytes);
 
-        // The volume reads `capped` while the cap holds and `building` once admission resumes: the
-        // evicted scopes keep every answer partial either way (coverage), so `current` is not claimed.
+        // The volume reads `capped` while the cap holds, and what its facts say once admission resumes: the
+        // evicted scopes keep it out of `current` until a later pass has walked them again.
         auto volume = volume_locked(volume_id);
         if (!volume)
             return std::unexpected(std::move(volume.error()));
         if (decision == IndexingState::capped && volume->state != VolumeState::capped) {
             if (auto r = set_volume_state_locked(volume_id, VolumeState::capped, now); !r)
                 return std::unexpected(std::move(r.error()));
-        } else if (decision == IndexingState::active && volume->state == VolumeState::capped) {
-            if (auto r = set_volume_state_locked(volume_id, VolumeState::building, now); !r)
-                return std::unexpected(std::move(r.error()));
+        } else if (decision == IndexingState::active) {
+            // The cap no longer holds any volume: each volume it held reads what its own facts say.
+            const auto held = select_pairs(db_.get(), "SELECT volume_id, 0 FROM volumes WHERE state = 'capped'");
+            if (!held)
+                return std::unexpected(std::move(held.error()));
+            for (const auto& [id, unused] : *held) {
+                if (auto r = settle_volume_locked(id, now, false); !r)
+                    return std::unexpected(std::move(r.error()));
+            }
         }
         return std::optional<IndexingState>{decision};
     });

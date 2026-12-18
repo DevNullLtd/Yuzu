@@ -1496,7 +1496,7 @@ TEST_CASE("imprint db: a volume's facts are counted from the store and settled i
                                      at(2, BaselinePhase::enumerated), 10) == EnumerationStore::stored);
     REQUIRE(s.db->evict_coldest(s.volume, 100, 11).has_value());
     const auto doomed = std::vector<int64_t>{*s.db->ensure_dir(s.volume, s.root, "d1", 1, 1)};
-    REQUIRE(*s.db->doom_dirs(live, s.volume, doomed) == FencedWrite::stored);
+    REQUIRE(*s.db->doom_dirs(live, s.volume, doomed, 12) == FencedWrite::stored);
     facts = *s.db->volume_facts(s.volume);
     CHECK(facts.pass == 2);
     CHECK_FALSE(facts.walking);
@@ -1507,6 +1507,7 @@ TEST_CASE("imprint db: a volume's facts are counted from the store and settled i
     CHECK(facts.doomed_dirs == 1);
 
     // A stale fence settles nothing; a live one writes the state the facts say, once.
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::building, 15).has_value()); // a state the facts do not say
     CHECK_FALSE(s.db->settle_volume_state(stale, s.volume, 20)->has_value());
     CHECK(s.db->volume(s.volume)->state == VolumeState::building);
     const auto settled = s.db->settle_volume_state(live, s.volume, 21);
@@ -1622,7 +1623,7 @@ TEST_CASE("imprint db: absent_in_range answers the stored names and directories 
         if (ch.name == "gone")
             doomed.push_back(ch.dir_row);
     REQUIRE(doomed.size() == 1);
-    REQUIRE(*s.db->doom_dirs(fence, s.volume, doomed) == FencedWrite::stored);
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, doomed, 1) == FencedWrite::stored);
     CHECK(absent({}, {a, c, sub}) == "b,dir:linked");
 }
 
@@ -1978,6 +1979,27 @@ TEST_CASE("imprint db: admission refuses at the admission target and the volume 
     // Maintenance writes still succeed in the headroom: a coverage row and a directory.
     CHECK(s.db->record_coverage(s.volume, "/vol/a/d0", CoverageKind::unadmitted, "cap", 0, 21).has_value());
     CHECK(s.db->ensure_dir(s.volume, s.root, "extra", 1, 5000).has_value());
+}
+
+TEST_CASE("imprint db: admission reading active again settles every volume the cap held from its own facts",
+          "[imprint][db][budget][verdict]") {
+    Store s{"yuzu_test_imprint_admit_settle_"};
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 2);
+    REQUIRE(s.db->update_settings(SettingsChange{}).has_value());
+    const auto fence = fence_now(*s.db);
+    for (const auto id : {s.volume, other}) {
+        auto done = position(fence, "c");
+        done.phase = BaselinePhase::enumerated;
+        done.pass = 2;
+        REQUIRE(*s.db->apply_enumeration(fence, id, {}, {}, done, 10) == EnumerationStore::stored);
+    }
+    REQUIRE(s.db->record_coverage(other, "/vol/b/d", CoverageKind::evicted, "", 4, 11, 2).has_value());
+    for (const auto id : {s.volume, other})
+        REQUIRE(s.db->set_volume_state(id, VolumeState::capped, 12).has_value());
+    // The store is far under its budget: admission is active again, and each volume reads what its facts say.
+    CHECK(*s.db->admit(fence, s.volume, 100 * kGiB, 20) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+    CHECK(s.db->volume(other)->state == VolumeState::reconciling); // its evicted directory is still out of the index
 }
 
 TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume state",
@@ -2644,14 +2666,14 @@ TEST_CASE("imprint db: a doomed subtree is removed across calls, a batch each, a
         return std::stoll(count_of(s, std::string{"SELECT dir_row FROM dirs WHERE name = '"} + name + "'"));
     };
     const std::vector<int64_t> top{dir_row("a")};
-    REQUIRE(*s.db->doom_dirs(fence, s.volume, top) == FencedWrite::stored);
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stored);
     // One write marks the whole subtree: the descendants carry no mark of their own.
     CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "1");
 
     int calls = 0;
     int64_t removed = 0;
     for (PurgeStep step; !step.done && calls < 50; ++calls) {
-        const auto r = s.db->purge_doomed(fence, s.volume, 2);
+        const auto r = s.db->purge_doomed(fence, s.volume, 2, 1);
         REQUIRE(r.has_value());
         step = *r;
         removed += step.removed;
@@ -2662,7 +2684,7 @@ TEST_CASE("imprint db: a doomed subtree is removed across calls, a batch each, a
     CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE name IN ('a', 'b', 'c')") == "0");
     CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "0");
     CHECK(count_of(s, "SELECT group_concat(name) FROM paths") == "s1"); // the sibling stands
-    CHECK(s.db->purge_doomed(fence, s.volume, 2)->done);               // nothing doomed: done at once
+    CHECK(s.db->purge_doomed(fence, s.volume, 2, 1)->done);               // nothing doomed: done at once
 }
 
 TEST_CASE("imprint db: a doomed volume root is emptied and kept, and a stale fence removes nothing",
@@ -2673,19 +2695,19 @@ TEST_CASE("imprint db: a doomed volume root is emptied and kept, and a stale fen
                                      std::vector{enumerated("", "top", 1, 1), enumerated("d", "x", 2, 1)}, {},
                                      position(fence, "c"), 1) == EnumerationStore::stored);
     const std::vector<int64_t> top{s.root};
-    REQUIRE(*s.db->doom_dirs(fence, s.volume, top) == FencedWrite::stored);
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stored);
 
     SettingsChange change;
     change.excluded_dirs = std::vector<std::string>{"/elsewhere"};
     REQUIRE(s.db->update_settings(change).has_value()); // the settings moved: `fence` is stale
-    CHECK(s.db->purge_doomed(fence, s.volume, 10)->stale);
-    CHECK(*s.db->doom_dirs(fence, s.volume, top) == FencedWrite::stale);
+    CHECK(s.db->purge_doomed(fence, s.volume, 10, 1)->stale);
+    CHECK(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stale);
     CHECK(count_of(s, "SELECT count(*) FROM paths") == "2");
 
     const auto live = fence_now(*s.db);
     PurgeStep step;
     for (int i = 0; i < 20 && !step.done; ++i)
-        step = *s.db->purge_doomed(live, s.volume, 10);
+        step = *s.db->purge_doomed(live, s.volume, 10, 1);
     CHECK(step.done);
     CHECK(count_of(s, "SELECT count(*) FROM paths") == "0");
     CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE dir_row = " + std::to_string(s.root) + " AND doomed = 0") == "1");

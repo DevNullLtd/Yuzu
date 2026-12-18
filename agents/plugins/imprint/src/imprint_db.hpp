@@ -600,13 +600,14 @@ public:
               int64_t batch_rows);
     /// Marks each directory row as the top of a removal in progress: one write per row, however large the
     /// subtree below it. A marked volume is not walked and cannot read `current` until purge_doomed has
-    /// removed every marked subtree.
+    /// removed every marked subtree; its state is settled in the same transaction.
     [[nodiscard]] std::expected<FencedWrite, std::string>
-    doom_dirs(const WriteFence& fence, int64_t volume_id, std::span<const int64_t> dir_rows);
+    doom_dirs(const WriteFence& fence, int64_t volume_id, std::span<const int64_t> dir_rows, int64_t now);
     /// Removes at most `max_rows` names of the volume's first doomed subtree (purge_dir's batch), and the mark
-    /// with it. `done` once the volume holds no doomed directory; a stale fence removes nothing.
+    /// with it. `done` once the volume holds no doomed directory, and its state is settled in the transaction that
+    /// removed the last mark; a stale fence removes nothing.
     [[nodiscard]] std::expected<PurgeStep, std::string>
-    purge_doomed(const WriteFence& fence, int64_t volume_id, int64_t max_rows);
+    purge_doomed(const WriteFence& fence, int64_t volume_id, int64_t max_rows, int64_t now);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 

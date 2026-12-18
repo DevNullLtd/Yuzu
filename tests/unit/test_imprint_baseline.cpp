@@ -550,7 +550,7 @@ struct Rig {
     /// Runs the removal under `with` until nothing is marked (bounded).
     void drain(const WriteFence& with) {
         for (int i = 0; i < 200 && removal_marked(); ++i)
-            REQUIRE(db->purge_doomed(with, volume_id, kPurgeBatchRows).has_value());
+            REQUIRE(db->purge_doomed(with, volume_id, kPurgeBatchRows, 1).has_value());
     }
     /// Steps until the removal is finished (bounded).
     void finish_removal() {
@@ -702,6 +702,101 @@ TEST_CASE("imprint baseline: a restart in the middle of a pass resumes the same 
         (void)r.step();
     CHECK(r.progress().phase == BaselinePhase::enumerated);
     CHECK(r.progress().pass == 2);
+}
+
+TEST_CASE("imprint baseline: a volume reads building through its baseline and current only after a clean pass",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    const auto state = [&] { return r.text("SELECT state FROM volumes"); };
+    const auto generation = [&] { return r.text("SELECT coverage_generation FROM volumes"); };
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(state() == "building"); // the baseline ended clean and the volume still reads building
+    CHECK(generation() == "0");
+
+    // The next pass walks: not current while it does, current when it ends with nothing left out.
+    r.rewalk();
+    CHECK(r.progress().pass == 2);
+    CHECK(state() == "reconciling");
+    bool halt = false;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&halt] { halt = true; };
+    (void)r.slice();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(state() == "reconciling");
+    halt = false;
+    r.on_stamp = nullptr;
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(state() == "current");
+    CHECK(generation() == "2");
+
+    // A later pass starts: current ends the moment it begins, and returns when it ends clean.
+    r.rewalk();
+    CHECK(state() == "reconciling");
+    CHECK(generation() == "2");
+    r.enumerate_all();
+    CHECK(state() == "current");
+    CHECK(generation() == "3");
+}
+
+TEST_CASE("imprint baseline: a pass that ended with a gap stays out of current until a pass ends clean",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.enumerate_all();
+    r.rewalk();
+    r.enumerate_all();
+    REQUIRE(r.text("SELECT state FROM volumes") == "current"); // the same fixture reaches current without the row
+    r.rewalk();
+    REQUIRE(r.db->record_coverage(r.volume_id, "/r", CoverageKind::gap, "plan_partial", 0, r.now).has_value());
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.text("SELECT state FROM volumes") == "reconciling");
+    CHECK(r.text("SELECT coverage_generation FROM volumes") == "2"); // the last clean pass stays where it was
+}
+
+TEST_CASE("imprint baseline: a pass whose last slice doomed a vanished directory reads current when the purge ends",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a/x", 11);
+    r.add_file("/r/b/z", 12);
+    r.enumerate_all();
+    r.rewalk();
+    r.remove("/r/b/z");
+    r.remove("/r/b");
+    r.tree.dirs.erase("/r/b");
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    REQUIRE(r.removal_marked());
+    CHECK(r.text("SELECT state FROM volumes") == "reconciling"); // the pass ended with a removal still to finish
+    r.drain(r.fence);
+    CHECK(r.text("SELECT state FROM volumes") == "current");
+    CHECK(r.text("SELECT coverage_generation FROM volumes") == "2");
+    CHECK(r.progress().pass == 2); // no further pass was needed
+}
+
+TEST_CASE("imprint baseline: a clean pass with files still pending reads current, and the answer is partial until they are hashed",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    r.enumerate_all();
+    r.rewalk();
+    r.enumerate_all();
+    CHECK(r.text("SELECT state FROM volumes") == "current");
+    const auto before = verdict_of(*r.db->device_facts());
+    CHECK_FALSE(before.complete);
+    CHECK(before.count(Reason::pending) == 2);
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    const auto after = verdict_of(*r.db->device_facts());
+    CHECK(after.count(Reason::pending) == 0);
+    CHECK(after.complete);
+    CHECK(r.text("SELECT state FROM volumes") == "current");
 }
 
 TEST_CASE("imprint baseline: a walk over a volume removes the names it does not list", "[imprint][baseline]") {

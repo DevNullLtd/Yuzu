@@ -748,7 +748,7 @@ PolicyChange purge_doomed_batch(const StepCtx& ctx) {
     for (const VolumeRecord& volume : *stored) {
         if (ctx.stop())
             return PolicyChange::more;
-        const auto step = ctx.db.purge_doomed(ctx.fence, volume.volume_id, kPurgeBatchRows);
+        const auto step = ctx.db.purge_doomed(ctx.fence, volume.volume_id, kPurgeBatchRows, ctx.now);
         if (!step) {
             spdlog::warn("Imprint: a removal could not be applied: {}", step.error());
             return PolicyChange::store_error;
