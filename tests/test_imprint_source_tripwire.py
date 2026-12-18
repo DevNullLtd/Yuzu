@@ -36,6 +36,10 @@ home file, named below; a call anywhere else is a finding.
       it reads; the plugin's own store is made owner-only by ONE `fs::permissions` call, whose only home is
       imprint_db.cpp (a read of a mode, `.permissions()`, is not a write).
 
+  (h) no cancel flag is ever cleared: a step's flag is set by a committed configure or by shutdown, and a hash
+      worker that outlives its caller keeps that flag, so a `store(false` or `exchange(false` on an atomic in
+      plugin text is a finding;
+
 Stated limits: lexical only. A call through a wrapper with another name is not seen; (d) does not
 see sqlite's own opens. The self-tests plant each violation in memory and require it flagged, and
 require comments and literals not to be sites.
@@ -77,6 +81,8 @@ META_WRITE = re.compile(
 # `fs::permissions(` writes a mode; `.permissions()` and `->permissions()` read one. Its one home is the store's file securing.
 PERMISSIONS_WRITE = re.compile(r"(?<![.>\w])permissions\s*\(")
 PERMISSIONS_HOME = "imprint_db.cpp"
+# A cancel flag is set and never cleared (ADR-3008: a worker that outlives its caller keeps the flag it was started under).
+FLAG_CLEARED = re.compile(r"(?:\.|->)\s*(?:store|exchange)\s*\(\s*(?:false|0)\b")
 # Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
 HOMES = (
     ("walk_ordered", "imprint_baseline.cpp"),
@@ -153,6 +159,8 @@ def problems(srcs):
         for m in META_WRITE.finditer(code):
             found.append(f"{name}: calls {m[1]}: Imprint changes no mode, owner, flag, security descriptor, "
                          "attribute or time of any file")
+        for m in FLAG_CLEARED.finditer(code):
+            found.append(f"{name}: clears an atomic flag: a cancel flag is set and never cleared (ADR-3008)")
         if name != PERMISSIONS_HOME and PERMISSIONS_WRITE.search(code):
             found.append(f"{name}: calls permissions(, which only {PERMISSIONS_HOME} may call (the store's owner-only mode)")
         for ident, home in HOMES:
@@ -255,6 +263,9 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_fs_win.cpp", "void f(){ fs::permissions(p, fs::perms::none); }", "calls permissions("),
             ("imprint_fs_posix.cpp", "void f(){ std::filesystem::permissions(p, m, ec); }", "calls permissions("),
             ("imprint_baseline.cpp", "void f(){ permissions(p, m); }", "calls permissions("),
+            ("imprint_plugin.cpp", "void f(){ cancel_->store(false); }", "clears an atomic flag"),
+            ("imprint_maintenance.cpp", "void f(){ flag.exchange(false); }", "clears an atomic flag"),
+            ("imprint_maintenance.cpp", "void f(){ flag->store( 0 ); }", "clears an atomic flag"),
         )
         for name, text, needle in plants:
             with self.subTest(plant=needle):
@@ -323,7 +334,8 @@ class ImprintSourceTripwire(unittest.TestCase):
                 'enum class S { detached };\n'
                 '// chmod(p, 0) SetFileSecurityW( setxattr( utimes( fs::permissions(\n'
                 'auto m = "fchmod( SetFileAttributesW( NtSetEaFile( futimens( permissions(";\n'
-                'void g() { my_chmod(); set_utime(); mode.permissions(); }\n')
+                'void g() { my_chmod(); set_utime(); mode.permissions(); }\n'
+                '// cancel_->store(false);\nauto c = "flag.store(false)";\nvoid h(){ flag->store(true); }\n')
         self.assertEqual(self.run_gate(edits={"imprint_db.cpp": self.srcs["imprint_db.cpp"] + "\n" + text}), [])
 
 

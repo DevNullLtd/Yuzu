@@ -30,7 +30,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <atomic>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -721,4 +724,51 @@ TEST_CASE("imprint contained: a leg that throws runs the handler once and answer
                         throw std::runtime_error("handler");
                     }) == 1);
     CHECK(handled == 3);
+}
+
+namespace {
+CancelFlag fresh_flag() { return std::make_shared<std::atomic<bool>>(false); }
+} // namespace
+
+TEST_CASE("imprint steps: each step holds a flag of its own and no flag is ever cleared", "[imprint][steps]") {
+    StepFlags steps;
+    steps.interrupt(); // a change before any step has nothing to end
+    const CancelFlag first = steps.begin(fresh_flag());
+    CHECK_FALSE(first->load());
+    steps.interrupt(); // a committed change ends the step in flight
+    CHECK(first->load());
+    const CancelFlag second = steps.begin(fresh_flag());
+    CHECK(second != first);
+    CHECK_FALSE(second->load()); // a later step reads the new settings and runs
+    CHECK(first->load());        // the first still reads set after the second began
+    steps.interrupt();
+    CHECK(second->load());
+    CHECK(first->load());
+}
+
+TEST_CASE("imprint steps: after shutdown every step is born set", "[imprint][steps]") {
+    StepFlags steps;
+    const CancelFlag running = steps.begin(fresh_flag());
+    steps.latch();
+    CHECK(running->load());
+    const CancelFlag later = steps.begin(fresh_flag());
+    CHECK(later->load());
+    CHECK(running->load());
+}
+
+TEST_CASE("imprint worker: a wake ends a nap", "[imprint][worker]") {
+    std::promise<void> napping;
+    std::promise<bool> ended;
+    auto ended_at = ended.get_future();
+    MaintenanceWorker worker(
+        [&](const TickEnv& env) {
+            napping.set_value();
+            ended.set_value(env.nap(std::chrono::hours{1})); // true: a stop or a wake ended it
+            return TickOutcome::idle;
+        },
+        std::chrono::hours{1});
+    napping.get_future().wait();
+    worker.wake();
+    REQUIRE(ended_at.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    CHECK(ended_at.get());
 }

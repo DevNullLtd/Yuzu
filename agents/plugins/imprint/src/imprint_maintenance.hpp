@@ -15,10 +15,12 @@
 
 #include <yuzu/plugin.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -75,13 +77,35 @@ int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& l
     });
 }
 
-/// What the worker gives a tick: the stop request, and a wait that a stop request ends. A tick that
-/// has to wait (the baseline's governor naps between reads) waits through `nap`, so a join never
-/// sits out a nap.
+/// What the worker gives a tick: the stop request, and a wait that a stop request or a wake ends. A tick that
+/// has to wait (the baseline's governor naps between reads) waits through `nap`, so neither a join nor a
+/// settings change sits out a nap.
 struct TickEnv {
     std::function<bool()> stop_requested;
-    /// Waits up to the given time; answers true when a stop request arrived, false when the time ran out.
+    /// Waits up to the given time; answers true when a stop request or a wake arrived, false when the time ran out.
     std::function<bool(std::chrono::milliseconds)> nap;
+};
+
+/// The cancel flag every bounded call of one step takes (agent core makes it: a worker can outlive the plugin).
+using CancelFlag = std::shared_ptr<std::atomic<bool>>;
+
+/// The cancel flags of the plugin's steps, shared by the plugin and the worker's tick. Every step runs under a flag
+/// of its own, published BEFORE the step reads its settings, so a settings change committed after that read finds
+/// the flag and ends the step. No flag is ever cleared: a hash worker that outlives its caller keeps the flag of the
+/// step that started it, and reads nothing more once it is set.
+class StepFlags {
+public:
+    /// Publishes `fresh` as the flag of the step that is about to begin and answers it. It is born set once `latch` ran.
+    [[nodiscard]] CancelFlag begin(CancelFlag fresh);
+    /// A committed settings change: ends the step in flight. A later step reads the new settings.
+    void interrupt() noexcept;
+    /// Shutdown: ends the step in flight, and every step after it begins ended.
+    void latch() noexcept;
+
+private:
+    std::mutex mu_;
+    CancelFlag current_;
+    bool latched_{false};
 };
 
 /// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner

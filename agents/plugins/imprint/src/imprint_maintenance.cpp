@@ -30,6 +30,27 @@ TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
     return outcome;
 }
 
+CancelFlag StepFlags::begin(CancelFlag fresh) {
+    std::lock_guard lock(mu_);
+    if (latched_)
+        fresh->store(true);
+    current_ = fresh;
+    return fresh;
+}
+
+void StepFlags::interrupt() noexcept {
+    std::lock_guard lock(mu_);
+    if (current_)
+        current_->store(true);
+}
+
+void StepFlags::latch() noexcept {
+    std::lock_guard lock(mu_);
+    latched_ = true;
+    if (current_)
+        current_->store(true);
+}
+
 MaintenanceWorker::MaintenanceWorker(Tick tick, std::chrono::milliseconds interval)
     : tick_{std::move(tick)}, interval_{interval}, thread_{[this] { run(); }} {}
 
@@ -67,7 +88,7 @@ void MaintenanceWorker::run() {
         },
         [this](std::chrono::milliseconds time) {
             std::unique_lock nap_lock(mu_);
-            return cv_.wait_for(nap_lock, time, [this] { return stop_; });
+            return cv_.wait_for(nap_lock, time, [this] { return stop_ || wake_; });
         }};
     std::unique_lock lock(mu_);
     while (!stop_) {

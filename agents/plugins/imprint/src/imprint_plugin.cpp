@@ -11,7 +11,8 @@
  * baseline (imprint_baseline.hpp): it lists the device's local volumes, records every file's identity
  * and, in the background, its SHA-256. The operating system's side is imprint_fs.hpp; the one worker
  * thread is the only thread, and a step yields to device load through the governor, so there is no
- * pace setting. The cancel flag ends a hash in flight at its next read.
+ * pace setting. Each step runs under a cancel flag of its own: a committed configure and shutdown set it, and a hash
+ * in flight ends at its next read.
  *
  * Actions:
  *   "configure" -- reads or sets the local switch and the budget. Parameters (all optional):
@@ -115,20 +116,23 @@ std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store,
 /// What the worker keeps between ticks, in memory only. The boundary is built on the first tick that
 /// needs it, so a throw while building it is contained by the worker like any other tick failure.
 struct BaselineRun {
-    std::optional<imprint::Boundary> boundary;
+    std::optional<std::vector<std::string>> store_dirs;
     imprint::StepState step;
 };
 
 /// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
 /// batches to run, or a store error, ends the tick before the baseline starts.
-imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
-                                       const std::shared_ptr<std::atomic<bool>>& cancel,
+imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
                                        const imprint::TickEnv& env) {
+    // The step's flag is published before anything reads the settings: a configure that commits after that read
+    // finds it and ends the step. The agent core makes it: a hash worker can outlive this plugin.
+    const imprint::CancelFlag cancel = flags.begin(yuzu::agent::win::make_hash_cancel_flag());
+    const auto stop = [cancel, &env] { return cancel->load() || env.stop_requested(); };
     const int64_t now = epoch_seconds_now();
-    const auto outcome = imprint::run_tick(db, env.stop_requested, now);
-    if (outcome != imprint::TickOutcome::idle || env.stop_requested())
+    const auto outcome = imprint::run_tick(db, stop, now);
+    if (outcome != imprint::TickOutcome::idle || stop())
         return outcome;
-    if (!run.boundary) {
+    if (!run.store_dirs) {
         // The store's own directory is never indexed, in the spelling the store was opened through and in
         // the spelling it was configured under, so a store that cannot be named in the walk's spelling
         // leaves the baseline off rather than running without that rule.
@@ -144,11 +148,13 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
             if (std::ranges::find(store_dirs, *named) == store_dirs.end())
                 store_dirs.push_back(std::move(*named));
         }
-        run.boundary = imprint::make_boundary(
-            std::move(store_dirs), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
-            [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
+        run.store_dirs = std::move(store_dirs);
     }
-    return imprint::baseline_step(db, *run.boundary, run.step, env.stop_requested, now);
+    // The boundary is the step's own: every bounded call in it takes the step's flag.
+    const imprint::Boundary boundary = imprint::make_boundary(
+        *run.store_dirs, [env](std::chrono::milliseconds time) { (void)env.nap(time); },
+        [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
+    return imprint::baseline_step(db, boundary, run.step, stop, now);
 }
 
 } // namespace
@@ -200,8 +206,7 @@ public:
             std::lock_guard lock(mu_);
             worker = std::move(worker_);
             db = std::move(db_);
-            if (cancel_)
-                cancel_->store(true); // a hash in flight ends at its next read, before the stop request
+            steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
         }
         if (db)
             db->request_stop(); // the store's statements and lock waits end before the join
@@ -241,8 +246,8 @@ private:
         }
         auto opened = imprint::ImprintDb::open(dir / "imprint.db");
         std::lock_guard lock(mu_);
-        if (cancel_)
-            cancel_->store(true);
+        steps_->latch();
+        steps_ = std::make_shared<imprint::StepFlags>(); // the steps of this load are not the latched ones
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -255,10 +260,9 @@ private:
             return;
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
-        cancel_ = yuzu::agent::win::make_hash_cancel_flag(); // agent-core makes it: a hash worker can outlive this plugin
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, cancel = cancel_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
-                return run_baseline_tick(*db, *run, cancel, env);
+            [db = db_, steps = steps_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
+                return run_baseline_tick(*db, *run, *steps, env);
             },
             imprint::kTickInterval);
     }
@@ -266,8 +270,7 @@ private:
     /// Drops the worker (its destructor joins the thread) and the store.
     void release() {
         std::lock_guard lock(mu_);
-        if (cancel_)
-            cancel_->store(true);
+        steps_->latch();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -276,10 +279,12 @@ private:
 
     int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
         std::shared_ptr<imprint::ImprintDb> db;
+        std::shared_ptr<imprint::StepFlags> steps;
         std::string open_error;
         {
             std::lock_guard lock(mu_);
             db = db_;
+            steps = steps_;
             open_error = open_error_;
         }
         if (!db) {
@@ -341,6 +346,7 @@ private:
             return 1;
         }
         if (changed) {
+            steps->interrupt(); // after the commit: the step in flight read its settings before it, or reads them now
             std::lock_guard lock(mu_);
             if (worker_)
                 worker_->wake();
@@ -376,9 +382,9 @@ private:
                                  : std::string{"store|entries|unknown"});
     }
 
-    std::mutex mu_; // guards db_, worker_, cancel_ and open_error_ against shutdown racing an action
+    std::mutex mu_; // guards db_, worker_, steps_ and open_error_ against shutdown racing an action
     std::shared_ptr<imprint::ImprintDb> db_;
-    std::shared_ptr<std::atomic<bool>> cancel_; // set by shutdown: ends a hash in flight at its next read
+    std::shared_ptr<imprint::StepFlags> steps_{std::make_shared<imprint::StepFlags>()}; // the steps' cancel flags
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };
