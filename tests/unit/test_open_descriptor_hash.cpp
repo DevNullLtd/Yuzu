@@ -675,6 +675,50 @@ TEST_CASE("another account's process is permission_denied, never a digest",
 
 #if defined(__APPLE__)
 
+TEST_CASE("another account's process is permission_denied, never a digest (macOS)",
+          "[open_descriptors][bounded_os_call][agent]") {
+    if (::geteuid() == 0)
+        SKIP("run as root: no process of another account is refused");
+    DescriptorHashRequest request;
+    request.pid = 1; // launchd: not this account's
+    request.start_token = 1;
+    const auto hashed = yuzu::agent::hash_open_descriptor(request, 20s);
+    CHECK(hashed.outcome == DescriptorHashOutcome::permission_denied);
+    CHECK(hashed.hex.empty());
+}
+
+TEST_CASE("a descriptor on a fork of a file is refused as another stream", "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held;
+    const std::string fork_path = held.file.path.string() + "/..namedfork/rsrc";
+    yuzu::agent::ScopedFd fork{::open(fork_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)};
+    REQUIRE(fork.valid());
+    REQUIRE(::write(fork.get(), "forkbytes", 9) == 9);
+    const Listed listed = list_own_descriptor(static_cast<std::uint64_t>(fork.get()));
+    REQUIRE(listed.found);
+    const auto hashed =
+        yuzu::agent::hash_open_descriptor(request_for(static_cast<std::uint64_t>(fork.get()), listed), 20s);
+    CHECK(hashed.outcome == DescriptorHashOutcome::named_stream);
+    CHECK(hashed.hex.empty());
+}
+
+TEST_CASE("a file whose name is gone or names another file is never hashed", "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held;
+    const Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    REQUIRE(::unlink(held.file.path.c_str()) == 0);
+    const auto unlinked = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed), 20s);
+    CHECK(unlinked.outcome == DescriptorHashOutcome::path_unavailable);
+    CHECK(unlinked.hex.empty());
+
+    {
+        std::ofstream other(held.file.path, std::ios::binary); // another file now has the name
+        other << "another file";
+    }
+    const auto swapped = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed), 20s);
+    CHECK(swapped.outcome == DescriptorHashOutcome::changed);
+    CHECK(swapped.hex.empty());
+}
+
 TEST_CASE("a dataless guard that did not engage answers failed before anything is asked",
           "[open_descriptors][bounded_os_call][agent]") {
     HeldFile held;
