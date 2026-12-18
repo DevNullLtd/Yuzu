@@ -9,9 +9,23 @@
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock, files and /proc): the deadline on a
  * detached worker is the property under test (a few 200-300 ms waits); the real-descriptor cases
- * need one 5 KB temp file, a pipe, a directory and a memfd of this process and one listing of it,
- * which is what an OS leg exists to answer, and no process is spawned.
+ * need a few 5 KB temp files, a pipe, a socket, a directory and a memfd of this process and one
+ * listing of it, which is what an OS leg exists to answer, and no process is spawned: on Windows the
+ * holder is this process too, since the reopen takes the same path through a duplicate of any
+ * process's handle, and the listing is taken once for the whole binary.
  */
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "guard_win_handle.hpp" // agents/core/src
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -22,14 +36,18 @@
 #include "win_bounded_run.hpp" // new_slot (agents/core/src)
 #include "test_helpers.hpp"
 
+#include <sha256.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <span>
@@ -39,15 +57,13 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <yuzu/agent/scoped_fd.hpp>
 
-#include <sha256.hpp>
-
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
 #include <sys/mman.h>
-#include <sys/socket.h>
 #endif
 
 using namespace std::chrono_literals;
@@ -486,7 +502,34 @@ TEST_CASE("cache: a descriptor number that names another file misses",
     CHECK(a.file->reads > reads);
 }
 
-// ── one real descriptor of this process, through the OS leg ─────────────────
+// ── one real descriptor or handle of this process, through the OS leg ───────
+
+namespace {
+
+/// Bytes a file is made of: distinct per `salt`, so two files of one size hash differently.
+std::vector<unsigned char> patterned(std::size_t size, unsigned char salt = 0) {
+    std::vector<unsigned char> bytes(size);
+    for (std::size_t i = 0; i < size; ++i)
+        bytes[i] = static_cast<unsigned char>(i * 7 + 3 + salt);
+    return bytes;
+}
+
+std::string as_string(const std::vector<unsigned char>& bytes) {
+    return std::string{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::string read_back(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+std::string digest_of(const std::vector<unsigned char>& bytes) {
+    sh::Sha256 h;
+    h.update(bytes.data(), bytes.size());
+    return h.hex_digest();
+}
+
+} // namespace
 
 #if defined(__linux__) || defined(__APPLE__)
 
@@ -524,13 +567,6 @@ DescriptorHashRequest request_for(std::uint64_t descriptor, const Listed& listed
     return request;
 }
 
-std::vector<unsigned char> patterned(std::size_t size) {
-    std::vector<unsigned char> bytes(size);
-    for (std::size_t i = 0; i < size; ++i)
-        bytes[i] = static_cast<unsigned char>(i * 7 + 3);
-    return bytes;
-}
-
 /// A file of known bytes, opened read-only and owned here.
 struct HeldFile {
     yuzu::test::TempDbFile file{"yuzu_test_descriptor_hash_"};
@@ -544,11 +580,7 @@ struct HeldFile {
         fd.reset(::open(file.path.c_str(), O_RDONLY | O_CLOEXEC));
         REQUIRE(fd.valid());
     }
-    [[nodiscard]] std::string digest() const {
-        sh::Sha256 h;
-        h.update(bytes.data(), bytes.size());
-        return h.hex_digest();
-    }
+    [[nodiscard]] std::string digest() const { return digest_of(bytes); }
     [[nodiscard]] std::uint64_t number() const { return static_cast<std::uint64_t>(fd.get()); }
 };
 
@@ -580,6 +612,23 @@ TEST_CASE("a file this process holds is hashed through a new open and its positi
         CHECK(again.hex == hashed.hex);
     }
     CHECK(::lseek(held.fd.get(), 0, SEEK_CUR) == 1234); // the holder's file position was not moved
+    CHECK(read_back(held.file.path) == as_string(held.bytes)); // and nothing was written to the file
+}
+
+TEST_CASE("a file over the request's limit is too_large and none of it is read",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held;
+    const Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    auto request = request_for(held.number(), listed);
+    request.max_bytes = held.bytes.size() - 1;
+    const auto hashed = yuzu::agent::hash_open_descriptor(request, 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    const bool trusted = sh::posix_fs_trusted(held.fd.get());
+    INFO("the file's filesystem is " << (trusted ? "trusted: the limit is asserted" : "not trusted: the refusal is asserted"));
+    CHECK(hashed.outcome == (trusted ? DescriptorHashOutcome::too_large : DescriptorHashOutcome::unverifiable_filesystem));
+    CHECK(hashed.bytes == 0);
+    CHECK(hashed.hex.empty());
 }
 
 TEST_CASE("a pipe and a directory are refused and never read", "[open_descriptors][bounded_os_call][agent]") {
@@ -601,6 +650,25 @@ TEST_CASE("a pipe and a directory are refused and never read", "[open_descriptor
     CHECK(pipe_answer.outcome == DescriptorHashOutcome::not_regular);
     CHECK(pipe_answer.hex.empty());
     CHECK(asked(directory.get()).outcome == DescriptorHashOutcome::not_regular);
+}
+
+TEST_CASE("a socket is refused and never read", "[open_descriptors][bounded_os_call][agent]") {
+    int ends[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+    yuzu::agent::ScopedFd first{ends[0]};
+    yuzu::agent::ScopedFd second{ends[1]};
+    REQUIRE(::fcntl(first.get(), F_SETFD, FD_CLOEXEC) == 0);
+    REQUIRE(::fcntl(second.get(), F_SETFD, FD_CLOEXEC) == 0);
+    REQUIRE(::write(second.get(), "x", 1) == 1); // a byte waits for the reader: it must still be there
+    const Listed listed = list_own_descriptor(static_cast<std::uint64_t>(first.get()));
+    REQUIRE(listed.found);
+    const auto answer =
+        yuzu::agent::hash_open_descriptor(request_for(static_cast<std::uint64_t>(first.get()), listed), 20s);
+    CHECK(answer.outcome == DescriptorHashOutcome::not_regular);
+    CHECK(answer.hex.empty());
+    char waiting = 0;
+    CHECK(::recv(first.get(), &waiting, 1, MSG_DONTWAIT) == 1);
+    CHECK(waiting == 'x');
 }
 
 #if defined(__linux__)
