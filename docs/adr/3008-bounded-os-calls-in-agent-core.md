@@ -158,9 +158,6 @@ call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
-  `bounded_single_flight.hpp`.
-  `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
