@@ -11,12 +11,54 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
+
+This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by
+default**. Do not enable it in production: this build has no way to approve a change, so with the flag on
+every action that changes a device is refused (`second_person_required`), except three internal actions the
+server sends itself (`__guard__.push_rules`, `asset_tags.sync`, `__sync__.settings`). See
+[four-eyes.md](four-eyes.md).
+
+Even with the flag off, three things change for every server:
+
+* **Two schema migrations on the approval store.** v5 adds the table `approval_manager.four_eyes_state`
+  (one row, absent until four-eyes is first turned on, and an absent row reads as off). v6 adds a trigger on
+  it that refuses a direct SQL `UPDATE` or `DELETE` that turns four-eyes off unless the transaction set
+  `yuzu.four_eyes_transition`, and refuses any `TRUNCATE` whatever the setting. Both are additive.
+* **An unreadable four-eyes row refuses the start.** At boot the server reads that row. If it cannot be
+  read (a missing permission on the `approval_manager` schema, a database that answers too slowly), the
+  server exits non-zero and the log line names the database error.
+* **180 seconds of failed reads refuse device changes.** The server re-reads the row every 60 seconds (every
+  10 seconds after a failed read). If its own flag is off and it has not read the row for more than 180
+  seconds, it refuses every action that changes a device with `four_eyes_state_unknown` (a retryable
+  `500`) until a read succeeds, even though four-eyes was never turned on. Read-only actions are not
+  affected. The `YuzuFourEyesStateUnknown` alert fires.
+
+A server started **without** the flag against a database whose row says four-eyes is on **refuses to
+start** unless `--four-eyes-acknowledge-disable` is given. Rolling back to a build from before this change
+is not supported while four-eyes is on: that build ignores the row and enforces nothing. A build that includes
+that warning (#3894 and later) logs the "database ahead" warning from its migration runner; an earlier build
+says nothing (see [When a server build finds its database ahead of
+it](#when-a-server-build-finds-its-database-ahead-of-it-every-postgres-store)). The recovery steps are in
+[four-eyes.md](four-eyes.md#recovery).
+
+With the flag on, a workflow step that is refused ends its run at that step whatever its `onFailure` says.
+The dashboard route `POST /api/workflows/{id}/execute` then answers the refusal: `403` or `500` with
+`error.reason` when nothing had been sent, and `202` with `status: "aborted"` when an earlier step had been
+sent (read the body `status`, not only the HTTP code). The REST v1 route and MCP `execute_workflow` report
+the same stop as `aborted` with the refusal token as `reason` once something was sent; a refusal at the first step is their ordinary
+nothing-reached answer, with the token as `reason`. The policy-fragment and product-pack
+authoring routes carry the refusal's token (for example `second_person_required`) in `error.reason`.
+
 ## Behaviour change: new `outbound_connection_store` schema
 
 The server creates the `outbound_connection_store` schema at its first start and refuses to start if
 the schema or its secret codec cannot be opened. There is nothing to configure. `pg_dump` covers the
 new tables; as for every secret column, restore a dump together with the matching KEK files. Nothing
-sends a request yet and there is no management API yet. See
+sends a request yet and there is no management API yet. A KEK rotate or re-wrap is now answered
+`409` while a connection credential is being written (a credential write gives up after 2 seconds
+of waiting for another write, so it cannot hold that up), and a connection credential write is
+refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
@@ -39,6 +81,24 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 **What to do.** Give a fleet-wide role with `InstructionDefinition:Read` to anyone who should keep seeing this deployment's definition parameters on the tab. Definition read cannot be granted on its own: the roles that can be assigned fleet-wide are the built-in ones, and even `Viewer` also grants fleet-wide reads of other data (responses, inventory, audit log). For an operator limited to a management group, weigh that first; the tab still works without the grant. A service-scoped token is never shown these parameters, with or without the grant. Running an action is checked as before.
 
 **Also on the tab.** Run now stops, with a message and before the confirm prompt, when a required field is blank. It used to leave the parameter out and send the command. A required dropdown with no default now starts blank; it used to send its first choice. An integer field now takes a whole number only: Run stops on `1e1` or `1.5`, which used to be sent as typed. The tab cannot send a deliberately empty value for a required field (for example the `value` of `agent.storage.set`): use `POST /api/command` for that. `windows.registry.get_value` (definition 1.2.0) no longer marks `name` required, so a blank `name` reads the key's default value. `name` stays required on `set_value`, `delete_value`, `set_user_value` and `delete_user_value`: to write or delete a default value, use `POST /api/command` and leave `name` out of `params`.
+
+## ⚠️ Breaking: tag queries and the tag compliance read admit a caller whose `Tag:Read` comes from a management group, a degraded permission lookup is now `503`, and a management-group store that is not open fails them
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
+**In short.** Affected: any client of the four fleet-wide tag reads (`POST /api/tags/query`, `POST /api/v1/tags/query`, `GET /api/v1/tag-compliance` and the MCP tool `search_agents_by_tag`), any role that holds `Tag:Read` only through a management group, and any script that read a `403` or an empty list from these reads as "not allowed" or "nothing found". To do: treat `503` from these four reads as "unknown, retry" (a degraded permission lookup used to be `403`, and a management-group store that is not open is new); read `structuredContent` of the MCP tool, not its text, because a confined caller's text is now an object; read the OpenAPI document again if you generate a client (there is one new `operationId`, `postTagsQuery`); keep sending the MCP tool only a `key` of at most 64 bytes and a `value` of at most 448 bytes with no control bytes, which it now enforces.
+
+**What changed.** Four reads answer "which agents carry this tag" or "which agents lack a required tag" for the whole fleet: `POST /api/tags/query`, the new `POST /api/v1/tags/query`, `GET /api/v1/tag-compliance` and the MCP tool `search_agents_by_tag`. They were gated by a global `Tag:Read` check, which refused an operator whose `Tag:Read` is held only through a management group. They now use the same fleet-read check as the device and inventory reads, so such an operator is admitted and sees only the agents inside the management-group subtree of its assignment. A caller with a global `Tag:Read`, and every caller while RBAC enforcement is off, sees the same list as before. `GET /api/v1/tag-compliance` also reports how many agents with a gap the scope withheld (`devices_omitted`; its output does not depend on a caller-chosen predicate). The two tag queries report no count, because the match predicate is the caller's own and a count would let a confined caller probe tags on agents outside its scope; the v1 query and the MCP tool report only `scope_basis: "authority_scoped"` on a confined result, and the legacy route's response shape is frozen.
+
+**What did not change.** A service-scoped API token is still refused (`403`) on all four (owner ruling, 2026-12-15). The single-agent reads `GET /api/tags`, `GET /api/v1/tags` and the MCP tool `get_tags` still need a global `Tag:Read`, and so does the **Compliance by tag** dashboard panel, so a group-scoped operator the REST read admits is still refused by the panel.
+
+**New `503` answers.** While the management-group store is not open, all four reads answer `503` for every caller except an engine principal or a JIT-elevated session; before, they answered from the tag store alone. A degraded permission lookup is `503` with `retry_after_ms`, no longer `403`. A tag store that cannot be read is `503` with `retry_after_ms: 5000` on the v1 routes and the MCP tool (the legacy route's body is its existing `tag store unavailable` message), never an empty list. A script that treated an empty list or a `403` from these reads as "nothing found" or "not allowed" should treat `503` as "unknown, retry".
+
+**Audit.** On the REST reads the refusal is now recorded by the fleet-read check, so a SIEM rule keyed on the old action must change. A service-scoped token refused on `POST /api/tags/query` or `POST /api/v1/tags/query` now writes `tag.query.access_denied`, and on `GET /api/v1/tag-compliance` `tag.compliance.access_denied` (both target type `Tag`, result `denied`; see [the audit log](audit-log.md)); before, the global permission check recorded it as `auth.permission_required`. A caller with no grant at all now writes `auth.fleet_read_required` where it wrote `auth.permission_required`. A rule that selects the old denial must select `auth.permission_required`, `auth.fleet_read_required`, `tag.query.access_denied` and `tag.compliance.access_denied` together. A group-only caller who used to cause an `auth.permission_required` row now reads and causes none, and a served read writes no row on the REST routes.
+
+**New operation.** `POST /api/v1/tags/query` is `postTagsQuery`, typed, and no existing `operationId` changed, so a generated client only gains one method. It returns the complete list of matching agents the caller may see (field `agents`; the MCP tool names the list `agent_ids`), with no paging, no cap and no truncation flag, in no defined order. A confined caller's empty list does not show that the tag is absent fleet-wide. See [the REST API reference](rest-api.md#post-apiv1tagsquery).
+
+**Also.** The MCP tool `search_agents_by_tag` now enforces the bounds its input schema advertised: a `key` over 64 bytes or with a byte below `0x20`, or a `value` over 448 bytes or holding a NUL byte, is refused with `-32602` (before, the schema said `maxLength` but the handler accepted any size), and so is a missing, empty or non-string `key` or a present non-string `value` (`null` included), which used to be read as an empty string and, for `value`, meant every agent holding the key. A confined result is the object `{agent_ids, scope_basis}` in the text content where an unconfined one stays the bare array.
 
 ## Behaviour change: an agent that stays behind the Guardian policy is re-pushed less often (#5612)
 
@@ -3505,7 +3565,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 318 of its 320 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 82 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 82 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 48 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 319 of its 321 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 48 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 
