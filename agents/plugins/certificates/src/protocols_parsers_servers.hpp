@@ -15,7 +15,8 @@
 // withholds the whole value as `-`.
 
 #include "protocols_model.hpp"
-#include "protocols_parsers_tls.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
+#include "protocols_parsers_tls.hpp"
+#include "protocols_registry.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
 
 #include <yuzu/agent/win_registry_read.hpp>
 

@@ -16,6 +16,7 @@
 #include "protocols_model.hpp"
 #include "protocols_parsers_servers.hpp"
 #include "protocols_parsers_tls.hpp"
+#include "protocols_registry.hpp"
 
 #include <ini_parse.hpp>
 #include <sshd_config_lex.hpp>
