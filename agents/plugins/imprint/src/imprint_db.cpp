@@ -1733,8 +1733,12 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
         if (sync.role == VolumeRole::detached && !*before)
             return VolumeSynced{false, 0};
         int64_t id = *before ? (*before)->volume_id : 0;
-        if (sync.role != VolumeRole::detached) {
-            const auto added = upsert_volume_locked(sync.volume_key, sync.mount_path, sync.fs_type, false, now);
+        // The volume's row is written only when its mount or filesystem differs from the held record, and what the
+        // tag work set on it (`tag_capable`) is carried over, never reset by a sync.
+        if (sync.role != VolumeRole::detached &&
+            !(*before && (*before)->mount_path == sync.mount_path && (*before)->fs_type == sync.fs_type)) {
+            const auto added = upsert_volume_locked(sync.volume_key, sync.mount_path, sync.fs_type,
+                                                    *before && (*before)->tag_capable, now);
             if (!added)
                 return std::unexpected(std::move(added.error()));
             id = *added;

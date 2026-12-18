@@ -2605,6 +2605,38 @@ TEST_CASE("imprint db: a volume sync adds, restores, marks and detaches volumes 
     CHECK(s.db->volumes()->size() == 3);
 }
 
+TEST_CASE("imprint db: a volume sync writes the volume's row only when it differs, and keeps tag_capable",
+          "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_volume_row_"};
+    const auto fence = fence_now(*s.db);
+    VolumeSync unit;
+    unit.volume_key = "vol-a";
+    unit.mount_path = "/vol/a";
+    unit.fs_type = "ext4";
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "CREATE TABLE yuzu_test_writes(n); CREATE TRIGGER yuzu_test_volumes_written AFTER UPDATE ON "
+                            "volumes BEGIN INSERT INTO yuzu_test_writes VALUES (1); END");
+    }
+    // the same mount and filesystem: the idle step makes no write to the row
+    CHECK(s.db->apply_volume_sync(fence, unit, 5)->volume_id == s.volume);
+    CHECK(count_of(s, "SELECT count(*) FROM yuzu_test_writes") == "0");
+    // another mount point is written once
+    unit.mount_path = "/vol/b";
+    CHECK(s.db->apply_volume_sync(fence, unit, 6)->volume_id == s.volume);
+    CHECK(count_of(s, "SELECT mount_path FROM volumes WHERE volume_id = " + std::to_string(s.volume)) == "/vol/b");
+    CHECK(count_of(s, "SELECT count(*) FROM yuzu_test_writes") == "1");
+    // a set tag_capable survives a sync that changes the row
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE volumes SET tag_capable = 1");
+    }
+    unit.fs_type = "xfs";
+    CHECK(s.db->apply_volume_sync(fence, unit, 7)->volume_id == s.volume);
+    CHECK(s.db->volume(s.volume)->fs_type == "xfs");
+    CHECK(s.db->volume(s.volume)->tag_capable);
+}
+
 TEST_CASE("imprint db: the root directory of a volume is found once it holds an entry", "[imprint][db][volumes]") {
     Store s{"yuzu_test_imprint_root_dir_"};
     const auto fence = fence_now(*s.db);
