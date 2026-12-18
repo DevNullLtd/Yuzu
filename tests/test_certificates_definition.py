@@ -694,7 +694,7 @@ class CertificatesScanDefinition(unittest.TestCase):
         window = _product(PLUGIN_SRC / "certificates_discover.hpp", "kFileWindowBytes")
         self.assertIn(f"{window // (1024 * 1024)} mib", text)
         self.assertIn(f"{_product(PLUGIN_SRC / 'certificates_discover.hpp', 'kSniffBytes') // 1024} kib", text)
-        self.assertIn(f"{_int_constant(PLUGIN_SRC / 'certificates_discover.hpp', 'kMaxCertsPerContainer')} certificates", text)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource'):,} certificates", text)
         self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')})", text)
         # each tier 1 spelling inside the sentence that lists them, never anywhere in the text: a bare token such as
         # `ks` or `der` matches elsewhere in the description and would pass whatever the list said
@@ -725,11 +725,11 @@ class CertificatesScanDefinition(unittest.TestCase):
         disc = PLUGIN_SRC / "certificates_discover.hpp"
         self.assertIn(f"{_product(disc, 'kFileWindowBytes') // (1024 * 1024)} MiB", scan)
         self.assertIn(f"{_product(disc, 'kSniffBytes') // 1024} KiB", scan)
-        self.assertIn(f"{_product(disc, 'kMaxCertsPerContainer')} certificates", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource'):,} certificates", scan)
         self.assertIn(f"at most {_int_constant(SCAN, 'kMaxScanUsers')} users", scan)
-        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxIterations'):,} iterations", scan)
-        self.assertIn(f"{_product(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
-        self.assertIn(f"{_int_constant(SCAN.parent / 'certificates_keystore_pkcs.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kKdfMaxIterations'):,} iterations", scan)
+        self.assertIn(f"{_product(SHARED / 'cert_budget.hpp', 'kKdfMaxTotalIterations'):,} iteration units", scan)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kKdfMaxEncryptedSafes')} encrypted safes", scan)
         for ext in _constant_list(SCAN, "kTier1Extensions") + _constant_list(SCAN, "kTier2Extensions"):
             self.assertIn(f"`{ext}`", scan, ext)
         for name in _constant_list(SCAN, "kTier1Names"):
@@ -823,6 +823,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
             "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
+            "call_in_progress or device_busy",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
@@ -836,6 +837,8 @@ class CertificatesWalkDefinition(unittest.TestCase):
         reasons = set(_coverage_reasons()) | set(_constant_list(DISCOVER, "kCoverageStates"))
         for token in sorted(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))):
             if token in ("occ_id", "opened_with", "source_kinds"):  # a column, a property and a parameter, not reasons
+                continue
+            if token == "device_busy":  # the trailer's admission reason (certificates_governor.hpp), no coverage reason
                 continue
             if token in _constant_list(SCAN, "kTier1Names"):  # a file name the scan rule reads, not a reason
                 continue
@@ -865,7 +868,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
         window = _product(DISCOVER, "kFileWindowBytes")
         self.assertIn(f"{window // (1024 * 1024)} mib", text)
         self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} kib", text)
-        self.assertIn(f"{_int_constant(DISCOVER, 'kMaxCertsPerContainer')} certificates", text)
+        self.assertIn(f"{_int_constant(SHARED / 'cert_budget.hpp', 'kMaxCertsPerSource'):,} certificates", text)
         listing = re.search(r"\(the extensions (.*?) and the names (.*?)\)", text)
         self.assertTrue(listing, "the sentence that lists the tier 1 extensions and names is gone")
         for ext in _constant_list(SCAN, "kTier1Extensions"):

@@ -1,5 +1,5 @@
 /**
- * test_certificates_x509.cpp -- fixture vectors for cert_x509.hpp
+ * test_cert_x509.cpp -- fixture vectors for cert_x509.hpp
  * (WP-B), the pure libcrypto PEM/DER parse header that replaces the Linux
  * `openssl x509` subprocess and backs the macOS SecItem DER decode path.
  *
@@ -52,8 +52,8 @@
 #include <string>
 #include <vector>
 
-using yuzu::certificates_x509::parse_der_cert;
-using yuzu::certificates_x509::parse_pem_certs;
+using yuzu::cert_x509::parse_der_cert;
+using yuzu::cert_x509::parse_pem_certs;
 
 namespace {
 
@@ -419,7 +419,7 @@ std::vector<unsigned char> pem_to_der(const std::string& pem) {
 
 // ── parse_pem_certs: single certificate ──────────────────────────────────────
 
-TEST_CASE("parse_pem_certs: real System.keychain capture, single cert", "[certificates_x509]") {
+TEST_CASE("parse_pem_certs: real System.keychain capture, single cert", "[cert_x509]") {
     auto certs = parse_pem_certs(kRealSystemDefaultCertPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].subject == "CN=com.apple.systemdefault, O=System Identity");
@@ -429,7 +429,7 @@ TEST_CASE("parse_pem_certs: real System.keychain capture, single cert", "[certif
 }
 
 TEST_CASE("parse_pem_certs: real capture thumbprint pins uppercase colon-free SHA-1",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kRealSystemDefaultCertPem);
     REQUIRE(certs.size() == 1);
     // openssl's own `-fingerprint -sha1` for this cert:
@@ -438,7 +438,7 @@ TEST_CASE("parse_pem_certs: real capture thumbprint pins uppercase colon-free SH
     CHECK(certs[0].thumbprint == "E363C8FA8D5CC5087456542669F6C633267587F2");
 }
 
-TEST_CASE("parse_pem_certs: real capture dates/key-usage", "[certificates_x509]") {
+TEST_CASE("parse_pem_certs: real capture dates/key-usage", "[cert_x509]") {
     auto certs = parse_pem_certs(kRealSystemDefaultCertPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].not_before == "2022-10-08");
@@ -449,7 +449,7 @@ TEST_CASE("parse_pem_certs: real capture dates/key-usage", "[certificates_x509]"
 // ── parse_pem_certs: subject/issuer rendering (XN_FLAG_SEP_CPLUS_SPC) ───────
 
 TEST_CASE("parse_pem_certs: subject with comma and unescaped '+' matches CLI default nameopt",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kCommaPlusSubjectPem);
     REQUIRE(certs.size() == 1);
     // Architect-pinned target: the comma inside "Yuzu, Inc." is not escaped
@@ -461,13 +461,13 @@ TEST_CASE("parse_pem_certs: subject with comma and unescaped '+' matches CLI def
 }
 
 TEST_CASE("parse_pem_certs: multi-valued RDN renders with ' + ' separator",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kMultiValuedRdnPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].subject == "C=US, CN=multi + O=RdnCo");
 }
 
-TEST_CASE("parse_pem_certs: UTF-8 subject", "[certificates_x509]") {
+TEST_CASE("parse_pem_certs: UTF-8 subject", "[cert_x509]") {
     auto certs = parse_pem_certs(kUtf8SubjectPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].subject == "C=JP, O=\xE3\x83\xA6\xE3\x82\xBA\xE6\xA0\xAA\xE5\xBC\x8F\xE4\xBC"
@@ -477,14 +477,14 @@ TEST_CASE("parse_pem_certs: UTF-8 subject", "[certificates_x509]") {
 // ── parse_pem_certs: serial rendering (i2a_ASN1_INTEGER) ────────────────────
 
 TEST_CASE("parse_pem_certs: serial with a DER-boundary padding byte matches CLI",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kLeadingZeroSerialPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].serial == "80ABCDEF");
 }
 
 TEST_CASE("parse_pem_certs: serial value zero pins i2a_ASN1_INTEGER over BN_bn2hex",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kSerialZeroPem);
     REQUIRE(certs.size() == 1);
     // i2a_ASN1_INTEGER prints the single content byte 0x00 as "00" -- the
@@ -496,14 +496,14 @@ TEST_CASE("parse_pem_certs: serial value zero pins i2a_ASN1_INTEGER over BN_bn2h
 
 // ── parse_pem_certs: key_usage (X509V3_EXT_print + old line-selection) ─────
 
-TEST_CASE("parse_pem_certs: absent keyUsage extension yields (none)", "[certificates_x509]") {
+TEST_CASE("parse_pem_certs: absent keyUsage extension yields (none)", "[cert_x509]") {
     auto certs = parse_pem_certs(kNoKeyUsageExtPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].key_usage == "(none)");
 }
 
 TEST_CASE("parse_pem_certs: critical multi-bit keyUsage matches architect-pinned target",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kCriticalMultiBitKeyUsagePem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].key_usage == "Digital Signature, Key Encipherment, CRL Sign");
@@ -511,7 +511,7 @@ TEST_CASE("parse_pem_certs: critical multi-bit keyUsage matches architect-pinned
 
 // ── parse_pem_certs: algorithm-agnostic (ECDSA) ──────────────────────────────
 
-TEST_CASE("parse_pem_certs: ECDSA (P-256) cert parses identically to RSA", "[certificates_x509]") {
+TEST_CASE("parse_pem_certs: ECDSA (P-256) cert parses identically to RSA", "[cert_x509]") {
     auto certs = parse_pem_certs(kEcdsaCertPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].subject == "CN=ecdsa-cert, O=Yuzu");
@@ -523,7 +523,7 @@ TEST_CASE("parse_pem_certs: ECDSA (P-256) cert parses identically to RSA", "[cer
 // ── parse_pem_certs: expiry is just date text, no special-casing ────────────
 
 TEST_CASE("parse_pem_certs: expired cert still parses -- expiry is a caller concern",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kExpiredCertPem);
     REQUIRE(certs.size() == 1);
     CHECK(certs[0].not_before == "2020-01-01");
@@ -533,7 +533,7 @@ TEST_CASE("parse_pem_certs: expired cert still parses -- expiry is a caller conc
 // ── parse_pem_certs: cardinality parity (WP-B part 4) ───────────────────────
 
 TEST_CASE("parse_pem_certs: a 3-cert bundle returns all 3, in file order",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs(kBundleThreeCertsPem);
     REQUIRE(certs.size() == 3);
     CHECK(certs[0].subject == "CN=bundle-A");
@@ -546,7 +546,7 @@ TEST_CASE("parse_pem_certs: a 3-cert bundle returns all 3, in file order",
 
 TEST_CASE("parse_pem_certs cardinality parity: a caller consuming only .front() "
           "never selects the bundle's 2nd certificate",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     // This is the parity contract certificates_plugin.cpp's
     // first_cert_of_file() depends on: `openssl x509 -in <file>` (the
     // subprocess this header replaces) reads ONLY the first PEM block in a
@@ -572,7 +572,7 @@ TEST_CASE("parse_pem_certs cardinality parity: a caller consuming only .front() 
 // ── parse_pem_certs: garbage / malformed input never throws ─────────────────
 
 TEST_CASE("parse_pem_certs: garbage input yields an empty vector, not a throw",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto certs = parse_pem_certs("this is not a certificate at all, just plain text");
     CHECK(certs.empty());
 
@@ -581,7 +581,7 @@ TEST_CASE("parse_pem_certs: garbage input yields an empty vector, not a throw",
 }
 
 TEST_CASE("parse_pem_certs: PEM header with truncated base64 body yields an empty vector",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     // Real header/footer markers, but the base64 body is cut off mid-block --
     // PEM_read_bio_X509 must fail cleanly on its first (only) call rather
     // than crash or hang.
@@ -597,7 +597,7 @@ TEST_CASE("parse_pem_certs: PEM header with truncated base64 body yields an empt
 // ── parse_der_cert: the macOS SecItem DER decode path ────────────────────────
 
 TEST_CASE("parse_der_cert: valid DER decodes to the same fields as the PEM parse",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto der = pem_to_der(kEcdsaCertPem);
     REQUIRE_FALSE(der.empty());
     auto cert = parse_der_cert(std::span<const unsigned char>(der.data(), der.size()));
@@ -616,7 +616,7 @@ TEST_CASE("parse_der_cert: valid DER decodes to the same fields as the PEM parse
 // shape the production SecItem caller always supplies, so a too-strict check
 // would break the live path), and every non-exact variant must be rejected.
 TEST_CASE("parse_der_cert: rejects trailing bytes after a valid certificate",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     auto der = pem_to_der(kEcdsaCertPem);
     REQUIRE_FALSE(der.empty());
 
@@ -654,7 +654,7 @@ TEST_CASE("parse_der_cert: rejects trailing bytes after a valid certificate",
 }
 
 TEST_CASE("parse_der_cert: empty/garbage input yields std::nullopt, not a throw",
-          "[certificates_x509]") {
+          "[cert_x509]") {
     std::vector<unsigned char> empty;
     CHECK_FALSE(parse_der_cert(std::span<const unsigned char>(empty.data(), empty.size()))
                     .has_value());

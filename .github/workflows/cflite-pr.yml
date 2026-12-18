@@ -63,6 +63,7 @@ on:
       - 'agents/shared/cert_efi_siglist*'
       - 'agents/plugins/certificates/src/certificates_keystore_*'
       - 'agents/shared/cert_jwk*'
+      - 'agents/shared/cert_budget*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/mount_table_read*'
       - 'agents/shared/posix_secure_read*'

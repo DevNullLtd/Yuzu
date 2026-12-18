@@ -17,11 +17,16 @@
  * `unknown_type` (a key type or a signature algorithm this build does not read), `refused`, `oversized` or
  * `other_lines`, and the caller makes its source partial.
  *
+ * THE BUDGET. `parse_ssh_text` spends the caller's Budget (cert_budget.hpp): one step per line, one admitted object per
+ * key, so the cap on keys is the budget's (kMaxCertsPerSource). A refusal ends the read with `capped` set and the keys
+ * read so far kept.
+ *
  * A certificate's critical option and extension VALUES (force-command, source-address) exist only inside the
  * certificate's own bytes; the typed fields carry their NAMES. Nothing here verifies a signature.
  */
 #pragma once
 
+#include <cert_budget.hpp>
 #include <cert_object.hpp>
 #include <cert_ssh_blob.hpp>
 
@@ -121,7 +126,7 @@ struct SshTextParse {
     std::size_t unknown_type{0};
     std::size_t oversized{0};
     std::size_t other_lines{0};
-    bool capped{false}; ///< a further object did not fit max_objects; nothing past it was read
+    bool capped{false}; ///< the budget refused (the cap on objects, or a stop): the lines read so far are kept, nothing past them was read
 };
 
 namespace detail {
@@ -216,13 +221,18 @@ struct SshLine {
 
 } // namespace detail
 
-/// Reads the keys a text holds under one grammar. `max_objects` bounds what is returned: a further key sets
-/// `capped` and the read stops.
-[[nodiscard]] inline SshTextParse parse_ssh_text(std::string_view text, SshGrammar grammar, std::size_t max_objects) {
+/// Reads the keys a text holds under one grammar. Each line is one step of `budget` and each key one admitted object,
+/// so the cap is the budget's: a refusal sets `capped` and the read stops, keeping the lines read so far. There is no
+/// secret check in a text of public keys, so a stop is a partial answer, never an empty one.
+[[nodiscard]] inline SshTextParse parse_ssh_text(std::string_view text, SshGrammar grammar, Budget& budget) {
     namespace sb = yuzu::shared::ssh_blob;
     SshTextParse out;
     std::size_t at = 0;
     while (at < text.size()) {
+        if (!budget.step()) {
+            out.capped = true;
+            return out;
+        }
         const std::size_t line_at = at;
         const auto nl = text.find('\n', at);
         std::string_view line = nl == std::string_view::npos ? text.substr(at) : text.substr(at, nl - at);
@@ -261,7 +271,7 @@ struct SshLine {
                 ++out.refused;
             continue;
         }
-        if (out.objects.size() >= max_objects) {
+        if (!budget.admit_object(got.key->blob.size())) {
             out.capped = true;
             return out;
         }
