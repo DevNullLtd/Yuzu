@@ -341,6 +341,19 @@ TEST_CASE("a handle that is not a plain disk file is refused before any data-rig
     }
 }
 
+TEST_CASE("a worker whose thread cannot show cloud files as they are reads nothing",
+          "[win_file_hash][bounded_os_call][agent]") {
+    using yuzu::agent::win::hash_file_handle_unexposed_for_test;
+    auto calls = std::make_shared<Calls>();
+    const auto r = hash_file_handle_unexposed_for_test(fresh_slot(), counted_ops(calls, regular_file(10)), 100,
+                                                       kNeverHit, nullptr, kUnpaced);
+    check_ended(r, HandleHashOutcome::unsupported);
+    CHECK(calls->held == 0);
+    CHECK(calls->reopen == 0);
+    CHECK(calls->data == 0);
+    CHECK(calls->read == 0);
+}
+
 TEST_CASE("a file larger than the cap is oversize before any open or read",
           "[win_file_hash][bounded_os_call][agent]") {
     auto calls = std::make_shared<Calls>();

@@ -122,7 +122,7 @@ enum class HandleHashOutcome {
     access_denied,     ///< refused for the account's rights (ERROR_ACCESS_DENIED), at an open, a query or a read
     read_failed,       ///< a read failed for any other cause; `os_error` is its code
     reopen_failed,     ///< the one data-right open failed for another cause; `os_error` is its code
-    unsupported,       ///< this build has no handle to hash
+    unsupported,       ///< this build has no handle to hash, or the worker thread could not be given the exposed cloud-files view (nothing was read)
     unknown,           ///< a failure no other value names (an invalid handle, a failed attribute query); `os_error` is its code
 };
 
@@ -206,6 +206,15 @@ YUZU_EXPORT HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, s
                                                       std::chrono::milliseconds deadline,
                                                       std::shared_ptr<const std::atomic<bool>> cancel,
                                                       const yuzu::shared::file_search::GovernorLimits& pace);
+
+/// Test seam: the same call as hash_file_handle_for_test, on a worker whose thread cannot be given the exposed
+/// cloud-files view: the answer is `unsupported` and not one op ran.
+YUZU_EXPORT HandleHashResult hash_file_handle_unexposed_for_test(SingleFlightSlot& slot,
+                                                                std::unique_ptr<HandleHashOps> ops,
+                                                                std::uint64_t max_bytes,
+                                                                std::chrono::milliseconds deadline,
+                                                                std::shared_ptr<const std::atomic<bool>> cancel,
+                                                                const yuzu::shared::file_search::GovernorLimits& pace);
 
 /// Test seam for the setup: the same call as hash_file_handle_for_test, but the ops come from `setup`, run on
 /// the calling thread. A setup that throws, or returns no ops, is `Rejected` and no worker runs.
