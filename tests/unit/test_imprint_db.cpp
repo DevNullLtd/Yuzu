@@ -1258,7 +1258,7 @@ TEST_CASE("imprint db: a slice judges each file by its evidence and rearms only 
     CHECK(state_of("gone") == "pending/1");
     // The file that held "gone" lost its only name and its row went with it.
     CHECK(count_of(s, "SELECT count(*) FROM files") == "4");
-    // A file renamed over a name: id 1 now answers to "edited", and the row that held that name is dropped.
+    // A file renamed over a name: id 1 takes the name "edited", and the row that held that name is dropped.
     slice({enumerated("d", "edited", 1, 10)});
     CHECK(count_of(s, "SELECT count(*) FROM paths WHERE name = 'edited'") == "1");
     CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_id = x'02000000000000000000000000000000'") == "0");

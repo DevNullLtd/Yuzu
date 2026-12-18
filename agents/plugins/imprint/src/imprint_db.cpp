@@ -1384,7 +1384,7 @@ std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f
         now.continuity = seen->continuity;
         if (judge_unchanged(before, now).result == Unchanged::same)
             return row;
-        // Another size, time or object: the stored digest describes bytes the file no longer holds,
+        // Another size, time or object: the stored digest describes bytes the file does not hold,
         // and a row once read as a placeholder has no continuity, so a local sighting lands here too.
         if (auto r = stmts.write("UPDATE files SET size = ?2, mtime_ns = ?3, continuity = ?4, changed_at = ?5, "
                                  "hash_state = 'pending', sha256 = NULL, hashed_at = 0, hash_reason = '' "
