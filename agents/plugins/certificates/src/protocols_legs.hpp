@@ -128,7 +128,7 @@ enum class ListStatus {
 /// directory. `why` is the coverage reason a matching one ends the source with.
 struct SkippedEntry {
     std::string name;
-    std::string_view why;
+    Reason why;
 };
 struct ListResult {
     ListStatus status = ListStatus::unreadable;
@@ -165,7 +165,7 @@ struct Boundaries {
 
 struct SourceEnd {
     CoverageState state = CoverageState::complete;
-    std::string_view reason;
+    Reason reason;
     bool interrupted = false;
     std::size_t rows = 0; ///< rows the sink ACCEPTED (a row it refused is not counted)
     /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
@@ -190,6 +190,7 @@ enum class SourceOutcome { complete, partial, inaccessible, unsupported, not_att
     case CoverageState::inaccessible: return SourceOutcome::inaccessible;
     case CoverageState::unsupported: return SourceOutcome::unsupported;
     case CoverageState::not_attempted: return SourceOutcome::not_attempted;
+    case CoverageState::continuing: return SourceOutcome::continuing;
     }
     return SourceOutcome::partial;
 }
@@ -650,7 +651,7 @@ public:
             return true;
         case ReadStatus::unanswered:
             files_dead_ = true; // a dead mount or a held slot answers the next file the same way
-            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(fr.answer));
+            end_.note(CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(fr.answer)));
             return false;
         case ReadStatus::out_of_time: // the slice ended mid-file: no coverage change, the source resumes later
             end_.interrupted = true;
@@ -713,7 +714,7 @@ public:
             return std::nullopt;
         case ListStatus::unanswered:
             files_dead_ = true;
-            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.answer));
+            end_.note(CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(r.answer)));
             return std::nullopt;
         case ListStatus::ok:
             break;
@@ -821,7 +822,7 @@ public:
         auto r = b_.read_reg(req);
         if (r.status != yuzu::agent::BoundedStatus::Completed) {
             reg_dead_ = true; // an unanswered call: every later one would be refused the same way
-            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.status));
+            end_.note(CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(r.status)));
             return std::nullopt;
         }
         if (r.win_error == detail::kErrorFileNotFound || r.win_error == detail::kErrorPathNotFound)
@@ -910,7 +911,7 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
 }
 
 [[nodiscard]] inline SourceSpec unsupported_source(std::string_view id, Family f, std::string_view impl,
-                                                   std::string_view why) {
+                                                   Reason why) {
     auto s = spec_of(id, f, impl, "unsupported");
     s.collect = [why](const Boundaries&, const RowSink&) {
         return SourceEnd{CoverageState::unsupported, why, false, 0, 0};
@@ -1039,7 +1040,7 @@ inline FileParse crypto_policies_ipsec_parse() {
     s.collect = [inner = std::move(s.collect)](const Boundaries& b, const RowSink& sink) {
         auto e = inner(b, sink);
         if (e.state == CoverageState::complete && e.reason == reason::absent) {
-            e.state = CoverageState::not_attempted;
+            e.state = CoverageState::unsupported;
             e.reason = reason::no_system_policy_file;
         }
         return e;

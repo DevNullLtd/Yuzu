@@ -200,7 +200,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
     }
     yuzu::agent::StandalonePluginContext ctx("certificates", {});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
-    const std::vector<std::string> states = {"complete", "partial", "inaccessible", "unsupported", "not_attempted"};
+    const std::vector<std::string> states = {"complete", "partial", "inaccessible", "unsupported", "not_attempted", "continuing"};
     const std::vector<std::string> kinds = {"proto", "binding", "coverage", "cursor", "protocols"};
     constexpr int kMaxSlices = 4;
     std::string cursor;
@@ -237,7 +237,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
                 const auto c = columns(row); // coverage|id|kind|state|reason|rows=n
                 REQUIRE(c.size() == 6);
                 CHECK(std::ranges::find(states, c[3]) != states.end());
-                CHECK((c[4] == "-" || cp::known_reason(c[4])));
+                CHECK((c[4] == "-" || yuzu::shared::cert::is_reason(c[4])));
             }
             if (kind == "binding") {
                 const auto c = columns(row);

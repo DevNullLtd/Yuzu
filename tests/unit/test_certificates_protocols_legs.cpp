@@ -33,6 +33,7 @@ using namespace yuzu::certificates_protocols;
 
 namespace {
 namespace win = yuzu::agent::win;
+namespace sc = yuzu::shared::cert;
 namespace fr = yuzu::shared::fs_read;
 namespace fsw = yuzu::shared::fs_walk;
 using Bounded = yuzu::agent::BoundedStatus;
@@ -273,7 +274,7 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
         std::vector<std::pair<std::string, std::string>> out;
         for (const auto& s : plan)
             if (s.source_kind == "unsupported")
-                out.emplace_back(std::string(s.id), std::string(collect_source(s, Boundaries{}, [](const Row&) { return true; }).reason));
+                out.emplace_back(std::string(s.id), collect_source(s, Boundaries{}, [](const Row&) { return true; }).reason.str());
         return out;
     };
     using Pairs = std::vector<std::pair<std::string, std::string>>;
@@ -297,7 +298,7 @@ TEST_CASE("protocols legs: every source over empty boundaries ends with a covera
                 CHECK(g.end.state == CoverageState::unsupported);
                 CHECK(f.calls.empty());
             } else if (s.source_kind == "file") {
-                CHECK((g.end.state == CoverageState::complete || g.end.state == CoverageState::not_attempted));
+                CHECK((g.end.state == CoverageState::complete || g.end.state == CoverageState::unsupported));
             }
         }
     Fake f;
@@ -360,7 +361,7 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
         const auto g = collect(find(plan_linux(), "linux.sshd"), f);
         INFO(token);
         CHECK(g.end.state == CoverageState::inaccessible);
-        CHECK(g.end.reason == token);
+        CHECK(g.end.reason.view() == token);
         CHECK_FALSE(g.end.interrupted);
         CHECK(f.calls == std::vector<std::string>{"read /etc/ssh/sshd_config", "read /etc/ssh/a.conf", "read /etc/ssh/b.conf"});
         REQUIRE(g.rows.size() == 1);
@@ -375,7 +376,7 @@ TEST_CASE("protocols legs: a read the bounded call did not answer ends the sourc
     d.dirs["/etc/nginx/conf.d"] = {"x.conf"};
     d.files["/etc/nginx/conf.d/x.conf"] = "http { }\n";
     const auto g = collect(find(plan_linux(), "linux.nginx"), d);
-    CHECK(g.end.reason == "call_in_progress");
+    CHECK(g.end.reason.view() == "call_in_progress");
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "read /etc/nginx/a.conf"});
 }
 
@@ -478,19 +479,19 @@ TEST_CASE("protocols legs: a directory the typing call refuses ends the source w
     d.dir_answer["/etc/nginx/conf.d"] = Bounded::Abandoned;
     g = collect(find(plan_linux(), "linux.nginx"), d);
     CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == "abandoned_call_pending");
+    CHECK(g.end.reason.view() == "abandoned_call_pending");
     CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "list /etc/nginx/conf.d"});
 }
 
 TEST_CASE("protocols legs: crypto-policies is three sources of one family and one implementation each",
           "[protocols][legs]") {
     const std::string tls = "linux.crypto_policies", ssh = "linux.crypto_policies_ssh", ipsec = "linux.crypto_policies_ipsec";
-    // absent everywhere: each is not attempted, with its own reason and no gap
+    // absent everywhere: each is unsupported, with its own reason and no gap
     for (const auto& id : {tls, ssh, ipsec}) {
         Fake f;
         const auto g = collect(find(plan_linux(), id), f);
         INFO(id);
-        CHECK(g.end.state == CoverageState::not_attempted);
+        CHECK(g.end.state == CoverageState::unsupported);
         CHECK(g.end.reason == reason::no_system_policy_file);
     }
 
@@ -551,7 +552,7 @@ TEST_CASE("protocols legs: permission_denied and changed end a file, a listing a
     const auto& sshd = find(plan_linux(), "linux.sshd");
     for (const auto& [status, token] : {std::pair{ReadStatus::permission_denied, reason::permission_denied},
                                         std::pair{ReadStatus::changed, reason::changed}}) {
-        INFO(token);
+        INFO(token.view());
         Fake f;
         f.file_status["/etc/ssh/sshd_config"] = status;
         const auto g = collect(sshd, f);
@@ -699,14 +700,10 @@ TEST_CASE("protocols legs: a registry child listing cut at the cap yields regist
           }) == 1);
 }
 
-TEST_CASE("protocols legs: every reason a source ends with is in kProtocolReasons, a table with no duplicate",
-          "[protocols][legs]") {
-    for (std::size_t i = 0; i < kProtocolReasons.size(); ++i)
-        for (std::size_t j = i + 1; j < kProtocolReasons.size(); ++j)
-            CHECK(kProtocolReasons[i] != kProtocolReasons[j]);
-    CHECK(known_reason("permission_denied"));
-    CHECK(known_reason("abandoned_call_pending"));
-    CHECK_FALSE(known_reason("made_up"));
+TEST_CASE("protocols legs: every reason a source ends with is in the shared reason table", "[protocols][legs]") {
+    CHECK(sc::is_reason("permission_denied"));
+    CHECK(sc::is_reason("abandoned_call_pending"));
+    CHECK_FALSE(sc::is_reason("made_up"));
 
     // every plan, over boundaries that fail in each way this file can feed, ends only with a table reason
     for (const auto plan : {plan_linux(), plan_windows(), plan_macos()}) {
@@ -723,7 +720,7 @@ TEST_CASE("protocols legs: every reason a source ends with is in kProtocolReason
                 };
                 const auto end = collect_source(spec, denied, [](const Row&) { return true; });
                 INFO(spec.id);
-                CHECK((end.reason.empty() || known_reason(end.reason)));
+                CHECK((end.reason.empty() || sc::is_reason(end.reason.view())));
             }
         }
     }
@@ -742,7 +739,7 @@ TEST_CASE("protocols legs: a registry that does not answer, and the 256-child ca
         const auto u = collect(find(plan_windows(), "win.schannel.protocols"), f);
         INFO(token);
         CHECK(u.end.state == CoverageState::inaccessible);
-        CHECK(u.end.reason == token);
+        CHECK(u.end.reason.view() == token);
         CHECK(f.calls.size() == 1);
     }
     Got g;
@@ -1212,8 +1209,8 @@ TEST_CASE("protocols legs: a default row is claimed only for a source that was r
     // `broken` ends the source in `state` for `why` and must yield no default row (that part of the source may
     // set the key); `whole` is the same source fully read, and must still yield one.
     const auto check = [](std::string_view id, std::span<const SourceSpec> plan, Fake& broken, CoverageState state,
-                          std::string_view why, Fake& whole) {
-        INFO(id << ": " << why);
+                          Reason why, Fake& whole) {
+        INFO(id << ": " << why.view());
         const auto b = collect(find(plan, id), broken);
         CHECK(b.end.state == state);
         CHECK(b.end.reason == why);

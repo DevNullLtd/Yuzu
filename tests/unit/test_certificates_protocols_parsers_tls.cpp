@@ -88,7 +88,7 @@ TEST_CASE("protocols model: every token is spelled as the contract says", "[prot
     CHECK(token(CoverageState::inaccessible) == "inaccessible");
     // the one coverage formatter is the shared one, with the unit word of this report
     namespace sc = yuzu::shared::cert;
-    CHECK(sc::coverage_row("win.rdp", "registry", token(CoverageState::partial), reason::value_over_bound, 3, "rows") ==
+    CHECK(sc::coverage_row("win.rdp", "registry", token(CoverageState::partial), reason::value_over_bound.view(), 3, "rows") ==
           "coverage|win.rdp|registry|partial|value_over_bound|rows=3");
     CHECK(sc::coverage_row("a", "file", token(CoverageState::complete), "", 0, "rows") == "coverage|a|file|complete|-|rows=0");
     CHECK(sc::coverage_row("a", "trust", "complete", "", 2) == "coverage|a|trust|complete|-|objects=2"); // discover's unit

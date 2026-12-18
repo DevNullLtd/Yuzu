@@ -51,7 +51,7 @@ inline constexpr std::uint32_t kErrorPathNotFound = 3;
 inline constexpr std::uint32_t kErrorAccessDenied = 5;
 
 /// The coverage reason of a registry key or child that answered `win_error` (never 0, 2 or 3).
-[[nodiscard]] inline std::string_view refusal_reason(std::uint32_t win_error) {
+[[nodiscard]] inline Reason refusal_reason(std::uint32_t win_error) {
     return win_error == kErrorAccessDenied ? reason::permission_denied : reason::unreadable;
 }
 

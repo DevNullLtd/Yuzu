@@ -759,7 +759,7 @@ Row setting_row(const std::string& key, const std::string& value = "v") {
 struct Script {
     std::vector<Row> rows;
     CoverageState state = CoverageState::complete;
-    std::string_view why;
+    Reason why;
     std::size_t throw_at = static_cast<std::size_t>(-1); ///< throw when about to emit this row
     std::size_t reads = 0;                               ///< how often the source was collected
 };
@@ -1091,7 +1091,7 @@ TEST_CASE("protocols paging: a plan that exceeds one slice is delivered once and
     for (const auto& a : slices)
         CHECK_FALSE(a.slice_gap);
     // a source that continues says so, and the final slice says it is complete
-    CHECK(slices.front().first("coverage|") == "coverage|t.a|file|partial|slice_continues|rows=" +
+    CHECK(slices.front().first("coverage|") == "coverage|t.a|file|continuing|-|rows=" +
                                                          std::to_string(slices.front().with("proto|").size()));
     std::size_t complete_rows = 0;
     for (const auto& a : slices)
@@ -1317,15 +1317,21 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
     CHECK(a.with("coverage|").size() == 1);
     CHECK(a.first("coverage|").find("|t.u|unsupported|unsupported|no_fixed_location|") != std::string::npos);
 
-    // not_attempted with no_system_policy_file is not a gap; with path_unresolved it is
-    for (const auto& [why, trailer_ok] : {std::pair{reason::no_system_policy_file, true}, std::pair{reason::path_unresolved, false}}) {
+    // unsupported with no_system_policy_file is not a gap; not_attempted with path_unresolved is
+    struct Ended {
+        CoverageState state;
+        Reason why;
+        bool trailer_ok;
+    };
+    for (const auto& [state, why, trailer_ok] : {Ended{CoverageState::unsupported, reason::no_system_policy_file, true},
+                                                 Ended{CoverageState::not_attempted, reason::path_unresolved, false}}) {
         World n;
         auto script = std::make_shared<Script>();
-        script->state = CoverageState::not_attempted;
+        script->state = state;
         script->why = why;
         n.plan = {scripted("t.n", Family::tls, "a", script)};
         const auto r = n.run();
-        INFO(why);
+        INFO(why.view());
         CHECK(r.trailer.ends_with(trailer_ok ? "|coverage=complete" : "|coverage=partial"));
     }
 
@@ -1343,12 +1349,12 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
     CHECK_FALSE(slices.back().slice_gap);  // the last slice's own rows name none: it counts `ok`
 
     // the is_gap table, directly
-    CHECK_FALSE(is_gap(CoverageState::complete, ""));
-    CHECK_FALSE(is_gap(CoverageState::unsupported, reason::no_fixed_location));
-    CHECK(is_gap(CoverageState::partial, reason::slice_continues));
-    CHECK(is_gap(CoverageState::inaccessible, reason::unreadable));
-    CHECK_FALSE(is_gap(CoverageState::not_attempted, reason::no_system_policy_file));
-    CHECK(is_gap(CoverageState::not_attempted, reason::path_unresolved));
+    CHECK_FALSE(sc::is_gap(CoverageState::complete));
+    CHECK_FALSE(sc::is_gap(CoverageState::unsupported));
+    CHECK_FALSE(sc::is_gap(CoverageState::continuing));
+    CHECK(sc::is_gap(CoverageState::partial));
+    CHECK(sc::is_gap(CoverageState::inaccessible));
+    CHECK(sc::is_gap(CoverageState::not_attempted));
 }
 
 TEST_CASE("protocols busy: one device-load reading, the given cursor echoed, and no source read", "[protocols][action]") {
@@ -1387,7 +1393,7 @@ TEST_CASE("protocols driver: every coverage reason and resolve token written is 
         for (const auto& l : a.with("coverage|")) {
             const auto f = split(l); // coverage|id|kind|state|reason|rows=n
             REQUIRE(f.size() == 6);
-            CHECK((f[4] == "-" || known_reason(f[4])));
+            CHECK((f[4] == "-" || sc::is_reason(f[4])));
             ++coverage;
         }
     CHECK(coverage == plan_linux().size()); // every source has its coverage row, absent or not
@@ -1406,10 +1412,10 @@ TEST_CASE("protocols driver: every coverage reason and resolve token written is 
     }
     CHECK(split(bindings[0])[11] == "not_found");   // the two states this fixture reaches; the others have their own cases
     CHECK(split(bindings[1])[11] == "refused_path");
-    for (const auto r : {reason::source_changed, reason::source_work_budget, reason::slice_continues,
-                         reason::source_failed, reason::no_source_here, reason::binding_unresolved,
-                         reason::source_row_cap, reason::permission_denied, reason::changed})
-        CHECK(known_reason(r));
+    for (const auto r : {reason::source_changed, reason::source_work_budget, reason::source_failed,
+                         reason::no_source_here, reason::binding_unresolved, reason::source_row_cap,
+                         reason::permission_denied, reason::changed})
+        CHECK(sc::is_reason(r.view()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,7 +1516,7 @@ TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byt
     slice_of_bindings(w, 3);
     const auto slices = w.run_all();
     REQUIRE(slices.size() >= 2);
-    CHECK(slices.front().first("coverage|").find("|slice_continues|") != std::string::npos); // slice 1 only continues
+    CHECK(slices.front().first("coverage|").find("|continuing|-|") != std::string::npos); // slice 1 only continues
     CHECK(last_coverage(slices).find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
     CHECK(slices.back().trailer.ends_with("|coverage=partial"));
     CHECK(data_rows(slices).size() == 6); // every binding exactly once
@@ -1577,7 +1583,7 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
     const auto first = w.run();
     CHECK(first.with("binding|").size() == 2); // c0 and c1; the cut row is not written
     REQUIRE_FALSE(first.cursor.empty());
-    CHECK(first.first("coverage|").find("|t.b|file|partial|slice_continues|") != std::string::npos);
+    CHECK(first.first("coverage|").find("|t.b|file|continuing|-|") != std::string::npos);
     CHECK(first.trailer.ends_with("|coverage=partial"));
     w.cert.status.clear(); // the next slice has time
     const auto second = w.run(first.cursor);
@@ -1693,7 +1699,7 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
     const auto first = w.run();
     CHECK(first.with("proto|").size() == 2);
     REQUIRE_FALSE(first.cursor.empty());
-    CHECK(first.first("coverage|").find("|t.a|file|partial|slice_continues|rows=2") != std::string::npos);
+    CHECK(first.first("coverage|").find("|t.a|file|continuing|-|rows=2") != std::string::npos);
     CHECK(first.trailer.starts_with("protocols|ok|-|seq=1|"));
     w.out_of_time_after = static_cast<std::size_t>(-1); // then the rest completes across slices
     std::string cursor = first.cursor;

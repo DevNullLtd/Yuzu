@@ -59,9 +59,10 @@
 // validated and ends as it ends. The cursor also carries one flag, `unresolved`: a binding of this source could
 // not be read in an EARLIER slice, so the source ends partial, binding_unresolved whichever slice it ends in.
 //
-// COVERAGE. A source's gap is counted once, when the source ends. is_gap is one closed table: partial and
-// inaccessible are gaps; not_attempted is a gap except no_system_policy_file (nothing to read on this host);
-// unsupported and complete are not (each such source still has its coverage row in every answer). The
+// COVERAGE. A source's gap is counted once, when the source ends. is_gap is the one closed table of
+// agents/shared/cert_coverage.hpp: partial, inaccessible and not_attempted are gaps; complete, unsupported (a source
+// this host does not have, such as no system policy file) and continuing (cut by the slice, read again from the
+// cursor) are not (each such source still has its coverage row in every answer). The
 // trailer's coverage is `complete` only when the plan is finished and no gap was counted.
 
 #include "certificates_discover.hpp"
@@ -514,27 +515,12 @@ struct ProtoEnv {
     return row;
 }
 
-/// Whether a source that ended in `state` for `why` makes the whole answer partial. The one table.
-[[nodiscard]] constexpr bool is_gap(CoverageState state, std::string_view why) noexcept {
-    switch (state) {
-    case CoverageState::complete:
-    case CoverageState::unsupported:
-        return false;
-    case CoverageState::partial:
-    case CoverageState::inaccessible:
-        return true;
-    case CoverageState::not_attempted:
-        return why != reason::no_system_policy_file;
-    }
-    return true;
-}
-
 namespace detail {
 
 struct Covered {
     std::string_view id, kind;
     CoverageState state = CoverageState::complete;
-    std::string_view why;
+    Reason why;
     std::size_t rows = 0;
 };
 
@@ -586,7 +572,7 @@ struct Covered {
     if (cur.source_index > selected.size())
         return invalid("bad_cursor");
     if (selected.empty()) { // an implementation or family this OS has no source for: not a failure, not a read
-        trailer("ok", reason::no_source_here, cur.sequence + 1, true);
+        trailer("ok", reason::no_source_here.view(), cur.sequence + 1, true);
         return result;
     }
 
@@ -687,10 +673,10 @@ struct Covered {
         } catch (...) {
             threw = true;
         }
-        const auto own_gap = [&] { return is_gap(end.state, end.reason) && !end.reason.empty(); }; // a reason of its own
-        const auto close_source = [&](CoverageState state, std::string_view why) { // this source is over; the next is next
+        const auto own_gap = [&] { return sc::is_gap(end.state) && !end.reason.empty(); }; // a reason of its own
+        const auto close_source = [&](CoverageState state, Reason why) { // this source is over; the next is next
             covered.push_back({spec.id, spec.source_kind, state, why, written});
-            if (is_gap(state, why))
+            if (sc::is_gap(state))
                 ++gaps;
             next.source_index = static_cast<std::uint32_t>(si + 1);
             next.row_index = 0;
@@ -700,7 +686,7 @@ struct Covered {
         // a source that is over without a validated prefix, or whose prefix changed: its own reason when it has one
         const auto close_changed = [&] {
             const bool own = own_gap();
-            close_source(own ? end.state : CoverageState::partial, own ? end.reason : reason::source_changed);
+            close_source(own ? end.state : CoverageState::partial, own ? end.reason : Reason{reason::source_changed});
         };
 
         if (threw) {
@@ -713,12 +699,12 @@ struct Covered {
         } else if (clock_stop || stop == Stop::budget) {
             const bool own = own_gap();
             if (resumed && written == 0) { // NO PROGRESS: this slice moved the cursor nowhere, so the source ends here
-                close_source(own ? end.state : CoverageState::partial, own ? end.reason : reason::source_work_budget);
+                close_source(own ? end.state : CoverageState::partial, own ? end.reason : Reason{reason::source_work_budget});
                 if (si + 1 < selected.size())
                     ended = true; // the clock (or the budget) is spent: the next source starts the next slice
             } else {
-                covered.push_back({spec.id, spec.source_kind, own ? end.state : CoverageState::partial,
-                                   own ? end.reason : reason::slice_continues, written});
+                covered.push_back({spec.id, spec.source_kind, own ? end.state : CoverageState::continuing,
+                                   own ? end.reason : Reason{}, written});
                 next.source_index = static_cast<std::uint32_t>(si);
                 next.row_index = static_cast<std::uint32_t>(index);
                 next.unresolved = unresolved;
@@ -736,9 +722,9 @@ struct Covered {
 
     // coverage rows (their room was reserved), the cursor, the trailer
     result.slice_gap = std::ranges::any_of(
-        covered, [](const detail::Covered& c) { return is_gap(c.state, c.why) && c.why != reason::slice_continues; });
+        covered, [](const detail::Covered& c) { return sc::is_gap(c.state); });
     for (const auto& c : covered)
-        write(sc::coverage_row(c.id, c.kind, token(c.state), c.why, c.rows, "rows"));
+        write(sc::coverage_row(c.id, c.kind, sc::token(c.state), c.why.view(), c.rows, "rows"));
     next.gaps = gaps;
     next.sequence = cur.sequence + 1;
     if (ended) {

@@ -353,9 +353,9 @@ proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:3|gnutls.override
 proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:4|gnutls.overrides|disabled-version|dtls0.9
 proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:5|gnutls.overrides|disabled-version|dtls1.0
 coverage|linux.openssl|file|partial|named_file_absent|rows=0
-coverage|linux.crypto_policies|file|not_attempted|no_system_policy_file|rows=0
-coverage|linux.crypto_policies_ssh|file|not_attempted|no_system_policy_file|rows=0
-coverage|linux.crypto_policies_ipsec|file|not_attempted|no_system_policy_file|rows=0
+coverage|linux.crypto_policies|file|unsupported|no_system_policy_file|rows=0
+coverage|linux.crypto_policies_ssh|file|unsupported|no_system_policy_file|rows=0
+coverage|linux.crypto_policies_ipsec|file|unsupported|no_system_policy_file|rows=0
 coverage|linux.gnutls|file|complete|-|rows=4
 coverage|linux.nginx|file|complete|absent|rows=0
 coverage|linux.apache|file|complete|absent|rows=0

@@ -31,6 +31,7 @@
 // reference is cut by make_binding and a setting value that names a PIN is withheld by make_setting, the one
 // constructor of each, so no emitter shows either.
 
+#include <cert_coverage.hpp>
 #include <row_field.hpp>
 #include <wire_utf8.hpp>
 
@@ -211,23 +212,8 @@ using RowSink = std::function<bool(const Row&)>;
 // Coverage
 // ---------------------------------------------------------------------------
 
-enum class CoverageState { complete, partial, inaccessible, unsupported, not_attempted };
-
-[[nodiscard]] constexpr std::string_view token(CoverageState s) {
-    switch (s) {
-    case CoverageState::complete:
-        return "complete";
-    case CoverageState::partial:
-        return "partial";
-    case CoverageState::inaccessible:
-        return "inaccessible";
-    case CoverageState::unsupported:
-        return "unsupported";
-    case CoverageState::not_attempted:
-        return "not_attempted";
-    }
-    return "not_attempted";
-}
+using CoverageState = ::yuzu::shared::cert::CoverageState; // the one typed state (agents/shared/cert_coverage.hpp)
+using Reason = ::yuzu::shared::cert::Reason;
 
 // ---------------------------------------------------------------------------
 // Parser state that outlives a line
@@ -248,88 +234,70 @@ inline constexpr std::size_t kMaxIniSections = 64;
 
 /// Coverage reasons: the closed set a source can end with.
 namespace reason {
-inline constexpr std::string_view absent = "absent";
-inline constexpr std::string_view unreadable = "unreadable";
-inline constexpr std::string_view refused_mount = "refused_mount";
-inline constexpr std::string_view mount_table_unreadable = "mount_table_unreadable";
-inline constexpr std::string_view link_not_followed = "link_not_followed";
-inline constexpr std::string_view not_regular = "not_regular";
-inline constexpr std::string_view config_over_parse_bound = "config_over_parse_bound";
-inline constexpr std::string_view value_over_bound = "value_over_bound";
-inline constexpr std::string_view include_depth = "include_depth";
-inline constexpr std::string_view include_files = "include_files";
-inline constexpr std::string_view include_entries = "include_entries";
-inline constexpr std::string_view include_unsupported = "include_unsupported";
-inline constexpr std::string_view include_path_refused = "include_path_refused";
-inline constexpr std::string_view unsupported_layout = "unsupported_layout";
-inline constexpr std::string_view named_file_absent = "named_file_absent";
-inline constexpr std::string_view unsupported_encoding = "unsupported_encoding";
-inline constexpr std::string_view registry_child_cap = "registry_child_cap";
-inline constexpr std::string_view malformed_config = "malformed_config";
-inline constexpr std::string_view malformed_xml = "malformed_xml";
-inline constexpr std::string_view block_ref_cap = "block_ref_cap";
-inline constexpr std::string_view path_unresolved = "path_unresolved";
-inline constexpr std::string_view binary_plist_unsupported = "binary_plist_unsupported";
-inline constexpr std::string_view no_fixed_location = "no_fixed_location";
-inline constexpr std::string_view implicit_certificate_selection = "implicit_certificate_selection";
-inline constexpr std::string_view no_system_policy_file = "no_system_policy_file";
-inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
-inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
-inline constexpr std::string_view winrm_listener_format = "winrm_listener_format";
-inline constexpr std::string_view permission_denied = "permission_denied";
-inline constexpr std::string_view changed = "changed";
-inline constexpr std::string_view source_row_cap = "source_row_cap";
-inline constexpr std::string_view binding_unresolved = "binding_unresolved";
-inline constexpr std::string_view source_changed = "source_changed";
-inline constexpr std::string_view source_work_budget = "source_work_budget";
-inline constexpr std::string_view slice_continues = "slice_continues";
-inline constexpr std::string_view source_failed = "source_failed";
-inline constexpr std::string_view no_source_here = "no_source_here";
+inline constexpr Reason absent = "absent";
+inline constexpr Reason unreadable = "unreadable";
+inline constexpr Reason refused_mount = "refused_mount";
+inline constexpr Reason mount_table_unreadable = "mount_table_unreadable";
+inline constexpr Reason link_not_followed = "link_not_followed";
+inline constexpr Reason not_regular = "not_regular";
+inline constexpr Reason config_over_parse_bound = "config_over_parse_bound";
+inline constexpr Reason value_over_bound = "value_over_bound";
+inline constexpr Reason include_depth = "include_depth";
+inline constexpr Reason include_files = "include_files";
+inline constexpr Reason include_entries = "include_entries";
+inline constexpr Reason include_unsupported = "include_unsupported";
+inline constexpr Reason include_path_refused = "include_path_refused";
+inline constexpr Reason unsupported_layout = "unsupported_layout";
+inline constexpr Reason named_file_absent = "named_file_absent";
+inline constexpr Reason unsupported_encoding = "unsupported_encoding";
+inline constexpr Reason registry_child_cap = "registry_child_cap";
+inline constexpr Reason malformed_config = "malformed_config";
+inline constexpr Reason malformed_xml = "malformed_xml";
+inline constexpr Reason block_ref_cap = "block_ref_cap";
+inline constexpr Reason path_unresolved = "path_unresolved";
+inline constexpr Reason binary_plist_unsupported = "binary_plist_unsupported";
+inline constexpr Reason no_fixed_location = "no_fixed_location";
+inline constexpr Reason implicit_certificate_selection = "implicit_certificate_selection";
+inline constexpr Reason no_system_policy_file = "no_system_policy_file";
+inline constexpr Reason ipsec_policy_format = "ipsec_policy_format";
+inline constexpr Reason profiles_not_readable = "profiles_not_readable";
+inline constexpr Reason winrm_listener_format = "winrm_listener_format";
+inline constexpr Reason permission_denied = "permission_denied";
+inline constexpr Reason changed = "changed";
+inline constexpr Reason source_row_cap = "source_row_cap";
+inline constexpr Reason binding_unresolved = "binding_unresolved";
+inline constexpr Reason source_changed = "source_changed";
+inline constexpr Reason source_work_budget = "source_work_budget";
+inline constexpr Reason source_failed = "source_failed";
+inline constexpr Reason no_source_here = "no_source_here";
 } // namespace reason
+
+/// The reason a bounded-call cause names (yuzu::agent::bounded_cause), or `unreadable` for a token the table does not hold.
+[[nodiscard]] inline Reason reason_of(std::string_view token) noexcept {
+    return ::yuzu::shared::cert::reason_from(token).value_or(reason::unreadable);
+}
 
 /// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
 /// call did not answer ends with one of these.
 namespace bounded_reason {
-inline constexpr std::string_view deadline_exceeded = "deadline_exceeded";
-inline constexpr std::string_view call_in_progress = "call_in_progress";
-inline constexpr std::string_view abandoned_call_pending = "abandoned_call_pending";
+inline constexpr Reason deadline_exceeded = "deadline_exceeded";
+inline constexpr Reason call_in_progress = "call_in_progress";
+inline constexpr Reason abandoned_call_pending = "abandoned_call_pending";
 } // namespace bounded_reason
-
-/// EVERY reason token a coverage row can carry, the one table the definition, the README and the tests are
-/// pinned to. A reason added to `reason::` or `bounded_reason::` is added here in the same change.
-inline constexpr std::array kProtocolReasons = {
-    reason::absent, reason::unreadable, reason::refused_mount, reason::mount_table_unreadable,
-    reason::link_not_followed, reason::not_regular, reason::config_over_parse_bound, reason::value_over_bound,
-    reason::include_depth, reason::include_files, reason::include_entries, reason::include_unsupported,
-    reason::include_path_refused, reason::unsupported_layout, reason::named_file_absent,
-    reason::unsupported_encoding, reason::registry_child_cap, reason::malformed_config, reason::malformed_xml,
-    reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
-    reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
-    reason::profiles_not_readable, reason::winrm_listener_format, reason::permission_denied, reason::changed, reason::source_row_cap,
-    reason::binding_unresolved, reason::source_changed, reason::source_work_budget, reason::slice_continues,
-    reason::source_failed, reason::no_source_here, bounded_reason::deadline_exceeded,
-    bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
-
-[[nodiscard]] constexpr bool known_reason(std::string_view r) {
-    for (const auto k : kProtocolReasons)
-        if (k == r)
-            return true;
-    return false;
-}
 
 /// How one parser (or one source) ended. A non-complete state keeps its FIRST reason.
 struct ParseEnd {
     bool interrupted = false; ///< the sink answered false, or the clock ran out
     CoverageState state = CoverageState::complete;
-    std::string_view reason;
+    Reason reason;
 
-    void note(CoverageState s, std::string_view r) {
+    void note(CoverageState s, Reason r) {
         if (state == CoverageState::complete) {
             state = s;
             reason = r;
         }
     }
-    void partial(std::string_view r) { note(CoverageState::partial, r); }
+    void partial(Reason r) { note(CoverageState::partial, r); }
 };
 
 // ---------------------------------------------------------------------------

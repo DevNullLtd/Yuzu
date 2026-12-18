@@ -329,12 +329,21 @@ def _expr(path: Path, name: str) -> int:
     return value
 
 
+def _declared_reasons() -> list:
+    """The (identifier, token) pairs of protocols_model.hpp's `reason` and `bounded_reason` namespaces, in order."""
+    text = _text(PROTOCOLS_MODEL)
+    out = []
+    for ns in ("reason", "bounded_reason"):
+        m = re.search(rf"namespace {ns} \{{(.*?)\}} // namespace {ns}", text, re.S)
+        assert m, f"namespace {ns} not found in protocols_model.hpp"
+        out += re.findall(r'inline constexpr Reason (\w+) = "(\w+)";', m.group(1))
+    return out
+
+
 def _reason_table() -> list:
-    """The names in kProtocolReasons of protocols_model.hpp, in order."""
-    m = re.search(r"kProtocolReasons\s*=\s*\{(.*?)\};", _text(PROTOCOLS_MODEL), re.S)
-    assert m, "kProtocolReasons not found in protocols_model.hpp"
-    names = re.findall(r"(?:reason|bounded_reason)::(\w+)", m.group(1))
-    assert len(names) > 30, "kProtocolReasons parsed to too few reasons"
+    """The reasons a protocols source ends with: the declared constants of protocols_model.hpp, in order."""
+    names = [ident for ident, _ in _declared_reasons()]
+    assert len(names) > 30, "protocols_model.hpp declares too few reasons"
     return names
 
 
@@ -421,7 +430,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
     def test_the_reason_and_resolve_tables_are_the_headers(self):
         columns = {c["name"]: c for c in _protocols()["spec"]["result"]["columns"]}
         reasons = _reason_table()
-        self.assertEqual(len(reasons), len(set(reasons)), "kProtocolReasons repeats a reason")
+        self.assertEqual(len(reasons), len(set(reasons)), "protocols_model.hpp declares a reason twice")
         listed = re.search(r'"-": (.*?)\. protocols:', columns["field_4"]["description"])
         self.assertTrue(listed, "field_4 lists no reasons")
         text = listed.group(1).replace(" or ", ", ")
@@ -431,15 +440,13 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
         self.assertEqual([t.strip() for t in resolve.group(1).replace(" or ", ", ").split(",")], _resolve_table())
 
     def test_every_reason_constant_is_in_the_table(self):
-        text = _text(PROTOCOLS_MODEL)
-        declared = re.findall(r'inline constexpr std::string_view (\w+) = "(\w+)";',
-                              re.search(r"namespace reason \{(.*?)\} // namespace reason", text, re.S).group(1))
+        declared = _declared_reasons()
         self.assertGreater(len(declared), 30)
-        table = _reason_table()
+        shared = _coverage_reasons()
         for ident, value in declared:
             with self.subTest(reason=ident):
                 self.assertEqual(ident, value, "a reason constant is spelled as its token")
-                self.assertIn(ident, table)
+                self.assertIn(ident, shared, "a protocols reason is a token of the one shared table")
 
     def test_the_readme_tables_and_numbers_are_the_headers(self):
         readme = _text(README)
