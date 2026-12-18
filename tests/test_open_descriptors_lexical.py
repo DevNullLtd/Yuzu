@@ -233,7 +233,8 @@ WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandle
 # The snapshot's ceiling (ADR-3012 D6): the buffer grows only to what snapshot_capacity_for allows.
 WIN_SNAPSHOT_CAPACITY = re.compile(
     r"\bconst\s+auto\s+capacity\s*=\s*sh::snapshot_capacity_for\s*\(\s*needed\s*\)\s*;\s*"
-    r"if\s*\(\s*!\s*capacity\s*\)\s*return\s*\{\s*\}\s*;\s*buf\.resize\s*\(\s*\*\s*capacity\s*\)\s*;")
+    r"if\s*\(\s*!\s*capacity\s*\)\s*return\s+failed\s*\(\s*status\s*\)\s*;\s*"
+    r"buf\.resize\s*\(\s*\*\s*capacity\s*\)\s*;")
 # One describe can wait out a whole stall, so the budget counts it first.
 WIN_BUDGET = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,\s*"
                         r"std::chrono::steady_clock::now\s*\(\s*\)\s*\+\s*kDescriptorProbeStall\s*\)")

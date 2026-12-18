@@ -100,8 +100,11 @@ constexpr bool handle_value_is_plain(std::uint64_t value) {
 
 /// The File handles of one snapshot, sorted by pid and then value. `listed` false: the snapshot is
 /// not a listing, or lacks the probe handle that names the File type; there are no entries then.
+/// `error` is then the Win32 code of the call that could not fetch it (0: it was fetched and is not
+/// a listing).
 struct WinFileHandles {
     bool listed{false};
+    std::uint32_t error{0};
     std::vector<WinHandleEntry> entries;
 };
 static_assert(kMaxSystemHandleSnapshotBytes / syshandle::kEntrySize * sizeof(WinHandleEntry) <=
@@ -583,7 +586,8 @@ inline WinListedPids settle_windows_pids(const SysProcWalk& walk,
 }
 
 /// The whole listing. `created` is the process snapshot's creation stamps by pid. A handle snapshot
-/// that was not a listing answers `failed` with no process, never processes with nothing open.
+/// that was not a listing answers `failed` with no process, never processes with nothing open, and
+/// so does an enumeration with no pid; each carries a Win32 code.
 inline OpenDescriptorList
 assemble_windows_descriptor_list(const PidEnumeration& pids,
                                  const std::unordered_map<std::uint32_t, std::uint64_t>& created,
@@ -591,7 +595,12 @@ assemble_windows_descriptor_list(const PidEnumeration& pids,
                                  const WinHandleSource& source, DescriptorBudget budget) {
     if (!files.listed) {
         OpenDescriptorList out;
-        out.list_error = kWinInvalidData;
+        out.list_error = static_cast<int>(files.error != 0 ? files.error : kWinInvalidData);
+        return out;
+    }
+    if (pids.error == 0 && pids.pids.empty()) { // this process is one: an empty list is a failure
+        OpenDescriptorList out;
+        out.list_error = static_cast<int>(kWinGenFailure);
         return out;
     }
     EndpointJoin join;

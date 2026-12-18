@@ -981,13 +981,18 @@ TEST_CASE("list: every process of the enumeration, its own handles and the table
 
 TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, with no process",
           "[open_descriptors][agent]") {
-    for (const PidEnumeration& pids : {PidEnumeration{{}, 0, false}, PidEnumeration{{kPid}, 5}}) {
+    // An enumeration that failed carries its own code; an empty one is a general failure, a Win32
+    // code and not a POSIX number.
+    for (const auto& [pids, code] :
+         {std::pair{PidEnumeration{{}, 0, false}, static_cast<int>(kWinGenFailure)},
+          std::pair{PidEnumeration{{kPid}, 5}, 5}}) {
         Listing l;
         l.pids = pids;
         const auto got = l.run();
         CHECK(got.outcome == ListOutcome::failed);
-        CHECK(got.list_error != 0);
+        CHECK(got.list_error == code);
         CHECK(got.processes.empty());
+        CHECK(l.fx.opens == 0);
     }
     for (const auto& snapshot : {std::vector<unsigned char>{}, handle_snapshot({})}) {
         Listing l;
@@ -998,6 +1003,22 @@ TEST_CASE("list: a failed or empty enumeration or handle snapshot is failed, wit
         CHECK(got.processes.empty());
         CHECK(l.fx.opens == 0);
     }
+}
+
+TEST_CASE("list: a handle snapshot that could not be fetched carries the code of the failing call",
+          "[open_descriptors][agent]") {
+    Listing l;
+    l.files = collect_file_handles({}, kOwnPid, kNulHandle);
+    l.files.error = kWinAccessDenied; // what the reader sets from the NTSTATUS of the fetch
+    const auto got = l.run();
+    CHECK(got.outcome == ListOutcome::failed);
+    CHECK(got.list_error == static_cast<int>(kWinAccessDenied));
+    CHECK(got.processes.empty());
+    CHECK(l.fx.opens == 0);
+    // A listed snapshot never reports an error code.
+    Listing ok;
+    CHECK(ok.files.error == 0);
+    CHECK(ok.run().outcome == ListOutcome::listed);
 }
 
 TEST_CASE("pids: the listing's processes and stamps come from the process snapshot",

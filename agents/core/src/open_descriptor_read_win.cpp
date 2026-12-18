@@ -250,11 +250,25 @@ sh::WinEndpointTables read_endpoint_tables() {
     return sh::parse_win_endpoint_tables({raw[0], raw[1], raw[2], raw[3]}, address_text);
 }
 
-/// The system handle snapshot, exactly the bytes the call returned; empty on any failure and past
-/// the ceiling. Only a successful fill is returned: a mismatched call leaves partial writes.
-std::vector<unsigned char> fetch_system_handle_snapshot(const NtApi& nt) {
+/// The system handle snapshot: the buffer the call filled and how many of its bytes it returned, or
+/// the Win32 code of the call that failed (denied, past the ceiling, never filled).
+struct HandleSnapshot {
+    std::vector<unsigned char> buffer;
+    std::size_t returned{0};
+    std::uint32_t error{0}; ///< set when `buffer` is empty
+
+    /// What the decoders read: never the buffer's capacity.
+    std::span<const unsigned char> bytes() const { return std::span{buffer}.first(returned); }
+};
+
+/// Only a successful fill is returned: a mismatched call leaves partial writes.
+HandleSnapshot fetch_system_handle_snapshot(const NtApi& nt) {
     constexpr ULONG kSystemExtendedHandleInformation = 64;
     constexpr auto kStatusMismatch = static_cast<NTSTATUS>(sh::kNtInfoLengthMismatch);
+    const auto failed = [&nt](NTSTATUS status) {
+        const auto code = static_cast<std::uint32_t>(nt.to_dos(status));
+        return HandleSnapshot{{}, 0, code != 0 ? code : sh::kWinGenFailure};
+    };
     std::vector<unsigned char> buf(std::size_t{1} << 20);
     for (int attempt = 0; attempt < 6; ++attempt) {
         ULONG needed = 0;
@@ -263,19 +277,18 @@ std::vector<unsigned char> fetch_system_handle_snapshot(const NtApi& nt) {
         if (status == kStatusMismatch) {
             const auto capacity = sh::snapshot_capacity_for(needed);
             if (!capacity)
-                return {};
+                return failed(status);
             buf.resize(*capacity);
             continue;
         }
         if (status != 0)
-            return {};
-        // The decoders read only what the call returned: a length past the buffer is a failure.
+            return failed(status);
+        // A length the buffer cannot hold is a failure, never a clamp.
         if (needed < sh::syshandle::kHeaderSize || needed > buf.size())
-            return {};
-        buf.resize(needed);
-        return buf;
+            return {{}, 0, sh::kWinInvalidData};
+        return {std::move(buf), needed, 0};
     }
-    return {};
+    return failed(kStatusMismatch); // never successfully filled: the contents are undefined
 }
 
 /// NUL held open with no access: the snapshot entry of this handle names the File type.
@@ -419,9 +432,12 @@ read_windows_descriptors(std::optional<std::uint32_t> only,
     // identity holds is that process's.
     const sh::WinEndpointTables tables = read_endpoint_tables();
     const KernelHandle probe = open_null_device();
-    const sh::WinFileHandles files =
-        sh::collect_file_handles(fetch_system_handle_snapshot(*nt), ::GetCurrentProcessId(),
+    const HandleSnapshot snapshot = fetch_system_handle_snapshot(*nt);
+    sh::WinFileHandles files =
+        sh::collect_file_handles(snapshot.bytes(), ::GetCurrentProcessId(),
                                  reinterpret_cast<std::uintptr_t>(probe.get()));
+    if (!files.listed)
+        files.error = snapshot.error;
 
     ProbeLane<WinProbeJob> lane{g_probe_registry, kMaxParkedDescriptorProbes};
     ProcessBinding binding;

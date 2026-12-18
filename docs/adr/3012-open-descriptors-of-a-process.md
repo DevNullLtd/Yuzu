@@ -242,7 +242,7 @@ listed); `cut_list_cap` and `cut_time_budget` (the list stopped, `not_read` coun
 reached and the entries read are kept; a limit of the whole list ends the list at the process that
 reached it, whichever cut that process reports for itself); `failed` (the process enumeration did not finish or held no
 process, or on Windows the handle snapshot could not be read or is malformed; `list_error` set, no
-entries); `unsupported`. A listing that is not `listed` is never
+entries). A listing that is not `listed` is never
 reported as one, and a call that did not complete (`TimedOut`, `Busy`, `Abandoned`, `Rejected`)
 returns an empty list with outcome `failed` and `list_error` 0.
 

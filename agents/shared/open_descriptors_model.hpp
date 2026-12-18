@@ -120,8 +120,7 @@ enum class ListOutcome : std::uint8_t {
     cut_process_cap, ///< more processes than kMaxProcessDetailRows
     cut_list_cap,    ///< the row or name-byte cap of the list stopped it
     cut_time_budget, ///< the time budget stopped it
-    failed,          ///< the process enumeration failed or held no process
-    unsupported      ///< this OS has no leg
+    failed           ///< the process enumeration failed or held no process
 };
 
 struct OpenDescriptorList {
