@@ -2883,7 +2883,7 @@ ImprintDb::evict_globally_coldest_locked(int64_t batch_rows, int64_t now) {
 std::expected<MakeRoom, std::string> ImprintDb::make_room(const WriteFence& fence,
                                                           std::optional<int64_t> free_disk_bytes,
                                                           int64_t batch_rows, int64_t now) {
-    return in_write_txn([&]() -> std::expected<MakeRoom, std::string> {
+    auto made = in_write_txn([&]() -> std::expected<MakeRoom, std::string> {
         const auto settings = fenced_settings_locked(fence);
         if (!settings)
             return std::unexpected(std::move(settings.error()));
@@ -2891,11 +2891,21 @@ std::expected<MakeRoom, std::string> ImprintDb::make_room(const WriteFence& fenc
             return MakeRoom::stale;
         if (indexing_state_locked(**settings, free_disk_bytes) != IndexingState::capped)
             return MakeRoom::not_capped;
+        // The pages fit and the log does not: no name is evicted for a log (it is checkpointed below).
+        if (!pages_at_target((*settings)->budget_bytes, storage_bytes_locked()))
+            return MakeRoom::checkpointed;
         auto evicted = evict_globally_coldest_locked(batch_rows, now);
         if (!evicted)
             return std::unexpected(std::move(evicted.error()));
         return *evicted && (*evicted)->evicted ? MakeRoom::evicted : MakeRoom::nothing_to_evict;
     });
+    if (made && *made == MakeRoom::checkpointed) {
+        // After the commit: a checkpoint is refused inside a transaction. A busy one is not an error; the log
+        // keeps its size and the next tick asks again.
+        if (const StoreCall call{*this}; call)
+            (void)sqlite3_wal_checkpoint_v2(db_.get(), nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+    }
+    return made;
 }
 
 std::expected<BudgetStep, std::string> ImprintDb::enforce_budget(int64_t batch_rows,

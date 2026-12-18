@@ -3202,6 +3202,38 @@ TEST_CASE("imprint db: make_room evicts the coldest directory only while the sto
     CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
 }
 
+TEST_CASE("imprint db: a log that outgrew the budget while the pages fit is checkpointed and nothing is evicted",
+          "[imprint][db][budget][eviction]") {
+    int64_t extra_log_bytes = kMinBudgetBytes; // on top of the real log: together as large as the budget
+    OpenSeams seams;
+    seams.wal_bytes = [&](const fs::path& main_file) -> std::optional<int64_t> {
+        std::error_code ec;
+        const auto size = fs::file_size(fs::path{main_file} += "-wal", ec);
+        return (ec ? 0 : static_cast<int64_t>(size)) + extra_log_bytes;
+    };
+    Store s{"yuzu_test_imprint_make_room_log_", seams};
+    SettingsChange budget;
+    budget.budget_bytes = kMinBudgetBytes;
+    budget.free_disk_floor_bytes = kGiB;
+    const auto settings = *s.db->update_settings(budget);
+    REQUIRE(s.db->apply_budget(settings.budget_bytes).has_value());
+    const auto fence = fence_now(*s.db);
+    fill(s, 4, 10, 100); // far under the 16 MiB admission target
+    const auto names = count_of(s, "SELECT count(*) FROM paths");
+    const int64_t plenty = 100 * kGiB;
+    const auto log_file = fs::path{s.db_path()} += "-wal";
+    REQUIRE(fs::exists(log_file));
+    REQUIRE(fs::file_size(log_file) > 0); // the fill left rows in the log
+    REQUIRE(s.db->indexing_state_now(settings, plenty) == IndexingState::capped);
+    CHECK(*s.db->make_room(fence, plenty, 200, 5) == MakeRoom::checkpointed);
+    CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE kind = 'evicted'") == "0");
+    CHECK(fs::file_size(log_file) == 0); // the log was checkpointed and truncated
+    // the log is back inside its allowance: the store is no longer capped
+    extra_log_bytes = 0;
+    CHECK(*s.db->make_room(fence, plenty, 200, 6) == MakeRoom::not_capped);
+}
+
 TEST_CASE("imprint db: make_room reads the settings stored now, not the ones its caller saw",
           "[imprint][db][budget][eviction]") {
     Store s{"yuzu_test_imprint_make_room_now_"};

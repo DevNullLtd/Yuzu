@@ -212,8 +212,10 @@ enum class FencedWrite { stored, stale };
 /// What make_room did. `nothing_to_evict`: no directory below a volume root holds an entry, or the
 /// coverage ceiling blocks the next eviction (the volume reads capped); `not_capped`: the store is
 /// not at its admission target now (the switch is off, the budget is under the minimum, a size
-/// measurement failed, the disk is under its floor, or room already exists), so nothing was evicted.
-enum class MakeRoom { evicted, nothing_to_evict, not_capped, stale };
+/// measurement failed, the disk is under its floor, or room already exists), so nothing was evicted;
+/// `checkpointed`: the used pages are under the target and only the log has outgrown the budget, so the
+/// log was checkpointed and nothing was evicted.
+enum class MakeRoom { evicted, nothing_to_evict, not_capped, checkpointed, stale };
 
 /// A SHA-256 digest: 32 raw bytes.
 using Sha256Digest = std::array<std::uint8_t, 32>;
