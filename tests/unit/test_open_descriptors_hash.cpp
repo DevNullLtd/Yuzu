@@ -758,3 +758,83 @@ TEST_CASE("descriptor identity key: any one value that a write or a swap moves i
     CHECK(image_identity_key(st) == key);
 #endif
 }
+
+// ── the Windows reopen: the decisions of its probe job ─────────────────────
+
+namespace {
+/// The facts of a file on a local disk device, the one answer that is not refused.
+WinFileFacts local_disk_file() {
+    WinFileFacts facts;
+    facts.device_status = 0;
+    facts.device_type = kWinDevDisk;
+    facts.standard_status = 0;
+    return facts;
+}
+} // namespace
+
+TEST_CASE("windows reopen: a refused right and a closed handle keep their own cause",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    CHECK(windows_call_outcome(5) == permission_denied);
+    CHECK(windows_call_outcome(6) == descriptor_closed);
+    for (const std::uint32_t other : {0u, 1u, 32u, 87u, 1450u})
+        CHECK(windows_call_outcome(other) == failed);
+}
+
+TEST_CASE("windows reopen: a file on a local disk device is not refused",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    for (const std::uint32_t device : {kWinDevDisk, kWinDevDiskFs, kWinDevVirtualDisk, kWinDevCdRomFs}) {
+        WinFileFacts facts = local_disk_file();
+        facts.device_type = device;
+        CHECK_FALSE(windows_reopen_refusal(facts));
+    }
+    WinFileFacts local = local_disk_file();
+    local.device_characteristics = 0x20; // some other characteristic, not FILE_REMOTE_DEVICE
+    CHECK_FALSE(windows_reopen_refusal(local));
+}
+
+TEST_CASE("windows reopen: a query that failed or a value that names another object is its own cause",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    WinFileFacts unanswered; // no query was made
+    CHECK(windows_reopen_refusal(unanswered) == failed);
+    WinFileFacts mismatch = local_disk_file();
+    mismatch.device_status = kNtObjectTypeMismatch; // the value now names an object that is not a file
+    CHECK(windows_reopen_refusal(mismatch) == descriptor_reused);
+    WinFileFacts refused_standard = local_disk_file();
+    refused_standard.standard_status = 0xC0000022; // STATUS_ACCESS_DENIED: neither a file nor a device is known
+    CHECK(windows_reopen_refusal(refused_standard) == failed);
+}
+
+TEST_CASE("windows reopen: a directory, a pipe, a socket and a device are not regular files",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    WinFileFacts directory = local_disk_file();
+    directory.directory = true;
+    CHECK(windows_reopen_refusal(directory) == not_regular);
+
+    WinFileFacts pipe = local_disk_file();
+    pipe.device_type = kWinDevNamedPipe;
+    CHECK(windows_reopen_refusal(pipe) == not_regular);
+    WinFileFacts socket = pipe;
+    socket.standard_status = kNtNotImplemented;
+    CHECK(windows_reopen_refusal(socket) == not_regular);
+    for (const std::uint32_t device : {kWinDevMailslot, kWinDevUnknown}) {
+        WinFileFacts other = local_disk_file();
+        other.device_type = device;
+        CHECK(windows_reopen_refusal(other) == not_regular);
+    }
+    WinFileFacts volume = local_disk_file(); // a volume or raw disk refuses the standard query
+    volume.standard_status = kNtInvalidDeviceRequest;
+    CHECK(windows_reopen_refusal(volume) == not_regular);
+}
+
+TEST_CASE("windows reopen: a remote device is unverifiable whatever its volume is called",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    WinFileFacts share = local_disk_file();
+    share.device_characteristics = kWinFileRemoteDevice | 0x20;
+    CHECK(windows_reopen_refusal(share) == unverifiable_filesystem);
+    WinFileFacts redirector = local_disk_file();
+    redirector.device_type = kWinDevNetworkFs;
+    CHECK(windows_reopen_refusal(redirector) == unverifiable_filesystem);
+    // A directory on a remote device is still not a regular file.
+    share.directory = true;
+    CHECK(windows_reopen_refusal(share) == not_regular);
+}

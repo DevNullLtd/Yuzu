@@ -155,12 +155,16 @@ inline constexpr std::uint32_t kWinDevCdRom = 0x02, kWinDevCdRomFs = 0x03, kWinD
                                kWinDevNamedPipe = 0x11, kWinDevNetworkFs = 0x14,
                                kWinDevUnknown = 0x22, kWinDevVirtualDisk = 0x24;
 
+/// FILE_REMOTE_DEVICE, in the characteristics the device type query answers with.
+inline constexpr std::uint32_t kWinFileRemoteDevice = 0x10;
+
 /// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
 /// code. The name is asked for only when the type query answered. A query not made reads as failed.
 struct WinFileFacts {
     std::uint32_t device_status{kNtUnsuccessful}; ///< the device type query
     std::uint32_t device_win32{0};
     std::uint32_t device_type{0};
+    std::uint32_t device_characteristics{0}; ///< FILE_REMOTE_DEVICE and the like
     std::uint32_t standard_status{kNtUnsuccessful}; ///< the standard information query
     std::uint32_t standard_win32{0};
     bool directory{false};

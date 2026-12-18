@@ -13,6 +13,7 @@
 #include <bounded_file_hash.hpp>
 #include <fs_read.hpp>
 #include <image_hash_cache.hpp>
+#include <open_descriptors_win.hpp>
 
 #include <cerrno>
 #include <chrono>
@@ -189,6 +190,46 @@ enum class HashStage : std::uint8_t { process, pin, open, read };
     case fs_read::ReadStatus::changed: return failed;
     }
     return failed;
+}
+
+/// The outcome of a failed Windows call on the way to the file: a refused right keeps its own cause, a
+/// handle that is not open is a closed descriptor. Any other code is `failed`, and the caller keeps it.
+[[nodiscard]] constexpr DescriptorHashOutcome windows_call_outcome(std::uint32_t win32) noexcept {
+    using enum DescriptorHashOutcome;
+    switch (win32) {
+    case kWinAccessDenied: return permission_denied;
+    case kWinInvalidHandle: return descriptor_closed;
+    default: return failed;
+    }
+}
+
+/// Why the file behind a duplicated Windows handle is not opened for a hash, from the device and the
+/// standard information queries alone; nothing for a file on a local disk device. A query that failed is
+/// `failed` (the caller keeps its code). A value that now names another kind of object is
+/// `descriptor_reused`. A pipe, socket, mailslot, other device or directory is `not_regular`. A remote
+/// device is `unverifiable_filesystem` whatever its volume calls itself: a share of an NTFS volume
+/// answers "NTFS" too.
+[[nodiscard]] constexpr std::optional<DescriptorHashOutcome>
+windows_reopen_refusal(const WinFileFacts& facts) noexcept {
+    using enum DescriptorHashOutcome;
+    if (facts.device_status == kNtObjectTypeMismatch)
+        return descriptor_reused;
+    if (facts.device_status != 0)
+        return failed;
+    switch (win_kind_of(facts)) {
+    case DescriptorKind::file:
+        break;
+    case DescriptorKind::other:
+        return facts.device_type == kWinDevMailslot || facts.device_type == kWinDevNamedPipe ||
+                       facts.device_type == kWinDevUnknown
+                   ? not_regular
+                   : failed;
+    default:
+        return not_regular;
+    }
+    if (facts.device_type == kWinDevNetworkFs || (facts.device_characteristics & kWinFileRemoteDevice) != 0)
+        return unverifiable_filesystem;
+    return std::nullopt;
 }
 
 // ── names of other streams of one file ──────────────────────────────────────
