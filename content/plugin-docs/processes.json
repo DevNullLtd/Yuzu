@@ -1216,6 +1216,7 @@
     "changelog": [
       "changelog.d/2026-12-16-processes-detail-and-filters.added.md",
       "changelog.d/2026-12-16-processes-filter-refusals.changed.md",
+      "changelog.d/2026-12-17-processes-list-cut-names.changed.md",
       "changelog.d/2026-12-17-processes-query-cut-names.fixed.md"
     ],
     "definitions": [
