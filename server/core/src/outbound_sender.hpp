@@ -41,6 +41,7 @@
 #include "outbound_enqueue_service.hpp"
 #include "outbound_prepare.hpp"
 #include "outbound_request.hpp"
+#include "outbound_transport.hpp"
 
 namespace yuzu {
 class MetricsRegistry;

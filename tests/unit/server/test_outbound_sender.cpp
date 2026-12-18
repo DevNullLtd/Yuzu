@@ -635,6 +635,53 @@ TEST_CASE("sender: a stale settle writes only late evidence and counts", "[outbo
     CHECK(rig.backend.marked.empty());
 }
 
+TEST_CASE("sender: leadership lost between the intent and the settle still records the late "
+          "result and counts it",
+          "[outbound_sender]") {
+    Rig rig;
+    // The fence goes away once the intent is written (the elector knows it lost leadership).
+    rig.backend.on_intent = [&rig] {
+        rig.fence = std::nullopt;
+    };
+    rig.tick();
+    CHECK(rig.transport.sends == 1);
+    CHECK(rig.backend.settles.empty()); // no settle ran: the request state is not touched
+    REQUIRE(rig.backend.late.size() == 1);
+    CHECK(rig.backend.late[0].first == kToken);
+    CHECK(rig.backend.late[0].second == "delivered");
+    CHECK(rig.counter("yuzu_server_outbound_stale_settlements_total") == 1.0);
+    CHECK(rig.backend.releases.empty());
+    CHECK(rig.backend.marked.empty());
+    CHECK_FALSE(rig.logged("audit:outbound.request.outcome"));
+}
+
+TEST_CASE("sender: an exception after the send with no fence still records the late result",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.backend.on_intent = [&rig] {
+        rig.fence = std::nullopt;
+    };
+    rig.transport.throws = true;
+    rig.tick();
+    CHECK(rig.backend.settles.empty());
+    REQUIRE(rig.backend.late.size() == 1);
+    CHECK(rig.backend.late[0].second == "exception");
+    CHECK(rig.counter("yuzu_server_outbound_stale_settlements_total") == 1.0);
+}
+
+TEST_CASE("sender: a settle that errors records the late result and does not count a stale "
+          "settlement",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.backend.settle_result = std::unexpected(Err::DbError);
+    rig.tick();
+    CHECK(rig.backend.settles.size() == 1);
+    REQUIRE(rig.backend.late.size() == 1);
+    CHECK(rig.backend.late[0].second == "delivered");
+    CHECK(rig.counter("yuzu_server_outbound_stale_settlements_total") == 0.0);
+    CHECK_FALSE(rig.logged("audit:outbound.request.outcome"));
+}
+
 TEST_CASE("sender: a failed outcome audit never re-sends and leaves audit_owed set",
           "[outbound_sender]") {
     Rig rig;

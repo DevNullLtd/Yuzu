@@ -1169,6 +1169,37 @@ TEST_CASE("AuthManager lifecycle guard: the advisory read and the grant read cou
 }
 
 
+// PR 1.6: the outbound sender's first-release submitter check asks this one predicate (wired in
+// server.cpp). These cases pin what it does TODAY, so PR 1.8's replacement (the
+// `OutboundRequest:Execute` securable) changes a test on purpose: only a durable Administrator
+// grant row answers true; a legacy admin account with no row answers false (the sender denies it),
+// whether or not RBAC enforcement is on; an SSO-shaped id is looked up as a `user` principal.
+TEST_CASE("outbound sender submitter check: holds_administrator_grant answers by grant row only",
+          "[pg][auth_db][lifecycle_guard][outbound_sender]") {
+    ManagerFx f;
+    REQUIRE_FALSE(f.rbac.is_rbac_enabled()); // RBAC enforcement is off in this fixture
+    seed(f.db, "legacy_admin", Role::admin);
+    seed(f.db, "granted_admin", Role::user);
+    grant(f.rbac, "granted_admin");
+
+    SECTION("enforcement off: a legacy admin with no grant row is not an Administrator here") {
+        CHECK(f.mgr.holds_administrator_grant("legacy_admin") == std::optional<bool>{false});
+        CHECK(f.mgr.holds_administrator_grant("granted_admin") == std::optional<bool>{true});
+        CHECK(f.mgr.holds_administrator_grant("nobody") == std::optional<bool>{false});
+    }
+    SECTION("enforcement on gives the same answers") {
+        REQUIRE(f.rbac.set_rbac_enforcement(true, "root").has_value());
+        CHECK(f.mgr.holds_administrator_grant("legacy_admin") == std::optional<bool>{false});
+        CHECK(f.mgr.holds_administrator_grant("granted_admin") == std::optional<bool>{true});
+    }
+    SECTION("an SSO-shaped id is looked up as a user principal id, byte for byte") {
+        CHECK(f.mgr.holds_administrator_grant("oidc:sub-123") == std::optional<bool>{false});
+        REQUIRE(f.rbac.assign_role({"user", "oidc:sub-123", "Administrator"}).has_value());
+        CHECK(f.mgr.holds_administrator_grant("oidc:sub-123") == std::optional<bool>{true});
+        CHECK(f.mgr.holds_administrator_grant("OIDC:sub-123") == std::optional<bool>{false});
+    }
+}
+
 TEST_CASE("lifecycle guard: both guarded transactions run under the lock and idle-in-transaction "
           "bounds, transaction-locally",
           "[pg][auth_db][lifecycle_guard]") {

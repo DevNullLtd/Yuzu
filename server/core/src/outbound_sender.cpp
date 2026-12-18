@@ -13,6 +13,7 @@
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
 #include "outbound_request_store.hpp"
+#include "outbound_transport.hpp"
 #include "web_utils.hpp"
 
 namespace yuzu::server::outbound {
@@ -88,19 +89,18 @@ public:
             return;
         }
         token_ = *rec_.attempt_token;
-        bool intent_written = false;
         try {
-            if (!before_send(intent_written))
+            if (before_send() == BeforeSend::Stop)
                 return;
         } catch (const std::exception& e) {
             // Before the intent insert nothing was sent: hold the request.
             spdlog::error("outbound_sender: request {}: exception before the send: {}", rec_.id,
                           e.what());
-            if (!intent_written)
+            if (!intent_tried_)
                 finish_unsent_quietly(SendRefusal::InternalError);
             return;
         } catch (...) {
-            if (!intent_written)
+            if (!intent_tried_)
                 finish_unsent_quietly(SendRefusal::InternalError);
             return;
         }
@@ -204,9 +204,13 @@ private:
         } catch (...) {}
     }
 
-    /// Steps 3 to 8 of the attempt. false: the attempt ends (a refusal was written, or no send is
-    /// possible). `intent_written` is set once the intent insert was tried.
-    bool before_send(bool& intent_written) {
+    /// What steps 3 to 8 of the attempt came to: Stop ends the attempt (a refusal was written, or
+    /// no send is possible).
+    enum class BeforeSend { Proceed, Stop };
+
+    /// Steps 3 to 8 of the attempt. `intent_tried_` is set once the intent insert was tried: an
+    /// exception from then on is ambiguous, never "not sent".
+    BeforeSend before_send() {
         // 3. Reauthorise on one snapshot of the connection.
         switch (deps_.authority.check(rec_.submitter)) {
         case AuthorityVerdict::Permitted:
@@ -214,11 +218,11 @@ private:
         case AuthorityVerdict::Denied:
             finish_unsent(SendRefusal::SubmitterNotPermitted,
                           std::string{send_refusal_name(SendRefusal::SubmitterNotPermitted)});
-            return false;
+            return BeforeSend::Stop;
         case AuthorityVerdict::Unknown:
             finish_unsent(SendRefusal::AuthorityUnavailable,
                           std::string{send_refusal_name(SendRefusal::AuthorityUnavailable)});
-            return false;
+            return BeforeSend::Stop;
         }
         const auto connection = deps_.backend.connection(rec_.connection_id);
         if (!connection) {
@@ -227,12 +231,12 @@ private:
                                       ? SendRefusal::ConnectionRemoved
                                       : SendRefusal::StoreUnavailable;
             finish_unsent(r, std::string{send_refusal_name(r)});
-            return false;
+            return BeforeSend::Stop;
         }
         const Connection& snapshot = *connection;
         const auto refuse = [&](SendRefusal r) {
             finish_unsent(r, std::string{send_refusal_name(r)});
-            return false;
+            return BeforeSend::Stop;
         };
         if (snapshot.paused)
             return refuse(SendRefusal::ConnectionPaused);
@@ -284,7 +288,7 @@ private:
             return refuse(SendRefusal::InternalError);
         if (!values) {
             finish_unsent(SendRefusal::RenderFault, "render_bad_variables");
-            return false;
+            return BeforeSend::Stop;
         }
         std::optional<PreparedSend> prepared;
         {
@@ -297,7 +301,7 @@ private:
                 // A deterministic fault: retrying would loop (#10490).
                 finish_unsent(SendRefusal::RenderFault,
                               "render_" + std::string{render_fault_name(rendered.error())});
-                return false;
+                return BeforeSend::Stop;
             }
             // 7. Prepare: always https; the transport still vets every resolved address.
             auto made = to_prepared_request(std::move(*rendered), "https", snapshot.host_port(),
@@ -319,25 +323,25 @@ private:
         // 8. The send intent: the audit row first (fail closed), then the durable attempt row.
         if (!deps_.fence || !fence()) {
             spdlog::warn("outbound_sender: request {}: leadership lost before the intent", rec_.id);
-            return false;
+            return BeforeSend::Stop;
         }
         if (!audit(kIntentAction, "attempted", base_detail()))
             return refuse(SendRefusal::AuditUnavailable);
         const auto f = fence();
         if (!f)
-            return false;
-        intent_written = true;
+            return BeforeSend::Stop;
+        intent_tried_ = true;
         const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);
         if (!intent) {
             spdlog::warn("outbound_sender: request {}: the intent insert failed ({}); not sent",
                          rec_.id, request_error_name(intent.error()));
-            return false;
+            return BeforeSend::Stop;
         }
         if (!*intent) {
             spdlog::info("outbound_sender: request {}: the intent was refused; not sent", rec_.id);
-            return false;
+            return BeforeSend::Stop;
         }
-        return true;
+        return BeforeSend::Proceed;
     }
 
     /// Steps 9 to 14.
@@ -391,30 +395,47 @@ private:
                          rec_.id, label);
     }
 
-    /// 13 and 14: settle, or on a stale answer record the late result; then the outcome audit.
+    /// Insert-only evidence of what the send returned. Not fenced (it records a former leader's
+    /// result), changes no request state, and a result already stored is never replaced.
+    void record_late(const SettleSpec& spec) {
+        const auto late = deps_.backend.record_late_result(rec_.id, token_, spec.result);
+        if (!late)
+            spdlog::warn("outbound_sender: request {}: the late result was not stored", rec_.id);
+    }
+
+    void count_stale() const {
+        if (deps_.metrics)
+            deps_.metrics->counter(kStaleMetric).increment();
+    }
+
+    /// 13 and 14: settle, or when the settle cannot run or is stale record the late result; then
+    /// the outcome audit. A result the sender knows is never dropped: the request itself is left
+    /// to expire and be reclaimed as ambiguous.
     void settle_with(const SettleSpec& spec) {
         const auto f = fence();
         if (!f) {
+            // Leadership is known lost: the settle cannot run, which is the stale case.
             spdlog::warn("outbound_sender: request {}: leadership lost before the settle; the "
-                         "claim will expire as ambiguous",
+                         "late result is recorded and the claim will expire as ambiguous",
                          rec_.id);
+            count_stale();
+            record_late(spec);
             return;
         }
         const auto settled = deps_.backend.settle(rec_.id, token_, spec, *f);
         if (!settled) {
+            // Unknown whether the settle committed; the late result is insert-only and a no-op
+            // when it did. Not counted: the settle was not found stale.
             spdlog::error("outbound_sender: request {}: settle failed ({}); the claim will "
                           "expire as ambiguous",
                           rec_.id, request_error_name(settled.error()));
+            record_late(spec);
             return;
         }
         if (!*settled) {
             // Stale: another leader owns the request. Only evidence is written, no state.
-            if (deps_.metrics)
-                deps_.metrics->counter(kStaleMetric).increment();
-            const auto late = deps_.backend.record_late_result(rec_.id, token_, spec.result);
-            if (!late)
-                spdlog::warn("outbound_sender: request {}: the late result was not stored",
-                             rec_.id);
+            count_stale();
+            record_late(spec);
             return;
         }
         const std::string detail =
@@ -438,6 +459,7 @@ private:
     const RequestDefinition* definition_ = nullptr;
     std::optional<PreparedSend> prepared_;
     HeaderWipe wipe_;
+    bool intent_tried_ = false;
 };
 
 } // namespace

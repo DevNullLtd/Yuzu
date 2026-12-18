@@ -61,7 +61,7 @@ MUTANTS = [
         ("const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);",
          "const std::expected<bool, RequestError> intent = true;\n        static_cast<void>(f);")]),
     ("06-send-despite-refused-intent", "outbound_sender.cpp", [
-        ("        if (!*intent) {\n            spdlog::info(\"outbound_sender: request {}: the intent was refused; not sent\", rec_.id);\n            return false;\n        }\n",
+        ("        if (!*intent) {\n            spdlog::info(\"outbound_sender: request {}: the intent was refused; not sent\", rec_.id);\n            return BeforeSend::Stop;\n        }\n",
          "        if (!*intent) {\n            spdlog::info(\"outbound_sender: request {}: the intent was refused; not sent\", rec_.id);\n        }\n")]),
     ("07-reclaim-returns-to-pending", "outbound_request_store.cpp", [
         ("THEN 'needs_resolution' ELSE 'retry_wait' END", "THEN 'needs_resolution' ELSE 'pending' END")]),
@@ -108,6 +108,9 @@ MUTANTS = [
         ("if (!leading || stopping || !room) {", "if (stopping || !room) {")]),
     ("25-recheck-ignores-claim-room", "outbound_sender.cpp", [
         ("if (!leading || stopping || !room) {", "if (!leading || stopping) {")]),
+    ("26-late-result-skipped-without-a-fence", "outbound_sender.cpp", [
+        ("            count_stale();\n            record_late(spec);\n            return;\n        }\n        const auto settled",
+         "            return;\n        }\n        const auto settled")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

@@ -368,7 +368,7 @@
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_store.hpp"
-#include "outbound_sender.hpp" // PR 1.6: the sender (reaches the transport through outbound_prepare.hpp)
+#include "outbound_sender.hpp" // PR 1.6: the sender (its header includes the transport header)
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
 #include "patch_manager.hpp"
