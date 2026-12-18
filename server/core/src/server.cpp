@@ -366,6 +366,8 @@
 #include "offload_target_store.hpp"
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_request_store.hpp"
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
 #include "patch_manager.hpp"
@@ -9553,6 +9555,39 @@ public:
             }
         }
 
+        // OutboundRequestStore and the enqueue service (#9382, ADR-0078): born on Postgres,
+        // authoritative, fail-closed. They read the connection store and the catalogue, so they
+        // are built after it and torn down before it. Nothing submits or sends a request yet.
+        if (pg_pool_ && !startup_failed_ && outbound_connection_store_) {
+            outbound_request_store_ = std::make_unique<outbound::OutboundRequestStore>(*pg_pool_);
+            if (!outbound_request_store_->is_open()) {
+                spdlog::error(
+                    "[PG] Refusing to start: outbound request store migration/open failed");
+                startup_failed_ = true;
+            } else {
+                outbound_request_store_->set_metrics(&metrics_);
+                outbound_submit_backend_ = std::make_unique<outbound::StoreSubmitBackend>(
+                    *outbound_request_store_, *outbound_connection_store_);
+                // The sink reads `audit_store_` at call time; stop() resets the service first.
+                outbound_enqueue_service_ = std::make_unique<outbound::OutboundEnqueueService>(
+                    *outbound_submit_backend_, *outbound_catalogue_,
+                    [this](const outbound::SubmitAuditRow& row) {
+                        if (!audit_store_ || !audit_store_->is_open())
+                            return false;
+                        return audit_store_->log({.timestamp = std::time(nullptr),
+                                                  .principal = row.principal,
+                                                  .principal_role = "",
+                                                  .action = row.action,
+                                                  .target_type = "OutboundRequest",
+                                                  .target_id = row.target_id,
+                                                  .detail = row.detail + " correlation_id=" +
+                                                            row.correlation_id,
+                                                  .result = row.result});
+                    });
+                outbound_enqueue_service_->set_metrics(&metrics_);
+            }
+        }
+
         // Phase 7: Inventory Store (Issue 7.17) — generic per-source blob store,
         // migrated to Postgres (ADR-0006/0008/0009/0037, schema `inventory_store`).
         // Coexists with the typed SoftwareInventoryStore below (that store's own
@@ -14039,6 +14074,11 @@ public:
         offload_secret_codec_.reset();
         // The outbound connection store borrows its codec and the codec borrows
         // auth_key_provider_: store, hook, codec, before the provider below.
+        // The enqueue service reads the request and connection stores through the backend: it
+        // goes first, then the backend, then the request store, then the connection store.
+        outbound_enqueue_service_.reset();
+        outbound_submit_backend_.reset();
+        outbound_request_store_.reset();
         outbound_connection_store_.reset();
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
@@ -29027,6 +29067,11 @@ private:
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
+    // destroyed before it: the service, then the backend, then the request store.
+    std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
+    std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
+    std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
 
     // Phase 7: Inventory Store (Issue 7.17)
     std::unique_ptr<InventoryStore> inventory_store_;

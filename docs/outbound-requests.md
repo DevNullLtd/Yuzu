@@ -1,0 +1,97 @@
+# Outbound requests
+
+A request is one outbound call the server has agreed to make: which request definition (from a
+shipped pack, [`outbound-pack-format.md`](outbound-pack-format.md)) to send, to which
+[connection](outbound-connections.md), with which variable values. The server holds requests in
+Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-store.md)) and
+queues them through one door, the enqueue service.
+
+Nothing sends a request yet and there is no way to submit one. The sender and the submit surface
+are later releases. This page describes what a queued request is and the rules the queue keeps.
+
+## States
+
+| State | Meaning |
+|---|---|
+| `pending` | queued, not yet claimed |
+| `sending` | claimed by a sender (later release) |
+| `retry_wait` | not sent or not delivered; waits to be tried again (later release) |
+| `needs_resolution` | the outcome is unknown; waits for an operator (later release) |
+| `delivered`, `dead`, `cancelled`, `abandoned` | finished (later release) |
+| `expired` | finished unsent: it was not sent before its expiry |
+
+This release makes two moves: a new request is `pending`, and a `pending` or `retry_wait` request
+whose expiry has passed becomes `expired` with the reason `expired_unsent`. A request that is
+`sending` never expires: its attempt finishes first. The full table of allowed moves is in
+`outbound_request.hpp` and is checked by a test over every pair of states.
+
+## What a submit checks
+
+The enqueue service refuses a submit, and stores nothing, when:
+
+1. the request store or the connection store is not open;
+2. the submitter is empty or over 256 bytes, the caller key is not 1 to 128 characters of letters,
+   digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
+3. no loaded pack has the definition;
+4. the connection does not exist (a connection store failure is an error, never "no such
+   connection"), is paused, or does not allow the definition;
+5. the variables are refused by the definition, or the rendered request would be over the size
+   limit. The request is rendered once to find out, with a placeholder in place of the key that a
+   receiver-dedup definition sends; the rendered bytes are discarded;
+6. the audit store cannot store the `attempted` row. No row, no queued request.
+
+Every one of these checks is advisory. A connection can be paused, changed or deleted after the
+check, so the sender repeats each of them on the claimed request. Nothing here opens a credential.
+
+## Caller key and deduplication
+
+A caller key is optional. It is scoped to the submitter, the connection and the definition, so two
+submitters can use the same key, and one cannot learn that another used it. A request with a key
+is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
+the connection, the registry version and the canonical variable bytes.
+
+- The same key and the same payload returns the first request, with `existing`, whatever its state,
+  and even when the queue is full.
+- The same key and another payload is refused as `key_conflict`.
+- A pack edited without a version bump is another pack (its digest differs), so a key does not
+  return a request made against the old text.
+- A finished request keeps its key: to try again after `dead` or `expired`, use a new key.
+
+## The queue cap
+
+One global cap, no per-connection quota: at most 10,000 requests in `pending`, `sending`,
+`retry_wait` or `needs_resolution`, holding at most 64 MiB of rendered body bytes. A submit over
+the cap is refused as `queue_full` (retry after 30 seconds). A request waiting for an operator
+holds capacity until the operator acts. The cap check and the insert run under one advisory lock,
+so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
+acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
+its statements within 2 and 5 seconds is refused as `busy`.
+
+## Timestamps
+
+Every timestamp is written by Postgres (`now()`). No server clock value is bound into a statement.
+
+## Known limits
+
+- **Payloads are kept.** Requests, including their variable values, stay in Postgres until a
+  retention release adds a delete. Variables can hold `Personal`-class values, and they are not
+  encrypted at rest. A credential is never in them: it is injected at send time.
+- **Queued requests of a deleted connection** are not removed with it (there is no foreign key
+  between the two stores). The sender will end each as `dead` with the reason `connection_removed`.
+- **Submit checks are advisory** (above).
+- **Nothing sends and nothing submits yet.**
+
+## Audit
+
+A submit writes `outbound.request.submit` rows: `attempted` first, then `success` or `failure`.
+The detail names the connection id, pack, definition and the first 16 characters of the payload
+digest, and, on success, the state and whether the request already existed. It never holds a
+variable value or the caller key (only whether there was one).
+
+## Start-up and observability
+
+The server refuses to start if it cannot migrate the schema or if a table, column, column type, the
+unique anchor, the `id` default or the `audit_owed` index is missing. Metrics (no label names a
+connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
+`yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
+`yuzu_server_outbound_submit_refused_total{reason}`.
