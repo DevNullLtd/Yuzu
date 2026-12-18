@@ -97,7 +97,8 @@ MUTANTS = [
         ('"claim_expires_at = now() + make_interval(secs => $1::double precision), "',
          '"claim_expires_at = to_timestamp(0) + make_interval(secs => $1::double precision), "')]),
     ("22-reclaim-after-intent-does-not-set-audit-owed", "outbound_request_store.cpp", [
-        ('audit_owed = r.audit_owed OR " + kHadIntent +', 'audit_owed = r.audit_owed " +')]),
+        ('audit_owed = r.audit_owed OR " +\n            kHadIntent +\n            ", attempt_token = NULL',
+         'audit_owed = r.audit_owed" +\n            ", attempt_token = NULL')]),
     ("23-reclaim-fence-removed", "outbound_request_store.cpp", [
         ('fence_sql(fence) +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";',
          'std::string{"true"} +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";')]),
