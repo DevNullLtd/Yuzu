@@ -598,7 +598,7 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
-TEST_CASE("imprint baseline: a walk over a volume removes the names it no longer lists", "[imprint][baseline]") {
+TEST_CASE("imprint baseline: a walk over a volume removes the names it does not list", "[imprint][baseline]") {
     Rig r;
     r.add_file("/r/a/x", 11);
     r.add_file("/r/a/y", 12);
@@ -613,7 +613,7 @@ TEST_CASE("imprint baseline: a walk over a volume removes the names it no longer
     CHECK(*r.db->entry_count() == 2);
     CHECK(r.text("SELECT count(*) FROM files") == "2");
 
-    // A file replaced by a link: the name no longer holds a file.
+    // A file replaced by a link: the name holds a link, not a file.
     r.remove("/r/a/x");
     r.tree.add_link("/r/a/x");
     r.rewalk();

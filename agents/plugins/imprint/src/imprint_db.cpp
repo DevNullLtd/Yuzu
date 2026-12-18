@@ -1828,7 +1828,7 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
             return fail(std::move(added.error()));
     }
 
-    // The names the listings no longer hold: each goes with the file it leaves without a name, and a
+    // The names the listings do not hold: each goes with the file it leaves without a name, and a
     // directory is marked, to be purged in bounded batches.
     std::vector<int64_t> doomed;
     for (const auto& gone : removals) {
