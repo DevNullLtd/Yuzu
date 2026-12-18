@@ -109,14 +109,6 @@ inline constexpr std::string_view kContainerFormatKey = "container.format";
 
 namespace detail {
 
-[[nodiscard]] inline std::string ascii_lower(const std::string& name) {
-    std::string out = name;
-    for (char& c : out)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    return out;
-}
-
 [[nodiscard]] inline std::span<const unsigned char> bytes_of(std::string_view s) noexcept {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
@@ -158,7 +150,7 @@ namespace detail {
 [[nodiscard]] inline cd::ParsedFile parse_ssh_file(const std::string& name, std::string_view bytes, bool by_name,
                                                    sc::Budget& budget) {
     cd::ParsedFile out;
-    const sc::SshGrammar grammar = ssh_grammar_of(detail::ascii_lower(name)).value_or(sc::SshGrammar::bare_keys);
+    const sc::SshGrammar grammar = ssh_grammar_of(sc::ascii_lower(name)).value_or(sc::SshGrammar::bare_keys);
     const std::string_view format = grammar == sc::SshGrammar::authorized_keys ? "ssh_authorized_keys"
                                     : grammar == sc::SshGrammar::known_hosts   ? "ssh_known_hosts"
                                                                                 : "ssh_public_key";
@@ -287,7 +279,7 @@ namespace detail {
 // sniff of one is made. Every other name is skipped.
 
 [[nodiscard]] inline cd::Admit ssh_user_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     return lower == "authorized_keys" || lower == "authorized_keys2" || lower == "known_hosts" ||
                    (lower.size() > 4 && lower.ends_with(".pub"))
                ? cd::Admit::read
@@ -295,7 +287,7 @@ namespace detail {
 }
 
 [[nodiscard]] inline cd::Admit gnupg_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     return lower == "pubring.gpg" || lower == "trustedkeys.gpg" || lower == "pubring.kbx" || lower == "trustedkeys.kbx"
                ? cd::Admit::read
                : cd::Admit::skip;
@@ -306,7 +298,7 @@ namespace detail {
 /// whole with no key blob (the file GnuPG writes on its first use), which says nothing.
 [[nodiscard]] inline cd::FileParser key_dir_parser() {
     return [](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
-        const std::string lower = detail::ascii_lower(name);
+        const std::string lower = sc::ascii_lower(name);
         const KeyFormat format = ssh_grammar_of(lower) ? KeyFormat::ssh : lower.ends_with(".kbx") ? KeyFormat::keybox : KeyFormat::openpgp;
         return parse_key_file(name, bytes, format, true, budget);
     };
@@ -314,7 +306,7 @@ namespace detail {
 
 /// The private-key file a public key file sits beside: `X.pub` and `X-cert.pub` name `X`; any other name, none.
 [[nodiscard]] inline std::string ssh_key_sibling(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     if (lower.ends_with("-cert.pub") && name.size() > 9)
         return name.substr(0, name.size() - 9);
     if (lower.ends_with(".pub") && name.size() > 4)
@@ -337,14 +329,14 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 /// The machine's SSH directory: the system known_hosts and the host PUBLIC keys. A host private key (`ssh_host_*_key`),
 /// authorized_keys and sshd_config are skipped and never opened.
 [[nodiscard]] inline cd::Admit ssh_machine_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     return lower == "ssh_known_hosts" || (lower.size() > 4 && lower.ends_with(".pub")) ? cd::Admit::read : cd::Admit::skip;
 }
 
 /// A system keyring directory: the keyring extensions, the distribution key files (`RPM-GPG-KEY-*`) and a GnuPG keybox.
 /// `secring.gpg` and every other name are skipped.
 [[nodiscard]] inline cd::Admit keyring_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     if (lower == "secring.gpg")
         return cd::Admit::skip;
     if (lower.ends_with(".gpg") || lower.ends_with(".pgp") || lower.ends_with(".asc") || lower.ends_with(".kbx") ||

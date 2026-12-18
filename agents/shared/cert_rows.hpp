@@ -417,6 +417,16 @@ inline constexpr std::array<std::string_view, 12> kRowKinds = {
 
 // ---- row text ----
 
+/// `s` with the letters A to Z in lower case and every other byte as it is: ASCII only, whatever the C locale. The one
+/// spelling every name and token comparison of the certificate code folds with.
+[[nodiscard]] inline std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
 namespace detail {
 
 /// One value as a column: C0 controls and DEL shown as a space, then the shared row escaping.

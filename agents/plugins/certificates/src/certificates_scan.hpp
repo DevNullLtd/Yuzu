@@ -133,18 +133,9 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
     return dot == std::string_view::npos || dot == 0 ? std::string_view{} : lower.substr(dot);
 }
 
-/// `name` in ASCII lower case: the one spelling every name rule compares.
-[[nodiscard]] inline std::string lower_of(const std::string& name) {
-    std::string lower = name;
-    for (char& c : lower)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    return lower;
-}
-
 /// What the root does with a file named `name`: the whole candidate rule, from the name alone.
 [[nodiscard]] inline cd::Admit candidate(const std::string& name) {
-    const std::string lower = lower_of(name);
+    const std::string lower = shc::ascii_lower(name);
     const auto in = [](const auto& table, std::string_view v) { return std::ranges::find(table, v) != table.end(); };
     if (in(kNeverOpenedNames, lower))
         return cd::Admit::skip;
@@ -367,11 +358,11 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
 }
 
 [[nodiscard]] inline bool has_relative_extension(const std::string& name) {
-    return std::ranges::find(kRelativeExtensions, extension_of(lower_of(name))) != kRelativeExtensions.end();
+    return std::ranges::find(kRelativeExtensions, extension_of(shc::ascii_lower(name))) != kRelativeExtensions.end();
 }
 
 [[nodiscard]] inline bool has_keystore_extension(const std::string& name) {
-    const std::string lower = lower_of(name);
+    const std::string lower = shc::ascii_lower(name);
     const std::string_view ext = extension_of(lower);
     return ext == ".bks" || ext == ".keystore" || ext == ".truststore" || ext == ".ks" || lower == "cacerts" ||
            lower == "jssecacerts";
@@ -668,7 +659,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     };
     // the names of a catalogue, a JWK file and a profile are read by their own reader, whatever the first bytes are
     {
-        const std::string lower = lower_of(name);
+        const std::string lower = shc::ascii_lower(name);
         if (extension_of(lower) == ".cat")
             return detail::parse_catalogue(bytes, budget);
         if (detail::is_jwk_name(lower))
@@ -688,7 +679,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         return kind.has_value();
     };
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
-    if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
+    if (const auto grammar = ssh::ssh_grammar_of(shc::ascii_lower(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
         return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false, budget);
     switch (sniff_magic(bytes)) {
     case Magic::keybox:
@@ -955,7 +946,7 @@ struct KeyDirAt {
     for (std::size_t at = 0; at <= path.size();) {
         const std::size_t slash = path.find('/', at);
         const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
-        const std::string component = lower_of(std::string(path.substr(at, end - at)));
+        const std::string component = shc::ascii_lower(std::string(path.substr(at, end - at)));
         for (std::size_t i = 0; i < kLinuxUserKeyRoots.size(); ++i)
             if (component == kLinuxUserKeyRoots[i].path)
                 return KeyDirAt{i, end};
