@@ -516,7 +516,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         return out;
     }
     if (!file.ok) {
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::unsupported, "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     if (file.dropped)
@@ -604,7 +604,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         return out;
     }
     if (profile.binary_plist || profile.kind.empty()) {
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::unsupported, "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     std::size_t index = 0;
@@ -660,7 +660,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         if (relative_name)
             cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, bytes.size() > shc::kMaxObjectBytes ? cd::Reason{"over_object_bound"} : cd::Reason{"unreadable_file"}});
         else if (!tier2)
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::unsupported, "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     };
     // the names of a catalogue, a JWK file and a profile are read by their own reader, whatever the first bytes are
     {

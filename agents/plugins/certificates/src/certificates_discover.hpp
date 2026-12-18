@@ -1434,7 +1434,7 @@ struct Located {
             if (path.size() > sc::kMaxIdentityFieldBytes)
                 return emit_gap(path, {CoverageState::partial, "name_too_long"});
             if (admit == Admit::unsupported) // recognised by name, never read
-                return emit_gap(path, {CoverageState::unsupported, "format_unsupported"});
+                return emit_gap(path, {CoverageState::partial, "format_unsupported"});
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
@@ -1819,10 +1819,6 @@ struct SourceRun {
     bool continues = false;
 };
 
-[[nodiscard]] inline bool is_gap(const SourceStatus& s) noexcept {
-    return s.state != CoverageState::complete && s.reason != "slice_continues";
-}
-
 /// The answer in flight: the writer, the trailer's query tag and the result the caller gets back.
 struct SliceAnswer {
     SliceResult result;
@@ -2022,7 +2018,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             s.unanswered = chunk.unanswered;
         if (!chunk.ok) {
             run.status = chunk.failure;
-            if (is_gap(run.status))
+            if (sc::is_gap(run.status.state))
                 ++s.gaps;
             break;
         }
@@ -2036,7 +2032,8 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         for (const SourceStatus& g : chunk.gaps) {
             if (run.status.state == CoverageState::complete)
                 run.status = g;
-            ++s.gaps;
+            if (sc::is_gap(g.state))
+                ++s.gaps;
         }
         for (std::size_t ii = 0; ii < chunk.items.size() && !s.ended; ++ii) {
             Item& item = chunk.items[ii];
@@ -2062,7 +2059,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
     if (!s.ended && run.status.state != CoverageState::complete && run.status.reason.empty())
         run.status.reason = "read_failed";
     if (run.continues && run.status.state == CoverageState::complete)
-        run.status = {CoverageState::partial, "slice_continues"};
+        run.status = {CoverageState::continuing, {}};
 }
 
 /// The coverage rows (their room was reserved), the cursor and the trailer.

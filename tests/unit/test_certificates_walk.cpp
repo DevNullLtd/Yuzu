@@ -1314,7 +1314,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
 
     // a hook that throws is contained: it ends the slice as the action's stop does (an interrupted answer with a cursor), it
     // is never a clean answer, never a gap on a directory or a file that was not at fault and never a failed slice. The
-    // root's listing is the first paced call: the slice ends at once, reads nothing, and the unit is partial|slice_continues
+    // root's listing is the first paced call: the slice ends at once, reads nothing, and the unit is continuing
     Rig throwing;
     throwing.add("/r/a.pem", leaf_pem());
     cw::WalkCtx ctx;
@@ -1329,7 +1329,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     for (const auto& row : listing.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             unit_state = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(unit_state == "partial|slice_continues");
+    CHECK(unit_state == "continuing|-");
     // a hook that throws only in a content read cuts that file's read: the file is read again by the next slice, it is no
     // gap, and the slice ends with no certificate (the root's listing is the first paced call, the read of a.pem the second)
     Rig reads;
@@ -1349,7 +1349,7 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     for (const auto& row : read_answer.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             read_unit = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(read_unit == "partial|slice_continues");
+    CHECK(read_unit == "continuing|-");
     // the control: the same walk with a hook that does not throw delivers the file and the unit is complete
     Rig fine;
     fine.add("/r/a.pem", leaf_pem());

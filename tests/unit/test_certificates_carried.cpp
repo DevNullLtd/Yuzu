@@ -1235,13 +1235,13 @@ TEST_CASE("carried sniff: a PE and a Mach-O image are images and never a hit for
     CHECK_FALSE(scan::sniff_hit(java_class));
 }
 
-TEST_CASE("carried sniff: an image under the name of a certificate file is unsupported, and a text file named like an image says nothing",
+TEST_CASE("carried sniff: an image under the name of a certificate file is a format_unsupported gap, and a text file named like an image says nothing",
           "[certificates_carried][sniff]") {
     const Image pe = build_pe(kBlob, 1024);
     Bytes held = pe.bytes;
     const cd::ParsedFile parsed = scan::parse_scan_file("odd.pem", held);
     CHECK(parsed.objects.empty());
-    CHECK(has_gap(parsed.gaps, "unsupported", "format_unsupported"));
+    CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     Tree tree;
     tree.files["/r/notes.exe"] = "just text, no image";
     const Walked w = walk_scan(tree);

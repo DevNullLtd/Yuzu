@@ -176,7 +176,7 @@ namespace detail {
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
     // a key file named for keys that holds prose: said, not skipped (bare keys are the only grammar with other text)
     if (by_name && out.objects.empty() && out.gaps.empty() && parsed.other_lines != 0)
-        out.gaps.push_back({cd::CoverageState::unsupported, "format_unsupported"});
+        out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
     return out;
 }
 
@@ -239,7 +239,7 @@ namespace detail {
         }
     }
     if (by_name && out.objects.empty() && out.gaps.empty() && detail::has_content(bytes))
-        out.gaps.push_back({cd::CoverageState::unsupported, "format_unsupported"});
+        out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
     return out;
 }
 
