@@ -173,6 +173,13 @@ struct Item {
     bool over_object_bound = false;
     sc::Occurrence occ;
     std::string position_before;
+    /// A text item: one finished row, written as it is (charged to the slice and written like any row of an object),
+    /// never decoded and never tested against a predicate. `id`, `kind`, `bytes` and `occ` are not used. A source
+    /// that delivers text items counts them in its own `unit`.
+    std::string row;
+    /// The text item's own gap (a binding the source could not resolve): added to the source's status when the row is
+    /// written, never when it is left for the next slice.
+    std::optional<SourceStatus> gap;
 };
 
 struct Chunk {
@@ -185,7 +192,8 @@ struct Chunk {
     bool changed = false;   ///< a keyed store changed between its two passes
     bool restarted = false; ///< a file's stamp moved: this read restarted from the file's start
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
-    /// The action's stop cut this read: nothing was delivered, and `end_position` is where the next slice starts.
+    /// The action's stop cut this read: the items it holds are written (a text item is written whatever the stop says),
+    /// then the slice ends and `end_position` is where the next slice starts. A source with nothing to deliver returns none.
     bool interrupted = false;
     /// Set only by a file source: the cause (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) of a
     /// content read the content reader did not answer, which ended the source. Empty: every read of it was answered.
@@ -209,6 +217,9 @@ struct Source {
     /// Set only on a status-only source for a plan read that did not answer (unanswered_cause): a resumed stage whose plan
     /// that read changed is answered `busy` with it, not `bad_cursor`. Empty: the plan's reads answered.
     std::string unanswered{};
+    /// What its coverage row counts: `objects` (the certificates written from it) or, for a source that delivers text
+    /// items, the unit of its rows (a closed token, written through the row sanitiser).
+    std::string unit = "objects";
     [[nodiscard]] bool content_reader() const noexcept { return read.content_reader; }
 };
 
@@ -1853,7 +1864,7 @@ namespace detail {
 
 /// What this slice did for one source: the coverage row it will end with.
 struct SourceRun {
-    std::string id, kind;
+    std::string id, kind, unit;
     sc::CoverageTally tally; ///< every status the source met, in first-met order; its state and reasons are the row's
     std::uint64_t objects = 0;
     bool continues = false;
@@ -1898,6 +1909,7 @@ struct SliceRun {
     std::uint32_t gaps = 0;          ///< sources that ended with a gap, over the whole call so far
     std::uint32_t not_attempted = 0; ///< sources not attempted, over the whole call so far
     bool slice_gap = false;          ///< a coverage row this slice wrote is a gap
+    std::size_t plan_sources = 0;    ///< sources in the plans of the stages this slice built, after the kind filter
     // The cause of the first content read of this call the content reader did not answer, across every source and stage
     // of the call; empty: none. A later call starts with none, so the reader is asked again.
     std::string unanswered;
@@ -1967,6 +1979,22 @@ inline void write_gap_row(SliceRun& s, SourceRun& run, const SourceStatus& g) {
     s.budget.add(row.size() + 1);
     s.write(row);
     ++run.gap_rows;
+}
+
+/// Writes one text item: its row is charged and written like any row, with no decode, no predicate and no look at the stop
+/// (the read that returned it already spent its work). A row the slice has no room for ends the slice at the item, which
+/// the next slice delivers first; the item's own gap is added to the source only once its row is written.
+inline void emit_text(SliceRun& s, SourceRun& run, std::size_t si, Item& item, SourceCursor& at) {
+    if (!s.budget.charge(item.row.size() + 1)) {
+        end_in_source(s, run, si, item.position_before, at);
+        return;
+    }
+    s.write(item.row);
+    ++run.objects;
+    if (item.gap) {
+        run.tally.add(item.gap->state, item.gap->reason);
+        write_gap_row(s, run, *item.gap);
+    }
 }
 
 /// Decodes, filters and writes one object of a read. Ends the slice (`s.ended`) when the stop cuts the decode or a full
@@ -2084,7 +2112,9 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         }
         for (std::size_t ii = 0; ii < chunk.items.size() && !s.ended; ++ii) {
             Item& item = chunk.items[ii];
-            if (env.stop && env.stop()) // a deadline between two objects
+            if (!item.row.empty())
+                emit_text(s, run, si, item, at);
+            else if (env.stop && env.stop()) // a deadline between two objects
                 end_in_source(s, run, si, item.position_before, at);
             else
                 emit_object(s, run, si, item, at);
@@ -2128,7 +2158,7 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
     ans.result.slice_gap = s.slice_gap;
     for (const SourceRun& run : s.runs)
-        s.write(sc::coverage_row(run.id, run.kind, sc::token(run.tally.state()), run.tally.reasons(), run.objects));
+        s.write(sc::coverage_row(run.id, run.kind, sc::token(run.tally.state()), run.tally.reasons(), run.objects, run.unit));
     if (s.failed) {
         if (!ans.req.cursor.empty())
             s.write(sc::cursor_row(ans.req.cursor));
@@ -2146,7 +2176,9 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
         }
         s.write(sc::cursor_row(token));
     }
-    ans.trailer("ok", "", s.next.sequence, {!s.ended, s.gaps, s.not_attempted});
+    // a call that finished at once with no source in its plan read nothing: that is an answer, not an empty success
+    const bool no_source = !s.ended && s.plan_sources == 0 && cur.sequence == 0;
+    ans.trailer("ok", no_source ? "no_source_here" : "", s.next.sequence, {!s.ended, s.gaps, s.not_attempted});
     return ans.result;
 }
 
@@ -2205,6 +2237,7 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
             plan_unanswered = missed->unanswered;
         if (!req.source_kinds.empty())
             std::erase_if(plan, [&](const Source& x) { return std::ranges::find(req.source_kinds, x.kind) == req.source_kinds.end(); });
+        s.plan_sources += plan.size();
         const auto plan_h = plan_hash(plan);
         const bool resumed_stage = first_stage && stages[sg].bound && !req.cursor.empty() && cur.plan_set;
         if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size())) {
@@ -2242,6 +2275,7 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
                 detail::SourceRun run;
                 run.id = src.id;
                 run.kind = src.kind;
+                run.unit = src.unit;
                 run.counted_before = resumed && cur.source_counted;
                 if (src.content_reader() && !s.unanswered.empty()) {
                     // the content reader did not answer an earlier read of this call: this file source is a gap with the

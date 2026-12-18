@@ -469,6 +469,139 @@ TEST_CASE("discover trailer: a source is counted once however many slices it spa
     CHECK(c2.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
+namespace {
+
+/// A source of text items `text|<n>|xxx`, `rows` of them, read from the index its position names; `unit` rows.
+cd::Source text_source(const std::string& id, std::size_t rows, std::size_t row_bytes, std::size_t gap_at = ~std::size_t{0}) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    s.unit = "rows";
+    s.read = [rows, row_bytes, gap_at](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (std::size_t at = position.empty() ? 0 : std::stoul(position); at < rows; ++at) {
+            cd::Item it;
+            it.row = "text|" + std::to_string(at) + "|" + std::string(row_bytes, 'x');
+            it.position_before = std::to_string(at);
+            if (at == gap_at)
+                it.gap = cd::SourceStatus{cd::CoverageState::partial, "binding_unresolved"};
+            c.items.push_back(std::move(it));
+        }
+        return c;
+    };
+    return s;
+}
+
+/// The indexes of the text rows of some answers, in the order written.
+std::vector<std::size_t> text_indexes(const std::vector<Answer>& answers) {
+    std::vector<std::size_t> out;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            if (r.starts_with("text|"))
+                out.push_back(std::stoul(col(r)[1]));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover text items: a row is charged and written as it is, with no decode and no predicate, and counted in the source's unit",
+          "[certificates_discover][text]") {
+    std::vector<cd::Source> plan;
+    plan.push_back(text_source("t", 3, 20, /*gap_at=*/1));
+    // a filter no object could pass: a text item is not tested against it
+    const cd::Request req = request_of({{"issuer", "nobody"}});
+    const Answer a = run(env_for(req, &plan), req);
+    CHECK(a.count("text") == 3);
+    const auto cov = coverage_by_source(a);
+    REQUIRE(cov.contains("t"));
+    CHECK(cov.at("t") == std::vector<std::string>{"machine", "partial", "binding_unresolved", "rows=3"}); // the gap of the one row
+    CHECK(a.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
+TEST_CASE("discover text items: a slice with no room for the next row ends at it, and the rows come out once each, in order",
+          "[certificates_discover][text][paged]") {
+    std::vector<cd::Source> plan;
+    plan.push_back(text_source("t", 9, 700));
+    plan.push_back(text_source("u", 2, 10));
+    const auto req = request_of();
+    // 4 KiB of room less the 2 KiB a source reserves for its coverage row: two 700 byte rows fit a slice
+    const auto answers = run_all(env_for(req, &plan, 12u << 10, 8u << 10));
+    REQUIRE(answers.size() > 3);
+    const auto indexes = text_indexes(answers);
+    CHECK(indexes == std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1}); // the first source then the second, none twice
+    std::size_t total = 0;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            if (r.starts_with("coverage|"))
+                total += std::stoul(col(r)[5].substr(col(r)[5].find('=') + 1));
+    CHECK(total == 11);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover text items: the rows of a read the stop cut are written before the slice ends at its end position (R1)",
+          "[certificates_discover][text][stop]") {
+    bool read_returned = false;
+    cd::Source src;
+    src.id = "t";
+    src.kind = "machine";
+    src.unit = "rows";
+    src.read = [&read_returned](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        const std::size_t from = position.empty() ? 0 : std::stoul(position);
+        const std::size_t to = position.empty() ? 3 : 5;
+        for (std::size_t i = from; i < to; ++i) {
+            cd::Item it;
+            it.row = "text|" + std::to_string(i);
+            it.position_before = std::to_string(i);
+            c.items.push_back(std::move(it));
+        }
+        if (position.empty()) { // the clock cut the first read after it collected three rows
+            c.interrupted = true;
+            c.finished = false;
+            c.end_position = "3";
+        }
+        read_returned = position.empty();
+        return c;
+    };
+    std::vector<cd::Source> plan;
+    plan.push_back(std::move(src));
+    const auto req = request_of();
+    cd::SliceEnv env = env_for(req, &plan);
+    env.stop = [&read_returned] { return read_returned; }; // the stop fires once the read has returned
+    const Answer one = run(env, req);
+    CHECK(text_indexes({one}) == std::vector<std::size_t>{0, 1, 2}); // every row the read gave is written
+    REQUIRE_FALSE(one.cursor().empty());                               // and the slice ends there
+    CHECK(one.trailer().contains("|coverage=partial|"));
+    read_returned = false;
+    env.stop = {};
+    const cd::Request next = request_of({{"cursor", one.cursor()}});
+    const Answer two = run(env, next);
+    CHECK(text_indexes({two}) == std::vector<std::size_t>{3, 4});
+    CHECK(two.cursor().empty());
+    CHECK(two.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover plan: a call whose plan holds no source answers ok with no_source_here and reads complete",
+          "[certificates_discover][empty]") {
+    const auto req = request_of();
+    std::vector<cd::Source> none;
+    const Answer a = run(env_for(req, &none), req);
+    REQUIRE(a.rows.size() == 1);
+    const std::string t = a.trailer();
+    CHECK(t.starts_with("discover|ok|no_source_here|seq=1|q="));
+    CHECK(t.ends_with("|as_of=-|coverage=complete|gaps=0|not_attempted=0"));
+    CHECK(a.result.status == "ok");
+    CHECK(a.result.reason == "no_source_here");
+    CHECK_FALSE(a.result.slice_gap);
+    // the kind filter can leave nothing too
+    std::vector<cd::Source> machine;
+    machine.push_back(answering("m", std::nullopt));
+    const cd::Request trust_only = request_of({{"source_kinds", "trust"}});
+    CHECK(run(env_for(trust_only, &machine), trust_only).trailer().contains("|ok|no_source_here|"));
+    // the control: a plan with one source is a plain ok
+    CHECK(run(env_for(req, &machine), req).trailer().contains("|ok|-|"));
+}
+
 TEST_CASE("discover firmware: the kind is a source kind, selects the firmware sources alone, and each leg's firmware sources answer as they state",
           "[certificates_discover][firmware]") {
     // the vocabulary: `firmware` is the seventh kind, and a name that only starts with it is no kind
