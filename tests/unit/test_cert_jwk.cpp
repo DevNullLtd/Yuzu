@@ -20,11 +20,13 @@
  *  - Preflight::key, the repeated-name test: "a repeated member name is refused".
  *  - the scan stopping at a private name: "a private member's value is never read" (both sections; the second counts
  *    the events the parser delivers after the name).
- *  - check_key's kty test: "kty oct and an unknown kty skip that entry only" (an oct entry is no key, and the file
- *    around it is read).
- *  - parse_jwk_file setting `dropped` for an RSA, EC or OKP entry that fails check_key, an entry that is no object
- *    or names no kty, and an x5c entry or x5c member that did not read: "jwk says what it left out"; setting it for
- *    kty oct or an unknown kty fails "kty oct and an unknown kty skip that entry only".
+ *  - check_key's kty test: "kty oct and an unknown kty leave out that entry's key and say so" (an oct entry is no
+ *    key, and the file around it is read).
+ *  - parse_jwk_file setting `dropped` for an entry that fails check_key (an RSA, EC or OKP entry with a member that
+ *    did not read, an oct entry, an unknown kty, an entry that is no object or names no kty), and for an x5c entry or
+ *    x5c member that did not read: "jwk says what it left out" and "kty oct and an unknown kty leave out that
+ *    entry's key and say so". Reading the x5c of an entry whose key was left out: the same case, section "its x5c
+ *    is still read"; the loop's `continue` before the chain turns it red.
  *  - bounded_text: "jwk occurrence identifiers" (the C1 control, non-ASCII and over-bound cases).
  *  - Preflight::element, the `kMaxKeys` count: "jwk counts the keys as they are read" and "hostile input".
  *  - Preflight::element, the `kMaxValues` count: "jwk counts every value as it is read".
@@ -399,7 +401,7 @@ TEST_CASE("every private member name refuses the file", "[cert][jwk]") {
     }
 }
 
-TEST_CASE("kty oct and an unknown kty skip that entry only", "[cert][jwk]") {
+TEST_CASE("kty oct and an unknown kty leave out that entry's key and say so", "[cert][jwk]") {
     const std::string oct = object({member("kty", "oct"), member("kid", "shared")});
     const std::string oct_with_k = object({member("kty", "oct"), member("k", kCanary)});
     const std::string unknown = object({member("kty", "AKP"), member("kid", "post-quantum")});
@@ -409,11 +411,11 @@ TEST_CASE("kty oct and an unknown kty skip that entry only", "[cert][jwk]") {
         REQUIRE(mixed.ok);
         REQUIRE(mixed.keys.size() == 1);
         CHECK(mixed.keys[0].canonical == kRsaCanonical);
-        CHECK_FALSE(mixed.dropped); // the documented skip, not a key that failed to read
+        CHECK(mixed.dropped); // a key this build does not read: the file reads partial
         const auto alone = jwk::parse_jwk_file(oct);
         CHECK(alone.ok);
         CHECK_FALSE(alone.private_seen);
-        CHECK_FALSE(alone.dropped);
+        CHECK(alone.dropped);
         CHECK(empty_result(alone));
     }
     SECTION("an oct entry with k refuses the file by the name k") {
@@ -426,10 +428,34 @@ TEST_CASE("kty oct and an unknown kty skip that entry only", "[cert][jwk]") {
     SECTION("an unknown kty yields no key and leaves the others") {
         const auto r = jwk::parse_jwk_file(jwks_of({unknown, ed_key()}));
         CHECK_FALSE(r.private_seen);
-        CHECK_FALSE(r.dropped);
+        CHECK(r.dropped);
         REQUIRE(r.ok);
         REQUIRE(r.keys.size() == 1);
         CHECK(r.keys[0].canonical == kEdCanonical);
+    }
+    SECTION("its x5c is still read: the certificates are public, the key is the only thing left out") {
+        const std::string chain = "\"x5c\":[" + q(kCertB64) + "]";
+        for (const std::string& entry : {object({member("kty", "oct"), chain}), object({member("kty", "AKP"), chain})}) {
+            const auto r = jwk::parse_jwk_file(jwks_of({entry, ed_key()}));
+            INFO(entry);
+            REQUIRE(r.ok);
+            CHECK(r.dropped);
+            REQUIRE(r.keys.size() == 2); // the entry holding only its certificates, and the Ed25519 key
+            CHECK(r.keys[0].canonical.empty());
+            REQUIRE(r.keys[0].x5c.size() == 1);
+            CHECK(yuzu::shared::cert::object_id(bytes_of(r.keys[0].x5c[0])) == kCertSha256);
+            CHECK(r.keys[1].canonical == kEdCanonical);
+            CHECK_FALSE(holds(r, kCanary));
+        }
+        // a malformed RSA entry holding a chain reads its chain too; one with no chain adds nothing
+        const std::string bad_rsa = object({member("kty", "RSA"), member("n", "!"), member("e", "AQAB"), chain});
+        const auto bad = jwk::parse_jwk_file(bad_rsa);
+        REQUIRE(bad.ok);
+        CHECK(bad.dropped);
+        REQUIRE(bad.keys.size() == 1);
+        CHECK(bad.keys[0].canonical.empty());
+        CHECK(bad.keys[0].x5c.size() == 1);
+        CHECK(empty_result(jwk::parse_jwk_file(object({member("kty", "oct")}))));
     }
 }
 

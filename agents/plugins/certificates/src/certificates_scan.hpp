@@ -525,6 +525,8 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
     std::size_t index = 0;
     for (const jwk::JwkKey& key : file.keys) {
+        if (key.canonical.empty()) // an entry whose key was left out: only its certificates follow
+            continue;
         cd::FileObject o;
         cd::assign_der(o, key.canonical);
         o.kind = shc::Kind::jwk;

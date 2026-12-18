@@ -1595,11 +1595,17 @@ TEST_CASE("carried jwk: a key or an x5c entry that did not read is partial forma
     CHECK(has_gap(bad_x5c, "partial", "format_unsupported"));
     CHECK(bad_x5c.items.size() == 2); // the key and the certificate that read
 
-    Tree skipped; // the control: kty oct is the documented skip and reads complete
+    Tree skipped; // kty oct is no key this build reads: the entry is reported and the rest of the file is read
     skipped.files["/r/oct.jwks"] = jwks_of({oct, ed_jwk()});
-    const Walked clean = walk_scan(skipped);
-    CHECK(clean.gaps.empty());
-    CHECK(clean.items.size() == 1);
+    const Walked left_out = walk_scan(skipped);
+    CHECK(has_gap(left_out, "partial", "format_unsupported"));
+    CHECK(left_out.items.size() == 1);
+
+    Tree held; // the certificates an entry with no usable key holds are read
+    held.files["/r/oct_chain.jwks"] = jwks_of({"{" + member("kty", "oct") + ",\"x5c\":[" + q(kCertB64) + "]}", ed_jwk()});
+    const Walked with_chain = walk_scan(held);
+    CHECK(has_gap(with_chain, "partial", "format_unsupported"));
+    CHECK(with_chain.items.size() == 2); // the Ed25519 key and the certificate
 }
 
 TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", "[certificates_carried][jwk]") {

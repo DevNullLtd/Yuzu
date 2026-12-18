@@ -3651,6 +3651,30 @@ TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names re
     }
 }
 
+TEST_CASE("scan parser: a JWKS entry whose key is left out still gives its x5c, and the file reads partial",
+          "[certificates_scan][parser][jwk]") {
+    const std::string key = R"({"kty":"OKP","crv":"Ed25519","x":"cxcDW-Px_7vvt1XiTqj8b0acpgy_1RgMjszVgntdMyk"})";
+    const auto says_format_unsupported = [](const cd::ParsedFile& p) {
+        return std::ranges::any_of(p.gaps, [](const auto& g) {
+            return g.state == cd::CoverageState::partial && g.reason.view() == "format_unsupported";
+        });
+    };
+    for (const char* entry : {R"({"kty":"oct","x5c":["AA=="]})", R"({"kty":"AKP","x5c":["AA=="]})"}) {
+        INFO(entry);
+        auto budget = sc::production_budget({}, {});
+        const auto parsed = scan::detail::parse_jwk_text(std::string(R"({"keys":[)") + entry + "," + key + "]}", budget);
+        REQUIRE(parsed.objects.size() == 2); // the Ed25519 key, then the certificate the other entry holds
+        CHECK(parsed.objects[0].kind == sc::Kind::jwk);
+        CHECK(parsed.objects[1].kind != sc::Kind::jwk);
+        CHECK(says_format_unsupported(parsed)); // the entry's key was not read
+    }
+    // an entry with no chain and no readable key gives no object and the same gap
+    auto budget = sc::production_budget({}, {});
+    const auto bare = scan::detail::parse_jwk_text(R"({"keys":[{"kty":"oct"}]})", budget);
+    CHECK(bare.objects.empty());
+    CHECK(says_format_unsupported(bare));
+}
+
 TEST_CASE("scan parser: a budget that ends an armored file before the secret check is done delivers no object and never reads unreadable_file",
           "[certificates_scan][parser][openpgp][budget]") {
     namespace ssh = yuzu::certificates_ssh_openpgp;

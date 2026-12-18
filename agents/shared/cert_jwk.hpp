@@ -32,10 +32,11 @@
  * large, too many values, a `keys` that is not an array or holds too many entries) is not ok and yields nothing. A
  * key member is bounded at kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` that
  * holds the member `k` refuses the file (the name is a private member, above). An `oct` entry without it and an entry
- * of an unknown kty are no public key this build reads: they yield no key and leave the rest of the file as it is.
- * An entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an
- * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped`:
- * the keys and certificates that did read are still yielded, and the caller reports the file as partial.
+ * of an unknown kty are no public key this build reads: they yield no key and set `dropped`, and the rest of the file is
+ * read. An entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an
+ * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped` too:
+ * the keys and certificates that did read are still yielded, and the caller reports the file as partial. The `x5c` of an
+ * entry whose key is left out is read all the same (its certificates are public): it is a JwkKey with an empty `canonical`.
  *
  * THE BUDGET. `parse_jwk_file` spends the caller's Budget (cert_budget.hpp): one step per value of the scan, per key and
  * per `x5c` entry. The scan is the check for a private member, so a budget that ends it leaves the file unchecked and
@@ -81,7 +82,7 @@ inline constexpr std::size_t kMaxMemberChars = 8192;
 
 /// One accepted public key with what the file says of it.
 struct JwkKey {
-    std::string canonical;          ///< the RFC 7638 canonical bytes
+    std::string canonical;          ///< the RFC 7638 canonical bytes; empty for an entry whose key was left out (only its x5c is here)
     std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPropBytes
     std::size_t kid_over{0}, use_over{0}, alg_over{0}; ///< the real length of that member when over kMaxPropBytes (its bytes are never copied), else 0
     std::vector<yuzu::shared::SecretBytes> x5c; ///< certificate DER of each `x5c` entry of this key that decodes within its bound
@@ -383,23 +384,22 @@ struct KeyFacts {
                 break;
             }
             const auto facts = detail::check_key(*key);
+            const auto chain = key->find("x5c"); // end() for an entry that is no object
             if (!facts) {
-                // kty `oct` and an unknown kty are the documented skip; every other failed entry is a key that did not read
-                const std::string* kty = key->is_object() ? detail::string_member(*key, "kty") : nullptr;
-                out.dropped = out.dropped || !kty || *kty == "RSA" || *kty == "EC" || *kty == "OKP";
-                continue;
-            }
-            if (!budget.admit_object(facts->canonical.size())) {
+                out.dropped = true; // the key is left out (an oct entry, an unknown kty, a member that did not read)
+                if (chain == key->end())
+                    continue;
+            } else if (!budget.admit_object(facts->canonical.size())) {
                 out.stopped = true;
                 break;
             }
-            JwkKey& out_key = out.keys.emplace_back();
-            out_key.canonical = facts->canonical;
-            out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
-            out_key.use = detail::bounded_text(*key, "use", out_key.use_over);
-            out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);
-
-            const auto chain = key->find("x5c");
+            JwkKey& out_key = out.keys.emplace_back(); // an entry without a key still holds its certificates
+            if (facts) {
+                out_key.canonical = facts->canonical;
+                out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
+                out_key.use = detail::bounded_text(*key, "use", out_key.use_over);
+                out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);
+            }
             if (chain == key->end())
                 continue;
             if (!chain->is_array()) {
