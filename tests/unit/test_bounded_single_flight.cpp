@@ -163,6 +163,42 @@ TEST_CASE("acquire_until takes a free slot, gives up on a held one and sees aban
     slot.release();
 }
 
+TEST_CASE("a wait for a held slot ends within the grace once the caller's stop flag is set",
+          "[bounded_os_call][agent]") {
+    using Slot = SingleFlightSlot;
+    Slot slot;
+    const auto held = slot.try_acquire();
+    REQUIRE(held.result == Slot::Acquire::acquired);
+    yuzu::test::ScopeExit free_it{[&slot] { slot.release(); }};
+    std::atomic<bool> stop{false};
+    auto waiter = std::async(std::launch::async, [&] {
+        return slot.acquire_until(std::chrono::steady_clock::now() + 1h, &stop);
+    });
+    // the waiter is parked: the stop flag is raised after it, and nothing else ends the wait
+    REQUIRE(yuzu::test::spin_until([&slot] { return slot.waiters() == 1; }));
+    stop = true;
+    yuzu::test::must_return_within(60s, "a slot wait with the stop flag set", [&] {
+        CHECK(waiter.get().result == Slot::Acquire::busy);
+    });
+}
+
+TEST_CASE("a slot wait with a stop flag that is not set still takes the slot when it is released",
+          "[bounded_os_call][agent]") {
+    using Slot = SingleFlightSlot;
+    Slot slot;
+    REQUIRE(slot.try_acquire().result == Slot::Acquire::acquired);
+    std::atomic<bool> stop{false};
+    auto waiter = std::async(std::launch::async, [&] {
+        return slot.acquire_until(std::chrono::steady_clock::now() + 1h, &stop);
+    });
+    REQUIRE(yuzu::test::spin_until([&slot] { return slot.waiters() == 1; }));
+    slot.release();
+    yuzu::test::must_return_within(60s, "a slot wait that is released", [&] {
+        CHECK(waiter.get().result == Slot::Acquire::acquired);
+    });
+    slot.release();
+}
+
 TEST_CASE("a spent budget releases the slot, starts nothing and answers TimedOut",
           "[bounded_os_call][agent]") {
     static SingleFlightSlot slot;
