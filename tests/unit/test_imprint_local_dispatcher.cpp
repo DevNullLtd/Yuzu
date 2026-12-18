@@ -495,6 +495,7 @@ TEST_CASE("imprint plugin: a malformed excluded directory list refuses the whole
         const auto rows = captured_rows(result.captured);
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].rfind("error|", 0) == 0);
+        CHECK(rows[0].find("excluded_dirs") != std::string::npos); // each refusal names the setting it is about
         CHECK(stored_settings(r.store()) == before);
     }
 }

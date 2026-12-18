@@ -60,7 +60,7 @@ struct GapCoverage {
     case GapCause::private_namespace:
         return {CoverageKind::excluded, to_token(cause)};
     case GapCause::dataless:
-        return {CoverageKind::excluded, "placeholder"};
+        return {CoverageKind::excluded, kReasonPlaceholder.data()}; // a literal: NUL-terminated
     case GapCause::depth:
     case GapCause::dir_unreadable:
     case GapCause::dir_truncated:
@@ -146,20 +146,24 @@ inline constexpr uint8_t kContinuityVersion = 1;
 
 /// `inner` with the governor in front of every directory listing. Each listing, a page included, first
 /// asks the governor to pace (it naps once a work quantum has passed and reads the device load); the
-/// time the listing took is handed to the governor's back-off while `judge` is set. The walker itself
-/// never sleeps. The stop hook of a paged listing and an interrupted page pass through unchanged, and an
-/// interrupted page is not a latency worth judging. `gov` and `judge` must outlive the result.
+/// time the listing took is handed to the governor's back-off while `time_listings` is set. The walker
+/// itself never sleeps. The stop hook of a paged listing and an interrupted page pass through unchanged,
+/// and an interrupted page is not a latency worth judging. `gov` and `time_listings` must outlive the
+/// result.
+/// DELIBERATE: this decorator stays beside the walk it paces. The file search, the certificates and the
+/// components plugins pace their own legs in the shapes those legs have (a leg struct, a pacing closure, the
+/// governor called from the driver), so one shared copy would take a parameter for each difference.
 [[nodiscard]] inline yuzu::shared::fs_walk::FsOps paced(yuzu::shared::fs_walk::FsOps inner,
                                                         yuzu::shared::file_search::SliceGovernor& gov,
                                                         std::function<yuzu::shared::file_search::Clock::time_point()> now,
-                                                        const bool& judge) {
+                                                        const bool& time_listings) {
     namespace fsw = yuzu::shared::fs_walk;
-    const auto timed = [&gov, now, &judge](auto&& listing) {
+    const auto timed = [&gov, now, &time_listings](auto&& listing) {
         gov.pace();
         const auto before = now();
         fsw::ListResult r = listing();
         const auto took = now() - before;
-        if (judge && !(r.error && r.cause == fsw::ListError::interrupted))
+        if (time_listings && !(r.error && r.cause == fsw::ListError::interrupted))
             gov.note_listing(took);
         return r;
     };
@@ -200,6 +204,8 @@ struct HashAnswer {
 };
 
 /// A listing or stamp that did not complete: never started (another call held the slot), or past its deadline.
+/// DELIBERATE: an enum of its own, read at the walk and the digest by name, because a never-started read and a
+/// timed-out one are counted differently and a bool would hide which.
 enum class Unanswered { none, not_asked, timed_out };
 
 /// The filesystem one unit is read through, for the length of one slice or batch. Nothing here is held
@@ -364,6 +370,8 @@ paced_hash_deadline(uint64_t size, const yuzu::shared::file_search::GovernorLimi
 // ---- which volume this is ----
 
 /// Whether the volume a stored index was built from is the one the device shows now.
+/// DELIBERATE: three answers, not two: `unknown` (the root could not be read) leaves the stored rows and position
+/// standing and the volume unwalked, which neither `same` nor `replaced` does.
 enum class Continuity { same, replaced, unknown };
 
 /// The identity a volume is stored under: its root directory's file id and creation time (microseconds, 0

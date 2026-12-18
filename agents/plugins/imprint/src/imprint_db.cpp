@@ -732,6 +732,8 @@ namespace {
 /// and the C++ test are built from the same two names.
 #define YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER "placeholder"
 #define YUZU_IMPRINT_COUNT_REASON_UNREADABLE "entry_unreadable"
+static_assert(std::string_view{YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER} == kReasonPlaceholder);
+static_assert(std::string_view{YUZU_IMPRINT_COUNT_REASON_UNREADABLE} == kReasonEntryUnreadable);
 #define YUZU_IMPRINT_COUNT_REASONS \
     "('" YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER "', '" YUZU_IMPRINT_COUNT_REASON_UNREADABLE "')"
 constexpr bool is_count_reason(std::string_view reason) {

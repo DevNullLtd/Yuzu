@@ -60,8 +60,8 @@
  * SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
  * link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
  * Recorded limits: outside WAL mode SQLite re-creates -journal per write with the inherited ACL;
- * the pass works on the wide path while both callers hand SQLite path.string() (the ANSI code
- * page, pre-existing at echo_db.cpp and kv_store.cpp (#9027)).
+ * the pass works on the wide path; Echo and Imprint hand SQLite the UTF-8 name of the path they
+ * checked, and KvStore hands it path.string() (the ANSI code page, #9027).
  *
  * VOLUMES. Measured on a Windows host, on FAT32 and on exFAT, as an administrator and as SYSTEM:
  * the volume's flags lack FILE_PERSISTENT_ACLS, an owner read answers success with S-1-1-0 (also
@@ -75,7 +75,7 @@
  * replaced.
  * On a volume that has the flag, or whose flags cannot be queried, a file whose owner never reads
  * as an accepted one is not judged by the call of this pass that creates it and is judged foreign
- * by the next one. Both callers run the pass again at the end of open(), so both refuse such a
+ * by the next one. Echo and Imprint run the pass again at the end of open(), so both refuse such a
  * database from the FIRST open (read from the code; no such volume was measured). KvStore moves
  * nothing on either kind of volume: it moves a store only after a file it has just created beside
  * it reads back as its own (kv_store.cpp).

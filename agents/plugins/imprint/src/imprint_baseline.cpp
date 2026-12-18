@@ -59,16 +59,16 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
             notes.push_back({std::move(scope), kind, std::move(reason), entries});
     };
     if (position_lost)
-        note(unit.mount_path, CoverageKind::gap, "position_lost", 0);
+        note(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
 
     const UnitFs fs = ctx.boundary.open_unit(unit);
-    bool judge = previous.position.dirs.empty() && previous.position.after.empty();
+    bool time_listings = previous.position.dirs.empty() && previous.position.after.empty();
     const fsw::FsOps ops = paced(
         excluding(fs.ops, policy,
                   [&](std::string_view scope, std::string_view reason) {
                       note(std::string{scope}, CoverageKind::excluded, std::string{reason}, 1);
                   }),
-        governor, ctx.boundary.now, judge);
+        governor, ctx.boundary.now, time_listings);
 
     std::vector<EnumeratedFile> entries;
     std::map<std::string, int64_t> unreadable;   // per directory
@@ -86,7 +86,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     };
     const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
         governor.pace();
-        judge = true;
+        time_listings = true;
         if (e.type != fsw::DirEntry::Type::file)
             return false;
         const StampAnswer answer = fs.stamp(dir, e);
@@ -97,7 +97,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
             file.file.volume_id = volume_id;
             file.file.file_id = file_id_of(e.file_id);
-            file.skipped_reason = "placeholder";
+            file.skipped_reason = std::string{kReasonPlaceholder};
             ++placeholders[dir];
         } else if (answer.kind == StampAnswer::Kind::link) {
             return false; // a link is never an entry of the index, as when the listing typed it so
@@ -177,6 +177,8 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     {
         const ScopeGuard hold = ctx.boundary.fs_scope();
         if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
+            // Logged here on purpose: agent core's refusal of the scope is silent, so this line is the one record
+            // that nothing was read.
             spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
             return SliceOutcome::store_error;
         }
@@ -202,7 +204,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
                 if (stalled)
                     ++held.stalls;
                 else if (++held.idle_slices >= kMaxStalls)
-                    reported.push_back({unit.mount_path, CoverageKind::failed, "read_not_started", 0});
+                    reported.push_back({unit.mount_path, CoverageKind::failed, std::string{kReasonReadNotStarted}, 0});
                 const auto counted = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, reported, held, ctx.now);
                 if (!counted) {
                     spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
@@ -247,13 +249,14 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         note(gap.path, c.kind, c.reason, 1);
     }
     if (walked.gaps_dropped > 0)
-        note(unit.mount_path, CoverageKind::gap, "gaps_dropped", static_cast<int64_t>(walked.gaps_dropped));
+        note(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
+             static_cast<int64_t>(walked.gaps_dropped));
     if (walked.restarted)
-        note(unit.mount_path, CoverageKind::gap, "directory_replaced", 0);
+        note(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
     for (const auto& [dir, count] : unreadable)
-        note(dir, CoverageKind::failed, "entry_unreadable", count);
+        note(dir, CoverageKind::failed, std::string{kReasonEntryUnreadable}, count);
     for (const auto& [dir, count] : placeholders)
-        note(dir, CoverageKind::excluded, "placeholder", count);
+        note(dir, CoverageKind::excluded, std::string{kReasonPlaceholder}, count);
 
     const bool ended_by_us = ctx.stop() || governor.yield_due();
     SliceOutcome outcome = SliceOutcome::more;
@@ -265,7 +268,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         outcome = SliceOutcome::finished;
     } else if (!walked.advanced && !walked.restarted && !position_lost) {
         if (!ended_by_us && ++(stalled ? next.stalls : next.idle_slices) >= kMaxStalls) {
-            note(unit.mount_path, CoverageKind::gap, "walk_stalled", 0);
+            note(unit.mount_path, CoverageKind::gap, std::string{kReasonWalkStalled}, 0);
             next.phase = BaselinePhase::enumerated;
             outcome = SliceOutcome::stalled;
         }
@@ -408,7 +411,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
             std::optional<Verdict> early;
             {
                 const ScopeGuard hold = ctx.boundary.fs_scope();
-                if (!hold) {
+                if (!hold) { // logged here for the same reason as the walk's: agent core's refusal is silent
                     spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
                     return BatchOutcome::yielded;
                 }
@@ -510,7 +513,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
     }
     if (plan.partial && !plan.units.empty())
         plan_notes[plan.units.front().volume_key].push_back(
-            {plan.units.front().mount_path, CoverageKind::gap, "plan_partial", 0});
+            {plan.units.front().mount_path, CoverageKind::gap, std::string{kReasonPlanPartial}, 0});
 
     for (const ImprintUnit& unit : plan.units) {
         if (ctx.stop()) {
@@ -557,7 +560,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                 unread.retract_plan_partial = !plan.partial;
                 if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
                     unread.notes = noted->second;
-                unread.notes.push_back({unit.mount_path, CoverageKind::failed, "root_unreadable", 0});
+                unread.notes.push_back({unit.mount_path, CoverageKind::failed, std::string{kReasonRootUnreadable}, 0});
                 const auto noted = ctx.db.apply_volume_sync(ctx.fence, unread, ctx.now);
                 if (!noted)
                     return failed(noted.error());
@@ -594,7 +597,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                 if (*root_row)
                     sync.doomed.push_back(**root_row);
             }
-            sync.notes.push_back({unit.mount_path, CoverageKind::gap, "volume_replaced", 0, true});
+            sync.notes.push_back({unit.mount_path, CoverageKind::gap, std::string{kReasonVolumeReplaced}, 0, true});
             restart = true;
         }
         if (restart) {

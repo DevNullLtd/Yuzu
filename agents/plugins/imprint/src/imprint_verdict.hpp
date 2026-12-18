@@ -183,18 +183,31 @@ static_assert(static_cast<std::size_t>(Reason::no_volume) + 1 == kReasonCount, "
     return true;
 }
 
+/// The coverage reasons the walk writes by name (a gap takes its reason from its cause: `to_token(cause)`; the
+/// operator and own-store reasons are imprint_exclusions.hpp's). Every writer and reader names them here.
+inline constexpr std::string_view kReasonPlaceholder = "placeholder";
+inline constexpr std::string_view kReasonEntryUnreadable = "entry_unreadable";
+inline constexpr std::string_view kReasonPositionLost = "position_lost";
+inline constexpr std::string_view kReasonGapsDropped = "gaps_dropped";
+inline constexpr std::string_view kReasonDirectoryReplaced = "directory_replaced";
+inline constexpr std::string_view kReasonWalkStalled = "walk_stalled";
+inline constexpr std::string_view kReasonReadNotStarted = "read_not_started";
+inline constexpr std::string_view kReasonPlanPartial = "plan_partial";
+inline constexpr std::string_view kReasonRootUnreadable = "root_unreadable";
+inline constexpr std::string_view kReasonVolumeReplaced = "volume_replaced";
+
 /// The reason a stored coverage row has. A stalled walk is work that timed out; every other gap is a scope whose
 /// records a walk invalidated or has not yet written again.
 [[nodiscard]] constexpr Reason reason_of(CoverageKind kind, std::string_view reason) noexcept {
     switch (kind) {
     case CoverageKind::excluded:
-        return reason == "placeholder" ? Reason::placeholder : Reason::excluded;
+        return reason == kReasonPlaceholder ? Reason::placeholder : Reason::excluded;
     case CoverageKind::evicted:
         return Reason::evicted;
     case CoverageKind::unadmitted:
         return Reason::unadmitted;
     case CoverageKind::gap:
-        return reason == "walk_stalled" ? Reason::failed : Reason::reconciling;
+        return reason == kReasonWalkStalled ? Reason::failed : Reason::reconciling;
     case CoverageKind::failed:
         return Reason::failed;
     }

@@ -182,7 +182,7 @@ struct Pacing {
     fsr::GovernorLimits limits;
     std::unique_ptr<fsr::LoadTracker> load;
     std::unique_ptr<fsr::SliceGovernor> gov;
-    bool judge{true};
+    bool time_listings{true};
 
     Pacing() { tree.add_dir("/r/a"); }
     std::function<fsr::Clock::time_point()> now() {
@@ -207,7 +207,7 @@ TEST_CASE("imprint baseline: a listing naps once the work quantum has passed, a 
     Pacing p;
     p.tree.list_step = 60ms; // each listing takes longer than the 50 ms work quantum
     p.start();
-    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.time_listings);
     (void)ops.list("/r", 100);
     CHECK(p.naps.empty()); // no work had passed before the first listing
     (void)ops.list("/r", 100);
@@ -218,17 +218,17 @@ TEST_CASE("imprint baseline: a listing naps once the work quantum has passed, a 
 
 TEST_CASE("imprint baseline: a slow listing lengthens the next nap only while listings are judged",
           "[imprint][baseline][pacing]") {
-    for (const bool judge : {true, false}) {
+    for (const bool timed : {true, false}) {
         Pacing p;
-        p.judge = judge;
+        p.time_listings = timed;
         p.tree.list_step = 300ms; // over the 250 ms hard bound: slow by itself
         p.start();
-        const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+        const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.time_listings);
         (void)ops.list("/r", 100);
         (void)ops.list("/r", 100);
         REQUIRE(p.naps.size() == 1);
-        INFO(judge);
-        CHECK(p.naps[0] == (judge ? 350ms : 300ms));
+        INFO(timed);
+        CHECK(p.naps[0] == (timed ? 350ms : 300ms));
     }
 }
 
@@ -250,7 +250,7 @@ TEST_CASE("imprint baseline: the device load is read after work has started, and
         0);
     p.tree.list_step = 150ms;
     p.start();
-    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(p.tree.ops(), *p.gov, p.now(), p.time_listings);
     (void)ops.list("/r", 100);
     CHECK(reads == 0);
     CHECK_FALSE(p.gov->yield_due());
@@ -275,7 +275,7 @@ TEST_CASE("imprint baseline: a page is paced too, with the stop hook and an inte
             return fsw::interrupted_page();
         return inner_page(d, f, cap, stop);
     };
-    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.time_listings);
     const std::function<bool()> stop = [] { return false; };
     (void)ops.list_page("/r", {}, 10, stop);
     CHECK(seen == &stop);
@@ -293,7 +293,7 @@ TEST_CASE("imprint baseline: a leg without paging stays without", "[imprint][bas
     p.start();
     fsw::FsOps base = p.tree.ops();
     base.list_page = nullptr;
-    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.judge);
+    const fsw::FsOps ops = paced(std::move(base), *p.gov, p.now(), p.time_listings);
     CHECK_FALSE(ops.list_page);
 }
 
