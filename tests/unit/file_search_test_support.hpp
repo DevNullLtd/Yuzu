@@ -27,9 +27,11 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace yuzu::file_search_test {
@@ -84,27 +86,57 @@ inline bool filesystem_is_searchable(const std::filesystem::path& root) {
 }
 #endif
 
-/// Whether the files plugin's volume plan over `table` searches `root`, as Linux plans it: some unit holds it. A
-/// root on a filesystem off the allow-list (tmpfs, say) has none, and the plugin answers `not_searched` for it.
-inline bool plan_searches(const yuzu::shared::MountTable& table, const std::string& root) {
+/// The plan's verdict on one directory, in the driver's own terms (file_search_driver.hpp): `unreadable` is the
+/// driver's mount_table_unreadable (no table, a malformed one, or a plan that does not describe the root);
+/// `searched` is a unit for the mount that CONTAINS the root; `refused` is any other plan, a mount below the root
+/// with a unit of its own notwithstanding.
+enum class BaseVerdict { searched, refused, unreadable };
+
+struct Judgement {
+    BaseVerdict verdict{BaseVerdict::unreadable};
+    std::string detail; ///< why, in volume-row words: the refused rows or the unreadable cause
+};
+
+/// The files plugin's volume plan for a root on `table` (as the plugin reads it, as Linux plans it), judged the way
+/// the driver judges it. A root on a filesystem off the allow-list (tmpfs, say) has no unit and the plugin answers
+/// `not_searched` for it.
+inline Judgement judge_base(const std::optional<yuzu::shared::MountTable>& table, const std::string& root) {
     namespace fsr = yuzu::shared::file_search;
-    return !fsr::build_plan(table, root, fsr::Os::linux_os).units.empty();
+    if (!table)
+        return {BaseVerdict::unreadable, "the mount table could not be read in full"};
+    if (table->malformed > 0)
+        return {BaseVerdict::unreadable, "the mount table has a row that does not parse"};
+    const auto plan = fsr::build_plan(*table, root, fsr::Os::linux_os);
+    if (!plan.valid)
+        return {BaseVerdict::unreadable, "no mount in the table contains " + root};
+    if (fsr::volume_for(plan, root))
+        return {BaseVerdict::searched, {}};
+    std::string rows;
+    for (const auto& r : plan.refused)
+        rows += "volume|" + r.mount_point + '|' + r.fstype + "|not_searched|" + fsr::to_token(r.reason) + '\n';
+    return {BaseVerdict::refused, rows};
 }
 
-/// plan_searches over this host's real mount table, read with the plugin's own keep rule. A case that runs the
-/// loaded plugin over a Fixture and needs the walk's rows skips where this is false: which filesystem holds the
-/// build root or the temp directory is a fact of the host, not of the code under test. Only Linux can be
-/// without a searched tree (a tmpfs workspace); elsewhere the Fixture is on the system disk and this is true.
-inline bool host_searches(const std::filesystem::path& root) {
-#if defined(__linux__)
+/// The mounts the plugin reads for a search of `root` (its keep rule, file_search_posix.cpp keep_for).
+inline std::function<bool(const yuzu::shared::MountEntry&)> keep_for_root(std::string root) {
     namespace fsr = yuzu::shared::file_search;
+    return [root = std::move(root)](const yuzu::shared::MountEntry& e) {
+        return fsr::kept_for_plan(e, root, fsr::Os::linux_os);
+    };
+}
+
+/// judge_base over this host's real mount table, read with the plugin's own keep rule. A case that runs the loaded
+/// plugin over a Fixture needs the walk's rows, so it needs a tree the plan searches: which filesystem holds the
+/// build root or the temp directory is a fact of the host, not of the code under test. Only Linux is read: on macOS
+/// the build root and the temp directory are on the system volume, which the plan searches, and a root elsewhere is
+/// not judged here (statfs, filesystem_is_searchable, is the check that stays independent of the plan).
+inline Judgement host_judgement(const std::filesystem::path& root) {
+#if defined(__linux__)
     const std::string r = root.string();
-    const auto table = yuzu::shared::fs_walk::read_mount_table(
-        [&r](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, r, fsr::Os::linux_os); });
-    return table && plan_searches(*table, r);
+    return judge_base(yuzu::shared::fs_walk::read_mount_table(keep_for_root(r)), r);
 #else
     (void)root;
-    return true;
+    return {BaseVerdict::searched, {}};
 #endif
 }
 
@@ -161,7 +193,7 @@ inline std::optional<std::filesystem::path> searched_fixture_base() {
     if (const auto v = fs::canonical("/var/tmp", ec); !ec)
         candidates.push_back(v);
     for (const auto& c : candidates)
-        if (host_searches(c))
+        if (host_judgement(c).verdict == BaseVerdict::searched)
             return c;
     return std::nullopt;
 }

@@ -1328,13 +1328,57 @@ TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved 
 
 #endif // !_WIN32 (#8731 cases)
 
-// The skip test of the #8731 walk cases: a tree on tmpfs is not searched (the plugin answers `not_searched`), a
-// tree on ext4 is, and a tmpfs mount over part of an ext4 root decides only the trees under it.
-TEST_CASE("file_search_test::plan_searches: a tree is searched on ext4 and not on tmpfs",
+// The skip test of the #8731 walk cases. A tree on tmpfs is not searched (the plugin answers `not_searched`), a tree on
+// ext4 is, and a tmpfs mount over part of an ext4 root decides only the trees under it, whatever mounts sit below.
+TEST_CASE("file_search_test::judge_base: a tree is searched on ext4 and not on tmpfs",
           "[agent][filesystem_plugin][reserved][walk_cache]") {
     namespace fst = yuzu::file_search_test;
+    using V = fst::BaseVerdict;
+    const auto verdict = [](const yuzu::shared::MountTable& t, const char* root) { return fst::judge_base(t, root).verdict; };
     const auto table = fst::Mounts{}.add("/", "ext4", "8:1").add("/tmp", "tmpfs", "0:40", "/", "tmpfs").table();
-    CHECK(fst::plan_searches(table, "/home/ci/build/yuzu_test_x"));
-    CHECK_FALSE(fst::plan_searches(table, "/tmp/yuzu_test_x"));
-    CHECK_FALSE(fst::plan_searches(fst::Mounts{}.add("/", "tmpfs", "0:41", "/", "tmpfs").table(), "/work/yuzu_test_x"));
+    CHECK(verdict(table, "/home/ci/build/yuzu_test_x") == V::searched);
+    CHECK(verdict(table, "/tmp/yuzu_test_x") == V::refused);
+    CHECK(verdict(fst::Mounts{}.add("/", "tmpfs", "0:41", "/", "tmpfs").table(), "/work/yuzu_test_x") == V::refused);
+    // a searched mount BELOW the root has a unit of its own, and the root's own mount is still refused
+    const auto below = fst::Mounts{}.add("/", "ext4", "8:1").add("/tmp", "tmpfs", "0:40", "/", "tmpfs")
+                           .add("/tmp/persist", "ext4", "8:2").table();
+    CHECK(verdict(below, "/tmp/yuzu_test_x") == V::refused);
+    CHECK(verdict(below, "/tmp/persist/yuzu_test_x") == V::searched);
+    CHECK(fst::judge_base(below, "/tmp/yuzu_test_x").detail.find("volume|/tmp|tmpfs|not_searched|fstype_not_allowed") == 0);
+}
+
+// The driver's unreadable outcomes are never read as "refused": no table, a row that does not parse, and a table that
+// holds no mount for the root.
+TEST_CASE("file_search_test::judge_base: no table, a malformed table or no containing mount is unreadable",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    namespace fst = yuzu::file_search_test;
+    using V = fst::BaseVerdict;
+    CHECK(fst::judge_base(std::nullopt, "/work").verdict == V::unreadable);
+    auto bad = fst::Mounts{}.add("/", "ext4").table();
+    bad.malformed = 1;
+    CHECK(fst::judge_base(bad, "/work").verdict == V::unreadable);
+    CHECK(fst::judge_base(fst::Mounts{}.add("/data", "ext4").table(), "/work").verdict == V::unreadable);
+}
+
+// The plugin's keep rule, applied to a whole table: the mounts that contain the root, lie under it or are network
+// types stay; the rest never reach the plan. Judged over the kept table, the verdict is the one over the whole table.
+TEST_CASE("file_search_test::keep_for_root: the mounts a search reads decide the same verdict as the whole table",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    namespace fst = yuzu::file_search_test;
+    const auto whole = fst::Mounts{}.add("/", "ext4", "8:1").add("/tmp", "tmpfs", "0:40", "/", "tmpfs")
+                           .add("/mnt/other", "ext4", "8:2").add("/net", "nfs4", "0:50", "/", "srv:/x").table();
+    const auto kept_points = [&](const std::string& root) {
+        auto kept = whole;
+        std::erase_if(kept.entries, [keep = fst::keep_for_root(root)](const auto& e) { return !keep(e); });
+        std::vector<std::string> points;
+        for (const auto& e : kept.entries)
+            points.push_back(e.mount_point);
+        return std::pair{points, fst::judge_base(kept, root).verdict == fst::judge_base(whole, root).verdict};
+    };
+    const auto [tmp_points, tmp_same] = kept_points("/tmp/yuzu_test_x");
+    CHECK(tmp_points == std::vector<std::string>{"/", "/tmp", "/net"});
+    CHECK(tmp_same);
+    const auto [home_points, home_same] = kept_points("/home/ci/yuzu_test_x");
+    CHECK(home_points == std::vector<std::string>{"/", "/net"});
+    CHECK(home_same);
 }
