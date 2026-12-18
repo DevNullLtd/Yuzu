@@ -76,6 +76,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -85,6 +86,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -226,20 +228,13 @@ namespace detail {
     if (hex.size() != 40)
         return std::nullopt;
     std::array<std::uint8_t, 20> out{};
-    const auto nibble = [](char c) -> int {
-        if (c >= '0' && c <= '9')
-            return c - '0';
-        if (c >= 'a' && c <= 'f')
-            return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F')
-            return c - 'A' + 10;
-        return -1;
-    };
-    for (std::size_t i = 0; i < 20; ++i) {
-        const int hi = nibble(hex[2 * i]), lo = nibble(hex[2 * i + 1]);
-        if (hi < 0 || lo < 0)
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const char* const at = hex.data() + 2 * i;
+        unsigned byte = 0;
+        const auto [end, ec] = std::from_chars(at, at + 2, byte, 16); // two hex digits: a sign or a `0x` is no digit
+        if (ec != std::errc{} || end != at + 2)
             return std::nullopt;
-        out[i] = static_cast<std::uint8_t>(hi * 16 + lo);
+        out[i] = static_cast<std::uint8_t>(byte);
     }
     return out;
 }

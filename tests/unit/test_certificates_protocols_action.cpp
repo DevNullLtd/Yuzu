@@ -235,6 +235,25 @@ TEST_CASE("protocols resolver: a path to one PEM certificate resolves to discove
     CHECK(format_row(t).find("SECRETWORDS") == std::string::npos);
 }
 
+TEST_CASE("protocols resolver: a thumbprint is exactly forty hex digits, in either case", "[protocols][action]") {
+    const std::string tail(24, '0');
+    const auto ok = detail::sha1_bytes("0A0b0C0d0E0f" + tail + "FF00");
+    REQUIRE(ok.has_value());
+    CHECK((*ok)[0] == 0x0A);
+    CHECK((*ok)[5] == 0x0F);
+    CHECK((*ok)[18] == 0xFF);
+    CHECK((*ok)[19] == 0x00);
+    const std::string zeros(40, '0');
+    CHECK(detail::sha1_bytes(zeros).has_value());
+    CHECK_FALSE(detail::sha1_bytes(zeros.substr(1)));          // 39 digits
+    CHECK_FALSE(detail::sha1_bytes(zeros + "0"));              // 41 digits
+    CHECK_FALSE(detail::sha1_bytes("g" + zeros.substr(1)));    // not a hex digit
+    CHECK_FALSE(detail::sha1_bytes("+1" + zeros.substr(2)));   // a sign is no digit
+    CHECK_FALSE(detail::sha1_bytes("-1" + zeros.substr(2)));
+    CHECK_FALSE(detail::sha1_bytes("0x" + zeros.substr(2)));   // nor is a base prefix
+    CHECK_FALSE(detail::sha1_bytes(" 1" + zeros.substr(2)));   // nor a blank
+}
+
 TEST_CASE("protocols resolver: a file holding a private key and a certificate resolves, and no row keeps the key",
           "[protocols][action]") {
     const std::string key_block = "-----BEGIN PRIVATE KEY-----\n" + std::string(kKeyText) + "\n-----END PRIVATE KEY-----\n";
