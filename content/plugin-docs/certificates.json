@@ -1414,7 +1414,7 @@
           "values": null
         },
         {
-          "description": "cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or \"-\". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or \"-\". field: the length of the value in the object, or \"-\". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).",
+          "description": "cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or \"-\". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or \"-\". field: the length of the value in the object, or \"-\". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.",
           "example": "2024-01-09T00:00:00Z",
           "name": "field_6",
           "platforms": [
@@ -1426,7 +1426,7 @@
           "values": null
         },
         {
-          "description": "cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, \"-\" for one past year 9999; for an OpenPGP key its expiry, \"-\" for one that never expires), or \"-\". ext: the extension value as lowercase hex, or \"-\" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or \"-\". occ: the user the place belongs to, or \"-\".",
+          "description": "cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, \"-\" for one past year 9999; for an OpenPGP key its expiry, \"-\" for one that never expires), or \"-\". ext: the extension value as lowercase hex, or \"-\" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or \"-\". occ: the user the place belongs to, or \"-\". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.",
           "example": "2034-01-09T00:00:00Z",
           "name": "field_7",
           "platforms": [
@@ -1438,7 +1438,7 @@
           "values": null
         },
         {
-          "description": "cert: the public key algorithm, or \"-\". ext: the offset of the extension value in the object. name: the offset of the value in the object, or \"-\". occ: the container (a keychain or a file within a bundle), or \"-\".",
+          "description": "cert: the public key algorithm, or \"-\". ext: the offset of the extension value in the object. name: the offset of the value in the object, or \"-\". occ: the container (a keychain or a file within a bundle), or \"-\". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.",
           "example": "rsaEncryption",
           "name": "field_8",
           "platforms": [
@@ -1658,7 +1658,7 @@
           "values": null
         },
         {
-          "description": "proto: the source id. binding: the locator, the file and line or the registry key of the reference (a per-profile source gives its directory and the profile position instead of a file name). coverage: rows=<n>, the rows written from the source in this slice. protocols: coverage=complete or partial; complete only when the whole report has been read and no source ended with a gap (a source that is unsupported, or has no system policy file to read, is not a gap).",
+          "description": "proto: the source id. binding: the locator, the file and line or the registry key of the reference (a per-profile source gives its directory and the profile position instead of a file name). coverage: rows=<n>, the rows written from the source in this slice. protocols: as_of=-, always a dash (the action has no time).",
           "example": "linux.nginx",
           "name": "field_5",
           "platforms": [
@@ -1670,7 +1670,7 @@
           "values": null
         },
         {
-          "description": "proto: the locator, the file and line or the registry key and value the setting was read from. binding: the scope, the block or listener the binding sits in.",
+          "description": "proto: the locator, the file and line or the registry key and value the setting was read from. binding: the scope, the block or listener the binding sits in. protocols: coverage=complete or partial; complete only on the slice that finishes the report with no source ended in a gap or left unattempted (a source that is unsupported, or has no system policy file to read, is neither), so a slice that leaves a cursor is partial.",
           "example": "/etc/nginx/nginx.conf:12",
           "name": "field_6",
           "platforms": [
@@ -1682,7 +1682,7 @@
           "values": null
         },
         {
-          "description": "proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for.",
+          "description": "proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for. protocols: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.",
           "example": "http",
           "name": "field_7",
           "platforms": [
@@ -1694,7 +1694,7 @@
           "values": null
         },
         {
-          "description": "proto: the key, as the source spells it, lower case. binding: the reference kind (sha1, path or none).",
+          "description": "proto: the key, as the source spells it, lower case. binding: the reference kind (sha1, path or none). protocols: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.",
           "example": "ssl_protocols",
           "name": "field_8",
           "platforms": [
@@ -1844,7 +1844,7 @@
           "values": null
         },
         {
-          "description": "cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or \"-\". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or \"-\". field: the length of the value in the object, or \"-\". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).",
+          "description": "cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or \"-\". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or \"-\". field: the length of the value in the object, or \"-\". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.",
           "example": "2024-01-09T00:00:00Z",
           "name": "field_6",
           "platforms": [
@@ -1856,7 +1856,7 @@
           "values": null
         },
         {
-          "description": "cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, \"-\" for one past year 9999; for an OpenPGP key its expiry, \"-\" for one that never expires), or \"-\". ext: the extension value as lowercase hex, or \"-\" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or \"-\". occ: the user the place belongs to, or \"-\".",
+          "description": "cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, \"-\" for one past year 9999; for an OpenPGP key its expiry, \"-\" for one that never expires), or \"-\". ext: the extension value as lowercase hex, or \"-\" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or \"-\". occ: the user the place belongs to, or \"-\". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.",
           "example": "2034-01-09T00:00:00Z",
           "name": "field_7",
           "platforms": [
@@ -1868,7 +1868,7 @@
           "values": null
         },
         {
-          "description": "cert: the public key algorithm, or \"-\". ext: the offset of the extension value in the object. name: the offset of the value in the object, or \"-\". occ: the container (a keychain or a file within a bundle), or \"-\".",
+          "description": "cert: the public key algorithm, or \"-\". ext: the offset of the extension value in the object. name: the offset of the value in the object, or \"-\". occ: the container (a keychain or a file within a bundle), or \"-\". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.",
           "example": "rsaEncryption",
           "name": "field_8",
           "platforms": [
@@ -2006,7 +2006,7 @@
           "values": null
         },
         {
-          "description": "cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or \"-\". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or \"-\". field: the length of the value in the object, or \"-\". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).",
+          "description": "cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or \"-\". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or \"-\". field: the length of the value in the object, or \"-\". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.",
           "example": "2024-01-09T00:00:00Z",
           "name": "field_6",
           "platforms": [
@@ -2018,7 +2018,7 @@
           "values": null
         },
         {
-          "description": "cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, \"-\" for one past year 9999; for an OpenPGP key its expiry, \"-\" for one that never expires), or \"-\". ext: the extension value as lowercase hex, or \"-\" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or \"-\". occ: the user the place belongs to, or \"-\".",
+          "description": "cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, \"-\" for one past year 9999; for an OpenPGP key its expiry, \"-\" for one that never expires), or \"-\". ext: the extension value as lowercase hex, or \"-\" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or \"-\". occ: the user the place belongs to, or \"-\". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.",
           "example": "2034-01-09T00:00:00Z",
           "name": "field_7",
           "platforms": [
@@ -2030,7 +2030,7 @@
           "values": null
         },
         {
-          "description": "cert: the public key algorithm, or \"-\". ext: the offset of the extension value in the object. name: the offset of the value in the object, or \"-\". occ: the container (a keychain or a file within a bundle), or \"-\".",
+          "description": "cert: the public key algorithm, or \"-\". ext: the offset of the extension value in the object. name: the offset of the value in the object, or \"-\". occ: the container (a keychain or a file within a bundle), or \"-\". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.",
           "example": "rsaEncryption",
           "name": "field_8",
           "platforms": [
