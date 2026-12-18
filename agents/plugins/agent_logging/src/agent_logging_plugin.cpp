@@ -14,6 +14,7 @@
  */
 
 #include <yuzu/plugin.hpp>
+#include <utf8_path.hpp>
 
 #include <charconv>
 #include <chrono>
@@ -61,7 +62,7 @@ std::string_view cfg(std::string_view key) {
  *   2. agent.data_dir + "/yuzu-agent.log" — data directory default
  *   3. Platform default paths
  */
-std::string get_log_file_path() {
+fs::path get_log_file_path() {
     // Every fs::exists below uses the noexcept (error_code) overload —
     // the throwing form raises filesystem_error on EACCES (e.g. parent
     // directory unreadable by the agent's effective user), and that
@@ -75,15 +76,16 @@ std::string get_log_file_path() {
     // Try explicit log file config
     auto log_file = cfg("agent.log_file");
     if (!log_file.empty()) {
-        return std::string{log_file};
+        return fs::path{std::string{log_file}};
     }
 
     // Try data_dir + default log name
     auto data_dir = cfg("agent.data_dir");
     if (!data_dir.empty()) {
-        fs::path p = fs::path{std::string{data_dir}} / "yuzu-agent.log";
+        // agent.data_dir is the one path key the agent publishes as UTF-8 text.
+        fs::path p = yuzu::shared::path_from_utf8(data_dir) / "yuzu-agent.log";
         if (fs::exists(p, ec)) {
-            return p.string();
+            return p;
         }
     }
 
@@ -94,29 +96,29 @@ std::string get_log_file_path() {
     if (prog_data) {
         fs::path p = fs::path{prog_data} / "Yuzu" / "yuzu-agent.log";
         if (fs::exists(p, ec))
-            return p.string();
+            return p;
     }
 #elif defined(__APPLE__)
     {
         fs::path p = "/Library/Application Support/Yuzu/yuzu-agent.log";
         if (fs::exists(p, ec))
-            return p.string();
+            return p;
     }
     {
         fs::path p = "/var/log/yuzu/yuzu-agent.log";
         if (fs::exists(p, ec))
-            return p.string();
+            return p;
     }
 #else // Linux
     {
         fs::path p = "/var/log/yuzu/yuzu-agent.log";
         if (fs::exists(p, ec))
-            return p.string();
+            return p;
     }
     {
         fs::path p = "/opt/yuzu/yuzu-agent.log";
         if (fs::exists(p, ec))
-            return p.string();
+            return p;
     }
 #endif
 
@@ -128,7 +130,7 @@ std::string get_log_file_path() {
  * Reads the file line-by-line and keeps a sliding window of the
  * last `count` lines in a deque.
  */
-std::deque<std::string> tail_file(const std::string& path, int count) {
+std::deque<std::string> tail_file(const fs::path& path, int count) {
     std::deque<std::string> lines;
     std::ifstream file(path);
     if (!file.is_open())
@@ -176,7 +178,7 @@ void emit_file_info(yuzu::CommandContext& ctx, const fs::path& path) {
     auto mtime = fs::last_write_time(path, ec);
     std::string mtime_str = ec ? "0" : format_file_time(mtime);
 
-    ctx.write_output(std::format("file|{}|{}|{}", path.string(), size, mtime_str));
+    ctx.write_output(std::format("file|{}|{}|{}", yuzu::shared::path_to_utf8(path), size, mtime_str));
 }
 
 /**
@@ -291,14 +293,14 @@ private:
         // a legitimate empty result (e.g. agent logging to stderr-only).
         // Report it as status|empty with rc=0 so callers can distinguish
         // empty-set from genuine failures.
-        std::string log_path = get_log_file_path();
+        const fs::path log_path = get_log_file_path();
         if (log_path.empty()) {
             ctx.write_output("status|empty|agent log file not configured on this host");
             ctx.write_output("line_count|0");
             return 0;
         }
 
-        ctx.write_output(std::format("log_file|{}", log_path));
+        ctx.write_output(std::format("log_file|{}", yuzu::shared::path_to_utf8(log_path)));
 
         // Read and output last N lines
         auto tail = tail_file(log_path, lines);
@@ -364,16 +366,16 @@ private:
 
         // Agent log file
         {
-            std::string log_path = get_log_file_path();
+            const fs::path log_path = get_log_file_path();
             if (!log_path.empty()) {
-                emit_file_info(ctx, fs::path{log_path});
+                emit_file_info(ctx, log_path);
             }
         }
 
         // Config file(s) — check common locations
         auto data_dir_sv = cfg("agent.data_dir");
         if (!data_dir_sv.empty()) {
-            fs::path data_dir{std::string{data_dir_sv}};
+            const fs::path data_dir = yuzu::shared::path_from_utf8(data_dir_sv);
 
             // Config files
             for (const auto& name : {"yuzu-agent.cfg", "agent.cfg", "config.cfg"}) {
