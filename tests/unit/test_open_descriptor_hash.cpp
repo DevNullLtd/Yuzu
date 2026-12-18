@@ -36,16 +36,18 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include <sha256.hpp>
 
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/socket.h>
 #endif
 
 using namespace std::chrono_literals;
@@ -486,7 +488,7 @@ TEST_CASE("cache: a descriptor number that now names another file misses",
 
 // ── one real descriptor of this process, through the OS leg ─────────────────
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 
 namespace {
 
@@ -580,29 +582,40 @@ TEST_CASE("a file this process holds is hashed through a new open and its positi
     CHECK(::lseek(held.fd.get(), 0, SEEK_CUR) == 1234); // the holder's file position was not moved
 }
 
-TEST_CASE("a pipe, a directory and a memfd are refused and never read",
-          "[open_descriptors][bounded_os_call][agent]") {
+TEST_CASE("a pipe and a directory are refused and never read", "[open_descriptors][bounded_os_call][agent]") {
     int ends[2];
-    REQUIRE(::pipe2(ends, O_CLOEXEC) == 0);
+    REQUIRE(::pipe(ends) == 0);
     yuzu::agent::ScopedFd read_end{ends[0]};
     yuzu::agent::ScopedFd write_end{ends[1]};
+    REQUIRE(::fcntl(read_end.get(), F_SETFD, FD_CLOEXEC) == 0);
+    REQUIRE(::fcntl(write_end.get(), F_SETFD, FD_CLOEXEC) == 0);
     yuzu::agent::ScopedFd directory{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    yuzu::agent::ScopedFd memory{static_cast<int>(::memfd_create("yuzu_test_hash", MFD_CLOEXEC))};
     REQUIRE(directory.valid());
-    REQUIRE(memory.valid());
-    REQUIRE(::write(memory.get(), "abc", 3) == 3);
 
     const auto asked = [](int fd) {
         const Listed listed = list_own_descriptor(static_cast<std::uint64_t>(fd));
         REQUIRE(listed.found);
         return yuzu::agent::hash_open_descriptor(request_for(static_cast<std::uint64_t>(fd), listed), 20s);
     };
-    CHECK(asked(read_end.get()).outcome == DescriptorHashOutcome::not_regular);
+    const auto pipe_answer = asked(read_end.get());
+    CHECK(pipe_answer.outcome == DescriptorHashOutcome::not_regular);
+    CHECK(pipe_answer.hex.empty());
     CHECK(asked(directory.get()).outcome == DescriptorHashOutcome::not_regular);
-    const auto anonymous = asked(memory.get());
+}
+
+#if defined(__linux__)
+TEST_CASE("a memfd is refused and never read", "[open_descriptors][bounded_os_call][agent]") {
+    yuzu::agent::ScopedFd memory{static_cast<int>(::memfd_create("yuzu_test_hash", MFD_CLOEXEC))};
+    REQUIRE(memory.valid());
+    REQUIRE(::write(memory.get(), "abc", 3) == 3);
+    const Listed listed = list_own_descriptor(static_cast<std::uint64_t>(memory.get()));
+    REQUIRE(listed.found);
+    const auto anonymous =
+        yuzu::agent::hash_open_descriptor(request_for(static_cast<std::uint64_t>(memory.get()), listed), 20s);
     CHECK(anonymous.outcome == DescriptorHashOutcome::memfd);
     CHECK(anonymous.hex.empty());
 }
+#endif
 
 TEST_CASE("a descriptor number that was closed or now names another file is refused",
           "[open_descriptors][bounded_os_call][agent]") {
@@ -632,11 +645,12 @@ TEST_CASE("a process that is another one now, or gone, answers by its own cause"
           DescriptorHashOutcome::pid_reused);
 
     DescriptorHashRequest gone = request_for(held.number(), listed);
-    gone.pid = 0x3FFFFFFF; // above any pid_max
+    gone.pid = 0x3FFFFFFF; // above any pid_max (Linux) and every pid in use
     const auto missing = yuzu::agent::hash_open_descriptor(gone, 20s);
     CHECK((missing.outcome == DescriptorHashOutcome::exited || missing.outcome == DescriptorHashOutcome::exited_or_hidden));
 }
 
+#if defined(__linux__)
 TEST_CASE("another account's process is permission_denied, never a digest",
           "[open_descriptors][bounded_os_call][agent]") {
     if (::geteuid() == 0)
@@ -657,5 +671,26 @@ TEST_CASE("another account's process is permission_denied, never a digest",
     CHECK(hashed.outcome == DescriptorHashOutcome::permission_denied);
     CHECK(hashed.hex.empty());
 }
-
 #endif // __linux__
+
+#if defined(__APPLE__)
+
+TEST_CASE("a dataless guard that did not engage answers failed before anything is asked",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held;
+    const Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    yuzu::test::ScopeExit reset{[] { yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(false); }};
+    yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(true);
+    const auto refused = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed, fresh_token()), 20s);
+    CHECK(refused.outcome == DescriptorHashOutcome::failed);
+    CHECK(refused.bytes == 0);
+    CHECK(refused.hex.empty());
+    yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(false);
+    const auto allowed = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed, fresh_token()), 20s);
+    CHECK(allowed.outcome != DescriptorHashOutcome::failed);
+}
+
+#endif // __APPLE__
+
+#endif // __linux__ || __APPLE__

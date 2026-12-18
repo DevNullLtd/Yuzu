@@ -13,6 +13,7 @@
 #include <image_hash_cache.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -35,6 +36,19 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <fs_walk_posix.hpp>
+#include <macos_dataless_off.hpp>
+#include <posix_secure_read.hpp>
+
+#include <libproc.h>
+#include <sys/proc_info.h>
+#include <sys/resource.h>
+
+#include <cerrno>
+#include <climits>
+#include <cstring>
+#include <vector>
 #endif
 
 namespace yuzu::agent {
@@ -45,6 +59,9 @@ namespace sh = yuzu::shared;
 
 // Process-wide: one hash in flight.
 SingleFlightSlot& g_descriptor_hash_slot = win::detail::new_slot();
+
+// The macOS test switch: the worker behaves as if switching dataless materialisation off had failed.
+std::atomic<bool> g_dataless_guard_failure{false};
 
 /// The digests of ONE action: the cache of agents/shared/image_hash_cache.hpp, keyed on the identity of the file
 /// the data open returned, and the action token that owns it. Another token empties it before it is asked, and a
@@ -226,7 +243,8 @@ private:
 
 /// The hash on Linux, until `stop_at`: /proc/<pid> held open (never followed through a link), then the flow.
 [[nodiscard]] DescriptorHashRead hash_descriptor_os(const DescriptorHashRequest& request,
-                                                    std::chrono::steady_clock::time_point stop_at) {
+                                                    std::chrono::steady_clock::time_point stop_at,
+                                                    [[maybe_unused]] bool dataless_guard_failed) {
     const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
     if (!proc.opened())
         return refusal(sh::DescriptorHashOutcome::failed, proc.err != 0 ? proc.err : EIO);
@@ -244,11 +262,166 @@ private:
     return run_pinned(binding.source(), request, stop_at);
 }
 
+#elif defined(__APPLE__)
+
+/// The calls of one request on macOS, over libproc. libproc hands out no handle to a descriptor of another
+/// process, so the pin is only an identity: the device, inode and type of the vnode record. The data open is
+/// made by the path that record names, through the checked opener (no link followed at any component, the leaf
+/// opened without blocking), and the flow compares what it opened with the pin by device and inode before it
+/// reads. The process is held by its start stamp: read first, and again after the pin, so a pid that was
+/// recycled between them is a process that is gone.
+class MacHashBinding {
+public:
+    explicit MacHashBinding(int pid) : pid_(pid) {}
+    MacHashBinding(const MacHashBinding&) = delete;
+    MacHashBinding& operator=(const MacHashBinding&) = delete;
+
+    /// The source of the flow over this binding. It borrows the binding, which outlives the flow.
+    sh::DescriptorHashSource source() {
+        return {.start_token = [this] { return start_token(); },
+                .pin = [this](std::uint64_t number) { return pin(number); },
+                .wall_seconds = [] { return sh::wall_clock_seconds(); },
+                .open_data = [this] { return open_data(); },
+                .read = [this](std::span<unsigned char> buf) -> std::ptrdiff_t {
+                    return static_cast<std::ptrdiff_t>(sh::posix_read_retrying(data_fd(), buf.data(), buf.size()));
+                },
+                .restat = [this] { return sh::posix_file_facts(data_fd()); },
+                .pin_is_identity_only = true,
+                .data_fs_trusted = [this] { return sh::posix_fs_trusted(data_fd()); }};
+    }
+
+private:
+    struct Life {
+        int err{0};
+        std::uint64_t start{0};
+        std::uint64_t exit{0};
+    };
+
+    /// proc_pid_rusage: the start stamp, and the exit stamp, which is non-zero for a process that has exited and
+    /// is not yet reaped.
+    [[nodiscard]] Life life() const {
+        rusage_info_v0 info{};
+        errno = 0;
+        if (::proc_pid_rusage(pid_, RUSAGE_INFO_V0, reinterpret_cast<rusage_info_t*>(&info)) != 0)
+            return {win::detail::failed_errno(), 0, 0};
+        return {0, info.ri_proc_start_abstime, info.ri_proc_exit_abstime};
+    }
+
+    sh::DescriptorHashSource::Token start_token() {
+        sh::DescriptorHashSource::Token out;
+        const Life now = life();
+        if (now.err != 0 || now.exit != 0) {
+            out.err = now.err != 0 ? now.err : ESRCH;
+            return out;
+        }
+        first_start_ = now.start;
+        out.token = now.start;
+        return out;
+    }
+
+    /// Whether the process lists `fd` as something other than a file (a pipe, a socket, a kqueue): that is a
+    /// descriptor that cannot be hashed, not one that is closed.
+    [[nodiscard]] bool lists_non_file(int fd) const {
+        const int bytes = ::proc_pidinfo(pid_, PROC_PIDLISTFDS, 0, nullptr, 0);
+        if (bytes <= 0)
+            return false;
+        // Room beyond the probe: the table can grow between the two calls.
+        std::vector<proc_fdinfo> table(static_cast<std::size_t>(bytes) / PROC_PIDLISTFD_SIZE + 16);
+        const int filled =
+            ::proc_pidinfo(pid_, PROC_PIDLISTFDS, 0, table.data(), static_cast<int>(table.size() * PROC_PIDLISTFD_SIZE));
+        if (filled <= 0)
+            return false;
+        const std::size_t count = (std::min)(static_cast<std::size_t>(filled) / PROC_PIDLISTFD_SIZE, table.size());
+        return std::any_of(table.begin(), table.begin() + static_cast<std::ptrdiff_t>(count), [fd](const proc_fdinfo& e) {
+            return e.proc_fd == fd && e.proc_fdtype != PROX_FDTYPE_VNODE;
+        });
+    }
+
+    sh::DescriptorHashSource::Pin pin(std::uint64_t number) {
+        sh::DescriptorHashSource::Pin out;
+        if (number > static_cast<std::uint64_t>(INT_MAX)) {
+            out.err = EBADF;
+            return out;
+        }
+        const int fd = static_cast<int>(number);
+        vnode_fdinfowithpath info{};
+        errno = 0;
+        const int got = ::proc_pidfdinfo(pid_, fd, PROC_PIDFDVNODEPATHINFO, &info, sizeof info);
+        int err = got >= static_cast<int>(sizeof info) ? 0 : win::detail::failed_errno();
+        if (err == EBADF && lists_non_file(fd))
+            err = ENXIO; // not a file: the flow answers `not_regular`
+        const Life after = life();
+        if (after.err != 0 || after.exit != 0 || after.start != first_start_) {
+            out.err = after.err != 0 ? after.err : ESRCH;
+            return out;
+        }
+        if (err != 0) {
+            out.err = err;
+            return out;
+        }
+        const auto& st = info.pvip.vip_vi.vi_stat;
+        out.facts = {.err = 0,
+                     .mode = st.vst_mode,
+                     .dev = static_cast<std::uint64_t>(static_cast<dev_t>(st.vst_dev)), // as fstat's, sign-extended
+                     .ino = st.vst_ino,
+                     .size = static_cast<std::uint64_t>(st.vst_size),
+                     .mtime_s = st.vst_mtime,
+                     .mtime_ns = st.vst_mtimensec,
+                     .ctime_s = st.vst_ctime,
+                     .ctime_ns = st.vst_ctimensec};
+        // A path that fills the buffer may have been cut: it names no file to open.
+        const std::size_t length = ::strnlen(info.pvip.vip_path, sizeof info.pvip.vip_path);
+        if (length + 1 < sizeof info.pvip.vip_path)
+            path_.assign(info.pvip.vip_path, length);
+        out.name = path_;
+        out.named_fork = sh::names_named_fork(path_);
+        return out;
+    }
+
+    sh::DescriptorHashSource::Data open_data() {
+        sh::DescriptorHashSource::Data out;
+        auto opened = sh::fs_walk::PosixFs{}.open_checked_detail(path_);
+        if (!opened) {
+            out.err = opened.error().err;
+            out.refused = sh::checked_open_outcome(opened.error().status);
+            return out;
+        }
+        data_ = std::move(*opened);
+        out.facts = sh::posix_file_facts(data_->file.fd());
+        out.err = out.facts.err;
+        return out;
+    }
+
+    [[nodiscard]] int data_fd() const noexcept { return data_ ? data_->file.fd() : -1; }
+
+    int pid_;
+    std::uint64_t first_start_{0};
+    std::string path_;
+    std::optional<sh::FileOpen> data_;
+};
+
+/// The hash on macOS, until `stop_at`. Dataless materialisation is switched OFF for this worker thread from
+/// before the first libproc call until after the last read, because a dataless file could otherwise be downloaded
+/// inside a read the deadline cannot interrupt: a guard that did not engage answers `failed` before anything is
+/// asked or opened.
+[[nodiscard]] DescriptorHashRead hash_descriptor_os(const DescriptorHashRequest& request,
+                                                    std::chrono::steady_clock::time_point stop_at,
+                                                    bool dataless_guard_failed) {
+    const sh::DatalessMaterializationOff dataless;
+    if (!dataless.engaged() || dataless_guard_failed)
+        return refusal(sh::DescriptorHashOutcome::failed);
+    if (request.pid > static_cast<std::uint32_t>(INT_MAX)) // no process has this number
+        return refusal(sh::DescriptorHashOutcome::exited, ESRCH);
+    MacHashBinding binding(static_cast<int>(request.pid));
+    return run_pinned(binding.source(), request, stop_at);
+}
+
 #else
 
 /// The worker's body on a platform with no leg: a refusal with its own cause, never an empty success.
 [[nodiscard]] DescriptorHashRead hash_descriptor_os([[maybe_unused]] const DescriptorHashRequest& request,
-                                                    [[maybe_unused]] std::chrono::steady_clock::time_point stop_at) {
+                                                    [[maybe_unused]] std::chrono::steady_clock::time_point stop_at,
+                                                    [[maybe_unused]] bool dataless_guard_failed) {
     return refusal(sh::DescriptorHashOutcome::unsupported);
 }
 
@@ -272,8 +445,20 @@ DescriptorHashRead run(SingleFlightSlot& slot, std::chrono::steady_clock::time_p
 DescriptorHashRead hash_open_descriptor(const DescriptorHashRequest& request, std::chrono::milliseconds deadline) {
     // Read here, before the driver and its slot wait, so the deadline counts that wait.
     const auto started = std::chrono::steady_clock::now();
-    return run(g_descriptor_hash_slot, started, deadline, request, hash_descriptor_os);
+    return run(g_descriptor_hash_slot, started, deadline, request,
+               [guard_fails = g_dataless_guard_failure.load()](const DescriptorHashRequest& asked,
+                                                               std::chrono::steady_clock::time_point stop_at) {
+                   return hash_descriptor_os(asked, stop_at, guard_fails);
+               });
 }
+
+namespace detail {
+
+void set_descriptor_hash_dataless_guard_failure_for_test(bool fail) noexcept {
+    g_dataless_guard_failure.store(fail);
+}
+
+} // namespace detail
 
 DescriptorHashRead hash_open_descriptor_for_test(SingleFlightSlot& slot, const DescriptorHashBody& body,
                                                  const DescriptorHashRequest& request,

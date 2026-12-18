@@ -32,4 +32,13 @@ YUZU_EXPORT DescriptorHashRead hash_pinned_source_for_test(SingleFlightSlot& slo
                                                             const DescriptorHashRequest& request,
                                                             std::chrono::milliseconds deadline);
 
+namespace detail {
+
+/// TEST SEAM: makes the macOS worker behave as if switching dataless materialisation off had failed, which
+/// `setiopolicy_np` cannot be made to do on a healthy host. A no-op on every other OS. It can only make the
+/// hash refuse (`failed`, before anything is asked or opened).
+YUZU_EXPORT void set_descriptor_hash_dataless_guard_failure_for_test(bool fail) noexcept;
+
+} // namespace detail
+
 } // namespace yuzu::agent
