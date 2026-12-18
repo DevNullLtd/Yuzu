@@ -2660,6 +2660,10 @@ TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are 
         }
     CHECK(coverage_rows == 1);
     CHECK(slice.trailer.find("coverage=partial") != std::string::npos);
+
+    // each gap names its place: the unreadable directory and the stalled directory
+    CHECK(any_row_has(slice, "gap|walk:/r|permission_denied|/r/p"));
+    CHECK(any_row_has(slice, "gap|walk:/r|no_progress|/r/s"));
 }
 
 // ---- what a throw leaves in a row or a log line ----
@@ -3099,6 +3103,9 @@ TEST_CASE("scan parser: a refused line makes the root partial and the good lines
     const Walked w = scan_walk(tree);
     CHECK(w.items.size() == 2);
     CHECK(has_gap(w, "partial", "unreadable_file"));
+    // the gap names the file that held the refused line, and that file only
+    const auto named = std::ranges::count_if(w.gaps, [](const cd::SourceStatus& g) { return g.reason.view() == "unreadable_file" && g.at == "/r/authorized_keys"; });
+    CHECK(named == 1);
     // an unknown key type (a line that names its own type) is format_unsupported
     FakeTree dss;
     dss.files["/r/x.pub"] = dss_line() + "\n";

@@ -1483,7 +1483,10 @@ struct Located {
                 chunk.end_position = detail::encode_file_pos({res.position, resume->skip, resume->stamp, resume->count, tries});
                 return chunk;
             }
-            chunk.gaps.push_back({CoverageState::partial, "no_progress"});
+            std::string stalled = root.root; // the directory the walk gives up: the root, or the innermost one it was in
+            for (const auto& frame : res.position.dirs)
+                stalled = fsw::walk_detail::join(std::move(stalled), frame.name);
+            chunk.gaps.push_back({CoverageState::partial, "no_progress", std::move(stalled)});
             if (res.position.dirs.empty()) {
                 chunk.finished = true;
                 return chunk;
@@ -1494,8 +1497,8 @@ struct Located {
             chunk.end_position = detail::encode_file_pos({std::move(parent), 0, std::nullopt, 0, 0});
             return chunk;
         }
-        for (const fsw::OrderedGap& g : res.gaps)
-            detail::push_unique(chunk.gaps, {CoverageState::partial, reason_of(detail::gap_reason(g.cause))});
+        for (const fsw::OrderedGap& g : res.gaps) // one per place: each directory the walk could not list is named
+            chunk.gaps.push_back({CoverageState::partial, reason_of(detail::gap_reason(g.cause)), g.path});
         if (res.gaps_dropped != 0)
             detail::push_unique(chunk.gaps, {CoverageState::partial, "walk_budget"});
         if (root.links_are_gaps && res.stats.links_skipped != 0)
@@ -1509,8 +1512,11 @@ struct Located {
         }
         chunk.finished = ended; // the next read finds what follows, or nothing; an unanswered read ends the source
         chunk.unanswered = std::move(unanswered_cause);
-        for (auto& g : found->parsed.gaps)
-            detail::push_unique(chunk.gaps, std::move(g));
+        for (auto& g : found->parsed.gaps) { // each gap of a file names the file
+            if (g.at.empty())
+                g.at = found->path;
+            chunk.gaps.push_back(std::move(g));
+        }
         std::size_t skip = resume->skip;
         if (skip != 0 && (!resume->stamp || !found->stamp || *resume->stamp != *found->stamp ||
                           resume->count != found->parsed.objects.size())) {
