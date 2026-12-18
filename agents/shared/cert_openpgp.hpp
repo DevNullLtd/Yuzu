@@ -105,6 +105,10 @@ struct ArmorBlock {
     return crc & 0xFFFFFFu;
 }
 
+/// The two armor lines of an OpenPGP public key block, the only armor label this reader decodes.
+inline constexpr std::string_view kArmorBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+inline constexpr std::string_view kArmorEnd = "-----END PGP PUBLIC KEY BLOCK-----";
+
 /// Decodes every public key block of `text` into `out` (one block after another; `blocks` says where each is).
 /// Only a line-start public key BEGIN marker starts a block; any other armor label is not read and the lines of
 /// such a block are not examined. A block is refused for a header line without a colon, a body line that is not
@@ -114,8 +118,6 @@ struct ArmorBlock {
 /// delivers nothing from a text whose blocks were not all read.
 [[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks,
                                                 Budget& budget) {
-    constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
-    constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
     out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: reserved once, so no append grows `out`
     const auto rtrim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
@@ -139,7 +141,7 @@ struct ArmorBlock {
 
     std::string_view line;
     while (next_line(line)) {
-        if (rtrim(line) != kBegin)
+        if (rtrim(line) != kArmorBegin)
             continue;
         ArmorBlock block;
         block.begin = out.size();
@@ -149,11 +151,11 @@ struct ArmorBlock {
         bool padded = false;
         std::optional<std::uint32_t> crc;
         while (next_line(line)) {
-            if (rtrim(line) == kEnd) {
+            if (rtrim(line) == kArmorEnd) {
                 ended = true;
                 break;
             }
-            if (rtrim(line) == kBegin) { // a new block starts: this one has no END marker
+            if (rtrim(line) == kArmorBegin) { // a new block starts: this one has no END marker
                 pos = line_start;
                 break;
             }

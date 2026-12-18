@@ -157,10 +157,11 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
 
 inline constexpr std::string_view kPemMarker = "-----BEGIN ";
 /// The PEM labels that make a tier 2 file worth reading: a certificate (the labels scan_pem reads), a PKCS#7 or an
-/// OpenPGP public key block (the one armor label this reader decodes). Each
+/// OpenPGP public key block (the one armor label this reader decodes, shc::kArmorBegin past the marker). Each
 /// is followed by its closing dashes, so `CERTIFICATE REQUEST` and `PRIVATE KEY` are none of them.
 inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
-    "CERTIFICATE-----", "TRUSTED CERTIFICATE-----", "X509 CERTIFICATE-----", "PKCS7-----", "PGP PUBLIC KEY BLOCK-----"};
+    "CERTIFICATE-----", "TRUSTED CERTIFICATE-----", "X509 CERTIFICATE-----", "PKCS7-----",
+    shc::kArmorBegin.substr(kPemMarker.size())};
 /// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
@@ -698,7 +699,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         for (cd::SourceStatus& g : p7.gaps)
             cd::detail::push_unique(out.gaps, std::move(g));
         // an armored OpenPGP public key block in the same file (the only armor label read)
-        if (bytes.find("-----BEGIN PGP PUBLIC KEY BLOCK-----") != std::string::npos) {
+        if (bytes.find(shc::kArmorBegin) != std::string::npos) {
             cd::ParsedFile pgp = ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false, budget);
             for (cd::FileObject& o : pgp.objects)
                 out.objects.push_back(std::move(o));
