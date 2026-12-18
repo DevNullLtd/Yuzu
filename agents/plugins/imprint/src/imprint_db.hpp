@@ -118,6 +118,10 @@ struct OpenSeams {
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes;
     /// Coverage rows kept per volume before siblings are coalesced. 0 means kMaxCoverageRows.
     int64_t max_coverage_rows{0};
+    /// Windows: makes the owner-only DACL read as not built, with this Win32 error (the fault point
+    /// of the refusal made before anything is touched). Consulted only on Windows. Production
+    /// never sets it.
+    std::optional<unsigned long> dacl_build_error;
     /// Makes one store file owner-only (POSIX; Windows has its own DACL pass). Empty = mode 0600 by
     /// `fs::permissions`, replacing the mode and refusing to follow a link.
     std::function<std::error_code(const std::filesystem::path&)> set_owner_only;

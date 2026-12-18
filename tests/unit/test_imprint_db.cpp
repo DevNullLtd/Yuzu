@@ -25,6 +25,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <semaphore>
 #include <stdexcept>
@@ -707,6 +708,34 @@ TEST_CASE("imprint db (Windows): a world-readable store is re-secured on open",
     REQUIRE((*reopened)->upsert_volume("vol-a", "/vol/a", "ntfs", false, 1).has_value());
     for (const char* sfx : wa::kFiles)
         wa::assert_owner_only(d.file(sfx));
+}
+
+TEST_CASE("imprint db (Windows): an owner-only DACL that was not built refuses before anything "
+          "is touched",
+          "[imprint][db][open][hardening]") {
+    AclStore d;
+    { REQUIRE(ImprintDb::open(d.db).has_value()); } // created, then closed
+    const auto listing = [&] {
+        std::map<std::string, std::uintmax_t> entries;
+        for (const auto& e : fs::directory_iterator(d.dir.path))
+            entries[e.path().filename().string()] = e.is_regular_file() ? e.file_size() : 0;
+        return entries;
+    };
+    const auto before_listing = listing();
+    const auto before_bytes = wa::read_file(d.db);
+    REQUIRE(before_listing.contains("imprint.db"));
+
+    OpenSeams seams;
+    seams.dacl_build_error = ERROR_ACCESS_DENIED;
+    auto refused = ImprintDb::open(d.db, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner-only DACL for imprint.db was not built (error 5)") !=
+          std::string::npos);
+    CHECK(refused.error().find("imprint.db was not opened") != std::string::npos);
+    CHECK(listing() == before_listing); // no sidecar created, nothing moved
+    CHECK(wa::read_file(d.db) == before_bytes);
+    CHECK(quarantined_copies(d.db).empty());
+    CHECK(ImprintDb::open(d.db).has_value()); // the fault removed, the next open works
 }
 
 TEST_CASE("imprint db (Windows): a store that withholds WRITE_DAC is refused and stays in place",

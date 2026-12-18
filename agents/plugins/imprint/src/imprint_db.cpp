@@ -407,11 +407,13 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
     // Fail closed (the routed-concern row for imprint, clause 1): a store the pass cannot show to be
     // owner-only is not opened.
     yuzu::win::OwnerOnlyDbDacl dacl;
-    if (!dacl.ok()) {
+    if (seams.dacl_build_error || !dacl.ok()) {
+        const DWORD error = seams.dacl_build_error ? static_cast<DWORD>(*seams.dacl_build_error)
+                                                   : dacl.build_error();
         return std::unexpected(std::format(
             "the owner-only DACL for imprint.db was not built (error {}); imprint.db was not "
             "opened",
-            dacl.build_error()));
+            error));
     }
     const auto secure = [&]() -> std::optional<std::string> {
         auto secured = yuzu::win::secure_db_files(path, dacl, "imprint.db");
