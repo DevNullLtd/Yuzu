@@ -1305,8 +1305,8 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
     fr.sniff_hit = sniff_hit;
     fr.parse_signature = signature_parser();
     fr.verify_multi_chunk = true;
-    if (!root.admit) // a dedicated root names its key files itself: a linked key file is judged there, never by where it points
-        fr.read_roots = std::move(read_roots);
+    fr.read_roots = std::move(read_roots);
+    fr.judge_key_names = static_cast<bool>(root.admit); // a dedicated root: a key file it cannot open is a gap, not no key
     return fr;
 }
 

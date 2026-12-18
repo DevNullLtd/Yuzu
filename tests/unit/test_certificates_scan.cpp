@@ -88,6 +88,7 @@
 #endif
 #include <functional>
 #include <map>
+#include <memory>
 #include <new>
 #include <optional>
 #include <set>
@@ -4816,6 +4817,63 @@ TEST_CASE("discover key directories: no leg (an unreadable mount table, a failed
         CHECK(w.items.size() == 1);
         CHECK(tree.reads.size() == 1);
     }
+}
+
+TEST_CASE("key directories: a key file that is a link or a special file is a gap naming it, unless a key directory of the plan reads it",
+          "[certificates_scan][ssh][openpgp][roots]") {
+    namespace k = yuzu::certificates_ssh_openpgp;
+    const std::string pub = key_line_of("ed25519") + "\n";
+    FakeTree tree;
+    tree.files["/etc/ssh/ssh_host_ed25519_key.pub"] = pub;       // a plain key file: read
+    tree.files["/etc/ssh/ssh_host_rsa_key.pub"] = "x";           // a link out of every key directory
+    tree.files["/etc/ssh/ssh_host_ecdsa_key.pub"] = "x";         // a link to a sibling key file
+    tree.files["/etc/ssh/sshd_config"] = "x";                    // a link, but not a key name
+    tree.links = {"/etc/ssh/ssh_host_rsa_key.pub", "/etc/ssh/ssh_host_ecdsa_key.pub", "/etc/ssh/sshd_config"};
+    cd::FileLeg leg = tree.leg();
+    const auto listed = leg.fs.list;
+    leg.fs.list = [listed](const std::string& dir, std::size_t max) { // two special entries: a key name and another
+        cd::fsw::ListResult r = listed(dir, max);
+        r.entries.push_back({"ssh_known_hosts", cd::fsw::DirEntry::Type::other});
+        r.entries.push_back({"moduli", cd::fsw::DirEntry::Type::other});
+        std::ranges::sort(r.entries, {}, &cd::fsw::DirEntry::name);
+        return r;
+    };
+    const std::map<std::string, std::string> text = {{"ssh_host_rsa_key.pub", "/nix/store/h-rsa.pub"},
+                                                     {"ssh_host_ecdsa_key.pub", "ssh_host_ed25519_key.pub"},
+                                                     {"sshd_config", "/nix/store/h-sshd_config"}};
+    leg.fs.read_link = [&text](const std::string&, const std::string& name) { return text.at(name); };
+
+    const auto roots = std::make_shared<const std::vector<std::string>>(std::vector<std::string>{"/etc/ssh"});
+    const auto gaps_of = [&](const cd::Source& source) {
+        const Walked w = walk_all(source.read);
+        CHECK(w.items.size() == 1); // only the plain key file is read: a gap is never a row
+        std::set<std::string> at;
+        for (const cd::SourceStatus& g : w.gaps) {
+            CHECK(g.state == cd::CoverageState::partial);
+            CHECK(g.reason.view() == "link_not_followed");
+            at.insert(g.at);
+        }
+        CHECK(at.size() == w.gaps.size());
+        return at;
+    };
+    // the link out of the directory and the special key name are named by their own paths; the sibling link, the link whose
+    // name is no key name and the special entry that is no key name are not
+    CHECK(gaps_of(k::key_dir_source("linux:ssh:/etc/ssh", "machine", "/etc/ssh", 1, k::ssh_machine_dir_admit, true, leg, roots)) ==
+          std::set<std::string>{"/etc/ssh/ssh_host_rsa_key.pub", "/etc/ssh/ssh_known_hosts"});
+    // no key directory named: the sibling link is a gap too
+    CHECK(gaps_of(k::key_dir_source("linux:ssh:/etc/ssh", "machine", "/etc/ssh", 1, k::ssh_machine_dir_admit, true, leg)) ==
+          std::set<std::string>{"/etc/ssh/ssh_host_ecdsa_key.pub", "/etc/ssh/ssh_host_rsa_key.pub", "/etc/ssh/ssh_known_hosts"});
+    // a leg that answers no link text reads every admitted link as unread
+    leg.fs.read_link = {};
+    CHECK(gaps_of(k::key_dir_source("linux:ssh:/etc/ssh", "machine", "/etc/ssh", 1, k::ssh_machine_dir_admit, true, leg, roots)) ==
+          std::set<std::string>{"/etc/ssh/ssh_host_ecdsa_key.pub", "/etc/ssh/ssh_host_rsa_key.pub", "/etc/ssh/ssh_known_hosts"});
+
+    // a dedicated scan root (an `admit` rule) carries the same rule, and a general one does not
+    scan::ScanRoot dedicated{"/home/alice/.ssh", 1};
+    dedicated.admit = k::ssh_machine_dir_admit;
+    CHECK(scan::scan_file_root(dedicated, leg, nullptr, nullptr, roots).judge_key_names);
+    CHECK(scan::scan_file_root(dedicated, leg, nullptr, nullptr, roots).read_roots == roots);
+    CHECK_FALSE(scan::scan_file_root(scan::ScanRoot{"/etc/ssl/certs", 1}, leg, nullptr, nullptr, roots).judge_key_names);
 }
 
 TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit and before a whole read",

@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -353,10 +354,12 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 }
 
 /// The source of one machine key directory: a walk over the shared file source, read by name, with no owner rule (a
-/// machine root) and the presence answer for an SSH directory's `.pub` files.
+/// machine root) and the presence answer for an SSH directory's `.pub` files. A key file that is a link or a special file
+/// is a `link_not_followed` gap, unless its text resolves inside one of `read_roots` (the key directories of the plan).
 [[nodiscard]] inline cd::Source key_dir_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                                std::function<cd::Admit(const std::string&)> admit, bool ssh,
-                                               const cd::FileLeg& leg) {
+                                               const cd::FileLeg& leg,
+                                               std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
     cd::FileRoot fr;
     fr.id = id;
     fr.kind = kind;
@@ -366,6 +369,8 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     fr.depth = depth;
     fr.admit = std::move(admit);
     fr.verify_multi_chunk = true;
+    fr.judge_key_names = true;
+    fr.read_roots = std::move(read_roots);
     if (ssh)
         fr.key_sibling = ssh_key_sibling;
     cd::Source s;
@@ -381,9 +386,11 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 /// the one place that decision is made; the three discover shells build every SSH and keyring source through it.
 [[nodiscard]] inline cd::Source key_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                            std::function<cd::Admit(const std::string&)> admit, bool ssh,
-                                           const std::optional<cd::FileLeg>& leg) {
+                                           const std::optional<cd::FileLeg>& leg,
+                                           std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
     if (leg)
-        return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg);
+        return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg,
+                              std::move(read_roots));
     return cd::status_source(std::move(id), std::move(kind), {cd::CoverageState::inaccessible, "read_failed"});
 }
 

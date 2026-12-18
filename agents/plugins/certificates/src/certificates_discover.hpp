@@ -849,6 +849,10 @@ struct FileRoot {
     /// is a `link_not_followed` gap naming the link, because nothing in the plan reads what it points at. Unset or empty: a
     /// skipped link is not looked at (a Windows root reports links through `links_are_gaps`).
     std::shared_ptr<const std::vector<std::string>> read_roots{};
+    /// A dedicated key root, whose `admit` names key files and nothing else: a link or a special file whose name `admit`
+    /// accepts is judged like a link of a read root (link_gap, against `read_roots`, none when unset) whether or not the
+    /// leg answers link text, so a key file the scan cannot open is never mistaken for no key. Other names are left alone.
+    bool judge_key_names = false;
 };
 
 namespace detail {
@@ -901,8 +905,8 @@ namespace detail {
 }
 
 /// The gap a skipped link makes: none when its text resolves inside a read root (that root reads what it points at); a
-/// `link_not_followed` gap naming the LINK (never its target) when it resolves outside every root, climbs above `/`, or its
-/// text was not read or is over the bound.
+/// `link_not_followed` gap naming the LINK (never its target) when it resolves outside every root, climbs above `/`, its
+/// text was not read or is over the bound, or it is a special entry (no text).
 [[nodiscard]] inline std::optional<SourceStatus> link_gap(const fsw::SkippedLink& link, const std::vector<std::string>& roots) {
     if (link.text)
         if (const auto target = link_target(link.path, *link.text); target && inside_roots(*target, roots))
@@ -1252,8 +1256,10 @@ struct Located {
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
         limits.paged_dirs = root.paged_dirs;
-        const bool judge_links = root.read_roots && !root.read_roots->empty() && static_cast<bool>(leg.fs.read_link);
+        const bool judge_links = root.judge_key_names ||
+                                 (root.read_roots && !root.read_roots->empty() && static_cast<bool>(leg.fs.read_link));
         limits.report_links = judge_links;
+        limits.report_specials = root.judge_key_names;
         const auto budget_of = [&](std::uint64_t max_bytes, std::size_t chunk_bytes) {
             rd::ReadBudget b;
             b.max_bytes = max_bytes;
@@ -1525,14 +1531,17 @@ struct Located {
             found = std::move(f);
             return true;
         };
+        const auto admit_in = [&root](const DirRule* rule, const std::string& name) { // what the rule of a directory makes of a name
+            const auto& admit_name = rule != nullptr && rule->admit ? rule->admit : root.admit;
+            return admit_name ? admit_name(name) : Admit::read;
+        };
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
                 return false;
             const DirRule* rule = root.dir_rule ? root.dir_rule(dir) : nullptr;
             if (rule != nullptr && rule->skip)
                 return false;
-            const auto& admit_name = rule != nullptr && rule->admit ? rule->admit : root.admit;
-            const Admit admit = admit_name ? admit_name(entry.name) : Admit::read;
+            const Admit admit = admit_in(rule, entry.name);
             if (admit == Admit::skip)
                 return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
@@ -1610,9 +1619,18 @@ struct Located {
         if (root.links_are_gaps && res.stats.links_skipped != 0)
             detail::push_unique(chunk.gaps, {CoverageState::partial, "reparse_point_not_read"});
         if (judge_links) { // a link no root of the plan reads past is a gap naming the link; more links than the walk keeps are one more
-            for (const fsw::SkippedLink& link : res.links)
-                if (auto gap = detail::link_gap(link, *root.read_roots))
+            static const std::vector<std::string> no_roots;
+            for (const fsw::SkippedLink& link : res.links) {
+                if (root.judge_key_names) { // only the names this root admits as key files
+                    const auto slash = link.path.rfind('/');
+                    const std::string dir = slash == 0 ? "/" : link.path.substr(0, slash);
+                    const DirRule* rule = root.dir_rule ? root.dir_rule(dir) : nullptr;
+                    if ((rule != nullptr && rule->skip) || admit_in(rule, link.path.substr(slash + 1)) == Admit::skip)
+                        continue;
+                }
+                if (auto gap = detail::link_gap(link, root.read_roots ? *root.read_roots : no_roots))
                     chunk.gaps.push_back(std::move(*gap));
+            }
             if (res.links_dropped != 0)
                 detail::push_unique(chunk.gaps, {CoverageState::partial, "link_not_followed"});
         }
