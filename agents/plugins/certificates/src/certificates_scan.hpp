@@ -1311,7 +1311,7 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                                             std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
-        return cd::status_source(id, kScanKind, {cd::CoverageState::inaccessible, "read_failed"});
+        return cd::failed_source(id, kScanKind);
     // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
     // root, and not as the root itself
     cd::FileLeg walked = leg;
@@ -1879,7 +1879,7 @@ linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, c
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
         plan.push_back(table_ok ? container_layer_source(store, leg)
-                                : cd::status_source(std::string(store.id), kScanKind, {cd::CoverageState::inaccessible, "read_failed"}));
+                                : cd::failed_source(std::string(store.id), kScanKind));
     if (users_gap)
         plan.push_back(std::move(*users_gap));
     return plan;
@@ -1925,7 +1925,7 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), refusal, leg,
                       operator_password, accounts);
     if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
-        plan.push_back(cd::status_source("scan:known_folders", kScanKind, {cd::CoverageState::inaccessible, "read_failed"}));
+        plan.push_back(cd::failed_source("scan:known_folders", kScanKind));
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;

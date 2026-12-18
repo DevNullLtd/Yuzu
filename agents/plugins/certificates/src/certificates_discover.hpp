@@ -251,6 +251,12 @@ struct Source {
     return s;
 }
 
+/// A source the shell could not read at all, with no cause to name beyond that (no mount table, no known folder): it keeps
+/// its id and kind, answers `inaccessible` with `read_failed` and reads nothing, never "nothing there".
+[[nodiscard]] inline Source failed_source(std::string id, std::string kind) {
+    return status_source(std::move(id), std::move(kind), {CoverageState::inaccessible, "read_failed"});
+}
+
 // ---- the request ----
 
 struct Request {

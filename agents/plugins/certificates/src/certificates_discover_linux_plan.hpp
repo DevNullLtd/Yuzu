@@ -67,7 +67,7 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     const auto add = [&](std::string_view root, bool p11kit_only) {
         std::string id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
         if (!table_ok) { // no mount table: no leg, and a failed source that keeps its id and kind
-            plan.push_back(status_source(std::move(id), "trust", {CoverageState::inaccessible, "read_failed"}));
+            plan.push_back(failed_source(std::move(id), "trust"));
             return;
         }
         Source s;

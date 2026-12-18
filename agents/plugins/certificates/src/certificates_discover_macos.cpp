@@ -175,7 +175,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     if (list.status != ya::BoundedStatus::Completed)
         plan.push_back(status_source("mac:search-list", "machine", *bounded_gap(list.status)));
     else if (list.os_status != 0)
-        plan.push_back(status_source("mac:search-list", "machine", {CoverageState::inaccessible, "read_failed"}));
+        plan.push_back(failed_source("mac:search-list", "machine"));
     else {
         for (const std::string& p : list.paths)
             add_path(p);
