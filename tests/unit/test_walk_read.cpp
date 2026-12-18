@@ -11,6 +11,7 @@
 #include <yuzu/agent/walk_read.hpp>
 
 #include "device_load_read.hpp" // set_device_load_for_test
+#include "volume_slots.hpp"     // agents/core/src
 
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -21,6 +22,7 @@
 #include <future>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <string>
 
 #if defined(_WIN32)
@@ -46,6 +48,36 @@ yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBase
 }
 
 } // namespace
+
+TEST_CASE("walk read: past 384 distinct reads and roots, later roots share their read's one slot",
+          "[walk_read][agent]") {
+    using yuzu::agent::detail::kMaxVolumeSlots;
+    using yuzu::agent::detail::VolumeSlots;
+    // A local table: the process-wide one is never destroyed, and every later case would share its overflow slot.
+    VolumeSlots table{kMaxVolumeSlots};
+    constexpr unsigned kReads = 3;
+    constexpr std::size_t kRoots = kMaxVolumeSlots / kReads; // the 128 roots that fit on a host with three reads
+    std::set<yuzu::agent::SingleFlightSlot*> own;
+    auto* const first_root = table.get(0, "/r0");
+    for (unsigned read = 0; read < kReads; ++read)
+        for (std::size_t root = 0; root < kRoots; ++root) {
+            auto* slot = table.get(read, "/r" + std::to_string(root));
+            REQUIRE(slot != nullptr);
+            CHECK(own.insert(slot).second); // never the slot of another read or root
+        }
+    CHECK(own.size() == kMaxVolumeSlots);
+    // A root that has one keeps it; the next root of a read takes that read's overflow slot, every later root of
+    // the read shares it, and two reads never share one.
+    CHECK(table.get(0, "/r0") == first_root);
+    auto* const first = table.get(0, "/past1");
+    CHECK_FALSE(own.contains(first));
+    CHECK(table.get(0, "/past2") == first);
+    CHECK(table.get(0, "") == first);
+    auto* const other = table.get(1, "/past1");
+    CHECK_FALSE(own.contains(other));
+    CHECK(other != first);
+    CHECK(table.get(1, "/past3") == other);
+}
 
 TEST_CASE("walk read: the free-space probe answers bytes, and a stalled one is left behind", "[walk_read][agent]") {
     const auto here = std::filesystem::temp_directory_path();

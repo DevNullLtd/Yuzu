@@ -17,12 +17,11 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
+#include "volume_slots.hpp"
 #include "win_bounded_run.hpp" // new_slot, contained_setup
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
-#include <map>
-#include <mutex>
 #include <utility>
 
 #if defined(_WIN32)
@@ -79,24 +78,26 @@ namespace fsr = yuzu::shared::fs_read;
 // handle hash the call makes inside it (Windows), a second slot of its own, because the inner call would find
 // the outer one held by its own caller. The slots are never destroyed. Past kMaxVolumeSlots distinct
 // (kind, root) pairs the later roots share one slot per kind.
-enum class Kind { page, stamp, hash, handle_hash };
-constexpr std::size_t kMaxVolumeSlots = 384;
+enum class Kind : unsigned { page, stamp, hash, handle_hash };
+
+// ADR-3008 D6 states how many roots fit before slots are shared: a root holds a slot for each of the reads below.
+#if defined(_WIN32)
+inline constexpr std::size_t kReadsPerRoot = 4; // page, stamp, hash and the handle hash inside it
+inline constexpr std::size_t kRootsBeforeSharing = 96;
+#else
+inline constexpr std::size_t kReadsPerRoot = 3; // page, stamp and hash
+inline constexpr std::size_t kRootsBeforeSharing = 128;
+#endif
+static_assert(detail::kMaxVolumeSlots == kReadsPerRoot * kRootsBeforeSharing);
 
 /// nullptr when the slot could not be made (the caller's read is then Rejected).
 [[nodiscard]] SingleFlightSlot* volume_slot(Kind kind, const std::string& walk_root) noexcept {
-    const auto made = win::detail::contained_setup([&] {
-        static std::mutex mtx;
-        static auto* const slots = new std::map<std::pair<Kind, std::string>, SingleFlightSlot*>;
-        const std::lock_guard lock{mtx};
-        std::pair<Kind, std::string> key{kind, walk_root};
-        if (!slots->contains(key) && slots->size() >= kMaxVolumeSlots)
-            key.second.clear();
-        SingleFlightSlot*& slot = (*slots)[key];
-        if (slot == nullptr)
-            slot = &win::detail::new_slot();
-        return slot;
+    // Never destroyed: an abandoned worker can return after the process has begun to exit.
+    const auto table = win::detail::contained_setup([] {
+        static auto* const slots = new detail::VolumeSlots{detail::kMaxVolumeSlots};
+        return slots;
     });
-    return made.value_or(nullptr);
+    return table ? (*table)->get(static_cast<unsigned>(kind), walk_root) : nullptr;
 }
 
 SingleFlightSlot& g_space_slot = win::detail::new_slot();
