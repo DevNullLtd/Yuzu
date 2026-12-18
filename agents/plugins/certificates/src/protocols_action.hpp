@@ -390,7 +390,7 @@ using ::yuzu::certificates_discover::detail::hash16;
     if (family == "all")
         family.clear();
     std::string implementation = get("implementation");
-    if (!family.empty() && family != "tls" && family != "ssh" && family != "ipsec")
+    if (!family.empty() && !family_named(family))
         r.error = "bad_family";
     else if (implementation.size() > kMaxImplementationBytes ||
              (!implementation.empty() && !detail::known_implementation(family, implementation)))

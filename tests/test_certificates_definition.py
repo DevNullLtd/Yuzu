@@ -457,7 +457,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
     def test_the_parameters_are_the_three_the_plugin_reads_and_their_bounds_are_the_headers(self):
         params = _protocols()["spec"]["parameters"]["properties"]
         self.assertEqual(list(params), ["family", "implementation", "cursor"])
-        self.assertEqual(params["family"]["validation"]["enum"], ["all", "tls", "ssh", "ipsec"])
+        self.assertEqual(params["family"]["validation"]["enum"], ["all"] + _enum_tokens("Family"))
         self.assertEqual(params["implementation"]["validation"]["maxLength"],
                          _expr(PROTOCOLS_ACTION, "kMaxImplementationBytes"))
         # the parameter is NAMED `cursor`: the server erases it from approvals and records by that key name

@@ -84,6 +84,14 @@ enum class Use { presented, trust_anchor };
     }
     return "tls";
 }
+/// The family a spelling names (`tls`, `ssh`, `ipsec`; nothing for any other): the one place a family token is read,
+/// over the one `token(Family)` table.
+[[nodiscard]] constexpr std::optional<Family> family_named(std::string_view spelling) {
+    for (const auto f : {Family::tls, Family::ssh, Family::ipsec})
+        if (token(f) == spelling)
+            return f;
+    return std::nullopt;
+}
 [[nodiscard]] constexpr std::string_view token(Role r) {
     switch (r) {
     case Role::client:
