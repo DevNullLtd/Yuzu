@@ -148,7 +148,7 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
             account.give_back();
             out.rows.clear();
         }
-        return std::move(out);
+        return std::move(out); // `out` is a by-reference capture: a plain return would copy the rows
     };
 
     const RawRead first = source.read("stat", kStatCap);

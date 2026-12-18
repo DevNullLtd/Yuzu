@@ -124,7 +124,7 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
             join.truncate(endpoints_before); // the endpoints of rows that are not returned
             out.rows.clear();
         }
-        return std::move(out);
+        return std::move(out); // `out` is a by-reference capture: a plain return would copy the rows
     };
     // ESRCH is the only "gone" (ENOENT is a failed read, not a gone process).
     const auto after_failure = [&](int err, ProcessOutcome gone) {

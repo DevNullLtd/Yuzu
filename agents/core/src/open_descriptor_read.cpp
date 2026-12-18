@@ -56,6 +56,7 @@ namespace {
 SingleFlightSlot& g_open_descriptor_slot = win::detail::new_slot();
 
 namespace sh = yuzu::shared;
+using win::detail::failed_errno;
 
 #if defined(_WIN32)
 
@@ -70,9 +71,6 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
 static_assert(sh::kMacFdVnode == PROX_FDTYPE_VNODE);
 static_assert(sh::kMacFdSocket == PROX_FDTYPE_SOCKET);
 static_assert(sh::kMacFdPipe == PROX_FDTYPE_PIPE);
-
-/// errno of a libproc call that failed or answered short; EIO when it set none.
-int failed_errno() { return errno != 0 ? errno : EIO; }
 
 /// The libproc reads. `descriptors` is one buffer reused across pids. Every call clears errno first
 /// and takes it straight after.
@@ -199,9 +197,6 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
 static_assert(sh::kStatxType == STATX_TYPE);
 static_assert(sh::kStatxNlink == STATX_NLINK);
 static_assert(sh::kStatxIno == STATX_INO);
-
-/// errno of a call that failed; EIO when it set none.
-int failed_errno() { return errno != 0 ? errno : EIO; }
 
 /// One /proc/<pid>, read through descriptors held here: the stat through the pid directory, the
 /// descriptors through the fd directory opened by list_fds. Nothing is re-resolved from a path, so a

@@ -48,6 +48,7 @@ namespace {
 SingleFlightSlot& g_process_detail_slot = win::detail::new_slot();
 
 namespace sh = yuzu::shared;
+using win::detail::failed_errno;
 
 #if defined(_WIN32)
 
@@ -186,9 +187,6 @@ static_assert(sh::kMacCpuX86 == CPU_TYPE_X86);
 static_assert(sh::kMacCpuX86_64 == CPU_TYPE_X86_64);
 static_assert(sh::kMacCpuArm == CPU_TYPE_ARM);
 static_assert(sh::kMacCpuArm64 == CPU_TYPE_ARM64);
-
-/// errno of a libproc call that failed or answered short; EIO when it set none.
-int failed_errno() { return errno != 0 ? errno : EIO; }
 
 /// The libproc reads. `descriptors` is one buffer reused across pids; its entries are counted and
 /// never read. Every call clears errno first and takes it straight after.

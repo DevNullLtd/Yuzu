@@ -431,7 +431,7 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
                 join.endpoints.push_back(own.endpoint);
             }
         }
-        return std::move(out);
+        return std::move(out); // `out` is a by-reference capture: a plain return would copy the rows
     };
     const auto after_failure = [&](std::uint32_t err) {
         errors.note(err);
