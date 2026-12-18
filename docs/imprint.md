@@ -7,7 +7,9 @@ people who change the code.
 Decision record: [ADR-3019](adr/3019-imprint-retained-file-identity-index.md). The plugin reference
 (actions, rows, result status, samples) is the [imprint README](../agents/plugins/imprint/README.md); this
 page does not restate its tables. The disk walk it sits beside is described in
-[the shared walker](shared-walker.md).
+[the shared walker](shared-walker.md). The mechanism behind it (the evidence for "unchanged" on each OS, the
+space accounting, the mount views, every threshold and the split plan for `imprint_db.cpp`) is the
+[engineering plan](imprint-engineering-plan.md).
 
 **How to read this page.** Everything describes this build. Where a statement is a design choice of this
 build rather than text of the ADR (the table layout, the size constants), it says so. A paragraph that
