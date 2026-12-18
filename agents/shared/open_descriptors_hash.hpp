@@ -417,58 +417,68 @@ template <class Facts, class Trusted, class Wall, class Read>
 
 #ifndef _WIN32
 
+/// The stat of the open descriptor `fd` as facts; `err` is the errno when it failed.
+[[nodiscard]] inline PosixFileFacts posix_file_facts(int fd) noexcept {
+    PosixFileFacts f;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        f.err = errno;
+        return f;
+    }
+    f.mode = static_cast<std::uint32_t>(st.st_mode);
+    f.dev = static_cast<std::uint64_t>(st.st_dev);
+    f.ino = static_cast<std::uint64_t>(st.st_ino);
+    f.size = static_cast<std::uint64_t>(st.st_size);
+#if defined(__APPLE__)
+    f.mtime_s = st.st_mtimespec.tv_sec;
+    f.mtime_ns = st.st_mtimespec.tv_nsec;
+    f.ctime_s = st.st_ctimespec.tv_sec;
+    f.ctime_ns = st.st_ctimespec.tv_nsec;
+#else
+    f.mtime_s = st.st_mtim.tv_sec;
+    f.mtime_ns = st.st_mtim.tv_nsec;
+    f.ctime_s = st.st_ctim.tv_sec;
+    f.ctime_ns = st.st_ctim.tv_nsec;
+#endif
+    return f;
+}
+
+/// Whether the filesystem of `fd` keeps a stamp every write moves. An unreadable filesystem is not a trusted one.
+[[nodiscard]] inline bool posix_fs_trusted(int fd) noexcept {
+    struct statfs sf{};
+    if (::fstatfs(fd, &sf) != 0)
+        return false;
+#if defined(__APPLE__)
+    return stamp_trusted_fstypename(sf.f_fstypename);
+#else
+    return stamp_trusted_fs_magic(static_cast<std::uint64_t>(sf.f_type));
+#endif
+}
+
+/// The realtime clock in whole seconds.
+[[nodiscard]] inline std::int64_t wall_clock_seconds() noexcept {
+    struct timespec now{};
+    ::clock_gettime(CLOCK_REALTIME, &now);
+    return static_cast<std::int64_t>(now.tv_sec);
+}
+
+/// One read of `fd` that retries EINTR: the bytes read, 0 at the end, negative with errno set.
+[[nodiscard]] inline long long posix_read_retrying(int fd, unsigned char* buf, std::size_t len) noexcept {
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, len);
+        if (n >= 0 || errno != EINTR)
+            return static_cast<long long>(n);
+    }
+}
+
 /// hash_fd_stable_with over the open descriptor `fd` (not closed here): fstat, fstatfs, the
 /// realtime clock and a read that retries EINTR.
 [[nodiscard]] inline StableHash hash_fd_stable(int fd, std::uint64_t max_bytes,
                                                HashClock::time_point deadline) {
-    return hash_fd_stable_with(
-        [fd] {
-            PosixFileFacts f;
-            struct stat st{};
-            if (::fstat(fd, &st) != 0) {
-                f.err = errno;
-                return f;
-            }
-            f.mode = static_cast<std::uint32_t>(st.st_mode);
-            f.dev = static_cast<std::uint64_t>(st.st_dev);
-            f.ino = static_cast<std::uint64_t>(st.st_ino);
-            f.size = static_cast<std::uint64_t>(st.st_size);
-#if defined(__APPLE__)
-            f.mtime_s = st.st_mtimespec.tv_sec;
-            f.mtime_ns = st.st_mtimespec.tv_nsec;
-            f.ctime_s = st.st_ctimespec.tv_sec;
-            f.ctime_ns = st.st_ctimespec.tv_nsec;
-#else
-            f.mtime_s = st.st_mtim.tv_sec;
-            f.mtime_ns = st.st_mtim.tv_nsec;
-            f.ctime_s = st.st_ctim.tv_sec;
-            f.ctime_ns = st.st_ctim.tv_nsec;
-#endif
-            return f;
-        },
-        [fd] {
-            struct statfs sf{};
-            if (::fstatfs(fd, &sf) != 0)
-                return false; // an unreadable filesystem is not a trusted one
-#if defined(__APPLE__)
-            return stamp_trusted_fstypename(sf.f_fstypename);
-#else
-            return stamp_trusted_fs_magic(static_cast<std::uint64_t>(sf.f_type));
-#endif
-        },
-        [] {
-            struct timespec now{};
-            ::clock_gettime(CLOCK_REALTIME, &now);
-            return static_cast<std::int64_t>(now.tv_sec);
-        },
-        [fd](unsigned char* buf, std::size_t len) -> long long {
-            for (;;) {
-                const ssize_t n = ::read(fd, buf, len);
-                if (n >= 0 || errno != EINTR)
-                    return static_cast<long long>(n);
-            }
-        },
-        max_bytes, deadline);
+    return hash_fd_stable_with([fd] { return posix_file_facts(fd); }, [fd] { return posix_fs_trusted(fd); },
+                               [] { return wall_clock_seconds(); },
+                               [fd](unsigned char* buf, std::size_t len) { return posix_read_retrying(fd, buf, len); },
+                               max_bytes, deadline);
 }
 
 #endif
