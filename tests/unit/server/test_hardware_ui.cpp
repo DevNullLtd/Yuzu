@@ -34,6 +34,7 @@
 #include "device_estate_render.hpp"
 #include "device_routes.hpp" // device_column_label
 #include "hardware_routes.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -851,7 +852,7 @@ std::filesystem::path hardware_golden_dir() {
 
 void check_golden(const std::string& cell, const std::string& actual) {
     const auto path = hardware_golden_dir() / (cell + ".html");
-    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+    if (yuzu::test::get_env("YUZU_UPDATE_GOLDEN") != nullptr) {
         std::error_code ec;
         std::filesystem::create_directories(hardware_golden_dir(), ec);
         std::ofstream out(path, std::ios::binary | std::ios::trunc);

@@ -32,6 +32,7 @@
 
 #include "../test_helpers.hpp"
 #include "../tls_probe.hpp"
+#include "../test_getenv.hpp"
 
 #include <yuzu/tls_policy.hpp>
 
@@ -247,7 +248,7 @@ std::shared_ptr<grpc::Channel> channel_via_production_builder(const std::filesys
 
 TEST_CASE("grpc tls policy: env pin is in place before any gRPC use", "[tls][handshake]") {
     REQUIRE(kEnvPinnedBeforeMain);
-    const char* v = std::getenv(yuzu::tls::kGrpcCipherSuitesEnvVar.data());
+    const char* v = yuzu::test::get_env(yuzu::tls::kGrpcCipherSuitesEnvVar.data());
     REQUIRE(v != nullptr);
     CHECK(std::string(v) == yuzu::tls::kTls12CipherList);
 }
