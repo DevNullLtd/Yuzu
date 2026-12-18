@@ -38,14 +38,28 @@ struct ReregistrationVerdict {
         Admit,        ///< Carry on to the enrolled path as before.
         TokenReenrol, ///< Run the token block as a re-enrolment (single-use token required).
         Refuse,       ///< Return `refusal` now, before any session state is touched.
+        Resend,       ///< Answer with `recorded_leaf` only (answer_with_recorded_leaf), no session.
     };
     Route route{Route::Admit};
     ReregistrationOutcome outcome{ReregistrationOutcome::NoLeafOnRecord};
     std::optional<grpc::Status> refusal;
+    std::optional<std::pair<std::string, std::string>> recorded_leaf; ///< (certificate, chain)
 };
 
+/// The whole answer for `Route::Resend`: accepted, the certificate, and NO session id. The agent
+/// stores the certificate and registers again with it, as after any issuance; the gateway relays the
+/// answer and stores nothing (yuzu_gw_agent_service:register_upstream). Generic over the two
+/// generated response types.
+template <typename Response>
+void answer_with_recorded_leaf(Response& response, const ReregistrationVerdict& verdict) {
+    response.set_accepted(true);
+    response.set_enrollment_status("enrolled");
+    response.set_issued_certificate(verdict.recorded_leaf->first);
+    response.set_issued_ca_chain(verdict.recorded_leaf->second);
+}
+
 /// How a handler writes the audit row for a re-registration decision (it owns the AuditStore, the
-/// peer address and the principal shape). `action` is one of the two below, `result` the AuditEvent
+/// peer address and the principal shape). `action` is one of the three below, `result` the AuditEvent
 /// result, `outcome` the `to_string(ReregistrationOutcome)` token. A refused row must never change
 /// the outcome of the call: the sink's failure is the sink's to count.
 /// `extra` is appended to the row's detail (empty, or one aggregate chunk's text).
@@ -57,6 +71,10 @@ inline constexpr std::string_view kAuditActionReregistrationRefused = "agent.rer
 /// `audit` mode ADMITTED a re-registration enforce would have refused (result `success`): the row
 /// that makes a takeover in the default mode reconstructable.
 inline constexpr std::string_view kAuditActionReregistrationUnproven = "agent.reregistration_unproven";
+/// The caller presented a CSR made with the key of the id's recorded leaf and was sent that leaf, no
+/// session (result `success`, both modes). Bounded like the refused row.
+inline constexpr std::string_view kAuditActionReregistrationResent =
+    "agent.reregistration_certificate_resent";
 
 namespace detail {
 /// Rows an unauthenticated caller can provoke are bounded per (outcome, agent id) and per window
@@ -239,8 +257,8 @@ inline void count_reenrol_token_no_leaf(yuzu::MetricsRegistry* metrics, std::str
 [[nodiscard]] inline ReregistrationVerdict
 apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks* hooks,
                           std::string_view path, const std::string& agent_id,
-                          const std::string& safe_agent_id, const ReregistrationEvidence& ev,
-                          yuzu::MetricsRegistry* metrics,
+                          const std::string& safe_agent_id, ReregistrationEvidence ev,
+                          const std::string& csr_pem, yuzu::MetricsRegistry* metrics,
                           const ReregistrationAuditSink& audit = {},
                           std::string_view source = {}) {
     if (mode == ReregistrationProofMode::Off || hooks == nullptr || !hooks->leaf_state)
@@ -252,7 +270,24 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
     } catch (...) {
         leaf = std::unexpected(std::string("leaf_state threw"));
     }
-    const auto outcome = decide_reregistration(leaf, ev);
+    auto outcome = decide_reregistration(leaf, ev);
+    std::optional<std::pair<std::string, std::string>> recorded;
+    // Only a claim that is otherwise unproven is worth the extra read: a first enrolment, a
+    // presented leaf, a revoked identity and a listener that cannot witness never ask.
+    if ((outcome == ReregistrationOutcome::ViaToken ||
+         outcome == ReregistrationOutcome::RefuseNoProof) &&
+        !csr_pem.empty() && hooks->recorded_leaf_for_csr) {
+        try {
+            if (auto found = hooks->recorded_leaf_for_csr(csr_pem, agent_id))
+                recorded = std::move(*found);
+            else
+                leaf = std::unexpected(found.error()); // cannot tell: LookupFailed, never "no proof"
+        } catch (...) {
+            leaf = std::unexpected(std::string("recorded_leaf_for_csr threw"));
+        }
+        ev.csr_matches_live_leaf = recorded.has_value();
+        outcome = decide_reregistration(leaf, ev);
+    }
     if (metrics) {
         metrics
             ->counter("yuzu_register_reregistration_total",
@@ -283,7 +318,7 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
     const auto write_audit = [&](std::string_view action, std::string_view result) {
         if (!audit)
             return;
-        if (result == "success") {
+        if (action == kAuditActionReregistrationUnproven) {
             // A window this call closes is queued inside the budget and written ONLY by the flush thread
             // / stop() (flush_reregistration_audit_summary): never on a Register thread.
             // admit() contains its own failures (a throw costs this row only); the catch is a
@@ -319,6 +354,17 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
         }
         emit(action, result, outcome_token, {});
     };
+    if (outcome == ReregistrationOutcome::ResendCertificate) {
+        // The same in audit and enforce: admitting here would issue a second leaf, and would let a
+        // copied CSR replace the agent's session. Usually the agent missed the first answer; a copied
+        // CSR looks the same, so the line and the row state only what was seen.
+        if (detail::reregistration_log_budget().try_admit(std::string(path) + "|" + outcome_token).admitted)
+            spdlog::info("Agent {} on the {} path presented a certificate request made with the key of "
+                         "its recorded certificate: sent that certificate again, no session opened",
+                         safe_agent_id, path);
+        write_audit(kAuditActionReregistrationResent, "success");
+        return {ReregistrationVerdict::Route::Resend, outcome, std::nullopt, std::move(recorded)};
+    }
     if (mode == ReregistrationProofMode::Audit) {
         // Decide and count exactly as enforce would, admit exactly as before. The id is
         // caller-supplied and arrives already neutralised (log_id_token).
@@ -329,7 +375,7 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
                              safe_agent_id, path, to_string(outcome));
             write_audit(kAuditActionReregistrationUnproven, "success");
         }
-        return {ReregistrationVerdict::Route::Admit, outcome, std::nullopt};
+        return {ReregistrationVerdict::Route::Admit, outcome, std::nullopt, std::nullopt};
     }
 
     // Enforce.
@@ -342,7 +388,8 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
         // UNAVAILABLE, like every other store outage on this path: the agent retries on its
         // normal backoff (accepted=false would be a PERMANENT rejection).
         return {ReregistrationVerdict::Route::Refuse, outcome,
-                grpc::Status(grpc::StatusCode::UNAVAILABLE, "registration temporarily unavailable")};
+                grpc::Status(grpc::StatusCode::UNAVAILABLE, "registration temporarily unavailable"),
+                std::nullopt};
     }
     if (is_refusal(outcome)) {
         if (log_admitted())
@@ -351,11 +398,12 @@ apply_reregistration_gate(ReregistrationProofMode mode, const AgentIdentityHooks
         write_audit(kAuditActionReregistrationRefused, "denied");
         return {ReregistrationVerdict::Route::Refuse, outcome,
                 grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
-                             std::string(kReregistrationRefusalPublicMessage))};
+                             std::string(kReregistrationRefusalPublicMessage)),
+                std::nullopt};
     }
     if (outcome == ReregistrationOutcome::ViaToken)
-        return {ReregistrationVerdict::Route::TokenReenrol, outcome, std::nullopt};
-    return {ReregistrationVerdict::Route::Admit, outcome, std::nullopt};
+        return {ReregistrationVerdict::Route::TokenReenrol, outcome, std::nullopt, std::nullopt};
+    return {ReregistrationVerdict::Route::Admit, outcome, std::nullopt, std::nullopt};
 }
 
 } // namespace yuzu::server

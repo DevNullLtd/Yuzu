@@ -172,7 +172,7 @@ start(StreamId, Req, Env) ->
     %% The listener role a close of this connection is counted under.
     put(?LISTENER_KEY, maps:get(listener, Env, other)),
     St0 = #st{max_message = MaxMessage},
-    case authenticate(maps:get(auth_fun, Env, undefined), maps:get(cert, Req, undefined)) of
+    case authenticate(maps:get(auth_fun, Env, undefined), peer_cert(Req)) of
         false ->
             reject(St0, ?GRPC_STATUS_UNAUTHENTICATED, <<"unauthenticated">>);
         true ->
@@ -244,6 +244,16 @@ max_connection_memory_bytes(MaxMessage, Limits) ->
             Explicit
     end.
 
+%% The client certificate of the connection: what Cowboy read from an ssl
+%% socket, or, on the kTLS agent listener (whose socket is plain gen_tcp after
+%% the handshake, so Cowboy reads none), the leaf yuzu_gw_ktls_transport's
+%% handshake left in this connection process. `undefined' when neither has one.
+peer_cert(Req) ->
+    case maps:get(cert, Req, undefined) of
+        undefined -> yuzu_gw_ktls_transport:peer_cert();
+        Der -> Der
+    end.
+
 %% The authentication is the first thing that happens to a stream, ahead of
 %% even the method lookup: a refused peer learns nothing about the service. A
 %% listener with an auth_fun refuses a peer with no certificate and an auth_fun
@@ -301,7 +311,7 @@ call(StreamId, Req, Headers, Route, Timeout, Env, St0) ->
     Conn = self(),
     Peer = maps:get(peer, Req, undefined),
     Ctx = yuzu_grpc:new_ctx(Headers, Conn, Peer, origin(Env, Peer, Req, Headers),
-                            maps:get(cert, Req, undefined), maps:get(witness, Env, false)),
+                            peer_cert(Req), maps:get(witness, Env, false)),
     Stream = #yuzu_grpc_stream{conn = Conn, stream_id = StreamId, ctx = Ctx,
                                method = Path, pb = Pb, output = Output,
                                send_timeout = maps:get(send_timeout_ms, Limits,
@@ -551,6 +561,13 @@ on_info({grpc_end, From, Status, Message}, #st{handler = From, phase = Phase} = 
   when Phase =/= ended ->
     finish(St, yuzu_grpc_frame:normalize_status(Status),
            yuzu_grpc_frame:normalize_message(Message), []);
+%% The same with extra trailer fields for an error status (yuzu_grpc_runner's
+%% handler contract). They are checked again here: this process sends them.
+on_info({grpc_end, From, Status, Message, Extra}, #st{handler = From, phase = Phase} = St)
+  when Phase =/= ended ->
+    finish(St, yuzu_grpc_frame:normalize_status(Status),
+           yuzu_grpc_frame:normalize_message(Message),
+           yuzu_grpc_frame:normalize_extra_trailers(Extra), []);
 on_info(grpc_deadline, #st{phase = Phase} = St) when Phase =/= ended ->
     finish(St#st{timer = undefined}, ?GRPC_STATUS_DEADLINE_EXCEEDED,
            <<"deadline exceeded">>, [stop]);
@@ -618,13 +635,19 @@ reason_class(_) -> "other".
 %% response was never opened. Total over a stream that has already ended: a
 %% second set of trailers would raise inside the connection process, so only
 %% what follows them (a `stop') is kept.
-finish(#st{phase = ended} = St, _Status, _Message, After) ->
+finish(St, Status, Message, After) ->
+    finish(St, Status, Message, #{}, After).
+
+%% Extra: the trailer fields a handler attached to its error status. They are
+%% part of the one set of trailers, so a trailers-only response carries them
+%% too; yuzu_grpc_frame:trailers/3 leaves them off an OK status.
+finish(#st{phase = ended} = St, _Status, _Message, _Extra, After) ->
     {After, St};
 finish(#st{headers_sent = Sent, timer = Timer, recv_timer = RecvTimer} = St,
-       Status, Message, After) ->
+       Status, Message, Extra, After) ->
     cancel_timer(Timer),
     cancel_timer(RecvTimer),
-    Trailers = yuzu_grpc_frame:trailers(Status, Message),
+    Trailers = yuzu_grpc_frame:trailers(Status, Message, Extra),
     Commands = case Sent of
         true -> [{trailers, Trailers}];
         false -> [{response, 200, trailers_only(Trailers), <<>>}]

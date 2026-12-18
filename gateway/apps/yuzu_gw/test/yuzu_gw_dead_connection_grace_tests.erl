@@ -23,6 +23,8 @@
 %%%   - 100 connection cycles leave no monitor, no timer entry;
 %%%   - the sweep cancels the timer of a dead connection whose rows are gone and
 %%%     does not trip over rows it has already removed;
+%%%   - a 'DOWN' that arrives for a monitor the sweep has released does nothing,
+%%%     also when the connection has been monitored again since;
 %%%   - a registry restart with a grace timer outstanding is harmless;
 %%%   - the key is read once, validated: an invalid value warns naming the key and
 %%%     takes 15000.
@@ -37,7 +39,9 @@
 -define(CAP_KEY, {yuzu_gw_registry, max_sessions_per_connection}).
 -define(LOG_HANDLER, yuzu_gw_dead_connection_grace_tests_log).
 -define(LOG_TAB, yuzu_gw_dead_connection_grace_tests_log_tab).
-%% Position of `dead_conns' and `dead_grace_ms' in the registry's state record.
+%% Position of `conn_monitors', `dead_conns' and `dead_grace_ms' in the
+%% registry's state record.
+-define(ST_CONN_MONS, 3).
 -define(ST_DEAD_CONNS, 5).
 -define(ST_GRACE, 6).
 
@@ -71,6 +75,9 @@ grace_test_() ->
        fun sweep_cancels_idle_timer/0},
       {"the sweep and the timer over rows past their TTL do not double-delete or crash",
        fun sweep_and_timer_over_expired_rows/0},
+      {"a 'DOWN' for a monitor the sweep released does nothing, also after the "
+       "connection was monitored again",
+       fun late_down_of_a_released_monitor_is_ignored/0},
       {"a registry restart with a grace timer outstanding is harmless",
        fun registry_restart_with_timer/0},
       {"the key is validated: default 15000, bounds 0..120000, invalid warns naming it",
@@ -397,6 +404,40 @@ sweep_and_timer_over_expired_rows() ->
     ?assertEqual(Pid, whereis(yuzu_gw_registry)),
     ?assertEqual([session(21)], pending_rows(Other)).
 
+%% The sweep releases the monitor of a connection with no row left without
+%% looking for a 'DOWN' that monitor may already have queued. Such a 'DOWN',
+%% handled after the release, must do nothing: the connection is not treated
+%% as down, whether it is unmonitored then or has stored a row again and is
+%% monitored under a new reference. (Delivered here as the message itself, so
+%% the case does not depend on timing.)
+late_down_of_a_released_monitor_is_ignored() ->
+    start_registry(60000),
+    Conn = conn(),
+    ok = yuzu_gw_registry:store_pending(session(1), info(agent(1), Conn)),
+    #{Conn := Released} = conn_monitors(),
+    ?assertMatch(#{}, yuzu_gw_registry:take_pending(session(1))),
+    yuzu_gw_registry ! sweep_pending,
+    barrier(),
+    ?assertEqual(#{}, conn_monitors()),
+    %% Not monitored any more.
+    yuzu_gw_registry ! {'DOWN', Released, process, Conn, normal},
+    barrier(),
+    ?assertEqual(#{}, conn_monitors()),
+    ?assertEqual([], dead_conns()),
+    %% Monitored again, under a new reference, for a new row.
+    ok = yuzu_gw_registry:store_pending(session(2), info(agent(2), Conn)),
+    #{Conn := Current} = conn_monitors(),
+    ?assertNotEqual(Released, Current),
+    yuzu_gw_registry ! {'DOWN', Released, process, Conn, normal},
+    barrier(),
+    ?assertEqual(#{Conn => Current}, conn_monitors()),
+    ?assertEqual([], dead_conns()),
+    ?assertEqual([session(2)], pending_rows(Conn)),
+    %% The connection's own end is still handled, by the monitor it has now.
+    kill(Conn),
+    ?assertEqual(ok, wait_until(fun() -> dead_conns() =:= [Conn] end)),
+    ?assertEqual(#{}, conn_monitors()).
+
 registry_restart_with_timer() ->
     start_registry(60000),
     Dying = conn(),
@@ -482,6 +523,9 @@ index_entries(ConnKey) ->
 %% The dead connections the registry holds a grace timer for, and the timers.
 dead_conns() ->
     lists:sort(maps:keys(element(?ST_DEAD_CONNS, sys:get_state(yuzu_gw_registry)))).
+
+conn_monitors() ->
+    element(?ST_CONN_MONS, sys:get_state(yuzu_gw_registry)).
 
 dead_timers() ->
     maps:values(element(?ST_DEAD_CONNS, sys:get_state(yuzu_gw_registry))).

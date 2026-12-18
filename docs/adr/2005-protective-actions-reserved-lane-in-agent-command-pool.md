@@ -85,6 +85,41 @@ not owner-accepted: it is tracked in #8288.
 - A wedge is still visible only as commands that never finish; the tag above makes the pool state
   readable from the server, nothing more.
 
+## Update (2026-12-13): the same lane on the server's gateway forwarder
+
+The server's gateway forwarding pool (`server/core/src/gateway_forward_executor.hpp`, invariant
+6) applies this pattern to whole forwarding calls: a protective call waits in its own queue,
+taken first, and an ordinary call starts only under `ordinary_may_start_locked` (fewer than
+`workers - reserved` ordinary calls in flight). Membership is the same `is_protective_action`,
+through `is_protective_forward`. The reserve is 8 of 64, not 1, because a protective call there
+is usually one device and the containment reconciler can re-apply several at once, while an
+ordinary call can hold its worker for up to 360 s. The invariants below hold for it too, with
+`GatewayForwardExecutor::ordinary_may_start_locked` as its one admission rule.
+
+Governance F1 (same day) found the reserve alone was not enough there: a compromised,
+quarantined agent can accept every protective command and never answer, and the containment
+reconciler sends each such device a status read every 300 s and a re-apply after 60 s, so a few
+such devices could hold every reserved worker for 360 s at a time and queue a new quarantine for
+another device behind them. Invariant 7 of that header adds three measures the agent pool does
+not need (there the agent's own commands are the only callers): a protective call has a 60 s
+gateway time limit (75 s with its deadline margin for one device, plus 150 ms for each further
+device of the call, whose answers are read one after another: up to 225 s for 1,000); at most one protective call is in flight per
+agent, so an unanswering device holds at most one worker and its later protective calls wait
+until the whole call that names it has ended, even when it has answered already, a call naming it and other devices sending the others at once; and a
+containment call that finds no idle worker starts one more, up to 64 past the pool. Gate 3
+(2026-12-13) split the protective queue in two: containment (`is_firewall_control_plugin`) is
+taken before a Guardian rule push, which carries one command id per agent (so a fleet push is one
+one-agent call per device) and may hold at most half the reserve (4) plus half the ordinary bound
+(28), never an overflow thread. A new containment call for a device with nothing protective in
+flight is then taken at once, whatever the rule-push backlog, unless 68 or more other devices
+each hold an unanswered containment call; it then waits for one of those to end, each held at
+most 75 s (one device; 225 s for 1,000) once sent, plus, before sending, the connection wait and backoff on an unreachable
+gateway (about 21 s by default) and, after the stream ends, the ingest of that call's outcomes.
+Gate 4 (same day, invariant 8) bounds that connection wait across clusters: at most one worker per
+gateway connection waits for one that is not ready, and for 15 s after a failed wait that
+connection's calls are resolved not delivered at once, so an unreachable cluster cannot occupy the
+reserve or the overflow while another cluster's containment waits.
+
 ## Invariants (catastrophic-if-violated)
 
 - The admission rule exists only in `ThreadPool::ordinary_may_start_locked`; a second copy at a call

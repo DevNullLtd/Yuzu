@@ -271,6 +271,16 @@ struct CertDetails {
 /// (fail closed).
 [[nodiscard]] bool cert_matches_key(std::string_view cert_pem, std::string_view key_pem);
 
+/// The one size bound for a PEM CSR taken from the wire, applied before any parse. A PEM CSR is
+/// well under 2 KiB (EC P-256 ~0.6 KiB, RSA-4096 ~1.7 KiB).
+inline constexpr std::size_t kMaxCsrPemBytes = 16 * 1024;
+
+/// True iff `csr_pem` is self-signed by the key it carries (proof of possession, as in `sign_csr`)
+/// AND that key is the subject key of `cert_pem`: whoever made this CSR holds the private key of
+/// that certificate. A CSR carries no nonce, so this does not prove WHEN it was made. False on an
+/// oversize or unparsable input (fail closed); a mismatch is not logged (it is the normal answer).
+[[nodiscard]] bool csr_proves_cert_key(std::string_view csr_pem, std::string_view cert_pem);
+
 /// True iff `cert_pem` is a CA certificate — basicConstraints present with
 /// CA:TRUE. The subordinate-CA import requires the uploaded intermediate to be a
 /// CA (it must be able to sign leaves); a non-CA cert would pass the chain check

@@ -232,6 +232,23 @@ constexpr int kMaxLinkHops = 40;
 enum class Ident { Different, Same, CandidateUnknown, ReservedUnknown };
 
 Ident identity_of(const fs::path& a, const fs::path& b) {
+#ifndef _WIN32
+    namespace rsv = yuzu::filesystem::reserved;
+    // Gate 3 F7: ::stat directly (stat_id), never fs::exists/fs::equivalent: libstdc++ reports
+    // some stat errors (EACCES under an unsearchable directory) as "not found", which read as
+    // Different and failed this guard OPEN. stat_id says Absent only for ENOENT/ENOTDIR.
+    const rsv::StatResult sa = rsv::stat_id(a);
+    if (sa.kind == rsv::StatKind::Error)
+        return Ident::CandidateUnknown;
+    if (sa.kind == rsv::StatKind::Absent)
+        return Ident::Different;
+    const rsv::StatResult sb = rsv::stat_id(b);
+    if (sb.kind == rsv::StatKind::Error)
+        return Ident::ReservedUnknown;
+    if (sb.kind == rsv::StatKind::Absent)
+        return Ident::Different;
+    return sa.id == sb.id ? Ident::Same : Ident::Different;
+#else
     std::error_code e;
     const bool ea = fs::exists(a, e);
     if (e)
@@ -247,6 +264,7 @@ Ident identity_of(const fs::path& a, const fs::path& b) {
     if (e)
         return absent_error(e) ? Ident::Different : Ident::CandidateUnknown;
     return same ? Ident::Same : Ident::Different;
+#endif
 }
 
 // Re-resolve one list of reserved paths in place (the original entries stay; each distinct resolved
@@ -496,12 +514,29 @@ bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::W
                 if (e5 && !absent_error(e5))
                     return true;
                 if (reg && !e5) {
+#ifndef _WIN32
+                    // Not fs::equivalent: libstdc++ reports a stat failure on ONE operand as
+                    // no_such_file_or_directory, so an entry this process may list but not stat
+                    // (a 0444 or 0400 reserved dir, a 0644 subdir) read as absent and its hard
+                    // link was served. stat_id tells "no such file" apart from every other error.
+                    const auto entry = yuzu::filesystem::reserved::stat_id(it->path());
+                    if (entry.kind == yuzu::filesystem::reserved::StatKind::Error)
+                        return true;
+                    if (entry.kind == yuzu::filesystem::reserved::StatKind::Present) {
+                        const auto cand = yuzu::filesystem::reserved::stat_id(canon);
+                        if (cand.kind == yuzu::filesystem::reserved::StatKind::Error)
+                            return true;
+                        if (cand.kind == yuzu::filesystem::reserved::StatKind::Present && cand.id == entry.id)
+                            return true;
+                    }
+#else
                     std::error_code e6;
                     const bool same = fs::equivalent(it->path(), canon, e6);
                     if (e6 && !absent_error(e6))
                         return true;
                     if (same && !e6)
                         return true;
+#endif
                 }
                 it.increment(e4);
                 if (e4)

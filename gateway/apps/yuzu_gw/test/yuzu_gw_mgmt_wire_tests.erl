@@ -13,7 +13,10 @@
 %%%     with no message, any other fanout failure is 13;
 %%%   - SendCommand is server-streaming: the agents' responses arrive as
 %%%     SendCommandResponse messages and the call ends with status 0, and the
-%%%     response derived from a command_error carries the request's command_id.
+%%%     response derived from a command_error carries the request's command_id;
+%%%     an agent frame whose SendCommandResponse would encode over 4,194,304
+%%%     bytes arrives as that agent's FAILURE while its batch-mates' frames
+%%%     (one of exactly 4,194,304 bytes among them) arrive as sent.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_mgmt_wire_tests).
@@ -60,6 +63,9 @@ mgmt_wire_test_() ->
           fun() -> send_responses(State) end},
          {"SendCommand: a command_error answers with the request's command_id",
           fun() -> send_command_error(State) end},
+         {"SendCommand: a frame over the 4 MiB message limit is that agent's FAILURE; "
+          "its batch-mates' frames still arrive, and the stream ends with status 0",
+          fun() -> send_oversized_frame(State) end},
          {"SendCommand: a fanout with no response is status 0 and no message",
           fun() -> send_empty(State) end},
          {"SendCommand: router unavailable is UNAVAILABLE (14) and no message",
@@ -298,6 +304,43 @@ send_command_error(#{chan := Chan}) ->
                     response := #{command_id := <<"c-err">>, status := 'FAILURE',
                                   output := <<"not_connected">>, exit_code := -1}}],
                  Messages).
+
+send_oversized_frame(#{chan := Chan}) ->
+    Max = 4194304,
+    Frame = fun(Out) -> #{command_id => <<"c-big">>, status => 'SUCCESS', output => Out,
+                          exit_code => 0} end,
+    Size = fun(Id, Out) ->
+                   byte_size(management_pb:encode_msg(#{agent_id => Id, response => Frame(Out)},
+                                                      'yuzu.server.v1.SendCommandResponse'))
+           end,
+    %% a1's frame encodes to exactly the limit (sent), a2's is the full 4 MiB
+    %% output an agent listener admits (over the limit once wrapped), a3 small
+    Overhead = Size(<<"a1">>, binary:copy(<<$y>>, 4000000)) - 4000000,
+    AtLimit = binary:copy(<<$y>>, Max - Overhead),
+    ?assertEqual(Max, Size(<<"a1">>, AtLimit)),
+    Big = binary:copy(<<$x>>, Max),
+    meck:expect(yuzu_gw_router, send_command,
+                fun(_AgentIds, _Command, _Opts) ->
+                    Ref = make_ref(),
+                    Handler = self(),
+                    Handler ! {command_response, Ref, <<"a1">>, Frame(AtLimit)},
+                    Handler ! {command_response, Ref, <<"a2">>, Frame(Big)},
+                    Handler ! {command_response, Ref, <<"a3">>, Frame(<<"small">>)},
+                    Handler ! {fanout_complete, Ref, #{}},
+                    {ok, Ref}
+                end),
+    Request = #{agent_ids => [<<"a1">>, <<"a2">>, <<"a3">>],
+                command => #{command_id => <<"c-big">>}},
+    {Messages, Status, _} = collect(send(Chan, Request)),
+    ?assertEqual(<<"0">>, Status),
+    ?assertMatch([#{agent_id := <<"a1">>, response := #{status := 'SUCCESS'}},
+                  #{agent_id := <<"a2">>, response := #{command_id := <<"c-big">>, status := 'FAILURE',
+                                                        output := <<"frame_too_large">>,
+                                                        exit_code := -1}},
+                  #{agent_id := <<"a3">>, response := #{status := 'SUCCESS', output := <<"small">>}}],
+                 Messages),
+    [#{response := #{output := Out1}} | _] = Messages,
+    ?assertEqual(AtLimit, Out1).
 
 send_empty(#{chan := Chan}) ->
     meck:expect(yuzu_gw_router, send_command,

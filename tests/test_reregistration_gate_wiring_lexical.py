@@ -82,6 +82,17 @@ def run(texts):
     check("rev.revocation_reason != kRevokeReasonReenrolled" in server,
           "sign_agent_csr's HIGH-2 guard must skip a leaf revoked as 'reenrolled'")
 
+    # 1b. a repeated CSR after a lost answer: the recorded-leaf lookup is wired, and both handlers answer
+    #     it with the certificate only, at each of their two gate calls (admitting it would let a copied
+    #     CSR replace the agent's session).
+    check(server.count("hooks->recorded_leaf_for_csr = ") == 1,
+          "server.cpp must wire hooks->recorded_leaf_for_csr once")
+    for name, text in (("agent_service_impl.cpp", direct), ("gateway_service_impl.cpp", gateway)):
+        check(len(re.findall(r"Route::Resend\) \{\s*yuzu::server::answer_with_recorded_leaf\(\*response, "
+                             r"verdict\);\s*return grpc::Status::OK;", text)) == 2,
+              f"{name}: both gate calls must return the recorded certificate alone on Route::Resend")
+    check("set_session_id(" not in apply_hdr, "the resend answer must carry no session id")
+
     # 2. both handlers apply the gate before the jump
     for name, text, label in (("agent_service_impl.cpp", direct, "enrolled"),
                               ("gateway_service_impl.cpp", gateway, "gw_enrolled")):
@@ -107,7 +118,8 @@ def run(texts):
         check(field in gateway, f"gateway_service_impl.cpp must read {field}")
 
     # 4. refusal is a status
-    check("set_accepted(" not in apply_hdr, "agent_reregistration_apply.hpp must refuse by gRPC status only")
+    check("set_accepted(false" not in apply_hdr and apply_hdr.count("set_accepted(") == 1,
+          "agent_reregistration_apply.hpp must refuse by gRPC status only")
     check("UNAUTHENTICATED" in apply_hdr and "UNAVAILABLE" in apply_hdr,
           "the apply header answers UNAUTHENTICATED (refusal) and UNAVAILABLE (lookup failure)")
 

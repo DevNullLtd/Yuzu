@@ -13,9 +13,10 @@
 %%% init/1 does, so a registry call (30 s timeout) made in init/1 held every
 %%% other agent's start_child, and the supervisor's handling of child exits,
 %%% for as long as the registry took: in a reconnect storm the storm was
-%%% serialised through the supervisor. start_link_async/1 (the supervisor's
-%%% start function) returns as soon as the process exists. A caller that needs
-%%% the outcome (the Subscribe handler, through yuzu_gw_agent_sup:start_agent/1,
+%%% serialised through the supervisor. start_owner/1 (the supervisor's
+%%% start function) returns as soon as the process exists, before init/1 has
+%%% run (start_link_async/1, for direct callers, after it). A caller that needs
+%%% the outcome (the Subscribe handler, through yuzu_gw_agent_sup:start_agent/2,
 %%% and start_link/1) passes an alias in `registered_ack' and waits for it in
 %%% await_registration/2, in its OWN process.
 %%%
@@ -94,6 +95,8 @@
 %% API
 -export([start_link/1,
          start_link_async/1,
+         start_owner/1,
+         enter_owner/1,
          await_registration/2,
          dispatch/3,
          get_info/1,
@@ -116,6 +119,7 @@
 %% OWNER-RESTART (#5695). The restart budget of one owner: a restarted owner
 %% that finds this many restarts already inside the window gives up.
 -define(MAX_RESTARTS, 3).
+-type waiter() :: {pid(), reference()}.
 -define(RESTART_WINDOW_MS, 60000).
 %% How long a restarted owner waits for its stream to answer the re-attach (the
 %% stream waits 5 s for one, see yuzu_gw_agent_service), for the predecessor's
@@ -123,6 +127,13 @@
 -define(REATTACH_WAIT_MS, 2000).
 -define(SETTLE_WAIT_MS, 10000).
 -define(REREGISTER_MS, 10000).
+%% Waiters one pending command id may hold (see streaming/3's dispatch
+%% clause). The server's command outbox re-drives a stable command id, for
+%% example after a failover; each re-drive arrives as a new fan-out and joins
+%% the waiters of the command already running. Past this many live waiters a
+%% further dispatch of the id is refused (`duplicate_command_id'), which the
+%% server stores as undetermined, never as the device's answer.
+-define(MAX_WAITERS_PER_COMMAND, 8).
 
 -record(data, {
     agent_id    :: binary(),
@@ -143,11 +154,14 @@
     hostname    :: binary(),
     register_req :: map(),                %% verbatim RegisterRequest (for upstream-reconnect replay)
     plugins     :: [binary()],
-    %% command_id => {reply_to, fanout_ref, dispatched_at, plugin}. The plugin
-    %% is the one the command was dispatched for: a CommandResponse carries
-    %% `plugin' only on the Guardian side channel, so a reply cannot label the
-    %% duration histogram itself (it decodes as <<>>).
-    pending     :: #{binary() => {pid(), reference(), integer(), term()}},
+    %% command_id => {waiters, dispatched_at, plugin}. Waiters are the
+    %% {reply_to, fanout_ref} of every fan-out waiting for this command, the
+    %% first dispatch first: each gets every answer frame from the moment it
+    %% joined and one fanout_terminal (see streaming/3's dispatch clause). The
+    %% plugin is the one the command was dispatched for: a CommandResponse
+    %% carries `plugin' only on the Guardian side channel, so a reply cannot
+    %% label the duration histogram itself (it decodes as <<>>).
+    pending     :: #{binary() => {[waiter()], integer(), term()}},
     connected_at :: integer() | undefined,
     peer_addr   :: binary(),
     %% Opaque random id minted ONCE per session placement (HA WS-4, #4324) by
@@ -172,7 +186,7 @@
 %% `{ok, Pid}' with the agent in the routing table, or `{error, Reason}' for a
 %% refused one (session_limit, registry_unavailable), the process then gone.
 %% The wait is in the caller; for direct callers and tests. The supervisor uses
-%% start_link_async/1.
+%% start_owner/1.
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(Args) ->
     Alias = alias([reply]),
@@ -184,17 +198,73 @@ start_link(Args) ->
             Error
     end.
 
-%% @doc Start an agent process and return as soon as it exists; the
-%% registration is its first event. The agent supervisor's start function.
-%% With `registered_ack => Alias' in Args the outcome is sent to Alias (see
-%% await_registration/2).
+%% @doc Start an agent process and return as soon as its init/1 has returned;
+%% the registration is its first event. For start_link/1 (the agent
+%% supervisor's start function is start_owner/1, which does not wait for
+%% init/1 either). With `registered_ack => Alias' in Args the outcome is sent
+%% to Alias (see await_registration/2).
 -spec start_link_async(map()) -> {ok, pid()} | {error, term()}.
 start_link_async(Args) ->
     gen_statem:start_link(?MODULE, Args, []).
 
+%% @doc The agent supervisor's start function: spawn the owner linked to the
+%% caller (the supervisor) and return its pid at once, WITHOUT waiting for
+%% init/1.
+%%
+%% gen_statem:start_link/3 makes the supervisor wait for the child's `ack'
+%% in proc_lib:sync_start/2, a receive that matches on the child's pid and so
+%% reads past every message already in the supervisor's mailbox; when the
+%% child is gone by then, demonitor(Ref, [flush]) reads past them a second
+%% time. One start therefore costs time in proportion to the supervisor's
+%% backlog, and a backlogged supervisor starts owners more slowly the further
+%% behind it is (see yuzu_gw_agent_sup's module doc).
+%% Nothing is gained by the wait: init/1 of a supervised owner never fails
+%% (see init/1) and does no work the supervisor depends on, and the caller of
+%% yuzu_gw_agent_sup:start_agent/1,2 waits for the registration, not for init/1
+%% (await_registration/2).
+%%
+%% Supervision is unchanged: the process is linked to the supervisor before
+%% this returns and is the child the supervisor records, so no owner runs
+%% unsupervised; it traps exits in init/1 and gen_statem reads the supervisor
+%% as its parent from proc_lib's `$ancestors', so a supervisor shutdown runs
+%% terminate/3 as before. An exception in init/1, which start_link turned into
+%% a failed start, is now the exit of a running child: a crash report, and a
+%% restart counted against the supervisor's intensity.
+%%
+%% Start is what init/1 takes: `#{owner_key => Key, ...}' from
+%% yuzu_gw_agent_sup:start_agent/1,2 (and from the supervisor for a restart), or
+%% an agent's arguments directly (a caller of supervisor:start_child with no
+%% owner row: such an agent is not recovered after a crash).
+-spec start_owner(map()) -> {ok, pid()}.
+start_owner(Start) when is_map(Start) ->
+    {ok, proc_lib:spawn_link(?MODULE, enter_owner, [Start])}.
+
+%% @private The body of a supervised owner (start_owner/1).
+-spec enter_owner(map()) -> no_return().
+enter_owner(Start) ->
+    %% The initial call a gen_statem started with start_link reports
+    %% (proc_lib:translate_initial_call/1 and the proc_lib crash report read
+    %% this key): yuzu_gw_crash_redact recognises an unnamed agent process by
+    %% it, so it must not change with the way the process is started.
+    put('$initial_call', {?MODULE, init, 1}),
+    {ok, State, Data, Actions} = init(Start),
+    gen_statem:enter_loop(?MODULE, [], State, Data, Actions).
+
 %% @doc Wait, in the calling process, for the registration outcome of Pid,
 %% started with `registered_ack => Alias' (an alias the caller made with
-%% `alias([reply])'). `{error, session_limit | registry_unavailable}' as the
+%% `alias([reply])'). `{ok, Owner}' names the process that registered: Pid,
+%% or the successor the supervisor started under the same arguments when Pid
+%% ended before it had claimed its row (the acknowledgement carries its
+%% sender, so the caller is never handed a process that did not register).
+%% The caller is seldom handed a successor, though: Pid's 'DOWN' usually
+%% reaches it before the supervisor has restarted Pid, and it then answers
+%% `{error, registry_unavailable}' and its caller removes the row if no owner
+%% has claimed it (yuzu_gw_agent_sup:start_agent/2, drop_unstarted/1). A
+%% successor that has claimed the row by then goes on: it registers the
+%% session if the stream's handler is still alive at that moment, and ends it
+%% when the stream ends (a CONNECTED and then a DISCONNECTED upstream; the
+%% final state is correct).
+%% `{error, session_limit | registry_unavailable}' as the
 %% registry answered; `{error, registry_unavailable}' too when the agent does
 %% not answer in time (it is then told to disconnect, which it does once its
 %% registry call returns) or dies first. Fixed reasons only: a crash reason
@@ -203,9 +273,9 @@ start_link_async(Args) ->
 await_registration(Pid, Alias) ->
     MRef = monitor(process, Pid),
     receive
-        {Alias, registered} ->
+        {Alias, {registered, Owner}} when is_pid(Owner) ->
             demonitor(MRef, [flush]),
-            {ok, Pid};
+            {ok, Owner};
         {Alias, {refused, Reason}} ->
             %% The process stops right after answering; return once it is gone.
             receive {'DOWN', MRef, process, Pid, _} -> ok
@@ -276,9 +346,18 @@ init(#{owner_key := Key} = Start) ->
     case yuzu_gw_agent_sup:owner_row(Key) of
         {ok, #{home := undefined, args := Args}} ->
             Home = mint_stream_home(),
-            ok = yuzu_gw_agent_sup:owner_set(Key, [{home, Home}, {pid, self()}]),
-            init_owner(Args#{registered_ack => maps:get(registered_ack, Start, undefined)},
-                       Key, Home);
+            %% The claim and the removal of a row nobody started
+            %% (yuzu_gw_agent_sup:drop_unstarted/2) cannot both succeed. A row
+            %% that went between the read above and the claim is as no row:
+            %% this process must not register a session it holds no row for.
+            case yuzu_gw_agent_sup:owner_claim(Key, Home) of
+                true ->
+                    init_owner(Args#{registered_ack =>
+                                         maps:get(registered_ack, Start, undefined)},
+                               Key, Home);
+                false ->
+                    start_given_up(Key)
+            end;
         {ok, #{pid := Predecessor}} ->
             %% The row keeps naming the predecessor until recover/3 takes it
             %% over (in one row update with the announced state): until then
@@ -286,10 +365,21 @@ init(#{owner_key := Key} = Start) ->
             %% admission reads a dead owner as "being restarted".
             {ok, recovering, {recover, Key, Predecessor}, [{next_event, internal, recover}]};
         none ->
-            {ok, recovering, {recover, Key, undefined}, [{next_event, internal, recover}]}
+            start_given_up(Key)
     end;
 init(Args) ->
     init_owner(Args, undefined, mint_stream_home()).
+
+%% No row to start from: the start was given up before this process ran. Its
+%% record was swept (old, and the Subscribe handler that asked for it dead:
+%% yuzu_gw_owner_admission) and took the row with it, or the handler dropped
+%% the row itself when it stopped waiting. Counted as the stale
+%% start it is, like the one found in registering/3 (the same start, had the
+%% sweep not come first). The process then ends through `recovering', which
+%% finds no row; terminate/3 removes what is left under the key.
+start_given_up(Key) ->
+    telemetry:execute([yuzu, gw, agent, stale_start], #{count => 1}, #{}),
+    {ok, recovering, {recover, Key, undefined}, [{next_event, internal, recover}]}.
 
 %% Opaque per-process-instance id (HA WS-4, #4324): minted once per session's
 %% first owner, never regenerated (a restarted owner reuses it), and stamped on
@@ -347,9 +437,36 @@ init_owner(#{agent_id := AgentId, agent_info := AgentInfo,
 registering(enter, _OldState, _Data) ->
     keep_state_and_data;
 
-registering(internal, {register, ConnKey, Ack},
-            #data{agent_id = AgentId, session_id = SessionId, hostname = Hostname,
-                  plugins = Plugins, register_req = RegisterReq} = Data) ->
+registering(internal, {register, ConnKey, Ack}, #data{stream_pid = StreamPid} = Data) ->
+    %% A start request can wait in the supervisor's mailbox longer than the
+    %% agent waits for anything: its connection closes, the Subscribe handler
+    %% that asked for this owner dies with it, and the agent registers again.
+    %% Registering now would put a session nobody holds in the routing table
+    %% (taking the agent's place there from a newer registration if one ran
+    %% ahead), announce CONNECTED and then DISCONNECTED upstream, and make the
+    %% registry and the server work for a stream that is gone. So an owner
+    %% whose stream handler is already dead ends here, having registered
+    %% nothing: `normal', which the supervisor does not restart, and
+    %% terminate/3 removes the row. (A stream that dies after this check is
+    %% found by its monitor, as before.)
+    case is_pid(StreamPid) andalso node(StreamPid) =:= node()
+         andalso not is_process_alive(StreamPid) of
+        true ->
+            telemetry:execute([yuzu, gw, agent, stale_start], #{count => 1}, #{}),
+            ack(Ack, {refused, stream_gone}),
+            {stop, normal};
+        false ->
+            register_first(ConnKey, Ack, Data)
+    end;
+
+registering(_EventType, _Event, _Data) ->
+    %% Unreachable in practice (the registration is the first event, and the
+    %% registry call runs inside it); anything else waits for its outcome.
+    {keep_state_and_data, [postpone]}.
+
+register_first(ConnKey, Ack,
+               #data{agent_id = AgentId, session_id = SessionId, hostname = Hostname,
+                     plugins = Plugins, register_req = RegisterReq} = Data) ->
     %% Register in the routing table. The RegisterRequest is stashed in the
     %% registry so yuzu_gw_upstream can re-proxy it when the upstream
     %% connection re-establishes.
@@ -366,7 +483,10 @@ registering(internal, {register, ConnKey, Ack},
                                              [{announced, connected},
                                               {connected_at, Data#data.connected_at}]),
             Next = announce_connected(Data),
-            ack(Ack, registered),
+            ack(Ack, {registered, self()}),
+            %% The registry holds the session now: the start is no longer in
+            %% flight (done here, not only by the caller, which may be gone).
+            ok = yuzu_gw_owner_admission:start_done(Data#data.owner_key),
             {next_state, Next, drop_request(Data)};
         {error, Reason} when Reason =:= registry_unavailable; Reason =:= session_limit ->
             %% session_limit: the connection holds its quota of other agents'
@@ -376,12 +496,7 @@ registering(internal, {register, ConnKey, Ack},
             %% stop `normal', which writes no crash report.
             ack(Ack, {refused, Reason}),
             {stop, normal}
-    end;
-
-registering(_EventType, _Event, _Data) ->
-    %% Unreachable in practice (the registration is the first event, and the
-    %% registry call runs inside it); anything else waits for its outcome.
-    {keep_state_and_data, [postpone]}.
+    end.
 
 ack(undefined, _Result) -> ok;
 ack(Alias, Result)      -> Alias ! {Alias, Result}, ok.
@@ -585,6 +700,8 @@ present_again(#data{session_id = SessionId, register_req = Req}) ->
             {error, malformed_response};
         {error, {?GRPC_STATUS_BIN_FAILED_PRECONDITION, _}} ->
             {error, superseded};
+        {error, {overloaded, _Ms}} ->
+            {error, overloaded};
         {error, Reason} when is_atom(Reason) ->
             {error, Reason};
         {error, _} ->
@@ -633,9 +750,13 @@ connecting(cast, {stream_ready, StreamPid}, Data) ->
                                        stream_mon = Mon,
                                        connected_at = erlang:system_time(millisecond)}};
 
-connecting(cast, {dispatch, _CommandReq, {ReplyTo, FanoutRef}}, Data) ->
-    %% Cannot dispatch while still connecting — reject immediately.
-    ReplyTo ! {command_error, FanoutRef, Data#data.agent_id, not_connected},
+connecting(cast, {dispatch, _CommandReq, Waiter}, #data{agent_id = AgentId}) ->
+    %% Cannot dispatch while still connecting: reject immediately, AND count
+    %% the answer as this agent's terminal for the fan-out. Without the
+    %% fanout_terminal the router kept waiting for this agent until its
+    %% fan-out timeout (300 s by default), holding the whole SendCommand
+    %% stream, and the server's forwarding worker for the batch, that long.
+    refuse_dispatch(not_connected, Waiter, AgentId),
     keep_state_and_data;
 
 connecting({call, From}, get_info, Data) ->
@@ -688,28 +809,40 @@ connecting(cast, {upstream_reannounced, _OtherSessionId}, _Data) ->
 streaming(enter, _OldState, _Data) ->
     keep_state_and_data;
 
-streaming(cast, {dispatch, CommandReq, {ReplyTo, FanoutRef}}, Data) ->
-    #data{stream_pid = StreamPid, agent_id = AgentId, pending = Pending} = Data,
-    CmdId = maps:get(<<"command_id">>, CommandReq, maps:get(command_id, CommandReq, undefined)),
-    Plugin = maps:get(<<"plugin">>, CommandReq,
-                      maps:get(plugin, CommandReq, <<"unknown">>)),
-
-    %% Send command to the subscribe handler, which writes it to the HTTP/2 stream.
-    %% CommandReq is forwarded whole — `dispatch_tag` (field 9) rides through
-    %% untouched here exactly like `payload` (field 8) does: neither is read
-    %% or rebuilt on this path, so the stream handler's gpb re-encode is the
-    %% only place either field could be lost, and both are mirrored into the
-    %% gateway's vendored agent.proto for that reason.
-    StreamPid ! {send_command, CommandReq},
-
-    telemetry:execute([yuzu, gw, command, dispatched],
-                      #{count => 1},
-                      #{agent_id => AgentId, plugin => Plugin,
-                        command_id => CmdId}),
-
-    Pending2 = Pending#{CmdId => {ReplyTo, FanoutRef, erlang:monotonic_time(millisecond),
-                                  Plugin}},
-    {keep_state, Data#data{pending = Pending2}};
+streaming(cast, {dispatch, CommandReq, Waiter}, #data{pending = Pending} = Data) ->
+    CmdId = command_id_of(CommandReq),
+    case maps:find(CmdId, Pending) of
+        {ok, {Waiters, DispatchedAt, Plugin}} ->
+            %% A command id already pending on this agent: a legitimate
+            %% re-drive of the same command (the server's outbox re-sends a
+            %% stable command id, for example after a failover, and the
+            %% fan-out that first sent it may be gone). The agent is already
+            %% running the command, so it is NOT sent again; the new fan-out
+            %% JOINS the waiters and gets every later answer frame and its
+            %% own fanout_terminal. Frames sent before it joined (RUNNING
+            %% output) are not replayed. Refusing it (as this process did)
+            %% made the server store a FAILURE as the answer and lost the
+            %% real one when the first fan-out was gone; replacing the
+            %% waiter (as it did before that) left the first fan-out
+            %% without a terminal.
+            Live = live_waiters(Waiters),
+            case lists:member(Waiter, Live) of
+                true ->
+                    %% The same fan-out twice: it already waits, and it
+                    %% must get exactly one terminal.
+                    {keep_state, Data#data{pending = Pending#{CmdId := {Live, DispatchedAt, Plugin}}}};
+                false when length(Live) >= ?MAX_WAITERS_PER_COMMAND ->
+                    %% Bounded: the server classifies this refusal as
+                    %% undetermined (gateway_delivery_failure.hpp).
+                    refuse_dispatch(duplicate_command_id, Waiter, Data#data.agent_id),
+                    {keep_state, Data#data{pending = Pending#{CmdId := {Live, DispatchedAt, Plugin}}}};
+                false ->
+                    {keep_state, Data#data{pending = Pending#{CmdId := {Live ++ [Waiter],
+                                                                        DispatchedAt, Plugin}}}}
+            end;
+        error ->
+            dispatch_to_stream(CommandReq, Waiter, Data)
+    end;
 
 streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) ->
     %% Guardian side-channel ("__guard__") frames are unsolicited (no
@@ -789,6 +922,15 @@ disconnected(enter, _OldState, Data) ->
     do_cleanup(Data),
     {stop, normal, Data};
 
+disconnected(cast, {dispatch, _CommandReq, Waiter}, #data{agent_id = AgentId}) ->
+    %% Not reached today (entering this state stops the process), kept so a
+    %% dispatch is never dropped here unanswered: an unanswered dispatch held
+    %% its fan-out, and the server's forwarding worker, for the router's
+    %% timeout. Dispatches still queued when the process stops are answered in
+    %% terminate/3 (refuse_queued_dispatches/1).
+    refuse_dispatch(agent_disconnected, Waiter, AgentId),
+    keep_state_and_data;
+
 disconnected(_EventType, _Event, _Data) ->
     keep_state_and_data.
 
@@ -796,29 +938,41 @@ disconnected(_EventType, _Event, _Data) ->
 %% terminate
 %%--------------------------------------------------------------------
 
-terminate(normal, _State, Data) ->
+terminate(Reason, State, #data{agent_id = AgentId} = Data) ->
+    %% Dispatches cast to this process that it will never handle (they are
+    %% still in the mailbox) are answered first: the router looked this pid up
+    %% before it stopped, and nothing else would answer them.
+    refuse_queued_dispatches(AgentId),
+    terminate_state(Reason, State, Data);
+terminate(Reason, State, Data) ->
+    %% A restarted owner that stopped before it rebuilt its data (recovering):
+    %% the agent id is not known here, and the routing table does not name
+    %% this process until recovery has registered it again.
+    terminate_state(Reason, State, Data).
+
+terminate_state(normal, _State, Data) ->
     %% Already cleaned up in disconnected(enter, ...), a refused registration
     %% that registered nothing, or a restarted owner that ended the session.
     %% Not restarted: the row goes.
     yuzu_gw_agent_sup:owner_delete(owner_key_of(Data));
-terminate(Reason, State, Data) when Reason =:= shutdown;
-                                    is_tuple(Reason), element(1, Reason) =:= shutdown ->
+terminate_state(Reason, State, Data) when Reason =:= shutdown;
+                                          is_tuple(Reason), element(1, Reason) =:= shutdown ->
     %% A supervisor shutdown (planned stop, the agent supervisor escalating)
     %% or a stop asked for: not restarted, so this process ends the session.
     shutdown_cleanup(State, Data),
     yuzu_gw_agent_sup:owner_delete(owner_key_of(Data));
-terminate(_Reason, registering, _Data) ->
+terminate_state(_Reason, registering, _Data) ->
     %% Not registered, not announced: nothing to undo (a restart finds nothing
     %% announced and ends).
     ok;
-terminate(_Reason, recovering, _Data) ->
+terminate_state(_Reason, recovering, _Data) ->
     %% The row stays for the next restart.
     ok;
-terminate(_Reason, _State, #data{owner_key = Key} = Data) when Key =/= undefined ->
+terminate_state(_Reason, _State, #data{owner_key = Key} = Data) when Key =/= undefined ->
     %% Restarted next: the successor sends the DISCONNECTED (one sender, see the
     %% module doc). Only this process knows its pending commands' waiters.
     fail_pending(Data);
-terminate(_Reason, _State, Data) ->
+terminate_state(_Reason, _State, Data) ->
     %% Not supervised, so never restarted: clean up here.
     do_cleanup(Data),
     ok.
@@ -861,8 +1015,14 @@ code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0
 code_change(_OldVsn, State, #data{pending = Pending} = Data, _Extra) ->
     %% A pending entry from a version that did not keep the dispatched plugin
     %% is a 3-tuple; it completes with the plugin unknown.
-    Pending2 = maps:map(fun(_CmdId, {ReplyTo, FanoutRef, DispatchedAt}) ->
-                                {ReplyTo, FanoutRef, DispatchedAt, <<"unknown">>};
+    %% One waiter per entry before waiter lists: a 4-tuple, which becomes a
+    %% list of one.
+    Pending2 = maps:map(fun(_CmdId, {ReplyTo, FanoutRef, DispatchedAt})
+                              when is_pid(ReplyTo) ->
+                                {[{ReplyTo, FanoutRef}], DispatchedAt, <<"unknown">>};
+                           (_CmdId, {ReplyTo, FanoutRef, DispatchedAt, Plugin})
+                              when is_pid(ReplyTo) ->
+                                {[{ReplyTo, FanoutRef}], DispatchedAt, Plugin};
                            (_CmdId, Entry) ->
                                 Entry
                         end, Pending),
@@ -928,13 +1088,17 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
                       maps:get(status, ResponseFrame, undefined)),
 
     case maps:find(CmdId, Pending) of
-        {ok, {ReplyTo, FanoutRef, DispatchedAt, Plugin}} ->
-            ReplyTo ! {command_response, FanoutRef, AgentId, ResponseFrame},
+        {ok, {Waiters0, DispatchedAt, Plugin}} ->
+            %% Every live waiter gets the frame; a dead one is dropped.
+            Waiters = live_waiters(Waiters0),
+            [ReplyTo ! {command_response, FanoutRef, AgentId, ResponseFrame}
+             || {ReplyTo, FanoutRef} <- Waiters],
 
+            Running = Pending#{CmdId := {Waiters, DispatchedAt, Plugin}},
             Pending2 = case Status of
-                'RUNNING'          -> Pending;
-                <<"RUNNING">>      -> Pending;
-                0                  -> Pending;  %% proto enum value
+                'RUNNING'          -> Running;
+                <<"RUNNING">>      -> Running;
+                0                  -> Running;  %% proto enum value
                 _FinalStatus       ->
                     Duration = erlang:monotonic_time(millisecond) - DispatchedAt,
                     %% The dispatched plugin, the label commands_dispatched_total
@@ -962,7 +1126,9 @@ handle_stream_response(ResponseFrame, #data{agent_id = AgentId, pending = Pendin
                     %% unreachable node or unregistered name is silently
                     %% dropped, matching the previous local `undefined -> ok`
                     %% no-op semantics exactly.
-                    {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId},
+                    %% One terminal per waiter, each for its own fan-out.
+                    [{yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId}
+                     || {ReplyTo, FanoutRef} <- Waiters],
                     maps:remove(CmdId, Pending)
             end,
             {keep_state, Data#data{pending = Pending2}};
@@ -995,15 +1161,80 @@ do_cleanup(#data{agent_id = AgentId, session_id = SessionId, owner_key = Key} = 
     fail_pending(Data),
     announce_disconnected(Data, normal).
 
+%% Send a dispatched command to the agent's stream and record its waiter.
+dispatch_to_stream(CommandReq, {ReplyTo, FanoutRef}, Data) ->
+    #data{stream_pid = StreamPid, agent_id = AgentId, pending = Pending} = Data,
+    CmdId = command_id_of(CommandReq),
+    Plugin = maps:get(<<"plugin">>, CommandReq,
+                      maps:get(plugin, CommandReq, <<"unknown">>)),
+
+    %% Send command to the subscribe handler, which writes it to the HTTP/2 stream.
+    %% CommandReq is forwarded whole — `dispatch_tag` (field 9) rides through
+    %% untouched here exactly like `payload` (field 8) does: neither is read
+    %% or rebuilt on this path, so the stream handler's gpb re-encode is the
+    %% only place either field could be lost, and both are mirrored into the
+    %% gateway's vendored agent.proto for that reason.
+    StreamPid ! {send_command, CommandReq},
+
+    telemetry:execute([yuzu, gw, command, dispatched],
+                      #{count => 1},
+                      #{agent_id => AgentId, plugin => Plugin,
+                        command_id => CmdId}),
+
+    Pending2 = Pending#{CmdId => {[{ReplyTo, FanoutRef}],
+                                  erlang:monotonic_time(millisecond), Plugin}},
+    {keep_state, Data#data{pending = Pending2}}.
+
+%% The command id of a CommandRequest (decoded maps use atom keys, the
+%% binary key is accepted as the rest of this module does).
+command_id_of(CommandReq) ->
+    maps:get(<<"command_id">>, CommandReq, maps:get(command_id, CommandReq, undefined)).
+
+%% Answer a dispatch this process will not send to the agent: the waiter (the
+%% management handler of the fan-out) gets a command_error, which it streams
+%% as this agent's FAILURE, and the router TRACKING the fan-out (on the
+%% waiter's node, see handle_stream_response/2) counts it as this agent's
+%% terminal. Both, always: the error alone leaves the fan-out open until the
+%% router's timeout.
+refuse_dispatch(Why, {ReplyTo, FanoutRef}, AgentId) ->
+    ReplyTo ! {command_error, FanoutRef, AgentId, Why},
+    {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId},
+    ok.
+
+%% Answer, as agent_disconnected, every dispatch still in this process's
+%% mailbox (called from terminate/3). gen_statem:cast/2 delivers
+%% `{'$gen_cast', Msg}', the format matched here. Only dispatch casts are
+%% taken; any other message is left where it is.
+refuse_queued_dispatches(AgentId) ->
+    receive
+        {'$gen_cast', {dispatch, _CommandReq, {ReplyTo, FanoutRef} = Waiter}}
+          when is_pid(ReplyTo), is_reference(FanoutRef) ->
+            refuse_dispatch(agent_disconnected, Waiter, AgentId),
+            refuse_queued_dispatches(AgentId)
+    after 0 ->
+        ok
+    end.
+
 %% Notify pending command waiters that the agent disconnected, and notify the
 %% router so it can complete fanout tracking.
 fail_pending(#data{agent_id = AgentId, pending = Pending}) ->
-    maps:foreach(fun(_CmdId, {ReplyTo, FanoutRef, _DispatchedAt, _Plugin}) ->
-        ReplyTo ! {command_error, FanoutRef, AgentId, agent_disconnected},
-        %% HA WS-4 4.3a fix: route to the DISPATCHING node's router, same
-        %% reasoning as handle_stream_response/2 above.
-        {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId}
+    %% Every waiter of every pending command, each answered once.
+    maps:foreach(fun(_CmdId, {Waiters, _DispatchedAt, _Plugin}) ->
+        [begin
+             ReplyTo ! {command_error, FanoutRef, AgentId, agent_disconnected},
+             %% HA WS-4 4.3a fix: route to the DISPATCHING node's router, same
+             %% reasoning as handle_stream_response/2 above.
+             {yuzu_gw_router, node(ReplyTo)} ! {fanout_terminal, FanoutRef, AgentId}
+         end || {ReplyTo, FanoutRef} <- Waiters]
     end, Pending).
+
+%% The waiters still worth answering: a waiter on this node whose process has
+%% ended is dropped (it frees its place under ?MAX_WAITERS_PER_COMMAND). A
+%% waiter on another node is kept: is_process_alive/1 answers only for local
+%% processes, and a message to a dead remote pid is dropped harmlessly.
+live_waiters(Waiters) ->
+    [W || {ReplyTo, _} = W <- Waiters,
+          node(ReplyTo) =/= node() orelse is_process_alive(ReplyTo)].
 
 %% Tell telemetry, the server and watchers that the session ended. Reason:
 %% normal (this owner ended it) or owner_crashed (a restarted owner ends its

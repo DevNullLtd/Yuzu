@@ -532,7 +532,9 @@ cluster unit; intra-zone scale is more nodes.
   the four waits outlast the server's 30 s one-certificate-per-agent window (the old fixed 2+4+8+16 s ladder summed
   to exactly 30 s). The average return after an outage is usually sooner, but the slowest 1% of agents can wait
   longer than under the old ladder (simulated for outages of 30 to 600 s: p99 about 285 s against 250 s). A restarted agent has no wait, and the heartbeat-driven re-registration cooldown (#1894) is
-  unchanged.
+  unchanged. Update (2026-12-16, #10067): a gateway
+  that refuses a Register for load can ask for a longer wait (trailer `x-yuzu-retry-after-ms`), which the agent takes
+  when it is longer than its own delay, within the same 300 s.
 - **Known gap (precondition confirmed on one rig, consequence unmeasured).** A gateway node that is up but has lost its server still acknowledges proxied
   heartbeats from node-local state (`yuzu_gw_agent_service:heartbeat/2`; an unknown session gets `NOT_FOUND`),
   and the agent re-registers only on `NOT_FOUND` or `UNAUTHENTICATED`, so the agent sees success, gets no
@@ -2471,6 +2473,8 @@ timeout, also while idle, so a node that stops answering without closing the con
 seam; the final call into `grpc::CreateCustomChannel` is by inspection and detection is not measured against a
 real silent-drop fault). A forward that fails UNAVAILABLE is retried up to 3 times with the same command id, so a
 drop after the gateway accepted a command can send it again; the agent's dedup store makes that effectively-once.
+(**Update 2026-12-17:** no longer so. Only the wait for a connection is retried; a command that was sent is never sent
+again. See the invariants in `server/core/src/gateway_forward_executor.hpp`.)
 The decision recorded with it (the manual and #7062): one name in front of every gateway node (TCP pass-through,
 a certificate SAN for that name, the same management peer settings on each node) is the shape the spike
 exercised; a multi-address DNS name was not tried; an address-list syntax is deferred; the server has no second

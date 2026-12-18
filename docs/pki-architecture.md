@@ -208,6 +208,7 @@ session and be issued a CA-signed leaf in its name. Both paths now run ONE decis
 | a fresh **single-use** enrollment token | admitted; audited `agent.reenrolled_with_token`; the agent's OLDER live leaves are revoked (reason `reenrolled`; one transaction under a per-agent advisory lock; only leaves OLDER than the new one by `(issued_at, serial_hex)`, never a newer one; the new leaf must itself be active) once the new one is issued; the CRL is published by the leader's freshness tick, never on the handler thread |
 | a multi-use (fleet) token | refused INSIDE the token-consume transaction (`require_single_use`): a shared token is not proof of an existing identity, and its `use_count` is not incremented |
 | a revoked, unexpired identity with nothing live, or a live leaf beside an operator-revoked one (decided BEFORE any token is spent: `sign_agent_csr`'s HIGH-2 guard would refuse the issuance) | refused, token or not (an operator-revoked leaf is irreversible for that agent id for its life: there is no un-revoke; recover by enrolling under a new agent id); only the current leaf passes |
+| a CSR signed with the private key of a live leaf of the id (the answer that carried the leaf never reached the agent) | **not admitted**: the answer is the recorded certificate and NO session id, before any session state is touched (`answer_with_recorded_leaf`; the gateway relays it and stores nothing). The agent registers again with the certificate. A CSR carries no nonce, so this evidence must never admit: a replayed CSR gains only a public certificate. Same in `audit` and `enforce`; asked only when the caller shows no valid leaf, no operator-revoked leaf exists and the listener can witness certificates; audited `agent.reregistration_certificate_resent` (bounded); a failed lookup is `lookup_failed` |
 | a live leaf and none of the above | refused with gRPC `UNAUTHENTICATED` (uniform message); never `accepted=false`, which the agent treats as permanent |
 
 The gate keys on the **leaf state, not on the `pending_agents` row**: an id whose enrollment row was deleted but which still holds a live leaf runs the same decision (otherwise auto-approve or a token would issue a second live leaf without proof). Agent ids are byte-exact in the enrollment lookup, the `ca_store` read and the certificate CN match: a case, whitespace or unicode variant is a different id with no row and is never admitted as the victim (pinned by a test). Only a **live** leaf (active, unexpired by the database clock) triggers the gate (owner decision D2), so
@@ -507,6 +508,19 @@ pieces of code:
   only, ALPN `h2`. The cipher suites follow the certificate's key type unless `ciphers`
   is set: ECDHE-ECDSA AEAD suites for an EC key (the generated certificates), ECDHE-RSA
   AES-GCM suites for an RSA key. FIPS mode is not claimed.
+  `ktls => true` (agent listener only, off by default) moves the termination into
+  OpenSSL plus Linux kernel TLS (`yuzu_gw_ktls`, a NIF); it changes no trust
+  decision. It accepts only the agent listener's two postures, one-way and
+  witnessing (`witness_client_cert`: the NIF requests a certificate, never requires
+  or judges it, and still checks key possession, as on the `ssl` path), refuses a
+  mutual-TLS map and the management listener at boot, and never falls back to
+  `ssl`. It never carries an `auth_fun`, so the never-an-auth_fun-on-`:50051` rule
+  is unaffected. It does change the cryptographic module: the handshake runs in
+  the host's (in the image, the image's) OpenSSL with the default provider, and
+  record encryption in the Linux kernel crypto API; FIPS mode is claimed for
+  neither. It sends only the chain in `certfile`, so a leaf issued by an
+  intermediate needs a full-chain `certfile`. Experimental, image-only. Details:
+  `docs/user-manual/gateway.md`, "Kernel TLS on the agent listener".
 - **Its upstream channel** to the C++ server is a channel of the gateway's own
   gRPC client (`yuzu_grpc_client` over gun, `{yuzu_gw, [{upstream_client, ...}]}`;
   until 2026-10-11 a grpcbox client channel under `{grpcbox, [{client, ...}]}`),
@@ -526,6 +540,8 @@ pieces of code:
   `certfile` + `keyfile`; otherwise `server-authenticated TLS (no client
   certificate)`. The gateway does not require the client certificate: the server
   does, with the SPKI pin.
+
+**Kernel TLS invariants.** Binding for every change to the gateway's kernel TLS listener (`ktls => true`). OpenSSL runs the handshake in a NIF, the kernel does the records. CATASTROPHIC-IF-VIOLATED: (1) the witnessing posture is unchanged: the NIF requests a client certificate, never requires or judges its chain, still checks CertificateVerify, and the leaf reaches `yuzu_grpc:peer_cert/1` exactly as on the `ssl` path; (2) agent listener only, one-way or witnessing only: a mutual-TLS map, a management listener and an `auth_fun` are refused at boot, so the never-an-auth_fun-on-`:50051` rule (PKI row) is unaffected; (3) no session resumption, no tickets, no renegotiation, TLS 1.2 only today; (4) every unmet requirement refuses the listener, never an `ssl` fallback; (5) the last handshake flight is in the kernel (`yuzu_gw_ktls:flushed/1`) before TLS_TX is installed, and `delay_send` is refused; (6) the NIF parses unauthenticated peer bytes: it stays under the continuous fuzz job (`gateway-ktls-fuzz.yml`).
 
 A leftover `{grpcbox, [{servers, ...}]}` or `{grpcbox, [{client, ...}]}` block refuses boot
 (`yuzu_gw_app:check_legacy_grpcbox_servers/0`, `check_legacy_grpcbox_client/0`; the gateway

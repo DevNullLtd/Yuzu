@@ -1109,8 +1109,8 @@ int main(int argc, char* argv[]) {
         ->default_val(90)
         ->envname("YUZU_RESPONSE_RETENTION_DAYS");
     app.add_option("--response-max-rows-per-agent", response_max_rows_per_agent,
-                   "Most stored response rows per (command, agent) pair; frames past it are "
-                   "dropped at the store and counted on "
+                   "Most stored response rows per (command, agent) pair; output frames past it "
+                   "are dropped before any database work (or at the store) and counted on "
                    "yuzu_server_response_ingest_dropped_total{reason=per_agent_cap}. One "
                    "terminal-status frame is still kept past the cap. 1-65536 (default: 256, "
                    "roughly 16 MiB of streamed output at the agent's ~64 KiB flush size)")

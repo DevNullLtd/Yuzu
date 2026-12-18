@@ -6,6 +6,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "utf8_sanitize.hpp"
+#include "x509_ca.hpp"
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -1353,6 +1354,50 @@ std::expected<AgentLeafState, std::string> CaStore::agent_leaf_state(const std::
     st.has_live = text_col(res.get(), 0, 0) == "t";
     st.has_revoked_unexpired = text_col(res.get(), 0, 1) == "t";
     return st;
+}
+
+std::expected<std::vector<std::string>, std::string>
+CaStore::live_agent_leaf_pems(const std::string& agent_id) {
+    if (!open_)
+        return std::unexpected(std::string(kCaDbErrorPrefix) + "database not open");
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(std::string(kCaDbErrorPrefix) + "database unavailable — try again");
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT cert_pem FROM ca_store.ca_issued WHERE purpose = 'agent' AND subject = $1 "
+        "AND status = 'active' AND not_after > extract(epoch FROM now())::bigint "
+        "ORDER BY issued_at DESC, serial_hex DESC LIMIT 8",
+        std::vector<std::string>{sanitize_pg_text(agent_id)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(std::string(kCaDbErrorPrefix) +
+                               "live_agent_leaf_pems failed: " + PQerrorMessage(lease.get()));
+    std::vector<std::string> out;
+    const int n = PQntuples(res.get());
+    out.reserve(static_cast<std::size_t>(n));
+    for (int r = 0; r < n; ++r)
+        out.push_back(text_col(res.get(), r, 0));
+    return out;
+}
+
+std::expected<std::optional<std::pair<std::string, std::string>>, std::string>
+CaStore::recorded_leaf_for_csr(const std::string& csr_pem, const std::string& agent_id) {
+    if (csr_pem.empty() || csr_pem.size() > pki::kMaxCsrPemBytes)
+        return std::nullopt;
+    auto leaves = live_agent_leaf_pems(agent_id);
+    if (!leaves)
+        return std::unexpected(leaves.error());
+    for (auto& pem : *leaves) {
+        if (!pki::csr_proves_cert_key(csr_pem, pem))
+            continue;
+        const auto root = get_root();
+        if (!root)
+            return std::unexpected(root.error());
+        if (!*root)
+            return std::unexpected(std::string(kCaDbErrorPrefix) + "no CA root on record");
+        return std::make_pair(std::move(pem), (*root)->cert_pem + (*root)->chain_pem);
+    }
+    return std::nullopt;
 }
 
 std::expected<std::vector<std::string>, std::string>

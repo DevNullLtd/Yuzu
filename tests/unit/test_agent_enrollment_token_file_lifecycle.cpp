@@ -4,6 +4,7 @@
  * too, a refusal that is not about the token (an administrator's denial) leaves it
  * alone, a pending one keeps it until a later accepted registration, and a removal
  * that fails is retried after the next accepted registration rather than given up on.
+ * Also, with the same harness: the agent waits as long as a refusal asks it to.
  *
  * main() is never linked into a test target, so this is the only test that reaches
  * the removal in agent.cpp. Deleting or moving that block would otherwise keep every
@@ -59,7 +60,11 @@ struct Answer {
     bool accepted{true};
     std::string reject_reason;
     std::string enrollment_status;
+    // Not empty: the call fails UNAVAILABLE with this value in the retry trailer, as a
+    // gateway that sheds load answers it.
+    std::string retry_after_ms{};
 
+    static Answer busy(std::string ms) { return {false, {}, {}, std::move(ms)}; }
     static Answer accept() { return {true, {}, {}}; }
     // What the server answers while a registration awaits approval, byte for byte
     // (agent_service_impl.cpp / gateway_service_impl.cpp): not accepted, the reason
@@ -80,16 +85,22 @@ public:
         : script_(std::move(script)), on_register_(std::move(on_register)),
           first_subscribe_ends_(first_subscribe_ends) {}
 
-    grpc::Status Register(grpc::ServerContext*, const apb::RegisterRequest*,
+    grpc::Status Register(grpc::ServerContext* context, const apb::RegisterRequest*,
                           apb::RegisterResponse* response) override {
         int call = 0;
         {
             std::lock_guard lock(mu);
             call = ++registrations;
+            registered_at.push_back(std::chrono::steady_clock::now());
         }
         if (on_register_)
             on_register_(call);
         const auto& answer = script_[std::min<std::size_t>(call, script_.size()) - 1];
+        if (!answer.retry_after_ms.empty()) {
+            // The literal, not the agent's constant: this is what the gateway sends.
+            context->AddTrailingMetadata("x-yuzu-retry-after-ms", answer.retry_after_ms);
+            return {grpc::StatusCode::UNAVAILABLE, "Registration temporarily unavailable"};
+        }
         response->set_accepted(answer.accepted);
         if (answer.accepted)
             response->set_session_id("enrollment-token-file-session");
@@ -134,6 +145,12 @@ public:
         return registrations;
     }
 
+    // Between the first two Register calls.
+    std::chrono::steady_clock::duration first_retry_wait() const {
+        std::lock_guard lock(mu);
+        return registered_at.at(1) - registered_at.at(0);
+    }
+
 private:
     const std::vector<Answer> script_;
     const std::function<void(int)> on_register_;
@@ -141,6 +158,7 @@ private:
     mutable std::mutex mu;
     std::condition_variable cv;
     int registrations{0};
+    std::vector<std::chrono::steady_clock::time_point> registered_at;
     int subscriptions{0};
 };
 
@@ -344,6 +362,24 @@ TEST_CASE("a pending registration keeps the enrollment token file and a failed r
         CHECK(existed_at_second_register.load());
         CHECK(directory_at_third_register.load());
         CHECK_FALSE(fs::exists(fixture.token_file));
+    }
+}
+
+TEST_CASE("a refused agent waits as long as the refusal asks before it registers again",
+          "[agent][enrollment][retry_after][grpc]") {
+    TokenFileFixture fixture;
+    // The agent's own first delay is at most 3 s, so a wait of 5 s can only be the answer's.
+    LoopbackHarness harness{{Answer::busy("5000"), Answer::accept()}};
+    REQUIRE(harness.server);
+    REQUIRE(harness.port != 0);
+
+    auto agent = yuzu::agent::Agent::create(fixture.config(harness.port));
+    REQUIRE(agent);
+    {
+        const AgentThread runner{*agent};
+        REQUIRE(harness.service.wait_for_subscribe());
+        CHECK(harness.service.registration_count() == 2);
+        CHECK(harness.service.first_retry_wait() >= std::chrono::seconds(5));
     }
 }
 

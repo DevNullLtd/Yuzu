@@ -824,6 +824,8 @@ listener_summary(_) ->
     "unrecognised entry".
 
 -spec tls_word(map()) -> string().
+tls_word(#{tls := #{ktls := true} = Tls} = L) ->
+    tls_word(L#{tls := maps:remove(ktls, Tls)}) ++ " via kTLS";
 tls_word(#{tls := Tls}) when is_map(Tls) ->
     case maps:get(verify, Tls, verify_peer) of
         verify_peer ->

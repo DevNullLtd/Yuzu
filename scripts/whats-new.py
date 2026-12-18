@@ -174,6 +174,18 @@ class Repo:
             return None
         raise GitError(f"could not read {path} at {ref[:10]}: {proc.stderr.strip()}")
 
+    def _is_gitlink(self, spec: str) -> bool:
+        """Whether `<rev>:<path>` names a submodule entry (mode 160000) in rev's tree."""
+        rev, path = spec.split(":", 1)
+        proc = self._run("--literal-pathspecs", "ls-tree", "-z", rev, "--", path, binary=True)
+        if proc.returncode != 0:
+            return False
+        for entry in proc.stdout.split(b"\0"):
+            meta, _, name = entry.partition(b"\t")
+            if name.decode("utf-8", "replace") == path and meta.startswith(b"160000 "):
+                return True
+        return False
+
     def blobs(self, specs: list[str], required: bool = True) -> dict[str, str | None]:
         """Contents of `<rev>:<path>` specs; None for something that is not a file, or too big to read.
 
@@ -196,6 +208,11 @@ class Repo:
         for spec, header in zip(specs, headers):
             path = spec.split(":", 1)[1]
             if header.endswith(" missing"):
+                # git before 2.46 answers a gitlink entry with "<spec> missing" rather than
+                # "<oid> submodule"; ask the tree so an old git does not read it as damage.
+                if self._is_gitlink(spec):
+                    self.not_regular.append(path)
+                    continue
                 if required:
                     raise GitError(f"could not read {path} at {spec.split(':', 1)[0][:10]}: object missing")
                 continue

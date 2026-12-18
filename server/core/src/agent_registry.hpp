@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -703,6 +704,15 @@ struct AgentSession {
     std::mutex stream_mu;
     /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
     std::mutex write_mu;
+    /// Governance F2: command ids of CONTAINMENT commands (`is_firewall_control_plugin`; a
+    /// `__guard__` reply never reaches the ingest gate on the direct path, so it is not recorded)
+    /// written to this session's direct stream and not yet answered terminally. The server's own dispatch record:
+    /// `AgentRegistry::take_protective_answer` consumes an id on the first terminal answer, which
+    /// alone may take the ingest gate's protective route. Bounded at
+    /// `kMaxProtectiveAwaiting` (the oldest id is forgotten: its answer then takes the ordinary
+    /// route). A leaf lock: nothing is taken under it.
+    std::mutex protective_mu;
+    std::deque<std::string> protective_awaiting;
 
     /// #5685 follow-up: set once this session's `plugin_names` reached the durable presence row
     /// (a successful `OfflineEndpointStore::upsert` that carried them), so later heartbeats skip
@@ -1119,6 +1129,15 @@ public:
     };
 
     std::vector<GatewayPendingCmd> drain_gateway_pending();
+
+    /// Governance F2: protective command ids remembered per session (`AgentSession::protective_awaiting`).
+    static constexpr std::size_t kMaxProtectiveAwaiting = 64;
+    /// True, once, when `command_id` is a protective command this server wrote to `agent_id`'s
+    /// current direct stream and has not yet seen answered terminally: the caller then admits
+    /// the answer on the ingest gate's protective route. Consumes the record. Never decided from
+    /// the frame's own plugin or action.
+    [[nodiscard]] bool take_protective_answer(const std::string& agent_id,
+                                              const std::string& command_id);
 
     bool has_any() const;
 

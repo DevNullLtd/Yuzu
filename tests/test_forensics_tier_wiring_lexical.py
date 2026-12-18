@@ -549,9 +549,10 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
         ("prov-one-record-read", r"->lookup_command_record\(", 1,
          "the dispatch record is read in exactly one place (resolve_response_provenance)"),
         ("prov-resolved-once-per-frame",
-         r"=resolve_response_provenance\(resp\.command_id\(\)(?:,resp\.output\(\)==\"__keepalive__\")?\)", 4,
+         r"=resolve_response_provenance\(resp\.command_id\(\)(?:,resp\.output\(\)==\"__keepalive__\")?\)", 5,
          "each ingest path (direct Subscribe, gateway proxy) resolves provenance once per frame: "
-         "RUNNING and terminal branch, two paths"),
+         "RUNNING and terminal branch, two paths, plus the one read of a frame the response "
+         "ingest gate dropped (audit_registry_frame_past_gate, for its registry audit only)"),
         ("prov-notify-sites", r"(?<![:\w])notify_exec_tracker\(", 6,
          "notify_exec_tracker is called at exactly six sites (keepalive, RUNNING, terminal on each path)"),
         ("prov-notify-carries-provenance",
@@ -568,8 +569,9 @@ PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
         ("prov-sinks-reduce-by-resolved-plugin", r"failure_text_for_sinks\(prov\.plugin,resp\)", 3,
          "the failure text of every sink is reduced by the resolved plugin (terminal x2, tracker status)"),
         ("prov-audit-by-resolved-plugin",
-         r"audit_registry_frame\(agent_id,resp,(?:plugin|prov\.plugin)\)", 4,
-         "the registry audit decides by the resolved plugin"),
+         r"audit_registry_frame\(agent_id,resp,(?:plugin|prov\.plugin)\)", 5,
+         "the registry audit decides by the resolved plugin (four ingest sites and the dropped "
+         "frame's audit_registry_frame_past_gate)"),
         ("prov-live-output-by-resolved-plugin", r"publish_output_rows\(agent_id,plugin,resp\.output\(\)\)", 2,
          "the live output stream decides by the resolved plugin"),
         # #3678: the skip block carries exactly ONE extra statement between the degrade count and the

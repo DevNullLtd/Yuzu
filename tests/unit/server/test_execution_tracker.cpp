@@ -7886,6 +7886,9 @@ TEST_CASE("gateway delivery outcome: certain non-delivery is kept apart from und
     CHECK(gateway_delivery_outcome(frame("gateway_forward_failed", "")) == "undetermined");
     CHECK(gateway_delivery_outcome(frame("gateway_unavailable", "")) == "undetermined");
     CHECK(gateway_delivery_outcome(frame("", "agent_disconnected")) == "undetermined");
+    // A re-drive the gateway could not add as a waiter (its list was full): the command is
+    // running on the device, so the frame is never stored as the device's answer.
+    CHECK(gateway_delivery_outcome(frame("", "duplicate_command_id")) == "undetermined");
     CHECK(gateway_delivery_outcome(frame("some_plugin_error", "boom")).empty());
     auto answered = frame("", "not_connected");
     answered.set_exit_code(1); // a device's own failure keeps its exit code

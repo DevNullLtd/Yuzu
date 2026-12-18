@@ -685,6 +685,54 @@ curl -s -X POST http://localhost:8080/api/v1/quarantine \
   -d '{"agent_id": "compromised-agent-id", "reason": "malware", "whitelist": "10.0.0.5"}'
 ```
 
+### Quarantining many devices at once
+
+The reconciler works through quarantine records one device at a time, so the time to contain a large
+group from records alone grows with its size and with the time of each database write. One
+`firewall.quarantine` command that names all the devices in `agent_ids` does not wait for it.
+
+Measured on 2026-12-17 with synthetic agents on one 16-core machine, while other commands were sent
+to the whole fleet:
+
+| How | Devices | Devices contained |
+|---|---|---|
+| One `firewall.quarantine` command | 1,000 | all in 0.2 s |
+| Quarantine records | 2,000 | half in 61 s, 90% in 119 s, all in 235 s |
+| Quarantine records, each database write delayed by 50 to 300 ms | 2,000 | 533 in 15 minutes |
+
+In an emergency, send the command first, then write a quarantine record for each device. The command
+needs an administrator or an approval. It calls its list **`exceptions`**, not `whitelist`, and takes
+two entries for each address, `<ip>/out` and `<ip>/in`. An unknown parameter such as `whitelist` is
+ignored without an error, and the devices are then contained without those addresses:
+
+```bash
+curl -s -X POST http://localhost:8080/api/command \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"plugin": "firewall", "action": "quarantine", "agent_ids": ["agent-1", "agent-2"],
+       "params": {"exceptions": "10.0.0.5/out,10.0.0.5/in"}}'
+```
+
+The record for each of these devices must then carry the matching whitelist, here `10.0.0.5`. If the two
+differ, the device keeps the exceptions of the command and the record is not confirmed. Try the
+command on one device before you send it to many. The record is still needed: without it the server does not contain the device again after
+it loses its containment, and does not block other commands to it. The answers to a large command are
+stored one after another, so check `firewall.quarantine_status` before you treat a device as not
+contained because its answer is missing. Until the server has stored the answers of the whole command, a
+further containment command to any device in it (a release, a changed exception, a status read) waits,
+for at most 225 s with 1,000 devices. These are synthetic agents that do not change a real
+firewall; on a real device, add the time of the firewall change itself.
+
+**Containment needs the database.** While the server cannot reach PostgreSQL it refuses a containment
+command, because it cannot check who may send it. In a test with the network to the database cut,
+`POST /api/command` answered after 21 s with `404` `destructive_no_visible_target` ("no reachable
+in-scope agent"). If you get that answer for devices that are connected, check the database first. Devices
+that are contained already are not released by an outage.
+
+A database that is frozen but still acknowledges network traffic is worse: the request gets no answer. In a
+test there was none after 60 s, and a server told to stop was still running after 180 s. The shipped systemd
+unit ends it after 210 s (`TimeoutStopSec`). Fail over or restart the database first.
+
 ### The whitelist (read this before quarantining a dual-stack host)
 
 The whitelist is a comma-separated list of **bare IPv4 or IPv6 addresses, at most 32 and at most 512
@@ -1228,7 +1276,7 @@ The alerts below belong to `--agent-reregistration-proof` (see [Upgrading: re-re
 
 ### YuzuAgentReregistrationWouldRefuse
 
-`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here.
+`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here. `certificate_resent` is not a refusal and does not block the switch: an agent lost its first answer and was sent its certificate again.
 
 ### YuzuAgentReregistrationUnattestedGateway
 

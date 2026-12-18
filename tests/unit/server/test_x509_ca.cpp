@@ -855,6 +855,63 @@ TEST_CASE("x509_ca: cert_matches_key pairs a cert with its private key",
     REQUIRE_FALSE(cert_matches_key(ca.cert, "not a key"));
 }
 
+TEST_CASE("x509_ca: csr_proves_cert_key accepts only a genuine CSR made with the certificate's key",
+          "[pki][security][wp01]") {
+    auto ca = make_test_ca();
+    const auto csr_for = [](const std::string& key) {
+        CsrParams cp;
+        cp.subject = {"agent-1", "Yuzu"};
+        auto csr = make_csr(key, cp);
+        REQUIRE(csr);
+        return *csr;
+    };
+    auto key = generate_private_key(KeyAlgo::EcP256);
+    auto other = generate_private_key(KeyAlgo::EcP256);
+    REQUIRE((key && other));
+    const std::string csr = csr_for(std::string(*key));
+    LeafParams lp;
+    lp.subject = {"agent-1", "Yuzu"};
+    lp.validity = validity_days_from_now(30);
+    lp.usage = LeafUsage{.client_auth = true};
+    auto leaf = sign_csr(csr, ca.cert, ca.key, lp);
+    REQUIRE(leaf);
+
+    CHECK(csr_proves_cert_key(csr, leaf->cert_pem));
+    CHECK(csr_proves_cert_key(csr_for(std::string(*key)), leaf->cert_pem)); // a new CSR, same key
+    CHECK_FALSE(csr_proves_cert_key(csr_for(std::string(*other)), leaf->cert_pem));
+
+    // The right public key under a broken signature: what somebody who knows only the (public)
+    // certificate could assemble. The last DER byte belongs to the signature.
+    const auto broken = [&] {
+        BIO* in = BIO_new_mem_buf(csr.data(), static_cast<int>(csr.size()));
+        X509_REQ* req = PEM_read_bio_X509_REQ(in, nullptr, nullptr, nullptr);
+        BIO_free(in);
+        REQUIRE(req != nullptr);
+        unsigned char* der = nullptr;
+        const int len = i2d_X509_REQ(req, &der);
+        X509_REQ_free(req);
+        REQUIRE(len > 0);
+        der[len - 1] ^= 0x01;
+        BIO* out = BIO_new(BIO_s_mem());
+        PEM_write_bio(out, "CERTIFICATE REQUEST", "", der, len);
+        OPENSSL_free(der);
+        char* p = nullptr;
+        const long n = BIO_get_mem_data(out, &p);
+        std::string pem(p, static_cast<std::size_t>(n));
+        BIO_free(out);
+        return pem;
+    }();
+    REQUIRE(broken.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+    REQUIRE(broken.size() == csr.size()); // only the signature differs, so it is the signature check
+    CHECK_FALSE(csr_proves_cert_key(broken, leaf->cert_pem));
+
+    CHECK_FALSE(csr_proves_cert_key("", leaf->cert_pem));
+    CHECK_FALSE(csr_proves_cert_key("garbage", leaf->cert_pem));
+    CHECK_FALSE(csr_proves_cert_key(csr, ""));
+    CHECK_FALSE(csr_proves_cert_key(csr, "garbage"));
+    CHECK_FALSE(csr_proves_cert_key(csr + std::string(kMaxCsrPemBytes, ' '), leaf->cert_pem));
+}
+
 TEST_CASE("x509_ca: cert_is_ca distinguishes CA certs from leaves",
           "[pki][subordinate][security]") {
     auto ca = make_test_ca();

@@ -28,6 +28,14 @@
 %%%   permits from the limit the server declared (see
 %%%   yuzu_gw_upstream_regulator), so this happens only when a lowered limit
 %%%   races a grant, or when the other lanes need more than the server allows.
+%%%   A call that times out because its caller's own deadline left it less than
+%%%   a full call's time (full_call_ms/0) says as little about the upstream: it
+%%%   reaches the breaker as `caller_deadline', neither a failure nor a success.
+%%%   In a burst of registrations the last of the queue are called with little
+%%%   time left; five of them in a row opened the breaker on a healthy server and
+%%%   refused every agent for 10 s. A hung server still opens it, through the
+%%%   calls that had their full time. Every other failure counts, however short
+%%%   the call.
 %%%   The other lanes (stream-status notifications, Guardian forwards, the
 %%%   heartbeat flush) have no permit queue to wait in: for them it is a failed
 %%%   send like any other, and a notification's counts against the breaker
@@ -747,6 +755,9 @@
 %% What do_rpc returns. A local_error is an exception raised by the request
 %% encoder in this process: the request never left the gateway.
 -type rpc_result() :: {ok, term()} | {error, term()} | {local_error, {atom(), term()}}.
+%% What the breaker is told of a call: its result, or `caller_deadline' for one
+%% that its caller's deadline cut short (breaker_result/2).
+-type breaker_result() :: rpc_result() | caller_deadline.
 %% What a call knows about the endpoints it was made against (#5648), sent with
 %% its result so the right breakers are charged:
 %%   ep       the endpoint whose connection answered; `none' when the call never
@@ -755,6 +766,7 @@
 %%   targets  the endpoints the call was allowed to use
 %%   snap     each endpoint's generation before the call (the fence)
 %%   probe    the endpoint whose probe token the call holds, or `undefined'
+%%   timeout  the ms the call was given, with timed_out: whether it ran out of them
 %%   token    the value the call stored in that token (release is a compare-and-swap
 %%            on it, so a call never frees a newer holder's token)
 %% (A failed first attempt of a failover is charged at once, before the retry is
@@ -764,6 +776,8 @@
                       snap := #{pos_integer() => integer()},
                       probe := undefined | pos_integer(),
                       avoid => [pos_integer()],
+                      timeout => pos_integer(),
+                      timed_out => boolean(),
                       token => integer()}.
 %% What a notification worker reports: an rpc_result, with an OK answer of
 %% acknowledged=false told apart as `unacknowledged' (ack_result/1): the
@@ -978,7 +992,10 @@ proxy_register(RegisterReq) ->
 %%             grpc-timeout); default now + upstream_call_timeout_ms.
 %% Errors, besides the server's own answer:
 %%   circuit_open          the breaker is open (no permit asked for)
-%%   overloaded            the register wait queue is full
+%%   {overloaded, Ms}      the register wait queue is full, or so long that the
+%%                         call could not be made in time; Ms is when to return
+%%   overloaded            the same, with no time to return yet (no registration
+%%                         has been timed)
 %%   deadline              the deadline passed while waiting for a permit, or
 %%                         too little of it was left to make the call
 %%   stopping              a planned stop is in progress
@@ -1475,17 +1492,32 @@ proxied_attempt(Method, Class, Request, Deadline, Pause, Metadata, Failover) ->
             case yuzu_gw_upstream_regulator:ask(Class, Deadline - ?MIN_USEFUL_MS) of
                 {ok, Permit} ->
                     Result = try permitted_call(Method, Class, Request, Deadline, Metadata,
-                                                Failover)
+                                                Failover) of
+                                 {unsent, Failed} ->
+                                     yuzu_gw_upstream_regulator:unused(Permit),
+                                     Failed;
+                                 {cut_short, Failed} ->
+                                     yuzu_gw_upstream_regulator:cut_short(Permit),
+                                     Failed;
+                                 {not_called, _} = None ->
+                                     %% The time this permit was held is not the time
+                                     %% a call takes; done/1 below then finds nothing.
+                                     yuzu_gw_upstream_regulator:unused(Permit),
+                                     None;
+                                 Called ->
+                                     Called
                              after yuzu_gw_upstream_regulator:done(Permit)
                              end,
                     case Result of
-                        stream_limit ->
+                        {not_called, stream_limit} ->
                             stream_limit_pause(Class, Deadline, Pause,
                                                fun(Next) ->
                                                        proxied_attempt(Method, Class, Request,
                                                                        Deadline, Next, Metadata,
                                                                        Failover)
                                                end);
+                        {not_called, Why} ->
+                            {error, Why};
                         _ ->
                             Result
                     end;
@@ -1517,23 +1549,26 @@ stream_limit_pause(Class, Deadline, Pause, Retry) ->
 
 %% Holding a permit. The breaker is read again (it may have opened while the
 %% caller waited), and so is the clock: a caller that has run out of time makes
-%% no RPC. The result goes to this process by cast, with the endpoint it was
-%% charged to and every endpoint's generation read before the call (do_rpc/6),
-%% and is returned to the caller without waiting for it. A call gun refused
-%% locally for the server's stream limit is `stream_limit': it is not cast (the
-%% breaker does not see it) and proxied_attempt/7 retries it. A failover (see
-%% do_rpc/6) casts its failed first attempt too.
+%% no RPC. `{not_called, Why}' says that nothing was sent and the breaker is told
+%% nothing; `{unsent, Error}' that the request could not be encoded, which the
+%% breaker is told; `{cut_short, Error}' that the caller's deadline ended the
+%% call before it had a full call's time. The result of a call goes to this
+%% process by cast, with the endpoint it was charged to and every endpoint's
+%% generation read before the call (do_rpc/6), and is returned to the caller
+%% without waiting for it. A call gun refused locally for the server's stream limit is `{not_called, stream_limit}':
+%% proxied_attempt/7 retries it. A failover (see do_rpc/6) casts its failed first
+%% attempt too.
 permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
     case proxy_gate() of
-        undefined -> {error, upstream_unavailable};
-        stopping  -> {error, stopping};
-        open      -> {error, circuit_open};
+        undefined -> {not_called, upstream_unavailable};
+        stopping  -> {not_called, stopping};
+        open      -> {not_called, circuit_open};
         {pass, Gen} ->
             Left = Deadline - erlang:monotonic_time(millisecond),
             case Left >= ?MIN_USEFUL_MS of
                 false ->
                     drop_call(Class),
-                    {error, deadline};
+                    {not_called, deadline};
                 true ->
                     Mode = #{probe => true,
                              failover => case Failover of
@@ -1546,22 +1581,43 @@ permitted_call(Method, Class, Request, Deadline, Metadata, Failover) ->
                             %% Not charged (nothing was sent); a failed first attempt of a
                             %% failover was charged when it failed (failover/7).
                             release_info(Info),
-                            stream_limit;
+                            {not_called, stream_limit};
+                        {{error, circuit_open}, #{ep := skip}} ->
+                            {not_called, circuit_open};
                         {Result, Info} ->
-                            report_attempts(Gen, Result, Info),
-                            public_result(Result)
+                            Told = breaker_result(Result, Info),
+                            report_attempts(Gen, Told, Info),
+                            case Result of
+                                {local_error, _}                -> {unsent, public_result(Result)};
+                                _ when Told =:= caller_deadline -> {cut_short, public_result(Result)};
+                                _                               -> public_result(Result)
+                            end
                     end
             end
     end.
 
+%% What the breaker is told of a proxied call: one that ran out of time because
+%% its caller's deadline gave it less than a full call's time says nothing about
+%% the upstream (see "Proxied calls" in the module doc).
+-spec breaker_result(rpc_result(), rpc_info()) -> breaker_result().
+breaker_result(Result, #{timed_out := true, timeout := Timeout}) ->
+    case Timeout < full_call_ms() of
+        true  -> caller_deadline;
+        false -> Result
+    end;
+breaker_result(Result, _Info) ->
+    Result.
+
+%% The time after which an unanswered call is the upstream's fault: the RPC
+%% timeout, but no more than its default, so that a timeout configured above the
+%% agents' own deadline does not excuse a hung server for ever.
+full_call_ms() ->
+    min(rpc_timeout(), ?DEFAULT_RPC_TIMEOUT_MS).
+
 %% Hand the call's last attempt to this process with its endpoint and fence (a
-%% failed first attempt of a failover was handed over before the retry). A call that
-%% was not made (`skip') has nothing to charge.
+%% failed first attempt of a failover was handed over before the retry).
 report_attempts(Gen, Result, Info) ->
-    case maps:get(ep, Info) of
-        skip -> ok;
-        _    -> gen_server:cast(?SERVER, {rpc_result, Gen, Result, Info})
-    end.
+    gen_server:cast(?SERVER, {rpc_result, Gen, Result, Info}).
 
 %%%===================================================================
 %%% gen_server callbacks
@@ -2393,6 +2449,16 @@ replay_sent(AgentId, Pid, SessionId, Result) ->
                            [yuzu_gw_env:log_text(AgentId), reject_reason_for_log(Response)]),
             yuzu_gw_agent:disconnect(Pid),
             {sent, rejected, {ok, Response}};
+        {ok, #{session_id := <<>>} = Response} ->
+            %% The server opened no session (it sent a recorded certificate again:
+            %% yuzu_gw_agent_service:register_upstream/4), so there is none to
+            %% adopt: as above, the agent registers again by itself. A certificate
+            %% in the answer is dropped: a replay has no Register call to answer.
+            logger:warning("Registration replay: the server opened no session for ~s; "
+                           "disconnecting so the agent registers again",
+                           [yuzu_gw_env:log_text(AgentId)]),
+            yuzu_gw_agent:disconnect(Pid),
+            {sent, rejected, {ok, Response}};
         {ok, Response} when is_map(Response) ->
             %% HA WS-4 4.4: the server adopts the presented session on success;
             %% read it from the response rather than assume.
@@ -2796,6 +2862,10 @@ record_result({error, {?GRPC_STATUS_BIN_UNAUTHENTICATED, ?REREGISTRATION_REFUSAL
     State;
 record_result({error, _}, E, State) ->
     ep_failure(E, State);
+record_result(caller_deadline, _E, State) ->
+    %% The caller's deadline ended the call early (breaker_result/2): no failure,
+    %% and no answer either, so no proof of recovery.
+    State;
 record_result({local_error, _}, _E, State) ->
     %% The request could not be encoded here and never left the gateway: not a
     %% fact about the upstream, so neither a success nor a failure.
@@ -4579,8 +4649,15 @@ do_rpc_planned(Method, Request, Tag, Metadata, Timeout, Plan) ->
                    end,
     Info = #{ep => Ep, targets => maps:get(targets, Plan), snap => maps:get(snap, Plan),
              probe => maps:get(probe, Plan), avoid => maps:get(avoid, Plan, []),
+             timeout => Timeout, timed_out => timed_out(Result),
              token => maps:get(token, Plan, 0)},
     {classify_rpc(Method, Tag, Result, StartTime), Info}.
+
+%% The call ran out of its time: at the client, or at the server, which read the
+%% same limit from grpc-timeout and answered first.
+timed_out({error, timeout}) -> true;
+timed_out({error, {?GRPC_STATUS_BIN_DEADLINE_EXCEEDED, _Message}, _Trailers}) -> true;
+timed_out(_Result) -> false.
 
 classify_rpc(Method, Tag, Result, StartTime) ->
     Duration = erlang:monotonic_time(millisecond) - StartTime,

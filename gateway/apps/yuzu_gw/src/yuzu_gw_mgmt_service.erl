@@ -36,7 +36,26 @@
 
 -export([json_escape/1]).
 
+-ifdef(TEST).
+-export([max_send_command_response_bytes/0]).
+-endif.
+
 -include("yuzu_grpc.hrl").
+
+%% The largest ENCODED SendCommandResponse (the protobuf message, without the
+%% 5-byte gRPC frame prefix) this handler sends on the SendCommand stream.
+%% 4,194,304 bytes is the gRPC default maximum RECEIVE message size, the limit a
+%% server built before it raised its management-channel receive limit enforces:
+%% gRPC C++ refuses a message whose length is GREATER than the limit, so a
+%% message of exactly this size is accepted. One message over it ends the WHOLE
+%% stream with RESOURCE_EXHAUSTED on such a server, losing every other agent's
+%% answer in the batch (up to 1000 agents per SendCommand). The agent listener
+%% admits a CommandResponse of up to its own max_message_bytes (4 MiB by
+%% default), and wrapping it with the agent id adds tens of bytes, so an agent
+%% can produce a frame over this limit. Such a frame is never sent: it is
+%% replaced by a per-agent FAILURE (see forward/4).
+-define(MAX_SEND_COMMAND_RESPONSE_BYTES, 4194304).
+-define(SEND_COMMAND_RESPONSE, 'yuzu.server.v1.SendCommandResponse').
 
 %%--------------------------------------------------------------------
 %% SendCommand — fan out to agents, stream responses back
@@ -277,15 +296,43 @@ json_escape_chars(<<C, Rest/binary>>, Acc) ->
     json_escape_chars(Rest, <<Acc/binary, C>>).
 
 %% Stream command responses back to the operator until fanout completes.
-%% Server-streaming: yuzu_grpc_stream:send(Stream, Message); the call ends when this returns.
+%% Server-streaming: every message is encoded here, checked against
+%% ?MAX_SEND_COMMAND_RESPONSE_BYTES and sent with
+%% yuzu_grpc_stream:send_encoded/2; the call ends when this returns.
 %% CommandId (HA WS-4 4.3): stamped on a command_error-derived response —
 %% see send_command/2's comment.
+%%
+%% One agent's frame must never end the stream for its batch-mates (one
+%% SendCommand carries up to 1000 agents, and the server holds a forwarding
+%% worker until the stream ends). A frame that encodes over the limit
+%% (`frame_too_large') or does not encode at all (`frame_unencodable': an
+%% agent can send a string field that is not UTF-8, which the agent-side
+%% decode accepts and the re-encode refuses) is REPLACED by one FAILURE for
+%% that agent (refused_response/3) and the agent is CLOSED on this stream:
+%% every later frame and error of that agent in this fanout is dropped. This
+%% holds whether the refused frame was terminal or RUNNING: a RUNNING frame
+%% that cannot be sent is the end of that agent's answer as far as the server
+%% is concerned, and dropping the rest means the server sees exactly ONE
+%% terminal for the agent (the FAILURE), never a FAILURE followed by a later
+%% SUCCESS. The router's completion count is not touched here: it still counts
+%% the agent's own terminal (or disconnect), so the stream ends when it would
+%% have; a router notified from here as well would count that agent twice and
+%% end the fanout before its other agents had answered.
 stream_responses(Stream, FanoutRef, CommandId) ->
+    stream_responses(Stream, FanoutRef, CommandId, #{closed => #{}, refused => #{}}).
+
+stream_responses(Stream, FanoutRef, CommandId, #{closed := Closed} = Loop) ->
     receive
+        {command_response, FanoutRef, AgentId, _Response} when is_map_key(AgentId, Closed) ->
+            stream_responses(Stream, FanoutRef, CommandId, Loop);
+
         {command_response, FanoutRef, AgentId, Response} ->
             Msg = #{agent_id => AgentId, response => Response},
-            yuzu_grpc_stream:send(Stream, Msg),
-            stream_responses(Stream, FanoutRef, CommandId);
+            Loop2 = forward(Stream, CommandId, Msg, Loop),
+            stream_responses(Stream, FanoutRef, CommandId, Loop2);
+
+        {command_error, FanoutRef, AgentId, _Reason} when is_map_key(AgentId, Closed) ->
+            stream_responses(Stream, FanoutRef, CommandId, Loop);
 
         {command_error, FanoutRef, AgentId, Reason} ->
             ErrorResp = #{agent_id => AgentId,
@@ -294,13 +341,79 @@ stream_responses(Stream, FanoutRef, CommandId) ->
                                         output     => iolist_to_binary(
                                             io_lib:format("~p", [Reason])),
                                         exit_code  => -1}},
-            yuzu_grpc_stream:send(Stream, ErrorResp),
-            stream_responses(Stream, FanoutRef, CommandId);
+            Loop2 = forward(Stream, CommandId, ErrorResp, Loop),
+            stream_responses(Stream, FanoutRef, CommandId, Loop2);
 
         {fanout_complete, FanoutRef, _Summary} ->
+            log_refused(CommandId, Loop),
             %% Normal return: the runner ends the call with status 0.
             ok
     after 600000 ->
+        log_refused(CommandId, Loop),
         %% Safety timeout: 10 minutes max per fanout.
         yuzu_grpc_stream:error(?GRPC_STATUS_DEADLINE_EXCEEDED, <<"Fanout timed out">>)
     end.
+
+%% Encode one SendCommandResponse and send it, or, when it cannot be sent
+%% (see stream_responses/4), send the agent's FAILURE instead and close the
+%% agent on this stream.
+forward(Stream, CommandId, #{agent_id := AgentId} = Msg, Loop) ->
+    case encode_bounded(Msg) of
+        {ok, Encoded} ->
+            _ = yuzu_grpc_stream:send_encoded(Stream, Encoded),
+            Loop;
+        {error, Why} ->
+            #{closed := Closed, refused := Refused} = Loop,
+            case encode_bounded(refused_response(AgentId, CommandId, Why)) of
+                {ok, Failure} -> _ = yuzu_grpc_stream:send_encoded(Stream, Failure);
+                %% Only an agent id that is not UTF-8 gets here: it came from
+                %% the server's own request, so nothing can be sent for it.
+                {error, _} -> ok
+            end,
+            Loop#{closed := Closed#{AgentId => true},
+                  refused := maps:update_with(Why, fun(N) -> N + 1 end, 1, Refused)}
+    end.
+
+-spec encode_bounded(map()) -> {ok, binary()} | {error, frame_too_large | frame_unencodable}.
+encode_bounded(Msg) ->
+    %% The exception is not logged or returned: it can carry the frame.
+    try management_pb:encode_msg(Msg, ?SEND_COMMAND_RESPONSE) of
+        Encoded when byte_size(Encoded) =< ?MAX_SEND_COMMAND_RESPONSE_BYTES ->
+            {ok, Encoded};
+        _TooLarge ->
+            {error, frame_too_large}
+    catch
+        error:_ -> {error, frame_unencodable}
+    end.
+
+%% The FAILURE that replaces an agent's frame that cannot be sent: the
+%% request's command id (the agent's frame matched it to be forwarded at all),
+%% exit code -1, and the reason as output and error code. The output is never
+%% `not_connected' or `agent_disconnected', which the server reads as a
+%% routing outcome rather than the agent's answer.
+refused_response(AgentId, CommandId, Why) ->
+    Code = atom_to_binary(Why, utf8),
+    #{agent_id => AgentId,
+      response => #{command_id => CommandId,
+                    status     => 'FAILURE',
+                    output     => Code,
+                    exit_code  => -1,
+                    error      => #{code => Code, message => refused_message(Why)}}}.
+
+refused_message(frame_too_large) ->
+    <<"the agent's response does not fit the ",
+      (integer_to_binary(?MAX_SEND_COMMAND_RESPONSE_BYTES))/binary,
+      "-byte management message limit">>;
+refused_message(frame_unencodable) ->
+    <<"the agent's response could not be encoded (a string field is not UTF-8)">>.
+
+%% One line per SendCommand that refused any frame, counts only.
+log_refused(_CommandId, #{refused := Refused}) when map_size(Refused) =:= 0 ->
+    ok;
+log_refused(CommandId, #{refused := Refused}) ->
+    logger:warning("SendCommand ~s: agent response frames replaced by a FAILURE: ~p",
+                   [yuzu_gw_env:log_text(CommandId), Refused]).
+
+-ifdef(TEST).
+max_send_command_response_bytes() -> ?MAX_SEND_COMMAND_RESPONSE_BYTES.
+-endif.

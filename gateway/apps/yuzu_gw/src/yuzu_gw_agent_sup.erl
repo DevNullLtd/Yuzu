@@ -17,7 +17,7 @@
 %%% yuzu_gw_agent's `recovering' state.
 %%%
 %%% What survives the crash is the owner's row in the owner table
-%%% (yuzu_gw_owner_sessions, see below), which start_agent/1 writes before the
+%%% (yuzu_gw_owner_sessions, see below), which start_agent/1,2 writes before the
 %%% child is started. The child's start argument is only the row's key (and the
 %%% caller's alias), so the supervisor, which keeps the start argument of a
 %%% transient child for its restarts, holds no RegisterRequest and prints none
@@ -49,13 +49,39 @@
 %%% Raise agent_restart_intensity for a gateway that holds far more than
 %%% 5,000 agents (about 40% of the agents per gateway keeps the same margins).
 %%%
-%%% The child's start function (yuzu_gw_agent:start_link_async/1) returns as
-%%% soon as the process exists; the agent registers as its first event. So
-%%% start_child never waits for the registry, and one slow registration does
-%%% not hold every other Subscribe (and this supervisor's handling of child
-%%% exits) behind it. start_agent/1 waits for the outcome in the caller. The
-%%% start function never fails for a restart (yuzu_gw_agent:init/1 only reads
-%%% the row), so a restart never counts twice against the intensity.
+%%% The child's start function (yuzu_gw_agent:start_owner/1) returns as soon as
+%%% the process exists, without waiting for its init/1; the agent registers as
+%%% its first event. So start_child never waits for the child or the registry,
+%%% and one slow registration does not hold every other Subscribe (and this
+%%% supervisor's handling of child exits) behind it. start_agent/1,2 waits for
+%%% the outcome in the caller. A start cannot fail, so a restart never counts
+%%% twice against the intensity.
+%%%
+%%% == What a start costs when this supervisor is behind ==
+%%%
+%%% The start function used to be gen_statem:start_link/3, whose
+%%% proc_lib:sync_start/2 waits for the child's acknowledgement in a receive
+%%% that reads past every message already queued here (and, for a child that
+%%% is gone by then, a second time in demonitor(Ref, [flush])). With L
+%%% messages queued one start used about L reductions, so a backlogged
+%%% supervisor started owners more slowly the further behind it was.
+%%% start_owner/1 has no such receive, and init/1 keeps this process's message
+%%% queue off its heap, so a collection does not copy a long queue either: a
+%%% start then costs the same whatever the backlog
+%%% (yuzu_gw_owner_admission_tests checks the reductions).
+%%% Keep both: a start function that waits for its child brings the first
+%%% cost back, an on-heap queue the second.
+%%%
+%%% == The bound on starts in flight (yuzu_gw_owner_admission) ==
+%%%
+%%% Every start in flight is recorded (by start_agent/1, or by the Subscribe
+%%% handler before it calls start_agent/2), with the handler that waits
+%%% for it. The Register handler refuses new registrations while
+%%% `owner_start_backlog_max' or more starts are in flight; a start stays
+%%% counted for as long as its handler waits. A start whose Subscribe stream
+%%% is gone by the time the owner runs (its request waited here longer than
+%%% the agent did) ends in the owner before it registers anything
+%%% (yuzu_gw_agent's registering state).
 %%%
 %%% == The owner table ==
 %%%
@@ -66,7 +92,7 @@
 %%% own), StreamHomeId the id the first owner minted, Announced the last
 %%% stream-status notice sent for the session (none | connected | disconnected
 %%% | ending), Restarts the restart times inside the budget window. The row is
-%%% written by start_agent/1 and by the owner, and deleted by the owner when it
+%%% written by start_agent/1,2 and by the owner, and deleted by the owner when it
 %%% ends for good. Beside each row, {{session, SessionId}, Key} finds it by
 %%% session (held_session/1).
 %%%
@@ -83,6 +109,19 @@
 %%% session but is missing from the registry (the registry restarted) is not:
 %%% those heartbeats fail closed, as before.
 %%%
+%%% Heartbeats while an owner is being STARTED. Subscribe takes the session's
+%%% pending row before it asks for the owner, and the registry indexes the
+%%% session only when the owner's registry call is handled. In between no
+%%% table held the session: a heartbeat in that gap was refused NOT_FOUND
+%%% whatever the load (the gap is microseconds on an idle gateway and as long
+%%% as this supervisor's and the registry's backlog on a busy one), and the
+%%% agent dropped its connection and registered again. held_session/1 now
+%%% admits it too: a row never announced whose start is in flight and whose
+%%% Subscribe handler is alive (yuzu_gw_owner_admission:in_flight_session/2) is
+%%% held on the connection of its Subscribe stream, the connection the
+%%% registry will bind it to. While it is in flight the start also counts
+%%% against the per-connection session cap (yuzu_gw_registry).
+%%%
 %%% The table is owned by yuzu_gw_sup (created in its init/1), so it outlives a
 %%% restart of this supervisor; a supervisor started without yuzu_gw_sup
 %%% (tests) creates and owns it itself.
@@ -91,12 +130,19 @@
 -module(yuzu_gw_agent_sup).
 -behaviour(supervisor).
 
--export([start_link/0, start_agent/1, count/0]).
+-export([start_link/0, start_agent/1, start_agent/2, count/0]).
 -export([init/1]).
 %% The owner table (yuzu_gw_agent, yuzu_gw_sup).
--export([ensure_owner_table/0, owner_row/1, owner_set/2, owner_delete/1]).
+-export([ensure_owner_table/0, owner_row/1, owner_claim/2, owner_set/2, owner_delete/1]).
 %% Heartbeat admission while an owner is being restarted (yuzu_gw_heartbeat_admission).
 -export([held_session/1]).
+%% The row of a start nothing finished (yuzu_gw_owner_admission's sweep).
+-export([drop_unstarted/1, drop_unstarted/2]).
+
+-ifdef(TEST).
+%% The row insert, tested without a supervisor.
+-export([owner_insert/2]).
+-endif.
 
 -define(SERVER, ?MODULE).
 -define(OWNERS, yuzu_gw_owner_sessions).
@@ -139,10 +185,44 @@ start_link() ->
 -spec start_agent(map()) -> {ok, pid()} | {error, term()}.
 start_agent(Args) ->
     Key = make_ref(),
+    try
+        ok = yuzu_gw_owner_admission:start_begin(Key, maps:get(session_id, Args, undefined),
+                                                 maps:get(conn_key, Args, undefined),
+                                                 maps:get(agent_id, Args, undefined)),
+        start_agent(Key, Args)
+    after
+        %% Decided, or never to be: the owner removes the record as soon as it
+        %% is registered, this covers every other way out that this process
+        %% lives to see (see below for the rest).
+        yuzu_gw_owner_admission:start_done(Key)
+    end.
+
+%% @doc The same, for a caller that has written the start record under Key
+%% itself (yuzu_gw_owner_admission:start_begin/4, from this process) and
+%% removes it on every way out (start_done/1), as start_agent/1 does. The
+%% Subscribe handler writes the record as soon as it has taken the agent's
+%% pending row (yuzu_gw_agent_service:start_owner/2).
+-spec start_agent(reference(), map()) -> {ok, pid()} | {error, term()}.
+start_agent(Key, Args) ->
+    %% The order matters. The caller is a gRPC handler,
+    %% which the transport stops with an exit signal when its stream ends (a
+    %% closed connection, a reset): it then ends wherever it is, and the
+    %% `after' of its start does not run. Whatever it wrote before the
+    %% request reached this supervisor has no owner to remove it.
+    %%
+    %% 1. The start record is there before this is called. Everything written
+    %%    from here on is found
+    %%    through it: a record nothing finished is swept when it is old and
+    %%    this process is dead, and takes the row of an owner that never ran
+    %%    with it (yuzu_gw_owner_admission, drop_unstarted/2).
+    %% 2. Then the row and its session entry.
+    %% 3. Then the request.
+    Slim = slim_args(maps:remove(registered_ack, Args)),
+    SessionId = maps:get(session_id, Args, undefined),
     %% No table means no supervisor (it creates the table if yuzu_gw_sup did
     %% not): the start_child below then fails as for any absent supervisor.
-    _ = owner_insert(Key, maps:remove(registered_ack, Args)),
-    _ = index_session(maps:get(session_id, Args, undefined), Key),
+    _ = insert_row(Key, Slim),
+    _ = index_session(SessionId, Key),
     Alias = alias([reply]),
     case yuzu_gw_safe_call:guard(?SERVER,
                                  fun() ->
@@ -151,12 +231,64 @@ start_agent(Args) ->
                                  end,
                                  agent_sup_unavailable) of
         {ok, Pid} when is_pid(Pid) ->
-            yuzu_gw_agent:await_registration(Pid, Alias);
+            case yuzu_gw_agent:await_registration(Pid, Alias) of
+                {error, _} = Error ->
+                    %% start_child returns before the child's init/1 has run,
+                    %% so a child that ended before it (this supervisor went
+                    %% down in between) leaves the row as this call wrote it,
+                    %% with no owner to remove it.
+                    drop_unstarted(Key),
+                    Error;
+                Registered ->
+                    Registered
+            end;
         Other ->
             unalias(Alias),
             owner_delete(Key),
             Other
     end.
+
+%% @doc Remove the row under Key when no owner ever ran for it (it has no stream
+%% home: init/1 claims the row with one first, owner_claim/2). A row with a
+%% home is its owner's, or its restarted successor's, to remove. Also called
+%% for a start record that is swept (yuzu_gw_owner_admission): an owner started
+%% for such a row after all finds no row and ends (yuzu_gw_agent:init/1).
+-spec drop_unstarted(reference()) -> ok.
+drop_unstarted(Key) ->
+    drop_unstarted(Key, undefined).
+
+%% @doc The same, for a caller that knows the session the start was for
+%% (SessionId, from the start record): the session entry of a row that is
+%% already gone is removed too, so a removal that was cut short after the row
+%% is finished by the next call. Does NOT touch the start record: the sweep
+%% removes that last.
+%%
+%% The row is removed by ONE conditional delete (it matches only a row without
+%% a home), and the owner claims it by one update of an existing row: whichever
+%% comes first, the other finds nothing to do. A read of the home followed by
+%% a separate delete could remove a row its owner had claimed in between.
+-spec drop_unstarted(reference(), term()) -> ok.
+drop_unstarted(Key, SessionId) ->
+    try ets:lookup(?OWNERS, Key) of
+        [{Key, Args, undefined, _, _, _, _}] ->
+            case ets:select_delete(?OWNERS, [{{Key, '_', undefined, '_', '_', '_', '_'},
+                                              [], [true]}]) of
+                1 -> unindex_session(session_of(Args), Key);
+                0 -> ok
+            end;
+        [_Claimed] ->
+            ok;
+        [] ->
+            unindex_session(SessionId, Key)
+    catch
+        error:badarg -> ok
+    end.
+
+unindex_session(SessionId, Key) when is_binary(SessionId), SessionId =/= <<>> ->
+    _ = ets:delete_object(?OWNERS, {{session, SessionId}, Key}),
+    ok;
+unindex_session(_SessionId, _Key) ->
+    ok.
 
 %% @doc Return the number of active agent processes.
 -spec count() -> non_neg_integer().
@@ -166,6 +298,7 @@ count() ->
 %% @doc Create the owner table if it does not exist; the caller owns it then.
 -spec ensure_owner_table() -> ok.
 ensure_owner_table() ->
+    ok = yuzu_gw_owner_admission:ensure_tables(),
     case ets:whereis(?OWNERS) of
         undefined ->
             ?OWNERS = ets:new(?OWNERS, [named_table, public, set, {read_concurrency, true},
@@ -186,6 +319,17 @@ owner_row(Key) ->
             none
     catch
         error:badarg -> none
+    end.
+
+%% @doc Claim the row under Key for the calling owner process: set its stream
+%% home and its pid, in one update. `false' when the row is not there (it was
+%% never written, or drop_unstarted/2 removed it first): the caller then owns
+%% nothing and must not register.
+-spec owner_claim(reference(), binary()) -> boolean().
+owner_claim(Key, Home) ->
+    try ets:update_element(?OWNERS, Key, [{position(home), Home}, {position(pid), self()}])
+    catch
+        error:badarg -> false
     end.
 
 %% @doc Update fields of the row under Key (a missing row or table is ignored).
@@ -209,19 +353,29 @@ owner_delete(Key) ->
     try ets:lookup(?OWNERS, Key) of
         [{Key, Args, _, _, _, _, _}] ->
             _ = ets:delete_object(?OWNERS, {{session, session_of(Args)}, Key}),
-            true = ets:delete(?OWNERS, Key),
-            ok;
+            true = ets:delete(?OWNERS, Key);
         [] ->
-            ok
+            %% The row went without its session entry when a sweep was cut
+            %% short after the row (drop_unstarted/2). The start record, which
+            %% the sweep leaves for last, still names the session: finish the
+            %% job here, before the record goes below and nothing names the
+            %% entry any more.
+            unindex_session(yuzu_gw_owner_admission:start_session(Key), Key)
     catch
         error:badarg -> ok
-    end.
+    end,
+    %% A row that goes is no start in flight (a start that ended unregistered).
+    %% Last: a caller stopped part-way leaves the start record, through which
+    %% the sweep finds what is left (yuzu_gw_owner_admission).
+    yuzu_gw_owner_admission:start_done(Key).
 
 %% @doc The connection key of SessionId while its owner is being restarted:
 %% the row names an owner that is dead (killed, its successor not yet running)
 %% or says `disconnected' (a successor sent the DISCONNECTED and is recovering
 %% the session), and the registry does not route the agent to a live process
-%% under another session. Else `error': no row or table, never announced, being
+%% under another session. Also the connection key of a session whose owner is
+%% still being started (never announced, its start in flight and its Subscribe
+%% handler alive; see the module doc). Else `error': no row or table, never announced, being
 %% ended on purpose (`ending'), superseded by a newer registration of the agent,
 %% or a live owner that holds the session as `connected' but is missing from the
 %% registry (the registry restarted and lost its rows: those heartbeats still
@@ -231,18 +385,7 @@ owner_delete(Key) ->
 held_session(SessionId) when is_binary(SessionId), SessionId =/= <<>> ->
     try ets:lookup(?OWNERS, {session, SessionId}) of
         [{_, Key}] ->
-            case owner_row(Key) of
-                {ok, #{announced := A, pid := Owner, args := #{agent_id := AgentId} = Args}}
-                  when A =:= disconnected; A =:= connected ->
-                    Restarting = A =:= disconnected orelse not owner_alive(Owner),
-                    case {Restarting, yuzu_gw_registry:lookup_local_session(AgentId)} of
-                        {false, _}                                     -> error;
-                        {true, {ok, {_Pid, Other}}} when Other =/= SessionId -> error;
-                        {true, _} -> {ok, maps:get(conn_key, Args, undefined)}
-                    end;
-                _ ->
-                    error
-            end;
+            held_row(Key, SessionId);
         [] ->
             error
     catch
@@ -251,11 +394,47 @@ held_session(SessionId) when is_binary(SessionId), SessionId =/= <<>> ->
 held_session(_SessionId) ->
     error.
 
+%% A start in flight is decided first and from its own small record: the owner
+%% row holds the whole RegisterRequest, which a heartbeat must not copy.
+held_row(Key, SessionId) ->
+    case yuzu_gw_owner_admission:in_flight_session(Key, SessionId) of
+        {ok, ConnKey} ->
+            case announced(Key) of
+                none -> {ok, ConnKey};
+                _    -> restarting_row(Key, SessionId)
+            end;
+        error ->
+            restarting_row(Key, SessionId)
+    end.
+
+%% The last notice of the row under Key, without copying the rest of the row.
+announced(Key) ->
+    try ets:lookup_element(?OWNERS, Key, 4, gone)
+    catch error:badarg -> gone
+    end.
+
+restarting_row(Key, SessionId) ->
+    case owner_row(Key) of
+        {ok, #{announced := A, pid := Owner, args := #{agent_id := AgentId} = Args}}
+          when A =:= disconnected; A =:= connected ->
+            Restarting = A =:= disconnected orelse not owner_alive(Owner),
+            case {Restarting, yuzu_gw_registry:lookup_local_session(AgentId)} of
+                {false, _}                                     -> error;
+                {true, {ok, {_Pid, Other}}} when Other =/= SessionId -> error;
+                {true, _} -> {ok, maps:get(conn_key, Args, undefined)}
+            end;
+        _ ->
+            error
+    end.
+
 %%--------------------------------------------------------------------
 %% supervisor callback
 %%--------------------------------------------------------------------
 
 init([]) ->
+    %% Off the heap: a garbage collection of this process then does not copy
+    %% the queued messages, however many there are (see the module doc).
+    process_flag(message_queue_data, off_heap),
     ok = ensure_owner_table(),
     SupFlags = #{
         strategy  => simple_one_for_one,
@@ -266,7 +445,9 @@ init([]) ->
 
     ChildSpec = #{
         id       => agent,
-        start    => {yuzu_gw_agent, start_link_async, []},
+        %% start_owner/1 returns the pid without waiting for the child's
+        %% init/1; see its doc and this module's.
+        start    => {yuzu_gw_agent, start_owner, []},
         restart  => transient,
         shutdown => 5000,
         type     => worker
@@ -278,9 +459,14 @@ init([]) ->
 %% Internal
 %%--------------------------------------------------------------------
 
+-ifdef(TEST).
 owner_insert(Key, Args) ->
-    try ets:insert_new(?OWNERS, {Key, slim_args(Args), undefined, none, [], undefined,
-                                 undefined}) of
+    insert_row(Key, slim_args(Args)).
+-endif.
+
+%% The row of already slimmed start arguments (slim_args/1).
+insert_row(Key, Slim) ->
+    try ets:insert_new(?OWNERS, {Key, Slim, undefined, none, [], undefined, undefined}) of
         true -> ok
     catch
         error:badarg -> {error, agent_sup_unavailable}
@@ -319,7 +505,7 @@ restore_args(Args) ->
 
 %% A row with a stream home belongs to an owner that ran; at this point none of
 %% them runs (a supervisor ends all its children before it exits), so each gets
-%% a restarted owner. A row without one was written by a start_agent/1 whose
+%% a restarted owner. A row without one was written by a start_agent/1,2 whose
 %% child never started; that caller removes it.
 resume_orphans(Sup) ->
     Orphans = try ets:select(?OWNERS, [{{'$1', '_', '$2', '_', '_', '_', '_'},

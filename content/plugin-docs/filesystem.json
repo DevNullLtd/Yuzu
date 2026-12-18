@@ -3683,6 +3683,7 @@
       "server/core/src/capability_decls/plugin_action_catalogue_a.hpp"
     ],
     "changelog": [
+      "changelog.d/2026-12-13-filesystem-reserved-path-hardlink.security.md",
       "changelog.d/8731-filesystem-reserved-set-once-per-walk.changed.md"
     ],
     "definitions": [

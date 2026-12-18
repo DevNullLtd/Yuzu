@@ -359,6 +359,11 @@ public:
     /// registry (default, e.g. unit tests) disables emission; every emit site is
     /// null-guarded.
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
+    /// Called by an ingest write (store / finalize_terminal_status) before it retries a timed-out
+    /// connection acquire. The response ingest gate wires its `yield_for_retry` here, so the
+    /// caller's permit is given back across the retry; returning false abandons the retry (the
+    /// write is counted ingest_dropped_total{reason=ingest_gate_timeout}). Set once at boot.
+    void set_ingest_retry_yield(std::function<bool()> yield) { ingest_retry_yield_ = std::move(yield); }
 
     /// Fail-soft ingest: a response row + its derived facet rows (from the
     /// plugin output schema). A lease/transaction/insert failure is logged +
@@ -629,6 +634,7 @@ private:
     bool open_{false};
     int retention_days_;
     yuzu::MetricsRegistry* metrics_{nullptr};
+    std::function<bool()> ingest_retry_yield_; // see set_ingest_retry_yield
     std::atomic<uint64_t> responses_reaped_{0};
     std::atomic<uint64_t> facets_predrained_{0};
     std::function<int64_t()> now_fn_; // test seam only; see ctor doc

@@ -81,6 +81,8 @@ agent_service_wire_test_() ->
           fun() -> register_invalid_session(State) end},
          {"Register: an accepted answer with an empty session id stores no pending row",
           fun() -> register_empty_session(State) end},
+         {"Register: a re-sent certificate with no session id is relayed and stores no pending row",
+          fun() -> register_certificate_resent(State) end},
          {"Subscribe with an empty x-yuzu-session-id is INVALID_ARGUMENT (3), no lookup",
           fun() -> subscribe_empty_session(State) end},
          {"ExecuteCommand is server-streaming and ends with UNIMPLEMENTED (12)",
@@ -165,7 +167,11 @@ mock_boundaries() ->
                    (#{info := #{agent_id := <<"registry-refuses-key">>}}, _Opts) ->
                        {ok, #{session_id => <<"sess-refused-key">>, accepted => true}};
                    (#{info := #{agent_id := <<"empty-session">>}}, _Opts) ->
-                       {ok, #{session_id => <<>>, accepted => true}};
+                       {ok, #{session_id => <<>>, accepted => true, issued_certificate => <<>>}};
+                   (#{info := #{agent_id := <<"lost-answer">>}}, _Opts) ->
+                       {ok, #{session_id => <<>>, accepted => true,
+                              issued_certificate => <<"RECORDED-LEAF">>,
+                              issued_ca_chain => <<"CHAIN">>}};
                    (#{info := #{agent_id := Id}}, _Opts) ->
                        {ok, #{session_id => <<"sess-", Id/binary>>, accepted => true}}
                 end),
@@ -365,6 +371,15 @@ register_server_rejected(#{plain := Chan}) ->
 register_empty_session(#{plain := Chan}) ->
     reset(),
     ?assertMatch({error, {<<"13">>, _}, _}, register(Chan, <<"empty-session">>, <<>>)),
+    ?assertEqual(0, meck:num_calls(yuzu_gw_registry, store_pending, '_')),
+    ?assertEqual(1, meck:num_calls(yuzu_gw_registry, release_session, '_')).
+
+register_certificate_resent(#{plain := Chan}) ->
+    reset(),
+    ?assertMatch({ok, #{accepted := true, session_id := <<>>,
+                        issued_certificate := <<"RECORDED-LEAF">>,
+                        issued_ca_chain := <<"CHAIN">>}, _},
+                 register(Chan, <<"lost-answer">>, <<>>)),
     ?assertEqual(0, meck:num_calls(yuzu_gw_registry, store_pending, '_')),
     ?assertEqual(1, meck:num_calls(yuzu_gw_registry, release_session, '_')).
 

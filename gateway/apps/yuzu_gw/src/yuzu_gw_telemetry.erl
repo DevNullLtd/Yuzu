@@ -97,6 +97,10 @@
 
     %% Registers refused at the edge, before any upstream call (#4632)
     [yuzu, gw, register, refused],
+    %% Owner starts abandoned before registering: their Subscribe stream was
+    %% gone, or the gateway had stopped waiting for them to register
+    [yuzu, gw, agent, stale_start],
+    [yuzu, gw, owner_starts, in_flight],
 
     %% Mgmt-plane peer authorization (#1422)
     [yuzu, gw, mgmt_auth, rejected],
@@ -331,9 +335,17 @@ handle_event([yuzu, gw, register, refused], #{count := N}, Meta, _Config) ->
     Reason = case maps:get(reason, Meta, unknown) of
         <<"agent_id_length">> -> <<"agent_id_length">>;
         agent_id_length       -> <<"agent_id_length">>;
+        owner_start_backlog   -> <<"owner_start_backlog">>;
         _                     -> <<"unknown">>
     end,
     prometheus_counter:inc(yuzu_gw_register_refused_total, [Reason], N);
+
+%% An owner start abandoned before registering: its Subscribe stream was gone,
+%% or the gateway had stopped waiting for it to register.
+handle_event([yuzu, gw, agent, stale_start], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_agent_stale_starts_total, N);
+handle_event([yuzu, gw, owner_starts, in_flight], #{count := N}, _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_owner_starts_inflight, [], N);
 
 %% #4632: size of the notify pending store and the number of NotifyStreamStatus
 %% workers the upstream gen_server tracks, reported together because every
@@ -738,7 +750,7 @@ handle_event(_Event, _Measurements, _Meta, _Config) ->
 %% UPSTREAM workstream (#5695): the closed label sets, and the fold of anything
 %% else (atom or binary) to <<"unknown">>.
 permit_classes()      -> [register, replay, inventory].
-permit_refusals()     -> [queue_full, deadline, stopping].
+permit_refusals()     -> [queue_full, wait_too_long, deadline, stopping].
 replay_outcomes()     -> [adopted, superseded, rejected, failed, skipped, aborted].
 notify_events()       -> [connected, disconnected].
 notify_lost_reasons() -> [at_capacity, evicted, rejected, crashed, shutdown, unacknowledged].
@@ -876,11 +888,28 @@ metric_specs() ->
             {name, yuzu_gw_register_refused_total},
             {labels, [reason]},
             {help, "Registers the gateway edge refused itself before any upstream "
-                   "call (the agent id is empty, missing, not a binary or longer "
-                   "than 256 bytes), answered INVALID_ARGUMENT. The label reason has "
-                   "the closed set agent_id_length, plus unknown for any other value, "
-                   "which the gateway does not emit today. These refusals never "
-                   "reach the circuit breaker or yuzu_gw_upstream_rpc_errors_total."}]},
+                   "call. reason agent_id_length: the agent id is empty, missing, not "
+                   "a binary or longer than 256 bytes, answered INVALID_ARGUMENT. "
+                   "reason owner_start_backlog: the owner starts in flight are at or "
+                   "above owner_start_backlog_max (the gateway is shedding load), answered "
+                   "UNAVAILABLE. Any other value folds to unknown, which the gateway "
+                   "does not emit today. These refusals never reach the circuit "
+                   "breaker or yuzu_gw_upstream_rpc_errors_total."}]},
+        {gauge, [
+            {name, yuzu_gw_owner_starts_inflight},
+            {labels, []},
+            {help, "Agent session starts in flight: asked for by a Subscribe and not "
+                   "yet registered, refused or ended. The number the gateway compares "
+                   "with owner_start_backlog_max before it accepts a Register. Sampled "
+                   "every telemetry_gauge_interval_ms"}]},
+        {counter, [
+            {name, yuzu_gw_agent_stale_starts_total},
+            {labels, []},
+            {help, "Agent session starts abandoned before registering: the Subscribe "
+                   "stream that asked for the session was already gone (the start "
+                   "request waited longer than the agent did), or the gateway had "
+                   "stopped waiting for the session to register. Nothing was registered "
+                   "or announced for them."}]},
         {counter, [
             {name, yuzu_gw_upstream_tls_handshake_failures_total},
             {labels, [rpc_name, kind]},
@@ -1380,7 +1409,8 @@ metric_specs() ->
             {name, yuzu_gw_upstream_permit_refused_total},
             {labels, [class, reason]},
             {help, "Upstream call permits refused, by class and reason: queue_full (the "
-                   "wait queue was full), deadline (the caller's deadline passed first), "
+                   "wait queue was full), wait_too_long (the queue was too long to serve "
+                   "this Register in time), deadline (the caller's deadline passed first), "
                    "stopping (planned stop). The agent is told UNAVAILABLE and retries"}]},
         {histogram, [
             {name, yuzu_gw_upstream_permit_wait_seconds},
@@ -1392,7 +1422,7 @@ metric_specs() ->
             {name, yuzu_gw_registration_replay_outcomes_total},
             {labels, [outcome]},
             {help, "Registration replay entries by outcome: adopted, superseded, "
-                   "rejected (accepted=false), failed, skipped (gone, re-registered, "
+                   "rejected (accepted=false or no session opened), failed, skipped (gone, re-registered, "
                    "no stored request, or replayed within the guard window), aborted "
                    "(dropped when the breaker opened or the registry went away)"}]},
         {gauge, [
@@ -1636,7 +1666,9 @@ seed_metrics() ->
                                    C <- [<<"encode">>, <<"exception">>]]
                         ++ [{<<"batch_heartbeat">>, <<"exception">>}]],
     [prometheus_counter:inc(yuzu_gw_register_refused_total, [R], 0)
-     || R <- [<<"agent_id_length">>, <<"unknown">>]],
+     || R <- [<<"agent_id_length">>, <<"owner_start_backlog">>, <<"unknown">>]],
+    prometheus_counter:inc(yuzu_gw_agent_stale_starts_total, 0),
+    prometheus_gauge:set(yuzu_gw_owner_starts_inflight, [], 0),
     %% A series that first appears already at 1 is invisible to increase(), so
     %% without these the FIRST open of a gateway process never raised
     %% YuzuGatewayUpstreamCircuitOpened -- and a crash-looping gateway opens

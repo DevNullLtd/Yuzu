@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -36,6 +37,9 @@
 #include "ota_total_admission.hpp"
 #include "principal_quota.hpp"
 #include "rate_limiter.hpp"
+#include "gateway_delivery_failure.hpp"
+#include "response_frame_budget.hpp"
+#include "response_ingest_gate.hpp"
 #include "response_provenance.hpp"
 #include "rundown_gate.hpp"
 #include "unverified_frame_registry.hpp"
@@ -201,6 +205,40 @@ public:
     /// false; only safe with per-agent client certs (see Config doc).
     void set_nat_trust_mtls_identity(bool enabled) { nat_trust_mtls_identity_ = enabled; }
     void set_response_store(ResponseStore* store) { response_store_ = store; }
+    /// Admission bound on response-frame ingest (response_ingest_gate.hpp): at most this many
+    /// frames, direct and gateway, run their store/tracker writes at once; the others wait on
+    /// their reading thread (backpressure), never dropped. 0 = unbounded. Set at boot.
+    void set_response_ingest_capacity(std::size_t capacity) { ingest_gate_.set_capacity(capacity); }
+    void set_response_ingest_wait_budget(std::chrono::milliseconds budget) {
+        ingest_gate_.set_wait_budget(budget);
+    }
+    void set_response_ingest_wait_observer(ResponseIngestGate::WaitObserver obs) {
+        ingest_gate_.set_wait_observer(std::move(obs));
+    }
+    [[nodiscard]] ResponseIngestGate& response_ingest_gate() noexcept { return ingest_gate_; }
+    /// The per-agent response frame budget (response_frame_budget.hpp), checked before the ingest
+    /// gate on both paths. `output_frames` is the response store's `--response-max-rows-per-agent`,
+    /// so no frame the store would keep is dropped. Set at boot, before the listener starts.
+    void set_response_frame_cap(std::uint32_t output_frames) {
+        frame_cap_.output_frames = output_frames == 0 ? 1 : output_frames;
+    }
+    [[nodiscard]] const FrameCapLimits& response_frame_cap() const noexcept { return frame_cap_; }
+    /// A frame the frame budget dropped (both paths; the gateway executor calls it through
+    /// `GatewayForwardIo::capped`). No response database work and no ingest-gate wait: a dropped
+    /// output frame is counted on `yuzu_server_response_ingest_dropped_total{reason=
+    /// "per_agent_cap"}` and its pair recorded once as not fully stored (the unverified-frame
+    /// record); a dropped control frame on `yuzu_server_response_control_frames_capped_total{kind}`.
+    /// Owed registry audit rows are written past the gate within the pair's allowance
+    /// (`audit_registry_frame_past_gate`, never waiting for a slot). False when owed rows were not
+    /// written (the Subscribe site turns it into the audit-failed trailer).
+    [[nodiscard]] bool note_capped_frame(const std::string& agent_id,
+                                         const pb::CommandResponse& resp, FrameCapVerdict verdict,
+                                         PairFrameBudget& budget);
+    /// Whether the in-memory record reports (command, agent) as possibly not fully stored.
+    [[nodiscard]] bool response_recorded_unverified(const std::string& command_id,
+                                                    const std::string& agent_id) {
+        return unverified_frame_seen(command_id, agent_id);
+    }
     /// #4990: the Forensics plugin set. The live `/events` `output` stream is shared by every
     /// dashboard session, so rows of a Forensics-tier plugin are never published to it. Borrowed;
     /// set before the listener starts. Unset (nullptr) FAILS CLOSED: no output row is published,
@@ -256,6 +294,14 @@ public:
     /// plugin_result_audit.hpp.
     void set_registry_audit_budget(std::unique_ptr<DenialAuditBudget> budget) {
         registry_audit_budget_ = std::move(budget);
+    }
+    /// Test seam: the number of frames that may write registry audit rows outside an ingest
+    /// permit at once (0 = none: every such frame's rows are counted as not recorded), and how
+    /// long one waits for a slot. Call before the service is shared.
+    void set_registry_audit_bypass_slots(std::size_t cap, std::chrono::milliseconds wait) {
+        std::lock_guard lock(registry_audit_bypass_mu_);
+        registry_audit_bypass_cap_ = cap;
+        registry_audit_bypass_wait_ = wait;
     }
     void set_health_store(AgentHealthStore* store) { health_store_ = store; }
     void set_mgmt_group_store(ManagementGroupStore* store) { mgmt_group_store_ = store; }
@@ -465,8 +511,50 @@ public:
         command_record_lookup_override_ = std::move(fn);
     }
 
-    // Process a CommandResponse forwarded from the gateway.
-    void process_gateway_response(const std::string& agent_id, const pb::CommandResponse& resp);
+    // Process a CommandResponse forwarded from the gateway. `protective_terminal`: the caller (the
+    // gateway forwarder) decided from the batch's own command that this is the terminal answer of
+    // a protective command, so it is admitted on the ingest gate's protective route
+    // (response_ingest_gate.hpp, governance F2). Never derived from the frame.
+    void process_gateway_response(const std::string& agent_id, const pb::CommandResponse& resp,
+                                  bool protective_terminal = false);
+
+    /// The gateway forwarder's synthetic terminal outcomes of one batch end, in order (governance
+    /// F3; `GatewayForwardIo::apply_synthetic`). An ingest permit, taken with
+    /// `ResponseIngestGate::enter_until_admitted` on the protective route when `protective`,
+    /// else the gateway path, covers up to `kSyntheticOutcomesPerPermit` outcomes; it is then
+    /// given back and taken again (Gate 3 F5), so a 1000-agent batch end cannot keep one of the
+    /// protective route's few permits for its whole set, and none is dropped by the per-frame
+    /// deadline (also re-taken if a store retry lost it). Once `abandon` is set (shutdown) the
+    /// permit held is kept for the rest and a new wait is bounded by one wait budget; outcomes
+    /// left unadmitted then take the counted drop path. Each outcome is applied under its own
+    /// guard. On the protective route these server-made outcomes hold at most
+    /// `kProtectiveSyntheticPermits` and never borrow shared permits (Gate 5 D2). `mode` is
+    /// `SyntheticApply` below; the bounded mode takes one permit for the whole set instead.
+    static constexpr std::size_t kSyntheticOutcomesPerPermit = 32;
+    /// Gate 4 UP-4: once `abandon` is first seen, all calls together apply outcomes for at most
+    /// this long; the rest are counted (`reason="stop_budget"`) and not recorded.
+    static constexpr std::chrono::seconds kStopApplyBudget{20};
+    /// Tests: as if the shutdown apply budget had already run out.
+    void spend_stop_budget_for_test() noexcept { stop_apply_deadline_.store(1); }
+    /// Tests: replaces the per-outcome apply of `process_gateway_synthetic_outcomes` (the
+    /// `process_gateway_response` call), so a test can drive the permit loop (for example a
+    /// store's retry yield losing the slot) without database work. Never set in production.
+    void set_synthetic_apply_for_test(std::function<void(const GatewaySyntheticOutcome&)> fn) {
+        synthetic_apply_for_test_ = std::move(fn);
+    }
+    /// How `process_gateway_synthetic_outcomes` waits for its ingest permit. `kUntilAdmitted`
+    /// (the forwarding executor's batch ends): waits until admitted, never dropped before
+    /// shutdown. `kBounded` (Gate 5 M2: `forward_gateway_pending`, which runs on the dispatching
+    /// request thread): ONE permit for the whole set, waited for at most one ingest wait budget
+    /// (10 s); if it is not admitted, every outcome is dropped on the counted path
+    /// (`reason="ingest_gate_timeout"`, reported as not fully stored) and logged. A slot lost in
+    /// a store's retry yield is never re-entered with a fresh budget (re-review G8-S1): the
+    /// outcomes not yet applied take the same counted drop, so the caller waits at most the one
+    /// budget (plus the database work of the outcomes applied inside it).
+    enum class SyntheticApply { kUntilAdmitted, kBounded };
+    void process_gateway_synthetic_outcomes(const std::vector<GatewaySyntheticOutcome>& outcomes,
+                                            bool protective, const std::atomic<bool>& abandon,
+                                            SyntheticApply mode = SyntheticApply::kUntilAdmitted);
 
     // -- Server-rendered SSE row helpers ----------------------------------------
     // Parsing utilities (columns_for_plugin, split_fields, etc.) are in
@@ -697,6 +785,16 @@ private:
     grpc::Status require_positive_ota_identity(grpc::ServerContext* context, std::string_view rpc,
                                                const std::string& claimed_agent_id);
     ResponseStore* response_store_{nullptr};
+    ResponseIngestGate ingest_gate_; // see set_response_ingest_capacity
+    // A frame whose permit wait ran out: counted drop + in-memory unverified record, no DB work.
+    void note_ingest_gate_timeout(const std::string& command_id, const std::string& agent_id);
+    /// Gate 4 UP-4: the shared shutdown apply budget (see kStopApplyBudget).
+    [[nodiscard]] bool stop_budget_spent() noexcept;
+    void note_stop_budget_drop(const std::string& command_id, const std::string& agent_id);
+    /// steady_clock ticks; 0 until shutdown is first seen by process_gateway_synthetic_outcomes.
+    std::atomic<std::chrono::steady_clock::rep> stop_apply_deadline_{0};
+    std::function<void(const GatewaySyntheticOutcome&)> synthetic_apply_for_test_;
+    FrameCapLimits frame_cap_{}; // see set_response_frame_cap
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
     TagStore* tag_store_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;
@@ -708,6 +806,57 @@ private:
     RundownGate registry_audit_gate_;
     /// Per-agent row budget for the `registry.write` hook; built in the constructor.
     std::unique_ptr<DenialAuditBudget> registry_audit_budget_;
+    /// Registry audit OUTSIDE an ingest permit (a frame the gate did not admit, or one whose store
+    /// lost its slot): the rows are still written, but at most `registry_audit_bypass_cap_` such
+    /// frames do database work at once, and a frame waits at most `registry_audit_bypass_wait_`
+    /// for one of those slots. A frame that gets none has its owed rows counted
+    /// (`yuzu_server_registry_audit_dropped_total{reason="ingest_gate_timeout"}`) and its audit
+    /// reported failed. The cap is what keeps audit-bearing frames from reopening the pool
+    /// starvation the ingest gate closes; the per-agent row budget still applies inside it.
+    static constexpr std::size_t kRegistryAuditBypassSlots = 2;
+    static constexpr std::chrono::milliseconds kRegistryAuditBypassWait{1000};
+    class RegistryAuditBypassSlot {
+    public:
+        RegistryAuditBypassSlot() = default;
+        RegistryAuditBypassSlot(RegistryAuditBypassSlot&& o) noexcept
+            : owner_(std::exchange(o.owner_, nullptr)), admitted_(o.admitted_) {}
+        RegistryAuditBypassSlot& operator=(RegistryAuditBypassSlot&&) = delete;
+        RegistryAuditBypassSlot(const RegistryAuditBypassSlot&) = delete;
+        RegistryAuditBypassSlot& operator=(const RegistryAuditBypassSlot&) = delete;
+        ~RegistryAuditBypassSlot();
+        [[nodiscard]] bool admitted() const noexcept { return admitted_; }
+
+    private:
+        friend class AgentServiceImpl;
+        RegistryAuditBypassSlot(AgentServiceImpl* owner, bool admitted) noexcept
+            : owner_(owner), admitted_(admitted) {}
+        AgentServiceImpl* owner_ = nullptr; // set only when this object took a slot
+        bool admitted_ = false;
+    };
+    /// Re-entrant on one thread (the drop path takes a slot for its provenance read and the hook
+    /// it then calls reuses it).
+    /// `wait` false: take a slot only if one is free now (the frame-budget drop path, which must
+    /// not hold its reading thread).
+    [[nodiscard]] RegistryAuditBypassSlot enter_registry_audit_bypass(bool wait = true);
+    std::mutex registry_audit_bypass_mu_;
+    std::condition_variable registry_audit_bypass_cv_;
+    std::size_t registry_audit_bypass_in_use_ = 0;
+    std::size_t registry_audit_bypass_cap_ = kRegistryAuditBypassSlots;
+    std::chrono::milliseconds registry_audit_bypass_wait_ = kRegistryAuditBypassWait;
+    /// Counts `rows` owed by a frame that could not be audited past the ingest gate, and logs.
+    void book_registry_audit_ingest_timeout(const std::string& agent_id,
+                                            const std::string& command_id, std::size_t rows);
+    /// The registry audit of a frame the ingest gate DROPPED (both ingest paths): bounded by the
+    /// bypass slots, it resolves the frame's provenance and runs audit_registry_frame. Pure
+    /// pre-filter first, so a frame that cannot owe a row (no output, a non-mutating action, an id
+    /// that is not a minted registry id) does no work at all. Returns false when owed rows were
+    /// not written (counted), true otherwise; the Subscribe drop site turns false into the
+    /// audit-failed trailer. `capped` is set for a frame the frame budget dropped
+    /// (note_capped_frame): the pair's allowance is charged first (spent: the rows are counted on
+    /// `reason="frame_cap"`) and no slot is waited for.
+    [[nodiscard]] bool audit_registry_frame_past_gate(const std::string& agent_id,
+                                                      const pb::CommandResponse& resp,
+                                                      PairFrameBudget* capped = nullptr);
     AgentHealthStore* health_store_{nullptr};
     ManagementGroupStore* mgmt_group_store_{nullptr};
     NotificationStore* notification_store_{nullptr};

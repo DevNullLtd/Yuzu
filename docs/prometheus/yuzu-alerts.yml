@@ -1393,14 +1393,16 @@ groups:
         annotations:
           summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
           description: >-
-            SendCommand to the gateway management plane failed UNAVAILABLE on
-            every one of its 3 attempts, or the forwarding pool is configured
-            but unusable (cluster_id="unknown"). The command was not confirmed
-            delivered (its outcome is recorded as undetermined) and is not
-            retried by the outbox: its execution row ends
-            `gateway_unavailable`, a missed scheduled occurrence does not run
-            again, and a protective command (quarantine, release) is among
-            them. The quarantine reconciler runs only on the current leader
+            Counted per agent, three causes: the management connection never
+            became ready in its pre-send attempts (3 by default), or the
+            connection is still not ready and its last attempt failed under
+            15 s ago, so the batch was resolved at once without waiting (the execution row ends
+            `gateway_unreachable`, not delivered); the connection failed after
+            the batch was sent (`gateway_unavailable`, undetermined: the
+            command may have run); or the forwarding pool is configured but
+            unusable (cluster_id="unknown"). None is re-sent by the outbox, a
+            missed scheduled occurrence does not run again, and a protective
+            command (quarantine, release) is among them. The quarantine reconciler runs only on the current leader
             server and re-drives a stored quarantine once that server's
             management address reaches a live node (it may not be able to
             while the address is unreachable), and also re-drives a pending
@@ -1418,6 +1420,58 @@ groups:
             "Management address" and ADR-2002 §7f (f).
             Caveat: an occurrence in the ~10m window right after this process
             started may be missed (increase() startup-window gap).
+
+      # Gate 6 (scale/release): a SendCommand call that failed with a gRPC
+      # status other than OK, UNAVAILABLE or UNAUTHENTICATED after the
+      # command was handed to gRPC (GatewayBatchEnd::kOtherSent,
+      # reason_code gateway_forward_failed, status="other"). The command may
+      # have run; it is not re-sent. No hold: each count is a command whose
+      # outcome is unknown.
+      - alert: YuzuGatewayForwardFailed
+        expr: |
+          increase(yuzu_server_gateway_forward_total{status="other"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway forwarding failed after send ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
+          description: >-
+            The gateway's SendCommand RPC ended with an unexpected gRPC status
+            after the command was sent (the execution row ends
+            gateway_forward_failed, undetermined: the command may have run on
+            the agent and its result did not arrive). It is not re-sent by the
+            outbox. Read the server log line for the batch (it names the gRPC
+            status and the transport detail) and the gateway's log for the
+            same time; a version mismatch between server and gateway is a
+            common cause (upgrade every gateway with the server, see
+            upgrading.md). Re-dispatch the affected commands once the cause is
+            fixed. Counted per agent.
+            Caveat: an occurrence in the ~10m window right after this process
+            started may be missed (increase() startup-window gap).
+
+      # Gate 6 (scale/release): the forwarding queue never emptied for 15
+      # minutes. A queued batch waits for a free worker (64 by default) or for
+      # its connection's single probe (invariant 8), so a queue that is never
+      # empty means a fan-out larger than the pool can drain, or workers held
+      # by slow gateways.
+      - alert: YuzuGatewayForwardBacklog
+        expr: |
+          min_over_time(yuzu_server_gateway_forward_queued_batches[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway command batches have been queued for 15 minutes (server {{ $labels.instance }}, at least {{ $value }} queued)"
+          description: >-
+            yuzu_server_gateway_forward_queued_batches has not reached zero
+            for 15 minutes: commands to gateway-connected agents are waiting
+            to be forwarded, and they are delivered late or expire before they
+            are sent (status="expired"). Compare
+            yuzu_server_gateway_forward_inflight_batches (all workers busy
+            means slow or silent gateways are holding them: check
+            yuzu_server_gateway_forward_total by status and the gateways'
+            management address) and look for a fan-out of many per-agent
+            commands. Batches for an unreachable gateway cluster are resolved
+            without waiting and do not hold this queue for long.
 
       # HA WS-4 #4555 — gateway multi-node cluster FORMATION (ADR-2002 §7b).
       # Fail-open boot semantics (a node that resolves zero peers still boots
@@ -1782,9 +1836,10 @@ groups:
             permit because every permit of its pool was held (the pools are
             sized from the configured pool sizes and the server's declared
             stream limit), or every stream-status notification or Guardian forward
-            slot was held. A waiting registration queues until the agent's own
-            deadline; past it, or with the queue full, it is refused
-            UNAVAILABLE and the agent retries
+            slot was held. A registration that the queue cannot serve within
+            half of the time its agent allows, or that finds the queue full, is
+            refused UNAVAILABLE at once and told when to return; one whose
+            deadline passes while it waits is refused too, and the agent retries
             (yuzu_gw_upstream_permit_refused_total{class="register"}). A
             notification is held while its slots are full and lost only when
             the held store is full (yuzu_gw_upstream_notify_dropped_total); a
@@ -1980,29 +2035,84 @@ groups:
             in the backlog instead of failing.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#gateway-runtime-metrics-5695"
 
+      # The hold is 3 minutes (owner ruling 2026-12-10; it was 10 minutes). The
+      # threshold of 10,000 queued messages is unchanged.
       - alert: YuzuGatewayProcessBacklogged
         expr: |
           yuzu_gw_process_mailbox_len > 10000
-        for: 10m
+        for: 3m
         labels:
           severity: warning
         annotations:
-          summary: "Gateway {{ $labels.instance }}: {{ $labels.process }} has had over 10,000 queued messages for 10 minutes"
+          summary: "Gateway {{ $labels.instance }}: {{ $labels.process }} has had over 10,000 queued messages for 3 minutes"
           description: >-
             The {{ $labels.process }} process of {{ $labels.instance }} has held
-            more than 10,000 unhandled messages at every sample for 10 minutes:
+            more than 10,000 unhandled messages at every sample for 3 minutes:
             it is not keeping up, and every agent whose traffic passes through
             it waits (yuzu_gw_process_queue_wait_seconds says how long). A burst
-            that drains, such as a fleet reconnecting, does not last 10
-            minutes. ACTION, by process: upstream, upstream_channel or
+            that drains within those 3 minutes, typically a fleet reconnecting,
+            does not fire this. ACTION, by process: upstream, upstream_channel or
             heartbeat_buffer, the server is slow or unreachable (check the
             server and YuzuGatewayUpstreamSlow); registry, agent_sup or pg,
             registrations are arriving faster than they are handled (look for
-            agents reconnecting in a loop); router, commands are being fanned
+            agents reconnecting in a loop, and read
+            yuzu_gw_owner_starts_inflight and
+            yuzu_gw_register_refused_total{reason="owner_start_backlog"}:
+            see YuzuGatewayOwnerStartBacklogShedding); router, commands are being fanned
             out faster than they complete (slow the dispatching side); logger,
             the gateway is logging too much (raise its log level). The runbook
             lists the steps per process.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#gateway-runtime-metrics-5695"
+
+      # yuzu_gw_register_refused_total{reason="owner_start_backlog"}: the
+      # gateway refuses a Register while as many agent sessions are being
+      # started as owner_start_backlog_max allows. Refused agents retry by
+      # themselves, so refusals during a fleet reconnect stop once the gateway
+      # has caught up. Refusals that go on mean session starts are not
+      # finishing; YuzuGatewayProcessBacklogged may not fire in that state and
+      # /readyz does not report it. So this fires when refusals for that reason
+      # were counted in every 2-minute window for 3 minutes. At a 15 s scrape
+      # that can be after about 90 s of refusals, and the expression stays true
+      # for up to about 2 minutes after the last one; it does not stay true for
+      # the 3-minute hold while refusals are counted less often than about once
+      # per 2-minute window.
+      # No job matcher, like the other yuzu_gw_* rules: the series is selected
+      # by its name under whatever job name the gateway is scraped. The series
+      # is pre-seeded at 0 (yuzu_gw_telemetry.erl), so the first refusal of a
+      # gateway process is a 0 -> 1 step that increase() sees, and a restart
+      # (the counter back at 0) is not an increase.
+      - alert: YuzuGatewayOwnerStartBacklogShedding
+        expr: |
+          sum by (job, instance) (increase(yuzu_gw_register_refused_total{reason="owner_start_backlog"}[2m])) > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway {{ $labels.instance }}: Register keeps being refused because session starts are not finishing"
+          description: >-
+            {{ $labels.instance }} has been refusing new Register calls
+            (UNAVAILABLE) because as many agent sessions are being started as
+            owner_start_backlog_max allows
+            (yuzu_gw_register_refused_total{reason="owner_start_backlog"}):
+            session starts are not finishing. This fires once such refusals
+            have been counted in every 2-minute window for 3 minutes; at a
+            15 s scrape that can be after about 90 s of refusals, and it can
+            stay firing for up to about 2 minutes after the last one. Refused
+            agents retry by themselves, and a run of refusals that ends sooner
+            does not fire this; such a run is typically the gateway catching
+            up with a fleet reconnect. It stays silent when refusals are
+            counted less often than about once per 2-minute window: then
+            yuzu_gw_owner_starts_inflight staying up and the agent_sup mailbox
+            or queue wait are the signals to look at.
+            YuzuGatewayProcessBacklogged may not fire in this state, and
+            /readyz does not report it. ACTION:
+            read yuzu_gw_owner_starts_inflight, yuzu_gw_process_mailbox_len for
+            agent_sup and registry, and the gateway's CPU. Leave the bound on.
+            Restart the gateway only if the agent supervisor or the registry
+            does not resume: a restart disconnects every agent the gateway
+            holds, and agents without the #5183 fix stay wedged after it. The
+            runbook has the steps.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#yuzugatewayownerstartbacklogshedding"
 
       # yuzu_gw_agent_owner_restarts_total{outcome} (OWNER-RESTART, #5695): an
       # agent's owner process (yuzu_gw_agent) that dies abnormally is restarted
@@ -4608,6 +4718,9 @@ groups:
           description: >-
             The response store fail-soft-dropped command results for 10m
             (reason label = store_not_open / pool_acquire_timeout / query_error
+            / ingest_gate_timeout, a frame that waited past the response
+            ingest gate's 10 s budget and was dropped before any database
+            work, its answer reported as not fully stored
             — malformed_identity_field and per_agent_cap excluded, those are
             agent behaviour, not store unhealth; see
             YuzuResponseMalformedIdentityDrops and
@@ -4616,6 +4729,65 @@ groups:
             YuzuUnverifiedFrameRecordOverflow).
             The executions ladder still tracks the commands, but drawer/Echo
             result history is lossy — check PostgreSQL pool saturation / health.
+
+      # Gate 6 (scale/release): YuzuResponseIngestDrops needs 10 m of a non-zero
+      # 5 m rate, so a short burst (a fan-out that saturates the database for a
+      # minute, or a shutdown that spends its apply budget) never fires it, and
+      # each such drop is an answer the server reports as not fully stored. This
+      # rule pages on ANY increase of the two reasons that are a drop of an
+      # answer the server chose to shed, with no hold. stop_budget moves during
+      # shutdown: the increase is seen only if Prometheus scrapes the process
+      # before its /metrics listener stops (the server log line is the evidence
+      # otherwise).
+      - alert: YuzuResponseIngestDropBurst
+        expr: |
+          sum(increase(yuzu_server_response_ingest_dropped_total{reason=~"ingest_gate_timeout|stop_budget"}[15m])) by (reason) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent answers were dropped at ingest ({{ $value }} in 15m, reason {{ $labels.reason }})"
+          description: >-
+            ingest_gate_timeout: an answer frame waited past the response
+            ingest gate's 10 s budget (the database was saturated) and was
+            dropped before any database work; its result set reads partial
+            and the execution can stay running or show a missing result.
+            stop_budget: at shutdown, a gateway forwarding outcome made up
+            for an undelivered command was not recorded because the shared
+            20 s shutdown apply budget was spent; its execution can stay
+            running. Fires on any increase in 15 minutes, with no hold,
+            because a burst of either is lost evidence that
+            YuzuResponseIngestDrops (10 m hold) does not see. For
+            ingest_gate_timeout check yuzu_pg_acquire_wait_seconds and
+            yuzu_pg_pool_in_use and size the pool per server-admin.md
+            "Connection-pool sizing"; for stop_budget read the shutdown log
+            and re-dispatch the commands whose executions are still running.
+
+      # Gate 5 D2 (scale/release): a terminal answer to a protective command
+      # (quarantine, release, quarantine status or allow, Guardian rule push)
+      # was dropped at the response ingest gate. That answer is what confirms
+      # the containment; the protective route has its own permits and borrows
+      # free shared ones, so a drop here means the database could not keep up
+      # even then. No hold: one is a containment the server cannot confirm.
+      - alert: YuzuProtectiveAnswerDropped
+        expr: |
+          sum(increase(yuzu_server_response_ingest_waited_total{path="protective",result="timeout"}[15m])) by (instance) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Answers to quarantine or Guardian commands were dropped at ingest ({{ $value }} in 15m, server {{ $labels.instance }})"
+          description: >-
+            The server dropped the terminal answer to at least one protective
+            command (or a failure outcome it made for one) because no ingest
+            permit was free within the 10 s budget, even with the protective
+            route's own permits and the free shared permits it may borrow.
+            The execution shows a missing result, so a quarantine or release
+            is not confirmed by this answer. Check each recent quarantine and
+            release on its device page ("Confirmed on device at the last
+            status read" is the evidence) and re-issue where it is not
+            confirmed; the quarantine reconciler re-drives stored quarantines
+            from the leader. Then look at database saturation
+            (yuzu_pg_acquire_wait_seconds, yuzu_pg_pool_in_use) and size the
+            pool per server-admin.md "Connection-pool sizing".
 
       # Companion, informational: a NUL-byte-guard rejection is the security
       # control doing its job -- worth knowing about (a hostile/misbehaving
@@ -4654,15 +4826,20 @@ groups:
         annotations:
           summary: "An agent exceeded the per-command response row cap"
           description: >-
-            ResponseStore refused at least one response frame because an
-            agent already had the maximum rows stored for that command
-            (--response-max-rows-per-agent, default 256). This is the cap
-            working, not store unhealth. Investigate the reporting agent;
-            raise the flag only if a command legitimately streams more than
-            about cap * 64 KiB (about 16 MiB at the default) of output per
-            device. A redelivered terminal frame on a command and device
-            already at the cap also counts here. Attribute with a server log
-            grep for "per-agent row cap (" (one line carries the cap, the instruction and the agent).
+            At least one response output frame was refused because an agent
+            already had the maximum rows stored, or had already sent that
+            many output frames, for that command
+            (--response-max-rows-per-agent, default 256; the second check
+            runs before any database work). This is the cap working, not
+            store unhealth. Investigate the reporting agent; raise the flag
+            only if a command legitimately streams more than about
+            cap * 64 KiB (about 16 MiB at the default) of output per device.
+            A redelivered terminal frame refused by the store also counts
+            here (refused before the database it counts on
+            yuzu_server_response_control_frames_capped_total instead).
+            Attribute with a server log grep for "per-agent row cap (" or
+            "than its frame budget allows" (each line carries the command
+            and the agent).
 
       # Companion: the in-memory record of answers that may be missing
       # (unverified_frame_registry.hpp) evicted an entry, or refused an
@@ -6385,6 +6562,38 @@ groups:
             events.stream.close) feed this counter too: the stream is closed anyway and the
             row is lost (yuzu_server_sse_stream_close_audit_failed_total counts those).
           runbook_url: "docs/ops-runbooks/audit-store-clock-guard.md"
+
+      # Gate 6 (scale/release, C6-1): registry.write rows that the server
+      # deliberately did not write because the response ingest gate shed the
+      # frame (ingest_gate_timeout) or the agent's frame budget dropped it past
+      # its audited allowance (frame_cap). Neither moves
+      # yuzu_server_audit_emit_failed_total (the store did not fail; the row
+      # was never attempted), so YuzuAuditPersistFailures cannot see them. A
+      # lost registry.write row is lost SOC 2 change evidence: page on any
+      # increase, with no hold.
+      - alert: YuzuRegistryAuditEvidenceDropped
+        expr: |
+          sum(increase(yuzu_server_registry_audit_dropped_total{reason=~"ingest_gate_timeout|frame_cap"}[15m])) by (instance, reason) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "registry.write audit rows were not recorded ({{ $value }} rows in 15m, reason {{ $labels.reason }}, server {{ $labels.instance }})"
+          description: >-
+            Registry changes made on endpoints have no registry.write audit
+            row. ingest_gate_timeout: the database was saturated, the answer
+            frame was shed by the response ingest gate, and no audit slot was
+            free within 1 second (or its dispatch record could not be read);
+            frame_cap: the agent sent more frames for one command than its
+            frame budget allows and the 8 dropped frames per command and
+            device that are still audited were spent. The count is rows and an
+            upper bound. The change itself happened. Recover the evidence from
+            the stored responses (Response:Read, joined on the command_id) and
+            from executions.parameter_values; find the agent and command in
+            the server's error log line ("[audit] registry.write: ... not
+            recorded", throttled per agent). For ingest_gate_timeout size the
+            pool (server-admin.md "Connection-pool sizing"); for frame_cap
+            investigate the agent. See audit-log.md "registry.write" and
+            metrics.md.
 
       # #2360 retention clock guard. The guard declines a cleanup pass that would
       # expire every datable audit row, so the evidence table survives a forward

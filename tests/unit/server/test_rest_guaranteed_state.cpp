@@ -10289,7 +10289,8 @@ TEST_CASE("REST guaranteed-state: order_uncertain and projection_pending on the 
               false)["data"]["guards"][0]["projection_pending"]
               .get<bool>());
     int uncertain_guards = 0;
-    for (const auto& g : get("/api/v1/guaranteed-state/agents/WS-1/rules", false)["data"]["guards"])
+    auto range_src_10216 = get("/api/v1/guaranteed-state/agents/WS-1/rules", false);
+    for (const auto& g : range_src_10216["data"]["guards"])
         if (g["order_uncertain"].get<bool>())
             ++uncertain_guards;
     CHECK(uncertain_guards == 1);

@@ -36,7 +36,8 @@ upstream_metrics_test_() ->
                 ?assertEqual(0, prometheus_gauge:value(yuzu_gw_upstream_permits_waiting, [C])),
                 [?assertEqual(0, prometheus_counter:value(yuzu_gw_upstream_permit_refused_total,
                                                           [C, R]))
-                 || R <- [<<"queue_full">>, <<"deadline">>, <<"stopping">>]]
+                 || R <- [<<"queue_full">>, <<"wait_too_long">>, <<"deadline">>,
+                         <<"stopping">>]]
             end || C <- [<<"register">>, <<"replay">>, <<"inventory">>]],
            [?assertEqual(0, prometheus_counter:value(yuzu_gw_registration_replay_outcomes_total, [O]))
             || O <- [<<"adopted">>, <<"superseded">>, <<"rejected">>, <<"failed">>,

@@ -127,6 +127,16 @@ heartbeat(<<"err_msg">>, _Ctx, _Request) ->
     {grpc_error, {3, <<"100% wrong\r\nline"/utf8>>}};
 heartbeat(<<"throw12">>, _Ctx, _Request) ->
     yuzu_grpc_stream:error(12, "thrown");
+%% An error status with extra trailer fields: two that may be sent, and ones
+%% the layer must leave out (a status of its own, a response header, a name
+%% that is not a field name, a value with a line break, another grpc- field).
+heartbeat(<<"err_hint">>, _Ctx, _Request) ->
+    {grpc_error, {14, <<"busy">>}, hint_fields()};
+heartbeat(<<"throw_hint">>, _Ctx, _Request) ->
+    throw({grpc_error, {14, <<"busy">>}, hint_fields()});
+%% Extra fields that are no map: the status goes out without them.
+heartbeat(<<"err_hint_bad">>, _Ctx, _Request) ->
+    {grpc_error, {14, <<"busy">>}, [{<<"x-yuzu-retry-after-ms">>, <<"5000">>}]};
 heartbeat(<<"badreturn">>, _Ctx, _Request) ->
     %% The shape of a mgmt handler defect: a tuple the gRPC layer does not understand.
     {error, #{status => 5, message => <<"not a grpc_error">>}};
@@ -150,6 +160,16 @@ heartbeat(<<"huge">>, _Ctx, _Request) ->
            pending_commands => [#{plugin => binary:copy(<<"x">>, 256 * 1024)}]}};
 heartbeat(_Other, _Ctx, _Request) ->
     {grpc_error, {3, <<"unknown command">>}}.
+
+hint_fields() ->
+    #{<<"x-yuzu-retry-after-ms">> => <<"5000">>,
+      <<"x-stub-note">> => <<"kept">>,
+      <<"grpc-status">> => <<"0">>,
+      <<"grpc-retry-pushback-ms">> => <<"5000">>,
+      <<"content-type">> => <<"text/plain">>,
+      <<"set-cookie">> => <<"a=b">>,
+      <<"Bad Name">> => <<"x">>,
+      <<"x-stub-break">> => <<"a\r\nb">>}.
 
 %% ManagementService.ListAgents: ListAgentsRequest.filter is the command.
 list_agents(Ctx, Request) ->
@@ -200,6 +220,10 @@ execute_command(<<"count_err">>, _Arg, Stream) ->
     ok = yuzu_grpc_stream:send(Stream, #{output => <<"1">>}),
     ok = yuzu_grpc_stream:send(Stream, #{output => <<"2">>}),
     {grpc_error, {5, <<"stream-err">>}};
+%% The same after a message: the extra fields go in the trailers frame.
+execute_command(<<"count_err_hint">>, _Arg, Stream) ->
+    ok = yuzu_grpc_stream:send(Stream, #{output => <<"1">>}),
+    {grpc_error, {14, <<"busy">>}, hint_fields()};
 execute_command(<<"empty">>, _Arg, _Stream) ->
     ok;
 execute_command(<<"sleep">>, _Arg, _Stream) ->

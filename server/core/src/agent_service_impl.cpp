@@ -91,6 +91,11 @@ static_assert(kRegistryAuditBudgetKeyBytes >= auth::kMaxAgentIdLength,
 static_assert(UnverifiedFrameRegistry::kMaxAgentIdBytes == auth::kMaxAgentIdLength,
               "the unverified-frame registry must keep every enrolled agent id whole");
 
+namespace {
+// This thread holds a registry audit bypass slot (AgentServiceImpl::enter_registry_audit_bypass).
+thread_local bool registry_audit_bypass_held = false;
+} // namespace
+
 // Persists the `registry.write` audit rows one stored output frame owes (see
 // plugin_result_audit.hpp for the binding: a minted registry command id AND an agent-stamped
 // mutating action, any of the kRegistryMutatingActions: the hook is action-generic). Called at every
@@ -160,6 +165,20 @@ bool AgentServiceImpl::audit_registry_frame(const std::string& agent_id,
         if (frame.events.empty() && !frame.truncated && !frame.unmintable_id)
             return true;
         owed = frame.events.size(); // known before anything below can throw (see the catch arms)
+        // Outside an ingest permit (the frame's store lost its slot, or the gate dropped the
+        // frame and audit_registry_frame_past_gate called in), the rows are still written, but
+        // only inside a bypass slot, so audit-bearing frames cannot reopen the pool starvation
+        // the gate closes. A frame with no slot has every owed row counted and reports failure.
+        // Declared first: the slot is released after everything below.
+        std::optional<RegistryAuditBypassSlot> bypass;
+        if (owed != 0 && !ingest_gate_.this_thread_holds_slot()) {
+            bypass.emplace(enter_registry_audit_bypass());
+            if (!bypass->admitted()) {
+                book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed);
+                owed = 0; // booked: the catch arms must not book the same rows again
+                return false;
+            }
+        }
         // Declared BEFORE `store`: locals die in reverse order, so the strong reference is
         // released first and the count falls after it, on every exit including a throw.
         const auto in_flight = registry_audit_gate_.try_enter();
@@ -238,6 +257,123 @@ bool AgentServiceImpl::audit_registry_frame(const std::string& agent_id,
     }
 }
 
+
+AgentServiceImpl::RegistryAuditBypassSlot::~RegistryAuditBypassSlot() {
+    if (owner_ == nullptr)
+        return;
+    {
+        std::lock_guard lock(owner_->registry_audit_bypass_mu_);
+        --owner_->registry_audit_bypass_in_use_;
+    }
+    owner_->registry_audit_bypass_cv_.notify_one();
+    registry_audit_bypass_held = false;
+}
+
+AgentServiceImpl::RegistryAuditBypassSlot AgentServiceImpl::enter_registry_audit_bypass(bool wait) {
+    if (registry_audit_bypass_held)
+        return RegistryAuditBypassSlot{nullptr, true}; // re-entry on this thread: reuse its slot
+    std::unique_lock lock(registry_audit_bypass_mu_);
+    if (!registry_audit_bypass_cv_.wait_for(
+            lock, wait ? registry_audit_bypass_wait_ : std::chrono::milliseconds{0},
+            [this] { return registry_audit_bypass_in_use_ < registry_audit_bypass_cap_; }))
+        return RegistryAuditBypassSlot{nullptr, false};
+    ++registry_audit_bypass_in_use_;
+    registry_audit_bypass_held = true;
+    return RegistryAuditBypassSlot{this, true};
+}
+
+void AgentServiceImpl::book_registry_audit_ingest_timeout(const std::string& agent_id,
+                                                          const std::string& command_id,
+                                                          std::size_t rows) {
+    metrics_
+        .counter("yuzu_server_registry_audit_dropped_total", {{"reason", "ingest_gate_timeout"}})
+        .increment(static_cast<double>(rows));
+    static RefusalLogThrottle log_throttle(std::chrono::seconds(60));
+    if (log_throttle.should_warn(agent_id))
+        spdlog::error("[audit] registry.write: {} row(s) of a frame not recorded: the database is "
+                      "saturated and no audit slot was free past the response ingest gate "
+                      "(agent={}, command={}; counted on "
+                      "registry_audit_dropped_total{{reason=ingest_gate_timeout}}, this line is "
+                      "throttled per agent)",
+                      rows, yuzu::log_id_token(agent_id), yuzu::log_id_token(command_id));
+}
+
+bool AgentServiceImpl::audit_registry_frame_past_gate(const std::string& agent_id,
+                                                      const pb::CommandResponse& resp,
+                                                      PairFrameBudget* capped) {
+    // Pure: a frame that cannot owe a row whatever its recorded plugin does no work at all, so a
+    // flood of ordinary dropped frames costs nothing here.
+    if (resp.output().empty() || !is_registry_mutating_action(resp.action()) ||
+        !is_minted_registry_command_id(resp.command_id()))
+        return true;
+    // What the frame owes if its record says `registry` (an upper bound until the record is
+    // read). A frame with no audit line owes nothing and takes no slot.
+    const std::size_t owed_unread = extract_registry_audit_lines(resp.output()).lines.size();
+    if (owed_unread == 0)
+        return true;
+    // A frame the frame budget dropped: at most the pair's allowance of such frames reaches the
+    // database below; past it the rows are counted, not written (response_frame_budget.hpp).
+    if (capped != nullptr && !capped->take_capped_audit_frame(frame_cap_)) {
+        metrics_.counter("yuzu_server_registry_audit_dropped_total", {{"reason", "frame_cap"}})
+            .increment(static_cast<double>(owed_unread));
+        static RefusalLogThrottle log_throttle(std::chrono::seconds(60));
+        if (log_throttle.should_warn(agent_id))
+            spdlog::error("[audit] registry.write: {} row(s) of a frame not recorded: the agent "
+                          "sent more frames for this command than its frame budget allows and "
+                          "the frames over it that may still be audited are spent (agent={}, "
+                          "command={}; counted on registry_audit_dropped_total{{reason=frame_cap}}, "
+                          "this line is throttled per agent)",
+                          owed_unread, yuzu::log_id_token(agent_id),
+                          yuzu::log_id_token(resp.command_id()));
+        return false;
+    }
+    // The provenance read is database work too: it runs inside the slot the hook then reuses.
+    // A frame-budget drop never waits for one: it must not hold its reading thread.
+    const auto bypass = enter_registry_audit_bypass(capped == nullptr);
+    if (!bypass.admitted()) {
+        book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed_unread);
+        return false;
+    }
+    const ResponseProvenance prov = resolve_response_provenance(resp.command_id());
+    if (prov.outcome == ProvenanceOutcome::kLookupDegraded) {
+        // On the admitted path such a frame is stored `~unverified` and its pair reported; here
+        // nothing is stored, so the rows it may owe are counted rather than silently unminted.
+        book_registry_audit_ingest_timeout(agent_id, resp.command_id(), owed_unread);
+        return false;
+    }
+    return audit_registry_frame(agent_id, resp, prov.plugin);
+}
+
+bool AgentServiceImpl::note_capped_frame(const std::string& agent_id,
+                                         const pb::CommandResponse& resp, FrameCapVerdict verdict,
+                                         PairFrameBudget& budget) {
+    if (verdict == FrameCapVerdict::kAdmit)
+        return true;
+    if (verdict == FrameCapVerdict::kDropOutput) {
+        // Answer data the store would have refused at the same bound, refused before the database
+        // instead: the store's reason, and the pair reads as not fully stored (once per pair).
+        metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", "per_agent_cap"}})
+            .increment();
+        if (budget.note_once())
+            note_unverified_frame(resp.command_id(), agent_id);
+    } else {
+        metrics_
+            .counter("yuzu_server_response_control_frames_capped_total",
+                     {{"kind", std::string(frame_cap_kind_label(verdict))}})
+            .increment();
+    }
+    static RefusalLogThrottle log_throttle(std::chrono::seconds(60));
+    if (log_throttle.should_warn(agent_id))
+        spdlog::warn("[ingest] agent {} sent more frames for command {} than its frame budget "
+                     "allows ({} output frames, --response-max-rows-per-agent); the excess is "
+                     "dropped before any database work (counted on "
+                     "response_ingest_dropped_total{{reason=per_agent_cap}} and "
+                     "response_control_frames_capped_total; this line is throttled per agent)",
+                     yuzu::log_id_token(agent_id), yuzu::log_id_token(resp.command_id()),
+                     frame_cap_.output_frames);
+    // Its registry audit rows are still owed (the drop is of the response, not the evidence).
+    return audit_registry_frame_past_gate(agent_id, resp, &budget);
+}
 
 // -- Constructor --------------------------------------------------------------
 
@@ -396,7 +532,7 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
                 .cert_proves_identity = cert_proves_identity,
                 .token_presented = !request->enrollment_token().empty(),
                 .transport_can_prove = true},
-            &metrics_,
+            request->csr_pem(), &metrics_,
             yuzu::server::make_reregistration_audit_sink(
                 audit_store_, "direct", info.agent_id(),
                 context ? extract_peer_ip(context->peer()) : std::string{}, nullptr,
@@ -438,6 +574,10 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
             const auto verdict = run_reregistration_gate();
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
                 return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Resend) {
+                yuzu::server::answer_with_recorded_leaf(*response, verdict);
+                return grpc::Status::OK;
+            }
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
                 reenrol_via_token = true; // fall through to the token block
             else
@@ -455,6 +595,10 @@ grpc::Status AgentServiceImpl::Register(grpc::ServerContext* context,
             const auto verdict = run_reregistration_gate();
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
                 return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Resend) {
+                yuzu::server::answer_with_recorded_leaf(*response, verdict);
+                return grpc::Status::OK;
+            }
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
                 reenrol_via_token = true;
         }
@@ -1693,6 +1837,9 @@ grpc::Status AgentServiceImpl::Subscribe(
 
     // Read loop -- process responses from the agent
     pb::CommandResponse resp;
+    // This stream's per-command frame budgets (response_frame_budget.hpp; one agent, read by this
+    // thread only).
+    StreamFrameBudgets frame_budgets;
     // The audit-failed trailer is added once per stream: AddTrailingMetadata appends to a multimap
     // for the life of the call, and the trailer is delivered only when the stream closes.
     bool audit_failed_signalled = false;
@@ -1731,6 +1878,50 @@ grpc::Status AgentServiceImpl::Subscribe(
         // not here.)
         if (resp.plugin() == "__guard__")
             continue;
+
+        // Per-agent frame budget (response_frame_budget.hpp), BEFORE the ingest gate: a frame over
+        // it waits for no permit and does no response database work. Its audit rows are still
+        // owed (note_capped_frame), and a failure to write them sets the audit-failed trailer.
+        {
+            PairFrameBudget* budget = nullptr;
+            const FrameCapVerdict cap = frame_budgets.admit(
+                resp.command_id(),
+                classify_response_frame(resp.status() == pb::CommandResponse::RUNNING,
+                                        resp.output()),
+                PairFrameBudget::Clock::now(), frame_cap_, &budget);
+            if (cap != FrameCapVerdict::kAdmit) {
+                if (!note_capped_frame(agent_id, resp, cap, *budget) && !audit_failed_signalled) {
+                    signal_grpc_audit_failed(context);
+                    audit_failed_signalled = true;
+                }
+                continue;
+            }
+        }
+
+        // Response ingest admission (response_ingest_gate.hpp): this frame's store and tracker
+        // writes run only once a permit is free (FIFO among direct streams; the gateway path keeps
+        // its reserved share); until then this stream is read no further (backpressure to the
+        // agent). Held to the end of this iteration. A wait past the budget drops the frame on the
+        // counted, operator-visible path and touches no database.
+        //
+        // Governance F2: the terminal answer to a protective command this server wrote to THIS
+        // stream (the registry's per-session record, consumed here, never the frame's own plugin
+        // or action) takes the protective route, which a flood of other frames cannot fill.
+        const bool protective_terminal =
+            resp.status() != pb::CommandResponse::RUNNING &&
+            registry_.take_protective_answer(agent_id, resp.command_id());
+        const auto ingest_permit = ingest_gate_.enter(protective_terminal ? IngestPath::kProtective
+                                                                          : IngestPath::kDirect);
+        if (!ingest_permit.admitted()) {
+            note_ingest_gate_timeout(resp.command_id(), agent_id);
+            // The frame's registry audit rows are still owed: written past the gate (bounded),
+            // or counted and reported on this stream's audit-failed trailer.
+            if (!audit_registry_frame_past_gate(agent_id, resp) && !audit_failed_signalled) {
+                signal_grpc_audit_failed(context);
+                audit_failed_signalled = true;
+            }
+            continue;
+        }
 
         if (resp.status() == pb::CommandResponse::RUNNING) {
             // Intercept __timing__ metadata
@@ -2211,9 +2402,123 @@ void AgentServiceImpl::record_command_dispatch(const std::string& command_id,
 
 // -- process_gateway_response -------------------------------------------------
 
+void AgentServiceImpl::process_gateway_synthetic_outcomes(
+    const std::vector<GatewaySyntheticOutcome>& outcomes, bool protective,
+    const std::atomic<bool>& abandon, SyntheticApply mode) {
+    const IngestPath path = protective ? IngestPath::kProtective : IngestPath::kGateway;
+    const bool bounded = mode == SyntheticApply::kBounded;
+    std::optional<ResponseIngestGate::Permit> permit;
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        const auto& o = outcomes[i];
+        // Gate 4 UP-4: once shutdown begins (`abandon`), every call shares ONE apply budget,
+        // started by the first call to see it. Past it the rest are dropped on the counted path
+        // (`reason="stop_budget"`) instead of one database write each against a store that may be
+        // down, which made stop() take tens of minutes in a database outage.
+        if (abandon.load() && stop_budget_spent()) {
+            const std::size_t dropped = outcomes.size() - i;
+            for (std::size_t j = i; j < outcomes.size(); ++j) {
+                try {
+                    note_stop_budget_drop(outcomes[j].response.command_id(),
+                                          outcomes[j].agent_id);
+                } catch (...) { // NOLINT(bugprone-empty-catch): counted best effort
+                }
+            }
+            try {
+                spdlog::error("Gateway forwarding: shutdown apply budget spent; {} synthetic "
+                              "outcome(s) not recorded (counted on "
+                              "yuzu_server_response_ingest_dropped_total{{reason=\"stop_budget\"}}); "
+                              "their executions can stay running until an operator cancels them",
+                              dropped);
+            } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+            }
+            return;
+        }
+        // Gate 3 F5: the permit is given back every kSyntheticOutcomesPerPermit outcomes and
+        // taken again (FIFO, behind whoever waits), so one batch end of up to 1000 agents never
+        // holds a permit (on the protective route, one of its few) for the whole set. Still
+        // undroppable: every re-entry waits until admitted. Not once `abandon` is set: shutdown
+        // keeps the permit it holds, so stop() waits for at most one more admission per call.
+        // Bounded mode keeps its one permit for the whole set: its caller waits for at most one
+        // admission (Gate 5 M2), and a server-made outcome holds at most
+        // kProtectiveSyntheticPermits of the protective route, so device answers are not crowded
+        // out (Gate 5 D2).
+        if (permit && !bounded && i % kSyntheticOutcomesPerPermit == 0 && !abandon.load())
+            permit.reset();
+        bool admitted = true;
+        if (bounded && permit && ingest_gate_.this_thread_lost_slot()) {
+            // Re-review G8-S1: the one budget is spent (a store's retry yield could not regain
+            // the slot within it). Never re-enter with a fresh budget: drop the rest.
+            permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
+            admitted = false;
+        } else if (!permit || ingest_gate_.this_thread_lost_slot()) {
+            permit.reset(); // a lost slot holds nothing; releasing resets this thread's state
+            permit.emplace(bounded ? ingest_gate_.enter_server_made(path)
+                                   : ingest_gate_.enter_until_admitted(path, abandon));
+            admitted = permit->admitted();
+        } else {
+            admitted = permit->admitted();
+        }
+        if (!admitted) {
+            // Unbounded mode: only at shutdown (`abandon` set and a further wait budget passed).
+            // Bounded mode: the one wait budget passed, or the slot was lost within it. The rest
+            // are dropped on the counted path, never left to wait one budget each.
+            if (bounded) {
+                try {
+                    spdlog::error("Gateway forwarding: {} synthetic outcome(s) not recorded: no "
+                                  "response ingest permit within the wait budget (the database "
+                                  "is saturated); counted on "
+                                  "yuzu_server_response_ingest_dropped_total{{reason="
+                                  "\"ingest_gate_timeout\"}}, their executions can stay running",
+                                  outcomes.size() - i);
+                } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+                }
+            }
+            for (std::size_t j = i; j < outcomes.size(); ++j) {
+                try {
+                    note_ingest_gate_timeout(outcomes[j].response.command_id(),
+                                             outcomes[j].agent_id);
+                } catch (...) { // NOLINT(bugprone-empty-catch): counted best effort
+                }
+            }
+            return;
+        }
+        try {
+            if (synthetic_apply_for_test_)
+                synthetic_apply_for_test_(o);
+            else
+                process_gateway_response(o.agent_id, o.response, protective);
+        } catch (...) {
+            try {
+                spdlog::error("Gateway forwarding: applying the synthetic outcome for agent {} "
+                              "command {} threw; not retried (not idempotent), so the execution "
+                              "can stay running until an operator cancels it",
+                              yuzu::log_id_token(o.agent_id),
+                              yuzu::log_id_token(o.response.command_id()));
+            } catch (...) { // NOLINT(bugprone-empty-catch): last resort
+            }
+        }
+    }
+}
+
 void AgentServiceImpl::process_gateway_response(const std::string& agent_id,
-                                                const pb::CommandResponse& resp) {
+                                                const pb::CommandResponse& resp,
+                                                bool protective_terminal) {
     const GatewayFrameScope from_gateway; // #2673: read by notify_exec_tracker
+    // Response ingest admission (response_ingest_gate.hpp), shared with the direct Subscribe
+    // loop: the calling forwarder stops reading its gateway stream until a permit of the gateway
+    // path is free (direct streams cannot take its reserved share). A wait past the budget drops
+    // the frame on the counted path, well inside the gateway's 30 s send-stall. The terminal
+    // answer of a protective batch (decided by the forwarder from the batch's command, governance
+    // F2) takes the protective route instead.
+    const auto ingest_permit = ingest_gate_.enter(protective_terminal ? IngestPath::kProtective
+                                                                      : IngestPath::kGateway);
+    if (!ingest_permit.admitted()) {
+        note_ingest_gate_timeout(resp.command_id(), agent_id);
+        // Registry audit rows are still owed (see the Subscribe twin); no trailer on this path,
+        // so the hook's counter and log line are the signal.
+        (void)audit_registry_frame_past_gate(agent_id, resp);
+        return;
+    }
     if (resp.status() == pb::CommandResponse::RUNNING) {
         // Intercept __timing__ metadata
         if (resp.output().starts_with("__timing__|")) {
@@ -2529,6 +2834,47 @@ void AgentServiceImpl::note_unverified_frame(const std::string& command_id,
                      UnverifiedFrameRegistry::kDefaultMaxAgeSeconds, yuzu::log_id_token(agent_id));
 }
 
+void AgentServiceImpl::note_ingest_gate_timeout(const std::string& command_id,
+                                                const std::string& agent_id) {
+    metrics_
+        .counter("yuzu_server_response_ingest_dropped_total", {{"reason", "ingest_gate_timeout"}})
+        .increment();
+    // No database here: the frame timed out because the database is the bottleneck. The
+    // in-memory record makes every later read of this pair report it as not fully stored.
+    if (!command_id.empty())
+        note_unverified_frame(command_id, agent_id);
+    static RefusalLogThrottle gate_log(std::chrono::seconds(60));
+    if (gate_log.should_warn(agent_id))
+        spdlog::warn("[ingest] response frame for command={} agent={} dropped: no ingest permit "
+                     "within the wait budget (the database is saturated; the frame is counted on "
+                     "ingest_dropped_total{{reason=ingest_gate_timeout}})",
+                     yuzu::log_id_token(command_id), yuzu::log_id_token(agent_id));
+}
+
+bool AgentServiceImpl::stop_budget_spent() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto deadline = stop_apply_deadline_.load(std::memory_order_acquire);
+    if (deadline == 0) {
+        const auto mine =
+            now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(kStopApplyBudget)
+                      .count();
+        // The first call to see shutdown sets the deadline; every later call reads it.
+        if (stop_apply_deadline_.compare_exchange_strong(deadline, mine, std::memory_order_acq_rel))
+            deadline = mine;
+    }
+    return now >= deadline;
+}
+
+void AgentServiceImpl::note_stop_budget_drop(const std::string& command_id,
+                                             const std::string& agent_id) {
+    metrics_.counter("yuzu_server_response_ingest_dropped_total", {{"reason", "stop_budget"}})
+        .increment();
+    // No database: the answer is reported as not fully stored by every later read in this
+    // process (none, at shutdown; the record is what a test or a late reader sees).
+    if (!command_id.empty())
+        note_unverified_frame(command_id, agent_id);
+}
+
 bool AgentServiceImpl::unverified_frame_seen(const std::string& command_id,
                                              const std::string& agent_id) {
     return unverified_frames_.contains(command_id, agent_id, steady_seconds_now());
@@ -2553,6 +2899,15 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     auto* tracker = execution_tracker_.load(std::memory_order_acquire);
     if (!tracker)
         return;
+    // Response ingest admission: a frame whose store gave its permit back for a connection retry
+    // and did not regain it before its deadline runs no further database work. The store counted
+    // it (ingest_dropped_total{reason=ingest_gate_timeout}); the in-memory record makes the pair
+    // read as not fully stored, as for a lost answer whose tracker row could not be written.
+    if (ingest_gate_.this_thread_lost_slot()) {
+        if (!command_id.empty())
+            note_unverified_frame(command_id, agent_id);
+        return;
+    }
     // HA WS-1(1b): the execution id was resolved ONCE for this frame from the PG-backed
     // command_execution record (shared across replicas), not an in-process map — a response
     // landing on a different server instance than the one that dispatched it still resolves. An

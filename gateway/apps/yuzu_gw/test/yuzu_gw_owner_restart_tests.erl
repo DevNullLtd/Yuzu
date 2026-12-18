@@ -41,6 +41,8 @@ owner_restart_test_() ->
                      fun crashed_owner_sends_disconnected/0}},
       {timeout, 60, {"stream still open: the session is re-established and a command reaches "
                      "the agent, with no reconnect", fun open_stream_is_recovered/0}},
+      {timeout, 60, {"refused for a long register queue: the session ends, and the reason says "
+                     "overloaded", fun recovery_refused_for_the_queue/0}},
       {timeout, 60, {"a restarted owner keeps the agent's hostname, in its info and in the "
                      "registry row", fun restarted_owner_keeps_hostname/0}},
       {timeout, 60, {"stream gone: DISCONNECTED only, no resurrection, no child left",
@@ -164,6 +166,31 @@ open_stream_is_recovered() ->
                                              #{}),
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"or-cmd-1">>) > 0 end, ?PROMPT_MS)),
     ?assertEqual([recovered], outcomes()).
+
+%% A refusal with a return time is the gateway's own queue, not a failed server.
+recovery_refused_for_the_queue() ->
+    {ok, _} = application:ensure_all_started(yuzu_gw),
+    #{owner := Owner, relay := Relay} = start_relayed(<<"or-overloaded">>),
+    Test = self(),
+    Handler = {?MODULE, why},
+    ok = telemetry:attach(Handler, [yuzu, gw, agent, owner_restart],
+                          fun(_, _, Meta, _) -> Test ! {restart, Meta} end, none),
+    ok = meck:new(yuzu_gw_upstream_regulator, [passthrough, no_link]),
+    try
+        ok = meck:expect(yuzu_gw_upstream_regulator, ask,
+                         fun(_Class, _Deadline) -> {error, {overloaded, 5000}} end),
+        Mon = monitor(process, Relay),
+        exit(Owner, kill),
+        receive {restart, Meta} ->
+                ?assertMatch(#{outcome := disconnected_only, why := overloaded}, Meta)
+        after 10000 -> error(no_outcome)
+        end,
+        %% The stream is closed, so the agent registers again by itself.
+        receive {'DOWN', Mon, process, Relay, _} -> ok after 5000 -> error(stream_open) end
+    after
+        meck:unload(yuzu_gw_upstream_regulator),
+        telemetry:detach(Handler)
+    end.
 
 %% The owner keeps the hostname alone, so a restarted owner must
 %% rebuild it from the owner table's copy of the start arguments. Both the

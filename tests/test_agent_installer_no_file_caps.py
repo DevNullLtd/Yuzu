@@ -67,6 +67,10 @@ def run_installer(script: pathlib.Path, args, *, caps: bool, setcap: bool, getca
         d = pathlib.Path(d)
         stubs = d / "stubs"
         stubs.mkdir()
+        # File capabilities are a Linux concept: on any other host the installer takes its macOS
+        # branch, which never reads them, and every executed case would pass vacuously or fail.
+        # The stub makes the script take its Linux branch wherever this test runs.
+        _stub(stubs, "uname", 'echo Linux')
         if getcap == "stderr":
             _stub(stubs, "getcap", 'echo "Failed to get capabilities of file $1" >&2; exit 0')
         elif getcap == "rc1":
