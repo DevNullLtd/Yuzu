@@ -6,14 +6,18 @@
  * Fixture provenance: the certificates are the committed discover corpus (cert_corpus_fixtures.hpp); a PEM, a
  * TRUSTED CERTIFICATE and a key block are built from them in the test. Nothing is a capture.
  *
- * NOT COVERED HERE (filed): the OS binding of the certificate-file reader (make_cert_file_reader in
- * protocols_reader.cpp, which no test links; its bound is chosen in read_cert_object, which a case here reaches), the
- * wipe of a configuration text in with_file, and the plugin seam's action_failed trailer and status.
+ * WHERE THE EDGES ARE TESTED. The OS binding of the certificate-file reader (make_cert_file_reader in
+ * protocols_reader.cpp, which no test links) chooses its bound in read_cert_object, which a case here reaches. The
+ * wipe of a configuration text in with_file is the owner's destructor, observed in test_certificates_protocols_legs.cpp.
+ * The plugin seam's action_failed trailer and status are test_certificates_discover.cpp's contained-run cases, which run
+ * this action's driver beside the others. The closed vocabularies of the definition are tests/test_certificates_definition.py's.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - driver: a digest compared without the prefix, a resumed source read as complete when it ended before its
  *    cursor row, a cursor that repeats when the clock ran out before it moved, or a gap not counted fails the
  *    paging cases; a cursor read before the request is checked or after a boundary call fails the cursor cases.
+ *  - certificate read: a bound other than kMaxObjectBytes, or a buffer the caller is never handed, fails the object-bound
+ *    case here and the file-read wipe case in test_certificates_protocols_legs.cpp.
  *  - resolver: framing by anything but discover's parse_cert_file (a TRUSTED CERTIFICATE hashed whole), a use
  *    rule applied before the memo instead of after it, a missing guard on the scratch buffer, a path judged
  *    after the read, or a status mapped to the wrong token or gap fails the resolver cases.

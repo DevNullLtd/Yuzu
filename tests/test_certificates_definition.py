@@ -35,6 +35,8 @@ CERT_COVERAGE = SHARED / "cert_coverage.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
 CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
+GOVERNOR = PLUGIN_SRC / "certificates_governor.hpp"
+CONTAINED = PLUGIN_SRC / "certificates_contained.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
 README = REPO_ROOT / "agents" / "plugins" / "certificates" / "README.md"
 
@@ -360,6 +362,41 @@ def _resolve_table() -> list:
     return names
 
 
+def _enum_tokens(enum: str) -> list:
+    """The tokens of protocols_model.hpp's `token(<enum>)` switch, in the enum's order."""
+    m = re.search(rf"constexpr std::string_view token\({enum} \w+\) \{{(.*?)\n\}}", _text(PROTOCOLS_MODEL), re.S)
+    assert m, f"token({enum}) not found in protocols_model.hpp"
+    out = re.findall(rf'case {enum}::\w+:\s*return "(\w+)";', m.group(1))
+    assert out, f"token({enum}) has no cases"
+    return out
+
+
+def _source_kinds_of_specs() -> list:
+    """The source kinds protocols_legs.hpp gives a SourceSpec: the literals of its `spec_of(..., "<kind>")` calls."""
+    kinds = []
+    for kind in re.findall(r'spec_of\([^;]*?,\s*"(\w+)"\);', _text(PROTOCOLS_LEGS)):
+        if kind not in kinds:
+            kinds.append(kind)
+    assert kinds, "no spec_of call found in protocols_legs.hpp"
+    return kinds
+
+
+def _trailer_statuses() -> list:
+    """The first literal of every `trailer("<status>", ...)` call of the one driver and the protocols action."""
+    found = []
+    for path in (DISCOVER, PROTOCOLS_ACTION):
+        for status in re.findall(r'\btrailer\(\s*"(\w+)"', _text(path)):
+            if status not in found:
+                found.append(status)
+    return found
+
+
+def _coverage_state_tokens() -> list:
+    m = re.search(r"kCoverageStateTokens\s*=\s*\{([^}]*)\}", _text(CERT_COVERAGE))
+    assert m, "kCoverageStateTokens not found in cert_coverage.hpp"
+    return re.findall(r'"(\w+)"', m.group(1))
+
+
 def _struct_shape(doc_marker: str) -> list:
     """The column names of a row shape documented as `kind|a|b|c` on the line before the struct that holds it."""
     m = re.search(rf"/// `({doc_marker}(?:\|\w+)+)`", _text(PROTOCOLS_MODEL))
@@ -444,6 +481,64 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
         resolve = re.search(r"resolve token: (.*?)\. unreadable", columns["field_11"]["description"])
         self.assertTrue(resolve, "field_11 lists no resolve tokens")
         self.assertEqual([t.strip() for t in resolve.group(1).replace(" or ", ", ").split(",")], _resolve_table())
+
+    def test_each_closed_vocabulary_in_the_column_text_is_the_header_enum(self):
+        columns = {c["name"]: c["description"] for c in _protocols()["spec"]["result"]["columns"]}
+
+        def after(column: str, lead: str) -> str:
+            """The text of `column` from `lead` to the end of its sentence group (the next `. ` or `: `)."""
+            text = columns[column]
+            at = text.find(lead)
+            self.assertGreaterEqual(at, 0, f"{column} does not say {lead!r}")
+            return text[at + len(lead):]
+
+        def listed(column: str, lead: str, close: str = ")") -> list:
+            """`a, b or c` read after `lead`, up to `close`."""
+            m = re.match(rf"([\w ,]+?){re.escape(close)}", after(column, lead))
+            self.assertTrue(m, f"{column}: no list after {lead!r}")
+            return [t.strip() for t in m.group(1).replace(" or ", ", ").split(",")]
+
+        def in_order(column: str, lead: str, tokens: list) -> None:
+            """Each token is named in the sentence after `lead`, in the enum's order (prose between them is allowed)."""
+            sentence = re.match(r"[^.]*(?:\.[^ ][^.]*)*", after(column, lead)).group(0)
+            at = 0
+            for token in tokens:
+                hit = re.compile(rf"\b{re.escape(token)}\b").search(sentence, at)
+                self.assertTrue(hit, f"{column}: {token!r} is not named after {lead!r}, in order")
+                at = hit.end()
+
+        cases = [
+            ("family", listed("field_1", "the family ("), _enum_tokens("Family")),
+            ("role", listed("field_3", "the role of the setting or service ("), _enum_tokens("Role")),
+            ("coverage state", listed("field_3", "coverage: the state ("), _coverage_state_tokens()),
+            ("reference kind", listed("field_8", "the reference kind ("), _enum_tokens("RefKind")),
+            ("source kind", listed("field_2", "coverage: the source kind ("), _source_kinds_of_specs()),
+            ("trailer status", listed("field_1", "protocols: the status, ", "."), _trailer_statuses()),
+        ]
+        for name, in_text, in_header in cases:
+            with self.subTest(vocabulary=name):
+                # an enum is spelled in its order; the source kinds and the statuses are found in the code in the order
+                # the code meets them, so those two are compared as sets
+                if name in ("source kind", "trailer status"):
+                    self.assertEqual(sorted(in_text), sorted(in_header))
+                else:
+                    self.assertEqual(in_text, in_header)
+        with self.subTest(vocabulary="status reasons"):
+            # the reasons a protocols trailer carries: each is a quoted token some code emits, and every internal_error
+            # reason the one driver, the contained runner and the protocols request check write is listed
+            stated = [t for t in re.match(r"([\w ,]+?),? whose trailer", after("field_2", 'protocols: the reason, or "-" (')
+                                          .replace(" or ", ", ")).group(1).split(",")]
+            stated = [t.strip() for t in stated if t.strip()]
+            emitters = "\n".join(_text(p) for p in (DISCOVER, PROTOCOLS_ACTION, GOVERNOR, CONTAINED))
+            for token in stated:
+                self.assertIn(f'"{token}"', emitters, f"field_2 lists {token!r}, which no code emits")
+            written = set(re.findall(r'"internal_error",\s*"(\w+)"', emitters))
+            self.assertTrue(written, "no internal_error reason found in the sources")
+            self.assertLessEqual(written, set(stated), "an internal_error reason the code writes is not listed in field_2")
+        with self.subTest(vocabulary="origin"):
+            in_order("field_4", "proto: the origin (", _enum_tokens("Origin"))
+        with self.subTest(vocabulary="use"):
+            in_order("field_12", "binding: the use, ", _enum_tokens("Use"))
 
     def test_every_reason_constant_is_in_the_table(self):
         declared = _declared_reasons()
