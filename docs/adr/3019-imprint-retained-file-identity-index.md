@@ -245,6 +245,10 @@ only when a second consumer needs the same reader.
   rehashing. No guarantee is made that the tag's key stays out of an image: a copied key proves nothing, so a
   tag is relied on only with a continuity record, and a device that cannot show its continuity records are
   its own, or finds its key missing, treats every tag as a lead.
+  This build holds no continuity record and tells a copy by the volume's root identity: a volume whose root
+  answers with another identity is rebuilt by rehashing, and a restore that keeps the root identity is judged
+  file by file, so a file whose size or times differ is hashed again and a file that matches keeps its row and
+  its digest.
 - Where the platform has an attribute namespace that only privileged processes can read or write, the
   tag lives there, so a standard user can neither strip it nor copy it.
 - A failure to write a tag never stops a file being indexed; it is reported.

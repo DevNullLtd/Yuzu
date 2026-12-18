@@ -228,6 +228,14 @@ file replaced by another that took the same id, size and times is not told apart
 decision; this build stores it nowhere and no row reports it. Two files that took the same id in the same
 second are not told apart by the incarnation either.
 
+**A restore that keeps the volume's identity.** A copy is told apart from the volume it replaces by the root
+identity alone (the volume's root answering with another identity is a replaced volume: its old entries are
+removed and its walk begins again as the baseline). A backup restore, a snapshot revert or a clone that keeps the
+root identity is judged file by file instead, by the same decision as any other pass. A file whose size or times
+differ from the stored row is hashed again; a file that matches keeps its row and its digest, and rests on the
+basis the decision reports (`times_only` where either side has no incarnation). This build holds no continuity
+record, so a digest it keeps through such a restore rests on the file's stored evidence alone (ADR-3019 D10).
+
 **What an answer says.** The index's verdict is `complete` only when nothing is left out, and otherwise
 `partial` with each reason and the count it holds: excluded directories, cloud placeholders, evicted and
 unadmitted subtrees, unsupported volumes, volumes or scopes being reconciled, scopes whose work failed or
