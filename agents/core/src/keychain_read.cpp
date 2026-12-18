@@ -6,7 +6,7 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared)
 
-#include "win_bounded_run.hpp" // the single-flight shell the discover reads below use (portable)
+#include "bounded_run.hpp" // the single-flight shell the discover reads below use (portable)
 
 #include <spdlog/spdlog.h>
 
@@ -232,15 +232,15 @@ KeychainReadResult secitem_keychain_read(const std::string&) {
 #endif
 
 // ---- the reads of the certificates plugin's discover action (ADR-3010) ----------------------------------
-// One exported function each, on detail::bounded_single_flight through win::detail::run_bounded_read, with its
+// One exported function each, on detail::bounded_single_flight through bounded_run::run_bounded_read, with its
 // own never-destroyed slot: a hung read pins one worker of its own kind and never takes a slot of another
 // read or of the shared bounded_call ceiling.
 
 namespace {
 
-SingleFlightSlot& g_keychain_page_slot = win::detail::new_slot();
-SingleFlightSlot& g_keychain_list_slot = win::detail::new_slot();
-SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
+SingleFlightSlot& g_keychain_page_slot = bounded_run::new_slot();
+SingleFlightSlot& g_keychain_list_slot = bounded_run::new_slot();
+SingleFlightSlot& g_trust_settings_slot = bounded_run::new_slot();
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 
@@ -674,7 +674,7 @@ KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const 
                                         std::size_t max_items, std::size_t max_bytes,
                                         std::chrono::milliseconds deadline) {
     // The worker owns copies of the request: it can outlive this call.
-    return win::detail::run_bounded_read<KeychainPage>(
+    return bounded_run::run_bounded_read<KeychainPage>(
         g_keychain_page_slot, deadline, "keychain_page",
         [path = keychain_path, floor = floor_id, max_items, max_bytes] {
             return keychain_page_raw(path, floor, max_items, max_bytes);
@@ -682,31 +682,31 @@ KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const 
 }
 
 KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline) {
-    return win::detail::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list",
+    return bounded_run::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list",
                                                        [] { return keychain_list_raw(); });
 }
 
 TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
                                                    std::size_t max_items, std::size_t max_bytes,
                                                    std::chrono::milliseconds deadline) {
-    return win::detail::run_bounded_read<TrustSettingsRead>(
+    return bounded_run::run_bounded_read<TrustSettingsRead>(
         g_trust_settings_slot, deadline, "trust_settings_page",
         [domain, floor = floor_id, max_items, max_bytes] { return trust_settings_raw(domain, floor, max_items, max_bytes); });
 }
 
 KeychainPage read_keychain_page_bounded_for_test(std::chrono::milliseconds deadline,
                                                  const std::function<KeychainPage()>& reader) {
-    return win::detail::run_bounded_read<KeychainPage>(g_keychain_page_slot, deadline, "keychain_page", reader);
+    return bounded_run::run_bounded_read<KeychainPage>(g_keychain_page_slot, deadline, "keychain_page", reader);
 }
 
 KeychainList read_keychain_search_list_bounded_for_test(std::chrono::milliseconds deadline,
                                                         const std::function<KeychainList()>& reader) {
-    return win::detail::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list", reader);
+    return bounded_run::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list", reader);
 }
 
 TrustSettingsRead read_trust_settings_page_bounded_for_test(std::chrono::milliseconds deadline,
                                                             const std::function<TrustSettingsRead()>& reader) {
-    return win::detail::run_bounded_read<TrustSettingsRead>(g_trust_settings_slot, deadline, "trust_settings_page",
+    return bounded_run::run_bounded_read<TrustSettingsRead>(g_trust_settings_slot, deadline, "trust_settings_page",
                                                             reader);
 }
 

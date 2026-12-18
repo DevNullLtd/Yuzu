@@ -220,7 +220,7 @@ YUZU_EXPORT KeychainReadResult read_keychain_bounded_for_test(const std::string&
 // The reads of the certificates plugin's `discover` action (ADR-3010): a keychain page, the keychain
 // search list and the trust settings of a domain. They are NOT built on read_keychain_bounded or
 // bounded_call_ex: each is one exported function on detail::bounded_single_flight with a slot and a
-// deadline of its own (ADR-3008 D1, D2), through the shell win_bounded_run.hpp provides, so at most one
+// deadline of its own (ADR-3008 D1, D2), through the shell bounded_run.hpp provides, so at most one
 // worker of each is ever abandoned and none takes a slot of the shared bounded_call ceiling. The worker owns
 // every CoreFoundation object; the caller gets copies. Every field of a result but `status` is meaningful
 // only when status == Completed. The reads above, their driver and their 2000 cap are not touched.

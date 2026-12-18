@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3002 (acquisition ladder; the in-process native calls these reads make)
 related: ["3002-acquisition-ladder", "0016-agent-daily-sync-framework"]
-context-refs: ["agents/core/include/yuzu/agent/bounded_single_flight.hpp", "agents/core/include/yuzu/agent/bounded_status.hpp", "agents/core/src/win_bounded_run.hpp", "agents/shared/bounded_wait.hpp", "tests/test_bounded_os_call_lexical.py", "docs/cpp-conventions.md"]
+context-refs: ["agents/core/include/yuzu/agent/bounded_single_flight.hpp", "agents/core/include/yuzu/agent/bounded_status.hpp", "agents/core/src/bounded_run.hpp", "agents/shared/bounded_wait.hpp", "tests/test_bounded_os_call_lexical.py", "docs/cpp-conventions.md"]
 ---
 
 # ADR-3008: bounded OS calls live in agent-core

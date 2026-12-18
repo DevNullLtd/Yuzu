@@ -9,7 +9,7 @@
 
 #include <yuzu/agent/process_detail_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,7 +45,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one listing in flight.
-SingleFlightSlot& g_process_detail_slot = win::detail::new_slot();
+SingleFlightSlot& g_process_detail_slot = bounded_run::new_slot();
 
 namespace sh = yuzu::shared;
 
@@ -337,7 +337,7 @@ sh::ProcessDetailList read_all() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text. The
 // worker captures nothing, so nothing of the caller's frame is touched after it returns.
 ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
-    return win::detail::run_bounded_read<ProcessDetailRead>(
+    return bounded_run::run_bounded_read<ProcessDetailRead>(
         g_process_detail_slot, deadline, "process_detail", [] {
             ProcessDetailRead out;
             out.list = read_all();
