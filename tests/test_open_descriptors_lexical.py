@@ -358,9 +358,10 @@ def win_findings(win: str) -> list[str]:
     code = lexh.lex(win)
     ident = lexh.lex(win, keep_strings=False)
 
-    def once(pattern, what: str, text: str = ident):
-        if len(re.findall(pattern, text)) != 1:
-            out.append(f"{WIN_TU}: {what}, written once")
+    def once(pattern, what: str, text: str = ident, jobs: int = 1):
+        """`jobs` is how many probe jobs the TU has that make the call: the listing's and the reopen's."""
+        if len(re.findall(pattern, text)) != jobs:
+            out.append(f"{WIN_TU}: {what}, written " + ("once" if jobs == 1 else "once in each probe job"))
 
     for pattern in (WIN_BANS, WIN_RELEASE, WIN_DIRECT_NT):
         for m in pattern.finditer(ident):
@@ -375,9 +376,9 @@ def win_findings(win: str) -> list[str]:
     once(WIN_DUPLICATE_FN, "the duplicate is made by the one function that starts with the call")
     once(r"\bduplicate_for_probe\s*\(\s*process\b", "the duplicate is asked for")
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
-    once(WIN_HELD_MADE, "the duplicate's name is in the probe registry")
+    once(WIN_HELD_MADE, "the duplicate's name is in the probe registry", jobs=2)
     once(WIN_HELD_NAMED, "the duplicate is named before the job takes it")
-    once(WIN_HELD_ORDER, "the duplicate's name is destroyed after its close")
+    once(WIN_HELD_ORDER, "the duplicate's name is destroyed after its close", jobs=2)
     if WIN_OBJECT_READ.search(ident):
         out.append(f"{WIN_TU}: reads a kernel object address")
     once(WIN_OBJECT_KEY, "the probe key is the pid, creation stamp and value of the handle")
@@ -387,12 +388,12 @@ def win_findings(win: str) -> list[str]:
     once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
     for member in ("query_system", "volume", "file", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
-    once(r"\bnt\s*\.\s*compare\s*\(", "one handle comparison")
+    once(r"\bnt\s*\.\s*compare\s*\(", "one handle comparison", jobs=2)
     for member, shape, const, value in WIN_NT_CALLS:
         once(shape, f"the {member} query is asked of the job's duplicate with {const}")
         once(rf"\bconstexpr\s+ULONG\s+{const}\s*=\s*{value}\s*;", f"{const} is {value}")
     once(r'"CompareObjectHandles"', "the comparison is resolved by name", code)
-    once(r"\bsame_as_parked\s*\(", "one same_as_parked")
+    once(r"\bsame_as_parked\s*\(", "one same_as_parked", jobs=2)
     once(WIN_RUN, "the lane thread reads retired and compares the duplicate with the parked ones "
                   "before any query")
     if WIN_COMPARISON.search(factory_body(ident)):

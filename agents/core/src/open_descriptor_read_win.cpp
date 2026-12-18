@@ -11,6 +11,8 @@
  *     duplicates or queries a duplicate a probe holds;
  *   - the three queries on a duplicate (device type, standard information, name) are made only by
  *     the probe job, on a probe lane, and stop once that thread is retired;
+ *   - the one reopen of a duplicate asks FILE_READ_ATTRIBUTES and SYNCHRONIZE and nothing else: no data
+ *     right is asked in this file, and nothing reads, seeks or maps what a handle names;
  *   - a handle snapshot holds kernel object addresses: nothing here reads one, so none reaches a
  *     probe key, row, log or error;
  *   - nothing here closes a handle by name: every close is an owner's destructor.
@@ -36,10 +38,13 @@
 #include "guard_win_handle.hpp"
 #include "open_descriptor_probe_lane.hpp"
 #include "open_descriptor_read_seam.hpp"
+#include "open_descriptor_reopen_win.hpp"
 
+#include <yuzu/agent/open_descriptor_hash.hpp> // kDescriptorHashBaseDeadline
 #include <yuzu/agent/open_descriptor_read.hpp> // kOpenDescriptorsDeadline
 
 #include <bounded_wait.hpp> // time_budget_spent (agents/shared)
+#include <open_descriptors_hash.hpp> // windows_reopen_refusal, windows_call_outcome
 #include <open_descriptors_win.hpp>
 
 #include <algorithm>
@@ -71,6 +76,13 @@ constexpr std::chrono::milliseconds kDescriptorProbeStall{250};
 constexpr std::size_t kMaxParkedDescriptorProbes = 32;
 static_assert(kDescriptorProbeStall < kOpenDescriptorsDeadline - kOpenDescriptorsDeadline / 4,
               "a probe can start under the default deadline");
+
+/// How long the reopen of a handle may take before its probe is retired. Provisional until the lab run of the
+/// hash measures the reopen alone (docs/adr/3008-bounded-os-calls-in-agent-core.md D6). It stays under the
+/// deadline a hash gets before its first byte, so a stuck probe answers `stalled`, not a driver timeout.
+constexpr std::chrono::milliseconds kDescriptorReopenStall{1000};
+static_assert(kDescriptorReopenStall < kDescriptorHashBaseDeadline,
+              "a reopen can stall inside the deadline a hash has before its first byte");
 
 /// A parked probe thread outlives the listing that started it, so this reference is never released
 /// (the new_slot() rule).
@@ -358,6 +370,7 @@ void query_device_and_standard(const NtApi& nt, const KernelHandle& duplicate,
     if (out.device_status != 0)
         return; // no name query unless the device type answered
     out.device_type = device.device_type;
+    out.device_characteristics = device.characteristics;
     if (retired)
         return;
     FILE_STANDARD_INFO standard{};
@@ -466,6 +479,43 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
     return {.stalled = true}; // no probe thread could take a job, or no answer inside the stall
 }
 
+/// The reopen of one handle: the duplicate, the queries that say whether it names a regular file on a local
+/// disk device, and the ONE reopen of it that asks attribute rights only. The job owns the duplicate and ends
+/// on the lane thread, after `run` and before its answer is posted; the handle in the answer is the agent's own.
+struct WinReopenJob {
+    std::unique_ptr<HeldProbeHandle> held;
+    KernelHandle duplicate;
+    NtApi nt;
+
+    std::uint64_t held_ticket() const noexcept { return held ? held->ticket() : 0; }
+
+    /// On the lane thread, before any query: a retired probe makes none, and a duplicate of the object a stuck
+    /// probe holds would block as that probe does, so it answers `stalled` and the job closes it.
+    ReopenedFile run(const std::atomic<bool>& retired) noexcept {
+        if (retired)
+            return {}; // nobody reads this answer
+        const auto same_object = [this](void* a, void* b) noexcept { return nt.compare(a, b) != FALSE; };
+        if (held && held->same_as_parked(duplicate.get(), same_object))
+            return {.outcome = sh::DescriptorHashOutcome::stalled};
+        sh::WinFileFacts facts;
+        query_device_and_standard(nt, duplicate, retired, facts);
+        if (retired)
+            return {};
+        if (const auto refused = sh::windows_reopen_refusal(facts)) {
+            const std::uint32_t code = facts.device_status != 0 ? facts.device_win32 : facts.standard_win32;
+            return {.outcome = *refused, .win32 = *refused == sh::DescriptorHashOutcome::failed ? code : 0};
+        }
+        KernelHandle reopened{::ReOpenFile(duplicate.get(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           FILE_FLAG_OPEN_REPARSE_POINT)};
+        if (!reopened) {
+            const std::uint32_t err = ::GetLastError();
+            return {.outcome = sh::windows_call_outcome(err), .win32 = err};
+        }
+        return {.outcome = sh::DescriptorHashOutcome::ok, .file = std::move(reopened)};
+    }
+};
+
 } // namespace
 
 /// One listing: the process snapshot, then the endpoint tables, then the handle snapshot with NUL
@@ -519,6 +569,66 @@ read_windows_descriptors(std::optional<std::uint32_t> only,
     };
     return sh::assemble_windows_descriptor_list(listed.pids, listed.created, files, tables, source,
                                                 std::move(budget));
+}
+
+ReopenedFile reopen_descriptor_file(std::uint32_t pid, std::uint64_t created, std::uint64_t handle_value,
+                                    std::chrono::steady_clock::time_point stop_at) {
+    using Outcome = sh::DescriptorHashOutcome;
+    const auto refused = [](Outcome outcome, std::uint32_t win32 = 0) {
+        ReopenedFile out;
+        out.outcome = outcome;
+        out.win32 = win32;
+        return out;
+    };
+    const NtApi* nt = nt_api();
+    if (!nt)
+        return refused(Outcome::failed, ERROR_PROC_NOT_FOUND);
+    // The handle must be one of the File type that the process holds at the snapshot: an absent value is a closed one.
+    const KernelHandle probe = open_null_device();
+    const HandleSnapshot snapshot = fetch_system_handle_snapshot(*nt);
+    const sh::WinFileHandles files = sh::collect_file_handles(
+        snapshot.bytes(), ::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(probe.get()));
+    if (!files.listed)
+        return refused(Outcome::failed, snapshot.error != 0 ? snapshot.error : sh::kWinInvalidData);
+    const sh::WinPidHandles own = sh::handles_of(files, pid, std::numeric_limits<std::size_t>::max());
+    if (std::ranges::find(own.handles, handle_value, &sh::WinHandleEntry::value) == own.handles.end())
+        return refused(Outcome::descriptor_closed);
+
+    ProcessBinding binding;
+    if (const std::uint32_t err = binding.open(pid); err != 0)
+        return refused(err == sh::kWinInvalidParameter ? Outcome::exited : sh::windows_call_outcome(err), err);
+    const sh::WinLife life = binding.life();
+    if (life.err != 0)
+        return refused(sh::windows_call_outcome(life.err), life.err);
+    if (life.created != created)
+        return refused(Outcome::pid_reused);
+    if (life.exited != 0)
+        return refused(Outcome::exited);
+
+    // The probe waits for the stall or for the time the call has left, whichever is shorter.
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        stop_at - std::chrono::steady_clock::now());
+    if (left <= std::chrono::milliseconds::zero())
+        return refused(Outcome::timeout);
+    ProbeLane<WinReopenJob> reopen_lane{g_probe_registry, kMaxParkedDescriptorProbes};
+    const ProbeKey key{pid, created, handle_value};
+    if (reopen_lane.stuck(key))
+        return refused(Outcome::stalled);
+    auto held = std::make_unique<HeldProbeHandle>(g_probe_registry);
+    std::uint32_t duplicate_err = 0;
+    auto answered = reopen_lane.ask(
+        key, (std::min)(kDescriptorReopenStall, left), [&]() noexcept -> std::optional<WinReopenJob> {
+            KernelHandle duplicate = duplicate_for_probe(binding.process.get(), handle_value, duplicate_err);
+            if (!duplicate)
+                return std::nullopt;
+            held->hold(::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(duplicate.get()));
+            return WinReopenJob{std::move(held), std::move(duplicate), *nt};
+        });
+    if (answered)
+        return std::move(*answered);
+    if (answered.error() == ProbeMiss::no_job)
+        return refused(sh::windows_call_outcome(duplicate_err), duplicate_err);
+    return refused(Outcome::stalled); // no probe thread could take a job, or no answer inside the stall
 }
 
 } // namespace yuzu::agent::detail
