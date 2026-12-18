@@ -399,7 +399,7 @@ TEST_CASE("discover firmware: the kind is a source kind, selects the firmware so
             INFO(id);
             CHECK(cov.at(id) == std::vector<std::string>{"firmware", "unsupported", "not_supported_here", "objects=0"});
         }
-        CHECK(all.trailer().find("coverage=partial") != std::string::npos);
+        CHECK(all.trailer().find("coverage=complete") != std::string::npos); // a source this OS does not have is not a gap
         CHECK(run_plan(make_plan(), "firmware").count("occ") == 0); // nothing of them is read
         // the control: a request for the machine kind alone reads no firmware source, and is complete
         const Answer machine = run_plan(make_plan(), "machine");

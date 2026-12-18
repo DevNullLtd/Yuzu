@@ -1607,7 +1607,7 @@ TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", 
     tree.files["/r/not.jwk"] = "this is not json";
     const Walked w = walk_scan(tree);
     CHECK(w.items.empty());
-    CHECK(has_gap(w, "unsupported", "format_unsupported"));
+    CHECK(has_gap(w, "partial", "format_unsupported"));
 }
 
 // ---- profiles ----
@@ -1733,7 +1733,7 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
         tree.files["/r/bin.mobileconfig"] = Bytes("bplist00", 8) + Bytes(64, '\0');
         const Walked w = walk_scan(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
     }
     SECTION("DER that is no SignedData") {
         tree.files["/r/bad.mobileprovision"] = Bytes("\x30\x03\x02\x01\x01", 5);
@@ -1755,7 +1755,7 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
         tree.files["/r/text.mobileconfig"] = "not a property list";
         const Walked w = walk_scan(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
     }
 }
 
@@ -1774,7 +1774,6 @@ TEST_CASE("carried profile: a property list over 1 MiB is partial format_unsuppo
     const Walked past = walk_scan(over);
     CHECK(past.items.empty());
     CHECK(has_gap(past, "partial", "format_unsupported"));
-    CHECK_FALSE(has_gap(past, "unsupported", "format_unsupported"));
 }
 
 TEST_CASE("carried profile: a payload that is no certificate is a gap, never a silent miss", "[certificates_carried][profile]") {

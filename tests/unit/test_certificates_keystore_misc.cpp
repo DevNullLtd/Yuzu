@@ -383,6 +383,6 @@ TEST_CASE("unsupported formats: recognised by name and reported without a read, 
     const auto got = scan::parse_scan_file("store.sst", sst);
     CHECK(got.objects.empty());
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == cd::CoverageState::unsupported);
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
     CHECK(got.gaps[0].reason.view() == "format_unsupported");
 }

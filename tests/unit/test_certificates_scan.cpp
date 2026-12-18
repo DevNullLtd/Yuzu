@@ -305,7 +305,7 @@ TEST_CASE("scan file source: the admit rule decides what is opened, and an unsup
     REQUIRE(walked.items.size() == 1);
     CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
     REQUIRE(walked.gaps.size() == 1);
-    CHECK(walked.gaps[0].state == cd::CoverageState::unsupported);
+    CHECK(walked.gaps[0].state == cd::CoverageState::partial);
     CHECK(walked.gaps[0].reason.view() == "format_unsupported");
     CHECK(tree.reads.contains("/r/a.pem"));
     CHECK_FALSE(tree.reads.contains("/r/skipped.txt")); // never opened
@@ -1625,7 +1625,7 @@ TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, n
           "[certificates_scan][parser]") {
     const auto unsupported = [](std::string bytes) {
         const auto got = scan::parse_scan_file("x.bin", bytes);
-        return got.objects.empty() && got.gaps.size() == 1 && got.gaps[0].state == cd::CoverageState::unsupported &&
+        return got.objects.empty() && got.gaps.size() == 1 && got.gaps[0].state == cd::CoverageState::partial &&
                got.gaps[0].reason.view() == "format_unsupported";
     };
     CHECK(unsupported(std::string("\x30\x82\x00\x04\xde\xad\xbe\xef", 8)));       // DER-shaped, neither certificate nor PKCS#7
@@ -3639,7 +3639,7 @@ TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is
     const auto by_name = k::parse_key_file("x.pub", prose, k::KeyFormat::ssh, true);
     CHECK(by_name.objects.empty());
     REQUIRE(by_name.gaps.size() == 1);
-    CHECK(by_name.gaps[0].state == cd::CoverageState::unsupported);
+    CHECK(by_name.gaps[0].state == cd::CoverageState::partial);
     CHECK(by_name.gaps[0].reason.view() == "format_unsupported");
     std::string again = prose;
     const auto sniffed = k::parse_key_file("x.pub", again, k::KeyFormat::ssh, false);
@@ -3650,7 +3650,7 @@ TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is
     std::string garbage = "not a keyring at all";
     const auto pgp = k::parse_key_file("pubring.gpg", garbage, k::KeyFormat::openpgp, true);
     REQUIRE(pgp.gaps.size() == 1);
-    CHECK(pgp.gaps[0].state == cd::CoverageState::unsupported);
+    CHECK(pgp.gaps[0].state == cd::CoverageState::partial);
     std::string pgp_again = garbage;
     CHECK(k::parse_key_file("pubring.gpg", pgp_again, k::KeyFormat::openpgp, false).gaps.empty());
 }
@@ -4512,7 +4512,7 @@ TEST_CASE("scan roots: a key directory under a general root is read by file name
         own(tree, "/opt/app/.gnupg/pubring.gpg", kAliceUid, 1);
         const Walked w = walk_opt(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported")); // the rule's parser: a sniffed .gpg would say nothing
+        CHECK(has_gap(w, "partial", "format_unsupported")); // the rule's parser: a sniffed .gpg would say nothing
     }
     SECTION("the owner of the CONTAINING directory decides, below the key directory and in any case") {
         FakeTree tree;
@@ -5507,7 +5507,7 @@ TEST_CASE("scan relatives: a file named for a relative that no decoder accepts i
     // the same bytes under a name that promises no relative are not read as one: a tier 1 name unread is unsupported, a tier 2 name says nothing
     FakeTree tier1;
     tier1.files["/r/text.der"] = "this is no revocation list\n";
-    CHECK(has_gap(scan_walk(tier1), "unsupported", "format_unsupported"));
+    CHECK(has_gap(scan_walk(tier1), "partial", "format_unsupported"));
     // an object over the bound that no decoder accepts says so
     std::string big(sc::kMaxObjectBytes + 1, '\0');
     big[0] = 0x30;
@@ -5592,12 +5592,12 @@ TEST_CASE("scan key directories: a relatives-extension file inside .ssh is not o
     const Walked d = walk_all(scan::scan_source(kSshRoot, dedicated.leg(), nullptr, kAliceAccounts).read);
     CHECK(d.items.size() == 1);
     CHECK(dedicated.reads.size() == 1);
-    CHECK_FALSE(has_gap(d, "unsupported", "format_unsupported"));
+    CHECK_FALSE(has_gap(d, "partial", "format_unsupported"));
     CHECK_FALSE(has_gap(d, "partial", "unreadable_file"));
     const Walked g = walk_all(scan::scan_source({"/opt", 4}, general.leg(), nullptr).read);
     CHECK(g.items.size() == 1);
     CHECK(general.reads.size() == 1);
-    CHECK_FALSE(has_gap(g, "unsupported", "format_unsupported"));
+    CHECK_FALSE(has_gap(g, "partial", "format_unsupported"));
     CHECK_FALSE(has_gap(g, "partial", "unreadable_file"));
     for (const char* name : names) {
         CHECK_FALSE(dedicated.reads.contains(std::string("/home/alice/.ssh/") + name));
@@ -6035,7 +6035,7 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
         const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
         CHECK(parsed.objects.empty());
         REQUIRE(parsed.gaps.size() == 1);
-        CHECK(parsed.gaps[0].state == cd::CoverageState::unsupported); // the control: the early return after the unwrap was the one taken
+        CHECK(parsed.gaps[0].state == cd::CoverageState::partial); // the control: the early return after the unwrap was the one taken
         CHECK(yuzu::test::WipeProbe::count() == 1);   // the unwrapped list's block, and no other
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }

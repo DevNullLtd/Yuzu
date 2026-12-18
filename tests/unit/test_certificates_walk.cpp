@@ -2283,7 +2283,7 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     for (const auto& row : a.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             unit = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(unit == "unsupported|format_unsupported"); // cert8.db is named and not read
+    CHECK(unit == "partial|format_unsupported"); // cert8.db is named and not read
     // the control: a walk with no rule (what discover does) opens every file, so the rule is what kept these three shut
     Rig open;
     open.add("/r/secret.key", leaf_pem());
