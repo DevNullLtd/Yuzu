@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include "guard_win_handle.hpp" // agents/core/src
+#include "open_descriptor_reopen_win.hpp" // reopen_descriptor_file (agents/core/src)
 #include "win_held_file.hpp"    // hash_held_file_on_worker, HeldHashCache (agents/core/src)
 #endif
 
@@ -44,6 +45,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -54,6 +57,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -66,6 +70,10 @@
 #endif
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/vfs.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/mount.h>
 #endif
 
 using namespace std::chrono_literals;
@@ -1108,3 +1116,240 @@ TEST_CASE("a process that is another one of the same pid answers pid_reused", "[
 }
 
 #endif // _WIN32
+
+// ── real-host measurement for ADR-3008 D6 ───────────────────────────────────
+//
+// Run by hand on a lab host, never in the unit suites: `yuzu_agent_tests "[open_descriptor_hash_measure]"` with
+// YUZU_TEST_DESCRIPTOR_HASH_DIR naming a directory on the filesystem to measure. It prints one line per hash,
+// the worst of each size against the deadline the call gives that size, on Windows the time of the reopen alone,
+// and whether two same-size writes a millisecond apart give distinct stamps on that directory's filesystem (the
+// fact the trusted-filesystem list rests on). It sleeps and writes up to 512 MiB: that is the measurement. On a
+// filesystem whose stamps hold whole seconds only, a file rewritten within the second must read `changed`.
+
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+
+namespace {
+
+struct MeasuredHash {
+    DescriptorHashOutcome outcome = DescriptorHashOutcome::failed;
+    double ms = 0;
+};
+
+struct Holding {
+    DescriptorHashRequest request;
+    std::shared_ptr<void> keep; ///< the descriptor or handle the request names, open until this goes
+};
+
+void write_file_of(const std::filesystem::path& path, std::uint64_t bytes) {
+    const auto chunk = patterned(1024 * 1024);
+    std::ofstream out(path, std::ios::binary);
+    REQUIRE(out);
+    for (std::uint64_t written = 0; written < bytes; written += chunk.size())
+        out.write(reinterpret_cast<const char*>(chunk.data()),
+                  static_cast<std::streamsize>(std::min<std::uint64_t>(chunk.size(), bytes - written)));
+    out.close();
+    REQUIRE(!out.fail());
+}
+
+#ifdef _WIN32
+
+Holding hold_open(const std::filesystem::path& path) {
+    auto handle = std::make_shared<WinHandle>(open_for_read(path, kShareAll));
+    REQUIRE(*handle);
+    return {handle_request(*handle), handle};
+}
+
+#else
+
+Holding hold_open(const std::filesystem::path& path) {
+    auto fd = std::make_shared<yuzu::agent::ScopedFd>(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    REQUIRE(fd->valid());
+    const auto number = static_cast<std::uint64_t>(fd->get());
+    return {request_for(number, list_own_descriptor(number)), fd};
+}
+
+#endif
+
+MeasuredHash time_one(const DescriptorHashRequest& request, std::chrono::milliseconds deadline) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto read = yuzu::agent::hash_open_descriptor(request, deadline);
+    const auto stop = std::chrono::steady_clock::now();
+    REQUIRE(read.status == BoundedStatus::Completed);
+    return {read.outcome, std::chrono::duration<double, std::milli>(stop - start).count()};
+}
+
+void print_summary(const char* what, std::uint64_t mib, std::vector<double> times, double deadline_ms) {
+    std::sort(times.begin(), times.end());
+    const double worst = times.back();
+    std::printf("descriptor_hash_measure %s size_mib=%llu runs=%zu min_ms=%.1f median_ms=%.1f worst_ms=%.1f "
+                "deadline_ms=%.0f deadline_over_worst=%.2f\n",
+                what, static_cast<unsigned long long>(mib), times.size(), times.front(), times[times.size() / 2],
+                worst, deadline_ms, worst > 0 ? deadline_ms / worst : 0.0);
+}
+
+/// Two same-size writes a millisecond apart, `rounds` times: how many gave a different stamp the second time,
+/// and whether any stamp carried a fractional second. The file is `path`, 16 bytes.
+struct StampResolution {
+    int distinct = 0;
+    int rounds = 0;
+    bool whole_seconds_only = true;
+};
+
+#ifdef _WIN32
+
+StampResolution measure_stamp_resolution(const std::filesystem::path& path, int rounds) {
+    StampResolution out;
+    out.rounds = rounds;
+    const WinHandle file{::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file);
+    const auto write_at_start = [&file](unsigned char fill) {
+        const std::vector<unsigned char> data(16, fill);
+        LARGE_INTEGER zero{};
+        REQUIRE(::SetFilePointerEx(file.get(), zero, nullptr, FILE_BEGIN));
+        DWORD written = 0;
+        REQUIRE(::WriteFile(file.get(), data.data(), static_cast<DWORD>(data.size()), &written, nullptr));
+        const auto stamp = sh::fs_walk::content_stamp(file.get());
+        REQUIRE(stamp.has_value());
+        return *stamp;
+    };
+    for (int i = 0; i < rounds; ++i) {
+        const auto first = write_at_start(static_cast<unsigned char>(2 * i + 1));
+        std::this_thread::sleep_for(1ms);
+        const auto second = write_at_start(static_cast<unsigned char>(2 * i + 2));
+        out.distinct += (first.mtime_s != second.mtime_s || first.mtime_ns != second.mtime_ns ||
+                         first.ctime_s != second.ctime_s || first.ctime_ns != second.ctime_ns)
+                            ? 1
+                            : 0;
+        out.whole_seconds_only = out.whole_seconds_only && first.mtime_ns == 0 && second.mtime_ns == 0;
+    }
+    return out;
+}
+
+std::string filesystem_name_of(const std::filesystem::path& path) {
+    const auto file = open_for_read(path, kShareAll);
+    wchar_t name[MAX_PATH + 1] = {};
+    if (!file || !::GetVolumeInformationByHandleW(file.get(), nullptr, 0, nullptr, nullptr, nullptr, name,
+                                                  static_cast<DWORD>(std::size(name))))
+        return "unknown";
+    std::string narrow;
+    for (const wchar_t* c = name; *c != L'\0'; ++c)
+        narrow.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+    return narrow;
+}
+
+#else
+
+StampResolution measure_stamp_resolution(const std::filesystem::path& path, int rounds) {
+    StampResolution out;
+    out.rounds = rounds;
+    yuzu::agent::ScopedFd file{::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)};
+    REQUIRE(file.valid());
+    const auto write_at_start = [&file](unsigned char fill) {
+        const std::vector<unsigned char> data(16, fill);
+        REQUIRE(::pwrite(file.get(), data.data(), data.size(), 0) == static_cast<ssize_t>(data.size()));
+        const auto facts = sh::posix_file_facts(file.get());
+        REQUIRE(facts.err == 0);
+        return facts;
+    };
+    for (int i = 0; i < rounds; ++i) {
+        const auto first = write_at_start(static_cast<unsigned char>(2 * i + 1));
+        std::this_thread::sleep_for(1ms);
+        const auto second = write_at_start(static_cast<unsigned char>(2 * i + 2));
+        out.distinct += (first.mtime_s != second.mtime_s || first.mtime_ns != second.mtime_ns ||
+                         first.ctime_s != second.ctime_s || first.ctime_ns != second.ctime_ns)
+                            ? 1
+                            : 0;
+        out.whole_seconds_only = out.whole_seconds_only && first.mtime_ns == 0 && second.mtime_ns == 0;
+    }
+    return out;
+}
+
+std::string filesystem_name_of(const std::filesystem::path& path) {
+    yuzu::agent::ScopedFd file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (!file.valid())
+        return "unknown";
+#if defined(__APPLE__)
+    struct statfs fs{};
+    return ::fstatfs(file.get(), &fs) == 0 ? std::string{fs.f_fstypename} : "unknown";
+#else
+    struct statfs fs{};
+    if (::fstatfs(file.get(), &fs) != 0)
+        return "unknown";
+    char magic[32];
+    std::snprintf(magic, sizeof magic, "magic=0x%llx", static_cast<unsigned long long>(fs.f_type));
+    return magic;
+#endif
+}
+
+#endif
+
+} // namespace
+
+TEST_CASE("measure: the descriptor hash by file size, and the stamp resolution of a directory",
+          "[.][open_descriptor_hash_measure][open_descriptors][agent]") {
+    const char* const root = std::getenv("YUZU_TEST_DESCRIPTOR_HASH_DIR");
+    if (root == nullptr || *root == '\0')
+        SKIP("YUZU_TEST_DESCRIPTOR_HASH_DIR names no directory");
+    const auto dir = std::filesystem::path{root} / yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_measure_").filename();
+    std::filesystem::create_directories(dir);
+    yuzu::test::ScopeExit cleanup{[&dir] {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }};
+    std::printf("descriptor_hash_measure dir=%s filesystem=%s\n", dir.string().c_str(), filesystem_name_of(dir).c_str());
+
+    const auto resolution = measure_stamp_resolution(dir / "stamp.bin", 20);
+    std::printf("descriptor_hash_measure stamp_resolution distinct=%d of %d whole_seconds_only=%d\n",
+                resolution.distinct, resolution.rounds, resolution.whole_seconds_only ? 1 : 0);
+    {
+        // A file rewritten within the second is `changed` on a filesystem that keeps whole seconds, and any
+        // answer but a digest of the old bytes elsewhere: this is the fact the whole-second rule rests on.
+        const auto held = hold_open(dir / "stamp.bin");
+        const auto answer = yuzu::agent::hash_open_descriptor(held.request, 20s);
+        std::printf("descriptor_hash_measure rewrite_within_second outcome=%s\n",
+                    std::string{sh::descriptor_hash_cause(answer.outcome)}.c_str());
+        if (resolution.whole_seconds_only)
+            CHECK(answer.outcome == DescriptorHashOutcome::changed);
+    }
+
+    for (const std::uint64_t mib : {1ull, 64ull, 512ull}) {
+        const auto path = dir / ("size_" + std::to_string(mib) + ".bin");
+        write_file_of(path, mib * 1024 * 1024);
+        // The settle rule of a whole-second stamp is two seconds: a file older than that is believed.
+        std::this_thread::sleep_for(3s);
+        const auto held = hold_open(path);
+        const auto deadline = descriptor_hash_deadline(mib * 1024 * 1024);
+        std::vector<double> times;
+        for (int run = 0; run < (mib == 512 ? 3 : 5); ++run) {
+            const auto timed = time_one(held.request, deadline);
+            std::printf("descriptor_hash_measure size_mib=%llu run=%d outcome=%s ms=%.1f\n",
+                        static_cast<unsigned long long>(mib), run,
+                        std::string{sh::descriptor_hash_cause(timed.outcome)}.c_str(), timed.ms);
+            CHECK(timed.outcome == DescriptorHashOutcome::ok);
+            times.push_back(timed.ms);
+        }
+        print_summary("hash", mib, times, static_cast<double>(deadline.count()));
+    }
+
+#ifdef _WIN32
+    {
+        const auto path = dir / "reopen.bin";
+        write_file_of(path, 1024 * 1024);
+        const auto held = hold_open(path);
+        std::vector<double> times;
+        for (int run = 0; run < 20; ++run) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto reopened = yuzu::agent::detail::reopen_descriptor_file(
+                held.request.pid, held.request.start_token, held.request.descriptor, start + 30s);
+            times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            CHECK(reopened.outcome == DescriptorHashOutcome::ok);
+        }
+        // Judged against the base deadline, the time a whole hash gets before its first byte: the reopen job's own
+        // stall is a fraction of it (open_descriptor_read_win.cpp).
+        print_summary("reopen_alone", 1, times, static_cast<double>(yuzu::agent::kDescriptorHashBaseDeadline.count()));
+    }
+#endif
+}
+
+#endif // __linux__ || __APPLE__ || _WIN32
