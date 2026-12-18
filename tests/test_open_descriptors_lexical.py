@@ -198,11 +198,15 @@ WIN_DUPLICATE = re.compile(
     r"\s*&raw\s*,\s*0\s*,\s*FALSE\s*,\s*0\s*\)\s*;\s*"
     r"KernelHandle\s+duplicate\s*\{\s*copied\s*\?\s*raw\s*:\s*nullptr\s*\}\s*;")
 # Made only by the factory the lane calls once a probe thread can take the job, so no other thread
-# holds a duplicate.
+# holds a duplicate: the factory's first statement asks for it, and the one function that makes it
+# starts with the call.
 WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeStall\s*,\s*\[\s*&\s*\]"
                          r"\s*\(\s*\)\s*noexcept\s*->\s*std\s*::\s*optional\s*<\s*WinProbeJob\s*>\s*\{"
-                         r"\s*HANDLE\s+raw\s*=\s*nullptr\s*;\s*const\s+BOOL\s+copied\s*=\s*::\s*"
-                         r"DuplicateHandle\b")
+                         r"\s*KernelHandle\s+duplicate\s*=\s*duplicate_for_probe\s*\(\s*process\s*,\s*entry\s*\.\s*"
+                         r"value\s*,\s*refused\s*\)\s*;\s*if\s*\(\s*!\s*duplicate\s*\)\s*return\s+std\s*::\s*nullopt\s*;")
+WIN_DUPLICATE_FN = re.compile(r"\bKernelHandle\s+duplicate_for_probe\s*\(\s*HANDLE\s+process\s*,\s*std\s*::\s*uint64_t\s+value"
+                              r"\s*,\s*std\s*::\s*uint32_t\s*&\s*err\s*\)\s*noexcept\s*\{\s*HANDLE\s+raw\s*=\s*nullptr\s*;"
+                              r"\s*const\s+BOOL\s+copied\s*=\s*::\s*DuplicateHandle\b")
 # A kernel object address is read nowhere in this TU: the probe key is the handle's own identity,
 # and a second handle of one object is found by comparing duplicates.
 WIN_OBJECT_READ = re.compile(r"\b(?:entry|key)\s*\.\s*object\b")
@@ -218,7 +222,7 @@ WIN_HELD_NAMED = re.compile(
     r"move\s*\(\s*held\s*\)\s*,\s*std\s*::\s*move\s*\(\s*duplicate\s*\)")
 WIN_HELD_ORDER = re.compile(r"\bstd\s*::\s*unique_ptr\s*<\s*HeldProbeHandle\s*>\s*held\s*;\s*"
                             r"KernelHandle\s+duplicate\s*;")
-WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
+WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bduplicate_for_probe\s*\(\s*process\b", re.S)
 # A handle that was not asked about, or did not answer, reads stalled: never as a described one.
 WIN_STUCK_ANSWER = re.compile(r"\bif\s*\(\s*lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s*\{\s*\.stalled"
                               r"\s*=\s*true\s*\}\s*;")
@@ -366,6 +370,8 @@ def win_findings(win: str) -> list[str]:
     once(r"\bDuplicateHandle\w*", "one DuplicateHandle")
     once(WIN_DUPLICATE, "the duplicate has no access, is not inheritable and is owned at once")
     once(WIN_FACTORY, "the duplicate is made by the factory the lane calls")
+    once(WIN_DUPLICATE_FN, "the duplicate is made by the one function that starts with the call")
+    once(r"\bduplicate_for_probe\s*\(\s*process\b", "the duplicate is asked for")
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
     once(WIN_HELD_MADE, "the duplicate's name is in the probe registry")
     once(WIN_HELD_NAMED, "the duplicate is named before the job takes it")
@@ -466,6 +472,9 @@ def win_self_check(win: str) -> list[str]:
              "probe key is the pid"),
             ("a key without the creation stamp", swap("entry.pid, created, entry.value}", "entry.pid, 0, entry.value}"),
              "probe key is the pid"),
+            ("a second asker of the duplicate", add("duplicate_for_probe(process, 1, e);"), "the duplicate is asked for"),
+            ("a statement before the duplicate call", swap("HANDLE raw = nullptr;", "wait(); HANDLE raw = nullptr;"),
+             "starts with the call"),
             ("a duplicate made outside the factory",
              swap("std::optional<WinProbeJob> {", "std::optional<WinProbeJob> { return {}; }, [&] {"),
              "made by the factory"),

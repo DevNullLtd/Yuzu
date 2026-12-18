@@ -414,6 +414,19 @@ struct WinProbeJob {
     }
 };
 
+/// The one duplicate of a handle of the target process: no access of its own, not inheritable, no options, and
+/// owned from the next statement. `err` is the error of the call when it is refused. Called only by the factory
+/// the lane runs once a probe thread can take the job, so no other thread holds a duplicate.
+KernelHandle duplicate_for_probe(HANDLE process, std::uint64_t value, std::uint32_t& err) noexcept {
+    HANDLE raw = nullptr;
+    const BOOL copied = ::DuplicateHandle(process, reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(value)),
+                                          ::GetCurrentProcess(), &raw, 0, FALSE, 0);
+    KernelHandle duplicate{copied ? raw : nullptr};
+    if (!duplicate)
+        err = ::GetLastError();
+    return duplicate;
+}
+
 /// One handle: skipped when it matches a stuck probe or is a duplicate a probe holds, else asked
 /// about on the lane, which has the duplicate made only once a probe thread can take it; that
 /// thread skips it too when it is of the object a stuck probe holds. Only that thread closes it: a
@@ -426,18 +439,12 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
     std::u16string name;
     name.reserve(kNameUnits); // here: nothing between the duplicate and its hand-over may throw
     auto held = std::make_unique<HeldProbeHandle>(g_probe_registry);
-    DWORD refused = 0;
+    std::uint32_t refused = 0;
     auto answered = lane.ask(
         key, kDescriptorProbeStall, [&]() noexcept -> std::optional<WinProbeJob> {
-            HANDLE raw = nullptr;
-            const BOOL copied = ::DuplicateHandle(
-                process, reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(entry.value)),
-                ::GetCurrentProcess(), &raw, 0, FALSE, 0);
-            KernelHandle duplicate{copied ? raw : nullptr};
-            if (!duplicate) {
-                refused = ::GetLastError();
+            KernelHandle duplicate = duplicate_for_probe(process, entry.value, refused);
+            if (!duplicate)
                 return std::nullopt;
-            }
             held->hold(::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(duplicate.get()));
             return WinProbeJob{
                 std::move(held), std::move(duplicate), nt, {.name = std::move(name)}};
