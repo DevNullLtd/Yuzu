@@ -588,9 +588,10 @@ agent_test_exe = executable(
     'unit/test_content_dist_exec_seam_win.cpp', # Wave 5 PR5.1 round-3 remediation (BR3-003): Windows twin of
                                                 # the above -- real staged/copied executable payload, real
                                                 # runner spawn (Windows-only TU guard)
-    'unit/test_certificates_x509.cpp',        # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
+    'unit/test_cert_x509.cpp',                # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
     'unit/test_cert_der.cpp',                 # cert discover: the pure DER reader and certificate walk (agents/shared/cert_der.hpp), spans and typed extensions over the corpus
     'unit/test_cert_object.cpp',              # cert discover: certificate-only PEM framing, object id and occurrence id (agents/shared/cert_object.hpp), pure
+    'unit/test_cert_budget.cpp',              # cert reads: the one budget (nested reads, objects, octets, key derivation, time) and its reason table, pure
     'unit/test_cert_x509_decode.cpp',         # cert discover: decode_x509 (agents/shared/cert_x509.hpp) over the generated corpus, with the truncate-and-flip sweep
     'unit/test_cert_rows_filter.cpp',         # cert discover: the row generator, budgets and key table (cert_rows.hpp) and the predicate filter with its convenience table (cert_filter.hpp), pure
     'unit/test_cert_ssh.cpp',                 # cert discover: SSH key and certificate decode, the three line grammars and the sniff (agents/shared/cert_ssh.hpp), ssh-keygen fixtures
@@ -601,6 +602,7 @@ agent_test_exe = executable(
     'unit/test_certificates_profiles.cpp',     # cert discover: configuration and provisioning profile reader (certificates_profiles.hpp), certificate payloads only, pure
     'unit/test_certificates_container_layers.cpp',  # cert discover: container store layer roots from store metadata (certificates_container_layers.hpp), over an in-memory fake store, no temp tree
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_win_profile_list_read.cpp',    # cert discover and scan: the bounded read of the ProfileList and the loaded user hive names (agent-core), over an injected reader on every OS
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
     'unit/test_cert_request.cpp',  # cert discover: CSR and attribute-certificate decode (agents/shared/cert_request.hpp), pure
@@ -618,6 +620,7 @@ agent_test_exe = executable(
     'unit/test_certificates_carried.cpp',     # cert scan: certificates other files carry (a PE or Mach-O signature read by range, a catalogue, JWK and profile files, container layer roots) over an injected tree and leg; no OS call, no process
     'unit/test_certificates_scan.cpp',        # cert scan: source-kind vocabulary, the file source's admit rule, the #9364 integrity control, candidate tiers, the sniff read and the key-derivation work budget (injected tree and reader, no OS call)
     'unit/test_certificates_walk.cpp',        # cert walk: the pure plan (mount and drive rules, user directories, the Windows profile list), the leg wrappers, stages, slot and busy answers, and the acceptance cases over an in-memory tree
+    'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
@@ -710,6 +713,7 @@ agent_test_exe = executable(
     'unit/test_open_descriptors_win.cpp',      # open descriptors: the Windows handle snapshot, per-handle facts, owner-pid tables and one process's assembly over fixtures (agents/shared/open_descriptors_win.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptor_probe_lane.cpp', # open descriptors: the probe lane (agents/core/src/open_descriptor_probe_lane.hpp) over an injected job: ownership, release order, thread lifetime; portable; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
+    'unit/test_action_slot.cpp',                # the certificates action slots: one hold per family, released by its destructor (portable, in memory)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_walk_read.cpp',                 # agent-core bounded walk reads: a stalled worker and the stop flag; [walk_read][bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)

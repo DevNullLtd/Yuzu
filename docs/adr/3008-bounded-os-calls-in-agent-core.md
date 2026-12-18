@@ -62,6 +62,13 @@ call together.
 
 - At most one thread per function is ever abandoned.
 - Recovery is automatic: the worker releases the slot when the OS call returns.
+- Update (2026-12-15): a worker that returns after its caller gave up writes one line. `release()` reports whether
+  the slot was abandoned, read under the slot's own mutex so it cannot race a caller timing out, and the driver
+  takes an optional late-return callable that it calls once on the worker when it was. The shared bounded read
+  (`run_bounded_read`) supplies one that logs `<read>: the abandoned read returned after <n> ms`: the read's name and
+  the elapsed time, owned by value because the worker outlives the caller's frame, and never a path, a handle or an
+  id. An operator can tell a read that stayed blocked from one that recovered. The line is written at information
+  level; a callable that throws does not compile.
 - The agent-core reads in D6 wait behind a healthy call, inside their own deadline. Several callers
   can want the same read (operator dispatch, Echo, daily sync), and an immediate `Busy` would turn
   a healthy overlap into a degraded answer on an unchanged host.
@@ -153,6 +160,20 @@ call together.
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
   `bounded_single_flight.hpp`.
+  `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
+  `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
+  `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
+  action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
+  single-flight slot and never destroyed, so it outlives every plugin image that touches it. Its two exported
+  functions take no default argument and no `std::function`, and an id that names no action is not admitted.
+- The Windows ProfileList and the `HKEY_USERS` subkey names are one read, `read_profile_list`: the walk of the list
+  and a checked listing of the hive names, whose error is empty exactly when two consecutive walks listed the same
+  names. The certificates plugin calls nothing else for them (`tests/test_bounded_os_call_lexical.py` refuses the
+  unbounded helpers there). The plugins that still reach them through `enumerate_profile_list`,
+  `enumerate_hku_subkeys_checked` or `with_user_hive` are `autoruns`, `echo`, `file_search`, `installed_apps`,
+  `license_scan`, `msi_packages`, `privacy_permissions`, `registry`, `virtualization` and `vuln_scan`: each moves to
+  the bounded read in its own change.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -211,6 +232,7 @@ call together.
 | `read_volumes` | `win_volumes.hpp` | `kVolumesDeadline` | 15000 ms | `g_volumes_slot` | the whole walk: the volume names (up to 256) and, for each volume, its mount points, filesystem and backing-drive extents (up to 32) |
 | `read_volume_names` | `win_volumes.hpp` | `kVolumeNamesDeadline` | 5000 ms | `g_names_slot` (in `win_volumes.cpp`, apart from `g_volumes_slot`) | the listing of up to 256 volume names and their mount points; it opens no volume, so a dead volume cannot hold it |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
+| `read_profile_list` | `win_profile_list_read.hpp` | `kProfileListDeadline` | 10000 ms | `g_profile_list_slot` | the ProfileList walk up to its record cap and the two walks of the `HKEY_USERS` names |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
@@ -435,6 +457,13 @@ not measured. Windows: not measured. A cold file and a spinning disk are not mea
 - File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
   refused).
 - The reconnect thread-pool join.
+- Three reads the certificates plugin makes on its action thread, under the action's cooperative deadline and
+  never interrupted, so a call that blocks overshoots the deadline by its own duration: the mount table
+  (`read_mount_table`, shared with the file search; the kernel's table, no path an operator named), the four
+  known-folder lookups of the Windows scan (`SHGetKnownFolderPath` for ProgramData, Program Files, Program Files
+  (x86) and the Windows directory: fixed local folders) and the walker's directory listings (a network mount is refused
+  before a listing opens it, so only a dead filesystem of another kind can block one; the action's stop is asked between
+  entries). ADR-3010 D7 states each.
 - The busy-worker and queue-depth metric.
 - The `disk_actions` `smart` action's `DeviceIoControl` reads.
 - Blocking plugin calls not in the D6 table, for example the firewall plugin's own
