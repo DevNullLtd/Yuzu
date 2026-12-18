@@ -2902,6 +2902,68 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
     }
 }
 
+TEST_CASE("walk stages: a certificate under a discover root, a scan root and a disk unit has one identity and one occurrence per source",
+          "[certificates_walk][stages]") {
+    // the three stages read the same file: the decision (README, "A file two stages reach") is that the identity rows are
+    // written once in a slice and each source that read the file names its own occurrence
+    Rig rig;
+    rig.add("/disk/etc/ssl/a.pem", leaf_pem());
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const std::string id = sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()});
+    const auto discover_plan = [&] {
+        cd::FileRoot root;
+        root.id = "linux:trust:/disk/etc/ssl";
+        root.kind = "file";
+        root.root = "/disk/etc/ssl";
+        root.store_id = root.root;
+        root.parse = [](const std::string& name, std::string_view bytes, sc::Budget& budget) {
+            return cd::parse_cert_file(name, bytes, budget);
+        };
+        cd::Source source;
+        source.id = root.id;
+        source.kind = root.kind;
+        source.read = cd::file_reader(std::move(root), rig.leg());
+        return std::vector<cd::Source>{std::move(source)};
+    };
+    const auto scan_plan = [&] {
+        return std::vector<cd::Source>{scan::scan_source({"/disk/etc", 3}, rig.leg(), nullptr)};
+    };
+    auto stages = cw::walk_stages(
+        cw::WalkCtx{}, discover_plan, scan_plan,
+        [] {
+            cw::WalkVolumes v;
+            v.units.push_back({"/disk", "/disk", {}});
+            return v;
+        },
+        [&rig](const cw::WalkUnit&, const std::function<bool()>& stop) {
+            cd::FileLeg l = rig.leg();
+            l.stop = stop;
+            return l;
+        });
+    const auto req = request_of();
+    const Answer a = run(walk_env(req, std::move(stages)), req);
+    REQUIRE(a.cursor().empty()); // one slice reached the three stages
+    CHECK(a.count("cert") == 1);
+    std::set<std::string> sources, occurrences;
+    for (const auto& row : a.rows) {
+        if (!row.starts_with("occ|"))
+            continue;
+        const auto c = columns(row);
+        CHECK(c[1] == id); // one identity
+        sources.insert(c[4]);
+        occurrences.insert(c[2]);
+    }
+    CHECK(sources == std::set<std::string>{"linux:trust:/disk/etc/ssl", "scan:/disk/etc", "walk:/disk"});
+    CHECK(occurrences.size() == 3); // one occurrence per source that read it
+    // each source's coverage row counts the file it read
+    for (const auto& row : a.rows)
+        if (row.starts_with("coverage|") && sources.contains(columns(row)[1])) {
+            CHECK(columns(row)[3] == "complete");
+            CHECK(columns(row)[5] == "objects=1");
+        }
+    CHECK(std::ranges::count_if(a.rows, [&](const auto& r) { return r.starts_with("bytes|" + id + "|"); }) >= 1);
+}
+
 TEST_CASE("walk pace: a paced source is the same kind of read as the one it wraps", "[certificates_walk][unanswered]") {
     cd::FileRoot root;
     root.id = "walk:/r";
