@@ -15,6 +15,7 @@
 #include <sqlite3.h>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/walk_read.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
@@ -547,6 +548,60 @@ TEST_CASE("imprint plugin: init opens its store in a data directory named outsid
     CHECK(dispatcher.run(plugin->descriptor(), "configure", {}).rc == 0);
     plugin->descriptor()->shutdown(ctx.get());
     CHECK(fs::exists(data / "imprint.db")); // under the directory's own name, not a mangled one
+}
+
+// The free-space probe `configure` makes for its indexing row is a bounded agent-core call, and it takes the flag
+// shutdown sets: a stalled data volume holds the configure for the give-up grace, not for the probe's whole deadline.
+TEST_CASE("imprint plugin: a configure stalled in its free-space probe ends when the plugin shuts down",
+          "[imprint][lifecycle]") {
+    static std::promise<void> inside;
+    static std::promise<void> release;
+    static std::atomic<int> entered;
+    inside = std::promise<void>{};
+    release = std::promise<void>{};
+    entered = 0;
+    static std::shared_future<void> gate;
+    gate = release.get_future().share();
+    auto inside_read = inside.get_future();
+
+    Running r;
+    r.seed_roots = false;
+    {
+        // The switch is off before the plugin loads, so the worker reads nothing and the probe below is the only
+        // bounded read the hook can meet.
+        auto db = ImprintDb::open(r.store());
+        REQUIRE(db.has_value());
+        SettingsChange change;
+        change.enabled = false;
+        change.excluded_dirs = host_roots();
+        REQUIRE((*db)->update_settings(change).has_value());
+    }
+    r.start();
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
+        if (entered.fetch_add(1) == 0) {
+            inside.set_value();
+            gate.wait();
+        }
+    });
+    auto configure = std::async(std::launch::async, [&] { return r.run(); });
+    // Declared after `configure`: a failing REQUIRE ends the stalled read before the future waits for it.
+    const yuzu::test::ScopeExit cleanup{[&] {
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+        open_gate();
+    }};
+    REQUIRE(inside_read.wait_for(std::chrono::seconds{60}) == std::future_status::ready); // the probe is stalled
+
+    r.stop(); // sets the flag the probe holds; the gate stays closed
+    CHECK(configure.wait_for(yuzu::agent::kWalkSpaceDeadline - std::chrono::seconds{1}) == std::future_status::ready);
+    open_gate();
+    CHECK(configure.get().rc == 0);
 }
 
 TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", "[imprint][actions]") {
