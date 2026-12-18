@@ -1258,8 +1258,34 @@ std::expected<void, std::string> rekey_unknown_row(sqlite3* db, const FileInfo& 
 
 } // namespace
 
+struct ImprintDb::SliceStmts {
+    SliceStmts(sqlite3* db, std::atomic<int64_t>& prepares) : db(db), prepares(prepares) {}
+    /// The statement in `slot`, prepared on first use and cleared for another run after.
+    std::expected<sqlite3_stmt*, std::string> use(StmtPtr& slot, const char* sql) {
+        if (!slot) {
+            auto made = prepare(db, sql);
+            if (!made)
+                return std::unexpected(std::move(made.error()));
+            slot = std::move(*made);
+            ++prepares;
+        } else {
+            sqlite3_reset(slot.get());
+            sqlite3_clear_bindings(slot.get());
+        }
+        return slot.get();
+    }
+    sqlite3* db;
+    std::atomic<int64_t>& prepares;
+    StmtPtr put_file;
+    StmtPtr put_placeholder;
+    StmtPtr add_path;
+};
+
 std::expected<int64_t, std::string> ImprintDb::put_file(const FileInfo& f) {
-    return in_write_txn([&] { return put_file_locked(f); });
+    return in_write_txn([&] {
+        SliceStmts stmts{db_.get(), slice_prepares_};
+        return put_file_locked(f, stmts);
+    });
 }
 
 std::expected<FileInfo, std::string> ImprintDb::resolve_sighting_locked(const FileInfo& f) {
@@ -1311,49 +1337,53 @@ std::string put_file_sql() {
 
 } // namespace
 
-std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f) {
+std::expected<int64_t, std::string> ImprintDb::put_file_locked(const FileInfo& f, SliceStmts& stmts) {
     const auto seen = resolve_sighting_locked(f);
     if (!seen)
         return std::unexpected(std::move(seen.error()));
-    auto stmt = prepare(db_.get(), put_file_sql().c_str());
+    auto stmt = stmts.use(stmts.put_file, put_file_sql().c_str());
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (!bind_all(stmt->get(), seen->volume_id, seen->file_id, seen->incarnation,
+    if (!bind_all(*stmt, seen->volume_id, seen->file_id, seen->incarnation,
                   int64_t{seen->incarnation_known ? 1 : 0}, std::string_view{seen->stream},
                   seen->size, seen->mtime_ns, seen->changed_at))
         return std::unexpected(std::format("put file: bind: {}", sqlite3_errmsg(db_.get())));
-    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+    if (sqlite3_step(*stmt) != SQLITE_ROW)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
-    const int64_t file_row = sqlite3_column_int64(stmt->get(), 0);
-    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+    const int64_t file_row = sqlite3_column_int64(*stmt, 0);
+    if (sqlite3_step(*stmt) != SQLITE_DONE)
         return std::unexpected(std::format("put file: {}", sqlite3_errmsg(db_.get())));
     return file_row;
 }
 
 std::expected<int64_t, std::string> ImprintDb::add_path(int64_t file_row, int64_t dir_row,
                                                         std::string_view name) {
-    return in_write_txn([&] { return add_path_locked(file_row, dir_row, name); });
+    return in_write_txn([&] {
+        SliceStmts stmts{db_.get(), slice_prepares_};
+        return add_path_locked(file_row, dir_row, name, stmts);
+    });
 }
 
 std::expected<int64_t, std::string> ImprintDb::add_path_locked(int64_t file_row, int64_t dir_row,
-                                                              std::string_view name) {
+                                                              std::string_view name, SliceStmts& stmts) {
     // The file the name pointed at, if any: a name taken over by another file leaves that file
     // with one name fewer, and a file with none is dropped (as remove_path drops it).
     auto held = select_pairs(db_.get(), "SELECT file_row, 0 FROM paths WHERE dir_row = ?1 AND name = ?2",
                              dir_row, name);
     if (!held)
         return std::unexpected(std::move(held.error()));
-    auto stmt = prepare(db_.get(), "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3) "
-                                   "ON CONFLICT(dir_row, name) DO UPDATE SET file_row = "
-                                   "excluded.file_row RETURNING path_row");
+    auto stmt = stmts.use(stmts.add_path,
+                          "INSERT INTO paths(file_row, dir_row, name) VALUES (?1, ?2, ?3) "
+                          "ON CONFLICT(dir_row, name) DO UPDATE SET file_row = "
+                          "excluded.file_row RETURNING path_row");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (!bind_all(stmt->get(), file_row, dir_row, name))
+    if (!bind_all(*stmt, file_row, dir_row, name))
         return std::unexpected(std::format("add path: bind: {}", sqlite3_errmsg(db_.get())));
-    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+    if (sqlite3_step(*stmt) != SQLITE_ROW)
         return std::unexpected(std::format("add path: {}", sqlite3_errmsg(db_.get())));
-    const int64_t path_row = sqlite3_column_int64(stmt->get(), 0);
-    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+    const int64_t path_row = sqlite3_column_int64(*stmt, 0);
+    if (sqlite3_step(*stmt) != SQLITE_DONE)
         return std::unexpected(std::format("add path: {}", sqlite3_errmsg(db_.get())));
     if (!held->empty() && held->front().first != file_row) {
         if (auto r = run_write(db_.get(),
@@ -1597,7 +1627,8 @@ std::expected<FencedWrite, std::string> ImprintDb::refresh_file(const WriteFence
             return std::unexpected(std::move(holds.error()));
         if (!*holds)
             return FencedWrite::stale;
-        if (auto r = put_file_locked(file); !r)
+        SliceStmts stmts{db_.get(), slice_prepares_};
+        if (auto r = put_file_locked(file, stmts); !r)
             return std::unexpected(std::move(r.error()));
         if (auto r = write_digest_position_locked(next); !r)
             return std::unexpected(std::move(r.error()));
@@ -1628,7 +1659,8 @@ std::expected<FencedWrite, std::string> ImprintDb::mark_digest_pass(const WriteF
 }
 
 std::expected<int64_t, std::string> ImprintDb::put_placeholder_locked(const FileInfo& f,
-                                                                      std::string_view reason) {
+                                                                      std::string_view reason,
+                                                                      SliceStmts& stmts) {
     const auto seen = resolve_sighting_locked(f);
     if (!seen)
         return std::unexpected(std::move(seen.error()));
@@ -1650,20 +1682,20 @@ std::expected<int64_t, std::string> ImprintDb::put_placeholder_locked(const File
             return std::unexpected(std::move(r.error()));
         return row;
     }
-    auto stmt = prepare(db_.get(),
-                        "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, "
-                        "stream, size, mtime_ns, hash_state, hash_reason, changed_at) "
-                        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'skipped', ?8, ?9) RETURNING file_row");
+    auto stmt = stmts.use(stmts.put_placeholder,
+                          "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, "
+                          "stream, size, mtime_ns, hash_state, hash_reason, changed_at) "
+                          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'skipped', ?8, ?9) RETURNING file_row");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (!bind_all(stmt->get(), seen->volume_id, seen->file_id, seen->incarnation,
+    if (!bind_all(*stmt, seen->volume_id, seen->file_id, seen->incarnation,
                   int64_t{seen->incarnation_known ? 1 : 0}, std::string_view{seen->stream},
                   seen->size, seen->mtime_ns, reason, seen->changed_at))
         return std::unexpected(std::format("put placeholder: bind: {}", sqlite3_errmsg(db_.get())));
-    if (sqlite3_step(stmt->get()) != SQLITE_ROW)
+    if (sqlite3_step(*stmt) != SQLITE_ROW)
         return std::unexpected(std::format("put placeholder: {}", sqlite3_errmsg(db_.get())));
-    const int64_t row = sqlite3_column_int64(stmt->get(), 0);
-    if (sqlite3_step(stmt->get()) != SQLITE_DONE)
+    const int64_t row = sqlite3_column_int64(*stmt, 0);
+    if (sqlite3_step(*stmt) != SQLITE_DONE)
         return std::unexpected(std::format("put placeholder: {}", sqlite3_errmsg(db_.get())));
     return row;
 }
@@ -1729,14 +1761,15 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
             parent = *row;
         }
     }
+    SliceStmts stmts{db_.get(), slice_prepares_};
     for (const auto& e : entries) {
         FileInfo file = e.file;
         file.volume_id = volume_id;
-        auto file_row = e.skipped_reason.empty() ? put_file_locked(file)
-                                                 : put_placeholder_locked(file, e.skipped_reason);
+        auto file_row = e.skipped_reason.empty() ? put_file_locked(file, stmts)
+                                                 : put_placeholder_locked(file, e.skipped_reason, stmts);
         if (!file_row)
             return fail(std::move(file_row.error()));
-        if (auto added = add_path_locked(*file_row, dir_rows.at(e.dir), e.name); !added)
+        if (auto added = add_path_locked(*file_row, dir_rows.at(e.dir), e.name, stmts); !added)
             return fail(std::move(added.error()));
     }
 

@@ -1164,6 +1164,26 @@ BaselineProgress position(const WriteFence& fence, std::string cursor, int64_t s
 
 } // namespace
 
+TEST_CASE("imprint db: a slice prepares each entry statement once, however many entries it holds",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_prepares_"};
+    const auto fence = fence_now(*s.db);
+    const auto stored_with = [&](std::vector<EnumeratedFile> entries) {
+        const auto before = s.db->slice_prepares();
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+                EnumerationStore::stored);
+        return s.db->slice_prepares() - before;
+    };
+    CHECK(stored_with({enumerated("d", "one", 1, 1)}) == 2); // the file and the name
+    std::vector<EnumeratedFile> many;
+    for (uint8_t i = 2; i < 40; ++i)
+        many.push_back(enumerated("d", "n" + std::to_string(i), i, i));
+    CHECK(stored_with(many) == 2);
+    for (auto& e : many)
+        e.skipped_reason = "placeholder";
+    CHECK(stored_with(many) == 1); // the files are stored already: only the name statement is prepared
+}
+
 TEST_CASE("imprint db: one slice stores its entries, directories, coverage and position together",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_enum_"};

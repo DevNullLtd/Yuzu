@@ -458,6 +458,9 @@ public:
 
     /// The number of entries: names (one row per name of a file), the unit coverage rows count.
     [[nodiscard]] std::expected<int64_t, std::string> entry_count();
+    /// How many statements the entry writes have prepared since the store opened: a slice prepares
+    /// each once, however many entries it holds.
+    [[nodiscard]] int64_t slice_prepares() const noexcept { return slice_prepares_.load(); }
     /// The store's page and log figures in one pass. `ok` is false when any could not be read.
     [[nodiscard]] StorageBytes storage_bytes();
     /// Sets the hard page ceiling for `budget_bytes` (`PRAGMA max_page_count`) and answers the limit
@@ -663,17 +666,21 @@ private:
     /// exactly one known row takes that row's incarnation, and a known sighting re-keys the unknown
     /// row of the same file.
     std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f);
-    std::expected<int64_t, std::string> put_file_locked(const FileInfo& f);
+    /// The write statements of the entry helpers below, prepared on first use and kept for the
+    /// holder's life: a slice makes one and every entry of it reuses them.
+    struct SliceStmts;
+    std::expected<int64_t, std::string> put_file_locked(const FileInfo& f, SliceStmts& stmts);
     /// The row of a file the walk met as a cloud placeholder: new, it is stored skipped with
     /// `reason`; pending, it becomes skipped; any other state (a digest included) is left alone.
     std::expected<int64_t, std::string> put_placeholder_locked(const FileInfo& f,
-                                                               std::string_view reason);
+                                                               std::string_view reason,
+                                                               SliceStmts& stmts);
     std::expected<void, std::string> write_digest_position_locked(const DigestPosition& next);
     std::expected<void, std::string> write_progress_locked(int64_t volume_id,
                                                            const BaselineProgress& progress,
                                                            int64_t now);
     std::expected<int64_t, std::string> add_path_locked(int64_t file_row, int64_t dir_row,
-                                                        std::string_view name);
+                                                        std::string_view name, SliceStmts& stmts);
     /// The stored settings when `fence` still describes them (the switch is on and the list spells
     /// the fence's policy), else none. Reads them inside the caller's transaction.
     std::expected<std::optional<Settings>, std::string> fenced_settings_locked(const WriteFence& fence);
@@ -727,6 +734,7 @@ private:
     std::filesystem::path resolved_dir_;
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
     int64_t max_coverage_rows_{kMaxCoverageRows};
+    std::atomic<int64_t> slice_prepares_{0};
 };
 
 } // namespace yuzu::imprint
