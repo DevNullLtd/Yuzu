@@ -1142,8 +1142,9 @@ TEST_CASE("imprint baseline: a row re-armed between the hash and the record is n
     r.add_file("/r/a", 1, 10);
     r.enumerate_all();
     r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
-        FileInfo moved = file_info_of(r.volume_id, r.stamps.at(path));
-        moved.size += 1; // another sighting stored other bytes' metadata for the row
+        auto other = r.stamps.at(path);
+        other.size += 1; // another sighting stored other bytes' metadata for the row
+        const FileInfo moved = file_info_of(r.volume_id, other);
         REQUIRE(r.db->put_file(moved).has_value());
         HashAnswer a;
         a.kind = HashKind::ok;

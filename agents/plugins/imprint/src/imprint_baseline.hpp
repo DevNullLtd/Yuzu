@@ -107,22 +107,6 @@ constexpr void put_le(std::vector<uint8_t>& out, uint64_t value) {
     return out;
 }
 
-/// The row a stamped file is stored as. The incarnation is the birth time in seconds when the filesystem
-/// reports one, and unknown otherwise (never a stand-in such as the modification time).
-[[nodiscard]] inline FileInfo file_info_of(int64_t volume_id, const yuzu::shared::fs_read::FileStamp& stamp) {
-    FileInfo info;
-    info.volume_id = volume_id;
-    info.file_id = file_id_of(stamp.id);
-    if (stamp.birth_s) {
-        info.incarnation = *stamp.birth_s;
-        info.incarnation_known = true;
-    }
-    info.size = static_cast<int64_t>(std::min<uint64_t>(stamp.size, std::numeric_limits<int64_t>::max()));
-    info.mtime_ns = detail::saturating_ns(stamp.mtime_s, stamp.mtime_ns);
-    info.changed_at = stamp.ctime_s;
-    return info;
-}
-
 /// What a digest is recorded against: the size, the modification time and the change time the hash
 /// started under. A version byte leads, so a later layout is told from this one.
 inline constexpr uint8_t kContinuityVersion = 1;
@@ -137,6 +121,23 @@ inline constexpr uint8_t kContinuityVersion = 1;
     detail::put_le(out, static_cast<uint64_t>(stamp.ctime_s));
     detail::put_le(out, static_cast<uint64_t>(stamp.ctime_ns));
     return out;
+}
+
+/// The row a stamped file is stored as. The incarnation is the birth time in seconds when the filesystem
+/// reports one, and unknown otherwise (never a stand-in such as the modification time).
+[[nodiscard]] inline FileInfo file_info_of(int64_t volume_id, const yuzu::shared::fs_read::FileStamp& stamp) {
+    FileInfo info;
+    info.volume_id = volume_id;
+    info.file_id = file_id_of(stamp.id);
+    if (stamp.birth_s) {
+        info.incarnation = *stamp.birth_s;
+        info.incarnation_known = true;
+    }
+    info.size = static_cast<int64_t>(std::min<uint64_t>(stamp.size, std::numeric_limits<int64_t>::max()));
+    info.mtime_ns = detail::saturating_ns(stamp.mtime_s, stamp.mtime_ns);
+    info.changed_at = stamp.ctime_s;
+    info.continuity = continuity_of(stamp);
+    return info;
 }
 
 // ---- pacing ----

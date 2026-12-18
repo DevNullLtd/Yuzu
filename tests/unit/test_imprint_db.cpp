@@ -1068,10 +1068,21 @@ TEST_CASE("imprint db: a zero file id and a zero incarnation are known values, n
                        nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
 }
 
-TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps the digest",
+namespace {
+
+/// The continuity a test sighting carries: two bytes standing for the size and the times, so another
+/// size or time reads as other evidence.
+std::vector<std::uint8_t> continuity_for(const FileInfo& f) {
+    return {1, static_cast<std::uint8_t>(f.size), static_cast<std::uint8_t>(f.mtime_ns & 0xff),
+            static_cast<std::uint8_t>(f.changed_at)};
+}
+
+} // namespace
+
+TEST_CASE("imprint db: a changed sighting re-arms pending, an unchanged one keeps the digest",
           "[imprint][db][files]") {
-    // Class 3: a refresh that changes the size or the time drops the digest, its continuity and
-    // its reason; one that changes nothing keeps them.
+    // A sighting whose evidence differs drops the digest, its reason and its time and stores the new
+    // continuity; one that changes nothing keeps them.
     Store s{"yuzu_test_imprint_rearm_"};
     FileInfo f;
     f.volume_id = s.volume;
@@ -1080,18 +1091,19 @@ TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps
     f.incarnation = 4;
     f.size = 100;
     f.mtime_ns = 5000;
+    f.continuity = continuity_for(f);
     const auto row = s.db->put_file(f);
     REQUIRE(row.has_value());
     const std::string where = " FROM files WHERE file_row = " + std::to_string(*row);
-    {
+    const auto mark_hashed = [&] {
         auto raw = raw_open(s.db_path());
         raw_exec(raw.get(), ("UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), "
-                             "continuity = x'01', hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
+                             "hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
                              std::to_string(*row))
                                 .c_str());
-    }
-    // The same stamp again: nothing about the content changed.
-    f.changed_at = 9;
+    };
+    mark_hashed();
+    // The same evidence again: nothing about the file changed.
     REQUIRE(*s.db->put_file(f) == *row);
     CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NOT NULL) || '/' || hashed_at" + where) ==
           "hashed/1/77");
@@ -1102,22 +1114,22 @@ TEST_CASE("imprint db: a changed refresh re-arms pending, an unchanged one keeps
             f.size = 101;
         else
             f.mtime_ns = 5001;
+        f.continuity = continuity_for(f);
         REQUIRE(*s.db->put_file(f) == *row);
-        CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) || '/' || (continuity IS NULL) "
-                          "|| '/' || hashed_at || '/' || '[' || hash_reason || ']'" + where) ==
-              "pending/1/1/0/[]");
-        auto raw = raw_open(s.db_path());
-        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), "
-                             "continuity = x'01', hashed_at = 77, hash_reason = 'kept' WHERE file_row = " +
-                             std::to_string(*row))
-                                .c_str());
+        CHECK(count_of(s, "SELECT hash_state || '/' || (sha256 IS NULL) || '/' || hashed_at || '/' || '[' || "
+                          "hash_reason || ']' || '/' || size || '/' || mtime_ns" + where) ==
+              "pending/1/0/[]/" + std::to_string(f.size) + "/" + std::to_string(f.mtime_ns));
+        CHECK(count_of(s, "SELECT hex(continuity)" + where) ==
+              std::format("{:02X}{:02X}{:02X}{:02X}", f.continuity[0], f.continuity[1], f.continuity[2],
+                          f.continuity[3]));
+        mark_hashed();
     }
 }
 
 TEST_CASE("imprint db: a row skipped as a placeholder is re-armed by a local sighting",
           "[imprint][db][files]") {
-    // A file seen again with bytes to read goes back to pending whatever its size and time say; a
-    // row skipped for another reason stays as it is while nothing about the file changes.
+    // A placeholder row holds no continuity, so a file seen again with bytes to read goes back to
+    // pending; a row skipped for another reason stays as it is while the evidence is the same.
     Store s{"yuzu_test_imprint_placeholder_rearm_"};
     FileInfo f;
     f.volume_id = s.volume;
@@ -1126,18 +1138,19 @@ TEST_CASE("imprint db: a row skipped as a placeholder is re-armed by a local sig
     f.incarnation = 2;
     f.size = 100;
     f.mtime_ns = 5000;
+    f.continuity = continuity_for(f);
     const auto row = *s.db->put_file(f);
     const std::string where = " FROM files WHERE file_row = " + std::to_string(row);
-    const auto skip_as = [&](const char* reason) {
+    const auto skip_as = [&](const char* reason, const std::string& continuity) {
         auto raw = raw_open(s.db_path());
-        raw_exec(raw.get(), (std::string{"UPDATE files SET hash_state = 'skipped', hash_reason = '"} +
-                             reason + "' WHERE file_row = " + std::to_string(row))
+        raw_exec(raw.get(), (std::string{"UPDATE files SET hash_state = 'skipped', hash_reason = '"} + reason +
+                             "', continuity = " + continuity + " WHERE file_row = " + std::to_string(row))
                                 .c_str());
     };
-    skip_as("link");
+    skip_as("link", "(SELECT continuity FROM files WHERE file_row = " + std::to_string(row) + ")");
     REQUIRE(*s.db->put_file(f) == row);
     CHECK(count_of(s, "SELECT hash_state || '/' || hash_reason" + where) == "skipped/link");
-    skip_as("placeholder");
+    skip_as("placeholder", "NULL");
     REQUIRE(*s.db->put_file(f) == row);
     CHECK(count_of(s, "SELECT hash_state || '/' || '[' || hash_reason || ']'" + where) == "pending/[]");
 }
@@ -1155,6 +1168,7 @@ EnumeratedFile enumerated(std::string dir, std::string name, uint8_t id, int64_t
     e.file.size = size;
     e.file.mtime_ns = size * 1000;
     e.file.changed_at = changed_at;
+    e.file.continuity = {1, static_cast<std::uint8_t>(size), static_cast<std::uint8_t>(changed_at)};
     return e;
 }
 
@@ -1168,20 +1182,86 @@ TEST_CASE("imprint db: a slice prepares each entry statement once, however many 
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_prepares_"};
     const auto fence = fence_now(*s.db);
-    const auto stored_with = [&](std::vector<EnumeratedFile> entries) {
+    const auto prepared_by = [&](std::vector<EnumeratedFile> entries) {
         const auto before = s.db->slice_prepares();
         REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
                 EnumerationStore::stored);
         return s.db->slice_prepares() - before;
     };
-    CHECK(stored_with({enumerated("d", "one", 1, 1)}) == 2); // the file and the name
+    const auto one = prepared_by({enumerated("d", "one", 1, 1)});
+    CHECK(one > 0);
     std::vector<EnumeratedFile> many;
     for (uint8_t i = 2; i < 40; ++i)
         many.push_back(enumerated("d", "n" + std::to_string(i), i, i));
-    CHECK(stored_with(many) == 2);
+    CHECK(prepared_by(many) == one);
+    // The same entries again write nothing: only the lookups are prepared, and once.
+    const auto again = prepared_by(many);
+    CHECK(again > 0);
+    CHECK(again < one);
     for (auto& e : many)
         e.skipped_reason = "placeholder";
-    CHECK(stored_with(many) == 1); // the files are stored already: only the name statement is prepared
+    CHECK(prepared_by(many) <= one);
+}
+
+TEST_CASE("imprint db: a slice of unchanged entries writes no file, name or directory row",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_unchanged_slice_"};
+    const auto fence = fence_now(*s.db);
+    const std::vector<EnumeratedFile> entries{enumerated("a/b", "one", 1, 10, 50), enumerated("a", "two", 2, 20, 60),
+                                              enumerated("", "top", 3, 30, 5)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "CREATE TABLE yuzu_test_tap(what TEXT);"
+                            "CREATE TRIGGER yuzu_test_tap_f AFTER UPDATE ON files BEGIN INSERT INTO yuzu_test_tap VALUES('f'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_fi AFTER INSERT ON files BEGIN INSERT INTO yuzu_test_tap VALUES('fi'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_p AFTER UPDATE ON paths BEGIN INSERT INTO yuzu_test_tap VALUES('p'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_pi AFTER INSERT ON paths BEGIN INSERT INTO yuzu_test_tap VALUES('pi'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_d AFTER UPDATE ON dirs BEGIN INSERT INTO yuzu_test_tap VALUES('d'); END;"
+                            "CREATE TRIGGER yuzu_test_tap_di AFTER INSERT ON dirs BEGIN INSERT INTO yuzu_test_tap VALUES('di'); END;");
+    }
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 200) ==
+            EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT count(*) FROM yuzu_test_tap") == "0");
+}
+
+TEST_CASE("imprint db: a slice judges each file by its evidence and rearms only what changed",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_judged_slice_"};
+    const auto fence = fence_now(*s.db);
+    const auto slice = [&](std::vector<EnumeratedFile> entries) {
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+                EnumerationStore::stored);
+    };
+    const auto hash_all = [&] {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32), hashed_at = 9");
+    };
+    const auto state_of = [&](const std::string& name) {
+        return count_of(s, "SELECT f.hash_state || '/' || (f.sha256 IS NULL) FROM files f JOIN paths p USING (file_row) "
+                           "WHERE p.name = '" + name + "'");
+    };
+    slice({enumerated("d", "kept", 1, 10), enumerated("d", "edited", 2, 10), enumerated("d", "linked", 3, 10),
+           enumerated("d", "gone", 4, 10)});
+    hash_all();
+    // In place: the same file, another size. A new hard link: the same file with a later change time
+    // and a second name. A replacement: another file under a name that held "gone".
+    slice({enumerated("d", "kept", 1, 10), enumerated("d", "edited", 2, 11), enumerated("d", "linked", 3, 10, 99),
+           enumerated("d", "twin", 3, 10, 99), enumerated("d", "gone", 5, 10)});
+    CHECK(state_of("kept") == "hashed/0");
+    CHECK(state_of("edited") == "pending/1");
+    CHECK(state_of("linked") == "pending/1");
+    CHECK(state_of("twin") == "pending/1");
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE file_row = (SELECT file_row FROM paths WHERE name = 'twin')") ==
+          "2");
+    CHECK(state_of("gone") == "pending/1");
+    // The file that held "gone" lost its only name and its row went with it.
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "4");
+    // A file renamed over a name: id 1 now answers to "edited", and the row that held that name is dropped.
+    slice({enumerated("d", "edited", 1, 10)});
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE name = 'edited'") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE file_id = x'02000000000000000000000000000000'") == "0");
 }
 
 TEST_CASE("imprint db: one slice stores its entries, directories, coverage and position together",

@@ -287,6 +287,8 @@ struct FileInfo {
     int64_t size{0};
     int64_t mtime_ns{0};
     int64_t changed_at{0};
+    /// The size and times the stamp carried (`continuity_of`); empty when the sighting has no stamp.
+    std::vector<std::uint8_t> continuity;
 };
 
 /// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, in the walk's
@@ -665,10 +667,8 @@ private:
     /// The row a sighting of `f` is stored under: a sighting with no incarnation of a file that has
     /// exactly one known row takes that row's incarnation, and a known sighting re-keys the unknown
     /// row of the same file.
-    std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f);
-    /// The write statements of the entry helpers below, prepared on first use and kept for the
-    /// holder's life: a slice makes one and every entry of it reuses them.
-    struct SliceStmts;
+    struct SliceStmts; ///< the statements the entry helpers use, prepared once per slice
+    std::expected<FileInfo, std::string> resolve_sighting_locked(const FileInfo& f, SliceStmts& stmts);
     std::expected<int64_t, std::string> put_file_locked(const FileInfo& f, SliceStmts& stmts);
     /// The row of a file the walk met as a cloud placeholder: new, it is stored skipped with
     /// `reason`; pending, it becomes skipped; any other state (a digest included) is left alone.
