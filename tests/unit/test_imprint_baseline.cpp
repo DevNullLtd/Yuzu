@@ -1369,7 +1369,7 @@ TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[im
     for (const Case& c : {Case{HashKind::interrupted, Kind::interrupted, ""},
                           Case{HashKind::changed, Kind::pending, "changed"},
                           Case{HashKind::timeout, Kind::pending, "timeout"},
-                          Case{HashKind::busy, Kind::pending, "busy"},
+                          Case{HashKind::busy, Kind::busy, ""},
                           Case{HashKind::sharing_violation, Kind::pending, "sharing_violation"},
                           Case{HashKind::placeholder, Kind::skipped, "placeholder"},
                           Case{HashKind::link, Kind::skipped, "link"},
@@ -1685,6 +1685,34 @@ TEST_CASE("imprint baseline: a device that turns busy during a hash is read then
     CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
     CHECK(file_state(r, "a") == "hashed//0"); // the file read under load is kept
     CHECK(file_state(r, "b") == "pending//1");
+}
+
+TEST_CASE("imprint baseline: a busy answer ends the batch and rewrites no row", "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1, 10);
+    r.add_file("/r/b", 2, 20);
+    r.enumerate_all();
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw,
+                             "CREATE TABLE yuzu_test_writes(n); CREATE TRIGGER yuzu_test_files_written AFTER UPDATE ON "
+                             "files BEGIN INSERT INTO yuzu_test_writes VALUES (1); END;",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    r.hasher = [](const std::string&, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::busy;
+        return a;
+    };
+    CHECK(r.batch() == BatchOutcome::yielded);
+    CHECK(r.hashed_paths.size() == 1); // the second file was not tried
+    CHECK(r.text("SELECT count(*) FROM yuzu_test_writes") == "0");
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(file_state(r, "b") == "pending//1");
+    CHECK(r.db->digest_cursor()->after_size == 0);
+    CHECK(r.db->digest_cursor()->after_row == 0);
 }
 
 TEST_CASE("imprint baseline: an interrupted hash stores nothing and leaves the position",

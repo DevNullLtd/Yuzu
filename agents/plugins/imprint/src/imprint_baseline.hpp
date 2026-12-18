@@ -236,9 +236,10 @@ struct Boundary {
 
 /// What one hash answer means for the file's row. `refresh` carries the stamp the file holds at the end of the read: the row
 /// describes other bytes than the ones hashed, so the file is stamped again (which re-arms it) and
-/// hashed on a later pass. `interrupted` stores nothing at all.
+/// hashed on a later pass. `interrupted` and `busy` store nothing at all: a hash that never started leaves every row
+/// as it was.
 struct Verdict {
-    enum class Kind { hashed, pending, skipped, unreadable, refresh, interrupted };
+    enum class Kind { hashed, pending, skipped, unreadable, refresh, interrupted, busy };
     Kind kind{Kind::interrupted};
     std::string reason; // pending, skipped and unreadable: the token the row keeps
     yuzu::shared::fs_read::FileStamp stamp; // refresh
@@ -256,7 +257,7 @@ struct Verdict {
     case HashKind::timeout:
         return {Kind::pending, "timeout", {}};
     case HashKind::busy:
-        return {Kind::pending, "busy", {}};
+        return {Kind::busy, {}, {}};
     case HashKind::sharing_violation:
         return {Kind::pending, "sharing_violation", {}};
     case HashKind::placeholder:

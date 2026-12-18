@@ -428,6 +428,8 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
         }
         if (verdict.kind == Verdict::Kind::interrupted)
             return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
+        if (verdict.kind == Verdict::Kind::busy)
+            return BatchOutcome::yielded; // another read holds the volume's hash slot: the batch ends, no row is written
 
         // One fenced transaction: the result and the position. `true` is a stale ctx.fence.
         const auto stored = [&]() -> std::expected<bool, std::string> {
@@ -453,6 +455,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
             case Verdict::Kind::unreadable:
                 return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::unreadable, verdict.reason, next));
             case Verdict::Kind::interrupted:
+            case Verdict::Kind::busy:
                 break;
             }
             return false;
