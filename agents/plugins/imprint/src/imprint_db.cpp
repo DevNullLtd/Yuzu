@@ -740,6 +740,11 @@ constexpr bool is_count_reason(std::string_view reason) {
     return reason == YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER ||
            reason == YUZU_IMPRINT_COUNT_REASON_UNREADABLE;
 }
+/// The two reasons a sync retracts by name: the SQL text and the constants every other file uses are one spelling.
+#define YUZU_IMPRINT_REASON_ROOT_UNREADABLE "root_unreadable"
+#define YUZU_IMPRINT_REASON_PLAN_PARTIAL "plan_partial"
+static_assert(std::string_view{YUZU_IMPRINT_REASON_ROOT_UNREADABLE} == kReasonRootUnreadable);
+static_assert(std::string_view{YUZU_IMPRINT_REASON_PLAN_PARTIAL} == kReasonPlanPartial);
 } // namespace
 
 std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
@@ -1412,16 +1417,23 @@ std::expected<DeviceFacts, std::string> ImprintDb::device_facts() {
     if (!call)
         return std::unexpected(call.refusal());
     const auto pending = select_pairs(db_.get(), "SELECT count(*), 0 FROM files WHERE hash_state = 'pending'");
-    const auto left_out = select_pairs(db_.get(),
-                                       "SELECT (hash_state = 'unreadable') + 2 * (hash_state = 'unstable'), count(*) "
-                                       "FROM files WHERE hash_state IN ('unreadable', 'unstable', 'skipped') GROUP BY 1");
+    // The list is the one the partial index `files_left_out` holds, so the scan reads that index alone.
+    const auto left_out = prepare(db_.get(),
+                                  "SELECT hash_state, count(*) FROM files "
+                                  "WHERE hash_state IN ('unreadable', 'unstable', 'skipped') GROUP BY hash_state");
     if (!pending)
         return std::unexpected(pending.error());
     if (!left_out)
         return std::unexpected(left_out.error());
     facts.add(Reason::pending, pending->front().first);
-    for (const auto& [code, count] : *left_out)
-        facts.add(code == 1 ? Reason::unreadable : code == 2 ? Reason::unstable : Reason::skipped, count);
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(left_out->get())) == SQLITE_ROW) {
+        const auto* state = reinterpret_cast<const char*>(sqlite3_column_text(left_out->get(), 0));
+        if (const auto reason = reason_of_hash_state(state != nullptr ? state : ""))
+            facts.add(*reason, sqlite3_column_int64(left_out->get(), 1));
+    }
+    if (rc != SQLITE_DONE)
+        return std::unexpected(std::format("device facts: {}", sqlite3_errmsg(db_.get())));
     return facts;
 }
 
@@ -1830,14 +1842,14 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
         }
         if (sync.retract_root_unreadable) {
             if (auto r = run_write(db_.get(),
-                                   "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'failed' AND reason = 'root_unreadable'",
+                                   "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'failed' AND reason = '" YUZU_IMPRINT_REASON_ROOT_UNREADABLE "'",
                                    id);
                 !r)
                 return std::unexpected(std::move(r.error()));
         }
         if (sync.retract_plan_partial) {
             if (auto r = run_write(db_.get(),
-                                   "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'gap' AND reason = 'plan_partial'",
+                                   "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'gap' AND reason = '" YUZU_IMPRINT_REASON_PLAN_PARTIAL "'",
                                    id);
                 !r)
                 return std::unexpected(std::move(r.error()));
