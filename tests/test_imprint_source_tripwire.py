@@ -73,14 +73,17 @@ FILE_OPEN = re.compile(
     r"\b(std::[iow]?fstream|[iow]?fstream|fopen|_wfopen|freopen|openat|creat|CreateFile(?:2|[AW])?|mmap"
     r"|read_file_content_chunk)\b|(?<![\w>)\]])::\s*open\s*\(")
 # The free-space probe of a stalled volume never returns: agent core's bounded read_free_space is the one.
-SPACE = re.compile(r"\b(filesystem::space|fs::space|statvfs|fstatvfs|GetDiskFreeSpace(?:Ex)?[AW]?)\b")
+SPACE = re.compile(r"\b(filesystem::space|fs::space|statvfs|fstatvfs|f?statfs(?:64)?|GetDiskFreeSpace(?:Ex)?[AW]?)\b")
+# `space(` with no qualifier is std::filesystem::space after a using-declaration; `x.space(` and `p->space(` are members.
+BARE_SPACE = re.compile(r"(?<![.>\w:])space\s*\(")
 JOIN = re.compile(r"\bjoin\s*\(")
 META_WRITE = re.compile(
     r"\b(chmod|fchmod(?:at)?|lchmod|chown|fchown(?:at)?|lchown|chflags|fchflags|lchflags"
     r"|SetFileSecurity[AW]?|SetNamedSecurityInfo[AW]?|SetKernelObjectSecurity|SetSecurityInfo"
     r"|SetFileAttributes(?:Transacted)?[AW]?|SetFileTime|SetFileInformationByHandle|NtSetInformationFile|NtSetEaFile"
     r"|[fl]?setxattr|[fl]?removexattr|setattrlist\w*|fsetattrlist|utimes?|futimes|lutimes|futimens|utimensat)\s*\(")
-# `fs::permissions(` writes a mode; `.permissions()` and `->permissions()` read one. Its one home is the store's file securing.
+# `fs::permissions(` writes a mode; `.permissions()` and `->permissions()` read one. Its one home is the store's file
+# securing, and the home holds exactly one call.
 PERMISSIONS_WRITE = re.compile(r"(?<![.>\w])permissions\s*\(")
 PERMISSIONS_HOME = "imprint_db.cpp"
 # A cancel flag is set and never cleared (ADR-3008: a worker that outlives its caller keeps the flag it was started under).
@@ -157,6 +160,8 @@ def problems(srcs):
             found.append(f"{name}: names std::thread outside {THREAD_HOME}")
         for m in SPACE.finditer(code):
             found.append(f"{name}: names {m[1]}: the free-space probe is agent core's (ADR-3008)")
+        for _ in BARE_SPACE.finditer(code):
+            found.append(f"{name}: calls space(: the free-space probe is agent core's (ADR-3008)")
         for m in FILE_OPEN.finditer(code):
             found.append(f"{name}: names {(m[1] or '::open')}: Imprint opens no file but its store")
         for m in META_WRITE.finditer(code):
@@ -166,8 +171,11 @@ def problems(srcs):
             found.append(f"{name}: probes free space with no cancel flag: a shutdown could not end it")
         for m in FLAG_CLEARED.finditer(code):
             found.append(f"{name}: clears an atomic flag: a cancel flag is set and never cleared (ADR-3008)")
-        if name != PERMISSIONS_HOME and PERMISSIONS_WRITE.search(code):
+        writes = len(PERMISSIONS_WRITE.findall(code))
+        if name != PERMISSIONS_HOME and writes:
             found.append(f"{name}: calls permissions(, which only {PERMISSIONS_HOME} may call (the store's owner-only mode)")
+        if name == PERMISSIONS_HOME and writes != 1:
+            found.append(f"{name}: calls permissions( {writes} times; the store's owner-only mode is set by exactly one call")
         for ident, home in HOMES:
             if name != home and HOME_NAME[ident].search(code):
                 found.append(f"{name}: names {ident}, which only {home} may name")
@@ -240,6 +248,10 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_db.cpp", "void f(){ CreateFileW(p, 0, 0, 0, 3, 0, 0); }", "CreateFileW"),
             ("imprint_db.cpp", "void f(){ mmap(0, n, 1, 2, fd, 0); }", "mmap"),
             ("imprint_plugin.cpp", "void f(){ auto i = std::filesystem::space(p, ec); }", "names filesystem::space"),
+            ("imprint_plugin.cpp", "void f(){ struct statfs s; statfs(p, &s); }", "names statfs"),
+            ("imprint_plugin.cpp", "void f(){ struct statfs64 s; fstatfs(fd, &s); }", "names fstatfs"),
+            ("imprint_plugin.cpp", "void f(){ using std::filesystem::space; auto i = space(p, ec); }", "calls space("),
+            ("imprint_plugin.cpp", "void f(){ auto i = space (p); }", "calls space("),
             ("imprint_db.cpp", "void f(){ read_file_content_chunk(p, {}, 0, 4, d); }",
              "read_file_content_chunk"),
             ("imprint_db.cpp", "void f(){ ::chmod(p, 0644); }", "calls chmod"),
@@ -279,8 +291,13 @@ class ImprintSourceTripwire(unittest.TestCase):
 
     def test_selftest_the_store_securing_is_the_one_permissions_call(self):
         home = PERMISSIONS_HOME
-        self.assertIn("permissions(", blank(self.srcs[home]))  # else the home below is vacuous
-        self.assertEqual(self.run_gate(edits={home: self.srcs[home] + "\nvoid g(){ fs::permissions(p, m, ec); }\n"}), [])
+        self.assertEqual(len(PERMISSIONS_WRITE.findall(blank(self.srcs[home]))), 1)  # else the home below is vacuous
+        # a second call in the home is a finding, spelled either way, and none at all is one too
+        for text in ("void g(){ fs::permissions(p, m, ec); }", "void g(){ permissions(p, m); }"):
+            with self.subTest(second=text):
+                self.assert_flagged(home, text, "calls permissions( 2 times")
+        self.assertTrue(any("calls permissions( 0 times" in h for h in
+                            self.run_gate(edits={home: self.srcs[home].replace("permissions(", "permissions_x(")})))
         # a mode READ is no write, wherever it is
         for text in ("void f(){ auto m = fs::status(p).permissions(); }", "void f(){ auto m = st->permissions(); }"):
             with self.subTest(read=text):
@@ -340,7 +357,8 @@ class ImprintSourceTripwire(unittest.TestCase):
                 'enum class S { detached };\n'
                 '// chmod(p, 0) SetFileSecurityW( setxattr( utimes( fs::permissions(\n'
                 'auto m = "fchmod( SetFileAttributesW( NtSetEaFile( futimens( permissions(";\n'
-                'void g() { my_chmod(); set_utime(); mode.permissions(); }\n'
+                'void g() { my_chmod(); set_utime(); mode.permissions(); x.space(); p->space(); my_space(1); }\n'
+                '// statfs( fstatfs( space(\nauto q = "statfs( space(";\n'
                 '// cancel_->store(false);\nauto c = "flag.store(false)";\nvoid h(){ flag->store(true); }\n')
         self.assertEqual(self.run_gate(edits={"imprint_db.cpp": self.srcs["imprint_db.cpp"] + "\n" + text}), [])
 
