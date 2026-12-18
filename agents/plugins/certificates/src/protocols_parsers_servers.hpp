@@ -302,14 +302,8 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         if (name == "include") {
             if (args.empty())
                 continue;
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                continue;
-            }
             const auto depth = st.blocks.size();
-            const bool more = inc(args[0], [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
+            const bool more = follow_include(inc, args[0], f, out, [&](std::string_view sub, const FileCtx& child) {
                 return parse_nginx_conf(sub, child, st, out, inc);
             });
             if (!more)
@@ -514,17 +508,14 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
             st.server_root = args[0];
-        } else if ((name == "include" || name == "includeoptional") && !args.empty() && !inc) {
-            out.end().partial(reason::include_unsupported); // no include function: the file is not read
         } else if ((name == "include" || name == "includeoptional") && !args.empty()) {
             const auto depth = st.sections.size();
             // A relative Include resolves against the ServerRoot in force at this line: the include function was
             // built on the seeded root, so a later ServerRoot would otherwise be ignored and the file never read.
-            const bool more = inc(detail::join_ref(st.server_root, args[0]), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
-                return parse_apache_conf(sub, child, st, out, inc);
-            });
+            const bool more = follow_include(inc, detail::join_ref(st.server_root, args[0]), f, out,
+                                             [&](std::string_view sub, const FileCtx& child) {
+                                                 return parse_apache_conf(sub, child, st, out, inc);
+                                             });
             if (!more)
                 return false;
             if (st.sections.size() != depth)

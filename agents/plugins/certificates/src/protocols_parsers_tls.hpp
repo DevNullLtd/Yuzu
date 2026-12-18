@@ -291,13 +291,7 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
                 arg = trim(arg.substr(1));
             if (arg.empty())
                 return true;
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                return true;
-            }
-            return inc(arg, [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
+            return follow_include(inc, arg, f, out, [&](std::string_view sub, const FileCtx& child) {
                 return parse_openssl_cnf(sub, child, st, out, inc);
             });
         }

@@ -495,6 +495,24 @@ struct FileCtx {
 using IncludeParse = std::function<bool(std::string_view text, std::string_view path)>;
 using IncludeFn = std::function<bool(std::string_view pattern, const IncludeParse& parse_one)>;
 
+/// The one way a parser follows an include: every file `pattern` names is handed to `parse(text, child)`, `child`
+/// being the including file's context with the included file's own path. With no include function nothing is read
+/// and the source ends partial with include_unsupported (the parse goes on: true). False when the include function
+/// or the sink asks the parse to stop.
+template <typename Parse>
+[[nodiscard]] inline bool follow_include(const IncludeFn& inc, std::string_view pattern, const FileCtx& f, Emitter& out,
+                                         Parse&& parse) {
+    if (!inc) {
+        out.end().partial(reason::include_unsupported);
+        return true;
+    }
+    return inc(pattern, [&](std::string_view sub, std::string_view path) {
+        FileCtx child = f;
+        child.path = std::string(path);
+        return parse(sub, child);
+    });
+}
+
 [[nodiscard]] inline std::string locator_of(const FileCtx& f, std::size_t line) {
     return line == 0 ? f.path : f.path + ":" + std::to_string(line);
 }

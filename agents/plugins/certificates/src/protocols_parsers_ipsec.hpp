@@ -126,15 +126,10 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
             return true;
         }
         if (line.starts_with("include") && line.size() > 7 && (line[7] == ' ' || line[7] == '\t')) {
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                return true;
-            }
-            return inc(detail::unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
-                return parse_swanctl_conf(sub, child, st, out, inc);
-            });
+            return follow_include(inc, detail::unquote(trim(line.substr(7))), f, out,
+                                  [&](std::string_view sub, const FileCtx& child) {
+                                      return parse_swanctl_conf(sub, child, st, out, inc);
+                                  });
         }
         const auto kv = detail::split_kv(line);
         if (!kv || st.path.size() < 2 || st.path[0] != "connections")
@@ -192,13 +187,7 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
             return true;
         }
         if (first == "include" && !has_eq_first) {
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                return true;
-            }
-            return inc(unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
+            return follow_include(inc, unquote(trim(line.substr(7))), f, out, [&](std::string_view sub, const FileCtx& child) {
                 return ipsec_conf_lines(sub, child, out, inc, scope);
             });
         }
