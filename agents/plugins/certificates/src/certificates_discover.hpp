@@ -127,7 +127,7 @@ inline constexpr std::size_t kChunkItems = 256;
 inline constexpr std::size_t kChunkBytes = 8u * 1024 * 1024;
 inline constexpr std::string_view kCursorPrefix = "cd1";
 inline constexpr std::string_view kCursorLabel = "yuzu.certificates.discover.cursor";
-inline constexpr unsigned char kCursorVersion = 2;
+inline constexpr unsigned char kCursorVersion = 3;
 
 /// What an action seals its cursor under and how long a cursor may be: the label keeps one action's token from
 /// opening as another's, the bounds are the action's own. discover and scan use the defaults.
@@ -1653,7 +1653,13 @@ struct CursorState {
     std::array<unsigned char, 8> plan{};
     std::uint64_t sequence = 0;
     std::uint32_t generation = 0;
+    /// Sources of earlier slices that ended with a gap (partial or inaccessible) and sources that were not attempted,
+    /// each counted once: the trailer's `gaps` and `not_attempted` are these plus this slice's.
     std::uint32_t prior_gaps = 0;
+    std::uint32_t prior_not_attempted = 0;
+    /// The source the cursor stands in has already been counted as a gap, so a later slice that finds another gap in it
+    /// does not count it again.
+    bool source_counted = false;
     std::uint32_t source_index = 0;
     std::string position;
     std::array<unsigned char, 16> pending_occ{}; ///< the occ_id (raw) of the occurrence being written; zero for none
@@ -1699,11 +1705,13 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     body += static_cast<char>(kCursorVersion);
     body += static_cast<char>(c.stage);
     body += static_cast<char>(c.plan_set ? 1 : 0);
+    body += static_cast<char>(c.source_counted ? 1 : 0);
     body.append(reinterpret_cast<const char*>(c.query.data()), c.query.size());
     body.append(reinterpret_cast<const char*>(c.plan.data()), c.plan.size());
     detail::put_be(body, c.sequence, 8);
     detail::put_be(body, c.generation, 4);
     detail::put_be(body, c.prior_gaps, 4);
+    detail::put_be(body, c.prior_not_attempted, 4);
     detail::put_be(body, c.source_index, 4);
     detail::put_be(body, c.position.size(), 2);
     body += c.position;
@@ -1728,10 +1736,12 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     CursorState c;
     const auto stage = detail::get_be(*body, at, 1);
     const auto plan_set = detail::get_be(*body, at, 1);
-    if (!stage || !plan_set || *plan_set > 1)
+    const auto counted = detail::get_be(*body, at, 1);
+    if (!stage || !plan_set || *plan_set > 1 || !counted || *counted > 1)
         return std::nullopt;
     c.stage = static_cast<std::uint8_t>(*stage);
     c.plan_set = *plan_set == 1;
+    c.source_counted = *counted == 1;
     if (body->size() - at < c.query.size() + c.plan.size())
         return std::nullopt;
     std::copy_n(body->data() + at, c.query.size(), c.query.begin());
@@ -1741,13 +1751,15 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     const auto seq = detail::get_be(*body, at, 8);
     const auto gen = detail::get_be(*body, at, 4);
     const auto gaps = detail::get_be(*body, at, 4);
+    const auto untried = detail::get_be(*body, at, 4);
     const auto idx = detail::get_be(*body, at, 4);
     const auto plen = detail::get_be(*body, at, 2);
-    if (!seq || !gen || !gaps || !idx || !plen || *plen > shape.max_position || body->size() - at < *plen + 16 + 4)
+    if (!seq || !gen || !gaps || !untried || !idx || !plen || *plen > shape.max_position || body->size() - at < *plen + 16 + 4)
         return std::nullopt;
     c.sequence = *seq;
     c.generation = static_cast<std::uint32_t>(*gen);
     c.prior_gaps = static_cast<std::uint32_t>(*gaps);
+    c.prior_not_attempted = static_cast<std::uint32_t>(*untried);
     c.source_index = static_cast<std::uint32_t>(*idx);
     c.position = body->substr(at, *plen);
     at += *plen;
@@ -1757,7 +1769,7 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     if (!row || at != body->size())
         return std::nullopt;
     c.pending_row = static_cast<std::uint32_t>(*row);
-    if (!c.plan_set && (!detail::all_zero(c.pending_occ) || c.pending_row != 0 || c.source_index != 0 ||
+    if (!c.plan_set && (c.source_counted || !detail::all_zero(c.pending_occ) || c.pending_row != 0 || c.source_index != 0 ||
                         !c.position.empty() || std::ranges::any_of(c.plan, [](unsigned char b) { return b != 0; })))
         return std::nullopt; // a stage whose plan was not built has no hash, index, position or pending row
     return c;
@@ -1811,7 +1823,8 @@ struct SliceResult {
     int exit_code = 0; ///< 1 for `invalid`, 0 for every answered slice
     std::string status;
     std::string reason; ///< the trailer's reason: empty for a plain `ok`
-    /// This slice's own coverage rows named a gap (a gap a prior slice named, carried by the cursor, is not counted).
+    /// A coverage row this slice wrote is a gap, whether or not an earlier slice already counted that source in the
+    /// trailer's `gaps`.
     bool slice_gap = false;
 };
 
@@ -1823,6 +1836,7 @@ struct SourceRun {
     sc::CoverageTally tally; ///< every status the source met, in first-met order; its state and reasons are the row's
     std::uint64_t objects = 0;
     bool continues = false;
+    bool counted_before = false; ///< the cursor says an earlier slice already counted this source as a gap
     std::size_t gap_rows = 0; ///< the gap rows written for it in this slice
 };
 
@@ -1842,6 +1856,10 @@ struct SliceAnswer {
         result.status = std::string(status);
         result.reason = std::string(reason);
     }
+    /// The counts a cursor carries: what a busy or failed answer to that cursor says.
+    [[nodiscard]] static sc::TrailerCounts carried(const CursorState& cur) {
+        return {false, cur.prior_gaps, cur.prior_not_attempted};
+    }
     [[nodiscard]] SliceResult invalid(std::string_view reason) {
         trailer("invalid", reason, 0);
         result.exit_code = 1;
@@ -1856,7 +1874,9 @@ struct SliceRun {
     yuzu::shared::RowByteBudget budget;
     std::vector<SourceRun> runs;
     std::unordered_set<std::string> seen_ids;
-    std::uint32_t gaps = 0;
+    std::uint32_t gaps = 0;          ///< sources that ended with a gap, over the whole call so far
+    std::uint32_t not_attempted = 0; ///< sources not attempted, over the whole call so far
+    bool slice_gap = false;          ///< a coverage row this slice wrote is a gap
     // The cause of the first content read of this call the content reader did not answer, across every source and stage
     // of the call; empty: none. A later call starts with none, so the reader is asked again.
     std::string unanswered;
@@ -1908,7 +1928,7 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
         if (const std::string_view why = env.busy_reason(); !why.empty()) {
             if (!req.cursor.empty())
                 ans.write(sc::cursor_row(req.cursor));
-            ans.trailer("busy", why, cur.sequence);
+            ans.trailer("busy", why, cur.sequence, ans.carried(cur));
             return ans.result;
         }
     }
@@ -1938,7 +1958,6 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             // a property over its bound is a prop row with no value: the source is partial
             // whichever shell produced it (before any predicate, so a filter never hides it)
             run.tally.add(CoverageState::partial, "prop_over_bound");
-            ++s.gaps;
         }
         sc::ObjectRecord rec;
         if (item.over_object_bound) {
@@ -1947,7 +1966,6 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             rec.decode = sc::DecodeStatus::skipped;
             rec.notes.push_back("over_object_bound");
             run.tally.add(CoverageState::partial, "over_object_bound");
-            ++s.gaps;
         } else {
             // the object's own budget: the action's stop, the production limits, and nothing else
             sc::Budget decode_budget = sc::production_budget({}, [&env] { return env.stop && env.stop(); });
@@ -1958,7 +1976,6 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             }
             if (!decode_budget.ok()) { // another refusal of the budget: the object is unread, not malformed
                 run.tally.add(CoverageState::partial, reason_of(sc::budget_reason(decode_budget.stopped())));
-                ++s.gaps;
                 return;
             }
             if (!rec.walked_as_object) {
@@ -1967,7 +1984,6 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 // of its bytes leave the device, and the buffer is wiped. The source reports the
                 // gap; the position moves on. A malformed certificate is not here: it is kept.
                 run.tally.add(CoverageState::partial, "unreadable_file");
-                ++s.gaps;
                 return;
             }
             if (!req.predicates.empty() && !sc::matches_all(req.predicates, rec, {item.bytes.data(), item.bytes.size()}, item.occ))
@@ -2000,7 +2016,6 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         ++run.objects;
     } catch (...) {
         run.tally.add(CoverageState::partial, "read_failed");
-        ++s.gaps; // the source reports it, the position moves past it, and the slice goes on
     }
 }
 
@@ -2033,8 +2048,6 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             s.unanswered = chunk.unanswered;
         if (!chunk.ok) {
             run.tally.add(chunk.failure.state, chunk.failure.reason);
-            if (sc::is_gap(chunk.failure.state))
-                ++s.gaps;
             break;
         }
         if (!chunk.complete_reason.empty() && run.tally.state() == CoverageState::complete)
@@ -2046,8 +2059,6 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         }
         for (const SourceStatus& g : chunk.gaps) {
             run.tally.add(g.state, g.reason);
-            if (sc::is_gap(g.state))
-                ++s.gaps;
             write_gap_row(s, run, g);
         }
         for (std::size_t ii = 0; ii < chunk.items.size() && !s.ended; ++ii) {
@@ -2065,7 +2076,6 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             end_in_source(s, run, si, chunk.end_position, at);
         } else if (chunk.items.empty() && chunk.end_position == at.position) {
             run.tally.add(CoverageState::partial, "no_progress"); // a read that gives nothing and moves nowhere
-            ++s.gaps;
             source_done = true;
         } else {
             at.position = chunk.end_position;
@@ -2077,18 +2087,35 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         run.tally.add(CoverageState::continuing, {});
 }
 
+/// Counts a source the slice is done with (it finished, or the slice ended inside it): once as a gap when its state is
+/// partial or inaccessible and no earlier slice counted it, and once as not attempted. A slice that ends inside the
+/// source tells the cursor whether it has been counted.
+inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
+    const CoverageState state = run.tally.state();
+    const bool gap = state == CoverageState::partial || state == CoverageState::inaccessible;
+    if (gap && !run.counted_before)
+        ++s.gaps;
+    if (state == CoverageState::not_attempted)
+        ++s.not_attempted;
+    if (sc::is_gap(state))
+        s.slice_gap = true;
+    if (s.ended && s.next.source_index == si)
+        s.next.source_counted = run.counted_before || gap;
+}
+
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
-    ans.result.slice_gap = s.gaps != cur.prior_gaps;
+    ans.result.slice_gap = s.slice_gap;
     for (const SourceRun& run : s.runs)
         s.write(sc::coverage_row(run.id, run.kind, sc::token(run.tally.state()), run.tally.reasons(), run.objects));
     if (s.failed) {
         if (!ans.req.cursor.empty())
             s.write(sc::cursor_row(ans.req.cursor));
-        ans.trailer("internal_error", "slice_failed", cur.sequence);
+        ans.trailer("internal_error", "slice_failed", cur.sequence, ans.carried(cur));
         return ans.result;
     }
     s.next.prior_gaps = s.gaps;
+    s.next.prior_not_attempted = s.not_attempted;
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
@@ -2098,8 +2125,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         }
         s.write(sc::cursor_row(token));
     }
-    const auto not_attempted = std::ranges::count_if(s.runs, [](const SourceRun& r) { return r.tally.state() == CoverageState::not_attempted; });
-    ans.trailer("ok", "", s.next.sequence, {!s.ended, s.gaps, static_cast<std::uint32_t>(not_attempted)});
+    ans.trailer("ok", "", s.next.sequence, {!s.ended, s.gaps, s.not_attempted});
     return ans.result;
 }
 
@@ -2121,6 +2147,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
     // the stages: each one's plan is built when the slice reaches it, then its sources are read
     detail::SliceRun s(env, write);
     s.gaps = cur.prior_gaps;
+    s.not_attempted = cur.prior_not_attempted;
     s.next = cur;
     for (std::size_t sg = cur.stage; sg < stages.size() && !s.ended && !s.failed; ++sg) {
         const bool first_stage = sg == cur.stage;
@@ -2133,6 +2160,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             s.next.position.clear();
             s.next.pending_occ = {};
             s.next.pending_row = 0;
+            s.next.source_counted = false;
             s.ended = true;
         };
         if (!first_stage && env.stop && env.stop()) {
@@ -2161,7 +2189,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size())) {
             if (cur.plan != plan_h && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
                 write(sc::cursor_row(req.cursor));
-                ans.trailer("busy", plan_unanswered, cur.sequence); // nothing was read
+                ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
                 return ans.result;
             }
             return ans.invalid("bad_cursor");
@@ -2174,6 +2202,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             s.next.position.clear();
             s.next.pending_occ = {};
             s.next.pending_row = 0;
+            s.next.source_counted = false;
         }
 
         // the sources
@@ -2185,21 +2214,23 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
                 if (!s.budget.charge(sc::kCoverageRowBytes, 0)) { // cannot reserve the coverage row: end before it
                     s.next.source_index = static_cast<std::uint32_t>(si);
                     s.next.position = resumed ? cur.position : std::string{};
+                    s.next.source_counted = resumed && cur.source_counted;
                     s.ended = true;
                     break;
                 }
                 detail::SourceRun run;
                 run.id = src.id;
                 run.kind = src.kind;
+                run.counted_before = resumed && cur.source_counted;
                 if (src.content_reader() && !s.unanswered.empty()) {
                     // the content reader did not answer an earlier read of this call: this file source is a gap with the
                     // same cause, counted like any failed source, and the reader is not asked again. A store, a keychain
                     // and a firmware source read through their own calls and are still read.
                     run.tally.add(CoverageState::inaccessible, reason_of(s.unanswered));
-                    ++s.gaps;
                 } else {
                     detail::read_source(s, src, si, resumed ? &cur : nullptr, run);
                 }
+                detail::count_source(s, run, si);
                 s.runs.push_back(std::move(run));
             }
         } catch (...) {

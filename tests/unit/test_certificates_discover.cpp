@@ -327,8 +327,6 @@ cd::Source answering(const std::string& id, std::optional<cd::SourceStatus> fail
         if (failure) {
             c.ok = false;
             c.failure = *failure;
-        } else {
-            c.finished = true;
         }
         return c;
     };
@@ -351,11 +349,124 @@ TEST_CASE("discover trailer: the gap and not-attempted counts are sources, and c
     CHECK(trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::inaccessible, "permission_denied"}),
                       answering("b", cd::SourceStatus{cd::CoverageState::partial, "walk_budget"})})
               .ends_with("|coverage=partial|gaps=2|not_attempted=0"));
-    const std::string untried = trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::not_attempted, "user_dir_unmeasured"})});
-    CHECK(untried.contains("|coverage=partial|"));
-    CHECK(untried.ends_with("|not_attempted=1"));
+    CHECK(trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::not_attempted, "user_dir_unmeasured"})})
+              .ends_with("|coverage=partial|gaps=0|not_attempted=1"));
     // an unsupported source is neither
     CHECK(trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::unsupported, "not_supported_here"})}).ends_with(tail_clean));
+}
+
+namespace {
+
+/// A source read in two chunks: the first chunk has no objects and carries `first`, the second carries `second`; the read
+/// is finished after the second. The slice that stops between them ends inside the source.
+cd::Source two_chunks(const std::string& id, std::vector<cd::SourceStatus> first, std::vector<cd::SourceStatus> second) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    s.read = [first = std::move(first), second = std::move(second)](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (position.empty()) {
+            c.gaps = first;
+            c.end_position = "p2";
+            c.finished = false;
+        } else {
+            c.gaps = second;
+        }
+        return c;
+    };
+    return s;
+}
+
+/// The trailer without its slice number: what a paged run and an unpaged run must agree on.
+std::vector<std::string> verdict_of(const std::string& trailer) {
+    auto c = col(trailer);
+    c.erase(c.begin() + 3); // seq=
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("discover trailer: a paged run and an unpaged run end with the same trailer (#9445)", "[certificates_discover][trailer][paged]") {
+    const auto make_plan = [] {
+        std::vector<cd::Source> plan;
+        plan.push_back(answering("a", std::nullopt));
+        plan.push_back(answering("b", cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}));
+        plan.push_back(answering("c", std::nullopt));
+        plan.push_back(answering("d", cd::SourceStatus{cd::CoverageState::not_attempted, "user_dir_unmeasured"}));
+        plan.push_back(answering("e", cd::SourceStatus{cd::CoverageState::inaccessible, "permission_denied"}));
+        plan.push_back(answering("f", cd::SourceStatus{cd::CoverageState::partial, "unreadable_directory"}));
+        return plan;
+    };
+    std::vector<cd::Source> whole_plan = make_plan();
+    const auto req = request_of();
+    const Answer whole = run(env_for(req, &whole_plan), req);
+    CHECK(whole.cursor().empty());
+    CHECK(whole.trailer().ends_with("|coverage=partial|gaps=3|not_attempted=1"));
+
+    // two sources fit a slice, so the plan takes three, and no slice but the last is the end of the plan
+    std::vector<cd::Source> paged_plan = make_plan();
+    const auto slices = run_all(env_for(req, &paged_plan, 12u << 10, 8u << 10));
+    REQUIRE(slices.size() == 3);
+    for (std::size_t i = 0; i + 1 < slices.size(); ++i)
+        CHECK(slices[i].trailer().contains("|coverage=partial|")); // a slice that leaves a cursor never reads complete
+    CHECK(slices[0].trailer().ends_with("|gaps=1|not_attempted=0"));
+    CHECK(slices[1].trailer().ends_with("|gaps=1|not_attempted=1"));
+    CHECK(verdict_of(slices.back().trailer()) == verdict_of(whole.trailer()));
+
+    // the same plan with no gap: complete only on the slice that finishes it
+    std::vector<cd::Source> clean_plan;
+    for (const char* id : {"a", "b", "c", "d"})
+        clean_plan.push_back(answering(id, std::nullopt));
+    const auto clean = run_all(env_for(req, &clean_plan, 12u << 10, 8u << 10));
+    REQUIRE(clean.size() == 2);
+    CHECK(clean[0].trailer().ends_with("|coverage=partial|gaps=0|not_attempted=0")); // more slices follow
+    CHECK(clean[1].trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover trailer: a source is counted once however many slices it spans, and slice_gap is its own flag (R6)",
+          "[certificates_discover][trailer][paged]") {
+    const cd::SourceStatus partial{cd::CoverageState::partial, "walk_budget"};
+    const cd::SourceStatus another{cd::CoverageState::partial, "unreadable_file"};
+    const auto req = request_of();
+    // the slice stops once the first chunk is read, so the source is left half read and the cursor stands inside it
+    const auto run_two = [&](std::vector<cd::Source> plan) {
+        bool first_read_done = false;
+        for (cd::Source& src : plan) {
+            auto inner = src.read;
+            src.read = [&first_read_done, inner](const std::string& position, std::size_t items, std::size_t bytes) {
+                cd::Chunk c = inner(position, items, bytes);
+                first_read_done = position.empty();
+                return c;
+            };
+        }
+        cd::SliceEnv env = env_for(req, &plan);
+        env.stop = [&first_read_done] { return first_read_done; };
+        Answer one = run(env, req);
+        REQUIRE_FALSE(one.cursor().empty());
+        first_read_done = false;
+        env.stop = {};
+        const cd::Request next = request_of({{"cursor", one.cursor()}});
+        Answer two = run(env, next);
+        return std::pair{std::move(one), std::move(two)};
+    };
+    // a gap in the first chunk counts the source; a second gap in the second chunk does not count it again, and the
+    // slice that found it is still a gapped slice
+    const auto [a1, a2] = run_two({two_chunks("s", {partial}, {another})});
+    CHECK(a1.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(a1.result.slice_gap);
+    CHECK(a2.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(a2.result.slice_gap);
+    // a gap that first shows in the second chunk counts the source then
+    const auto [b1, b2] = run_two({two_chunks("s", {}, {another})});
+    CHECK(b1.trailer().ends_with("|coverage=partial|gaps=0|not_attempted=0"));
+    CHECK_FALSE(b1.result.slice_gap);
+    CHECK(b2.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(b2.result.slice_gap);
+    // no gap in either chunk: the second slice finishes the plan and is complete
+    const auto [c1, c2] = run_two({two_chunks("s", {}, {})});
+    CHECK_FALSE(c1.result.slice_gap);
+    CHECK_FALSE(c2.result.slice_gap);
+    CHECK(c2.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
 TEST_CASE("discover firmware: the kind is a source kind, selects the firmware sources alone, and each leg's firmware sources answer as they state",
@@ -459,6 +570,8 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     c.sequence = 77;
     c.generation = 3;
     c.prior_gaps = 5;
+    c.prior_not_attempted = 2;
+    c.source_counted = true;
     c.source_index = 9;
     c.position = std::string(300, 'p');
     c.pending_occ = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -474,6 +587,8 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     CHECK(back->sequence == 77);
     CHECK(back->generation == 3);
     CHECK(back->prior_gaps == 5);
+    CHECK(back->prior_not_attempted == 2);
+    CHECK(back->source_counted);
     CHECK(back->source_index == 9);
     CHECK(back->position == c.position);
     CHECK(back->pending_occ == c.pending_occ);
@@ -488,6 +603,14 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     too_long.position = std::string(cd::kMaxPositionBytes + 1, 'x');
     CHECK(cd::encode_cursor(too_long, test_key()).empty());
     CHECK(cd::encode_cursor(c, st::Key{}).empty()); // an unset key seals nothing
+    // a stage whose plan was not built has no source to have counted
+    cd::CursorState parked;
+    parked.query = c.query;
+    parked.plan_set = false;
+    parked.source_counted = true;
+    CHECK_FALSE(cd::decode_cursor(cd::encode_cursor(parked, test_key()), test_key()).has_value());
+    parked.source_counted = false;
+    CHECK(cd::decode_cursor(cd::encode_cursor(parked, test_key()), test_key()).has_value());
 }
 
 TEST_CASE("discover slices: thousands of certificates across slices, every identity once, in order",
