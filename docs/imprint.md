@@ -23,10 +23,11 @@ this exact file, and where?" can be answered by lookup instead of by a walk of e
 
 This build holds the store, the byte budget that bounds it, the switch that controls it and the baseline:
 the first complete index of the device's local volumes, built by the device itself in the background and
-under its own load (section 4). It writes no tag and answers no search.
+under its own load, and the reconcile pass that walks each volume again once a day and keeps the index
+accurate (section 4). It writes no tag and answers no search.
 
 **Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
-notifications and reconciliation, and queried for a digest.
+notifications, and queried for a digest.
 
 | It is | It is not |
 |---|---|
@@ -62,24 +63,24 @@ A **copied data directory carries the settings and the index with it**: copying 
 device brings that device's switch, budget and floor along.
 
 An open that fails for a reason other than corruption (the file is busy, the disk errors, a permission is
-refused) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
+refused, the schema version is not 2) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
 and nothing is moved or recreated. A file that fails SQLite's integrity check, or is not a database, is set
 aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built.
 
 ## 3. The store
 
 The tables below are this build's design, not text of the ADR (the ADR names the four kinds of record in
-prose and gives no schema). The schema version is 1.
+prose and gives no schema). The schema version is 2.
 
 | Table | Holds |
 |---|---|
 | `config` | the schema version and the five settings |
-| `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position, the coverage generation |
-| `dirs` | one row per directory that holds or held entries, so a subtree can be evicted whole and named in coverage |
+| `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position, the last pass that ended clean (the coverage generation) and when the last pass ended |
+| `dirs` | one row per directory that holds or held entries, so a subtree can be evicted whole and named in coverage, and a mark on the top of a subtree whose removal is under way |
 | `files` | one row per file content stream: a 16-byte file id, the incarnation, size, times, the SHA-256 and its state |
 | `paths` | one row per name of a file, so a hard-linked file has several |
-| `coverage` | one row per scope not covered: excluded, evicted, unadmitted, gap or failed |
-| `baseline_progress` | one row per volume being indexed: whether its walk is under way, the position it resumes from and the exclusion list it was planned under |
+| `coverage` | one row per scope, kind and reason not covered (excluded, evicted, unadmitted, gap or failed), with the pass that wrote it: 0 for a row the settings or the plan wrote |
+| `baseline_progress` | one row per volume being indexed: whether its walk is under way, the position it resumes from, the exclusion list it was planned under, the pass it belongs to (1 is the baseline) and how many slices of that pass moved nothing |
 
 A volume is in one of six states (ADR-3019 D6): `building`, `current`, `reconciling`, `capped`,
 `unsupported` or `detached`. `partial` is never a volume state: it is a verdict on an answer. A file id of
@@ -107,10 +108,8 @@ is not fixed (`not_fixed`). A Windows volume reached only through a folder (`mou
 of its own: it has no volume row, and the volume that holds the folder carries one `excluded` coverage row
 for it. A mount table the reader could not read whole, or one that holds more than 16,384 mounts, is not
 walked at all: the plan changes no row, and a volume it does not name is not reported detached. A Linux or
-macOS device indexes a removable volume while it is attached and keeps its entries after it is detached.
-
-**Proposed (ADR-3019 D3, not built):** a removable volume on Windows is indexed while it is attached. This
-build does not walk a Windows drive that is not fixed.
+macOS device indexes a removable volume while it is attached and keeps its entries after it is detached. A
+Windows device indexes its fixed NTFS drives that have a drive letter (ADR-3019 D3).
 
 **Exclusions.** Four categories are always excluded, have no setting and are each reported under their own
 reason: network mounts, cloud placeholders (a file or folder whose content is not on the device),
@@ -139,16 +138,24 @@ reported as excluded under its own `own_store` row, and none is opened, stored o
 ten seconds. A slice ends by committing the entries it found, its coverage rows and its position in one
 transaction, so a stop or a restart resumes at the last commit and no entry is written without its
 position. When no volume is still being walked, a digest pass hashes the files whose digest is pending,
-smallest first, in batches of at most 32 files or ten seconds.
+smallest first, in batches of at most 32 files or ten seconds. The walk comes first (a decision of this build,
+not ADR text): while a volume that answers is being walked, a step takes one slice of it and hashes nothing. A
+volume whose read does not answer is passed over for that step, so it holds back neither another volume's walk
+nor the digests.
 
 - **Held handle.** A file is hashed through the handle (Windows) or descriptor (Linux and macOS) that was
   opened, checked and stamped, never through a path that was checked earlier. A digest is recorded only
   when the file is the same object, with the same stamp, before and after the read, and only on the row that
   was hashed. A file that changed under the read stays pending, is stamped again and is hashed on a later
-  pass.
-- **Never read.** A cloud placeholder is skipped as `placeholder`, a link as `link`, anything else that is not
-  a regular file as `not_regular`; none is opened for its bytes. A file that cannot be opened is
-  `unreadable` with its reason.
+  pass. The stamp is compared with the row's evidence (below) before the file is read: a file is read only
+  when its identity, size and times equal what an earlier step stored, and hold across the read. A file read
+  from another device than its row's volume (`volume_mismatch`) or another object than the row names
+  (`identity_mismatch`) stays pending and nothing is recorded.
+- **Never read.** A cloud placeholder is skipped as `placeholder`, a link as `link` (on Windows a junction and
+  a symbolic link alike), anything else that is not a regular file as `not_regular`; none is opened for its
+  bytes. A file that cannot be opened is `unreadable` with its reason. On Windows the hash worker is given the
+  view of cloud files that shows a placeholder as one before it opens anything, and a worker that could not be
+  given it reads nothing and answers `unsupported`.
 - **Retries.** A pass that ends with files still pending (a timeout, a file another process holds open, a
   file that changed) is not begun again for an hour, unless a slice has stored entries since.
 
@@ -166,61 +173,138 @@ nothing more: the write is refused and the next step reads the new settings. A f
 read on to its end or its deadline (at most about an hour on Linux and macOS, 30 minutes on Windows), and the
 worker does no other work, budget eviction included, until that read returns; its result is then refused.
 
-**Volume states this build sets.**
+**Reconciliation.** A volume whose pass has ended is walked again once a day: when 24 hours have passed
+since the pass ended (`kReconcileIntervalSeconds`, a choice of this build, not ADR text), or at once when the
+clock reads behind that time. The wall clock only schedules a pass. What is current is decided by counters the
+store holds (below). A pass is the same walk as the baseline, started again at the volume's root as pass N+1.
+It takes the same slices, is fenced on the same settings, makes room under the same budget and resumes at its
+last commit after a stop. Each entry a listing returns is judged against the stored row by the evidence
+below:
+
+- an entry the row still describes writes nothing and keeps its digest;
+- an entry with another size or time, or whose file id or incarnation names another object, is stored again
+  as pending, and the digest pass hashes it;
+- a stored name that a completed directory range does not hold is removed with the file it leaves without a
+  name, and a stored child directory it does not hold is marked for removal. At most 500 names go in one
+  slice. A directory that lost more is cleared one batch a slice: the slice keeps the removals and nothing
+  else, and the next slice lists the same range again;
+- a subtree marked for removal (by a pass, by an exclusion change or by a replaced volume) is removed one
+  batch of at most 500 names a step, before any volume is walked again. A volume that holds a marked
+  directory is not walked and cannot read `current` until the last mark is gone. The mark is stored with the
+  fact that caused it in one transaction, so a stop between batches resumes the removal.
+
+A walk that stalls (its position would not move) ends its pass with a gap row, and the gap keeps the volume
+from reading `current`. A pass keeps its own coverage rows, stamped with its number. Counts add within a pass and are replaced across
+passes, and a pass that is begun again drops the rows it wrote. When a pass reaches its end, the walk rows
+and the budget's `evicted` and `unadmitted` rows of every earlier pass are retired; a row the settings or
+the plan wrote (pass 0) stands until the change that disproves it.
+
+**Evidence that a file is unchanged.** One decision, `judge_unchanged`, is made by the walk, for each entry
+it lists, inside the slice's transaction, and by the digest batch, for the file it is about to hash, so the
+two cannot disagree. It compares the device the file was read from, its file id, its incarnation where the
+filesystem reports one, and the size, modification time and change time (the continuity).
+
+| Answer | Meaning | What the row does |
+|---|---|---|
+| `same` | nothing the evidence covers differs | stands; its digest is kept |
+| `changed` | the same object with another size or time, a stored row with no continuity, or a stored row with no incarnation whose file reports one | is stamped again; its digest is pending |
+| `other_object` | another file id, or another incarnation of the id | is stamped again; its digest is pending |
+| `other_volume` | the file was read from another device than the row's | stays pending as `volume_mismatch`; nothing is recorded |
+| `no_evidence` | the stamp carries no file id | can neither match nor mismatch; at hash time it stays pending as `identity_mismatch` |
+
+The incarnation, and so the strength of `same`, depends on the operating system:
+
+| OS | File id | Incarnation | When none is reported |
+|---|---|---|---|
+| Linux | the inode number | the creation time in whole seconds, through `statx`, where the filesystem records one | `times_only` |
+| macOS | the inode number | the creation time in whole seconds, always reported | `times_only` for a time at or before the epoch |
+| Windows (NTFS) | the file's id on the volume | the creation time in whole seconds from the file's basic information | `times_only` for a zero time |
+
+An answer also says what it rested on: `incarnation` when both sides carry one and they agree, `times_only`
+when either side has none. A `times_only` `same` rests on the id, the size and the three times alone, so a
+file replaced by another that took the same id, size and times is not told apart. The basis is a value of the
+decision; this build stores it nowhere and no row reports it. Two files that took the same id in the same
+second are not told apart by the incarnation either.
+
+**What an answer says.** The index's verdict is `complete` only when nothing is left out, and otherwise
+`partial` with each reason and the count it holds: excluded directories, cloud placeholders, evicted and
+unadmitted subtrees, unsupported volumes, volumes or scopes being reconciled, scopes whose work failed or
+timed out, files known and not yet hashed, volumes held at the budget, detached volumes, files that could not
+be read, files that would not stay stable, files passed over for good, and a device with no volume indexed.
+The remainder is what a search of the index would have to walk itself: excluded, placeholder, evicted,
+unadmitted, unsupported, reconciling, failed and pending scopes and files. A held (`capped`) or detached
+volume, and files that are unreadable, unstable or skipped, keep an answer partial and are not in it. A file
+waiting for a hash, unreadable, unstable or skipped keeps an answer partial and never changes a volume's
+state. No action returns the verdict in this build: the agent log carries it once each time a digest pass
+ends.
+
+**Volume states.** A volume's state is decided from counts the store holds, never from a clock, and is settled
+in the transaction that changes one of them: the end of a pass, the mark of a directory for removal, the
+removal of the last mark, the store admitting entries again and the end of a digest pass.
 
 | State | When |
 |---|---|
-| `building` | a volume the baseline has named, from the step that first saw it, and a volume that returns after it was `detached` or `unsupported` |
-| `capped` | the store reads capped (section 5) while the volume is being indexed; it reads `building` again when the store admits more |
+| `building` | the baseline (pass 1): from the step that first saw the volume until the baseline ends, and a volume that returns after it was `detached` or `unsupported` |
+| `reconciling` | a pass after the baseline, from its first step to its end, and after a pass that ended with something left out until a later pass ends clean |
+| `current` | a pass after the baseline reached its end with no directory marked for removal and no `gap`, `failed`, `evicted` or `unadmitted` row written in it, and the budget does not hold |
+| `capped` | the store reads capped (section 5) while the volume is being indexed; the volume reads what its pass says when the store admits more |
 | `unsupported` | the volume can be named and cannot be indexed |
 | `detached` | the plan listed every volume of the device and this one is not among them |
 
-`current` and `reconciling` are set by no code path in this build: a volume that has been walked and hashed
-still reads `building`. A volume whose root answers with another identity than the one stored (another
-filesystem mounted at the same place) has its entries removed by row and is walked again, with a
-`volume_replaced` gap row.
+A volume reads `reconciling` for the length of every pass, so a device answers partial for each pass,
+once a day. `current` says the last pass ended with nothing left out. It does not say the index holds a name
+created after the pass listed its directory. A volume whose root answers with another identity than the one
+stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
+batches, a `volume_replaced` gap row recorded and its walk begun again as the baseline.
 
 **Limits.**
 
-- A stamp is a file's identity, size and times, and a volume is walked once. A file rewritten after its digest
-  was recorded keeps the old digest until the volume is walked again.
-- The walk is not a snapshot, and a volume is walked once: again only after the exclusion list changes or
-  the volume is replaced. A name created behind the walk's position (between two slices, or between two pages
-  of a directory being listed) can be missing from the index, and nothing in this build finds it later. The
-  volume never reads `current`.
-- A local filesystem mounted during a slice is walked under the enclosing volume and again under its own,
-  and rows can stay under the parent after it is detached.
+- A stamp is a file's identity, size and times. A file rewritten after its digest was recorded keeps the old
+  digest until a pass over its volume lists it again: a day after the last pass ended, plus the time the pass
+  takes to reach it.
+- The walk is not a snapshot. A name created behind a pass's position (between two slices, or between two pages
+  of a directory being listed) can be missing from the index until the next pass, and a name removed behind it
+  stays until then.
+- A local filesystem mounted during a slice is walked under the enclosing volume and again under its own, and
+  rows can stay under the parent after it is detached, until the parent's next pass lists that directory.
 - **Bounded calls.** A directory listing, a file stamp, a hash, the Linux and macOS mount table read, the
   Windows volume list and the device load reading are agent-core calls with a deadline (ADR-3008). A listing
   or stamp that does not answer drops its slice, and the walk position stands; at the third deadline passed in a
   row the slice is kept, what did not answer is a `failed` coverage row, and the walk goes on. That count needs
   the call to come back between attempts. A listing, stamp or hash that never returns keeps its volume's read of
-  that kind held: its volume is not walked further, its pending files stay pending, no row is written for a read
-  that never started, and every other volume is walked and hashed. It lasts until the call returns or the agent
-  restarts. On Windows the handle hash itself has one call in flight for the whole device: a file read that
-  never returns leaves every volume's files pending until it does. The mount table read (the volume list on Windows), the free-space probe and the device load reading
-  have one call in flight for the whole device: while a mount table read or volume list does not return, nothing
-  is walked, and while the free-space probe does not return, admission pauses. A shutdown ends
-  the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The
-  store's own calls wait for the store lock and run their statements under a 30 s deadline (the integrity check
-  of an open under 120 s plus 120 s for each GiB of the file, so agent start-up can wait that long on a large
-  store on a slow disk). A shutdown interrupts the store calls, but not the open's integrity check; it ends
-  a wait for another connection's lock and
-  closes without folding the log back. File and database calls on a disk that never answers are not
-  time-limited per call (ADR-3019 D6): a read, write, sync or file lock inside SQLite, the file checks of an
-  open and the close of the store wait for the disk. A shutdown waiting on one ends at the agent's shutdown
-  deadline, where the process exits with code 4; a `configure` still running is waited for outside that
-  deadline, and a thread inside an uninterruptible disk wait can still delay the exit.
+  that kind held: its volume is not walked further, its pending files stay pending, no entry is written for a read
+  that never started (the third such slice in a row is reported as one `failed` row, `read_not_started`, on
+  the volume), and every other volume is walked and hashed. It lasts until the call returns or the agent
+  restarts. On Windows a hash call holds a second slot of its own for the volume (the handle hash inside it), so
+  a file read that never returns holds up its own volume's hashing and no other volume's. Each kind of read has
+  one slot for each volume root, up to 384 (read, root) pairs: 96 roots on Windows, where a root holds four
+  slots, and 128 elsewhere. A root past that shares one slot per read with the others past it. The mount table read (the volume list on Windows), the free-space probe and the
+  device load reading have one call in flight for the whole device: while a mount table read or volume list
+  does not return, nothing is walked, and while the free-space probe does not return, admission pauses. A
+  shutdown ends the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two
+  seconds. The store's own calls wait for the store lock and run their statements under a 30 s deadline (the
+  integrity check of an open under 120 s plus 120 s for each GiB of the file, so agent start-up can wait that
+  long on a large store on a slow disk). A stop that arrives while `init` opens the store is not ended by
+  anything: the open's integrity check is not interrupted, and the stop waits for the open. A shutdown interrupts
+  the store calls, but not the open's integrity check; it ends a wait for another connection's lock and closes
+  without folding the log back. File and database calls on a disk that never answers are not time-limited per
+  call (ADR-3019 D6): a read, write, sync or file lock inside SQLite, the file checks of an open and the close
+  of the store wait for the disk. A shutdown waiting on one ends at the agent's shutdown deadline, where the
+  process exits with code 4; a `configure` still running is waited for outside that deadline, and a thread
+  inside an uninterruptible disk wait can still delay the exit. The measured store-call, pass-length and
+  large-directory figures are not stated here: this page names no figure it has not measured, and the walk and
+  hash deadlines on a rotating disk and on a Windows cold cache are unmeasured (ADR-3008 D6).
 - A file whose hash timed out is pending and is retried by the hourly rule above.
+- A directory is listed again from its start by each slice that works in it, so a directory of very many
+  names takes many slices, and the removal of names a pass found absent goes at most 500 a slice.
 - When a volume's coverage rows reach their ceiling, merging a group of rows also removes the parent's
-  remaining names (ADR-3019 D8 item 3), and a volume is walked once, so they are not indexed again.
+  remaining names (ADR-3019 D8 item 3); the next pass over the volume lists them again and stores what the
+  budget admits, and names what it leaves out again.
 - Coverage rows stay in the device's own store: nothing in this build sends them to the server or shows them
   to an operator.
-- A stored name that names another object after the walk (a file replaced by a rename-save or a package
-  update) stays pending as `identity_mismatch`, and the pass hashes it in full again each hour: nothing in
-  this build walks the volume again to store the other object.
-- On Windows a directory junction at a file's name is refused by the open, so that file is `unreadable`
-  (`access_denied`) and not skipped as `link`; a file symbolic link is `link`.
+- A stored name that names another object by the time its file is hashed (a file replaced by a rename-save or a
+  package update) stays pending as `identity_mismatch` and is not read; the next pass over its volume lists the
+  name and stores the other object.
 - A plan holds at most 64 volumes, in byte order of the mount path. On a Linux or macOS device with more,
   the rest are not walked and the first volume walked carries one `plan_partial` gap row.
 - A Windows placeholder row carries no size and no time: the file is never opened.
@@ -279,14 +363,20 @@ naming the scope, so what was dropped is always reported. When the coverage rows
 ceiling (4096), a group of sibling rows is replaced by one row naming their parent, which also evicts what the
 parent still holds. One such merge covers at most 4096 directories and removes at most 4096 names, counted
 before any is removed (this build's bounds); a group beyond either bound is not merged, nothing is deleted
-and the volume reads `capped`. Eviction and merging never name a volume root in a coverage row, and a volume that cannot be
-coalesced further reads `capped`. A volume whose root cannot be read at the start of a step gains a `failed` row named `root_unreadable` for its mount path. A volume never read before is stored with that row alone, and its walk begins when the root answers; a stored one keeps its rows and walk position. For the same reason
-a name directly in a volume's root is never evicted: a store over its budget that holds nothing else is
-left as it is, and the worker logs that there is nothing left to evict.
+and the volume reads `capped`. Eviction and merging never name a volume root in a coverage row, and a volume
+that cannot be coalesced further reads `capped`. For the same reason a name directly in a volume's root is
+never evicted (a decision of this build): a store over its budget that holds nothing else is left as it is, and
+the worker logs that there is nothing left to evict.
 
-**The baseline and the budget.** The baseline stores only while the indexing state is `active`. A `capped`
-store is given room first and asked again; every other state waits, so a budget under 64 MiB stops the
-baseline from storing anything and its step evicts nothing (the worker's trimming above is unchanged).
+**An unread root.** A volume whose root cannot be read at the start of a step gains a `failed` row named
+`root_unreadable` for its mount path. A volume never read before is stored with that row alone, and its walk
+begins when the root answers; a stored one keeps its rows and walk position.
+
+**The baseline, the passes and the budget.** The baseline and every reconcile pass store only while the
+indexing state is `active`. A `capped` store is given room first and asked again; every other state waits, so
+a budget under 64 MiB stops the walk from storing anything and its step evicts nothing (the worker's trimming
+above is a separate duty). A subtree the budget evicted or never admitted is named in the pass that found it,
+and the next pass lists it again.
 
 **Low disk.** A volume under the free-disk floor pauses admission only. Eviction and trimming carry on, so
 a full disk never stops the store from shrinking.
@@ -304,7 +394,7 @@ gate, and it is separate from the server's plugin kill switch (section 7).
   store file and its contents stay on disk and are inert while it is off. Switching it on again resumes
   maintenance and the baseline from its last committed position.
 - **Retention.** An entry stays in the store until it is evicted under the byte budget, removed because its
-  directory was excluded, or overwritten by a later walk or digest pass. `enabled=false` keeps the index, a
+  directory was excluded, found absent by a pass, or overwritten by a later walk or digest pass. `enabled=false` keeps the index, a
   budget of 0 still keeps the names directly in a volume's root, and this build has no action that erases the
   index.
 - `tags_enabled` is the separate switch for the tag Imprint may write on a file (ADR-3019 D10). This build
@@ -382,7 +472,9 @@ flowchart LR
 |---|---|
 | `imprint_plugin.cpp` | The ABI shell: `init` opens the store and starts the worker, `shutdown` sets the cancel flag and joins it, `execute` answers `configure` inside one exception containment; the worker's tick runs the budget's maintenance and then one baseline step |
 | `imprint_budget.hpp` | Pure decisions: the ceilings, the admission target, the floor, the minimum budget, the indexing state and which sibling group to coalesce |
-| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 1, the pragmas, byte accounting, admission, eviction, coalescing and trimming |
+| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 2, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
+| `imprint_evidence.hpp` | Pure: the one decision that a file is unchanged since the index last saw it, and what it rested on |
+| `imprint_verdict.hpp` | Pure: when a pass is due, a volume's state from counted facts, and an answer's verdict with its reasons and counts |
 | `imprint_maintenance.hpp`, `imprint_maintenance.cpp` | The worker thread, the tick it runs, the wait a stop request ends, and the containment template `execute_contained` |
 | `imprint_exclusions.hpp` | Pure: the exclusion list's parsing, its normalised spelling and the match of a walked path against it |
 | `imprint_volumes.hpp` | Pure: the plan of a device's volumes from its mount table or volume list, with a stable key for each |
@@ -390,10 +482,12 @@ flowchart LR
 | `imprint_fs.hpp`, `imprint_fs_posix.cpp`, `imprint_fs_win.cpp` | The operating system's side: the plan, and one volume's listings, stamps and hashes through agent core's bounded reads (`agents/core/src/walk_read.cpp`) |
 
 - **One thread.** The worker owns the plugin's one `std::thread` and joins it in its destructor, so no
-  thread outlives the plugin. A tick is a bounded number of batches that checks for a stop between batches,
+  thread that runs the plugin's code outlives the plugin. An agent-core worker left in a read that never
+  returned can outlive it: it runs agent-core code, never the plugin's. A tick is a bounded number of batches that checks for a stop between batches,
   so a join returns within one batch, or within one merge of coverage rows (at most 4096 names). A step of
-  the baseline waits only through the worker's own wait, which a stop request ends, and the plugin's cancel
-  flag ends a hash in flight and the wait for a stalled disk read (section 4, Limits). Each batch
+  the baseline waits only through the worker's own wait, which a stop request ends, and the step's own
+  cancel flag, set by a committed `configure` and by a shutdown, ends a hash in flight and the wait for a
+  stalled disk read (section 4, Limits). Each batch
   reads the stored switch and budget under the store lock it runs in, so a switch-off or a corrected budget
   takes effect at the next batch, and with the switch off a batch reads the settings and writes nothing.
 - **One containment.** `execute` runs its body inside `execute_contained`, so an exception becomes one
@@ -405,8 +499,10 @@ flowchart LR
   The baseline's decisions run over a `Boundary` of injected functions (plan, open a unit, load, clock,
   wait, free disk), so its unit tests never touch the host; the shells fill the boundary.
 - **One home for each walk and open.** The shared walker is called only from `imprint_baseline.cpp`, and
-  each directory open, stamp and hash only from the shell of its operating system. A source tripwire pins
-  those homes, one thread and no process spawn (`tests/test_imprint_source_tripwire.py`).
+  each directory listing, stamp and hash only through agent core's bounded reads
+  (`agents/core/src/walk_read.cpp`); the plugin's operating system shells fill the baseline's boundary with
+  them and open nothing of the volumes. A source tripwire pins those homes, one thread and no process spawn
+  (`tests/test_imprint_source_tripwire.py`).
 - **Storage rules.** Eviction and trimming read their selection with `RETURNING`, never
   `sqlite3_changes()`, and their query plans use no temporary b-tree. `PRAGMA max_page_count=0` is a read,
   so lowering the ceiling below the page count keeps the current count.
@@ -439,6 +535,8 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 
 1. `ImprintDb::open` quarantines the store ONLY on positive corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, a non-`ok` integrity row) and every other open or read failure (busy, I/O, permission, cannot open) fails closed with nothing moved, pruned or recreated; a link at `imprint.db` or one of its three sidecar names (`-wal`, `-shm`, `-journal`) is refused, the data directory is resolved once and the store is opened through the resolved path (a link at the directory itself is followed); a store that cannot be made owner-only is NOT opened (POSIX: the mode cannot be set; Windows, through `secure_db_files`: foreign-owned, multi-name or `hardening_incomplete`)
 2. the byte budget is a hard ceiling: `ImprintDb::admit` refuses at the admission target, eviction (`evict_coldest`, coldest directory first, `RETURNING` never `sqlite3_changes()`) and trim run even with the store full and the disk under the floor, and a failed size measurement is `measurement_failed`, never zero bytes; the baseline evicts only through `make_room_for`, while the store reads capped
-3. the maintenance worker is the plugin's ONE thread, owned by `MaintenanceWorker` and joined in its destructor and in `shutdown`, checks for a stop between bounded batches and waits only through `TickEnv::nap`, which a stop ends; plugin text has no `.detach(`, no process spawn, no file open or hash and no permission or metadata write on an indexed file (one `permissions(` call: the store's); each listing, stamp, hash and mount table read is a bounded agent-core call (`walk_read.cpp`, ADR-3008: the POSIX hash opens only through `open_checked`, Windows makes no data-right open by name, an unanswered read stores nothing), and the walk is the one `walk_ordered` call, pinned by `tests/test_imprint_source_tripwire.py`; with `enabled=false` the plugin performs no write, and every baseline write is fenced on the settings it ran under, so a switch turned off or an exclusion list changed mid-step stores nothing
+3. the maintenance worker is the plugin's ONE thread, owned by `MaintenanceWorker` and joined in its destructor and in `shutdown`, checks for a stop between bounded batches and waits only through `TickEnv::nap`, which a stop ends; plugin text has no `.detach(`, no process spawn, no file open or hash and no permission or metadata write on an indexed file (one `permissions(` call: the store's); each listing, stamp, hash and mount table read is a bounded agent-core call (`walk_read.cpp`, ADR-3008: the POSIX hash opens only through `open_checked`, Windows makes no data-right open by name, an unanswered read stores nothing), and the walk, the baseline and every reconcile pass alike, is the one `walk_ordered` call, pinned by `tests/test_imprint_source_tripwire.py`; with `enabled=false` the plugin performs no write, and every baseline write is fenced on the settings it ran under, so a switch turned off or an exclusion list changed mid-step stores nothing
 4. `imprint.configure` validates every parameter before storing any, in one transaction, and no exception crosses the plugin ABI (`execute_contained`)
 5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
+6. a volume's state and an answer's verdict come from counts the store holds, never from a clock: `volume_state_after` reads `current` only for a pass after the baseline that reached its end with no directory marked for removal and no gap, failed, evicted or unadmitted row written in it, and `reconcile_due` only schedules a pass (a clock set back starts a pass at once); a file waiting for a hash, unreadable, unstable or skipped makes an answer partial and never changes a state; ONE decision, `judge_unchanged`, says a file is unchanged, for the walk and the digest batch alike, and an answer that rests on `times_only` evidence is never described as resting on an incarnation
+7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
