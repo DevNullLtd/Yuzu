@@ -826,30 +826,43 @@ TEST_CASE("imprint db: a walk position is stored under the fence it was planned 
     REQUIRE(db.has_value());
     const auto id = *(*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
 
-    // Unchanged settings: the position is stored, and a second reset restarts it.
+    // Unchanged settings: the position is stored, and a second begin starts the next pass.
     const auto fence = fence_now(**db);
-    REQUIRE(*(*db)->reset_progress(fence, id, "ident-1", 10) == FencedWrite::stored);
+    REQUIRE(*(*db)->begin_pass(fence, id, "ident-1", 10) == FencedWrite::stored);
     CHECK(**(*db)->progress(id) ==
-          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-1", 0, 10});
-    REQUIRE(*(*db)->reset_progress(fence, id, "ident-2", 20) == FencedWrite::stored);
+          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-1", 0, 10, 1, 0});
+    {
+        // The rows the walk wrote under the pass about to begin are deleted; standing rows and other passes stay.
+        auto raw = raw_open(dir.path / "imprint.db");
+        raw_exec(raw.get(), ("INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at, pass) "
+                             "VALUES (" + std::to_string(id) + ", '/a', 'gap', 'x', 1, 1, 0), (" + std::to_string(id) +
+                             ", '/b', 'gap', 'x', 1, 1, 1), (" + std::to_string(id) + ", '/c', 'gap', 'x', 1, 1, 2)")
+                                .c_str());
+    }
+    REQUIRE(*(*db)->begin_pass(fence, id, "ident-2", 20) == FencedWrite::stored);
     CHECK(**(*db)->progress(id) ==
-          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-2", 0, 20});
-    CHECK_FALSE((*db)->reset_progress(fence, 999, "x", 30).has_value()); // no such volume
+          BaselineProgress{BaselinePhase::enumerating, "", fence.policy, "ident-2", 0, 20, 2, 0});
+    {
+        auto raw = raw_open(dir.path / "imprint.db");
+        CHECK(raw_text(raw.get(), "SELECT group_concat(scope_path, ',') FROM (SELECT scope_path FROM coverage "
+                                  "ORDER BY scope_path)") == "/a,/b");
+    }
+    CHECK_FALSE((*db)->begin_pass(fence, 999, "x", 30).has_value()); // no such volume
 
     // The list changed after the work was planned: the old fence stores nothing.
     SettingsChange list;
     list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
     REQUIRE((*db)->update_settings(list).has_value());
-    CHECK(*(*db)->reset_progress(fence, id, "ident-3", 40) == FencedWrite::stale);
+    CHECK(*(*db)->begin_pass(fence, id, "ident-3", 40) == FencedWrite::stale);
     CHECK((*(*db)->progress(id))->volume_identity == "ident-2");
     // A fence taken from the new list stores.
-    CHECK(*(*db)->reset_progress(fence_now(**db), id, "ident-3", 40) == FencedWrite::stored);
+    CHECK(*(*db)->begin_pass(fence_now(**db), id, "ident-3", 40) == FencedWrite::stored);
 
     // The switch is off: even a current fence stores nothing and the row stays.
     SettingsChange off;
     off.enabled = false;
     REQUIRE((*db)->update_settings(off).has_value());
-    CHECK(*(*db)->reset_progress(fence_now(**db), id, "ident-4", 50) == FencedWrite::stale);
+    CHECK(*(*db)->begin_pass(fence_now(**db), id, "ident-4", 50) == FencedWrite::stale);
     CHECK((*(*db)->progress(id))->volume_identity == "ident-3");
 }
 
@@ -1790,8 +1803,8 @@ TEST_CASE("imprint db: a setting changed and changed back still stales a fenced 
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
     settings.budget_bytes = kMinBudgetBytes;
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
-    CHECK(*s.db->reset_progress(fence, s.volume, "", 5) == FencedWrite::stale);
-    CHECK(*s.db->reset_progress(fence_now(*s.db), s.volume, "", 5) == FencedWrite::stored);
+    CHECK(*s.db->begin_pass(fence, s.volume, "", 5) == FencedWrite::stale);
+    CHECK(*s.db->begin_pass(fence_now(*s.db), s.volume, "", 5) == FencedWrite::stored);
 }
 
 TEST_CASE("imprint db: admission reads the settings stored now and writes nothing once the fence is stale",

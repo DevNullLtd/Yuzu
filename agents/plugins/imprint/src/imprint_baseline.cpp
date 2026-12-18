@@ -791,6 +791,12 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     }
 
     // The volumes still being walked, the first first; with none, the digest pass.
+    // A volume whose last pass ended an interval ago begins the next one.
+    const auto volumes = ctx.db.volumes();
+    if (!volumes) {
+        spdlog::warn("Imprint: the stored volumes could not be read: {}", volumes.error());
+        return TickOutcome::store_error;
+    }
     std::vector<const SyncedUnit*> walking;
     for (const SyncedUnit& unit : synced.units) {
         const auto progress = ctx.db.progress(unit.volume_id);
@@ -798,8 +804,22 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
             spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
             return TickOutcome::store_error;
         }
-        if (*progress && (*progress)->phase == BaselinePhase::enumerating)
-            walking.push_back(&unit);
+        if (!*progress)
+            continue;
+        if ((*progress)->phase == BaselinePhase::enumerated) {
+            const auto ended = std::ranges::find(*volumes, unit.volume_id, &VolumeRecord::volume_id);
+            if (ended == volumes->end() ||
+                !reconcile_due(ctx.now, ended->last_reconcile_at, kReconcileIntervalSeconds))
+                continue;
+            const auto begun = ctx.db.begin_pass(ctx.fence, unit.volume_id, (*progress)->volume_identity, ctx.now);
+            if (!begun) {
+                spdlog::warn("Imprint: a reconcile pass could not be started: {}", begun.error());
+                return TickOutcome::store_error;
+            }
+            if (*begun == FencedWrite::stale)
+                return TickOutcome::more;
+        }
+        walking.push_back(&unit);
     }
     if (synced.units.empty())
         return TickOutcome::idle;

@@ -369,7 +369,7 @@ struct Rig {
         REQUIRE(db->update_settings(on).has_value());
         fence = db->fenced_settings()->fence;
         volume_id = *db->upsert_volume(unit.volume_key, unit.mount_path, unit.fs_type, false, now);
-        REQUIRE(db->reset_progress(fence, volume_id, "", now).value() == FencedWrite::stored);
+        REQUIRE(db->begin_pass(fence, volume_id, "", now).value() == FencedWrite::stored);
         boundary.open_unit = [this](const ImprintUnit&) { return open_unit(); };
         boundary.now = [this] { return tree.clock; };
         boundary.fs_scope = [this] { return scope(); };
@@ -420,7 +420,7 @@ struct Rig {
         stamps.erase(path);
     }
     /// Starts the volume's walk over from its root, as another pass over the volume does.
-    void rewalk() { REQUIRE(db->reset_progress(fence, volume_id, "", now).value() == FencedWrite::stored); }
+    void rewalk() { REQUIRE(db->begin_pass(fence, volume_id, "", now).value() == FencedWrite::stored); }
     void add_placeholder(const std::string& path, std::uint64_t listing_id) {
         tree.add_file(path, "");
         placeholders.insert(path);
@@ -597,6 +597,62 @@ std::string host_dir(std::string posix) {
 }
 
 } // namespace
+
+TEST_CASE("imprint baseline: a volume whose pass ended an interval ago begins the next pass", "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    const auto walk_to_end = [&] {
+        (void)r.step();
+        for (int i = 0; i < 50 && r.progress().phase == BaselinePhase::enumerating; ++i)
+            (void)r.step();
+        REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    };
+    walk_to_end();
+    CHECK(r.progress().pass == 1);
+    const int64_t ended = r.now;
+    CHECK(r.text("SELECT last_reconcile_at FROM volumes") == std::to_string(ended));
+
+    // Inside the interval nothing starts.
+    r.now = ended + kReconcileIntervalSeconds - 1;
+    (void)r.step();
+    CHECK(r.progress().pass == 1);
+
+    // At the interval the next pass starts and walks.
+    r.now = ended + kReconcileIntervalSeconds;
+    walk_to_end();
+    CHECK(r.progress().pass == 2);
+
+    // A clock set back from the pass end starts the next pass at once.
+    const int64_t second_end = r.now;
+    r.now = second_end - 5;
+    walk_to_end();
+    CHECK(r.progress().pass == 3);
+}
+
+TEST_CASE("imprint baseline: a restart in the middle of a pass resumes the same pass", "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/b", 12);
+    r.add_file("/r/c", 13);
+    r.enumerate_all();
+    r.now += kReconcileIntervalSeconds;
+    bool halt = false;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&halt] { halt = true; }; // the slice ends after its first file
+    (void)r.step();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(r.progress().pass == 2);
+    r.reopen();
+    halt = false;
+    r.on_stamp = nullptr;
+    for (int i = 0; i < 50 && r.progress().phase == BaselinePhase::enumerating; ++i)
+        (void)r.step();
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.progress().pass == 2);
+}
 
 TEST_CASE("imprint baseline: a walk over a volume removes the names it does not list", "[imprint][baseline]") {
     Rig r;
@@ -1599,7 +1655,7 @@ TEST_CASE("imprint baseline: a root that is another volume is recorded as replac
         r.add_file("/r/d/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
     r.enumerate_all();
     REQUIRE(*r.db->entry_count() == 1100);
-    REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
     r.listing_ids["/r"] = 77; // the volume the device shows now
 
     // One write: the new identity, the gap row and the mark on the old tree. Nothing is removed by the sync.
@@ -1633,7 +1689,7 @@ TEST_CASE("imprint baseline: a root with no creation time on either side is the 
     Rig r;
     r.add_file("/r/a", 1);
     r.enumerate_all();
-    REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "77:1600000000000000", r.now).value() == FencedWrite::stored);
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "77:1600000000000000", r.now).value() == FencedWrite::stored);
     r.listing_ids["/r"] = 77; // no birth reported: no evidence of change
     CHECK(r.sync().outcome == SyncOutcome::synced);
     CHECK(*r.db->entry_count() == 1);
@@ -2020,7 +2076,7 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
     CHECK(names_in(r) == "x,y,z");
 
     // the folding rule finds both
-    REQUIRE(r.db->reset_progress(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
+    REQUIRE(r.db->begin_pass(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
     CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 7, r.stop}, volume, held, {"/r/SKIP"},
                              fold_for(Os::macos)) ==
           PolicyChange::applied);

@@ -13,6 +13,7 @@
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
+#include "imprint_verdict.hpp"
 #include "imprint_volumes.hpp"
 
 #include <yuzu/agent/walk_read.hpp>     // WalkHashKind

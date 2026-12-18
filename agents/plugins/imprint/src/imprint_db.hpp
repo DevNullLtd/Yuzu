@@ -558,11 +558,11 @@ public:
     /// The volume's stored walk position, or none when no walk has begun.
     [[nodiscard]] std::expected<std::optional<BaselineProgress>, std::string>
     progress(int64_t volume_id);
-    /// Starts (or restarts) the volume's walk: phase `enumerating`, an empty cursor, no stall, under
-    /// `fence.policy` and `volume_identity`. `stale` stores nothing and leaves the row as it was.
+    /// Starts the volume's next pass in one transaction: pass + 1 (the first is 1), phase `enumerating`, an empty
+    /// cursor, no stall and no idle slice, under `fence.policy` and `volume_identity`, with the coverage rows the
+    /// walk wrote under that pass number deleted. `stale` stores nothing and leaves the row as it was.
     [[nodiscard]] std::expected<FencedWrite, std::string>
-    reset_progress(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity,
-                   int64_t now);
+    begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity, int64_t now);
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
     /// several, its directories created as needed), the coverage notes and the volume's next walk
     /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted

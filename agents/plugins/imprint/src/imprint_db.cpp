@@ -1495,18 +1495,27 @@ std::expected<void, std::string> ImprintDb::write_progress_locked(int64_t volume
 }
 
 std::expected<FencedWrite, std::string>
-ImprintDb::reset_progress(const WriteFence& fence, int64_t volume_id,
-                          std::string_view volume_identity, int64_t now) {
+ImprintDb::begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity,
+                      int64_t now) {
     return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
             return std::unexpected(std::move(holds.error()));
         if (!*holds)
             return FencedWrite::stale;
+        const auto last = select_pairs(db_.get(), "SELECT pass, 0 FROM baseline_progress WHERE volume_id = ?1",
+                                       volume_id);
+        if (!last)
+            return std::unexpected(std::move(last.error()));
         BaselineProgress fresh;
         fresh.policy = fence.policy;
         fresh.volume_identity = std::string{volume_identity};
+        fresh.pass = (last->empty() ? 0 : last->front().first) + 1;
         if (auto r = write_progress_locked(volume_id, fresh, now); !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = run_write(db_.get(), "DELETE FROM coverage WHERE volume_id = ?1 AND pass = ?2", volume_id,
+                               fresh.pass);
+            !r)
             return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;
     });
@@ -1887,6 +1896,13 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
     }
     if (auto r = write_progress_locked(volume_id, next, now); !r)
         return fail(std::move(r.error()));
+    if (next.phase == BaselinePhase::enumerated) {
+        // The walk reached its end (or was ended with a gap): the pass ended now.
+        if (auto r = run_write(db_.get(), "UPDATE volumes SET last_reconcile_at = ?2 WHERE volume_id = ?1",
+                               volume_id, now);
+            !r)
+            return fail(std::move(r.error()));
+    }
     if (auto c = txn->commit(); !c)
         return fail(std::move(c.error()));
     // A slice writes many rows with no log check of its own: fold the log back into the file now, so the
