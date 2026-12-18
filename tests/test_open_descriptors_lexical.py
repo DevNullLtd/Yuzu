@@ -29,7 +29,14 @@ source text:
     arguments and the test seam out;
   * no plugin is spelled in the files, and no plugin names the reader, its public header or its test
     seam: READER_ALLOWED, the plugin files that may, is empty and a plugin that needs the reader
-    adds its file there in the change that adds the action (ADR-3008).
+    adds its file there in the change that adds the action (ADR-3008);
+  * the descriptor hash's own TU (open_descriptor_hash.cpp, ADR-3008 D6) opens the file behind a
+    descriptor once per OS leg (Linux: an O_PATH pin of the held fd entry, then one read-only open
+    through /proc/self/fd; macOS: one checked open of the vnode path), reads only the data
+    descriptor, stats only the pin and the data descriptor, and calls no write, seek, map, duplicate or
+    process call; on Windows the order is the reopen, the volume, the name, the named-stream test and
+    then the shared hash body, with the cache asked on the identity of the data stamp alone. The
+    plugin rule for it (`hash_open_descriptor`) is in tests/test_bounded_os_call_lexical.py.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -45,6 +52,7 @@ import cpp_lex_helper as lexh  # noqa: E402
 TU = "agents/core/src/open_descriptor_read.cpp"
 WIN_TU = "agents/core/src/open_descriptor_read_win.cpp"
 PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
+HASH_TU = "agents/core/src/open_descriptor_hash.cpp"
 WIN_CORE = "agents/shared/open_descriptors_win.hpp"
 LANE = "agents/core/src/open_descriptor_probe_lane.hpp"
 # open_descriptors.hpp is the umbrella over the model, Linux and macOS headers: every rule scans all four.
@@ -715,6 +723,273 @@ def win_self_check(win: str) -> list[str]:
     return errs
 
 
+# ── the descriptor hash's own TU (agent core, ADR-3008 D6) ───────────────────
+# The hash reads the file behind one descriptor of another process, so what it may call is pinned by shape: one
+# pin and one data open per OS leg (Linux: an O_PATH open of the held /proc/<pid>/fd entry, then ONE O_RDONLY open
+# through /proc/self/fd/<pin>; macOS: ONE checked open of the vnode path), one reader of the data descriptor per
+# leg, a stat only of the pin and the data descriptor, no write, seek, map, duplicate or process call, and on
+# Windows the order: reopen, the volume, the name, the named-stream test, then the shared hash body.
+HASH_POSIX_BANS = (
+    ("pread", "pread"), ("preadv", "preadv"), ("mmap", "mmap"), ("lseek", "lseek"), ("write", "write"),
+    ("ftruncate", "ftruncate"), ("dup", "dup"), ("dup2", "dup2"), ("dup3", "dup3"), ("fcntl", "fcntl"),
+    ("pidfd_getfd", "pidfd_getfd"), ("recvmsg", "recvmsg"), ("ptrace", "ptrace"),
+    ("process_vm_readv", "process_vm_readv"), ("task_for_pid", "task_for_pid"), ("read", "read"),
+)
+HASH_WORD_BANS = (
+    (r"ReadFile\w*", "ReadFile"), (r"SetFilePointer\w*", "SetFilePointerEx"),
+    (r"MapViewOfFile\w*", "MapViewOfFileEx"), (r"CreateFileMapping\w*", "CreateFileMappingW"),
+    ("OpenProcess", "OpenProcess"), ("DuplicateHandle", "DuplicateHandle"), (r"CreateFile\w*", "CreateFileW"),
+    (r"PROCESS_\w+", "PROCESS_QUERY_INFORMATION"),
+)
+HASH_STAT_NAMES = (("fstat", "fstat"), ("fstatfs", "fstatfs"), ("fstatat", "fstatat"), ("statfs", "statfs"),
+                   ("statx", "statx"), ("lstat", "lstat"), ("stat", "stat"))
+HASH_FLAG_NAMES = (("O_WRONLY", "O_WRONLY"), ("O_RDWR", "O_RDWR"), ("O_CREAT", "O_CREAT"), ("O_TRUNC", "O_TRUNC"),
+                   ("O_APPEND", "O_APPEND"), ("O_TMPFILE", "O_TMPFILE"), ("O_EXCL", "O_EXCL"))
+# A call of the name, qualified or bare, never a member (`x.read(...)`) or a longer name.
+HASH_CALLS = re.compile(rf"(?<![\w.>])({alternatives(HASH_POSIX_BANS)})\s*\(")
+HASH_WORDS = re.compile(rf"\b({alternatives(HASH_WORD_BANS)})\b")
+HASH_STATS = re.compile(rf"(?<![\w.>])({alternatives(HASH_STAT_NAMES)})\s*\(")
+HASH_FLAGS = re.compile(rf"\b({alternatives(HASH_FLAG_NAMES)})\b")
+# What the stat helpers may be asked of: the pin and the data descriptor, each held by a guard built straight after
+# the call that returned it.
+HASH_FACTS_CALL = re.compile(r"\bposix_(?:file_facts|fs_trusted)\s*\(")
+HASH_FACTS_OWN = re.compile(r"\bposix_(?:file_facts|fs_trusted)\s*\(\s*"
+                            r"(?:pin_\.get\s*\(\s*\)|data_\.get\s*\(\s*\)|data_fd\s*\(\s*\)|data_\s*->\s*file\.fd\s*\(\s*\))\s*\)")
+HASH_READ_NAME = re.compile(r"\bposix_read_retrying\b")
+HASH_READER = re.compile(
+    r"\.read\s*=\s*\[this\]\s*\(\s*std::span<unsigned\s+char>\s*buf\s*\)\s*->\s*std::ptrdiff_t\s*\{\s*return\s+"
+    r"static_cast<std::ptrdiff_t>\s*\(\s*sh::posix_read_retrying\s*\(\s*(data_\.get\s*\(\s*\)|data_fd\s*\(\s*\))\s*,\s*"
+    r"buf\.data\s*\(\s*\)\s*,\s*buf\.size\s*\(\s*\)\s*\)\s*\)\s*;\s*\}")
+HASH_OPEN_CALL = re.compile(r"(?<![\w.>])open\s*\(")
+HASH_OPENAT = re.compile(r"\bopenat\w*\s*\(")
+HASH_OPEN_PIN = re.compile(r"\bopenat_retry\s*\(\s*fd_dir_\.dir\.fd\s*\(\s*\)\s*,\s*name\.c_str\s*\(\s*\)\s*,\s*"
+                           r"O_PATH\s*\|\s*O_CLOEXEC\s*\)")
+HASH_OPEN_DATA = re.compile(r"::\s*open\s*\(\s*own_path\s*\(\s*\)\s*\.\s*c_str\s*\(\s*\)\s*,\s*O_RDONLY\s*\|\s*O_NONBLOCK"
+                            r"\s*\|\s*O_NOCTTY\s*\|\s*O_CLOEXEC\s*\)")
+HASH_OPEN_CHECKED = re.compile(r"\bopen_checked_detail\s*\(")
+HASH_OPEN_CHECKED_PATH = re.compile(r"\bopen_checked_detail\s*\(\s*path_\s*\)")
+HASH_OWN_PATH = re.compile(r'"/proc/self/fd/"')
+HASH_PROC_PID_ALLOWED = {"PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE", "PROC_PIDFDVNODEPATHINFO"}
+HASH_RUSAGE_ALLOWED = {"RUSAGE_INFO_V0"}
+HASH_LIBPROC_CALL = {
+    "proc_pidinfo": LIBPROC_CALL["proc_pidinfo"],
+    "proc_pidfdinfo": re.compile(rf"proc_pidfdinfo\s*\(\s*{ARGUMENT}\s*,\s*{ARGUMENT}\s*,\s*PROC_PIDFDVNODEPATHINFO\s*,"),
+    "proc_pid_rusage": re.compile(rf"proc_pid_rusage\s*\(\s*{ARGUMENT}\s*,\s*RUSAGE_INFO_V0\s*,"),
+}
+# Windows: the order of the leg and the one answer the cache is asked from.
+HASH_WIN_VOLUME = re.compile(r"::\s*GetVolumeInformationByHandleW\s*\(\s*own\s*,")
+HASH_WIN_TRUSTED = re.compile(r"if\s*\(\s*!\s*sh::stamp_trusted_windows_volume\s*\(\s*volume_name\s*\)\s*\)\s*"
+                              r"return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::unverifiable_filesystem\s*\)\s*;")
+HASH_WIN_NAME = re.compile(r"::\s*GetFileInformationByHandleEx\s*\(\s*own\s*,\s*FileNameInfo\s*,\s*buffer\.data\s*\(\s*\)\s*,"
+                           r"\s*static_cast<DWORD>\s*\(\s*buffer\.size\s*\(\s*\)\s*\)\s*\)")
+HASH_WIN_STREAM = re.compile(r"if\s*\(\s*!\s*sh::names_default_stream\s*\(\s*name\s*\)\s*\)\s*"
+                             r"return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::named_stream\s*\)\s*;")
+HASH_WIN_REOPEN = re.compile(r"detail::reopen_descriptor_file\s*\(\s*request\.pid\s*,\s*request\.start_token\s*,\s*"
+                             r"request\.descriptor\s*,\s*stop_at\s*\)")
+HASH_WIN_REOPEN_OK = re.compile(r"if\s*\(\s*reopened\.outcome\s*!=\s*sh::DescriptorHashOutcome::ok\s*\)\s*"
+                                r"return\s+refusal\s*\(\s*reopened\.outcome\s*,")
+HASH_WIN_OWN = re.compile(r"const\s+HANDLE\s+own\s*=\s*reopened\.file\.get\s*\(\s*\)\s*;")
+HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*\)\s*\)\s*return\s+\*refused\s*;")
+HASH_WIN_HASH = re.compile(r"win::detail::hash_held_file_on_worker\s*\(\s*own\s*,\s*request\.max_bytes\s*,\s*stop_at\s*,"
+                           r"\s*nullptr\s*,\s*token\s*!=\s*0\s*\?\s*&cache\s*:\s*nullptr\s*\)")
+HASH_WIN_LOOKUP = re.compile(r"g_action_cache\.lookup\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)\s*\)")
+HASH_WIN_REMEMBER = re.compile(r"g_action_cache\.remember\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)"
+                               r"\s*,\s*hex\s*\)")
+
+
+def hash_findings(hash_tu: str) -> list[str]:
+    """The descriptor hash TU's call shapes. The argument is its source text; comments are not matched."""
+    out = []
+    code = lexh.lex(hash_tu)
+    ident = lexh.lex(hash_tu, keep_strings=False)
+
+    def once(pattern, what: str, text: str = ident, n: int = 1):
+        if len(re.findall(pattern, text)) != n:
+            out.append(f"{HASH_TU}: {what}, written " + ("once" if n == 1 else f"{n} times"))
+
+    for m in BANS.finditer(ident):
+        out.append(f"{HASH_TU}: names {m.group(1)}")
+    for m in HASH_WORDS.finditer(ident):
+        out.append(f"{HASH_TU}: names {m.group(1)}")
+    for m in HASH_CALLS.finditer(ident):
+        out.append(f"{HASH_TU}: calls {m.group(1)} (the file is opened and read once, through the data descriptor)")
+    for m in HASH_STATS.finditer(ident):
+        out.append(f"{HASH_TU}: stats a descriptor itself ({m.group(1)}): only the pin and the data descriptor "
+                   "are stat-ed, through posix_file_facts and posix_fs_trusted")
+    for m in HASH_FLAGS.finditer(ident):
+        out.append(f"{HASH_TU}: names the write flag {m.group(1)}")
+    for m in PROC_PID.finditer(ident):
+        if m.group(0) not in HASH_PROC_PID_ALLOWED:
+            out.append(f"{HASH_TU}: libproc flavour {m.group(0)} is not on the allow-list")
+    for m in RUSAGE.finditer(ident):
+        if m.group(0) not in HASH_RUSAGE_ALLOWED:
+            out.append(f"{HASH_TU}: rusage flavour {m.group(0)} is not on the allow-list")
+    for m in LIBPROC_NAME.finditer(ident):
+        if not HASH_LIBPROC_CALL[m.group(1)].match(ident, m.start()):
+            out.append(f"{HASH_TU}: {m.group(1)} is not called with an allowed flavour")
+    for m in MACH_INCLUDE.finditer(code):
+        out.append(f"{HASH_TU}: includes <{m.group(1)}>")
+
+    # One reader of the data descriptor per OS leg (Linux, then macOS), and no other read of anything.
+    once(HASH_READ_NAME, "posix_read_retrying names exactly the two legs' readers", n=2)
+    if [m.group(1) for m in HASH_READER.finditer(ident)] != ["data_.get()", "data_fd()"]:
+        out.append(f"{HASH_TU}: each leg's reader must read the data descriptor only (`.read = [this](...) -> "
+                   "std::ptrdiff_t { return static_cast<std::ptrdiff_t>(sh::posix_read_retrying(<data fd>, "
+                   "buf.data(), buf.size())); }`), Linux then macOS")
+    if len(HASH_FACTS_CALL.findall(ident)) != len(HASH_FACTS_OWN.findall(ident)):
+        out.append(f"{HASH_TU}: stat of a descriptor other than the pin or the data descriptor")
+    once(HASH_FACTS_CALL, "posix_file_facts and posix_fs_trusted are asked of the pin and the data descriptors only",
+         n=7)
+    # One pin and one data open on Linux, one checked open on macOS.
+    once(HASH_OPEN_CALL, "one open call", n=1)
+    once(HASH_OPENAT, "one openat call, the pin's", n=1)
+    once(r"\bO_PATH\b", "one O_PATH", n=1)
+    once(r"\bO_RDONLY\b", "one O_RDONLY", n=1)
+    once(HASH_OPEN_PIN, "the pin is an O_PATH open of the held fd entry")
+    once(HASH_OPEN_DATA, "the data open is a non-blocking read-only open through the pin's /proc/self/fd name")
+    once(HASH_OWN_PATH, "the data open's name is /proc/self/fd/<pin>", code)
+    once(HASH_OPEN_CHECKED, "one checked open of the macOS vnode path")
+    once(HASH_OPEN_CHECKED_PATH, "the macOS data open is the checked open of the vnode path the pin named")
+
+    # Windows: this TU makes no foreign-handle call (the bans above); the leg's order is pinned here.
+    once(HASH_WIN_VOLUME, "the volume of the agent's own handle is asked")
+    once(HASH_WIN_TRUSTED, "a volume that is not NTFS is unverifiable_filesystem")
+    once(HASH_WIN_NAME, "the name of the agent's own handle is asked with FileNameInfo into the fixed buffer")
+    once(HASH_WIN_STREAM, "a name that is not the default data stream is named_stream")
+    once(HASH_WIN_REOPEN, "the reopen is asked with the listing's pid, start token and handle value")
+    once(HASH_WIN_REOPEN_OK, "the reopen's answer is judged before its handle is used")
+    once(HASH_WIN_OWN, "the agent's own handle is the reopened file's")
+    once(HASH_WIN_REFUSAL, "the own handle's refusals are returned")
+    once(HASH_WIN_HASH, "the shared hash body is called on the own handle, with a cache only for a token")
+    once(HASH_WIN_LOOKUP, "the cache is asked on the identity of the data stamp")
+    once(HASH_WIN_REMEMBER, "the cache stores on the identity of the data stamp")
+    once(r"\bGetFileInformationByHandleEx\b", "one name query")
+    once(r"\bGetVolumeInformationByHandleW\b", "one volume query")
+    once(r"\bhash_held_file_on_worker\b", "one hash body")
+    once(r"\breopen_descriptor_file\b", "one reopen")
+    once(r"\bnames_default_stream\b", "one named-stream test")
+    at = [m.start() for m in (HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident), HASH_WIN_NAME.search(ident),
+                              HASH_WIN_STREAM.search(ident), HASH_WIN_REOPEN.search(ident),
+                              HASH_WIN_REOPEN_OK.search(ident), HASH_WIN_OWN.search(ident),
+                              HASH_WIN_REFUSAL.search(ident), HASH_WIN_HASH.search(ident)) if m]
+    if len(at) == 9 and at != sorted(at):
+        out.append(f"{HASH_TU}: the Windows leg's order is volume, name, named-stream test, then the reopen, its "
+                   "judgment, the own handle's refusals and last the hash body: a named stream is refused before "
+                   "the cache and before any data-right open")
+    return out
+
+
+def hash_self_check(hash_tu: str) -> list[str]:
+    """Every planted mutant of the hash TU must be flagged."""
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str, count: int = 1):
+        def apply(src: str) -> str:
+            if old not in src:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src.replace(old, new, count)
+        return apply
+
+    refusal = "if (auto refused = refuse_own_handle(own))\n        return *refused;\n"
+
+    def refuse_after_the_hash(src: str) -> str:
+        if refusal not in src:
+            raise AssertionError("self-check anchor: the own handle's refusals not found")
+        return src.replace(refusal, "", 1).replace("DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of",
+                                                   refusal + "DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of", 1)
+
+    mutants = [
+        ("a second reader", add("sh::posix_read_retrying(data_.get(), b, n);"), "exactly the two legs' readers"),
+        ("a reader of the pin", swap("posix_read_retrying(data_.get()", "posix_read_retrying(pin_.get()"),
+         "data descriptor only"),
+        ("a reader of the macOS pin", swap("posix_read_retrying(data_fd()", "posix_read_retrying(pin_.get()"),
+         "data descriptor only"),
+        ("a stat of the process directory", add("sh::posix_file_facts(pid_dir_.dir.fd());"),
+         "other than the pin or the data descriptor"),
+        ("an fs magic of the fd directory", add("sh::posix_fs_trusted(fd_dir_.dir.fd());"),
+         "other than the pin or the data descriptor"),
+        ("a stat of the pin made twice", add("sh::posix_file_facts(pin_.get());"), "asked of the pin and the data"),
+        ("a second open", add("::open(p, 0);"), "one open call"),
+        ("a second openat", add("::openat(d, n, 0);"), "one openat call"),
+        ("a second O_PATH", add("int f = O_PATH;"), "one O_PATH"),
+        ("a second O_RDONLY", add("int f = O_RDONLY;"), "one O_RDONLY"),
+        ("a pin that is not O_PATH", swap("O_PATH | O_CLOEXEC", "O_RDONLY | O_CLOEXEC"), "the pin is an O_PATH open"),
+        ("a data open of another name", swap("::open(own_path().c_str()", "::open(path_.c_str()"),
+         "non-blocking read-only open"),
+        ("a data open that can block", swap("O_RDONLY | O_NONBLOCK", "O_RDONLY"), "non-blocking read-only open"),
+        ("another own path", swap('"/proc/self/fd/"', '"/proc/self/cwd/"'), "/proc/self/fd/<pin>"),
+        ("a second checked open", add("sh::fs_walk::PosixFs{}.open_checked_detail(other);"), "one checked open"),
+        ("a checked open of another path", swap("open_checked_detail(path_)", "open_checked_detail(other_)"),
+         "vnode path the pin named"),
+        ("an extra libproc flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"), "PROC_PIDVNODEPATHINFO"),
+        ("a path flavour", add("int f = PROC_PIDPATHINFO;"), "PROC_PIDPATHINFO"),
+        ("another rusage flavour", swap("RUSAGE_INFO_V0", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
+        ("a numeric libproc flavour", add("proc_pidinfo(1, 9, 0, 0, 0);"), "allowed flavour"),
+        ("a variable fd flavour", add("proc_pidfdinfo(1, 2, flavour, 0, 0);"), "allowed flavour"),
+        ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        # Windows
+        ("a second volume query", add("::GetVolumeInformationByHandleW(own, 0, 0, 0, 0, 0, 0, 0);"),
+         "one volume query"),
+        ("a volume asked of another handle", swap("::GetVolumeInformationByHandleW(own,", "::GetVolumeInformationByHandleW(other,"),
+         "volume of the agent's own handle"),
+        ("a volume that is not judged", swap("!sh::stamp_trusted_windows_volume(volume_name)", "false"),
+         "not NTFS is unverifiable_filesystem"),
+        ("a volume refused as another cause",
+         swap("return refusal(sh::DescriptorHashOutcome::unverifiable_filesystem);", "return refusal(sh::DescriptorHashOutcome::failed);"),
+         "not NTFS is unverifiable_filesystem"),
+        ("a second name query", add("::GetFileInformationByHandleEx(own, FileNameInfo, b, 8);"), "one name query"),
+        ("another name class", swap("own, FileNameInfo,", "own, FileStandardInfo,"), "FileNameInfo into the fixed buffer"),
+        ("a name asked of another handle", swap("::GetFileInformationByHandleEx(own,", "::GetFileInformationByHandleEx(other,"),
+         "FileNameInfo into the fixed buffer"),
+        ("a named stream not refused", swap("!sh::names_default_stream(name)", "false"), "named_stream"),
+        ("a named stream refused as another cause",
+         swap("return refusal(sh::DescriptorHashOutcome::named_stream);", "return refusal(sh::DescriptorHashOutcome::failed);"),
+         "named_stream"),
+        ("a second named-stream test", add("sh::names_default_stream(n);"), "one named-stream test"),
+        ("the reopen asked with another token", swap("reopen_descriptor_file(request.pid, request.start_token,", "reopen_descriptor_file(request.pid, 0,"),
+         "reopen is asked with"),
+        ("the reopen's answer not judged", swap("if (reopened.outcome != sh::DescriptorHashOutcome::ok)", "if (false)"),
+         "judged before its handle is used"),
+        ("a second reopen", add("detail::reopen_descriptor_file(1, 2, 3, stop_at);"), "one reopen"),
+        ("the own handle's refusals not returned", swap(refusal, ""), "refusals are returned"),
+        ("the own handle's refusals after the hash", refuse_after_the_hash, "order is volume"),
+        ("a second hash body", add("win::detail::hash_held_file_on_worker(own, 1, stop_at, nullptr, nullptr);"),
+         "one hash body"),
+        ("a cache for every request", swap("stop_at, nullptr, token != 0 ? &cache : nullptr)", "stop_at, nullptr, &cache)"), "with a cache only for a token"),
+        ("a hash of another handle", swap("hash_held_file_on_worker(own,", "hash_held_file_on_worker(reopened.file.get(),"),
+         "shared hash body is called on the own handle"),
+        ("a cache lookup on a path", swap("g_action_cache.lookup(token, sh::descriptor_identity_key(stamp))",
+                                          "g_action_cache.lookup(token, name)"), "cache is asked on the identity"),
+        ("a cache store on a path", swap("g_action_cache.remember(token, sh::descriptor_identity_key(stamp), hex)",
+                                         "g_action_cache.remember(token, name, hex)"), "cache stores on the identity"),
+    ]
+    # One mutant per alternative of every ban list (#10230): the samples are the lists' own.
+    mutants += [(f"the banned name {sample}", add(f"auto x = {sample};"), f"names {sample}") for _, sample in BAN_NAMES]
+    mutants += [(f"the banned name {sample}", add(f"auto x = {sample};"), f"names {sample}")
+                for _, sample in HASH_WORD_BANS]
+    mutants += [(f"a qualified call of {sample}", add(f"::{sample}(fd, b, n);"), f"calls {sample} (")
+                for _, sample in HASH_POSIX_BANS]
+    mutants += [(f"a bare call of {sample}", add(f"{sample}(fd, b, n);"), f"calls {sample} (")
+                for _, sample in HASH_POSIX_BANS]
+    mutants += [(f"a qualified call of {sample}", add(f"::{sample}(fd, &st);"), f"stats a descriptor itself ({sample})")
+                for _, sample in HASH_STAT_NAMES]
+    mutants += [(f"the write flag {sample}", add(f"int f = {sample};"), f"names the write flag {sample}")
+                for _, sample in HASH_FLAG_NAMES]
+    errs = []
+    got = hash_findings(hash_tu)
+    if got:
+        errs.append(f"self-check: the real hash TU is not clean: {got}")
+    for name, mutate, expected in mutants:
+        if not any(expected in f for f in hash_findings(mutate(hash_tu))):
+            errs.append(f"self-check: did not flag the hash TU mutant: {name}")
+    quiet = "// ::read(fd, b, n); pread(fd); mmap(0); CreateFileW(p); O_PATH O_RDWR\n" \
+            'const char* x = "write( ptrace( OpenProcess";\n'
+    if hash_findings(hash_tu + quiet) != hash_findings(hash_tu):
+        errs.append("self-check: flagged a comment or a literal in the hash TU")
+    return errs
+
+
 # ── the pure headers, the probe lane, and the rest of agents/ ───────────────
 # The model and the Windows assembly are tested on every host: no Windows header or type.
 PORTABLE = (SHARED[0], WIN_CORE, *SHARED[5:])
@@ -1133,7 +1408,7 @@ def plugin_texts() -> dict[str, str]:
 
 
 def main() -> int:
-    missing = [p for p in (TU, WIN_TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    missing = [p for p in (TU, WIN_TU, HASH_TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
     if missing:
         print(f"FAIL: not found, the gate would pass vacuously: {missing}")
         return 1
@@ -1144,13 +1419,15 @@ def main() -> int:
     tu, public = read(TU), read(PUBLIC)
     shared = {p: read(p) for p in SHARED}
     win = read(WIN_TU)
+    hash_tu = read(HASH_TU)
     others = agent_texts()
     if not others:
         print("FAIL: no agent source duplicates a handle: the repo-wide rule would pass vacuously")
         return 1
-    errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win)
+    errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win) + hash_findings(hash_tu)
             + scope_findings(shared, others)
-            or self_check(tu, public, shared) + win_self_check(win) + scope_self_check(shared))
+            or self_check(tu, public, shared) + win_self_check(win) + hash_self_check(hash_tu)
+            + scope_self_check(shared))
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0
