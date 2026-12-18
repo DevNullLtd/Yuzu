@@ -119,9 +119,19 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     bool removals_unread = false;
     const auto over_batch = [&] { return removals.size() > static_cast<std::size_t>(kPurgeBatchRows); };
     fsw::OrderedPageHooks page_hooks;
+    std::vector<std::string> recount; // scopes listed again from their start: this pass's counts for them restart
+    const auto at_or_under = [](const std::string& path, const std::string& scope) {
+        return path == scope || (path.size() > scope.size() && path.starts_with(scope) &&
+                                 (scope.ends_with('/') || path[scope.size()] == '/'));
+    };
+    if (position_lost)
+        recount.push_back(unit.walk_root);
     page_hooks.before = [&](const std::string& dir, bool begins_again) {
         if (!begins_again)
             return;
+        recount.push_back(dir);
+        std::erase_if(unreadable, [&](const auto& kv) { return at_or_under(kv.first, dir); });
+        std::erase_if(placeholders, [&](const auto& kv) { return at_or_under(kv.first, dir); });
         const std::string rel = relative_dir(dir, unit.mount_path);
         std::erase_if(removals, [&](const Removal& r) {
             return rel.empty() || r.dir == rel || (r.dir.size() > rel.size() && r.dir.starts_with(rel) && r.dir[rel.size()] == '/');
@@ -254,7 +264,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     gone.reserve(removals.size());
     for (auto& r : removals)
         gone.push_back(std::move(r.name));
-    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, entries, notes, next, ctx.now, gone);
+    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, entries, notes, next, ctx.now, gone, recount);
     if (!result) {
         spdlog::warn("Imprint: a baseline slice could not be stored: {}", result.error());
         return SliceOutcome::store_error;
@@ -522,7 +532,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                 if (*root_row)
                     sync.doomed.push_back(**root_row);
             }
-            sync.notes.push_back({unit.mount_path, CoverageKind::gap, "volume_replaced", 0});
+            sync.notes.push_back({unit.mount_path, CoverageKind::gap, "volume_replaced", 0, true});
             restart = true;
         }
         if (restart) {

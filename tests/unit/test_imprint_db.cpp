@@ -1364,6 +1364,60 @@ TEST_CASE("imprint db: a slice planned under settings that are gone stores nothi
                     .has_value());
 }
 
+TEST_CASE("imprint db: coverage rows are keyed by reason and stamped with their pass", "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_pass_"};
+    const auto row = [&](const std::string& reason) {
+        return count_of(s, "SELECT entries || '/' || pass FROM coverage WHERE scope_path = '/d' AND reason = '" +
+                               reason + "'");
+    };
+    // Two reasons at one scope and kind are two rows.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "entry_unreadable", 3, 10, 1).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "root_unreadable", 0, 10, 1).has_value());
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "2");
+    CHECK(row("entry_unreadable") == "3/1");
+    // A count adds up within its pass and is replaced by the next pass's.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "entry_unreadable", 4, 11, 1).has_value());
+    CHECK(row("entry_unreadable") == "7/1");
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "entry_unreadable", 2, 12, 2).has_value());
+    CHECK(row("entry_unreadable") == "2/2");
+    // Any other row is replaced, and carries the pass that wrote it.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::failed, "root_unreadable", 5, 13, 2).has_value());
+    CHECK(row("root_unreadable") == "5/2");
+    // A standing row (pass 0) is never taken over by a pass.
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::excluded, "operator_excluded", 1, 14).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::excluded, "operator_excluded", 9, 15, 3).has_value());
+    CHECK(row("operator_excluded") == "1/0");
+}
+
+TEST_CASE("imprint db: a refused slice replayed adds its counts once, and a scope listed again counts afresh",
+          "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_replay_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    const auto step = [&](const WriteFence& f, std::vector<CoverageNote> notes, std::vector<std::string> recount = {}) {
+        return *s.db->apply_enumeration(f, s.volume, {}, notes, position(f, "c"), 100, {}, recount);
+    };
+    const std::vector<CoverageNote> counts{{"/r/d", CoverageKind::failed, "entry_unreadable", 3}};
+    CHECK(step(stale, counts) == EnumerationStore::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "0");
+    CHECK(step(fence, counts) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT entries FROM coverage") == "3");
+    // The next slice of the same directory adds; a slice that lists it again from its start replaces.
+    CHECK(step(fence, {{"/r/d", CoverageKind::failed, "entry_unreadable", 2}}) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT entries FROM coverage") == "5");
+    CHECK(step(fence, {{"/r/d", CoverageKind::failed, "entry_unreadable", 4}}, {"/r/d"}) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT entries FROM coverage") == "4");
+    // A scope's counts below it restart too, and a sibling with a like-spelled name does not.
+    CHECK(step(fence, {{"/r/d/e", CoverageKind::failed, "entry_unreadable", 1}, {"/r/d2", CoverageKind::failed, "entry_unreadable", 7}}) ==
+          EnumerationStore::stored);
+    CHECK(step(fence, {}, {"/r/d"}) == EnumerationStore::stored);
+    CHECK(count_of(s, "SELECT group_concat(scope_path || '=' || entries) FROM (SELECT * FROM coverage ORDER BY scope_path)") ==
+          "/r/d2=7");
+}
+
 TEST_CASE("imprint db: absent_in_range answers the stored names and directories a listing lacks",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_absent_"};

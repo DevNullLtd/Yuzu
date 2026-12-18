@@ -598,6 +598,56 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
+TEST_CASE("imprint baseline: a directory listed over several slices counts its unreadable entries once each",
+          "[imprint][baseline]") {
+    Rig r;
+    for (int i = 0; i < 6; ++i)
+        r.tree.add_file(std::format("/r/d/u{}", i), ""); // listed, and a stamp has no answer for them
+    bool halt = false;
+    int stamped = 0;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&] {
+        if (++stamped % 2 == 0)
+            halt = true; // every slice ends after two entries
+    };
+    int slices = 0;
+    for (; slices < 20 && r.progress().phase == BaselinePhase::enumerating; ++slices) {
+        halt = false;
+        (void)r.slice();
+    }
+    CHECK(slices >= 3);
+    CHECK(r.text("SELECT entries FROM coverage WHERE reason = 'entry_unreadable'") == "6");
+}
+
+TEST_CASE("imprint baseline: a walk that lost its position counts the same totals as one walk",
+          "[imprint][baseline]") {
+    Rig r;
+    for (int i = 0; i < 6; ++i)
+        r.tree.add_file(std::format("/r/d/u{}", i), "");
+    bool halt = false;
+    int stamped = 0;
+    r.stop = [&halt] { return halt; };
+    r.on_stamp = [&] {
+        if (++stamped % 2 == 0)
+            halt = true;
+    };
+    (void)r.slice(); // two entries counted, the position stored
+    REQUIRE(r.text("SELECT entries FROM coverage WHERE reason = 'entry_unreadable'") == "2");
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw, "UPDATE baseline_progress SET walk_cursor = 'not-a-cursor'", nullptr, nullptr,
+                             nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    for (int i = 0; i < 20 && r.progress().phase == BaselinePhase::enumerating; ++i) {
+        halt = false;
+        (void)r.slice();
+    }
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.text("SELECT entries FROM coverage WHERE reason = 'entry_unreadable'") == "6");
+}
+
 TEST_CASE("imprint baseline: a volume whose pass ended an interval ago begins the next pass", "[imprint][baseline]") {
     Rig r;
     r.listing_ids["/r"] = 77;

@@ -358,6 +358,9 @@ struct CoverageNote {
     CoverageKind kind{CoverageKind::gap};
     std::string reason;
     int64_t entries{0};
+    /// Written under the pass the volume is in, not standing: a note a sync stores for the plan is standing (pass 0)
+    /// unless it says so. A walk's notes are always of the pass that walked.
+    bool in_pass{false};
 };
 
 /// What a volume is to the baseline: a unit it walks, a volume it cannot follow file by file, or one
@@ -567,13 +570,15 @@ public:
     /// several, its directories created as needed), the coverage notes and the volume's next walk
     /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
     /// with the file it leaves without a name, and each absent child directory is marked for removal.
-    /// `fence` is checked first and `next.policy` must equal it. Every failure keeps
+    /// `recount` names scopes (a scope and everything under it) whose count rows of this pass are deleted first,
+    /// because the slice lists them again from their start. `fence` is checked first and `next.policy` must equal it. Every failure keeps
     /// nothing, the earlier position included. A volume that already holds the coverage ceiling
     /// takes a note that would add a row as one `coverage_full` gap row on its mount instead.
     [[nodiscard]] std::expected<EnumerationStore, std::string>
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
-                      const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {});
+                      const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {},
+                      std::span<const std::string> recount = {});
     /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
@@ -643,10 +648,12 @@ public:
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
-    /// Records (or refreshes) one uncovered scope. One row per volume, scope and kind.
+    /// Records (or refreshes) one uncovered scope. One row per volume, scope, kind and reason. `pass` stamps the row
+    /// (0 is a standing row, written by the policy or the plan, which a row of a pass never takes over); a count
+    /// reason adds to a row of the same pass and replaces one of another.
     [[nodiscard]] std::expected<void, std::string>
     record_coverage(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
-                    std::string_view reason, int64_t entries, int64_t now);
+                    std::string_view reason, int64_t entries, int64_t now, int64_t pass = 0);
     [[nodiscard]] std::expected<std::vector<CoverageRow>, std::string> coverage(int64_t volume_id);
 
     /// The directory `name` under `parent_dir_row` (none for a volume root), added when absent;
@@ -693,7 +700,7 @@ private:
                                                             std::string_view scope_path,
                                                             CoverageKind kind,
                                                             std::string_view reason,
-                                                            int64_t entries, int64_t now);
+                                                            int64_t entries, int64_t now, int64_t pass);
     std::expected<int64_t, std::string>
     ensure_dir_locked(int64_t volume_id, std::optional<int64_t> parent_dir_row, std::string_view name,
                       int64_t depth, int64_t newest_change_at);

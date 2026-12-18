@@ -694,9 +694,11 @@ std::expected<Settings, std::string> ImprintDb::settings() {
 }
 
 namespace {
+/// The two reasons whose rows count what a walk could not take, one row per directory.
+#define YUZU_IMPRINT_COUNT_REASONS "('placeholder', 'entry_unreadable')"
 /// The rows that count what a walk could not take, dropped when the walk starts again.
 constexpr const char* kDropCountRowsSql =
-    "DELETE FROM coverage WHERE volume_id = ?1 AND reason IN ('placeholder', 'entry_unreadable')";
+    "DELETE FROM coverage WHERE volume_id = ?1 AND reason IN " YUZU_IMPRINT_COUNT_REASONS;
 
 } // namespace
 
@@ -1092,27 +1094,30 @@ std::expected<void, std::string> ImprintDb::record_coverage(int64_t volume_id,
                                                             std::string_view scope_path,
                                                             CoverageKind kind,
                                                             std::string_view reason,
-                                                            int64_t entries, int64_t now) {
+                                                            int64_t entries, int64_t now, int64_t pass) {
     return in_write_txn([&] {
-        return record_coverage_locked(volume_id, scope_path, kind, reason, entries, now);
+        return record_coverage_locked(volume_id, scope_path, kind, reason, entries, now, pass);
     });
 }
 
 std::expected<void, std::string>
 ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
-                                  std::string_view reason, int64_t entries, int64_t now) {
+                                  std::string_view reason, int64_t entries, int64_t now, int64_t pass) {
     auto stmt = prepare(
         db_.get(),
-        "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
-        // The two per-directory counts add up over the slices of one walk; every other row is replaced.
+        "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at, pass) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+        // A count adds up over the slices of one pass and is replaced by the next pass's; every other row is
+        // replaced. A standing row (pass 0, written by the policy or the plan) is never taken over by a pass.
         "ON CONFLICT(volume_id, scope_path, kind, reason) DO UPDATE SET "
-        "entries = CASE WHEN excluded.reason IN ('placeholder', 'entry_unreadable') "
-        "THEN entries + excluded.entries ELSE excluded.entries END, recorded_at = excluded.recorded_at");
+        "entries = CASE WHEN excluded.reason IN " YUZU_IMPRINT_COUNT_REASONS
+        " AND coverage.pass = excluded.pass THEN coverage.entries + excluded.entries ELSE excluded.entries END, "
+        "recorded_at = excluded.recorded_at, pass = excluded.pass "
+        "WHERE coverage.pass <> 0 OR excluded.pass = 0");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_id, scope_path, std::string_view{to_string(kind)}, reason,
-                  entries, now))
+                  entries, now, pass))
         return std::unexpected(std::format("record coverage: bind: {}", sqlite3_errmsg(db_.get())));
     if (sqlite3_step(stmt->get()) != SQLITE_DONE)
         return std::unexpected(std::format("record coverage: {}", sqlite3_errmsg(db_.get())));
@@ -1629,7 +1634,9 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
         if (auto r = doom_dirs_locked(id, sync.doomed); !r)
             return std::unexpected(std::move(r.error()));
         for (const auto& note : sync.notes) {
-            if (auto r = record_coverage_locked(id, note.scope_path, note.kind, note.reason, note.entries, now); !r)
+            if (auto r = record_coverage_locked(id, note.scope_path, note.kind, note.reason, note.entries, now,
+                                                note.in_pass ? 1 : 0);
+                !r)
                 return std::unexpected(std::move(r.error()));
         }
         if (sync.retract_root_unreadable) {
@@ -1673,7 +1680,8 @@ ImprintDb::apply_exclusion_change(const WriteFence& fence, int64_t volume_id, co
         if (auto r = run_write(db_.get(), kDropCountRowsSql, volume_id); !r) // the walk starts again
             return std::unexpected(std::move(r.error()));
         for (const auto& note : excluded) {
-            if (auto r = record_coverage_locked(volume_id, note.scope_path, note.kind, note.reason, note.entries, now); !r)
+            if (auto r = record_coverage_locked(volume_id, note.scope_path, note.kind, note.reason, note.entries, now, 0);
+                !r)
                 return std::unexpected(std::move(r.error()));
         }
         if (auto r = write_progress_locked(volume_id, fresh, now); !r)
@@ -1768,7 +1776,8 @@ std::expected<EnumerationStore, std::string>
 ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                              std::span<const EnumeratedFile> entries,
                              std::span<const CoverageNote> notes, const BaselineProgress& next,
-                             int64_t now, std::span<const AbsentName> removals) {
+                             int64_t now, std::span<const AbsentName> removals,
+                             std::span<const std::string> recount) {
     if (next.policy != fence.policy)
         return std::unexpected("the next position was planned under another policy than the fence");
     // Not in_write_txn: a store that is full must keep nothing and still answer `no_space`, not a
@@ -1860,6 +1869,18 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
     if (auto r = doom_dirs_locked(volume_id, doomed); !r)
         return fail(std::move(r.error()));
 
+    // A scope the slice lists again from its start: this pass's counts for it and below are written afresh.
+    for (const auto& scope : recount) {
+        const std::string below = scope.ends_with('/') ? scope : scope + "/";
+        if (auto r = run_write(db_.get(),
+                               "DELETE FROM coverage WHERE volume_id = ?1 AND pass = ?2 AND reason IN "
+                               YUZU_IMPRINT_COUNT_REASONS
+                               " AND (scope_path = ?3 OR substr(scope_path, 1, length(?4)) = ?4)",
+                               volume_id, next.pass, std::string_view{scope}, std::string_view{below});
+            !r)
+            return fail(std::move(r.error()));
+    }
+
     auto held = select_pairs(db_.get(), "SELECT count(*), 0 FROM coverage WHERE volume_id = ?1", volume_id);
     if (!held)
         return fail(std::move(held.error()));
@@ -1888,7 +1909,7 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                 return fail(std::move(present.error()));
         }
         if (auto r = record_coverage_locked(volume_id, use.scope_path, use.kind, use.reason,
-                                            use.entries, now);
+                                            use.entries, now, next.pass);
             !r)
             return fail(std::move(r.error()));
         if (present->empty())
@@ -2347,9 +2368,10 @@ std::expected<void, std::string> ImprintDb::add_evicted_locked(int64_t volume_id
                                                                int64_t entries, int64_t now) {
     auto cov = prepare(
         db_.get(),
-        "INSERT INTO coverage(volume_id, scope_path, kind, entries, recorded_at) "
-        "VALUES (?1, ?2, 'evicted', ?3, ?4) ON CONFLICT(volume_id, scope_path, kind, reason) DO UPDATE SET "
-        "entries = entries + excluded.entries, recorded_at = excluded.recorded_at");
+        "INSERT INTO coverage(volume_id, scope_path, kind, entries, recorded_at, pass) "
+        "VALUES (?1, ?2, 'evicted', ?3, ?4, COALESCE((SELECT pass FROM baseline_progress WHERE volume_id = ?1), 1)) "
+        "ON CONFLICT(volume_id, scope_path, kind, reason) DO UPDATE SET "
+        "entries = entries + excluded.entries, recorded_at = excluded.recorded_at, pass = excluded.pass");
     if (!cov)
         return std::unexpected(std::move(cov.error()));
     if (!bind_all(cov->get(), volume_id, scope, entries, now) ||
