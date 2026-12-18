@@ -348,7 +348,6 @@ TEST_CASE("imprint db: a file carrying another schema version is refused and lef
     CHECK(quarantined_copies(path).empty());
 }
 
-#ifndef _WIN32
 TEST_CASE("imprint db: a planted symbolic link at the store is refused and its target untouched",
           "[imprint][db][open][hardening]") {
     ScratchDir dir{"yuzu_test_imprint_link_"};
@@ -358,7 +357,8 @@ TEST_CASE("imprint db: a planted symbolic link at the store is refused and its t
     const auto path = dir.path / "imprint.db";
     std::error_code ec;
     fs::create_symlink(target, path, ec);
-    REQUIRE_FALSE(ec);
+    if (ec)
+        SKIP("this host refuses a link: " << ec.message());
 
     auto refused = ImprintDb::open(path);
     REQUIRE_FALSE(refused.has_value());
@@ -378,7 +378,8 @@ TEST_CASE("imprint db: a link at a sidecar name is refused and its target untouc
         const auto path = dir.path / "imprint.db";
         std::error_code ec;
         fs::create_symlink(target, fs::path{path.string() + sidecar}, ec);
-        REQUIRE_FALSE(ec);
+        if (ec)
+            SKIP("this host refuses a link: " << ec.message());
 
         auto refused = ImprintDb::open(path);
         REQUIRE_FALSE(refused.has_value());
@@ -399,7 +400,8 @@ TEST_CASE("imprint db: a data directory reached through a link is opened through
     const auto link = dir.path / "linked";
     std::error_code ec;
     fs::create_directory_symlink(real, link, ec);
-    REQUIRE_FALSE(ec);
+    if (ec)
+        SKIP("this host refuses a directory link: " << ec.message());
 
     auto opened = ImprintDb::open(link / "imprint.db");
     REQUIRE(opened.has_value());
@@ -441,6 +443,7 @@ TEST_CASE("imprint db: the log and the store are measured through the path SQLit
     CHECK((*opened)->path() == fs::canonical(first) / "imprint.db");
 }
 
+#ifndef _WIN32
 TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and keeps its settings",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_utf8_"};

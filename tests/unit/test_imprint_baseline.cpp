@@ -336,6 +336,7 @@ struct Rig {
     std::map<std::string, std::uint64_t> listing_ids;   // path -> the file id its listing reports
     std::map<std::string, std::uint64_t> listing_births; // path -> the creation time its listing reports
     std::uint64_t listing_dev{1};                         // the device every listing reports: the one the stamps carry
+    std::map<std::string, std::uint64_t> listing_devs;   // path -> the device its listing reports, where it is not listing_dev
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
     std::function<void()> on_stamp;                      // runs inside every stamp
@@ -458,7 +459,7 @@ struct Rig {
                 r.file_id = it->second;
             if (const auto it = listing_births.find(dir); it != listing_births.end())
                 r.birth = it->second;
-            r.dev = listing_dev;
+            r.dev = listing_devs.contains(dir) ? listing_devs.at(dir) : listing_dev;
             for (auto& e : r.entries)
                 if (const auto it = listing_ids.find(fsw::walk_detail::join(dir, e.name)); it != listing_ids.end())
                     e.file_id = it->second;
@@ -2506,6 +2507,62 @@ TEST_CASE("imprint baseline: an entry under a mount nested after its rows were s
         CHECK(r.progress().policy == canonical_text({entry}));                  // and the new list is the position's
         const auto rows = r.coverage_of_volume(); // the nested unit reports the entry, not this volume
         CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.starts_with("excluded operator_excluded "); }));
+    }
+}
+
+TEST_CASE("imprint baseline: an exclusion change reaches each stored volume through its own unit and leaves the other volume's rows",
+          "[imprint][baseline][policy][volumes]") {
+    // A parent volume holds /r and a second volume holds the mount nested at /r/data. The entry names a
+    // directory of the parent (a), a directory below the nested mount (b), or the mount point itself (c).
+    struct Expected {
+        const char* entry;
+        const char* parent; // the names the parent volume keeps
+        const char* nested; // the names the nested volume keeps
+    };
+    for (const Expected& expected : {Expected{"/r/skip", "z", "w,x"}, Expected{"/r/data/secret", "y,z", "w"},
+                                     Expected{"/r/data", "y,z", ""}}) {
+        Rig r;
+        r.plan.units[0].prune = {"/r/data"};
+        const ImprintUnit nested{"ext4\x1f/\x1f/r/data", "/r/data", "ext4", "/r/data", {}};
+        r.plan.units.push_back(nested);
+        r.listing_ids["/r"] = 77;
+        r.listing_ids["/r/data"] = 88;
+        r.listing_devs = {{"/r/data", 2}, {"/r/data/secret", 2}}; // the mount's own device: the parent's walk stops at it
+        r.add_file("/r/keep/z", 1);
+        r.add_file("/r/skip/y", 2);
+        r.add_file("/r/data/w", 3);
+        r.add_file("/r/data/secret/x", 4);
+        r.stamps["/r/data/w"].dev = r.stamps["/r/data/secret/x"].dev = 2;
+        for (int i = 0; i < 20; ++i)
+            (void)r.step();
+        const auto nested_id = [&] {
+            for (const auto& v : *r.db->volumes())
+                if (v.volume_key == nested.volume_key)
+                    return v.volume_id;
+            return int64_t{0};
+        }();
+        const auto names_of = [&](int64_t volume) {
+            const std::string sql = "SELECT coalesce(group_concat(name, ','), '') FROM (SELECT p.name FROM paths p JOIN dirs d "
+                                    "ON d.dir_row = p.dir_row WHERE d.volume_id = " +
+                                    std::to_string(volume) + " ORDER BY p.name)";
+            return r.text(sql.c_str());
+        };
+        INFO(expected.entry);
+        REQUIRE(nested_id != 0);
+        REQUIRE(names_of(r.volume_id) == "y,z");
+        REQUIRE(names_of(nested_id) == "w,x");
+
+        set_excluded(r, {expected.entry});
+        const WriteFence fence{canonical_text({expected.entry}), r.db->fenced_settings()->fence.generation};
+        CHECK(apply_policy_changes(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, r.plan, {expected.entry},
+                                   fold_for(Os::linux_os)) == PolicyChange::applied);
+        for (int i = 0; i < 200 && r.removal_marked(); ++i)
+            for (const auto& v : *r.db->volumes())
+                REQUIRE(r.db->purge_doomed(fence, v.volume_id, kPurgeBatchRows, 6).has_value());
+        CHECK(names_of(r.volume_id) == expected.parent);
+        CHECK(names_of(nested_id) == expected.nested);
+        CHECK(r.progress().policy == canonical_text({expected.entry}));
+        CHECK((*r.db->progress(nested_id))->policy == canonical_text({expected.entry}));
     }
 }
 
