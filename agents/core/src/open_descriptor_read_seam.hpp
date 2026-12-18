@@ -29,9 +29,13 @@ YUZU_EXPORT yuzu::shared::ProcessDescriptors read_linux_descriptors_at_for_test(
 #endif
 
 #ifdef _WIN32
-/// Waits up to `wait` for no probe thread, live or parked, and returns how many remain. A parked
-/// one holds a duplicated handle, so the real-listing test counts handles only at zero.
-YUZU_EXPORT std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait);
+/// Waits up to `wait` for at most `baseline` probe threads, live or parked, and returns how many
+/// exist then. A case samples its baseline once, at its start, with the count it finds after the
+/// first listing's threads have ended: threads a host already has (objects that never answer) are
+/// then never counted against the case. A parked thread holds a duplicated handle, so handles are
+/// compared only when the count is back at the baseline.
+YUZU_EXPORT std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait,
+                                                          std::size_t baseline);
 #endif
 
 } // namespace yuzu::agent

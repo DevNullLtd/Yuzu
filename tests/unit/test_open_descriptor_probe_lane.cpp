@@ -795,3 +795,23 @@ TEST_CASE("probe lane: an ask in flight on one lane counts against the cap of an
     REQUIRE(registry->wait_idle(soon()) == 0);
     CHECK(registry->parked() == 0);
 }
+
+// ── the count a case waits down to ──────────────────────────────────────────
+
+TEST_CASE("probe lane: the thread count is waited down to a baseline, not to none",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    // A thread the host already has, which the baseline is sampled with.
+    auto host = std::make_unique<yuzu::agent::detail::ProbeThreadCount>(registry);
+    const auto baseline = registry->wait_until_at_most(now(), 1);
+    CHECK(baseline == 1);
+    {
+        const yuzu::agent::detail::ProbeThreadCount mine{registry};
+        CHECK(registry->wait_until_at_most(now(), baseline) == 2); // the case's own is counted
+    }
+    CHECK(registry->wait_until_at_most(soon(), baseline) == 1); // back at the baseline
+    CHECK(registry->wait_idle(now()) == 1);                     // never idle while the host's stays
+    host.reset();
+    CHECK(registry->wait_idle(soon()) == 0);
+}

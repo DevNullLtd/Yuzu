@@ -509,8 +509,10 @@ read_windows_descriptors(std::optional<std::uint32_t> only,
 
 namespace yuzu::agent {
 
-std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait) {
-    return detail::g_probe_registry->wait_idle(std::chrono::steady_clock::now() + wait);
+std::size_t parked_descriptor_probes_for_test(std::chrono::milliseconds wait,
+                                              std::size_t baseline) {
+    return detail::g_probe_registry->wait_until_at_most(std::chrono::steady_clock::now() + wait,
+                                                        baseline);
 }
 
 } // namespace yuzu::agent

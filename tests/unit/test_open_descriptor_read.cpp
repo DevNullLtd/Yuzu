@@ -285,9 +285,11 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     const std::uint16_t port = ntohs(address.sin_port);
 
-    // A first listing, so what its calls open once per process is open before the count.
+    // A first listing, so what its calls open once per process is open before the count. The
+    // probe threads left once its own have ended are the host's (objects that never answer): the
+    // case is judged against them and assumes none.
     REQUIRE(list_self().status == BoundedStatus::Completed);
-    REQUIRE(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
+    const std::size_t baseline = yuzu::agent::parked_descriptor_probes_for_test(2s, 0);
 
     // A synchronous pipe end with a read pending on another thread: a query on it waits.
     const std::wstring pipe_name = L"\\\\.\\pipe\\" + path.filename().wstring();
@@ -371,6 +373,8 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(p != nullptr);
     REQUIRE(p->kind == sh::DescriptorKind::other);
     REQUIRE(self.stalled >= 1);
+    // And its probe is parked in the query on that pipe, so the release below is what ends it.
+    CHECK(yuzu::agent::parked_descriptor_probes_for_test(0ms, baseline) > baseline);
 
     // Describing is not reading: the pending read gets the byte written after the listing.
     write_byte();
@@ -380,9 +384,11 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     DWORD available = 0;
     CHECK(::PeekNamedPipe(unread.get(), nullptr, 0, nullptr, &available, nullptr));
     CHECK(available == 1);
-    // Every probe thread has ended, so its duplicate is closed; no handle was closed twice.
-    CHECK(yuzu::agent::parked_descriptor_probes_for_test(10s) == 0);
-    CHECK(handle_count() == before);
+    // The pipe's probe has ended, so its duplicate is closed; no handle was closed twice.
+    const std::size_t remaining = yuzu::agent::parked_descriptor_probes_for_test(10s, baseline);
+    CHECK(remaining <= baseline);
+    if (remaining == baseline)
+        CHECK(handle_count() == before);
 }
 
 TEST_CASE("a pid no process has is exited, and the System process never reads complete and empty",

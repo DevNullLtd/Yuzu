@@ -169,11 +169,16 @@ public:
         const std::lock_guard lock{mutex_};
         held_.erase(entry);
     }
+    /// Waits until at most `at_most` lane threads exist or `until` passes; returns how many do.
+    [[nodiscard]] std::size_t wait_until_at_most(std::chrono::steady_clock::time_point until,
+                                                 std::size_t at_most) const {
+        std::unique_lock lock{mutex_};
+        changed_.wait_until(lock, until, [this, at_most] { return threads_ <= at_most; });
+        return threads_;
+    }
     /// Waits until no lane thread exists or `until` passes; returns how many still do.
     [[nodiscard]] std::size_t wait_idle(std::chrono::steady_clock::time_point until) const {
-        std::unique_lock lock{mutex_};
-        changed_.wait_until(lock, until, [this] { return threads_ == 0; });
-        return threads_;
+        return wait_until_at_most(until, 0);
     }
     void thread_started() {
         const std::lock_guard lock{mutex_};

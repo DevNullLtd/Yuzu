@@ -451,7 +451,8 @@ struct WinHandleSource {
 //   W9  the describe does not answer                      a row of kind other, stalled
 //   W10 the process exits or changes before the closing sample   changed_during_read, no rows, no
 //                                                         refused count
-//   W11 a handle opens after the handle snapshot          not listed
+//   W11 a handle opens after the handle snapshot          not listed (the snapshot is the only
+//                                                         input of the walk: no case can show it)
 //   W12 the pid is not in the process snapshot            exited
 // The endpoint tables are read after the process snapshot and before any closing sample, so an
 // entry of a pid whose identity holds is that process's.
