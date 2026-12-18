@@ -2164,6 +2164,20 @@ TEST_CASE("imprint baseline: a step leaves out the store's directory the boundar
     CHECK(has(r.coverage_of_volume(), "excluded own_store /r/data"));
 }
 
+TEST_CASE("imprint baseline: a volume the store's directory covers is named and never opened", "[imprint][baseline][step]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.boundary.store_dirs = {"/r"};
+    r.add_file("/r/kv_store.db", 21);
+    r.add_file("/r/keep/a", 24);
+    CHECK(r.step() != TickOutcome::store_error);
+    CHECK(r.volume_state(r.unit.volume_key) == "unsupported");
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(r.opened_units == 0);
+    CHECK(r.stamp_calls == 0);
+    CHECK(r.coverage_of_volume() == std::vector<std::string>{"excluded own_store /r"});
+}
+
 TEST_CASE("imprint baseline: a switch turned off mid-slice commits nothing and keeps the position",
           "[imprint][baseline][step]") {
     Rig r;

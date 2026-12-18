@@ -601,7 +601,8 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
         sync.mount_path = entry.mount_path;
         sync.fs_type = entry.fs_type;
         sync.notes.push_back({entry.mount_path,
-                              entry.reason == kReasonNotFixed ? CoverageKind::excluded : CoverageKind::gap,
+                              entry.reason == kReasonNotFixed || entry.reason == kReasonOwnStore ? CoverageKind::excluded
+                                                                                                 : CoverageKind::gap,
                               entry.reason, 1});
         const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
         if (!synced)
@@ -796,7 +797,8 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     const FoldFn fold = fold_for(kHostOs);
     const ExclusionPolicy policy{settings.excluded_dirs, ctx.boundary.store_dirs, fold};
 
-    const ImprintPlan plan = ctx.boundary.plan();
+    ImprintPlan plan = ctx.boundary.plan();
+    plan_out_own_store(plan, policy);
     // Nothing is walked until what the list covers is removed, from every stored volume: one the device no
     // longer shows, or whose root cannot be read this step, is brought to the list by row like any other.
     switch (apply_policy_changes(ctx, plan, settings.excluded_dirs, fold)) {
