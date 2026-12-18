@@ -10,12 +10,28 @@
  * agents/core/src/open_descriptor_hash.cpp.
  */
 
+#include <bounded_file_hash.hpp>
 #include <fs_read.hpp>
 
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#else
+#include <sys/vfs.h>
+#endif
+#endif
 
 namespace yuzu::shared {
 
@@ -223,5 +239,199 @@ constexpr char ascii_lower(char c) noexcept {
     }
     return false;
 }
+
+// ── a read that must not have raced a write ─────────────────────────────────
+
+/// The ONE rule after a read: the file's state is the same as before it and the bytes read are the
+/// size it had. Used by the descriptor hash, by the Linux and macOS image hashes and by the Windows
+/// image leg, so the four cannot disagree on what a stable read is.
+[[nodiscard]] constexpr bool read_was_stable(bool same_state, std::uint64_t bytes,
+                                             std::uint64_t size) noexcept {
+    return same_state && bytes == size;
+}
+
+/// What fstat says of one open file. Plain values, so every host compiles it and a fixture builds
+/// it; `err` is the errno of a call that failed (the other fields are then zero).
+struct PosixFileFacts {
+    int err{0};
+    std::uint32_t mode{0};
+    std::uint64_t dev{0}, ino{0}, size{0};
+    std::int64_t mtime_s{0}, mtime_ns{0}, ctime_s{0}, ctime_ns{0};
+};
+
+[[nodiscard]] constexpr bool is_regular_file(const PosixFileFacts& f) noexcept {
+    return (f.mode & 0170000u) == 0100000u; // S_IFMT, S_IFREG
+}
+
+/// Whether two stats are of one unchanged file: all eight values, so a rewrite that restores the
+/// size and the modification time still moves the change time.
+[[nodiscard]] constexpr bool same_file_state(const PosixFileFacts& a, const PosixFileFacts& b) noexcept {
+    return a.mode == b.mode && a.dev == b.dev && a.ino == b.ino && a.size == b.size &&
+           a.mtime_s == b.mtime_s && a.mtime_ns == b.mtime_ns && a.ctime_s == b.ctime_s &&
+           a.ctime_ns == b.ctime_ns;
+}
+
+/// How many whole seconds a change time must be behind the clock before a stamp with no
+/// sub-second part is believed. A filesystem that keeps whole seconds (ext2, ext3, an ext4 with
+/// small inodes: the ext magic covers them all) leaves a second write inside the same second with
+/// an equal stamp. Once the change time is two seconds old, every later write is stamped in a later
+/// second, so it moves the change time and the check after the read sees it; the second of margin
+/// covers the coarse clock the kernel stamps with.
+inline constexpr std::int64_t kWholeSecondSettle = 2;
+
+/// A file that gives up a refusal before any byte is read, or nothing when the read may start.
+/// In this order: not regular; a filesystem whose stamp is not trusted; over the byte limit; a
+/// stamp with no sub-second part that is too fresh (or dated after the clock) to be believed.
+[[nodiscard]] constexpr std::optional<DescriptorHashOutcome>
+stable_before(const PosixFileFacts& facts, bool fs_trusted, std::uint64_t max_bytes,
+              std::int64_t wall_now_s) noexcept {
+    if (!is_regular_file(facts))
+        return DescriptorHashOutcome::not_regular;
+    if (!fs_trusted)
+        return DescriptorHashOutcome::unverifiable_filesystem;
+    if (facts.size > max_bytes)
+        return DescriptorHashOutcome::too_large;
+    if (facts.mtime_ns == 0 && facts.ctime_ns == 0 &&
+        (facts.ctime_s > wall_now_s || wall_now_s - facts.ctime_s < kWholeSecondSettle))
+        return DescriptorHashOutcome::changed;
+    return std::nullopt;
+}
+
+/// After the read: nothing when it was stable, else `changed` (the digest is then never given).
+[[nodiscard]] constexpr std::optional<DescriptorHashOutcome>
+stable_after(const PosixFileFacts& before, const PosixFileFacts& after, std::uint64_t bytes) noexcept {
+    if (after.err == 0 && read_was_stable(same_file_state(before, after), bytes, before.size))
+        return std::nullopt;
+    return DescriptorHashOutcome::changed;
+}
+
+/// One hash of an open file. `hex` is set only with `ok`; `err` is the errno of a call that failed.
+struct StableHash {
+    DescriptorHashOutcome outcome{DescriptorHashOutcome::failed};
+    int err{0};
+    std::string hex;
+    std::uint64_t bytes{0};
+    PosixFileFacts facts; ///< the file as it was before the read
+};
+
+/// The flow over four injected calls: `facts()` stats the open file, `trusted()` says whether its
+/// filesystem keeps a stamp every write moves, `wall_s()` is the clock in seconds and
+/// `read(buf, len)` reads (bytes, 0 at the end, negative with errno set). Nothing is read before
+/// every refusal of stable_before was made, and a digest is given only when the stat after the read
+/// is the stat before it and the bytes read are the size.
+template <class Facts, class Trusted, class Wall, class Read>
+[[nodiscard]] StableHash hash_fd_stable_with(Facts&& facts, Trusted&& trusted, Wall&& wall_s,
+                                             Read&& read, std::uint64_t max_bytes,
+                                             HashClock::time_point deadline) {
+    StableHash out;
+    out.facts = facts();
+    if (out.facts.err != 0) {
+        out.outcome = posix_hash_outcome(HashStage::read, out.facts.err);
+        out.err = out.facts.err;
+        return out;
+    }
+    if (const auto refused = stable_before(out.facts, trusted(), max_bytes, wall_s())) {
+        out.outcome = *refused;
+        return out;
+    }
+    std::uint64_t bytes = 0;
+    int read_err = 0;
+    const BoundedHash hashed = hash_stream_bounded(
+        [&](unsigned char* buf, std::size_t len) -> long long {
+            const long long n = read(buf, len);
+            if (n < 0)
+                read_err = errno;
+            else
+                bytes += static_cast<std::uint64_t>(n);
+            return n;
+        },
+        max_bytes, deadline);
+    out.bytes = bytes;
+    switch (hashed.status) {
+    case HashStatus::ok:
+        break;
+    case HashStatus::timeout:
+        out.outcome = DescriptorHashOutcome::timeout;
+        return out;
+    case HashStatus::oversize:
+        out.outcome = DescriptorHashOutcome::too_large;
+        return out;
+    default:
+        out.outcome = posix_hash_outcome(HashStage::read, read_err);
+        out.err = read_err;
+        return out;
+    }
+    const PosixFileFacts after = facts();
+    if (after.err != 0) {
+        out.outcome = posix_hash_outcome(HashStage::read, after.err);
+        out.err = after.err;
+        return out;
+    }
+    if (const auto moved = stable_after(out.facts, after, bytes)) {
+        out.outcome = *moved;
+        return out;
+    }
+    out.outcome = DescriptorHashOutcome::ok;
+    out.hex = hashed.hex;
+    return out;
+}
+
+#ifndef _WIN32
+
+/// hash_fd_stable_with over the open descriptor `fd` (not closed here): fstat, fstatfs, the
+/// realtime clock and a read that retries EINTR.
+[[nodiscard]] inline StableHash hash_fd_stable(int fd, std::uint64_t max_bytes,
+                                               HashClock::time_point deadline) {
+    return hash_fd_stable_with(
+        [fd] {
+            PosixFileFacts f;
+            struct stat st{};
+            if (::fstat(fd, &st) != 0) {
+                f.err = errno;
+                return f;
+            }
+            f.mode = static_cast<std::uint32_t>(st.st_mode);
+            f.dev = static_cast<std::uint64_t>(st.st_dev);
+            f.ino = static_cast<std::uint64_t>(st.st_ino);
+            f.size = static_cast<std::uint64_t>(st.st_size);
+#if defined(__APPLE__)
+            f.mtime_s = st.st_mtimespec.tv_sec;
+            f.mtime_ns = st.st_mtimespec.tv_nsec;
+            f.ctime_s = st.st_ctimespec.tv_sec;
+            f.ctime_ns = st.st_ctimespec.tv_nsec;
+#else
+            f.mtime_s = st.st_mtim.tv_sec;
+            f.mtime_ns = st.st_mtim.tv_nsec;
+            f.ctime_s = st.st_ctim.tv_sec;
+            f.ctime_ns = st.st_ctim.tv_nsec;
+#endif
+            return f;
+        },
+        [fd] {
+            struct statfs sf{};
+            if (::fstatfs(fd, &sf) != 0)
+                return false; // an unreadable filesystem is not a trusted one
+#if defined(__APPLE__)
+            return stamp_trusted_fstypename(sf.f_fstypename);
+#else
+            return stamp_trusted_fs_magic(static_cast<std::uint64_t>(sf.f_type));
+#endif
+        },
+        [] {
+            struct timespec now{};
+            ::clock_gettime(CLOCK_REALTIME, &now);
+            return static_cast<std::int64_t>(now.tv_sec);
+        },
+        [fd](unsigned char* buf, std::size_t len) -> long long {
+            for (;;) {
+                const ssize_t n = ::read(fd, buf, len);
+                if (n >= 0 || errno != EINTR)
+                    return static_cast<long long>(n);
+            }
+        },
+        max_bytes, deadline);
+}
+
+#endif
 
 } // namespace yuzu::shared
