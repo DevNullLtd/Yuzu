@@ -146,10 +146,7 @@ Source login_source(const PlatformCtx& ctx) {
             } else {
                 item.der_len = block.oversize->octets; // never held: named by its id and length
             }
-            item.occ.source_kind = "user";
-            item.occ.source_id = "mac:login";
-            item.occ.store_id = lk.path;
-            item.occ.store_or_path = lk.path;
+            place_occurrence(item.occ, "user", "mac:login", lk.path, lk.path);
             item.occ.user = lk.user;
             item.occ.ordinal = index;
             item.occ.offset = block.offset;

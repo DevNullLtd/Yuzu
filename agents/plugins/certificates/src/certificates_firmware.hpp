@@ -152,10 +152,7 @@ struct VariableResult {
             item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;
             if (item.over_object_bound)
                 item.bytes.clear();
-            item.occ.source_kind = "firmware";
-            item.occ.source_id = source_id;
-            item.occ.store_id = store;
-            item.occ.store_or_path = store;
+            cd::place_occurrence(item.occ, "firmware", source_id, store, store);
             item.occ.ordinal = out.items.size();
             item.occ.discriminator = e.owner + "#" + std::to_string(met[e.owner + item.id]++); // a repeat under one owner is a second place
             item.occ.props.push_back(text_prop("efi.variable", name));

@@ -164,17 +164,7 @@ struct StoreIdentity {
 
 /// One context of a system store as a keyed item.
 [[nodiscard]] inline cd::KeyedItem store_item(const wcs::CertStoreItem& it, const StoreIdentity& where) {
-    cd::KeyedItem k;
-    k.id = it.id;
-    k.der.assign(it.der);
-    k.der_len = it.der_len;
-    k.over_object_bound = it.over_object_bound;
-    k.dup_index = it.dup_index;
-    k.occ.source_kind = where.kind;
-    k.occ.source_id = where.source_id;
-    k.occ.store_id = where.store_id;
-    k.occ.store_or_path = where.store_id;
-    k.occ.discriminator = std::to_string(it.dup_index);
+    cd::KeyedItem k = cd::keyed_item_of(it, where.kind, where.source_id, where.store_id);
     k.occ.user = where.user;
     k.occ.container = where.container;
     live_props(it, k.occ);

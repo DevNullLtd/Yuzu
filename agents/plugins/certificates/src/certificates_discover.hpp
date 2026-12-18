@@ -501,22 +501,36 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
     occ.props.push_back({key, sc::FieldType::time, t, t.size(), false});
 }
 
-/// One certificate of a keychain page as a keyed item: the label, the item's dates (`occ.added`,
-/// `occ.modified`) and the key answer of its own page.
-[[nodiscard]] inline KeyedItem keychain_item(const ya::KeychainItem& it, const std::string& kind,
-                                             const std::string& source_id, const std::string& path) {
+/// Where an occurrence sits: its source's kind and id, the store it names and the store or path it was read from.
+inline void place_occurrence(sc::Occurrence& occ, std::string kind, std::string source_id, std::string store_id,
+                             std::string store_or_path) {
+    occ.source_kind = std::move(kind);
+    occ.source_id = std::move(source_id);
+    occ.store_id = std::move(store_id);
+    occ.store_or_path = std::move(store_or_path);
+}
+
+/// A keyed item from an item of an OS page (a keychain, a trust domain or a certificate store: the three carry the same
+/// five fields): its bytes, its place in `store` and its duplicate index as the discriminator.
+template <class OsItem>
+[[nodiscard]] KeyedItem keyed_item_of(const OsItem& it, std::string kind, std::string source_id, const std::string& store) {
     KeyedItem k;
     k.id = it.id;
     k.der.assign(it.der);
     k.der_len = it.der_len;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
-    k.occ.source_kind = kind;
-    k.occ.source_id = source_id;
-    k.occ.store_id = path;
-    k.occ.store_or_path = path;
-    k.occ.alias = it.label;
+    place_occurrence(k.occ, std::move(kind), std::move(source_id), store, store);
     k.occ.discriminator = std::to_string(it.dup_index);
+    return k;
+}
+
+/// One certificate of a keychain page as a keyed item: the label, the item's dates (`occ.added`,
+/// `occ.modified`) and the key answer of its own page.
+[[nodiscard]] inline KeyedItem keychain_item(const ya::KeychainItem& it, const std::string& kind,
+                                             const std::string& source_id, const std::string& path) {
+    KeyedItem k = keyed_item_of(it, kind, source_id, path);
+    k.occ.alias = it.label;
     if (it.label_over_bound) // a property over its bound: its real length and no value
         k.occ.props.push_back({"mac.label", sc::FieldType::text, {}, static_cast<std::size_t>(it.label_length), true});
     else if (!it.label.empty())
@@ -531,17 +545,7 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 /// One certificate with trust settings: a `mac.trust.<domain>` property per constraint dictionary.
 [[nodiscard]] inline KeyedItem trust_item(const ya::TrustSettingsItem& it, const std::string& domain,
                                           const std::string& source_id) {
-    KeyedItem k;
-    k.id = it.id;
-    k.der.assign(it.der);
-    k.der_len = it.der_len;
-    k.over_object_bound = it.over_object_bound;
-    k.dup_index = it.dup_index;
-    k.occ.source_kind = "trust";
-    k.occ.source_id = source_id;
-    k.occ.store_id = "TrustSettings\\" + domain;
-    k.occ.store_or_path = k.occ.store_id;
-    k.occ.discriminator = std::to_string(it.dup_index);
+    KeyedItem k = keyed_item_of(it, "trust", source_id, "TrustSettings\\" + domain);
     for (const std::string& c : it.constraints)
         k.occ.props.push_back({"mac.trust." + domain, sc::FieldType::text, c, c.size(), false});
     return k;
@@ -1661,10 +1665,7 @@ struct Located {
             item.over_object_bound = o.over_bound.has_value() || o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
                 item.bytes = std::move(o.der);
-            item.occ.source_kind = root.kind;
-            item.occ.source_id = root.id;
-            item.occ.store_id = root.store_id;
-            item.occ.store_or_path = found->path;
+            place_occurrence(item.occ, root.kind, root.id, root.store_id, found->path);
             item.occ.user = root.user;
             item.occ.ordinal = k;
             item.occ.offset = o.offset;
