@@ -119,9 +119,7 @@ public:
     }
 
 private:
-    [[nodiscard]] Clock::time_point now() const {
-        return deps_.now ? deps_.now() : Clock::now();
-    }
+    [[nodiscard]] Clock::time_point now() const { return deps_.now ? deps_.now() : Clock::now(); }
 
     [[nodiscard]] static SettleSpec exception_result() {
         SettleSpec spec;
@@ -133,7 +131,8 @@ private:
 
     [[nodiscard]] std::string base_detail() const {
         return "connection=" + std::to_string(rec_.connection_id) +
-               " pack=" + audit_token(rec_.pack) + " definition=" + audit_token(rec_.definition_id) +
+               " pack=" + audit_token(rec_.pack) +
+               " definition=" + audit_token(rec_.definition_id) +
                " attempt=" + std::to_string(rec_.attempt_no);
     }
 
@@ -141,8 +140,8 @@ private:
         if (!deps_.audit)
             return false;
         try {
-            return deps_.audit(SubmitAuditRow{kPrincipal, kCorrelation, action, result, rec_.id,
-                                              detail});
+            return deps_.audit(
+                SubmitAuditRow{kPrincipal, kCorrelation, action, result, rec_.id, detail});
         } catch (...) {
             return false;
         }
@@ -150,9 +149,7 @@ private:
 
     /// The fence of the leadership this process holds now, or nullopt: no write is made without
     /// one, and a claim left alone expires and is reclaimed.
-    std::optional<LeaderFence> fence() const {
-        return deps_.fence ? deps_.fence() : std::nullopt;
-    }
+    std::optional<LeaderFence> fence() const { return deps_.fence ? deps_.fence() : std::nullopt; }
 
     void count_refusal(SendRefusal r) const {
         if (deps_.metrics)
@@ -167,7 +164,8 @@ private:
         const bool hold = send_refusal_is_hold(r);
         const auto f = fence();
         if (!f) {
-            spdlog::warn("outbound_sender: request {}: no leadership to release the claim", rec_.id);
+            spdlog::warn("outbound_sender: request {}: no leadership to release the claim",
+                         rec_.id);
             return;
         }
         ReleaseSpec spec;
@@ -183,8 +181,8 @@ private:
         }
         if (!*released)
             return; // stale: another leader owns it now
-        const std::string detail =
-            base_detail() + " reason=" + reason_text + (hold ? " disposition=held" : " disposition=denied");
+        const std::string detail = base_detail() + " reason=" + reason_text +
+                                   (hold ? " disposition=held" : " disposition=denied");
         if (hold) {
             // One row per connection and reason per window; the counter above is never throttled.
             const std::string key = std::to_string(rec_.connection_id) + ":" + reason_text;
@@ -203,8 +201,7 @@ private:
     void finish_unsent_quietly(SendRefusal r) noexcept {
         try {
             finish_unsent(r, std::string{send_refusal_name(r)});
-        } catch (...) {
-        }
+        } catch (...) {}
     }
 
     /// Steps 3 to 8 of the attempt. false: the attempt ends (a refusal was written, or no send is
@@ -215,18 +212,20 @@ private:
         case AuthorityVerdict::Permitted:
             break;
         case AuthorityVerdict::Denied:
-            finish_unsent(SendRefusal::SubmitterNotPermitted, std::string{send_refusal_name(SendRefusal::SubmitterNotPermitted)});
+            finish_unsent(SendRefusal::SubmitterNotPermitted,
+                          std::string{send_refusal_name(SendRefusal::SubmitterNotPermitted)});
             return false;
         case AuthorityVerdict::Unknown:
-            finish_unsent(SendRefusal::AuthorityUnavailable, std::string{send_refusal_name(SendRefusal::AuthorityUnavailable)});
+            finish_unsent(SendRefusal::AuthorityUnavailable,
+                          std::string{send_refusal_name(SendRefusal::AuthorityUnavailable)});
             return false;
         }
         const auto connection = deps_.backend.connection(rec_.connection_id);
         if (!connection) {
             // A store error is a hold, never a refusal (ADR-0036): only NotFound is "removed".
             const SendRefusal r = connection.error() == ConnectionError::NotFound
-                                  ? SendRefusal::ConnectionRemoved
-                                  : SendRefusal::StoreUnavailable;
+                                      ? SendRefusal::ConnectionRemoved
+                                      : SendRefusal::StoreUnavailable;
             finish_unsent(r, std::string{send_refusal_name(r)});
             return false;
         }
@@ -418,8 +417,8 @@ private:
                              rec_.id);
             return;
         }
-        const std::string detail = base_detail() + " state=" + std::string{state_name(spec.to)} +
-                                   " reason=" + spec.reason;
+        const std::string detail =
+            base_detail() + " state=" + std::string{state_name(spec.to)} + " reason=" + spec.reason;
         if (audit(kOutcomeAction, spec.to == RequestState::Delivered ? "success" : "recorded",
                   detail)) {
             (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
@@ -460,8 +459,9 @@ SenderBackend::RequestResult<std::optional<RequestRecord>>
 StoreSenderBackend::claim_next(const LeaderFence& fence, std::chrono::seconds ttl) {
     return requests_.claim_next(fence, ttl);
 }
-SenderBackend::RequestResult<bool> StoreSenderBackend::record_send_intent(
-    std::string_view id, std::string_view token, const LeaderFence& fence) {
+SenderBackend::RequestResult<bool>
+StoreSenderBackend::record_send_intent(std::string_view id, std::string_view token,
+                                       const LeaderFence& fence) {
     return requests_.record_send_intent(id, token, fence);
 }
 SenderBackend::RequestResult<bool> StoreSenderBackend::settle(std::string_view id,
@@ -470,14 +470,15 @@ SenderBackend::RequestResult<bool> StoreSenderBackend::settle(std::string_view i
                                                               const LeaderFence& fence) {
     return requests_.settle(id, token, spec, fence);
 }
-SenderBackend::RequestResult<bool> StoreSenderBackend::release_unsent(
-    std::string_view id, std::string_view token, const ReleaseSpec& spec,
-    const LeaderFence& fence) {
+SenderBackend::RequestResult<bool> StoreSenderBackend::release_unsent(std::string_view id,
+                                                                      std::string_view token,
+                                                                      const ReleaseSpec& spec,
+                                                                      const LeaderFence& fence) {
     return requests_.release_unsent(id, token, spec, fence);
 }
-SenderBackend::RequestResult<bool>
-StoreSenderBackend::record_late_result(std::string_view id, std::string_view token,
-                                       std::string_view result) {
+SenderBackend::RequestResult<bool> StoreSenderBackend::record_late_result(std::string_view id,
+                                                                          std::string_view token,
+                                                                          std::string_view result) {
     return requests_.record_late_result(id, token, result);
 }
 SenderBackend::RequestResult<bool> StoreSenderBackend::mark_audit_written(std::string_view id,
@@ -586,7 +587,8 @@ void OutboundSender::seed_metrics() {
     m->describe(kAuditOwedMetric, "Outbound requests whose outcome audit row is still owed",
                 "gauge");
     for (std::size_t i = 0; i < kSendRefusalCount; ++i)
-        m->counter(kRefusedMetric, {{"reason", std::string{send_refusal_name(static_cast<SendRefusal>(i))}}});
+        m->counter(kRefusedMetric,
+                   {{"reason", std::string{send_refusal_name(static_cast<SendRefusal>(i))}}});
     m->counter(kStaleMetric);
     for (const char* kind : {"unsent", "ambiguous"})
         m->counter(kReclaimedMetric, {{"kind", kind}});

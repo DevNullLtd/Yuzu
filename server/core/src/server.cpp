@@ -9540,8 +9540,8 @@ public:
                             [this](std::int64_t id) {
                                 if (!audit_store_ || !audit_store_->is_open())
                                     return;
-                                if (!outbound_credential_audit_throttle_.admit(
-                                        "mismatch:" + std::to_string(id)))
+                                if (!outbound_credential_audit_throttle_.admit("mismatch:" +
+                                                                               std::to_string(id)))
                                     return;
                                 (void)audit_store_->log(
                                     {.timestamp = std::time(nullptr),
@@ -9622,17 +9622,19 @@ public:
                     std::shared_ptr<net::ResolverPool>{}, &metrics_);
                 outbound_sender_backend_ = std::make_unique<outbound::StoreSenderBackend>(
                     *outbound_request_store_, *outbound_connection_store_);
-                outbound_submitter_authority_ = std::make_unique<outbound::FunctionSubmitterAuthority>(
-                    // The first release is administrator-only: the principal must still hold the
-                    // Administrator role. A grant that cannot be read is Unknown (a hold), and the
-                    // securable of the submit surface (PR 1.8) replaces this.
-                    [this](std::string_view submitter) {
-                        const auto held = auth_mgr_.holds_administrator_grant(std::string{submitter});
-                        if (!held)
-                            return outbound::AuthorityVerdict::Unknown;
-                        return *held ? outbound::AuthorityVerdict::Permitted
-                                     : outbound::AuthorityVerdict::Denied;
-                    });
+                outbound_submitter_authority_ =
+                    std::make_unique<outbound::FunctionSubmitterAuthority>(
+                        // The first release is administrator-only: the principal must still hold
+                        // the Administrator role. A grant that cannot be read is Unknown (a hold),
+                        // and the securable of the submit surface (PR 1.8) replaces this.
+                        [this](std::string_view submitter) {
+                            const auto held =
+                                auth_mgr_.holds_administrator_grant(std::string{submitter});
+                            if (!held)
+                                return outbound::AuthorityVerdict::Unknown;
+                            return *held ? outbound::AuthorityVerdict::Permitted
+                                         : outbound::AuthorityVerdict::Denied;
+                        });
                 outbound::SenderDeps sender_deps{
                     *outbound_sender_backend_,
                     *outbound_catalogue_,
@@ -9660,14 +9662,15 @@ public:
                         return outbound::LeaderFence{kServerBackgroundLeaderLock, *epoch};
                     },
                     [this] {
-                        return leader_gate_permits<background_job_class("outbound_request.deliver")>(
-                            leader_elector_.get());
+                        return leader_gate_permits<background_job_class(
+                            "outbound_request.deliver")>(leader_elector_.get());
                     },
                     [this] { return stop_requested_.load(std::memory_order_acquire); },
                     {},
                     {},
                     &metrics_};
-                outbound_sender_ = std::make_unique<outbound::OutboundSender>(std::move(sender_deps));
+                outbound_sender_ =
+                    std::make_unique<outbound::OutboundSender>(std::move(sender_deps));
                 outbound_sender_->seed_metrics();
             }
         }
@@ -22061,14 +22064,16 @@ private:
                 while (!stop_requested_.load(std::memory_order_acquire)) {
                     std::size_t attempted = 0;
                     try {
-                        YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver"); // WS-10 FencedLeaderOnly
+                        YUZU_ASSERT_BACKGROUND_JOB(
+                            "outbound_request.deliver"); // WS-10 FencedLeaderOnly
                         if (leader_gate_permits<background_job_class("outbound_request.deliver")>(
                                 leader_elector_.get()))
                             attempted = outbound_sender_->tick();
                     } catch (const std::exception& e) {
                         spdlog::error("outbound_sender: tick threw ({}) - continuing", e.what());
                     } catch (...) {
-                        spdlog::error("outbound_sender: tick threw an unknown exception - continuing");
+                        spdlog::error(
+                            "outbound_sender: tick threw an unknown exception - continuing");
                     }
                     if (attempted > 0)
                         continue;

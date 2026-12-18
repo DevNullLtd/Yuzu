@@ -758,8 +758,7 @@ std::string fence_sql(const LeaderFence& fence) {
 
 /// Run `fn` in one write transaction with the three bounds set. Unavailable when no transaction
 /// began, the fault `fn` set when it returned false, DbError otherwise.
-template <class Fn>
-std::expected<void, Error> in_write_txn(pg::PgPool& pool, Fn&& fn) {
+template <class Fn> std::expected<void, Error> in_write_txn(pg::PgPool& pool, Fn&& fn) {
     bool ran = false;
     Error fault = Error::DbError;
     const bool committed = pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
@@ -812,10 +811,11 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
             "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
             "SELECT id FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
             "AND next_attempt_at <= now() AND expires_at > now() ORDER BY next_attempt_at, "
-            "created_at LIMIT 1 FOR UPDATE SKIP LOCKED) AND state IN ('pending','retry_wait') AND " +
+            "created_at LIMIT 1 FOR UPDATE SKIP LOCKED) AND state IN ('pending','retry_wait') "
+            "AND " +
             fence_sql(fence) + " RETURNING " + record_columns(true);
-        const pg::PgResult res =
-            pg::exec_params(conn, sql.c_str(), std::vector<std::string>{std::to_string(ttl.count())});
+        const pg::PgResult res = pg::exec_params(
+            conn, sql.c_str(), std::vector<std::string>{std::to_string(ttl.count())});
         const auto rows = returning_rows(res, "claim failed", fault);
         if (!rows)
             return false;
@@ -839,8 +839,9 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
     return claimed;
 }
 
-OutboundRequestStore::Result<bool> OutboundRequestStore::record_send_intent(
-    std::string_view id, std::string_view token, const LeaderFence& fence) {
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_send_intent(std::string_view id, std::string_view token,
+                                         const LeaderFence& fence) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (!ids_ok(id, token))
@@ -892,14 +893,14 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
             "audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
             "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND " +
             fence_sql(fence) + " RETURNING id";
-        const pg::PgResult res = pg::exec_params(
-            conn, sql.c_str(),
-            std::vector<std::optional<std::string>>{
-                std::string{id}, std::string{token}, std::string{state_name(spec.to)}, spec.result,
-                spec.reason,
-                spec.to == RequestState::RetryWait ? std::optional<std::string>{std::to_string(
-                                                         spec.delay.count())}
-                                                   : std::nullopt});
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::optional<std::string>>{
+                                std::string{id}, std::string{token},
+                                std::string{state_name(spec.to)}, spec.result, spec.reason,
+                                spec.to == RequestState::RetryWait
+                                    ? std::optional<std::string>{std::to_string(spec.delay.count())}
+                                    : std::nullopt});
         const auto rows = returning_rows(res, "settle failed", fault);
         if (!rows)
             return false;
@@ -934,8 +935,10 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
     return settled;
 }
 
-OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(
-    std::string_view id, std::string_view token, const ReleaseSpec& spec, const LeaderFence& fence) {
+OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::string_view id,
+                                                                        std::string_view token,
+                                                                        const ReleaseSpec& spec,
+                                                                        const LeaderFence& fence) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (!ids_ok(id, token))
@@ -956,12 +959,12 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(
             "WHERE r.id = $1::uuid AND r.attempt_token = $2::uuid AND r.state = 'sending' AND "
             "NOT " +
             std::string{kHadIntent} + " AND " + fence_sql(fence) + " RETURNING r.id";
-        const pg::PgResult res = pg::exec_params(
-            conn, sql.c_str(),
-            std::vector<std::string>{std::string{id}, std::string{token},
-                                     std::string{state_name(spec.to)}, spec.reason,
-                                     std::to_string(spec.delay.count()),
-                                     spec.audit_owed ? "t" : "f"});
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::string>{std::string{id}, std::string{token},
+                                                     std::string{state_name(spec.to)}, spec.reason,
+                                                     std::to_string(spec.delay.count()),
+                                                     spec.audit_owed ? "t" : "f"});
         const auto rows = returning_rows(res, "release failed", fault);
         if (!rows)
             return false;
@@ -1047,14 +1050,14 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
             kHadIntent +
             " THEN 'claim_lost_after_intent' ELSE 'claim_lost_before_intent' END, "
             "next_attempt_at = CASE WHEN " +
+            kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
             kHadIntent +
-            " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " + kHadIntent +
             ", attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
             "WHERE r.id = ANY($1::uuid[]) AND r.state = 'sending' AND r.claim_expires_at <= now() "
             "AND " +
             fence_sql(fence) + " RETURNING r.state";
-        const pg::PgResult res = pg::exec_params(conn, move.c_str(),
-                                                 std::vector<std::string>{pg::to_text_array(ids)});
+        const pg::PgResult res =
+            pg::exec_params(conn, move.c_str(), std::vector<std::string>{pg::to_text_array(ids)});
         const auto rows = returning_rows(res, "reclaim failed", fault);
         if (!rows)
             return false;
@@ -1082,8 +1085,8 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
     return counts;
 }
 
-OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_written(std::string_view id,
-                                                                            std::int32_t attempt_no) {
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attempt_no) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (!is_uuid_text(id))
@@ -1121,9 +1124,8 @@ OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owe
     const pg::PgResult res = pg::exec_params(
         lease.get(), "SELECT count(*) FROM outbound_request_store.request WHERE audit_owed",
         std::vector<std::string>{});
-    const auto n = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
-                       ? int_at(res, 0, 0)
-                       : std::nullopt;
+    const auto n = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 ? int_at(res, 0, 0)
+                                                                                : std::nullopt;
     if (!n) {
         spdlog::error("outbound_request_store: {}", failure(res, "audit count failed"));
         count_degrade(metrics_, kReasonQueryError);

@@ -44,7 +44,9 @@ namespace {
 constexpr const char* kLock = "server_background_leader";
 constexpr std::int64_t kEpoch = 100;
 
-LeaderFence fence(std::int64_t epoch = kEpoch) { return LeaderFence{kLock, epoch}; }
+LeaderFence fence(std::int64_t epoch = kEpoch) {
+    return LeaderFence{kLock, epoch};
+}
 
 void run_sql(const std::string& dsn, const std::string& sql) {
     PgConn conn{PQconnectdb(dsn.c_str())};
@@ -118,8 +120,10 @@ struct Fixture {
                      id + "'");
     }
     [[nodiscard]] std::string attempt(const std::string& id, const std::string& col) const {
-        return value("SELECT (" + col + ")::text FROM outbound_request_store.attempt WHERE "
-                     "request_id = '" + id + "'");
+        return value("SELECT (" + col +
+                     ")::text FROM outbound_request_store.attempt WHERE "
+                     "request_id = '" +
+                     id + "'");
     }
 
     std::string enqueue(const std::string& key) {
@@ -234,9 +238,11 @@ TEST_CASE("request store[pg]: expired, future-due and already claimed requests a
     const auto future = f.enqueue("future");
     const auto good = f.enqueue("good");
     f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second', "
-          "created_at = now() - interval '1 hour' WHERE id = '" + expired + "'");
+          "created_at = now() - interval '1 hour' WHERE id = '" +
+          expired + "'");
     f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() + interval '1 hour' "
-          "WHERE id = '" + future + "'");
+          "WHERE id = '" +
+          future + "'");
     CHECK(f.claim().id == good);
     const auto none = f.store->claim_next(fence());
     REQUIRE(none.has_value());
@@ -269,8 +275,10 @@ TEST_CASE("request store[pg]: the send intent is the authoritative token, expiry
     // an expired claim refuses its intent
     f.enqueue("k2");
     const auto late = f.claim();
-    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
-          "WHERE id = '" + late.id + "'");
+    f.sql(
+        "UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
+        "WHERE id = '" +
+        late.id + "'");
     CHECK(f.store->record_send_intent(late.id, *late.attempt_token, fence()).value() == false);
     CHECK(f.attempts() == "1");
 }
@@ -283,8 +291,10 @@ TEST_CASE("request store[pg]: settle refuses a stale token and a request that is
     const std::string token = *rec.attempt_token;
     REQUIRE(f.store->record_send_intent(rec.id, token, fence()).value());
 
-    CHECK(f.store->settle(rec.id, "00000000-0000-0000-0000-000000000000",
-                          settle_to(S::Delivered, "delivered"), fence()).value() == false);
+    CHECK(f.store
+              ->settle(rec.id, "00000000-0000-0000-0000-000000000000",
+                       settle_to(S::Delivered, "delivered"), fence())
+              .value() == false);
     CHECK(f.store->settle(rec.id, token, settle_to(S::Delivered, "delivered"), fence(kEpoch + 1))
               .value() == false);
     CHECK(f.column(rec.id, "state") == "sending");
@@ -309,14 +319,16 @@ TEST_CASE("request store[pg]: settle sets audit_owed in the same statement; mark
     const auto rec = f.claim();
     REQUIRE(f.store->record_send_intent(rec.id, *rec.attempt_token, fence()).value());
     CHECK(f.column(rec.id, "audit_owed") == "false");
-    REQUIRE(f.store->settle(rec.id, *rec.attempt_token,
-                            settle_to(S::RetryWait, "no_effect", std::chrono::seconds{60}), fence())
+    REQUIRE(f.store
+                ->settle(rec.id, *rec.attempt_token,
+                         settle_to(S::RetryWait, "no_effect", std::chrono::seconds{60}), fence())
                 .value());
     CHECK(f.column(rec.id, "audit_owed") == "true");
     CHECK(f.column(rec.id, "state") == "retry_wait");
     // the delay is the database's now() plus the duration
     CHECK(f.value("SELECT (abs(extract(epoch FROM (next_attempt_at - now())) - 60) < 5)::int FROM "
-                  "outbound_request_store.request WHERE id = '" + rec.id + "'") == "1");
+                  "outbound_request_store.request WHERE id = '" +
+                  rec.id + "'") == "1");
 
     CHECK(f.store->mark_audit_written(rec.id, 2).value() == false); // another attempt's number
     CHECK(f.column(rec.id, "audit_owed") == "true");
@@ -333,8 +345,10 @@ TEST_CASE("request store[pg]: a late result is insert-only evidence and changes 
     const std::string token = *rec.attempt_token;
     REQUIRE(f.store->record_send_intent(rec.id, token, fence()).value());
     // another leader took over: the request is now needs_resolution by reclaim
-    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
-          "WHERE id = '" + rec.id + "'");
+    f.sql(
+        "UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
+        "WHERE id = '" +
+        rec.id + "'");
     REQUIRE(f.store->reclaim_expired(10, fence()).has_value());
     REQUIRE(f.column(rec.id, "state") == "needs_resolution");
     const auto updated = f.column(rec.id, "updated_at");
@@ -347,8 +361,9 @@ TEST_CASE("request store[pg]: a late result is insert-only evidence and changes 
     // never overwritten, never for an unknown token
     CHECK(f.store->record_late_result(rec.id, token, "rejected").value() == false);
     CHECK(f.attempt(rec.id, "result") == "delivered");
-    CHECK(f.store->record_late_result(rec.id, "00000000-0000-0000-0000-000000000000", "x")
-              .value() == false);
+    CHECK(
+        f.store->record_late_result(rec.id, "00000000-0000-0000-0000-000000000000", "x").value() ==
+        false);
 }
 
 TEST_CASE("request store[pg]: reclaim ends a lost claim by whether an attempt row exists, "
@@ -364,7 +379,8 @@ TEST_CASE("request store[pg]: reclaim ends a lost claim by whether an attempt ro
     REQUIRE(f.store->record_send_intent(after.id, *after.attempt_token, fence()).value());
     for (const auto& id : {before.id, after.id})
         f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval "
-              "'1 second' WHERE id = '" + id + "'");
+              "'1 second' WHERE id = '" +
+              id + "'");
 
     const auto lost = f.store->reclaim_expired(10, fence(kEpoch + 1));
     REQUIRE(lost.has_value());
@@ -385,7 +401,7 @@ TEST_CASE("request store[pg]: reclaim ends a lost claim by whether an attempt ro
 
     CHECK(f.column(after.id, "state") == "needs_resolution");
     CHECK(f.column(after.id, "outcome_reason") == "claim_lost_after_intent");
-    CHECK(f.column(after.id, "audit_owed") == "true"); // owner ruling 2026-12-18: set here
+    CHECK(f.column(after.id, "audit_owed") == "true");      // owner ruling 2026-12-18: set here
     CHECK(f.attempt(after.id, "result IS NULL") == "true"); // a late result can still arrive
 
     CHECK(f.column(live.id, "state") == "sending");
@@ -406,10 +422,11 @@ TEST_CASE("request store[pg]: release_unsent returns an unsent claim, or ends it
     to_hold.to = S::RetryWait;
     to_hold.reason = "connection_paused";
     to_hold.delay = std::chrono::seconds{60};
-    CHECK(f.store->release_unsent(hold.id, "00000000-0000-0000-0000-000000000000", to_hold,
-                                  fence()).value() == false);
-    CHECK(f.store->release_unsent(hold.id, *hold.attempt_token, to_hold, fence(kEpoch + 1))
+    CHECK(f.store->release_unsent(hold.id, "00000000-0000-0000-0000-000000000000", to_hold, fence())
               .value() == false);
+    CHECK(
+        f.store->release_unsent(hold.id, *hold.attempt_token, to_hold, fence(kEpoch + 1)).value() ==
+        false);
     CHECK(f.store->release_unsent(hold.id, *hold.attempt_token, to_hold, fence()).value());
     CHECK(f.column(hold.id, "state") == "retry_wait");
     CHECK(f.column(hold.id, "audit_owed") == "false");
@@ -433,8 +450,8 @@ TEST_CASE("request store[pg]: release_unsent returns an unsent claim, or ends it
     const auto other = f.claim();
     CHECK(error_of(f.store->release_unsent(other.id, *other.attempt_token, bad, fence())) ==
           Err::DbError);
-    CHECK(error_of(f.store->settle(other.id, *other.attempt_token,
-                                   settle_to(S::Pending, "x"), fence())) == Err::DbError);
+    CHECK(error_of(f.store->settle(other.id, *other.attempt_token, settle_to(S::Pending, "x"),
+                                   fence())) == Err::DbError);
     CHECK(f.column(other.id, "state") == "sending");
 }
 
@@ -443,12 +460,15 @@ TEST_CASE("request store[pg]: the table refuses an impossible sending row",
     Fixture f;
     const auto id = f.enqueue("k1");
     CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET state = 'sending' "
-                               "WHERE id = '" + id + "'"));
+                               "WHERE id = '" +
+                                   id + "'"));
     CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET state = 'dead' "
-                               "WHERE id = '" + id + "'"));
+                               "WHERE id = '" +
+                                   id + "'"));
     CHECK(sql_refused(f.dsn(),
                       "INSERT INTO outbound_request_store.attempt (request_id, attempt_token, "
-                      "attempt_no, result) VALUES ('" + id + "', gen_random_uuid(), 1, 'x')"));
+                      "attempt_no, result) VALUES ('" +
+                          id + "', gen_random_uuid(), 1, 'x')"));
 }
 
 TEST_CASE("request store[pg]: a write that waits on a held row lock answers Busy",
@@ -460,15 +480,16 @@ TEST_CASE("request store[pg]: a write that waits on a held row lock answers Busy
     PgConn holder{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
     PgResult begin{PQexec(holder.get(), "BEGIN")};
-    PgResult lock{PQexec(holder.get(),
-                         ("SELECT 1 FROM outbound_request_store.request WHERE id = '" + rec.id +
-                          "' FOR UPDATE").c_str())};
+    PgResult lock{PQexec(
+        holder.get(),
+        ("SELECT 1 FROM outbound_request_store.request WHERE id = '" + rec.id + "' FOR UPDATE")
+            .c_str())};
     REQUIRE(lock.ok());
     CHECK(error_of(f.store->settle(rec.id, *rec.attempt_token, settle_to(S::Delivered, "delivered"),
                                    fence())) == Err::Busy);
     PgResult rollback{PQexec(holder.get(), "ROLLBACK")};
-    CHECK(f.store->settle(rec.id, *rec.attempt_token, settle_to(S::Delivered, "delivered"),
-                          fence()).value());
+    CHECK(f.store->settle(rec.id, *rec.attempt_token, settle_to(S::Delivered, "delivered"), fence())
+              .value());
 }
 
 TEST_CASE("request store: a store that did not open refuses the sender's writes",
@@ -479,7 +500,8 @@ TEST_CASE("request store: a store that did not open refuses the sender's writes"
     const std::string id = "11111111-2222-3333-4444-555555555555";
     CHECK(error_of(store.claim_next(fence())) == Err::Unavailable);
     CHECK(error_of(store.record_send_intent(id, id, fence())) == Err::Unavailable);
-    CHECK(error_of(store.settle(id, id, settle_to(S::Delivered, "d"), fence())) == Err::Unavailable);
+    CHECK(error_of(store.settle(id, id, settle_to(S::Delivered, "d"), fence())) ==
+          Err::Unavailable);
     CHECK(error_of(store.release_unsent(id, id, ReleaseSpec{}, fence())) == Err::Unavailable);
     CHECK(error_of(store.record_late_result(id, id, "x")) == Err::Unavailable);
     CHECK(error_of(store.reclaim_expired(1, fence())) == Err::Unavailable);
@@ -538,11 +560,14 @@ public:
     RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t n) override {
         return store.mark_audit_written(id, n);
     }
-    RequestResult<std::int64_t> count_audit_owed() const override { return store.count_audit_owed(); }
+    RequestResult<std::int64_t> count_audit_owed() const override {
+        return store.count_audit_owed();
+    }
     std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
         return conn;
     }
-    std::expected<OpenedCredential, ConnectionError> open_credential(const Connection&) const override {
+    std::expected<OpenedCredential, ConnectionError>
+    open_credential(const Connection&) const override {
         return std::unexpected(ConnectionError::CredentialMissing);
     }
     std::function<void()> before_settle;
@@ -598,7 +623,10 @@ struct E2e {
     }
     E2e()
         : catalogue(make_catalogue()), backend(*f.store),
-          sender(SenderDeps{backend, catalogue, transport, authority,
+          sender(SenderDeps{backend,
+                            catalogue,
+                            transport,
+                            authority,
                             [this](const SubmitAuditRow& row) {
                                 audits.push_back(row.action);
                                 return true;
@@ -606,7 +634,11 @@ struct E2e {
                             [this]() -> std::optional<LeaderFence> {
                                 return LeaderFence{kLock, epoch};
                             },
-                            [] { return true; }, [] { return false; }, {}, {}, nullptr}) {
+                            [] { return true; },
+                            [] { return false; },
+                            {},
+                            {},
+                            nullptr}) {
         transport.result.core.outcome = SendOutcome::Definite;
         transport.result.core.reason = OutcomeReason::Complete;
         transport.result.core.status = 201;
@@ -626,8 +658,8 @@ struct E2e {
         r.namespace_key = *namespace_key("alice", 7, "create_record");
         r.caller_key = key;
         r.variables = *canonical_variable_bytes(*def, {{"title", "t-" + key}});
-        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4,
-                                           r.variables);
+        r.payload_digest =
+            *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4, r.variables);
         r.body_bytes = 10;
         const auto out = f.store->enqueue(r);
         REQUIRE(out.has_value());
@@ -647,8 +679,8 @@ TEST_CASE("sender over the store[pg]: a clean send ends delivered, audited once,
     CHECK(e.f.column(id, "outcome_reason") == "delivered");
     CHECK(e.f.column(id, "audit_owed") == "false");
     CHECK(e.f.attempt(id, "result") == "delivered");
-    CHECK(e.audits == std::vector<std::string>{"outbound.request.send_intent",
-                                               "outbound.request.outcome"});
+    CHECK(e.audits ==
+          std::vector<std::string>{"outbound.request.send_intent", "outbound.request.outcome"});
     CHECK(e.sender.tick() == 0);
     CHECK(e.transport.sends == 1); // a delivered request is never sent again
 }
@@ -697,7 +729,8 @@ TEST_CASE("sender over the store[pg]: a kill after the claim returns the request
     const auto id = e.enqueue("k1");
     const auto rec = e.f.claim(); // the sender process died here
     e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
-            "second' WHERE id = '" + id + "'");
+            "second' WHERE id = '" +
+            id + "'");
     CHECK(e.sender.tick() == 1); // reclaimed, claimed again and sent once
     CHECK(e.transport.sends == 1);
     CHECK(e.f.column(id, "state") == "delivered");
@@ -713,7 +746,8 @@ TEST_CASE("sender over the store[pg]: a kill after the intent is ambiguous and i
     const auto rec = e.f.claim();
     REQUIRE(e.f.store->record_send_intent(id, *rec.attempt_token, fence()).value()); // died here
     e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
-            "second' WHERE id = '" + id + "'");
+            "second' WHERE id = '" +
+            id + "'");
     CHECK(e.sender.tick() == 0);
     CHECK(e.transport.sends == 0);
     CHECK(e.f.column(id, "state") == "needs_resolution");
@@ -741,7 +775,8 @@ TEST_CASE("sender over the store[pg]: a leader handover mid-send changes nothing
     // the new leader recovers the claim as ambiguous, and nothing is sent twice
     e.epoch = kEpoch + 1;
     e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
-            "second' WHERE id = '" + id + "'");
+            "second' WHERE id = '" +
+            id + "'");
     CHECK(e.sender.tick() == 0);
     CHECK(e.f.column(id, "state") == "needs_resolution");
     CHECK(e.transport.sends == 1);

@@ -15,8 +15,8 @@
 /// 1.6), claim_next, record_send_intent, settle, release_unsent, record_late_result,
 /// reclaim_expired and mark_audit_written. Each of those but record_late_result and
 /// mark_audit_written embeds the leader epoch fence (LeaderElector::epoch_fence_sql) in its write,
-/// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never an
-/// error. The `attempt` table holds one row per send intent and is written by the sender only.
+/// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never
+/// an error. The `attempt` table holds one row per send intent and is written by the sender only.
 ///
 /// Logs hold the first line of the database's error text and fault names; never a variable, a
 /// caller key or a body.
@@ -96,7 +96,8 @@ public:
     claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
     /// was inserted and the send may follow; false means the token is not current, the claim has
-    /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative check.
+    /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative
+    /// check.
     [[nodiscard]] Result<bool> record_send_intent(std::string_view id, std::string_view token,
                                                   const LeaderFence& fence);
     /// Ends the claim after a send: the new state, `audit_owed` set, the attempt's result stored,
@@ -118,7 +119,8 @@ public:
     /// request goes to `needs_resolution` (reason claim_lost_after_intent, `audit_owed` set, the
     /// attempt result left NULL); without one it goes to `retry_wait`, due now (reason
     /// claim_lost_before_intent). Never to `pending`.
-    [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit, const LeaderFence& fence);
+    [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit,
+                                                        const LeaderFence& fence);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
     /// was not set or is another attempt's. Not fenced: it only lowers a flag.
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);

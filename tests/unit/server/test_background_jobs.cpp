@@ -152,10 +152,10 @@ TEST_CASE("background-job table classifies every audited pass correctly",
         }
     }
     SECTION("side-effecting singletons are FencedLeaderOnly") {
-        for (std::string_view p : {"schedule_runner.tick", "policy_evaluator.dispatch_due",
-                                   "quarantine_reconciler.tick", "ca.publish_crl",
-                                   "command_outbox.deliver", "file_search_job.tick",
-                                   "outbound_request.deliver"}) {
+        for (std::string_view p :
+             {"schedule_runner.tick", "policy_evaluator.dispatch_due", "quarantine_reconciler.tick",
+              "ca.publish_crl", "command_outbox.deliver", "file_search_job.tick",
+              "outbound_request.deliver"}) {
             auto* j = find(p);
             INFO("missing/misclassified: " << p);
             REQUIRE(j != nullptr);

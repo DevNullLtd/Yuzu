@@ -7,10 +7,11 @@
 /// claim a crash left behind and never sends a request twice.
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; reauthorise on one
-/// snapshot of the connection; re-validate the row; open the credential; render; prepare and inject;
-/// the intent audit row; the intent insert; the pre-send recheck; the send; classify; wipe; settle;
-/// the outcome audit row. Nothing before the intent insert writes a byte to the network, and a
-/// refusal before it leaves no attempt row. An exception after the intent insert is ambiguous.
+/// snapshot of the connection; re-validate the row; open the credential; render; prepare and
+/// inject; the intent audit row; the intent insert; the pre-send recheck; the send; classify; wipe;
+/// settle; the outcome audit row. Nothing before the intent insert writes a byte to the network,
+/// and a refusal before it leaves no attempt row. An exception after the intent insert is
+/// ambiguous.
 ///
 /// THIS PR'S RESULT TABLE IS CONSERVATIVE (outbound_sender.cpp, `map_result`): one table for every
 /// guarantee class, so nothing is sent twice by this PR alone. Retry-After is not honoured and no
@@ -211,9 +212,8 @@ public:
                                                                const LeaderFence&) override;
     [[nodiscard]] RequestResult<std::optional<RequestRecord>>
     claim_next(const LeaderFence&, std::chrono::seconds ttl) override;
-    [[nodiscard]] RequestResult<bool> record_send_intent(std::string_view id,
-                                                         std::string_view token,
-                                                         const LeaderFence&) override;
+    [[nodiscard]] RequestResult<bool>
+    record_send_intent(std::string_view id, std::string_view token, const LeaderFence&) override;
     [[nodiscard]] RequestResult<bool> settle(std::string_view id, std::string_view token,
                                              const SettleSpec&, const LeaderFence&) override;
     [[nodiscard]] RequestResult<bool> release_unsent(std::string_view id, std::string_view token,
@@ -242,7 +242,8 @@ class AuditThrottle {
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr std::size_t kMaxKeys = 4096;
-    explicit AuditThrottle(std::chrono::seconds window = std::chrono::minutes{5}) : window_(window) {}
+    explicit AuditThrottle(std::chrono::seconds window = std::chrono::minutes{5})
+        : window_(window) {}
     [[nodiscard]] bool admit(const std::string& key, Clock::time_point now = Clock::now());
 
 private:

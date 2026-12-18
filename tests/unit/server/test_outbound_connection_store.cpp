@@ -1171,8 +1171,7 @@ TEST_CASE("connection store[pg]: an opened credential holds the exact bytes",
     CHECK(str(second->secret()) == "tok+/=");
 
     // Scheme none has no credential: refused silently, and the codec is not asked.
-    CHECK(f.open_error(f.create(spec_for(AuthScheme::None, "none_one"))) ==
-          Err::CredentialMissing);
+    CHECK(f.open_error(f.create(spec_for(AuthScheme::None, "none_one"))) == Err::CredentialMissing);
 }
 
 TEST_CASE("connection store[pg]: a snapshot that no longer matches the row is Changed",
@@ -1367,4 +1366,3 @@ TEST_CASE("connection store[pg]: a connection with 256 allowed definitions opens
     REQUIRE(snapshot.spec.allowed.size() == 256);
     CHECK(f.store->open_credential(snapshot).has_value());
 }
-

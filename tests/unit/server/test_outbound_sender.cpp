@@ -123,8 +123,8 @@ public:
         settles.push_back(spec);
         return settle_result;
     }
-    RequestResult<bool> release_unsent(std::string_view, std::string_view,
-                                       const ReleaseSpec& spec, const LeaderFence&) override {
+    RequestResult<bool> release_unsent(std::string_view, std::string_view, const ReleaseSpec& spec,
+                                       const LeaderFence&) override {
         note("release");
         releases.push_back(spec);
         return release_result;
@@ -247,9 +247,16 @@ struct Rig {
                         [this] { return stop; },
                         [this] { return clock; },
                         [this](const PreparedRequest& request) {
+                            // secure_zero zeroes the bytes and then clears the string, so the
+                            // size is 0 and the zeroed bytes are read within the capacity (the
+                            // value held "Bearer " and the 18 secret bytes).
+                            constexpr std::size_t kHeld = 7 + 18;
                             for (const auto& [name, value] : request.headers) {
-                                if (name == "Authorization")
-                                    wiped_values.push_back(value);
+                                if (name != "Authorization")
+                                    continue;
+                                wiped_values.push_back(value.empty() && value.capacity() >= kHeld
+                                                           ? std::string(value.data(), kHeld)
+                                                           : std::string{"not wiped"});
                             }
                         },
                         &metrics};
@@ -278,14 +285,11 @@ struct Rig {
     }
 
     std::size_t tick() { return sender->tick(); }
-    bool logged(const std::string& what) const {
-        return std::ranges::find(log, what) != log.end();
-    }
+    bool logged(const std::string& what) const { return std::ranges::find(log, what) != log.end(); }
     std::size_t index(const std::string& what) const {
         return static_cast<std::size_t>(std::ranges::find(log, what) - log.begin());
     }
-    double counter(const char* name, const char* label_key = nullptr,
-                   const char* label = nullptr) {
+    double counter(const char* name, const char* label_key = nullptr, const char* label = nullptr) {
         if (label_key)
             return metrics.counter(name, {{label_key, label}}).value();
         return metrics.counter(name).value();
@@ -301,10 +305,17 @@ TEST_CASE("sender: a clean attempt runs in the fixed order and settles delivered
     Rig rig;
     CHECK(rig.tick() == 1);
     INFO("metrics at the end of the attempt:\n" << rig.metrics.serialize());
-    const std::vector<std::string> expected{"expire",  "reclaim", "claim",  "open_credential",
+    const std::vector<std::string> expected{"expire",
+                                            "reclaim",
+                                            "claim",
+                                            "open_credential",
                                             "audit:outbound.request.send_intent",
-                                            "intent",  "send",    "settle",
-                                            "audit:outbound.request.outcome", "mark", "claim"};
+                                            "intent",
+                                            "send",
+                                            "settle",
+                                            "audit:outbound.request.outcome",
+                                            "mark",
+                                            "claim"};
     CHECK(rig.log == expected);
     REQUIRE(rig.backend.settles.size() == 1);
     CHECK(rig.backend.settles[0].to == S::Delivered);
@@ -341,12 +352,10 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         SendRefusal refusal;
     };
     const std::vector<Row> rows{
-        {"submitter denied",
-         [](Rig& r) { r.authority.verdict = AuthorityVerdict::Denied; }, false,
+        {"submitter denied", [](Rig& r) { r.authority.verdict = AuthorityVerdict::Denied; }, false,
          "submitter_not_permitted", SendRefusal::SubmitterNotPermitted},
-        {"authority cannot tell",
-         [](Rig& r) { r.authority.verdict = AuthorityVerdict::Unknown; }, true,
-         "authority_unavailable", SendRefusal::AuthorityUnavailable},
+        {"authority cannot tell", [](Rig& r) { r.authority.verdict = AuthorityVerdict::Unknown; },
+         true, "authority_unavailable", SendRefusal::AuthorityUnavailable},
         {"connection removed",
          [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::NotFound); }, false,
          "connection_removed", SendRefusal::ConnectionRemoved},
@@ -354,13 +363,15 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
          [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::DbError); }, true,
          "store_unavailable", SendRefusal::StoreUnavailable},
         {"connection store unavailable",
-         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::StoreUnavailable); },
-         true, "store_unavailable", SendRefusal::StoreUnavailable},
+         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::StoreUnavailable); }, true,
+         "store_unavailable", SendRefusal::StoreUnavailable},
         {"paused", [](Rig& r) { r.backend.conn->paused = true; }, true, "connection_paused",
          SendRefusal::ConnectionPaused},
         {"definition not allowed",
-         [](Rig& r) { r.backend.conn->spec.allowed = {{"example_api", "ping"}}; }, false,
-         "definition_not_allowed", SendRefusal::DefinitionNotAllowed},
+         [](Rig& r) {
+             r.backend.conn->spec.allowed = {{"example_api", "ping"}};
+         },
+         false, "definition_not_allowed", SendRefusal::DefinitionNotAllowed},
         {"definition no longer shipped",
          [](Rig& r) {
              r.backend.queue[0].definition_id = "gone";
@@ -370,9 +381,8 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         {"pack digest changed",
          [](Rig& r) { r.backend.queue[0].pack_digest_hex = std::string(64, '0'); }, false,
          "pack_changed", SendRefusal::PackChanged},
-        {"row fails the write-time rules",
-         [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, false, "connection_invalid",
-         SendRefusal::ConnectionInvalid},
+        {"row fails the write-time rules", [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; },
+         false, "connection_invalid", SendRefusal::ConnectionInvalid},
     };
     for (const auto& row : rows) {
         INFO(row.name);
@@ -389,8 +399,8 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         CHECK(release.audit_owed == !row.hold);
         if (row.hold)
             CHECK(release.delay == kHeldCheckDelay);
-        CHECK(rig.counter(kRefused, "reason", std::string{send_refusal_name(row.refusal)}.c_str()) ==
-              1.0);
+        CHECK(rig.counter(kRefused, "reason",
+                          std::string{send_refusal_name(row.refusal)}.c_str()) == 1.0);
         // a denial is audited as denied and then cleared; a hold writes a (throttled) held row and
         // clears nothing
         REQUIRE(rig.rows.size() == 1);
@@ -400,8 +410,9 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
     }
 }
 
-TEST_CASE("sender: a paused connection's credential is never opened; one snapshot serves every check",
-          "[outbound_sender]") {
+TEST_CASE(
+    "sender: a paused connection's credential is never opened; one snapshot serves every check",
+    "[outbound_sender]") {
     Rig paused;
     paused.backend.conn->paused = true;
     paused.tick();
@@ -435,8 +446,8 @@ TEST_CASE("sender: the credential's own failures: tamper and missing end dead, t
         CHECK(rig.transport.sends == 0);
         REQUIRE(rig.backend.releases.size() == 1);
         CHECK(rig.backend.releases[0].to == (row.hold ? S::RetryWait : S::Dead));
-        CHECK(rig.counter(kRefused, "reason", std::string{send_refusal_name(row.refusal)}.c_str()) ==
-              1.0);
+        CHECK(rig.counter(kRefused, "reason",
+                          std::string{send_refusal_name(row.refusal)}.c_str()) == 1.0);
     }
     // scheme none opens nothing
     Rig none;
@@ -490,7 +501,9 @@ TEST_CASE("sender: the pre-send recheck refuses a send and leaves the claim to e
           "[outbound_sender]") {
     SECTION("leadership lost after the intent") {
         Rig rig;
-        rig.backend.on_intent = [&] { rig.leader = false; };
+        rig.backend.on_intent = [&] {
+            rig.leader = false;
+        };
         rig.tick();
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.settles.empty());
@@ -498,7 +511,9 @@ TEST_CASE("sender: the pre-send recheck refuses a send and leaves the claim to e
     }
     SECTION("a stop request after the intent") {
         Rig rig;
-        rig.backend.on_intent = [&] { rig.stop = true; };
+        rig.backend.on_intent = [&] {
+            rig.stop = true;
+        };
         rig.tick();
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.settles.empty());
@@ -506,14 +521,18 @@ TEST_CASE("sender: the pre-send recheck refuses a send and leaves the claim to e
     SECTION("the local deadline: not enough of the claim is left to finish a send") {
         Rig rig;
         // the latest start is 120 s - 5 s margin - 30 s deadline - 0.5 s drain = 84.5 s
-        rig.backend.on_intent = [&] { rig.clock += 85s; };
+        rig.backend.on_intent = [&] {
+            rig.clock += 85s;
+        };
         rig.tick();
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.settles.empty());
     }
     SECTION("just inside the window still sends") {
         Rig rig;
-        rig.backend.on_intent = [&] { rig.clock += 84s; };
+        rig.backend.on_intent = [&] {
+            rig.clock += 84s;
+        };
         rig.tick();
         CHECK(rig.transport.sends == 1);
     }
@@ -652,7 +671,7 @@ TEST_CASE("sender: the injected header is wiped on success, exception and stale 
         REQUIRE(rig.wiped_values.size() == 1);
         CHECK(all_zero(rig.wiped_values[0]));
     }
-    SECTION("a request refused before the send holds no credential") {
+    SECTION("a send refused after the credential was injected is wiped too") {
         Rig rig;
         rig.backend.intent = false;
         rig.tick();
@@ -664,7 +683,8 @@ TEST_CASE("sender: the injected header is wiped on success, exception and stale 
 TEST_CASE("sender[security]: no secret, user, title, wire key or vendor text reaches an audit row",
           "[outbound_sender][security]") {
     Rig rig;
-    rig.transport.result = definite(201, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
+    rig.transport.result =
+        definite(201, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
     rig.tick();
     Rig refused; // a denial path too
     refused.authority.verdict = AuthorityVerdict::Denied;
@@ -745,8 +765,9 @@ TEST_CASE("audit throttle: one row per key per window, a bounded key set", "[out
     CHECK(throttle.admit("a", t0 + 5min));
     for (std::size_t i = 0; i < AuditThrottle::kMaxKeys + 10; ++i)
         (void)throttle.admit("k" + std::to_string(i), t0 + 5min);
-    CHECK_FALSE(throttle.admit("brand-new", t0 + 5min)); // full of live keys: refused, not unbounded
-    CHECK(throttle.admit("brand-new", t0 + 11min));      // they aged out
+    CHECK_FALSE(
+        throttle.admit("brand-new", t0 + 5min));    // full of live keys: refused, not unbounded
+    CHECK(throttle.admit("brand-new", t0 + 11min)); // they aged out
 }
 
 TEST_CASE("sender: the function authority answers by its function, and Unknown without one",
@@ -775,11 +796,11 @@ TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a
     rig.backend.queue.push_back(rig.record());
     rig.transport.result =
         definite(503, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
-    rig.tick();                               // a non-2xx answer: an info line with the class
-    rig.backend.settle_result = false;        // a stale settle
+    rig.tick();                        // a non-2xx answer: an info line with the class
+    rig.backend.settle_result = false; // a stale settle
     rig.backend.queue.push_back(rig.record());
     rig.tick();
-    rig.transport.throws = true;              // the transport throws after the intent
+    rig.transport.throws = true; // the transport throws after the intent
     rig.backend.queue.push_back(rig.record());
     rig.tick();
     spdlog::set_default_logger(previous);
