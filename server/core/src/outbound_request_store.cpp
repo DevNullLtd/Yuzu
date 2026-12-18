@@ -266,7 +266,7 @@ struct ColumnSpec {
     const char* column;
     const char* type;
 };
-constexpr std::array<ColumnSpec, 31> kColumns{{
+constexpr std::array<ColumnSpec, 32> kColumns{{
     {"request", "id", "uuid"},
     {"request", "connection_id", "bigint"},
     {"request", "pack", "text"},
@@ -298,6 +298,7 @@ constexpr std::array<ColumnSpec, 31> kColumns{{
     {"attempt", "send_intent_at", "timestamp with time zone"},
     {"attempt", "result", "text"},
     {"attempt", "settled_at", "timestamp with time zone"},
+    {"attempt", "late_result", "boolean"},
 }};
 
 bool probe_columns(PGconn* conn) {

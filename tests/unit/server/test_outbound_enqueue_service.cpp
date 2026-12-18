@@ -220,27 +220,39 @@ TEST_CASE("submit: the checks run in a fixed order", "[outbound_enqueue]") {
 }
 
 TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbound_enqueue]") {
-    // A body that renders to more than the request body bound.
-    const std::string json = R"json({
-  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
-  "definitions": [
-   {"id": "big", "effect": "mutation", "method": "post", "repeat_safe": true,
-    "path_segments": ["api"],
-    "variables": [{"name": "a", "type": "string", "data_class": "operational", "max_len": 200000},
-                  {"name": "b", "type": "string", "data_class": "operational", "max_len": 200000}],
-    "body_template": {"a": {"$var": "a"}, "b": {"$var": "b"}}}]})json";
+    // 32 string variables of 4096 control bytes each: the values are within their bounds, but
+    // each byte is written as a six byte JSON escape, so the rendered body is over its bound.
+    std::string vars;
+    std::string body;
+    for (int i = 0; i < 32; ++i) {
+        const std::string name = "v" + std::to_string(i);
+        vars += std::string{i ? "," : ""} + R"({"name":")" + name +
+                R"(","type":"string","data_class":"operational","max_len":4096})";
+        body += std::string{i ? "," : ""} + "\"" + name + R"(":{"$var":")" + name + "\"}";
+    }
+    const std::string json =
+        R"({"pack_format":1,"registry_version":4,"name":"example_api","version":1,"definitions":[)"
+        R"({"id":"big","effect":"mutation","method":"post","repeat_safe":true,"path_segments":["api"],)"
+        R"("variables":[)" +
+        vars + R"(],"body_template":{)" + body + "}}]}";
     Rig rig;
     rig.catalogue = yuzu::test::request_catalogue(json);
     rig.backend.conn->spec.allowed = {{"example_api", "big"}};
     auto r = rig.request();
     r.definition_id = "big";
     r.caller_key.reset();
-    r.variables = {{"a", std::string(150000, 'x')}, {"b", std::string(150000, 'y')}};
+    r.variables.clear();
+    for (int i = 0; i < 32; ++i)
+        r.variables["v" + std::to_string(i)] = std::string(4096, '\x01');
     const auto out = rig.service.submit(r);
     REQUIRE_FALSE(out.has_value());
-    CHECK((out.error() == Err::BodyTooLarge || out.error() == Err::BadVariables));
+    CHECK(out.error() == Err::BodyTooLarge);
     CHECK(rig.backend.stored.empty());
     CHECK(rig.rows.empty());
+    // The same definition with small values is accepted.
+    for (auto& [name, value] : r.variables)
+        value = "x";
+    CHECK(rig.service.submit(r).has_value());
 }
 
 TEST_CASE("submit: an attempted-audit failure queues nothing", "[outbound_enqueue]") {
