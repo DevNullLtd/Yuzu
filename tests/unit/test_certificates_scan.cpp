@@ -3252,6 +3252,59 @@ TEST_CASE("scan parser: an OpenPGP signature hash outside the table is delivered
     CHECK(has_gap(padded_n, "partial", "unreadable_file"));
 }
 
+TEST_CASE("scan rows: a keyring of one certificate this build decodes and one it does not gives two cert rows and the bytes of the second",
+          "[certificates_scan][rows][openpgp]") {
+    // CONSTRUCTED: Alice's certificate again with the version octet of its primary key packet changed to 5
+    std::vector<unsigned char> undecoded(sfx::kAlice.binary.begin(), sfx::kAlice.binary.end());
+    undecoded[sc::next_packet({undecoded.data(), undecoded.size()}, 0)->header] = 5;
+    const std::string undecoded_text(undecoded.begin(), undecoded.end());
+    const std::string undecoded_id = sc::object_id({undecoded.data(), undecoded.size()});
+    FakeTree tree;
+    tree.files["/r/ring.gpg"] = text_of(sfx::kAlice.binary) + undecoded_text;
+    const Slice s = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(s.exit_code == 0);
+    std::size_t ok_rows = 0, unsupported_rows = 0, undecoded_bytes = 0;
+    for (const std::string& row : s.rows) {
+        ok_rows += row.contains("|openpgp|ok|") && row.starts_with("cert|") ? 1 : 0;
+        unsupported_rows += row.starts_with("cert|" + undecoded_id + "|openpgp|unsupported|") ? 1 : 0;
+        undecoded_bytes += row.starts_with("bytes|" + undecoded_id + "|") ? 1 : 0;
+    }
+    CHECK(ok_rows == 1);
+    CHECK(unsupported_rows == 1);
+    CHECK(undecoded_bytes >= 1);
+    CHECK_FALSE(any_row_has(s, "field|" + undecoded_id + "|")); // no decoded field of what is not decoded
+    // the source is complete: an undecoded certificate is delivered, not a gap
+    CHECK(s.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+    CHECK_FALSE(has_coverage(coverage_of(s), "partial", "format_unsupported"));
+}
+
+TEST_CASE("scan rows: a keyring with a secret packet gives no object and a format_unsupported gap", "[certificates_scan][rows][openpgp]") {
+    namespace bld = sfx::builder;
+    const bld::Bytes secret = bld::packet(5, bld::Bytes(20, 's')); // CONSTRUCTED filler of tag 5: no key material
+    const std::string ring = text_of(sfx::kAlice.binary) + std::string(secret.begin(), secret.end());
+    FakeTree tree;
+    tree.files["/r/ring.gpg"] = ring;
+    const Slice s = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(s.exit_code == 0);
+    CHECK_FALSE(any_row_has(s, "cert|"));
+    CHECK_FALSE(any_row_has(s, "bytes|"));
+    CHECK(has_coverage(coverage_of(s), "partial", "format_unsupported"));
+    CHECK(s.trailer.contains("|coverage=partial|"));
+}
+
+TEST_CASE("scan rows: a key body under a CERTIFICATE label gives no row, no bytes and a source gap", "[certificates_scan][rows]") {
+    // CONSTRUCTED: a PKCS#8-shaped DER (SEQUENCE { INTEGER 0, SEQUENCE { OID }, OCTET STRING }) over filler
+    const std::string key_der = std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
+    FakeTree tree;
+    tree.files["/r/key.pem"] = pem_of(key_der);
+    const Slice s = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+    REQUIRE(s.exit_code == 0);
+    CHECK_FALSE(any_row_has(s, "cert|"));
+    CHECK_FALSE(any_row_has(s, "bytes|"));
+    CHECK_FALSE(any_row_has(s, sc::object_id({reinterpret_cast<const unsigned char*>(key_der.data()), key_der.size()})));
+    CHECK(has_coverage(coverage_of(s), "partial", "unreadable_file"));
+}
+
 TEST_CASE("scan parser: the de-armor buffer is wiped after an OpenPGP parse", "[certificates_scan][wipe][openpgp]") {
     const yuzu::test::WipeProbe probe;
     const void* block = nullptr;

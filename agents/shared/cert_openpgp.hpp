@@ -891,7 +891,8 @@ template <class Pred>
 } // namespace detail
 
 /// Decodes one certificate's bytes. A refused one is a failed decode that is not a certificate (a driver delivers
-/// nothing of it); an unsupported one likewise with decode `unsupported`; a certificate whose fingerprint cannot be
+/// nothing of it). An unsupported one (a version or an algorithm this decoder does not read) IS a certificate with decode
+/// `unsupported` and no field: a driver delivers its row and its bytes. A certificate whose fingerprint cannot be
 /// computed is a failed decode that IS a certificate, noted `sha1_unavailable`, so the failure is visible.
 [[nodiscard]] inline ObjectRecord decode_openpgp(std::span<const unsigned char> bytes, const Sha1HexFn& sha1) {
     ObjectRecord rec;
@@ -902,6 +903,7 @@ template <class Pred>
         return rec;
     if (parsed.status == PgpParse::unsupported) {
         rec.decode = DecodeStatus::unsupported;
+        rec.walked_as_object = true; // recognised, not decoded: the row and the bytes are still delivered
         return rec;
     }
     rec.walked_as_object = true;

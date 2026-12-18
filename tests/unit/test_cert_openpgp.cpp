@@ -669,6 +669,7 @@ TEST_CASE("cert_openpgp: signature algorithms: a hash id outside the table and p
         CHECK(cert::parse_openpgp_certificate(sp(cert_bytes)).status == cert::PgpParse::unsupported);
         const auto rec = decode_cert(cert_bytes);
         CHECK(rec.decode == cert::DecodeStatus::unsupported);
+        CHECK(rec.walked_as_object); // a certificate this build does not decode: its row and bytes are delivered
         CHECK(rec.fields.empty());
         const auto split = cert::split_openpgp_keyring(sp(cert_bytes), 8);
         CHECK(split.certs.size() == 1); // delivered with its bytes and no decoded field
