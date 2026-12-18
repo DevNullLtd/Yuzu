@@ -16,9 +16,10 @@
 // is a Chunk with `ok` false and a closed (state, reason): one coverage row, and never a move of another
 // source's position.
 //
-// ONE SLICE. 1. The cursor is checked (its mac, then the query it names) before any read. 2. The plan is built
-// and its hash checked against the cursor's. 3. One device-load reading: a busy device answers `busy` with the
-// cursor it was given. 4. Sources in plan order from the cursor's source index. Entering a source reserves
+// ONE SLICE. 1. The cursor is checked (its mac, then the query it names) before any read. 1b. A call another call
+// holds the slot of, or a device whose load reads busy, answers `busy` with the cursor it was given and builds no plan
+// (SliceEnv::busy_reason). 2. The plan is built and its hash checked against the cursor's. 3. Sources in plan order
+// from the cursor's source index. Entering a source reserves
 // kCoverageRowBytes of the RowByteBudget for its coverage row; a slice that cannot reserve it ends before that
 // source (kTailReserve covers only the cursor row and the trailer). Each object is decoded and filtered, then
 // for_each_row writes its group and each row is charged as it is written; identity rows are written once per
@@ -47,6 +48,7 @@
 
 #include <binary_header_macho.hpp>
 #include <binary_header_pe.hpp>
+#include <cert_budget.hpp>
 #include <cert_filter.hpp>
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
@@ -59,6 +61,7 @@
 #include <sealed_token.hpp>
 #include <sha256.hpp>
 
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/keychain_read.hpp>
 
 #include "certificates_p11kit.hpp"
@@ -74,6 +77,7 @@
 #include <cstdlib>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -102,7 +106,7 @@ inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 38> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 39> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
@@ -115,6 +119,7 @@ inline constexpr std::array<std::string_view, 38> kCoverageReasons = {
     "over_object_bound",
     "prop_over_bound",
     "deadline_exceeded",
+    "resource_exhausted",
     "call_in_progress",
     "abandoned_call_pending",
     "open_failed",
@@ -147,6 +152,7 @@ inline constexpr std::array<std::string_view, 38> kCoverageReasons = {
     return r.empty() || std::ranges::find(kCoverageReasons, r) != kCoverageReasons.end();
 }
 
+/// Bytes one cursor position may take (not a count of certificates).
 inline constexpr std::size_t kMaxPositionBytes = 4096;
 inline constexpr std::size_t kMaxCursorBytes = 12 * 1024;
 inline constexpr std::size_t kChunkItems = 256;
@@ -167,6 +173,22 @@ struct SourceStatus {
     std::string state = "complete";
     std::string reason;
 };
+
+/// How a bounded agent-core call that did not answer is reported: `inaccessible` with the call's own cause token
+/// (`bounded_cause`), the one mapping every shell uses. Nothing for a call that Completed (its own answer is judged by
+/// the caller), so a failed call is never read as an empty one.
+[[nodiscard]] inline std::optional<SourceStatus> bounded_gap(yuzu::agent::BoundedStatus status) {
+    if (status == yuzu::agent::BoundedStatus::Completed)
+        return std::nullopt;
+    return SourceStatus{"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
+}
+
+/// The cause a status-only plan source carries when the read behind it did not answer (`Source::unanswered`): one of
+/// the three causes of a bounded call that did not complete, on an `inaccessible` status. Empty otherwise.
+[[nodiscard]] inline std::string unanswered_cause(const SourceStatus& s) {
+    const bool cause = s.reason == "deadline_exceeded" || s.reason == "call_in_progress" || s.reason == "abandoned_call_pending";
+    return s.state == "inaccessible" && cause ? s.reason : std::string{};
+}
 
 /// One object occurrence a source delivers: its exact bytes (empty when over the object bound), where it
 /// sits, and the position from which a re-read yields it first.
@@ -192,14 +214,29 @@ struct Chunk {
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
     /// The action's stop cut this read: nothing was delivered, and `end_position` is where the next slice starts.
     bool interrupted = false;
+    /// Set only by a file source: the cause (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) of a
+    /// content read the content reader did not answer, which ended the source. Empty: every read of it was answered.
+    std::string unanswered;
 };
 
-using ReadFn = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
+/// The read of one source. `content_reader` marks one that reads file content through the leg's content reader (what
+/// file_reader returns): once such a read went unanswered, the slice driver asks no other content reader for the rest
+/// of the call. A read built from a callable has no mark; copying and moving carry it, and wrapping one is the
+/// wrapper's to carry (paced_sources does).
+struct ReadFn : std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)> {
+    using Base = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
+    using Base::Base;
+    bool content_reader = false;
+};
 
 struct Source {
     std::string id;
     std::string kind;
     ReadFn read;
+    /// Set only on a status-only source for a plan read that did not answer (unanswered_cause): a resumed stage whose plan
+    /// that read changed is answered `busy` with it, not `bad_cursor`. Empty: the plan's reads answered.
+    std::string unanswered{};
+    [[nodiscard]] bool content_reader() const noexcept { return read.content_reader; }
 };
 
 // ---- the request ----
@@ -444,6 +481,7 @@ namespace ya = ::yuzu::agent;
 // must fail the build, not drift.
 static_assert(ya::kMaxTrustConstraintBytes == sc::kMaxPropBytes, "a trust constraint is a property: bounded alike");
 static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain reader and the row layer bound an object alike");
+static_assert(sc::BudgetLimits{}.object == sc::kMaxObjectBytes, "the read budget and the row layer bound an object alike");
 
 [[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
     switch (a) {
@@ -477,8 +515,8 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
     k.occ.store_or_path = path;
     k.occ.alias = it.label;
     k.occ.discriminator = std::to_string(it.dup_index);
-    if (it.label.size() > sc::kMaxPropBytes) // a property over its bound: its real length and no value
-        k.occ.props.push_back({"mac.label", sc::FieldType::text, {}, it.label.size(), true});
+    if (it.label_over_bound) // a property over its bound: its real length and no value
+        k.occ.props.push_back({"mac.label", sc::FieldType::text, {}, static_cast<std::size_t>(it.label_length), true});
     else if (!it.label.empty())
         k.occ.props.push_back({"mac.label", sc::FieldType::text, it.label, it.label.size(), false});
     add_time_prop(k.occ, "occ.added", it.created);
@@ -559,6 +597,9 @@ namespace rd = ::yuzu::shared::fs_read;
 namespace bh = ::yuzu::shared::binary_header;
 
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
+// One container is read inside one window: its nested reads are at most one per octet and its delivered objects are
+// at most the window, so the two budget limits are the window and a change to either moves with the other.
+static_assert(sc::kMaxDecodeSteps == kFileWindowBytes && sc::kMaxDecodedBytes == kFileWindowBytes);
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
 /// The time one file's sniff or whole read may take before the read itself stops.
 inline constexpr std::chrono::seconds kFileReadDeadline{30};
@@ -568,8 +609,6 @@ inline constexpr std::size_t kWalkDepth = 2;
 inline constexpr std::chrono::seconds kListDeadline{20};
 /// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
-/// The most certificates one container file (a PKCS#7, a keystore) delivers; past it the file is partial.
-inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 /// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
 /// by the next slice, and the third cut consumes the file with a gap.
 inline constexpr std::uint32_t kMaxReadTries = 3;
@@ -591,6 +630,10 @@ struct FileObject {
     /// The object is delivered only from a read that covered the file to its end: a decoder that proves a file holds
     /// no secret packet can prove it only over the bytes it was given, so a cut read delivers none of these.
     bool needs_whole_file{false};
+    /// Set instead of `der` for an object that decodes to more than the object bound and was never held (a PEM body
+    /// hashed in a window, cert_object.hpp): its id and length are all that is known, and the driver reports it as
+    /// `skipped` with `over_object_bound`.
+    std::optional<sc::PemOversize> over_bound;
 };
 
 struct ParsedFile {
@@ -614,36 +657,63 @@ inline void assign_der(FileObject& o, const Range& r) {
     return d;
 }
 
-/// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it.
-using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes)>;
+/// Reads `bytes`, a view of the buffer that holds the file: the parser keeps no copy of it. `budget` is the file's read
+/// budget, built by the slice driver for this one file on the action's stop, and spent by every decoder the parser calls.
+using FileParser = std::function<ParsedFile(const std::string& name, std::string_view bytes, sc::Budget& budget)>;
 
+/// What a source reads through. `fs.now` is the ONE clock of the leg: the listing deadline, every read deadline and every
+/// budget are set from it and checked against it, so a leg whose clock is not the system's still lists and reads inside its
+/// budget.
 struct FileLeg {
     fsw::FsOps fs;
     std::function<fsw::RootState(const std::string&)> root_state;
     std::function<rd::Chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes)> read_chunk;
-    std::function<std::chrono::steady_clock::time_point()> now;
     std::function<bool()> stop; ///< empty: never
 };
 
-/// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield.
+/// Runs `pace`, the slice governor's duty cycle and yield, and says whether the read that follows may be made: false when
+/// the hook threw (`halted` is then set: the slice ends as if the stop were up) or when the stop is up after it, since the
+/// pace can sleep past the action's deadline and a read made then runs beyond it (#9682).
+[[nodiscard]] inline bool pace_allows(const std::function<void()>& pace, const std::function<bool()>& stop, bool& halted) {
+    try {
+        pace();
+        return !(stop && stop());
+    } catch (...) { // fixed text: what() of a hook can carry a path
+        spdlog::warn("certificates: the pace hook ended with an exception");
+        halted = true;
+        return false;
+    }
+}
+
+/// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield. A
+/// content read the stop cuts after the pace is not made: it answers `busy` at once, and the file's reader treats a failed
+/// read made while the stop is up as cut, never as a verdict on the file (the walker asks the stop before each listing and
+/// each entry, and a listing is one bounded call). A hook that throws ends the slice through the leg's stop.
 [[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace) {
     if (!pace)
         return leg;
+    const auto halted = std::make_shared<bool>(false);
+    leg.stop = [inner = std::move(leg.stop), halted] { return *halted || (inner && inner()); };
+    const auto pace_then = [pace, halted, stop = leg.stop] { return !*halted && pace_allows(pace, stop, *halted); };
     if (leg.fs.list)
-        leg.fs.list = [inner = std::move(leg.fs.list), pace](const std::string& dir, std::size_t cap) {
-            pace();
+        leg.fs.list = [inner = std::move(leg.fs.list), pace_then](const std::string& dir, std::size_t cap) {
+            (void)pace_then();
             return inner(dir, cap);
         };
     if (leg.fs.list_page)
-        leg.fs.list_page = [inner = std::move(leg.fs.list_page), pace](const std::string& dir, const fsw::ListFloor& floor,
-                                                                      std::size_t cap, const std::function<bool()>& stop) {
-            pace();
+        leg.fs.list_page = [inner = std::move(leg.fs.list_page), pace_then](const std::string& dir, const fsw::ListFloor& floor,
+                                                                           std::size_t cap, const std::function<bool()>& stop) {
+            (void)pace_then();
             return inner(dir, floor, cap, stop);
         };
     if (leg.read_chunk)
-        leg.read_chunk = [inner = std::move(leg.read_chunk), pace](const std::string& path, std::uint64_t offset,
-                                                                  std::size_t max_bytes) {
-            pace();
+        leg.read_chunk = [inner = std::move(leg.read_chunk), pace_then](const std::string& path, std::uint64_t offset,
+                                                                       std::size_t max_bytes) {
+            if (!pace_then()) {
+                rd::Chunk cut;
+                cut.status = rd::ReadStatus::busy;
+                return cut;
+            }
             return inner(path, offset, max_bytes);
         };
     return leg;
@@ -706,8 +776,10 @@ enum class BinaryFormat : std::uint8_t {
 
 /// The certificates one signature blob of an image carries, in the form of a file parse. `blob` is the bytes of ONE range;
 /// the reader holds them in a SecretBytes, which wipes its block when the read is done, so the parser keeps nothing. Offsets of the objects it
-/// returns are relative to the blob: the reader adds the blob's place in the file.
-using SignatureParser = std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob)>;
+/// returns are relative to the blob: the reader adds the blob's place in the file. `budget` is the image's: one for every
+/// signature region of the image, so the limits hold across the regions together.
+using SignatureParser =
+    std::function<ParsedFile(const std::string& name, BinaryFormat format, std::string_view blob, sc::Budget& budget)>;
 
 /// What a root does in one directory below itself (FileRoot::dir_rule): the verdict of the one classifier, as the file source
 /// consumes it. `skip`: the directory is another source's, or is never entered, so no file in it is opened, sniffed or
@@ -768,6 +840,13 @@ struct FileRoot {
 };
 
 namespace detail {
+
+/// The bytes of a read as plain text, for the public file structure the plugin reads: the headers of a signed image
+/// (RangeReader::read) and the account list (read_small_file). The ONE plain copy out of the wiping type besides the SSH key
+/// blob (tests/test_certificates_no_key_material.py, COPY_OUT_SITES): nothing that is or may be a secret goes through it.
+[[nodiscard]] inline std::string public_text(const yuzu::shared::SecretBytes& bytes) {
+    return std::string(bytes.view());
+}
 
 struct FilePos {
     fsr::Position pos;
@@ -850,8 +929,10 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     return out;
 }
 
-/// What a failed or cut read of one file is, as a coverage status; nothing for a file that is gone.
-[[nodiscard]] inline std::optional<SourceStatus> read_gap(rd::ReadStatus s) {
+/// What a failed or cut read of one file is, as a coverage status; nothing for a file that is gone. A read the content
+/// reader did not answer (`unanswered`) is `inaccessible` with the cause the bounded call gave (`deadline_exceeded`,
+/// `call_in_progress` or `abandoned_call_pending`): the file was never judged, so it is not a `partial` one.
+[[nodiscard]] inline std::optional<SourceStatus> read_gap(rd::ReadStatus s, std::string_view cause = {}) {
     switch (s) {
     case rd::ReadStatus::ok:
     case rd::ReadStatus::not_found:
@@ -859,6 +940,10 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     case rd::ReadStatus::not_regular: return std::nullopt; // gone or not a file any more: nothing to say
     case rd::ReadStatus::mount_refused: return SourceStatus{"partial", "network_mount"};
     case rd::ReadStatus::permission_denied: return SourceStatus{"partial", "permission_denied"};
+    case rd::ReadStatus::unanswered:
+        if (!cause.empty() && known_reason(cause))
+            return SourceStatus{"inaccessible", std::string(cause)};
+        return SourceStatus{"partial", "unreadable_file"};
     default: return SourceStatus{"partial", "unreadable_file"};
     }
 }
@@ -922,7 +1007,7 @@ public:
         b.chunk_bytes = kFileChunkBytes;
         b.deadline = deadline_;
         rd::ReadResult r = rd::read_bounded(
-            [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.now, leg_.stop,
+            [&](std::uint64_t off, std::size_t n) { return leg_.read_chunk(path_, off, n); }, offset, b, leg_.fs.now, leg_.stop,
             stamp_);
         switch (r.stop) {
         case rd::ReadStop::complete: // the file ended inside the range: the locator reads a short answer as truncated
@@ -932,6 +1017,7 @@ public:
         case rd::ReadStop::failed:
             stop_ = r.status == rd::ReadStatus::changed ? RangeStop::changed : RangeStop::failed;
             status_ = r.status;
+            cause_ = r.cause;
             break;
         }
         return false;
@@ -943,11 +1029,13 @@ public:
         yuzu::shared::SecretBytes bytes;
         if (!read_into(offset, len, bytes))
             return std::nullopt;
-        return std::string(bytes.view());
+        return public_text(bytes);
     }
 
     [[nodiscard]] RangeStop stop() const noexcept { return stop_; }
     [[nodiscard]] rd::ReadStatus status() const noexcept { return status_; }
+    /// The cause the failed read gave (static storage); empty for every other end.
+    [[nodiscard]] std::string_view cause() const noexcept { return cause_; }
 
 private:
     /// The most calls one image's reads make, the default of binary_header::ReadBudget::max_reads.
@@ -960,6 +1048,7 @@ private:
     std::size_t calls_ = 0;
     RangeStop stop_ = RangeStop::none;
     rd::ReadStatus status_ = rd::ReadStatus::ok;
+    std::string_view cause_{};
 };
 
 /// What a ranged read that the action's stop did not cut and that ended short is, as a coverage status: the file's own
@@ -971,7 +1060,7 @@ private:
     case RangeStop::budget: return {"partial", "walk_budget"};
     case RangeStop::deadline: return {"partial", "deadline_exceeded"};
     case RangeStop::failed:
-        if (const auto gap = read_gap(r.status()))
+        if (const auto gap = read_gap(r.status(), r.cause()))
             return *gap;
         break;
     case RangeStop::stopped:
@@ -1040,7 +1129,7 @@ struct Located {
                 return detail::listing_threw();
             }
         };
-    return [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
+    ReadFn reader = [root = std::move(root), leg = std::move(leg)](const std::string& position, std::size_t, std::size_t) {
         Chunk chunk;
         const auto resume = detail::decode_file_pos(position);
         if (!resume) {
@@ -1081,6 +1170,8 @@ struct Located {
         std::optional<Found> found;
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
+        bool ended = false; // a read the content reader did not answer: the file's gap is the source's one row and no later file is read
+        std::string unanswered_cause; // that read's cause, when it is one of the closed reasons
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
         limits.paged_dirs = root.paged_dirs;
@@ -1088,7 +1179,7 @@ struct Located {
             rd::ReadBudget b;
             b.max_bytes = max_bytes;
             b.chunk_bytes = chunk_bytes;
-            b.deadline = leg.now() + kFileReadDeadline;
+            b.deadline = leg.fs.now() + kFileReadDeadline;
             return b;
         };
         // a file that yields a coverage gap and nothing else: the walk stops on it, the cursor passes it
@@ -1102,6 +1193,15 @@ struct Located {
         // The stop predicate cut a read of the file at this position: the next slice starts at the same position with the
         // count raised, and the third cut consumes the file as a gap. True: the walk stops at this file.
         const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
+        // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
+        // abandoned) ends the source: its gap row names the cause, and a call made after it would meet the same answer.
+        const auto note_unanswered = [&](rd::ReadStatus status, std::string_view cause) {
+            if (status != rd::ReadStatus::unanswered)
+                return;
+            ended = true;
+            if (const auto gap = detail::read_gap(status, cause); gap && gap->state == "inaccessible")
+                unanswered_cause = gap->reason;
+        };
         const auto cut = [&](const std::string& path) {
             if (tries_remain()) {
                 retry = true;
@@ -1109,24 +1209,29 @@ struct Located {
             }
             return emit_gap(path, {"partial", "deadline_exceeded"});
         };
+        // A read that failed while the action's stop is up is no verdict on the file: the paced leg answers a read it did not
+        // make once the stop is up, so such a read is cut, as one the stop ended.
+        const auto stopped_now = [&] { return leg.stop && leg.stop(); };
         // The signature of ONE image the sniff classified as PE or Mach-O (ADR-3010 D10f): its headers and each signature
         // region are read by range, never the whole file, all through one running budget (detail::RangeReader). Each
         // region is read twice and compared before anything is parsed; every chunk carries the sniff's stamp. A read that
         // ended short (a header read made through the locator's Source, the first or the second read of a region) is
         // classified by ended_short BEFORE the locator's own error or any compare is looked at, and the file ends with
         // that alone: nothing read so far is parsed or reported. The action's stop is the existing `cut(path)` and
-        // nowhere else: no gap, the cursor does not pass the file, the next slice reads it again from the same position.
+        // nowhere else, whether it ends a read or reaches a decoder through the image's budget: no gap, the cursor does
+        // not pass the file, the next slice reads it again from the same position.
         // An image with no signature or an ad hoc one has no region, so it yields nothing and no gap. A certificate table
         // with an entry of another type than PKCS#7 is partial|format_unsupported, and one with more PKCS#7 entries than the
         // locator lists is partial|walk_budget with the listed ones read. The objects of every region together are at most
-        // kMaxCertsPerContainer: the one that would pass it ends the file's read as partial|walk_budget. True: the walk
-        // stops at this file.
+        // sc::kMaxCertsPerSource, as the one budget of the image admits them: the certificate that would pass it ends the
+        // file's read as partial|resource_exhausted. True: the walk stops at this file.
         const auto read_signatures = [&](const std::string& name, const std::string& path, BinaryFormat format,
                                          const rd::FileStamp& stamp) -> bool {
-            detail::RangeReader ranges(leg, path, stamp, leg.now() + kFileReadDeadline);
+            detail::RangeReader ranges(leg, path, stamp, leg.fs.now() + kFileReadDeadline);
             const auto ended_short = [&]() -> bool {
-                if (ranges.stop() == detail::RangeStop::stopped)
+                if (ranges.stop() == detail::RangeStop::stopped || (ranges.stop() == detail::RangeStop::failed && stopped_now()))
                     return cut(path);
+                note_unanswered(ranges.status(), ranges.cause());
                 return emit_gap(path, detail::range_gap(ranges));
             };
             const bh::Source src{[&](std::uint64_t off, std::size_t n) { return ranges.read(off, n); }, stamp.size};
@@ -1143,21 +1248,20 @@ struct Located {
             Found f;
             f.path = path;
             f.stamp = stamp;
+            sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // one for the image's regions together
             // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
             if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
                 detail::push_unique(f.parsed.gaps, {"partial", "format_unsupported"});
             if (located->more) // PKCS#7 entries past the locator's bound are not listed
                 detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
             for (const detail::SignatureRange& range : located->ranges) {
+                if (!budget.ok()) // a refusal of the budget is already the file's gap (the parser names it), and no further region is read
+                    break;
                 if (range.size == 0)
                     continue;
                 if (range.size > sc::kMaxObjectBytes) { // never read: the blob is over what one object may be
                     detail::push_unique(f.parsed.gaps, {"partial", "over_object_bound"});
                     continue;
-                }
-                if (f.parsed.objects.size() >= kMaxCertsPerContainer) { // the bound is the file's, not each blob's
-                    detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
-                    break; // no further region is read
                 }
                 const auto len = static_cast<std::size_t>(range.size);
                 // the first read is classified before the second, the second before any compare
@@ -1169,12 +1273,10 @@ struct Located {
                     return ended_short();
                 if (first != second) // both buffers are in memory: compared as they are
                     return emit_gap(path, {"partial", "store_changed_during_read"});
-                ParsedFile parsed = root.parse_signature(name, format, first.view());
+                ParsedFile parsed = root.parse_signature(name, format, first.view(), budget);
+                if (budget.stopped() == sc::BudgetStop::stop) // the action's stop cut the decode: as a cut read, the next slice reads the image again
+                    return cut(path);
                 for (FileObject& o : parsed.objects) {
-                    if (f.parsed.objects.size() >= kMaxCertsPerContainer) {
-                        detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
-                        break;
-                    }
                     o.offset = range.offset + o.offset.value_or(0); // the blob's place in the file, so two blobs never share one
                     f.parsed.objects.push_back(std::move(o));
                 }
@@ -1224,9 +1326,12 @@ struct Located {
             if (admit == Admit::sniff) {
                 rd::ReadResult sniff = rd::read_bounded(
                     [&](std::uint64_t off, std::size_t n) { return leg.read_chunk(path, off, n); }, 0,
-                    budget_of(kSniffBytes, kSniffBytes), leg.now, leg.stop);
+                    budget_of(kSniffBytes, kSniffBytes), leg.fs.now, leg.stop);
+                if (sniff.stop == rd::ReadStop::failed && stopped_now())
+                    return cut(path);
                 if (sniff.stop == rd::ReadStop::failed) { // a file that could not be sniffed is a gap, never a clean miss
-                    if (const auto gap = detail::read_gap(sniff.status))
+                    note_unanswered(sniff.status, sniff.cause);
+                    if (const auto gap = detail::read_gap(sniff.status, sniff.cause))
                         return emit_gap(path, *gap);
                     return false;
                 }
@@ -1260,12 +1365,12 @@ struct Located {
                             ++chunk_calls;
                         return c;
                     },
-                    0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.now, leg.stop);
+                    0, budget_of(kFileWindowBytes, kFileChunkBytes), leg.fs.now, leg.stop);
             };
             rd::ReadResult read = read_whole();
             Found f;
             f.path = path;
-            if (read.stop == rd::ReadStop::stopped) // what a cut read held is read again, never parsed in part
+            if (read.stop == rd::ReadStop::stopped || (read.stop == rd::ReadStop::failed && stopped_now())) // what a cut read held is read again, never parsed in part
                 return cut(path);
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
                 // The first read is classified BEFORE the second: one cut by the clock is that, never a content change
@@ -1275,8 +1380,11 @@ struct Located {
                 rd::ReadResult again = read_whole();
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
                 // never a content change. In every case nothing from the file is parsed or emitted.
+                if (again.stop == rd::ReadStop::failed && stopped_now())
+                    return cut(path);
                 if (again.stop == rd::ReadStop::failed && again.status != rd::ReadStatus::changed) {
-                    if (const auto gap = detail::read_gap(again.status))
+                    note_unanswered(again.status, again.cause);
+                    if (const auto gap = detail::read_gap(again.status, again.cause))
                         return emit_gap(path, *gap);
                     return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
                 }
@@ -1289,16 +1397,23 @@ struct Located {
             }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
-                if (const auto gap = detail::read_gap(read.status))
+                note_unanswered(read.status, read.cause);
+                if (const auto gap = detail::read_gap(read.status, read.cause))
                     f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
                 if (stamp_refused(f.stamp)) // the parser is never called: nothing of the file reaches a row
                     return emit_gap(path, {"partial", "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
-                ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view());
-                // a parser answers deadline_exceeded only when the action's stop cut it (a key derivation): the file
-                // is parsed whole by a later slice, not in part now
+                sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // a fresh budget for each file
+                ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
+                // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
+                // any other decoder spending this budget: budget_reason gives that reason to the stop and the deadline and
+                // to nothing else (a cap, the cert9 reader's own time limit included, is resource_exhausted and a
+                // derivation over its bound kdf_over_bound, so a file a limit refused is delivered at once, never read
+                // again). With tries left nothing of this parse is kept
+                // and a later slice reads the file whole; on the last try what the parser decoded ahead of the stop is
+                // delivered with its gap, and a parser that needs the whole file to answer (a keyring) delivers none.
                 if (tries_remain() &&
                     std::ranges::any_of(parsed.gaps, [](const SourceStatus& g) { return g.reason == "deadline_exceeded"; })) {
                     retry = true;
@@ -1358,7 +1473,7 @@ struct Located {
         };
         fsw::OrderedResult res;
         try {
-            res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.now() + kListDeadline, visit,
+            res = fsw::walk_ordered(root.root, resume->pos, limits, leg.fs, leg.fs.now() + kListDeadline, visit,
                                     fsw::kMaxOrderedRetainedBytes, [&] {
                                         if (found.has_value() || retry)
                                             return true;
@@ -1419,7 +1534,8 @@ struct Located {
             chunk.interrupted = !chunk.finished && stop_seen;
             return chunk;
         }
-        chunk.finished = false; // the next read finds what follows, or nothing
+        chunk.finished = ended; // the next read finds what follows, or nothing; an unanswered read ends the source
+        chunk.unanswered = std::move(unanswered_cause);
         for (auto& g : found->parsed.gaps)
             detail::push_unique(chunk.gaps, std::move(g));
         std::size_t skip = resume->skip;
@@ -1431,10 +1547,10 @@ struct Located {
         for (std::size_t k = skip; k < found->parsed.objects.size(); ++k) {
             FileObject& o = found->parsed.objects[k];
             Item item;
-            item.id = sc::object_id(o.der.view());
+            item.id = o.over_bound ? o.over_bound->id : sc::object_id(o.der.view());
             item.kind = o.kind;
-            item.der_len = o.der.size();
-            item.over_object_bound = o.der.size() > sc::kMaxObjectBytes;
+            item.der_len = o.over_bound ? o.over_bound->octets : o.der.size();
+            item.over_object_bound = o.over_bound.has_value() || o.der.size() > sc::kMaxObjectBytes;
             if (!item.over_object_bound)
                 item.bytes = std::move(o.der);
             item.occ.source_kind = root.kind;
@@ -1465,20 +1581,24 @@ struct Located {
         }
         return chunk;
     };
+    reader.content_reader = true;
+    return reader;
 }
 
 /// The certificate files of a trust directory: PEM `CERTIFICATE`, `TRUSTED CERTIFICATE` (its trust record as
 /// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
 /// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
 /// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its opening walks
-/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one.
-[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
+/// as a certificate (CertWalk::certificate_shaped), so a DER key, request or CRL is not one. The framing spends
+/// `budget` (cert_object.hpp): a refusal delivers the blocks framed before it, with `partial` and the budget's reason.
+[[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, sc::Budget& budget,
+                                                bool p11kit_only = false) {
     ParsedFile out;
     const auto as_span = [](std::string_view s) {
         return std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(s.data()), s.size());
     };
     if (name.ends_with(".p11-kit")) {
-        auto parsed = yuzu::certificates_p11kit::parse(bytes);
+        auto parsed = yuzu::certificates_p11kit::parse(bytes, budget);
         for (auto& o : parsed.objects) {
             if (o.malformed) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
@@ -1491,14 +1611,21 @@ struct Located {
             out.objects.push_back(std::move(object));
         }
         if (parsed.cut)
-            detail::push_unique(out.gaps, {"partial", "walk_budget"});
+            detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
         return out;
     }
     if (p11kit_only)
         return out;
     if (bytes.find("-----BEGIN ") != std::string::npos) {
-        const sc::PemScan scan = sc::scan_pem(bytes);
+        const sc::PemScan scan = sc::scan_pem(bytes, budget);
         for (const sc::PemBlock& block : scan.blocks) {
+            if (block.oversize) { // over the object bound: never held, named by its id and length
+                FileObject o;
+                o.offset = block.offset;
+                o.over_bound = block.oversize;
+                out.objects.push_back(std::move(o));
+                continue;
+            }
             if (!block.der) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
                 continue;
@@ -1514,12 +1641,14 @@ struct Located {
                     continue;
                 }
                 o.der.assign(body.first(*len));
-                o.props = yuzu::certificates_x509::decode_trust_aux(body);
+                o.props = yuzu::cert_x509::decode_trust_aux(body);
             } else {
                 o.der.assign(body_of);
             }
             out.objects.push_back(std::move(o));
         }
+        if (scan.cut) // the budget refused: the blocks framed before it are delivered, the file is partial
+            detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
         return out;
     }
     if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {
@@ -1667,8 +1796,10 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
 
 // ---- one slice ----
 
+/// The decode of one delivered object under the budget the driver built for it (one budget per object, carrying the
+/// action's stop): a decoder spends it and never builds one.
 using DecodeFn =
-    std::function<sc::ObjectRecord(sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>)>;
+    std::function<sc::ObjectRecord(sc::Kind, std::span<const unsigned char>, std::optional<std::int64_t>, sc::Budget&)>;
 using RowWriter = std::function<void(std::string_view)>;
 
 /// One plan of a slice's walk over a sequence of plans. A stage's plan is built only when a slice reaches it.
@@ -1683,7 +1814,6 @@ struct SliceEnv {
     const Request* request = nullptr;
     std::function<std::vector<Source>()> make_plan; ///< the one bound stage when `stages` is empty
     yuzu::shared::SecretArray<st::kKeyBytes> key{}; ///< the cursor key, wiped with the env
-    std::function<bool()> device_busy; ///< empty: never busy; asked after the first stage's plan is built
     std::function<bool()> stop;        ///< empty: never; true ends the slice between two objects (a deadline)
     DecodeFn decode;                   ///< decode_object (certificates_ssh_openpgp.hpp) in production: one decoder per kind
     std::size_t slice_bytes = sc::kSliceBytes;
@@ -1693,13 +1823,17 @@ struct SliceEnv {
     std::vector<Stage> stages{}; ///< empty: one bound stage of `make_plan`
     CursorShape cursor{};
     /// Asked once, after the cursor checks and before any plan is built: a token ends the slice as
-    /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice.
+    /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice. The one place a
+    /// call is refused for another call or for the device's load (certificates_governor.hpp).
     std::function<std::string_view()> busy_reason{};
 };
 
 struct SliceResult {
     int exit_code = 0; ///< 1 for `invalid`, 0 for every answered slice
     std::string status;
+    std::string reason; ///< the trailer's reason: empty for a plain `ok`
+    /// This slice's own coverage rows named a gap (a gap a prior slice named, carried by the cursor, is not counted).
+    bool slice_gap = false;
 };
 
 namespace detail {
@@ -1728,6 +1862,7 @@ struct SourceRun {
     const auto trailer = [&](std::string_view status, std::string_view reason, std::uint64_t seq, bool complete) {
         write(sc::trailer_row(status, reason, seq, q8, req.as_of, complete));
         result.status = std::string(status);
+        result.reason = std::string(reason);
     };
     const auto invalid = [&](std::string_view reason) {
         trailer("invalid", reason, 0, false);
@@ -1771,6 +1906,9 @@ struct SourceRun {
     std::vector<detail::SourceRun> runs;
     std::unordered_set<std::string> seen_ids;
     std::uint32_t gaps = cur.prior_gaps;
+    // The cause of the first content read of this call the content reader did not answer, across every source and stage
+    // of the call; empty: none. A later call starts with none, so the reader is asked again.
+    std::string unanswered;
     bool ended = false;
     CursorState next = cur; // the state the cursor row will carry when the slice ends inside the plan
     bool failed = false;
@@ -1803,12 +1941,22 @@ struct SourceRun {
             park();
             break;
         }
+        // taken before the kind filter: a read that did not answer can change any part of the plan
+        std::string plan_unanswered;
+        if (const auto missed = std::ranges::find_if(plan, [](const Source& s) { return !s.unanswered.empty(); }); missed != plan.end())
+            plan_unanswered = missed->unanswered;
         if (!req.source_kinds.empty())
             std::erase_if(plan, [&](const Source& s) { return std::ranges::find(req.source_kinds, s.kind) == req.source_kinds.end(); });
         const auto plan_h = plan_hash(plan);
         const bool resumed_stage = first_stage && stages[sg].bound && !req.cursor.empty() && cur.plan_set;
-        if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size()))
+        if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size())) {
+            if (cur.plan != plan_h && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
+                write(sc::cursor_row(req.cursor));
+                trailer("busy", plan_unanswered, cur.sequence, false); // nothing was read
+                return result;
+            }
             return invalid("bad_cursor");
+        }
         next.stage = static_cast<std::uint8_t>(sg);
         next.plan = plan_h;
         next.plan_set = true;
@@ -1819,15 +1967,7 @@ struct SourceRun {
             next.pending_row = 0;
         }
 
-        // 3. one device-load reading
-        if (first_stage && env.device_busy && env.device_busy()) {
-            if (!req.cursor.empty())
-                write(sc::cursor_row(req.cursor));
-            trailer("busy", "device_busy", cur.sequence, false); // no object was read: never `complete`
-            return result;
-        }
-
-        // 4. the sources
+        // 3. the sources
         const std::uint32_t first = resumed_stage ? cur.source_index : 0;
         try {
             for (std::size_t si = first; si < plan.size() && !ended; ++si) {
@@ -1841,6 +1981,15 @@ struct SourceRun {
                 detail::SourceRun run;
                 run.id = src.id;
                 run.kind = src.kind;
+                if (src.content_reader() && !unanswered.empty()) {
+                    // the content reader did not answer an earlier read of this call: this file source is a gap with the
+                    // same cause, counted like any failed source, and the reader is not asked again. A store, a keychain
+                    // and a firmware source read through their own calls and are still read.
+                    run.status = {"inaccessible", unanswered};
+                    ++gaps;
+                    runs.push_back(std::move(run));
+                    continue;
+                }
                 const bool resumed = resumed_stage && si == first;
                 std::string position = resumed ? cur.position : std::string{};
                 std::array<unsigned char, 16> pending = resumed ? cur.pending_occ : std::array<unsigned char, 16>{};
@@ -1867,6 +2016,8 @@ struct SourceRun {
                             chunk.gaps.push_back({"partial", "store_changed_during_read"});
                         }
                     }
+                    if (unanswered.empty() && !chunk.unanswered.empty())
+                        unanswered = chunk.unanswered;
                     if (!chunk.ok) {
                         run.status = chunk.failure;
                         if (detail::is_gap(run.status))
@@ -1916,7 +2067,24 @@ struct SourceRun {
                                     run.status = {"partial", "over_object_bound"};
                                 ++gaps;
                             } else {
-                                rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of);
+                                // the object's own budget: the action's stop, the production limits, and nothing else
+                                sc::Budget decode_budget = sc::production_budget({}, [&env] { return env.stop && env.stop(); });
+                                rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of, decode_budget);
+                                if (decode_budget.stopped() == sc::BudgetStop::stop) { // the stop cut the decode: a deadline between two objects
+                                    next.source_index = static_cast<std::uint32_t>(si);
+                                    next.position = item.position_before;
+                                    next.pending_occ = pending;
+                                    next.pending_row = pending_row;
+                                    run.continues = true;
+                                    ended = true;
+                                    break;
+                                }
+                                if (!decode_budget.ok()) { // another refusal of the budget: the object is unread, not malformed
+                                    if (run.status.state == "complete")
+                                        run.status = {"partial", std::string(sc::budget_reason(decode_budget.stopped()))};
+                                    ++gaps;
+                                    continue;
+                                }
                                 if (!rec.walked_as_certificate) {
                                     // framed as a certificate by a label or a store, but neither reader reads it as one
                                     // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none
@@ -1999,6 +2167,7 @@ struct SourceRun {
     }
 
     // coverage rows (their room was reserved), the cursor, the trailer
+    result.slice_gap = gaps != cur.prior_gaps;
     for (const detail::SourceRun& run : runs) {
         write(sc::coverage_row(run.id, run.kind, run.status.state, run.status.reason, run.objects));
     }

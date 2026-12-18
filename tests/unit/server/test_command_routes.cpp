@@ -655,6 +655,37 @@ TEST_CASE("/api/command: a secret that could not be read answers the internal cl
     CHECK(h.send_to_ids_called.empty());
 }
 
+// Four-eyes P1 (ADR-1009): the two four-eyes refusals are answered by cause on the legacy route,
+// never as `permission denied`. The legacy route has no retry_after_ms field (documented): the
+// unreadable-state answer is a 500 whose remediation says to retry.
+TEST_CASE("/api/command: the two four-eyes refusals answer by cause (403 and 500) with their reason "
+          "and remediation, never 'permission denied'",
+          "[command_routes][four_eyes]") {
+    struct Row {
+        DispatchDenialReason reason;
+        int status;
+        const char* token;
+    };
+    const Row rows[] = {
+        {DispatchDenialReason::SecondPersonRequired, 403, "second_person_required"},
+        {DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown"},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        CommandHarness h;
+        h.build_deny_reason = row.reason;
+        auto res = h.sink.Post("/api/command",
+                               R"({"plugin":"example","action":"secret_check","agent_ids":["dev-A"]})");
+        REQUIRE(res);
+        CHECK(res->status == row.status);
+        auto j = nlohmann::json::parse(res->body);
+        CHECK(j["error"]["reason"] == row.token);
+        CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
+        CHECK(res->body.find("permission denied") == std::string::npos);
+        CHECK(h.send_to_ids_called.empty());
+    }
+}
+
 // ───────────────────── Fix #6: throwing audit on success path ──────────────
 
 TEST_CASE("/api/command: a throwing audit sink on the SUCCESS path still returns 200 with "

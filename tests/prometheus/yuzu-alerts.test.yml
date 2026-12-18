@@ -15396,3 +15396,100 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing", instance="s1", severity="warning"}'
             value: 1
+
+  # FOUR-EYES CASE A -- a server that turned four-eyes off fires at once, and only that instance.
+  - interval: 1m
+    name: four-eyes disabled - the instance whose counter moved fires
+    input_series:
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s1",event="four_eyes.disabled"}'
+        values: "1x10"
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s2",event="four_eyes.disabled"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YuzuFourEyesDisabled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes was turned off on s1"
+              description: "s1 started with --four-eyes-acknowledge-disable and turned the durable four-eyes state off, so actions that change a device no longer need a second person. The change is recorded as a four_eyes.disabled critical audit row. Check that the change was intended and approved. The alert stays on until that server restarts."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE B -- an enable is not a disable: nothing fires.
+  - interval: 1m
+    name: four-eyes disabled - an enable and a zero disable counter are quiet
+    input_series:
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s1",event="four_eyes.enabled"}'
+        values: "1x10"
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s1",event="four_eyes.disabled"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: YuzuFourEyesDisabled
+        exp_alerts: []
+
+  # FOUR-EYES CASE C -- a mismatch held 5 minutes fires.
+  - interval: 1m
+    name: four-eyes state mismatch - fires after the 5 minute hold
+    input_series:
+      - series: 'yuzu_four_eyes_state_mismatch{job="yuzu",instance="s1"}'
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: YuzuFourEyesStateMismatch
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: YuzuFourEyesStateMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes flag and durable state disagree on s1"
+              description: "On s1 the --four-eyes-mandatory flag and the durable four-eyes state have disagreed for 5 minutes. The server enforces four-eyes either way. If its flag is on, writing the state failed: check the database and the audit store. If its flag is off, another server turned four-eyes on: start this one with the flag too, or turn four-eyes off deliberately with --four-eyes-acknowledge-disable."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE D -- a mismatch that clears inside the hold (a boot that retried) is quiet.
+  - interval: 1m
+    name: four-eyes state mismatch - a short mismatch is quiet
+    input_series:
+      - series: 'yuzu_four_eyes_state_mismatch{job="yuzu",instance="s1"}'
+        values: "1 1 1 0x10"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: YuzuFourEyesStateMismatch
+        exp_alerts: []
+
+  # FOUR-EYES CASE E -- stale past 180 s fires.
+  - interval: 1m
+    name: four-eyes state unknown - stale past 180 s fires
+    input_series:
+      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
+        values: "0 60 120 180 240 300"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes state unreadable on s1; every change is refused"
+              description: "s1 has not read the durable four-eyes state for 240 seconds. With its own --four-eyes-mandatory flag off it refuses every action that changes a device with four_eyes_state_unknown; with the flag on it already refuses them with second_person_required and this alert only says the state cannot be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The server returns to normal on the next successful read, which it retries every 10 seconds."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE F -- a healthy server reads every 60 s: stale stays at or under 60, quiet.
+  - interval: 1m
+    name: four-eyes state unknown - a healthy refresh is quiet
+    input_series:
+      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
+        values: "0 60 0 60 0 60 0 60"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts: []

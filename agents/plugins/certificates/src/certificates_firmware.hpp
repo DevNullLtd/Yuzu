@@ -28,7 +28,7 @@
 //   ok, every list framed, none of another type        read: complete (a hash-only dbx is complete with no rows)
 //   ok, a list that does not frame to the end, or a list of a type this build does not read
 //                                                       partial, `format_unsupported`; the certificates framed are kept
-//   ok, more than kMaxSigListCerts certificates         partial, `walk_budget`; the first kMaxSigListCerts are kept
+//   ok, more than kMaxCertsPerSource certificates       partial, `resource_exhausted`; the first kMaxCertsPerSource are kept
 //   absent                                              no row and no gap
 //   permission_denied                                   inaccessible, `permission_denied`
 //   surface_unavailable (efivars is not efivarfs, or /sys/firmware is not sysfs or cannot be examined)
@@ -68,10 +68,6 @@ namespace sc = ::yuzu::shared::cert;
 namespace cd = ::yuzu::certificates_discover;
 namespace ya = ::yuzu::agent;
 
-// The framing's certificate cap (agents/shared cannot name the plugin's constant) and the cap of one container are one
-// number: a change to one that is not made to the other must fail the build, not drift.
-static_assert(sc::efi::kMaxSigListCerts == cd::kMaxCertsPerContainer, "a signature list and a container are bounded alike");
-
 /// The reader of one variable: agent core's bounded read in the Linux shell, a fake handing in fixture bytes in a test.
 using EfiReadFn = std::function<ya::EfiVariableRead(ya::EfiVar)>;
 
@@ -103,7 +99,8 @@ struct VariableResult {
     bool absent = false;
 };
 
-[[nodiscard]] inline VariableResult read_variable(const EfiReadFn& read, ya::EfiVar var, const std::string& source_id) {
+[[nodiscard]] inline VariableResult read_variable(const EfiReadFn& read, ya::EfiVar var, const std::string& source_id,
+                                                  const sc::Budget::StopFn& stop) {
     VariableResult out;
     const ya::EfiVariableRead got = read(var);
     // One switch over each enum and no default: a status added to either fails the compile, never reads as empty.
@@ -138,11 +135,12 @@ struct VariableResult {
         break;
     case ya::EfiVariableStatus::ok: {
         out.answered = true;
-        const sc::efi::SigLists lists = sc::efi::parse_signature_lists(got.data);
+        sc::Budget budget = sc::production_budget({}, stop); // one for the variable, carrying the action's stop
+        const sc::efi::SigLists lists = sc::efi::parse_signature_lists(got.data, budget);
         if (!lists.ok || lists.unknown_lists != 0)
             out.gaps.push_back({"partial", "format_unsupported"});
         if (lists.capped) // the walk stopped with input unread: never taken for the whole variable
-            out.gaps.push_back({"partial", "walk_budget"});
+            out.gaps.push_back({"partial", std::string(sc::budget_reason(budget.stopped()))});
         const std::string name{variable_name(var)};
         const std::string store = "efi:" + name;
         std::map<std::string, std::size_t> met; // owner + object id (fixed widths) -> entries of this variable already met
@@ -186,20 +184,23 @@ struct VariableResult {
 } // namespace detail
 
 /// One firmware source over `vars`, read in order. `read` is the injected reader of one variable; the source holds a
-/// copy of it. One call reads every variable and delivers every certificate from the resume index on in one chunk.
-[[nodiscard]] inline cd::Source firmware_source(std::string id, std::vector<ya::EfiVar> vars, EfiReadFn read) {
+/// copy of it. One call reads every variable and delivers every certificate from the resume index on in one chunk. `stop`
+/// is the action's stop: each variable's budget asks it, so a stop that fires inside a variable leaves the lists read
+/// before it in the chunk and names the cut as `partial` with `deadline_exceeded`.
+[[nodiscard]] inline cd::Source firmware_source(std::string id, std::vector<ya::EfiVar> vars, EfiReadFn read,
+                                                sc::Budget::StopFn stop = {}) {
     cd::Source s;
     s.id = id;
     s.kind = "firmware";
-    s.read = [id = std::move(id), vars = std::move(vars), read = std::move(read)](const std::string& position, std::size_t,
-                                                                                   std::size_t) {
+    s.read = [id = std::move(id), vars = std::move(vars), read = std::move(read), stop = std::move(stop)](
+                 const std::string& position, std::size_t, std::size_t) {
         cd::Chunk chunk;
         std::vector<cd::Item> items;
         std::vector<std::string> ids;
         bool all_absent = true;
         bool answered = false;
         for (const ya::EfiVar var : vars) {
-            detail::VariableResult v = detail::read_variable(read, var, id);
+            detail::VariableResult v = detail::read_variable(read, var, id, stop);
             all_absent = all_absent && v.absent;
             answered = answered || v.answered;
             for (cd::SourceStatus& g : v.gaps)
@@ -228,10 +229,10 @@ struct VariableResult {
 }
 
 /// The two sources of a leg that reads firmware variables (Linux).
-[[nodiscard]] inline std::vector<cd::Source> firmware_sources(EfiReadFn read) {
+[[nodiscard]] inline std::vector<cd::Source> firmware_sources(EfiReadFn read, sc::Budget::StopFn stop = {}) {
     std::vector<cd::Source> out;
-    out.push_back(firmware_source("firmware:secure_boot", {ya::EfiVar::pk, ya::EfiVar::kek, ya::EfiVar::db, ya::EfiVar::dbx}, read));
-    out.push_back(firmware_source("firmware:mok", {ya::EfiVar::mok_list, ya::EfiVar::mok_list_x}, std::move(read)));
+    out.push_back(firmware_source("firmware:secure_boot", {ya::EfiVar::pk, ya::EfiVar::kek, ya::EfiVar::db, ya::EfiVar::dbx}, read, stop));
+    out.push_back(firmware_source("firmware:mok", {ya::EfiVar::mok_list, ya::EfiVar::mok_list_x}, std::move(read), std::move(stop)));
     return out;
 }
 

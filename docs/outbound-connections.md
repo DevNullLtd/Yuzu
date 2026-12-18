@@ -77,8 +77,11 @@ A credential is written under the same database lock a KEK rotation or re-wrap h
 starts while one is running is refused at once with `store_unavailable`; nothing is stored, and it
 can be retried when the operation is over. A rotation or re-wrap asked for while a credential is
 being written is answered busy (`409`), and the KEK status shows the lock as held for that moment.
-A writer whose transaction goes idle is cut off after 15 seconds, which releases the lock. This
-covers the server process that runs the rotation; another server process keeps its own view of the
+A credential write that waits for another write (the lock that makes creates take turns, or the
+row it changes) gives up after 2 seconds with `store_unavailable`, so a waiting write cannot keep a
+rotation or re-wrap answered busy. A writer whose transaction goes idle is cut off after 15
+seconds, or after the connection's own idle-in-transaction setting when that is shorter; either
+releases the lock. This covers the server process that runs the rotation; another server process keeps its own view of the
 key versions.
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
@@ -88,8 +91,8 @@ from starting.
 
 ## Start-up and observability
 
-The server refuses to start if it cannot open the schema, register the credential column or
-initialise the secret codec. `/healthz` and `/readyz` report the store as
+The server refuses to start if it cannot open the schema, read both of its tables with every column
+it uses, register the credential column or initialise the secret codec. `/health` and `/readyz` report the store as
 `outbound_connection_store`. A failed read is counted in
 `yuzu_server_outbound_connection_read_degrade_total{reason}`. The store's secret codec is wired to
 the same audit event and counter as the other secret stores

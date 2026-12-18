@@ -800,6 +800,8 @@ yuzu_server_core_lib = static_library(
     'src/fleet_topology_store.cpp',
     'src/heartbeat_ingestion.cpp',
     'src/approval_manager.cpp',
+    'src/four_eyes_critical_audit.cpp', # four-eyes P1: the one critical audit row writer
+    'src/four_eyes_state.cpp', # four-eyes P1: durable flag state + the enforcing decision
     'src/approval_model.cpp',
     'src/schedule_engine.cpp',
     'src/schedule_runner.cpp',

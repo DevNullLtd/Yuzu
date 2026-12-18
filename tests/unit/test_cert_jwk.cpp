@@ -41,11 +41,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_jwk.hpp>
+#include "cert_budget_shims.hpp"
 
 #include "secret_wipe_probe.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <span>
 #include <string>
@@ -799,6 +801,37 @@ TEST_CASE("jwk counts the keys as they are read", "[cert][jwk]") {
         CHECK_FALSE(r.ok);
         CHECK_FALSE(r.private_seen);
         CHECK(empty_result(r));
+    }
+}
+
+TEST_CASE("jwk budget: a cut inside the scan for a private member yields nothing, a cut after it keeps what was read",
+          "[cert][jwk][budget]") {
+    namespace cert = yuzu::shared::cert;
+    const std::string chain = "\"x5c\":[" + q(kCertB64) + "]";
+    const std::string file = "{\"keys\":[" + ed_key({chain}) + "," + ed_key({chain}) + "]}";
+    auto scan_only = cert::production_budget({}, {});
+    REQUIRE(jwk::detail::preflight(file, &scan_only) == jwk::detail::Refusal::none);
+    const std::uint64_t scan_steps = scan_only.steps();
+    auto whole = cert::production_budget({}, {});
+    const auto full = jwk::parse_jwk_file(file, whole);
+    REQUIRE(full.ok);
+    REQUIRE_FALSE(full.stopped);
+    REQUIRE(full.keys.size() == 2);
+    REQUIRE(whole.steps() > scan_steps);
+    for (std::uint64_t limit = 0; limit < whole.steps(); ++limit) {
+        CAPTURE(limit);
+        cert::Budget budget(cert::BudgetLimits{.steps = limit}, {}, std::nullopt, {});
+        const auto r = jwk::parse_jwk_file(file, budget);
+        CHECK(r.stopped);
+        CHECK_FALSE(r.private_seen);
+        CHECK(budget.stopped() == cert::BudgetStop::steps);
+        if (limit < scan_steps) {
+            CHECK_FALSE(r.ok); // the check for a private member was not finished: nothing is yielded
+            CHECK(r.keys.empty());
+        } else {
+            CHECK(r.ok);
+            CHECK(r.keys.size() <= 2);
+        }
     }
 }
 

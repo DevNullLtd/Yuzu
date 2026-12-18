@@ -70,8 +70,9 @@ struct AuthorityRefusalAudit {
 
 /// Whether a dispatch dry-run refusal is really an outage: a `forbidden` answer while the RBAC
 /// read behind it could not be confirmed, or a `kill_switched` answer while the kill-switch read
-/// could not be confirmed (the shared gate reads a degraded config store as "disabled"). Every
-/// other reason is a definite answer.
+/// could not be confirmed (the shared gate reads a degraded config store as "disabled"), or a
+/// `four_eyes_state_unknown` answer (the four-eyes state could not be read). Every other reason
+/// is a definite answer.
 [[nodiscard]] constexpr bool dispatch_denial_is_outage(detail::DispatchDenialReason reason,
                                                        bool rbac_read_unavailable,
                                                        bool kill_switch_read_unavailable) noexcept {
@@ -88,6 +89,10 @@ struct AuthorityRefusalAudit {
         case detail::DispatchDenialReason::SecretNotConfigured:
         case detail::DispatchDenialReason::SecretUnavailable:
         case detail::DispatchDenialReason::SecretNotUtf8: return false;
+        // Four-eyes P1: a second-person refusal is a definite answer; an unreadable four-eyes
+        // state is an outage (the server enforces until a read of the state succeeds).
+        case detail::DispatchDenialReason::SecondPersonRequired: return false;
+        case detail::DispatchDenialReason::FourEyesStateUnknown: return true;
     }
     return false;
 }
