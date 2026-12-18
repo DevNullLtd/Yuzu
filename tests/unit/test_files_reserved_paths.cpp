@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1051,10 +1052,7 @@ TEST_CASE("files plugin: find_by_hash with many multi-link files still refuses t
           "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const auto searched = yuzu::file_search_test::searched_fixture_base();
-    if (!searched)
-        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_walk_", *searched};
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_walk_", yuzu::file_search_test::searched_fixture_base()};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1102,10 +1100,7 @@ TEST_CASE(
     "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const auto searched = yuzu::file_search_test::searched_fixture_base();
-    if (!searched)
-        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_diff_", *searched};
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_diff_", yuzu::file_search_test::searched_fixture_base()};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1201,10 +1196,7 @@ TEST_CASE(
     "[agent][filesystem_plugin][reserved][hardlink][walk_cache]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const auto searched = yuzu::file_search_test::searched_fixture_base();
-    if (!searched)
-        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_cost_", *searched};
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_cost_", yuzu::file_search_test::searched_fixture_base()};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1251,10 +1243,7 @@ TEST_CASE("files plugin: find_by_hash refuses a hard link to a key in an UNREADA
         SKIP("running as root: chmod does not hide a directory from root");
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const auto searched = yuzu::file_search_test::searched_fixture_base();
-    if (!searched)
-        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_sdlock_", *searched};
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_sdlock_", yuzu::file_search_test::searched_fixture_base()};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1294,11 +1283,8 @@ TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved 
           "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    // Under the build root: the walk refuses a root reached through a link (macOS $TMPDIR is one).
-    const auto searched = yuzu::file_search_test::searched_fixture_base();
-    if (!searched)
-        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_fbh_", *searched};
+    // A canonical tree the plan searches: the walk refuses a root reached through a link (macOS $TMPDIR is one).
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_fbh_", yuzu::file_search_test::searched_fixture_base()};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1381,4 +1367,38 @@ TEST_CASE("file_search_test::keep_for_root: the mounts a search reads decide the
     const auto [home_points, home_same] = kept_points("/home/ci/yuzu_test_x");
     CHECK(home_points == std::vector<std::string>{"/", "/net"});
     CHECK(home_same);
+}
+
+// The base chooser, over an injected judgement and OS answer: candidate order, the fallback past a refused base, the
+// skip text, and the failure when the OS says a refused base is on a searched filesystem.
+TEST_CASE("file_search_test::choose_base: first searched candidate wins; skip names the cause; the OS oracle fails a refusal",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    namespace fst = yuzu::file_search_test;
+    namespace fs = std::filesystem;
+    using V = fst::BaseVerdict;
+    using K = fst::BaseChoice::Kind;
+    const std::vector<fs::path> cands{"/a", "/b", "/c"};
+    const auto judge_of = [](std::map<std::string, V> verdicts) {
+        return [verdicts = std::move(verdicts)](const fs::path& p) {
+            return fst::Judgement{verdicts.at(p.string()), p == "/a" ? "rows-a" : "rows-x"};
+        };
+    };
+    const auto never = [](const fs::path&) { return false; };
+
+    const auto fallback = fst::choose_base(cands, judge_of({{"/a", V::refused}, {"/b", V::searched}, {"/c", V::searched}}), never);
+    CHECK(fallback.kind == K::found);
+    CHECK(fallback.base == "/b"); // order, not the last searched one
+
+    const auto none = fst::choose_base(cands, judge_of({{"/a", V::refused}, {"/b", V::refused}, {"/c", V::unreadable}}), never);
+    CHECK(none.kind == K::skip);
+    CHECK(none.why.find("/a: its filesystem is refused") != std::string::npos);
+    CHECK(none.why.find("/c: rows-x") != std::string::npos); // the unreadable cause is named, not a tmpfs guess
+
+    const auto oracle_a = [](const fs::path& p) { return p == "/a"; };
+    const auto failed = fst::choose_base(cands, judge_of({{"/a", V::refused}, {"/b", V::searched}, {"/c", V::searched}}), oracle_a);
+    CHECK(failed.kind == K::fail); // a refused base the OS calls searchable is reached before a later searched one
+    CHECK(failed.why.find("rows-a") != std::string::npos);
+
+    const auto unread = fst::choose_base(cands, judge_of({{"/a", V::unreadable}, {"/b", V::refused}, {"/c", V::refused}}), oracle_a);
+    CHECK(unread.kind == K::fail); // an unreadable table is no reason to skip a base the OS says is searched
 }

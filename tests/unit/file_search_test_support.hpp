@@ -1,11 +1,12 @@
 /**
  * file_search_test_support.hpp -- helpers shared by the file_search unit TUs (driver, volumes, local
  * dispatcher, POSIX shell): a mountinfo table built a line at a time, the row splitter and prefix test, a
- * yuzu_test_ directory under the canonical build root, a test of whether the files plugin searches a tree on
- * this host, and a guard that pins agent core's device load reading.
+ * yuzu_test_ directory under a canonical base, the choice of a base the files plugin searches on this host, and a guard that pins agent core's device load reading.
  * Header-only and inline.
  */
 #pragma once
+
+#include <catch2/catch_test_macros.hpp>
 
 #include "device_load_read.hpp"
 #include "test_helpers.hpp"
@@ -25,6 +26,7 @@
 #endif
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -165,8 +167,7 @@ inline std::filesystem::path default_fixture_base() {
 /// afterwards. `prefix` starts with "yuzu_test_".
 struct Fixture {
     std::filesystem::path root;
-    explicit Fixture(const char* prefix) : Fixture(prefix, default_fixture_base()) {}
-    Fixture(const char* prefix, const std::filesystem::path& base) {
+    explicit Fixture(const char* prefix, const std::filesystem::path& base = default_fixture_base()) {
         namespace fs = std::filesystem;
         root = base / yuzu::test::unique_temp_path(prefix).filename();
         fs::create_directories(root);
@@ -180,22 +181,56 @@ struct Fixture {
     Fixture& operator=(const Fixture&) = delete;
 };
 
-/// A canonical directory the files plugin searches on this host, for a case that needs the loaded plugin's walk
-/// rows: the build root, else the temp directory, else /var/tmp, the first whose filesystem the plan admits. A
-/// runner may keep its workspace and /tmp on tmpfs, which the plan refuses (`not_searched`, fstype_not_allowed).
-/// nullopt when none is searched: the case then skips, naming the host.
-inline std::optional<std::filesystem::path> searched_fixture_base() {
+/// What choose_base decided: a base to use, a skip (no candidate is searched, and the OS does not say one should
+/// be), or a failure (the OS says a candidate is on a searched filesystem and the plan did not search it).
+struct BaseChoice {
+    enum class Kind { found, skip, fail } kind{Kind::skip};
+    std::filesystem::path base;
+    std::string why; ///< the SKIP or FAIL text
+};
+
+/// The first of `candidates`, in order, that `judge` says the plan searches. A candidate that `os_searchable` (an
+/// answer independent of the plan) says is on a searched filesystem, yet the plan did not search, is a failure with
+/// the plan's rows: the skip must never hide a plan that stopped searching what it should. Otherwise nothing is
+/// searched, and the skip text names each candidate and why it was not.
+inline BaseChoice choose_base(const std::vector<std::filesystem::path>& candidates,
+                              const std::function<Judgement(const std::filesystem::path&)>& judge,
+                              const std::function<bool(const std::filesystem::path&)>& os_searchable) {
+    std::string tried;
+    for (const auto& c : candidates) {
+        const Judgement j = judge(c);
+        if (j.verdict == BaseVerdict::searched)
+            return {BaseChoice::Kind::found, c, {}};
+        if (os_searchable(c))
+            return {BaseChoice::Kind::fail, {},
+                    "the OS says " + c.string() + " is on a filesystem the plan searches, yet the plan did not search it:\n" +
+                        j.detail};
+        tried += "\n  " + c.string() + ": " + (j.verdict == BaseVerdict::refused ? "its filesystem is refused:\n" : "") + j.detail;
+    }
+    return {BaseChoice::Kind::skip, {},
+            "no directory on this host is on a filesystem the files plugin searches; tried:" + tried};
+}
+
+#if !defined(_WIN32)
+/// The directory a case that runs the loaded plugin over a Fixture builds its tree under: the build root, else the
+/// temp directory, else /var/tmp, the first the plan searches (a runner may keep its workspace and /tmp on tmpfs,
+/// which the plan refuses). Skips, or fails, as choose_base says.
+inline std::filesystem::path searched_fixture_base() {
     namespace fs = std::filesystem;
     std::vector<fs::path> candidates{default_fixture_base()};
     std::error_code ec;
-    if (const auto t = fs::canonical(fs::temp_directory_path(), ec); !ec)
-        candidates.push_back(t);
-    if (const auto v = fs::canonical("/var/tmp", ec); !ec)
-        candidates.push_back(v);
-    for (const auto& c : candidates)
-        if (host_judgement(c).verdict == BaseVerdict::searched)
-            return c;
-    return std::nullopt;
+    for (const fs::path& next : {fs::temp_directory_path(), fs::path{"/var/tmp"}}) {
+        const auto c = fs::canonical(next, ec);
+        if (!ec && std::ranges::find(candidates, c) == candidates.end())
+            candidates.push_back(c);
+    }
+    const BaseChoice choice = choose_base(candidates, host_judgement, filesystem_is_searchable);
+    if (choice.kind == BaseChoice::Kind::skip)
+        SKIP(choice.why);
+    if (choice.kind == BaseChoice::Kind::fail)
+        FAIL(choice.why);
+    return choice.base;
 }
+#endif
 
 } // namespace yuzu::file_search_test
