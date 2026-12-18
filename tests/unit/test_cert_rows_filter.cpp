@@ -473,6 +473,16 @@ TEST_CASE("cert_rows: a coverage row carries every reason the source met, counte
     CHECK(cert::coverage_row("a", "file", "complete", "", 2, "ro|ws\nx") == "coverage|a|file|complete|-|ro\\|ws x=2");
 }
 
+TEST_CASE("cert_rows: a gap row names the source, the reason and the place, and clamps the place", "[cert_rows]") {
+    CHECK(cert::gap_row("walk:/home", "permission_denied", "/home/a/b.pem") == "gap|walk:/home|permission_denied|/home/a/b.pem");
+    CHECK(cert::gap_row("walk:/home", "unreadable_file", "/a|b\nc") == "gap|walk:/home|unreadable_file|/a\\|b c");
+    const std::string longest = cert::gap_row(std::string(5000, '|'), std::string(500, 'x'), std::string(5000, '|'));
+    CHECK(longest.size() <= cert::kMaxRowBytes);
+    CHECK(cert::gap_row("a", "r", std::string(cert::kMaxGapAtBytes + 100, 'p')).size() ==
+          std::string("gap|a|r|").size() + cert::kMaxGapAtBytes);
+    CHECK(std::ranges::count(cert::kRowKinds, std::string_view{"gap"}) == 1);
+}
+
 TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shapes", "[cert_rows]") {
     CHECK(cert::coverage_row("win:LocalMachine\\Root", "machine", "complete", "", 12) ==
           "coverage|win:LocalMachine\\Root|machine|complete|-|objects=12");
@@ -483,7 +493,7 @@ TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shap
           "discover|ok|-|seq=3|q=01234567|as_of=-|coverage=complete");
     CHECK(cert::trailer_row("invalid", "bad_cursor", 0, "deadbeef", 1767225600, false) ==
           "discover|invalid|bad_cursor|seq=0|q=deadbeef|as_of=2026-01-01T00:00:00Z|coverage=partial");
-    CHECK(cert::kRowKinds.size() == 11);
+    CHECK(cert::kRowKinds.size() == 12);
 }
 
 TEST_CASE("cert_rows: every key in the table is matched by at least one predicate", "[cert_rows][cert_filter]") {

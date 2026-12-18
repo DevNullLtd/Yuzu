@@ -4,7 +4,7 @@
 discover's result columns and filters, takes its one keystore password by reference (ADR-3011), and states the window,
 tiers, depth and unsupported formats the code holds; the walk definition states the bounds of certificates_walk.hpp):
 the row_kind-first field_1..field_N columns against the row shapes
-agents/shared/cert_rows.hpp documents and writes, the eleven row kinds, every parameter and its bound
+agents/shared/cert_rows.hpp documents and writes, the twelve row kinds, every parameter and its bound
 against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
 added there without a definition entry fails here), the approval mode against the catalogue gate, the
 wording that must not drift, and the roadmap acceptance that nothing shipped under content/ seeds a result
@@ -157,9 +157,9 @@ class CertificatesDiscoverColumns(unittest.TestCase):
         names = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
         self.assertEqual(names, ["row_kind"] + [f"field_{i}" for i in range(1, widest + 1)])
 
-    def test_row_kind_values_are_the_eleven_shapes_cert_rows_writes(self):
+    def test_row_kind_values_are_the_twelve_shapes_cert_rows_writes(self):
         kinds = _row_kinds()
-        self.assertEqual(len(kinds), 11)
+        self.assertEqual(len(kinds), 12)
         row_kind = _definition()["spec"]["result"]["columns"][0]
         self.assertEqual(row_kind["values"], kinds)
         self.assertEqual(sorted(_row_shapes()), sorted(kinds), "the banner documents every kind and no other")

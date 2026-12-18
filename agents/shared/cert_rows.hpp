@@ -15,7 +15,8 @@
  *   occ|id|occ_id|source_kind|source_id|store_id|store_or_path|user|container|alias|ordinal|offset
  *   prop|id|occ_id|key|type|value|len
  *   bytes|id|offset|total|base64
- *   coverage|source_id|source_kind|state|reason|objects=n
+ *   coverage|source_id|source_kind|state|reasons|objects=n
+ *   gap|source_id|reason|at
  *   cursor|token
  *   discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial
  *
@@ -93,6 +94,10 @@ inline constexpr std::size_t kCoverageRowBytes = 2048;
 inline constexpr std::size_t kMaxIdentityFieldBytes = 4096;
 /// A source id in a coverage row is written at most this long.
 inline constexpr std::size_t kMaxCoverageIdBytes = 256;
+/// The place a gap row names (the path of a file, directory or link the source could not read) is written at most this long.
+inline constexpr std::size_t kMaxGapAtBytes = 1024;
+/// The most gap rows one source writes in one slice; the coverage row's counts are the authority for what went unnamed.
+inline constexpr std::size_t kMaxGapRowsPerSource = 32;
 /// A field or property key; the key table's own keys and the dynamic ones are all shorter.
 inline constexpr std::size_t kMaxKeyBytes = 96;
 
@@ -407,8 +412,8 @@ inline constexpr std::string_view kDynamicKeyPrefixes[] = {
     return false;
 }
 
-inline constexpr std::array<std::string_view, 11> kRowKinds = {
-    "cert", "ext", "name", "san", "field", "occ", "prop", "bytes", "coverage", "cursor", "discover"};
+inline constexpr std::array<std::string_view, 12> kRowKinds = {
+    "cert", "ext", "name", "san", "field", "occ", "prop", "bytes", "coverage", "gap", "cursor", "discover"};
 
 // ---- row text ----
 
@@ -490,6 +495,17 @@ inline void put_inline(std::string& row, std::string_view v) {
 static_assert(8 + 6 + kEscape * (kMaxCoverageIdBytes + 3 * kToken + kMaxReasonsListBytes) + kNumberBytes <=
                   kCoverageRowBytes,
               "a coverage row fits kCoverageRowBytes");
+
+/// One place a source could not read: `gap|source_id|reason|at`. `at` is the path of the unread file, directory or
+/// link, clamped to kMaxGapAtBytes. It is written only for a gap that names a place, never logged.
+[[nodiscard]] inline std::string gap_row(std::string_view source_id, std::string_view reason, std::string_view at) {
+    std::string row = "gap";
+    detail::put(row, source_id, kMaxCoverageIdBytes);
+    detail::put(row, reason, kToken);
+    detail::put(row, at, kMaxGapAtBytes);
+    return row;
+}
+static_assert(3 + 3 + kEscape * (kMaxCoverageIdBytes + kToken + kMaxGapAtBytes) <= kMaxRowBytes, "a gap row fits a row");
 
 [[nodiscard]] inline std::string cursor_row(std::string_view token) {
     std::string row = "cursor";

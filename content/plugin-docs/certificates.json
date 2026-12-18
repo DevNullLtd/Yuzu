@@ -1329,7 +1329,7 @@
     {
       "columns": [
         {
-          "description": "Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice).",
+          "description": "Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).",
           "example": "cert",
           "name": "row_kind",
           "platforms": [
@@ -1348,12 +1348,13 @@
             "prop",
             "bytes",
             "coverage",
+            "gap",
             "cursor",
             "discover"
           ]
         },
         {
-          "description": "cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.",
+          "description": "cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.",
           "example": "0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d",
           "name": "field_1",
           "platforms": [
@@ -1365,7 +1366,7 @@
           "values": null
         },
         {
-          "description": "cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or \"-\".",
+          "description": "cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or \"-\".",
           "example": "x509",
           "name": "field_2",
           "platforms": [
@@ -1377,7 +1378,7 @@
           "values": null
         },
         {
-          "description": "cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). discover: seq=<n>, the slice number.",
+          "description": "cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.",
           "example": "ok",
           "name": "field_3",
           "platforms": [
@@ -1758,7 +1759,7 @@
     {
       "columns": [
         {
-          "description": "Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice).",
+          "description": "Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).",
           "example": "cert",
           "name": "row_kind",
           "platforms": [
@@ -1777,12 +1778,13 @@
             "prop",
             "bytes",
             "coverage",
+            "gap",
             "cursor",
             "discover"
           ]
         },
         {
-          "description": "cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.",
+          "description": "cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.",
           "example": "0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d",
           "name": "field_1",
           "platforms": [
@@ -1794,7 +1796,7 @@
           "values": null
         },
         {
-          "description": "cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or \"-\".",
+          "description": "cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or \"-\".",
           "example": "x509",
           "name": "field_2",
           "platforms": [
@@ -1806,7 +1808,7 @@
           "values": null
         },
         {
-          "description": "cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). discover: seq=<n>, the slice number.",
+          "description": "cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.",
           "example": "ok",
           "name": "field_3",
           "platforms": [
@@ -1919,7 +1921,7 @@
     {
       "columns": [
         {
-          "description": "Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice).",
+          "description": "Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).",
           "example": "cert",
           "name": "row_kind",
           "platforms": [
@@ -1938,12 +1940,13 @@
             "prop",
             "bytes",
             "coverage",
+            "gap",
             "cursor",
             "discover"
           ]
         },
         {
-          "description": "cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.",
+          "description": "cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.",
           "example": "0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d",
           "name": "field_1",
           "platforms": [
@@ -1955,7 +1958,7 @@
           "values": null
         },
         {
-          "description": "cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). discover: the reason, or \"-\".",
+          "description": "cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). gap: the reason, one token of the closed list. discover: the reason, or \"-\".",
           "example": "x509",
           "name": "field_2",
           "platforms": [
@@ -1967,7 +1970,7 @@
           "values": null
         },
         {
-          "description": "cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). discover: seq=<n>, the slice number.",
+          "description": "cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.",
           "example": "ok",
           "name": "field_3",
           "platforms": [
