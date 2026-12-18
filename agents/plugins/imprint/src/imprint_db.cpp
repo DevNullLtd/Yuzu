@@ -1759,7 +1759,7 @@ std::expected<EnumerationStore, std::string>
 ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                              std::span<const EnumeratedFile> entries,
                              std::span<const CoverageNote> notes, const BaselineProgress& next,
-                             int64_t now) {
+                             int64_t now, std::span<const AbsentName> removals) {
     if (next.policy != fence.policy)
         return std::unexpected("the next position was planned under another policy than the fence");
     // Not in_write_txn: a store that is full must keep nothing and still answer `no_space`, not a
@@ -1827,6 +1827,29 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
         if (auto added = add_path_locked(*file_row, dir_rows.at(e.dir), e.name, stmts); !added)
             return fail(std::move(added.error()));
     }
+
+    // The names the listings no longer hold: each goes with the file it leaves without a name, and a
+    // directory is marked, to be purged in bounded batches.
+    std::vector<int64_t> doomed;
+    for (const auto& gone : removals) {
+        if (gone.is_dir) {
+            doomed.push_back(gone.row);
+            continue;
+        }
+        const auto freed = stmts.select("DELETE FROM paths WHERE path_row = ?1 AND name = ?2 RETURNING file_row, 0",
+                                        gone.row, std::string_view{gone.name});
+        if (!freed)
+            return fail(std::move(freed.error()));
+        for (const auto& [file_row, unused] : *freed) {
+            if (auto r = stmts.write("DELETE FROM files WHERE file_row = ?1 AND NOT EXISTS "
+                                     "(SELECT 1 FROM paths WHERE file_row = ?1)",
+                                     file_row);
+                !r)
+                return fail(std::move(r.error()));
+        }
+    }
+    if (auto r = doom_dirs_locked(volume_id, doomed); !r)
+        return fail(std::move(r.error()));
 
     auto held = select_pairs(db_.get(), "SELECT count(*), 0 FROM coverage WHERE volume_id = ?1", volume_id);
     if (!held)

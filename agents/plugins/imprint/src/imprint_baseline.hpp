@@ -370,6 +370,7 @@ inline constexpr int64_t kMaxStalls = 3;
 
 enum class SliceOutcome {
     more,        // the position moved; more of the volume remains
+    removing,    // a batch of names the listings lacked was removed; the position stands and the range is listed again
     finished,    // the walk reached its end: the volume is enumerated
     yielded,     // the device is busy: the position is committed and the step ends
     stalled,     // the position would not move: the walk was ended with a gap row

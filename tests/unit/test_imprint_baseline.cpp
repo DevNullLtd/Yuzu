@@ -412,6 +412,15 @@ struct Rig {
         st.ctime_s = 1'700'000'100;
         stamps[path] = st;
     }
+    /// Removes a file or an emptied directory's listing entry, as a delete on the volume would.
+    void remove(const std::string& path) {
+        const auto cut = path.rfind('/');
+        std::erase_if(tree.dirs[path.substr(0, cut)], [&](const fsw::DirEntry& e) { return e.name == path.substr(cut + 1); });
+        tree.files.erase(path);
+        stamps.erase(path);
+    }
+    /// Starts the volume's walk over from its root, as another pass over the volume does.
+    void rewalk() { REQUIRE(db->reset_progress(fence, volume_id, "", now).value() == FencedWrite::stored); }
     void add_placeholder(const std::string& path, std::uint64_t listing_id) {
         tree.add_file(path, "");
         placeholders.insert(path);
@@ -588,6 +597,75 @@ std::string host_dir(std::string posix) {
 }
 
 } // namespace
+
+TEST_CASE("imprint baseline: a walk over a volume removes the names it no longer lists", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a/x", 11);
+    r.add_file("/r/a/y", 12);
+    r.add_file("/r/b/z", 13);
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 3);
+
+    // A deleted file: its name and the file go, the others stay.
+    r.remove("/r/a/y");
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(r.text("SELECT count(*) FROM files") == "2");
+
+    // A file replaced by a link: the name no longer holds a file.
+    r.remove("/r/a/x");
+    r.tree.add_link("/r/a/x");
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
+
+    // A deleted subdirectory: its directory is marked, and its rows go in batches.
+    r.remove("/r/b");
+    r.tree.dirs.erase("/r/b");
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(r.removal_marked());
+    r.drain(r.fence);
+    CHECK(*r.db->entry_count() == 0);
+}
+
+TEST_CASE("imprint baseline: an unreadable directory keeps its rows and gets its failed row", "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a/x", 11);
+    r.add_file("/r/a/y", 12);
+    r.enumerate_all();
+    r.tree.dirs.erase("/r/a"); // the listing of /r/a now fails
+    r.rewalk();
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(has(r.coverage_of_volume(), "failed dir_unreadable /r/a"));
+}
+
+TEST_CASE("imprint baseline: a directory that held more than a batch of names is emptied over several slices",
+          "[imprint][baseline]") {
+    Rig r;
+    const int total = 3 * static_cast<int>(kPurgeBatchRows) + 1;
+    for (int i = 0; i < total; ++i)
+        r.add_file(std::format("/r/big/f{:05}", i), static_cast<std::uint64_t>(100 + i));
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == total);
+    for (int i = 0; i < total; ++i)
+        r.remove(std::format("/r/big/f{:05}", i));
+    r.rewalk();
+    const std::string cursor_before = r.progress().walk_cursor;
+    for (int slice = 1; slice <= 3; ++slice) {
+        INFO("slice " << slice);
+        CHECK(r.slice() == SliceOutcome::removing);
+        CHECK(*r.db->entry_count() == total - slice * static_cast<int>(kPurgeBatchRows));
+        CHECK(r.progress().walk_cursor == cursor_before); // the position stands
+        CHECK(r.progress().stalls == 0);
+        if (slice == 2)
+            r.reopen(); // a stop between batches resumes where it was
+    }
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 0);
+}
 
 TEST_CASE("imprint baseline: a slice stores every name, a hard link as two names of one file", "[imprint][baseline]") {
     Rig r;

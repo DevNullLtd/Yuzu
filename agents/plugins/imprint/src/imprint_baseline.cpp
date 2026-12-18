@@ -108,8 +108,53 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         return true;
     };
     const auto unanswered = [&fs] { return fs.unanswered ? fs.unanswered() : Unanswered::none; };
+    // The stored names each accepted directory page lacks. A cut page asks only through its last completed
+    // name; a directory that begins again drops what the slice collected at or under it. One past a batch
+    // ends the slice: that batch is removed and the same range is listed again.
+    struct Removal {
+        std::string dir;
+        AbsentName name;
+    };
+    std::vector<Removal> removals;
+    bool removals_unread = false;
+    const auto over_batch = [&] { return removals.size() > static_cast<std::size_t>(kPurgeBatchRows); };
+    fsw::OrderedPageHooks page_hooks;
+    page_hooks.before = [&](const std::string& dir, bool begins_again) {
+        if (!begins_again)
+            return;
+        const std::string rel = relative_dir(dir, unit.mount_path);
+        std::erase_if(removals, [&](const Removal& r) {
+            return rel.empty() || r.dir == rel || (r.dir.size() > rel.size() && r.dir.starts_with(rel) && r.dir[rel.size()] == '/');
+        });
+    };
+    page_hooks.after = [&](const fsw::OrderedPage& page) {
+        if (over_batch() || removals_unread)
+            return;
+        NameRange range{page.floor.name, page.floor.inclusive, std::nullopt};
+        if (!page.whole)
+            range.through = page.through;
+        else if (!page.last)
+            range.through = page.entries.empty() ? std::string{} : page.entries.back().name;
+        if (range.through && range.through->empty())
+            return; // nothing of the page was completed
+        std::vector<ListedName> listed;
+        listed.reserve(page.entries.size());
+        for (const auto& e : page.entries)
+            listed.push_back({e.name, e.gap || e.type == fsw::DirEntry::Type::file,
+                              e.gap || e.type == fsw::DirEntry::Type::dir});
+        const std::string rel = relative_dir(page.dir, unit.mount_path);
+        auto absent = ctx.db.absent_in_range(volume_id, rel, range, listed, static_cast<std::size_t>(kPurgeBatchRows));
+        if (!absent) {
+            spdlog::warn("Imprint: the stored names of a directory could not be read: {}", absent.error());
+            removals_unread = true;
+            return;
+        }
+        for (auto& name : *absent)
+            removals.push_back({rel, std::move(name)});
+    };
     const std::function<bool()> rows_full = [&] {
-        return ctx.stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes;
+        return ctx.stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes ||
+               over_batch();
     };
 
     fsw::WalkLimits limits;
@@ -124,8 +169,10 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
             return SliceOutcome::store_error;
         }
         walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
-                                   fsw::kMaxOrderedRetainedBytes, rows_full);
+                                   fsw::kMaxOrderedRetainedBytes, rows_full, &page_hooks);
     }
+    if (removals_unread)
+        return SliceOutcome::store_error;
     // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
     // is a stall of this position; at kMaxStalls the slice is kept, its gap with it, so the walk moves past what
     // does not answer. (A shutdown also ends a wait at TimedOut: no stall.)
@@ -140,6 +187,27 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
                     spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
             }
             return SliceOutcome::unanswered;
+        }
+    }
+
+    if (over_batch()) {
+        // A batch of removals and nothing else: the position stands, so the next slice lists the same range
+        // again and the removed rows are not found a second time. It is no stall.
+        std::vector<AbsentName> batch;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(kPurgeBatchRows); ++i)
+            batch.push_back(removals[i].name);
+        const auto removed = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, **stored, ctx.now, batch);
+        if (!removed) {
+            spdlog::warn("Imprint: removed names could not be stored: {}", removed.error());
+            return SliceOutcome::store_error;
+        }
+        switch (*removed) {
+        case EnumerationStore::stored:
+            return SliceOutcome::removing;
+        case EnumerationStore::stale:
+            return SliceOutcome::stale;
+        case EnumerationStore::no_space:
+            return SliceOutcome::no_space;
         }
     }
 
@@ -182,7 +250,11 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     if (outcome == SliceOutcome::more && governor.yield_due())
         outcome = SliceOutcome::yielded;
 
-    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, entries, notes, next, ctx.now);
+    std::vector<AbsentName> gone;
+    gone.reserve(removals.size());
+    for (auto& r : removals)
+        gone.push_back(std::move(r.name));
+    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, entries, notes, next, ctx.now, gone);
     if (!result) {
         spdlog::warn("Imprint: a baseline slice could not be stored: {}", result.error());
         return SliceOutcome::store_error;
@@ -767,6 +839,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
         switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor)) {
         case SliceOutcome::more:
+        case SliceOutcome::removing:
         case SliceOutcome::finished:
         case SliceOutcome::stalled:
             state.entries_since_pass = true;

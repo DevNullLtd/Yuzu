@@ -565,13 +565,15 @@ public:
                    int64_t now);
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
     /// several, its directories created as needed), the coverage notes and the volume's next walk
-    /// position. `fence` is checked first and `next.policy` must equal it. Every failure keeps
+    /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
+    /// with the file it leaves without a name, and each absent child directory is marked for removal.
+    /// `fence` is checked first and `next.policy` must equal it. Every failure keeps
     /// nothing, the earlier position included. A volume that already holds the coverage ceiling
     /// takes a note that would add a row as one `coverage_full` gap row on its mount instead.
     [[nodiscard]] std::expected<EnumerationStore, std::string>
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
-                      const BaselineProgress& next, int64_t now);
+                      const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {});
     /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
