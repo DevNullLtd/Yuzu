@@ -57,6 +57,13 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     const bool table_ok = network_mounts.has_value();
     const FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
+    // The trust and p11-kit roots read each other's files, so a link from one into another is read there
+    auto read_roots = std::make_shared<std::vector<std::string>>();
+    for (const auto root : kLinuxTrustRoots)
+        read_roots->emplace_back(root);
+    for (const auto root : kLinuxP11KitRoots)
+        read_roots->emplace_back(root);
+
     const auto add = [&](std::string_view root, bool p11kit_only) {
         std::string id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
         if (!table_ok) { // no mount table: no leg, and a failed source that keeps its id and kind
@@ -66,11 +73,12 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
         Source s;
         s.id = std::move(id);
         s.kind = "trust";
-        s.read = file_reader(FileRoot{s.id, s.kind, std::string(root), std::string(root),
-                                      [p11kit_only](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
-                                          return parse_cert_file(name, bytes, budget, p11kit_only);
-                                      }},
-                             leg);
+        FileRoot fr{s.id, s.kind, std::string(root), std::string(root),
+                    [p11kit_only](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
+                        return parse_cert_file(name, bytes, budget, p11kit_only);
+                    }};
+        fr.read_roots = read_roots;
+        s.read = file_reader(std::move(fr), leg);
         plan.push_back(std::move(s));
     };
     for (const auto root : kLinuxTrustRoots)

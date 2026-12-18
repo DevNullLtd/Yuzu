@@ -43,8 +43,11 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <new>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -778,6 +781,123 @@ TEST_CASE("discover file leg: a root the check refuses says why, and no entry of
         CHECK(lists == 0);
         CHECK(reads == 0);
     }
+}
+
+TEST_CASE("discover links: the text of a link resolves lexically against the directory it sits in", "[certificates_discover_legs]") {
+    using cd::detail::inside_roots;
+    using cd::detail::link_target;
+    CHECK(link_target("/etc/ssl/certs/a.pem", "/usr/share/ca/a.crt") == std::optional<std::string>{"/usr/share/ca/a.crt"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "b.pem") == std::optional<std::string>{"/etc/ssl/certs/b.pem"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "../../ca/a.crt") == std::optional<std::string>{"/etc/ca/a.crt"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "./x//y/./z") == std::optional<std::string>{"/etc/ssl/certs/x/y/z"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "/a/b/../c") == std::optional<std::string>{"/a/c"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "/") == std::optional<std::string>{"/"});
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", "../../../../../x").has_value()); // climbs above /
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", "/..").has_value());
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", "").has_value());
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", std::string_view("a\0b", 3)).has_value());
+
+    const std::vector<std::string> roots = {"/etc/ssl/certs", "/usr/share/ca/", "/p"};
+    CHECK(inside_roots("/etc/ssl/certs", roots));
+    CHECK(inside_roots("/etc/ssl/certs/x/y", roots));
+    CHECK(inside_roots("/usr/share/ca", roots)); // a root spelled with a trailing slash
+    CHECK(inside_roots("/usr/share/ca/mozilla/a.crt", roots));
+    CHECK_FALSE(inside_roots("/etc/ssl/certsx", roots)); // a component boundary, not a prefix
+    CHECK_FALSE(inside_roots("/etc/ssl", roots));
+    CHECK_FALSE(inside_roots("/pp", roots));
+    CHECK(inside_roots("/anything", {"/"}));
+}
+
+TEST_CASE("discover links: a skipped link into a sibling root is read there, any other is a gap naming the link",
+          "[certificates_discover_legs]") {
+    // a trust directory of links, as a distribution's /etc/ssl/certs is: the leg lists links only, and answers each one's text
+    const std::map<std::string, std::optional<std::string>> texts = {
+        {"into_sibling", "/usr/share/ca-certificates/mozilla/a.crt"},
+        {"into_self", "b.pem"},
+        {"up_and_over", "../../../usr/share/ca-certificates/mozilla/c.crt"},
+        {"outside", "/opt/elsewhere/d.crt"},
+        {"climbs", "../../../../../../e.crt"},
+        {"unread", std::nullopt},
+    };
+    std::size_t reads = 0, lists = 0;
+    const auto make_leg = [&] {
+        cd::FileLeg leg;
+        leg.fs.list = [&](const std::string&, std::size_t) {
+            ++lists;
+            cd::fsw::ListResult r;
+            for (const auto& [name, text] : texts) {
+                cd::fsw::DirEntry e;
+                e.name = name;
+                e.type = cd::fsw::DirEntry::Type::link;
+                r.entries.push_back(std::move(e));
+            }
+            return r;
+        };
+        leg.fs.read_link = [&](const std::string& dir, const std::string& name) {
+            ++reads;
+            CHECK(dir == "/etc/ssl/certs");
+            return texts.at(name);
+        };
+        leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+        return leg;
+    };
+    const auto read_with = [&](std::shared_ptr<const std::vector<std::string>> roots) {
+        cd::FileRoot root{"test:/etc/ssl/certs", "trust", "/etc/ssl/certs", "/etc/ssl/certs",
+                          [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
+        root.read_roots = std::move(roots);
+        return cd::file_reader(root, make_leg())("", 256, 1u << 24);
+    };
+
+    const auto roots = std::make_shared<const std::vector<std::string>>(
+        std::vector<std::string>{"/etc/ssl/certs", "/usr/share/ca-certificates"});
+    const cd::Chunk chunk = read_with(roots);
+    CHECK(chunk.ok);
+    CHECK(chunk.finished);
+    CHECK(chunk.items.empty());
+    std::set<std::string> named;
+    for (const auto& g : chunk.gaps) {
+        CHECK(g.state == cd::CoverageState::partial);
+        CHECK(g.reason.view() == "link_not_followed");
+        named.insert(g.at);
+    }
+    // the three that resolve outside every root, or not at all, are named by the link's own path; the target is never named
+    CHECK(named == std::set<std::string>{"/etc/ssl/certs/climbs", "/etc/ssl/certs/outside", "/etc/ssl/certs/unread"});
+    CHECK(chunk.gaps.size() == 3);
+    CHECK(reads == 6); // one read per skipped link
+
+    // the same directory with no roots named, or with no link text on the leg, is exactly what it was: links skipped silently
+    reads = 0;
+    const cd::Chunk silent = read_with(nullptr);
+    CHECK(silent.gaps.empty());
+    CHECK(reads == 0);
+    CHECK(read_with(std::make_shared<const std::vector<std::string>>()).gaps.empty());
+    CHECK(reads == 0);
+    CHECK(lists >= 3);
+}
+
+TEST_CASE("discover links: links past the walker's bound are one more gap with no path", "[certificates_discover_legs]") {
+    cd::FileLeg leg;
+    leg.fs.list = [](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        for (std::size_t i = 0; i < cd::fsw::kMaxOrderedLinks + 10; ++i) {
+            cd::fsw::DirEntry e;
+            e.name = "l" + std::to_string(100000 + i);
+            e.type = cd::fsw::DirEntry::Type::link;
+            r.entries.push_back(std::move(e));
+        }
+        return r;
+    };
+    leg.fs.read_link = [](const std::string&, const std::string&) { return std::optional<std::string>{"/certs/inside"}; }; // all inside
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                      [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
+    root.read_roots = std::make_shared<const std::vector<std::string>>(std::vector<std::string>{"/certs"});
+    const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
+    REQUIRE(chunk.gaps.size() == 1); // every kept link is read in a root; the ten the walk did not keep are not known to be
+    CHECK(chunk.gaps[0].reason.view() == "link_not_followed");
+    CHECK(chunk.gaps[0].at.empty());
 }
 
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",

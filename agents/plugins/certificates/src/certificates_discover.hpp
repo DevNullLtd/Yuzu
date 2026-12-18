@@ -844,9 +844,71 @@ struct FileRoot {
     /// OPTIONAL: the rule of the directory of a file, asked with the directory's absolute path (as the walker spells it)
     /// before `admit` judges a file's name. A null answer is the root's own rule; the pointer is valid while this root is.
     std::function<const DirRule*(std::string_view dir)> dir_rule{};
+    /// Every file root of the plan this root belongs to, itself included (absolute, no `..`). Set (and the leg answers link
+    /// text): each link the walk skips is judged by link_gap, and one whose text does not resolve inside one of these roots
+    /// is a `link_not_followed` gap naming the link, because nothing in the plan reads what it points at. Unset or empty: a
+    /// skipped link is not looked at (a Windows root reports links through `links_are_gaps`).
+    std::shared_ptr<const std::vector<std::string>> read_roots{};
 };
 
 namespace detail {
+
+/// Where the text of the link at `link_path` points, resolved lexically against the directory the link sits in: an absolute
+/// text as it is, a relative one under that directory, `.` dropped, `..` taking the component above. nullopt for an empty
+/// text, one that holds a NUL and one that climbs above `/`. No file is looked at, so a link in the way is not followed.
+[[nodiscard]] inline std::optional<std::string> link_target(std::string_view link_path, std::string_view text) {
+    if (text.empty() || text.find('\0') != std::string_view::npos)
+        return std::nullopt;
+    std::vector<std::string_view> parts;
+    const auto walk = [&parts](std::string_view path) {
+        std::size_t at = 0;
+        while (at <= path.size()) {
+            const auto slash = path.find('/', at);
+            const std::string_view part = path.substr(at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
+            if (part == "..") {
+                if (parts.empty())
+                    return false;
+                parts.pop_back();
+            } else if (!part.empty() && part != ".") {
+                parts.push_back(part);
+            }
+            if (slash == std::string_view::npos)
+                break;
+            at = slash + 1;
+        }
+        return true;
+    };
+    if (text.front() != '/' && !walk(link_path.substr(0, link_path.rfind('/') == std::string_view::npos ? 0 : link_path.rfind('/'))))
+        return std::nullopt;
+    if (!walk(text))
+        return std::nullopt;
+    std::string out;
+    for (const std::string_view part : parts) {
+        out += '/';
+        out += part;
+    }
+    return out.empty() ? std::string("/") : out;
+}
+
+/// Whether `path` is one of `roots` or lies under one, on a component boundary.
+[[nodiscard]] inline bool inside_roots(std::string_view path, const std::vector<std::string>& roots) {
+    return std::ranges::any_of(roots, [path](const std::string& r) {
+        std::string_view root = r;
+        while (root.size() > 1 && root.back() == '/')
+            root.remove_suffix(1);
+        return root == "/" || path == root || (path.size() > root.size() && path.starts_with(root) && path[root.size()] == '/');
+    });
+}
+
+/// The gap a skipped link makes: none when its text resolves inside a read root (that root reads what it points at); a
+/// `link_not_followed` gap naming the LINK (never its target) when it resolves outside every root, climbs above `/`, or its
+/// text was not read or is over the bound.
+[[nodiscard]] inline std::optional<SourceStatus> link_gap(const fsw::SkippedLink& link, const std::vector<std::string>& roots) {
+    if (link.text)
+        if (const auto target = link_target(link.path, *link.text); target && inside_roots(*target, roots))
+            return std::nullopt;
+    return SourceStatus{CoverageState::partial, "link_not_followed", link.path};
+}
 
 /// The bytes of a read as plain text, for the public file structure the plugin reads: the headers of a signed image
 /// (RangeReader::read) and the account list (read_small_file). The ONE plain copy out of the wiping type besides the SSH key
@@ -1190,6 +1252,8 @@ struct Located {
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
         limits.paged_dirs = root.paged_dirs;
+        const bool judge_links = root.read_roots && !root.read_roots->empty() && static_cast<bool>(leg.fs.read_link);
+        limits.report_links = judge_links;
         const auto budget_of = [&](std::uint64_t max_bytes, std::size_t chunk_bytes) {
             rd::ReadBudget b;
             b.max_bytes = max_bytes;
@@ -1545,6 +1609,13 @@ struct Located {
             detail::push_unique(chunk.gaps, {CoverageState::partial, "walk_budget"});
         if (root.links_are_gaps && res.stats.links_skipped != 0)
             detail::push_unique(chunk.gaps, {CoverageState::partial, "reparse_point_not_read"});
+        if (judge_links) { // a link no root of the plan reads past is a gap naming the link; more links than the walk keeps are one more
+            for (const fsw::SkippedLink& link : res.links)
+                if (auto gap = detail::link_gap(link, *root.read_roots))
+                    chunk.gaps.push_back(std::move(*gap));
+            if (res.links_dropped != 0)
+                detail::push_unique(chunk.gaps, {CoverageState::partial, "link_not_followed"});
+        }
         chunk.restarted = res.restarted;
         chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
         if (!found) {

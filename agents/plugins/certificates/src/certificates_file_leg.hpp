@@ -151,6 +151,7 @@ template <class PosixOf>
     };
     leg.fs.open_file = [posix_of](const std::string& path) { return posix_of().open_file(path); };
     leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    leg.fs.read_link = [posix_of](const std::string& dir, const std::string& name) { return posix_of().read_link(dir, name); };
     leg.root_state = [posix_of](const std::string& path) { return posix_of().root_state(path); };
     leg.read_chunk = bounded_chunk_reader(std::move(mounts));
     leg.stop = std::move(stop);
