@@ -20,6 +20,8 @@
 
 Neither action shells out or spawns a subprocess; both are native, in-process filesystem/config reads on every OS. This plugin is deliberately not a live log tail or a file-content reader: `get_log` re-reads the whole file on every call rather than streaming, and `get_key_files` reports paths, sizes and mtimes only — never file contents, including for the TLS private key it enumerates.
 
+The agent publishes `agent.data_dir` as UTF-8 text, and this plugin reads it as UTF-8 on every OS, so a data directory with a non-ASCII name resolves to the directory it names and the `file|<path>|...` rows carry that path in UTF-8.
+
 ```mermaid
 flowchart LR
   OP["Operator / workflow"] --> SRV["Server - authz: PluginSecret.Read get_log, Security.Read get_key_files"]

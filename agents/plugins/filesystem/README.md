@@ -139,6 +139,8 @@ How the "never followed" holds per OS. macOS opens every candidate with `O_NOFOL
 
 **Windows network and device paths are refused (lexical).** Every action funnels its path through `validate_path`/`validate_path_or_parent`, which on Windows refuse, before the path is stat'ed and again on the canonical result, a UNC path, a `\\?\UNC\`/`\\.\`/`\??\` spelling, a reserved DOS device name and a drive letter (`X:`, `X:file`, `X:\`) that is not `DRIVE_FIXED` (`agents/shared/local_path_policy.hpp`; `find_by_hash` applies the same drive-type rule to its root); a mapped network drive or removable/optical drive therefore reads as an invalid path. The Windows decision is lexical: a junction or directory symlink to a share is followed by the canonicalising call before the re-check can refuse it (a residual with no fix in this build, tracked as #8208; this plugin does not open handle-relative). `exists` refuses a lexical match with a single `error|path_refused:...` row, and an `exists` whose canonical re-check fails is a single error row too, never `exists|true` followed by an error. On Linux and macOS `validate_path` makes **no** network-mount check (operators legitimately read NFS paths and it runs several times per action); only `find_by_hash` and `search_dir` have a mount guard.
 
+**The agent's own data directory is refused under its UTF-8 name.** The agent publishes `agent.data_dir` as UTF-8 text and the reserved set reads that one key as UTF-8 (every other reserved key is the active code page's spelling), so a data directory whose name holds a character outside ASCII is protected from every reading action like any other, and a path below it is refused.
+
 ## OS capability
 
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
