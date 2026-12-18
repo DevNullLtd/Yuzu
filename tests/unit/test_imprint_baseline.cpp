@@ -1641,6 +1641,45 @@ TEST_CASE("imprint baseline: a row whose metadata differs from the file is refre
     CHECK(r.hashed_paths.size() == 1);
 }
 
+TEST_CASE("imprint baseline: a volume restored with the same identity rehashes the files that differ and writes nothing for the rest",
+          "[imprint][baseline][restore]") {
+    Rig r;
+    r.add_file("/r/same", 1, 10);
+    r.add_file("/r/grown", 2, 20);
+    r.add_file("/r/touched", 3, 30);
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    for (const char* name : {"same", "grown", "touched"})
+        REQUIRE(file_state(r, name) == "hashed//0");
+    const auto row_of_same = [&] {
+        return r.text("SELECT hash_state || '/' || hashed_at || '/' || changed_at || '/' || size || '/' || "
+                      "hex(sha256) FROM files f JOIN paths p ON p.file_row = f.file_row WHERE p.name = 'same'");
+    };
+    const std::string kept = row_of_same();
+
+    // The volume comes back from a copy: the same device, the same file ids, the same names; two of the files
+    // hold other sizes and times than the rows were read at.
+    r.stamps["/r/grown"].size = 21;
+    r.stamps["/r/touched"].mtime_s += 5;
+    r.rewalk();
+    r.enumerate_all();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+
+    // The rows the evidence says differ are armed again with no digest; the one it says is unchanged is not
+    // rewritten.
+    CHECK(file_state(r, "grown") == "pending//1");
+    CHECK(file_state(r, "touched") == "pending//1");
+    CHECK(row_of_same() == kept);
+    CHECK(file_state(r, "same") == "hashed//0");
+
+    r.hashed_paths.clear();
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/grown", "/r/touched"}); // only what differs is read again
+    CHECK(file_state(r, "grown") == "hashed//0");
+    CHECK(file_state(r, "touched") == "hashed//0");
+    CHECK(row_of_same() == kept);
+}
+
 TEST_CASE("imprint baseline: a refused, skipped or failed read is stored with its reason and no digest",
           "[imprint][baseline][digest]") {
     Rig r;
