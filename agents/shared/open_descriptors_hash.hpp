@@ -46,9 +46,9 @@ enum class DescriptorHashOutcome : std::uint8_t {
     ok,
     exited,                  ///< the process is gone
     exited_or_hidden,        ///< the process is not visible: gone, or hidden from this account
-    pid_reused,              ///< the pid now names another process than the listing's
-    descriptor_closed,       ///< the descriptor is no longer open
-    descriptor_reused,       ///< the descriptor now names another object than the listing's
+    pid_reused,              ///< the pid belongs to another process than the listing's
+    descriptor_closed,       ///< the descriptor is not open
+    descriptor_reused,       ///< the descriptor names another object than the listing's
     permission_denied,       ///< the OS refused this account
     not_regular,             ///< a directory, pipe, socket or device
     memfd,                   ///< anonymous memory, never a file
@@ -245,8 +245,8 @@ constexpr char ascii_lower(char c) noexcept {
 
 // ── a read that must not have raced a write ─────────────────────────────────
 
-/// The ONE rule after a read: the file's state is the same as before it and the bytes read are the
-/// size it had. Used by the descriptor hash, by the Linux and macOS image hashes and by the Windows
+/// The ONE rule after a read: the file's state equals its state at the start of the read and the bytes
+/// read are the size it had. Used by the descriptor hash, by the Linux and macOS image hashes and by the Windows
 /// image leg, so the four cannot disagree on what a stable read is.
 [[nodiscard]] constexpr bool read_was_stable(bool same_state, std::uint64_t bytes,
                                              std::uint64_t size) noexcept {

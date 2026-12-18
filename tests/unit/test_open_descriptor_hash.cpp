@@ -471,7 +471,7 @@ TEST_CASE("cache: a hit never skips the limit or a failed open of this request",
     CHECK(a.ask(token).from_cache); // the entry was never dropped by a refusal
 }
 
-TEST_CASE("cache: a descriptor number that now names another file misses",
+TEST_CASE("cache: a descriptor number that names another file misses",
           "[open_descriptors][bounded_os_call][agent]") {
     Asker a;
     const auto token = fresh_token();
@@ -617,7 +617,7 @@ TEST_CASE("a memfd is refused and never read", "[open_descriptors][bounded_os_ca
 }
 #endif
 
-TEST_CASE("a descriptor number that was closed or now names another file is refused",
+TEST_CASE("a descriptor number that was closed or names another file is refused",
           "[open_descriptors][bounded_os_call][agent]") {
     HeldFile first;
     HeldFile second;

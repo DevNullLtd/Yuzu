@@ -663,7 +663,7 @@ TEST_CASE("pinned descriptor: a cache hit is asked after the data open and reads
     CHECK(recorder.keys[0] == descriptor_identity_key(p.data.facts)); // the data stat is the identity
     CHECK(recorder.stored.empty()); // a hit stores nothing
 
-    // No cache, and a cache with no hooks, hash as before.
+    // No cache, and a cache with no hooks, hash with no lookup and no store.
     Process none;
     CHECK(hash_pinned_descriptor(none.source(), kStart, kDescriptor, kInode, 1 << 20, HashClock::now() + kFar)
               .from_cache == false);
