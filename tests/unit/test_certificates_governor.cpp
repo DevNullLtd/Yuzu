@@ -115,6 +115,87 @@ TEST_CASE("governor log: a slice a read of which did not answer writes one info 
     CHECK(logged_at(spdlog::level::info, [] { cg::log_unanswered("walk", "/etc/passwd secret"); }).find("passwd") == std::string::npos);
 }
 
+TEST_CASE("governor load check: a reading that did not finish refuses the call, and a finished clear one admits it",
+          "[certificates_governor][load]") {
+    namespace fsr = yuzu::shared::file_search;
+    using Reading = std::optional<yuzu::shared::DeviceLoadReading>;
+    const auto sleep = [](std::chrono::milliseconds) {};
+    const auto clear = [] {
+        yuzu::shared::DeviceLoadReading r;
+        r.cpu_pct = 5;
+        r.disk_ms = 1;
+        r.memory_pct = 10;
+        return Reading{r};
+    };
+    // the check as the plugin makes it: a tracker over the watch's reader, then the watch's verdict
+    struct Verdict {
+        bool tracker_busy, refused, unfinished;
+        std::string log;
+    };
+    const auto check = [&](cg::LoadWatch::Read read) {
+        Verdict v{};
+        v.log = logged_at(spdlog::level::info, [&] {
+            cg::LoadWatch watch(std::move(read));
+            fsr::LoadTracker load(fsr::LoadLimits{}, watch.reader(), 0);
+            v.tracker_busy = load.precheck(sleep);
+            v.refused = cg::refused_by_load("scan", v.tracker_busy, watch);
+            v.unfinished = watch.unfinished();
+        });
+        return v;
+    };
+
+    // a reader that never finishes: the tracker reads it as every signal unchecked (not busy), the watch refuses the call
+    const Verdict hung = check([] { return Reading{}; });
+    CHECK_FALSE(hung.tracker_busy);
+    CHECK(hung.unfinished);
+    CHECK(hung.refused);
+    CHECK(hung.log.find("certificates: scan device busy, load reading unfinished, answered busy") != std::string::npos);
+    CHECK(std::ranges::count(hung.log, '\n') == 1); // the refusal's one line
+
+    // the control: a reader that finishes and reads clear admits the call and writes nothing
+    const Verdict fine = check(clear);
+    CHECK_FALSE(fine.tracker_busy);
+    CHECK_FALSE(fine.unfinished);
+    CHECK_FALSE(fine.refused);
+    CHECK(fine.log.empty());
+
+    // the last reading decides: a baseline reading that did not finish, then one that did, admits the call
+    int reads = 0;
+    const Verdict recovered = check([&] { return ++reads == 1 ? Reading{} : clear(); });
+    CHECK(reads == 2);
+    CHECK_FALSE(recovered.refused);
+    // ... and the reverse: a first reading that finished and a second that did not refuses it
+    reads = 0;
+    const Verdict lost = check([&] {
+        ++reads;
+        if (reads == 1) {
+            yuzu::shared::DeviceLoadReading r;
+            r.memory_pct = 10; // no rates: the baseline, so the check takes a second reading
+            return Reading{r};
+        }
+        return Reading{};
+    });
+    CHECK(reads == 2);
+    CHECK(lost.refused);
+
+    // a busy device is refused by the tracker, and its line is the load line the caller writes, not this one
+    const Verdict busy = check([] {
+        yuzu::shared::DeviceLoadReading r;
+        r.cpu_pct = 99;
+        r.disk_ms = 1;
+        r.memory_pct = 10;
+        return Reading{r};
+    });
+    CHECK(busy.tracker_busy);
+    CHECK(busy.refused);
+    CHECK(busy.log.empty());
+
+    // admission: a call the slot admitted whose load reading did not finish is answered busy|device_busy
+    cg::LoadWatch watch([] { return Reading{}; });
+    fsr::LoadTracker load(fsr::LoadLimits{}, watch.reader(), 0);
+    CHECK(cg::admit(true, [&] { return cg::refused_by_load("walk", load.precheck(sleep), watch); }) == cg::busy::kDevice);
+}
+
 TEST_CASE("governor hold stamp: a refused call reads how long the holder has had the slot", "[certificates_governor]") {
     using std::chrono::milliseconds;
     using std::chrono::seconds;

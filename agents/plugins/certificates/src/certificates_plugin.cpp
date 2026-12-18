@@ -2289,23 +2289,26 @@ yuzu::shared::SecretArray<yuzu::shared::sealed_token::kKeyBytes> discover_key() 
 
 /// One device-load reading per call against a baseline the reader keeps: the rates (processor, disk) need two readings,
 /// so the first check of a call waits out its precheck window for the second. A reading the agent could not finish is
-/// every signal unchecked, which is not busy.
-yuzu::shared::file_search::LoadReader baselined_load_reader() {
-    return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
-        return yuzu::agent::keep_load_read(baseline,
-                                           yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
+/// empty: the check judges it as every signal unchecked and refuses the call (certificates_governor.hpp, LoadWatch).
+yuzu::certificates_governor::LoadWatch::Read baselined_load_read() {
+    return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable -> std::optional<yuzu::shared::DeviceLoadReading> {
+        const auto read = yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline);
+        if (read.status != yuzu::agent::BoundedStatus::Completed)
+            return std::nullopt;
+        return yuzu::agent::keep_load_read(baseline, read);
     };
 }
 
-/// The device-load check ahead of one `discover`, `scan` or `protocols` call: true when the device reads busy, and the
-/// refusal is logged with the signals and values that made it so. The walk keeps its tracker for the slice (its governor
-/// samples it) and calls `precheck` itself.
+/// The device-load check ahead of one `discover`, `scan` or `protocols` call: true when the device reads busy or its load
+/// could not be read, and the refusal is logged with the signals and values that made it so. The walk keeps its tracker
+/// for the slice (its governor samples it) and calls `precheck` itself.
 bool device_refuses_call(std::string_view action) {
-    yuzu::shared::file_search::LoadTracker load(yuzu::shared::file_search::LoadLimits{}, baselined_load_reader(), 0);
-    const bool refused = load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
-    if (refused)
+    yuzu::certificates_governor::LoadWatch watch(baselined_load_read());
+    yuzu::shared::file_search::LoadTracker load(yuzu::shared::file_search::LoadLimits{}, watch.reader(), 0);
+    const bool busy = load.precheck([](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); });
+    if (busy)
         yuzu::certificates_governor::log_load(action, load.report(), "busy");
-    return refused;
+    return yuzu::certificates_governor::refused_by_load(action, busy, watch);
 }
 
 /// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
@@ -2463,7 +2466,8 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     const auto sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
     const fsr::GovernorLimits limits = cw::walk_governor_limits();
     // one reading per call against a baseline kept for the slice: the rates need two
-    fsr::LoadTracker load(limits.load, baselined_load_reader(), 0);
+    yuzu::certificates_governor::LoadWatch watch(baselined_load_read());
+    fsr::LoadTracker load(limits.load, watch.reader(), 0);
     fsr::SliceGovernor governor(limits, {[] { return fsr::Clock::now(); }, sleep}, &load);
     const auto stop = [&governor] { return cw::walk_stop(governor, fsr::Clock::now()); };
 
@@ -2482,7 +2486,9 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     env.decode = yuzu::certificates_ssh_openpgp::decode_object;
     env.cursor = cw::kWalkCursor;
     env.busy_reason = [&] {
-        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return load.precheck(sleep); });
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] {
+            return yuzu::certificates_governor::refused_by_load("walk", load.precheck(sleep), watch);
+        });
     };
     // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
     const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });

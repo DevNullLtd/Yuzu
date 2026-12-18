@@ -673,8 +673,9 @@ RUN_WALK_PINS = (
     (re.compile(r"\bwalk\.view_ok\s*=\s*view_ok\b"), "the thread's view of the disks (walk.view_ok = view_ok)"),
     (re.compile(r"\bwalk\.links_are_gaps\s*=\s*true\b"), "the Windows link gap (walk.links_are_gaps = true)"),
     (re.compile(r"\benv\.busy_reason\s*=[^;]*\bcertificates_governor::admit\s*\(\s*static_cast<bool>\(\s*hold\s*\)\s*,"
-                r"\s*\[&\]\s*\{\s*return\s+load\.precheck\s*\("),
-     "the busy answer before any plan (busy_reason = admit(the slot hold, the load precheck))"),
+                r"\s*\[&\]\s*\{\s*return\s+(?:yuzu::)?certificates_governor::refused_by_load\s*\([^,]*,\s*load\.precheck\s*\(\s*sleep\s*\)"
+                r"\s*,\s*watch\s*\)"),
+     "the busy answer before any plan (busy_reason = admit(the slot hold, refused_by_load(the load precheck, the watch)))"),
     (re.compile(r"\benv\.cursor\s*=\s*cw::kWalkCursor\b"), "the walk's own cursor label (env.cursor = kWalkCursor)"),
     (re.compile(r"\benv\.stages\s*=\s*cw::walk_stages\s*\("), "the stages (env.stages = walk_stages)"),
 )
@@ -2071,7 +2072,7 @@ def self_check() -> list[str]:
         "    walk.links_are_gaps = true;\n"
         "    env.stop = stop;\n"
         "    env.cursor = cw::kWalkCursor;\n"
-        "    env.busy_reason = [&] { return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return load.precheck(sleep); }); };\n"
+        "    env.busy_reason = [&] { return yuzu::certificates_governor::admit(static_cast<bool>(hold), [&] { return yuzu::certificates_governor::refused_by_load(\"walk\", load.precheck(sleep), watch); }); };\n"
         "    env.stages = cw::walk_stages(walk, a, b, c, d);\n"
         "}\n")
     if wiring_findings(PLUGIN_FILE, run_walk_good + route_good):

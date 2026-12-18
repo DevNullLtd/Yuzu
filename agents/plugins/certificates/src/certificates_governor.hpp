@@ -14,7 +14,8 @@
 // row, a certificate name or an exception's text is never an argument, and a token that is not plain lower-case words is
 // logged as `unlisted`, so a caller cannot put one in. A refusal is ONE line: a call the slot refused logs its
 // `busy|action_in_progress` answer (with the holder's age), and a call the load check refused logs the load line, which
-// names the answer and the signals, so its `busy|device_busy` answer writes no second line.
+// names the answer and the signals, so its `busy|device_busy` answer writes no second line. A load reading that did not
+// finish is a refusal too (LoadWatch): the device's load is unknown, not clear, and the line says the reading did not finish.
 //
 // EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the plugin was loaded, published into the plugin's
 // own KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a
@@ -110,6 +111,37 @@ private:
     return {};
 }
 
+/// The load readings of one admission check, and whether the last of them finished. The agent reads the device load
+/// through a bounded call; one that did not complete (its slot is held, or its worker did not return) is a reading with
+/// nothing readable, which the tracker judges as every signal unchecked and so as not busy. A device whose load could not
+/// be read is not known to be clear: a check whose last reading did not finish refuses the call (`refuses`). Declare it
+/// before the tracker that holds its `reader()`; it is neither copied nor moved.
+class LoadWatch {
+public:
+    /// One reading; empty when the bounded call did not complete.
+    using Read = std::function<std::optional<yuzu::shared::DeviceLoadReading>()>;
+
+    explicit LoadWatch(Read read) : read_(std::move(read)) {}
+    LoadWatch(const LoadWatch&) = delete;
+    LoadWatch& operator=(const LoadWatch&) = delete;
+
+    /// The reader the tracker takes: every reading it makes updates `unfinished`.
+    [[nodiscard]] yuzu::shared::file_search::LoadReader reader() {
+        return [this]() -> yuzu::shared::DeviceLoadReading {
+            auto reading = read_();
+            unfinished_ = !reading.has_value();
+            return reading ? *reading : yuzu::shared::DeviceLoadReading{};
+        };
+    }
+
+    /// True when the last reading did not finish.
+    [[nodiscard]] bool unfinished() const noexcept { return unfinished_; }
+
+private:
+    Read read_;
+    bool unfinished_{false};
+};
+
 namespace detail {
 
 /// A token a log line may carry: 1 to 64 of lower-case letters, digits, underscore and the bar that joins a trailer's
@@ -196,6 +228,27 @@ inline void log_load(std::string_view action, const yuzu::shared::file_search::L
             spdlog::info("certificates: {} device busy, {}", action, text);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
+}
+
+/// The line for a call refused because the load reading did not finish: the refusal's one line, in the form of the load
+/// line (log_load), which a refusal by a busy signal writes.
+inline void log_load_unfinished(std::string_view action) noexcept {
+    try {
+        if (!detail::is_log_token(action))
+            action = "unlisted";
+        spdlog::info("certificates: {} device busy, load reading unfinished, answered busy", action);
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+}
+
+/// The load check's verdict for one admission: `busy` is the tracker's answer, `watch` says whether the reading it judged
+/// finished. A reading that did not finish refuses the call and writes the refusal's line; a busy device's line is
+/// the caller's (log_load).
+[[nodiscard]] inline bool refused_by_load(std::string_view action, bool busy, const LoadWatch& watch) noexcept {
+    const bool refused = busy || watch.unfinished();
+    if (refused && !busy)
+        log_load_unfinished(action);
+    return refused;
 }
 
 /// What a governed call ended as, one counter each. A call is counted once: an answer is one of the first seven, and the
