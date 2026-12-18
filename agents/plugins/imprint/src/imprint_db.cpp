@@ -42,6 +42,9 @@
 
 namespace yuzu::imprint {
 
+// sqlite3_close's answer is not read, on purpose: it can only refuse (SQLITE_BUSY) while a statement
+// is unfinalised, every statement here is held by a StmtDeleter that finalises it before the handle is
+// released, and the caller of a destructor could do nothing with an answer.
 void DbCloser::operator()(sqlite3* db) const {
     if (db)
         sqlite3_close(db);
@@ -152,6 +155,11 @@ IntegrityResult check_integrity(sqlite3* db) noexcept {
 /// sidecars: SQLite follows a link, so a local user who could plant one in the data directory would
 /// steer the store's writes and the quarantine's moves at a file of their choosing. An absent path
 /// is fine. Returns the refusal text.
+/// The reparse rule is blanket on purpose: any reparse point at one of these four names is refused
+/// whatever its tag, a cloud placeholder included. The store is a database SQLite writes in place,
+/// so a name that is a placeholder or a mount point is a name the agent should not be writing
+/// through, and telling the harmless tags from the others is a judgement made on attacker-reachable
+/// metadata.
 std::optional<std::string> refuse_linked_db_files(const std::filesystem::path& db) {
     namespace fs = std::filesystem;
     for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
@@ -553,8 +561,24 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
     // it, and the byte budget is meaningless without a trim, so a failure refuses the open.
     if (auto r = exec(raw_db, "PRAGMA auto_vacuum=INCREMENTAL"); !r)
         return std::unexpected(std::format("failed to set incremental auto_vacuum: {}", r.error()));
-    if (auto r = exec(raw_db, "PRAGMA journal_mode=WAL"); !r)
-        return std::unexpected(std::format("failed to enable WAL mode: {}", r.error()));
+    {
+        // The pragma answers the mode it left the store in, and answers `delete` without an error where
+        // WAL cannot be used: the answer is read, and anything but `wal` refuses the open.
+        auto mode = prepare(raw_db, "PRAGMA journal_mode=WAL");
+        if (!mode)
+            return std::unexpected(std::format("failed to enable WAL mode: {}", mode.error()));
+        std::string answered;
+        int mrc = SQLITE_OK;
+        while ((mrc = sqlite3_step(mode->get())) == SQLITE_ROW) {
+            const char* text = reinterpret_cast<const char*>(sqlite3_column_text(mode->get(), 0));
+            answered = text ? text : "";
+        }
+        if (mrc != SQLITE_DONE)
+            return std::unexpected(
+                std::format("failed to enable WAL mode: {}", sqlite3_errmsg(raw_db)));
+        if (auto refusal = wal_mode_refusal(answered))
+            return std::unexpected(std::move(*refusal));
+    }
     // Cap the log file left behind after a checkpoint resets it (the budget keeps this much out of
     // the page ceiling), and keep every temporary structure in memory: the maintenance statements
     // are written to need none (tests pin it), so temporary disk space is zero by construction.
@@ -689,6 +713,13 @@ auto ImprintDb::in_write_txn(Body&& body) -> decltype(body()) {
     return result;
 }
 
+std::optional<std::string> wal_mode_refusal(std::string_view answered) {
+    if (answered == "wal")
+        return std::nullopt;
+    return std::format("imprint.db could not be put in WAL mode (it answered '{}'): not opened",
+                       answered.empty() ? std::string_view{"no mode"} : answered);
+}
+
 std::expected<Settings, std::string> ImprintDb::settings() {
     const StoreCall call{*this};
     if (!call)
@@ -697,8 +728,16 @@ std::expected<Settings, std::string> ImprintDb::settings() {
 }
 
 namespace {
-/// The two reasons whose rows count what a walk could not take, one row per directory.
-#define YUZU_IMPRINT_COUNT_REASONS "('placeholder', 'entry_unreadable')"
+/// The two reasons whose rows count what a walk could not take, one row per directory. The SQL list
+/// and the C++ test are built from the same two names.
+#define YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER "placeholder"
+#define YUZU_IMPRINT_COUNT_REASON_UNREADABLE "entry_unreadable"
+#define YUZU_IMPRINT_COUNT_REASONS \
+    "('" YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER "', '" YUZU_IMPRINT_COUNT_REASON_UNREADABLE "')"
+constexpr bool is_count_reason(std::string_view reason) {
+    return reason == YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER ||
+           reason == YUZU_IMPRINT_COUNT_REASON_UNREADABLE;
+}
 /// The rows that count what a walk could not take, dropped when the walk starts again.
 constexpr const char* kDropCountRowsSql =
     "DELETE FROM coverage WHERE volume_id = ?1 AND reason IN " YUZU_IMPRINT_COUNT_REASONS;
@@ -1108,6 +1147,14 @@ std::expected<void, std::string> ImprintDb::record_coverage(int64_t volume_id,
 std::expected<void, std::string>
 ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path, CoverageKind kind,
                                   std::string_view reason, int64_t entries, int64_t now, int64_t pass) {
+    // A counted row says how many entries a walk could not take, so it needs at least one. Every other
+    // row, the scope-level gaps (position_lost, directory_replaced, walk_stalled, volume_replaced,
+    // coverage_full) and the first evicted row of a merge among them, is written with 0 on purpose:
+    // there the count is "not known", and the row's existence is the fact.
+    if (is_count_reason(reason) && entries <= 0) {
+        return std::unexpected(
+            std::format("record coverage: a '{}' row counts at least one entry, not {}", reason, entries));
+    }
     auto stmt = prepare(
         db_.get(),
         "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at, pass) "
@@ -2411,10 +2458,12 @@ std::expected<int64_t, std::string> ImprintDb::apply_budget_locked(int64_t budge
 }
 
 std::expected<int64_t, std::string> ImprintDb::pragma_value(std::string_view name) {
-    for (const char c : name) {
-        if (!(c >= 'a' && c <= 'z') && c != '_')
-            return std::unexpected("not a pragma name");
-    }
+    // The pragmas a caller asks for: the store's own settings and the page figures of the budget.
+    constexpr std::string_view kReadable[] = {"auto_vacuum",   "foreign_keys", "journal_size_limit",
+                                              "max_page_count", "page_count",   "page_size",
+                                              "temp_store"};
+    if (std::ranges::find(kReadable, name) == std::end(kReadable))
+        return std::unexpected("not a readable pragma");
     const StoreCall call{*this};
     if (!call)
         return std::unexpected(call.refusal());

@@ -140,6 +140,11 @@ struct OpenSeams {
 
 [[nodiscard]] std::optional<VolumeState> parse_volume_state(std::string_view text) noexcept;
 
+/// The refusal text for the mode `PRAGMA journal_mode=WAL` answered, or nullopt when it answered `wal`.
+/// SQLite answers `delete` or `memory` without an error where WAL cannot be used, and a store that
+/// is not in WAL mode has neither the log the budget measures nor the crash behaviour the open relies on.
+[[nodiscard]] std::optional<std::string> wal_mode_refusal(std::string_view answered);
+
 struct VolumeRecord {
     int64_t volume_id{0};
     std::string volume_key;
@@ -469,8 +474,9 @@ public:
     /// Sets the hard page ceiling for `budget_bytes` (`PRAGMA max_page_count`) and answers the limit
     /// SQLite holds: it never goes below the current page count.
     [[nodiscard]] std::expected<int64_t, std::string> apply_budget(int64_t budget_bytes);
-    /// A lower-case pragma of the store's own connection (per-connection pragmas cannot be read
-    /// from another one), for the status answer and the tests.
+    /// One of a short list of lower-case pragmas of the store's own connection (per-connection pragmas
+    /// cannot be read from another one), for the status answer and the tests: auto_vacuum,
+    /// foreign_keys, journal_size_limit, max_page_count, page_count, page_size, temp_store.
     [[nodiscard]] std::expected<int64_t, std::string> pragma_value(std::string_view name);
 
     /// May `volume_id` admit one more entry? The budget decision (imprint_budget.hpp) for the

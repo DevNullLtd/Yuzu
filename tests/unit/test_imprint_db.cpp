@@ -1450,6 +1450,31 @@ TEST_CASE("imprint db: coverage rows are keyed by reason and stamped with their 
     CHECK(row("operator_excluded") == "1/0");
 }
 
+TEST_CASE("imprint db: a counted coverage row needs a count, and a scope-level gap keeps zero as not known",
+          "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_zero_"};
+    for (const char* reason : {"placeholder", "entry_unreadable"}) {
+        for (const int64_t entries : {int64_t{0}, int64_t{-1}}) {
+            INFO("reason=" << reason << " entries=" << entries);
+            const auto refused =
+                s.db->record_coverage(s.volume, "/d", CoverageKind::failed, reason, entries, 10, 1);
+            REQUIRE_FALSE(refused.has_value());
+            CHECK(refused.error().find("at least one entry") != std::string::npos);
+        }
+    }
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "0"); // nothing was stored
+    // A row that is not a count says "not known" with 0, and the row's existence is the fact.
+    for (const char* reason :
+         {"position_lost", "directory_replaced", "walk_stalled", "volume_replaced", "coverage_full"}) {
+        INFO("reason=" << reason);
+        REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::gap, reason, 0, 10, 1).has_value());
+    }
+    CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE entries = 0") == "5");
+    REQUIRE(s.db->record_coverage(s.volume, "/d", CoverageKind::excluded, "placeholder", 1, 10, 1)
+                .has_value()); // a count of one is a count
+    CHECK(count_of(s, "SELECT entries FROM coverage WHERE reason = 'placeholder'") == "1");
+}
+
 TEST_CASE("imprint db: a refused slice replayed adds its counts once, and a scope listed again counts afresh",
           "[imprint][db][coverage]") {
     Store s{"yuzu_test_imprint_coverage_replay_"};
@@ -1755,7 +1780,7 @@ TEST_CASE("imprint db: a slice never takes a volume past the coverage ceiling",
     const auto fence = fence_now(*s.db);
     std::vector<CoverageNote> notes;
     for (int i = 0; i < 6; ++i)
-        notes.push_back({"/vol/a/d" + std::to_string(i), CoverageKind::failed, "entry_unreadable", i});
+        notes.push_back({"/vol/a/d" + std::to_string(i), CoverageKind::failed, "entry_unreadable", i + 1});
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 1) ==
             EnumerationStore::stored);
     // Three scopes kept, the rest said once on the mount.
@@ -1767,8 +1792,8 @@ TEST_CASE("imprint db: a slice never takes a volume past the coverage ceiling",
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 2) ==
             EnumerationStore::stored);
     CHECK(count_of(s, "SELECT count(*) FROM coverage") == "4");
-    // a per-directory count adds up: 1 from the first slice and 99 from the second
-    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "100");
+    // a per-directory count adds up: 2 from the first slice and 99 from the second
+    CHECK(count_of(s, "SELECT entries FROM coverage WHERE scope_path = '/vol/a/d1'") == "101");
 }
 
 TEST_CASE("imprint db: a known incarnation replaces an unknown one, and an unknown sighting never "
@@ -1947,6 +1972,25 @@ TEST_CASE("imprint db: the store is opened with incremental auto_vacuum, a cappe
     CHECK(*s.db->pragma_value("temp_store") == 2); // MEMORY
     CHECK(*s.db->pragma_value("foreign_keys") == 1);
     CHECK_FALSE(s.db->pragma_value("page_count; DROP TABLE config").has_value());
+    // The list is the pragmas a caller asks for: another lower-case name is refused, read or not.
+    CHECK_FALSE(s.db->pragma_value("writable_schema").has_value());
+    CHECK_FALSE(s.db->pragma_value("journal_mode").has_value());
+    CHECK_FALSE(s.db->pragma_value("").has_value());
+}
+
+TEST_CASE("imprint db: a store that is not in WAL mode refuses the open", "[imprint][db][open]") {
+    CHECK_FALSE(wal_mode_refusal("wal").has_value());
+    for (const char* mode : {"delete", "memory", "truncate", "off", "WAL", ""}) {
+        INFO("answered=" << mode);
+        const auto refusal = wal_mode_refusal(mode);
+        REQUIRE(refusal.has_value());
+        CHECK(refusal->find("not opened") != std::string::npos);
+        CHECK(refusal->find("WAL mode") != std::string::npos);
+    }
+    CHECK(wal_mode_refusal("delete")->find("'delete'") != std::string::npos); // the answer is named
+    // The real open reads the answer: a store opened in a directory that supports WAL is in it.
+    Store s{"yuzu_test_imprint_walmode_"};
+    CHECK(count_of(s, "PRAGMA journal_mode") == "wal");
 }
 
 TEST_CASE("imprint db: the page ceiling follows the budget and never drops below the file",
