@@ -193,4 +193,14 @@ private:
     bool more_ = false;
 };
 
+/// The longest a coverage row's reasons column can be: the cap of distinct reasons, each the longest table token with
+/// its `*<count>` (a u32), the commas and the reserved `more_reasons`. A row clamps to it and sizes its room from it.
+inline constexpr std::size_t kMaxReasonsListBytes = [] {
+    std::size_t longest = 0;
+    for (const auto r : kReasons)
+        longest = (std::max)(longest, r.size());
+    constexpr std::size_t kCountBytes = 1 + 10; // `*` and the digits of a u32
+    return CoverageTally::kMaxTallyReasons * (longest + kCountBytes + 1) + kMoreReasons.size();
+}();
+
 } // namespace yuzu::shared::cert

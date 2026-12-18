@@ -56,6 +56,7 @@
 #pragma once
 
 #include <base64.hpp>
+#include <cert_coverage.hpp>
 #include <cert_object.hpp>
 #include <row_field.hpp>
 
@@ -87,7 +88,7 @@ inline constexpr std::size_t kTailReserve = 1u * 1024 * 1024;
 /// The most bytes one row can take, newline excluded.
 inline constexpr std::size_t kMaxRowBytes = 192u * 1024;
 /// The room each source reserves for its coverage row.
-inline constexpr std::size_t kCoverageRowBytes = 1024;
+inline constexpr std::size_t kCoverageRowBytes = 2048;
 /// A place column (source id, store id, path, user, container, alias) is written at most this long.
 inline constexpr std::size_t kMaxIdentityFieldBytes = 4096;
 /// A source id in a coverage row is written at most this long.
@@ -470,19 +471,25 @@ inline void put_inline(std::string& row, std::string_view v) {
 
 } // namespace detail
 
-/// The coverage row of one source: `coverage|source_id|source_kind|state|reason|<unit>=n`. `unit` names what the
-/// count counts: `objects` for discover, `rows` for the protocol report.
+/// The coverage row of one source: `coverage|source_id|source_kind|state|reasons|<unit>=n`. `reasons` is the tally's
+/// column (`-`, or up to eight distinct reasons with their counts, then `more_reasons`). `unit` names what the count
+/// counts: `objects` for discover, `rows` for the protocol report.
 [[nodiscard]] inline std::string coverage_row(std::string_view source_id, std::string_view source_kind,
-                                              std::string_view state, std::string_view reason, std::uint64_t objects,
+                                              std::string_view state, std::string_view reasons, std::uint64_t objects,
                                               std::string_view unit = "objects") {
     std::string row = "coverage";
     detail::put(row, source_id, kMaxCoverageIdBytes);
     detail::put(row, source_kind, kToken);
     detail::put(row, state, kToken);
-    detail::put(row, reason.empty() ? "-" : reason, kToken);
-    row += "|" + std::string(unit) + "=" + std::to_string(objects);
+    detail::put(row, reasons.empty() ? "-" : reasons, kMaxReasonsListBytes);
+    detail::put(row, unit, kToken);
+    row += "=" + std::to_string(objects);
     return row;
 }
+// the widest coverage row (every column escaped to twice its bytes) fits the room each source reserves for it
+static_assert(8 + 6 + kEscape * (kMaxCoverageIdBytes + 3 * kToken + kMaxReasonsListBytes) + kNumberBytes <=
+                  kCoverageRowBytes,
+              "a coverage row fits kCoverageRowBytes");
 
 [[nodiscard]] inline std::string cursor_row(std::string_view token) {
     std::string row = "cursor";

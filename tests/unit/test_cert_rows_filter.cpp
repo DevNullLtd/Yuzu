@@ -444,6 +444,35 @@ TEST_CASE("cert_rows: no row exceeds kMaxRowBytes, and a fresh slice always has 
     CHECK(cov.size() <= cert::kCoverageRowBytes);
 }
 
+TEST_CASE("cert_rows: a coverage row carries every reason the source met, counted, and its unit is sanitised",
+          "[cert_rows]") {
+    cert::CoverageTally t;
+    t.add(cert::CoverageState::partial, "read_failed");
+    t.add(cert::CoverageState::inaccessible, "permission_denied");
+    t.add(cert::CoverageState::partial, "read_failed");
+    CHECK(cert::coverage_row("linux:/etc/ssl", "file", cert::token(t.state()), t.reasons(), 4) ==
+          "coverage|linux:/etc/ssl|file|partial|read_failed*2,permission_denied|objects=4");
+
+    // a ninth distinct reason stands for itself as `more_reasons`, and the widest tally still fits the reservation
+    cert::CoverageTally worst;
+    std::size_t n = 0;
+    for (const auto r : cert::kReasons) {
+        if (n++ == 8)
+            break;
+        worst.add(cert::CoverageState::partial, *cert::reason_from(r), 4294967295u);
+    }
+    worst.add(cert::CoverageState::partial, *cert::reason_from(cert::kReasons[8]));
+    REQUIRE(worst.more());
+    const std::string cov = cert::coverage_row(std::string(5000, '|'), std::string(500, 'x'), "not_attempted",
+                                               worst.reasons(), 18446744073709551615ull, std::string(500, '|'));
+    CHECK(cov.size() <= cert::kCoverageRowBytes);
+    CHECK(worst.reasons().size() <= cert::kMaxReasonsListBytes);
+    CHECK(worst.reasons().ends_with(",more_reasons"));
+
+    // a unit that is not a token cannot add a column or a line
+    CHECK(cert::coverage_row("a", "file", "complete", "", 2, "ro|ws\nx") == "coverage|a|file|complete|-|ro\\|ws x=2");
+}
+
 TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shapes", "[cert_rows]") {
     CHECK(cert::coverage_row("win:LocalMachine\\Root", "machine", "complete", "", 12) ==
           "coverage|win:LocalMachine\\Root|machine|complete|-|objects=12");
