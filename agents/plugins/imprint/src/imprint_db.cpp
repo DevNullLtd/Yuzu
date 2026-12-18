@@ -331,8 +331,8 @@ IntegrityVerdict classify_integrity_rc(int rc) noexcept {
 }
 
 ImprintDb::ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
-                     std::filesystem::path resolved_dir)
-    : db_{std::move(db)}, path_{std::move(path)}, resolved_dir_{std::move(resolved_dir)} {}
+                     std::filesystem::path configured_dir)
+    : db_{std::move(db)}, path_{std::move(path)}, configured_dir_{std::move(configured_dir)} {}
 
 ImprintDb::~ImprintDb() {
     // A shutdown does not fold the log back into the database: the next open reads it.
@@ -576,7 +576,7 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
             return std::unexpected(std::format("failed to commit the schema: {}", r.error()));
     }
 
-    std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), configured, resolved_dir)};
+    std::unique_ptr<ImprintDb> db{new ImprintDb(std::move(guard), path, configured.parent_path())};
     db->wal_bytes_ = seams.wal_bytes;
     if (seams.max_coverage_rows > 0)
         db->max_coverage_rows_ = seams.max_coverage_rows;

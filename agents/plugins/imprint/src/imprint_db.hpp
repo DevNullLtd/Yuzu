@@ -431,11 +431,17 @@ public:
     /// folding its log back (the next open reads it).
     void request_stop() noexcept;
 
+    /// The store's file with every link in its directory resolved at open: the one name SQLite was given, so the
+    /// log's size, the store's size and the free-space probe all measure the files that are open, whatever a link
+    /// in the data directory points at later.
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
     /// The data directory with every link in it resolved. The store is checked and opened through it, and it is
     /// excluded from the walk: the walk reaches the store's files under this spelling.
-    [[nodiscard]] const std::filesystem::path& resolved_dir() const noexcept { return resolved_dir_; }
+    [[nodiscard]] std::filesystem::path resolved_dir() const { return path_.parent_path(); }
+
+    /// The data directory in the spelling the store was configured under, which the walk may reach it by too.
+    [[nodiscard]] const std::filesystem::path& configured_dir() const noexcept { return configured_dir_; }
 
     /// The stored settings. A missing or unparseable row is an error, never a default.
     [[nodiscard]] std::expected<Settings, std::string> settings();
@@ -662,7 +668,7 @@ private:
         std::optional<yuzu::shared::ScopedProgressHandler> progress_; // destroyed before the lock is released
     };
     ImprintDb(std::unique_ptr<sqlite3, DbCloser> db, std::filesystem::path path,
-              std::filesystem::path resolved_dir);
+              std::filesystem::path configured_dir);
 
     /// The connection's busy handler: waits for another connection's lock for up to busy_ms_, and not at all
     /// once a stop is asked. SQLite's own busy timeout does not see a stop.
@@ -753,8 +759,8 @@ private:
     std::function<void()> on_busy_wait_;         // as above
     std::function<void()> between_merge_parts_;
     std::unique_ptr<sqlite3, DbCloser> db_;
-    std::filesystem::path path_;
-    std::filesystem::path resolved_dir_;
+    std::filesystem::path path_;           // resolved at open
+    std::filesystem::path configured_dir_;
     std::function<std::optional<int64_t>(const std::filesystem::path&)> wal_bytes_;
     int64_t max_coverage_rows_{kMaxCoverageRows};
     std::atomic<int64_t> slice_prepares_{0};

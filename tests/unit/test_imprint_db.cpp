@@ -406,7 +406,38 @@ TEST_CASE("imprint db: a data directory reached through a link is opened through
     CHECK((*opened)->settings().has_value());
     // The store names the directory with its links resolved, which is what the walk reaches the files under.
     CHECK((*opened)->resolved_dir() == fs::canonical(real));
-    CHECK((*opened)->path().parent_path() == link);
+    CHECK((*opened)->path().parent_path() == fs::canonical(real));
+    CHECK((*opened)->configured_dir() == link);
+}
+
+TEST_CASE("imprint db: the log and the store are measured through the path SQLite holds, whatever a link later names",
+          "[imprint][db][open]") {
+    ScratchDir dir{"yuzu_test_imprint_relink_"};
+    const auto first = dir.path / "first";
+    const auto second = dir.path / "second";
+    fs::create_directories(first);
+    fs::create_directories(second);
+    const auto link = dir.path / "linked";
+    std::error_code ec;
+    fs::create_directory_symlink(first, link, ec);
+    if (ec)
+        SKIP("this host refuses a directory link: " << ec.message());
+
+    std::vector<fs::path> measured;
+    OpenSeams seams;
+    seams.wal_bytes = [&](const fs::path& main_file) -> std::optional<int64_t> {
+        measured.push_back(main_file);
+        return 0;
+    };
+    auto opened = ImprintDb::open(link / "imprint.db", seams);
+    REQUIRE(opened.has_value());
+    fs::remove(link);
+    fs::create_directory_symlink(second, link, ec); // the link now names another directory
+    REQUIRE_FALSE(ec);
+    CHECK((*opened)->storage_bytes().ok);
+    REQUIRE_FALSE(measured.empty());
+    CHECK(measured.back() == fs::canonical(first) / "imprint.db");
+    CHECK((*opened)->path() == fs::canonical(first) / "imprint.db");
 }
 
 TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and keeps its settings",
