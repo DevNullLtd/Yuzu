@@ -107,6 +107,19 @@ TEST_CASE("EchoDatabase: open creates database file", "[echo][store][lifecycle]"
     CHECK(fs::exists(path));
 }
 
+TEST_CASE("EchoDatabase: open names a directory outside ASCII the way SQLite is given it",
+          "[echo][store][lifecycle]") {
+    yuzu::test::TempDir dir{"yuzu_test_echo_utf8_dir_"};
+    const fs::path data = dir.path / fs::path{u8"d\u00e9-\u4e2d"};
+    const fs::path path = data / "echo.db";
+    auto opened = EchoDatabase::open(path); // creates the directory
+    REQUIRE(opened.has_value());
+    CHECK(fs::exists(path)); // the file SQLite opened is the one the checks named
+    CHECK(opened->set_config("probe", "1"));
+    // the log measurement names the same sidecar the connection wrote
+    CHECK(wal_file_bytes(path).has_value());
+}
+
 TEST_CASE("EchoDatabase: warehouse tables created on open", "[echo][store][lifecycle]") {
     auto t = make_test_db();
     // Verify by inserting a process event -- would fail if table doesn't exist

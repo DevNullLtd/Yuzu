@@ -25,6 +25,7 @@
 #include <spdlog/spdlog.h>
 #include <yuzu/log_token.hpp> // yuzu::log_key_token: a registry key/value name is attacker-chosen (CWE-117)
 #include <sqlite_quarantine.hpp> // the one no-overwrite quarantine move (#6914), shared with command_dedup
+#include <utf8_path.hpp>        // the name SQLite is given on Windows: UTF-8, never the ANSI spelling
 
 #include <algorithm>
 #include <array>
@@ -677,8 +678,10 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
     // only a link at the final name trips the flag; a directory component swapped after this
     // point is outside the model (the attacker would own the data directory's parent). The
     // Windows VFS ignores the flag, so the path is passed as given there (see the DACL block).
+    // SQLite takes UTF-8 on every OS, and the DACL pass above names the same file by its wide
+    // spelling, so a directory named outside the ANSI code page is one file for both.
 #ifdef _WIN32
-    const std::string open_name = path.string();
+    const std::string open_name = yuzu::shared::path_to_utf8(path);
 #else
     std::error_code cec;
     const auto resolved_dir =
@@ -2621,7 +2624,8 @@ StorageBytes EchoDatabase::storage_bytes_locked() {
 }
 
 std::optional<int64_t> wal_file_bytes(const std::filesystem::path& main_file) {
-    const std::filesystem::path wal{main_file.string() + "-wal"};
+    std::filesystem::path wal = main_file;
+    wal += "-wal";
     std::error_code ec;
     // Only a regular file has a size: file_size() of a directory succeeds on Windows (it is an
     // error on POSIX), and a log that is not a file must fail the measurement, never read as 0.
