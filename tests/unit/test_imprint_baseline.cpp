@@ -543,7 +543,7 @@ struct Rig {
     StepCtx ctx() const { return StepCtx{*db, boundary, fence, now, stop}; }
     SliceOutcome slice() {
         auto gov = governor();
-        return enumerate_slice(ctx(), volume_id, unit, policy, gov);
+        return enumerate_slice(ctx(), volume_id, unit, policy, gov, false);
     }
     SyncResult sync() { return sync_volumes(ctx(), plan, excluded, fold_for(Os::linux_os)); }
     std::string volume_state(const std::string& key) {
@@ -1112,7 +1112,7 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
     for (int attempt = 1; attempt <= 3; ++attempt) {
         auto gov = r.governor();
         r.tree.clock += 10ms; // the slice's whole time is gone before the first listing
-        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov);
+        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false);
         INFO(attempt);
         CHECK(out == (attempt < 3 ? SliceOutcome::more : SliceOutcome::stalled));
         CHECK(r.progress().idle_slices == attempt); // slices that moved nothing, apart from deadline stalls
@@ -1136,7 +1136,7 @@ TEST_CASE("imprint baseline: two deadline stalls and one idle slice do not end t
     r.limits.slice = 1ms;
     auto gov = r.governor();
     r.tree.clock += 10ms;
-    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov) == SliceOutcome::more);
+    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false) == SliceOutcome::more);
     CHECK(r.progress().stalls == 2);
     CHECK(r.progress().idle_slices == 1);
     CHECK(r.progress().phase == BaselinePhase::enumerating);
@@ -2778,6 +2778,40 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
     (void)r.step();
     CHECK(r.progress().volume_identity == "77:0");
     CHECK(*r.db->entry_count() == 1);
+}
+
+TEST_CASE("imprint baseline: a unit the list holds whole is not opened, listed or stamped when its pass falls due",
+          "[imprint][baseline][policy]") {
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/a"), 1); // a regular file directly in the root, which the list covers
+    r.boundary.open_unit = [](const ImprintUnit&) -> UnitFs {
+        FAIL("a unit the operator's list holds whole was opened");
+        return {};
+    };
+    set_excluded(r, {r.root});
+    const auto holds_nothing = [&] {
+        CHECK(r.tree.listed.empty());
+        CHECK(r.opened_units == 0);
+        CHECK(r.stamp_calls == 0);
+        CHECK(*r.db->entry_count() == 0);
+        CHECK(r.progress().phase == BaselinePhase::enumerated);
+        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.root));
+    };
+    (void)r.step();
+    holds_nothing();
+    const int64_t first_pass = r.progress().pass;
+    // The interval passes: the pass is begun and ended over an empty walk, is on the volume's record, and the volume
+    // reads as one whose pass ended.
+    r.now += kReconcileIntervalSeconds;
+    (void)r.step();
+    holds_nothing();
+    CHECK(r.progress().pass == first_pass + 1);
+    CHECK(r.text("SELECT last_reconcile_at FROM volumes") == std::to_string(r.now));
+    CHECK(r.volume_state(r.unit.volume_key) == "current");
+    // It is not due again until another interval has passed.
+    (void)r.step();
+    CHECK(r.progress().pass == first_pass + 1);
 }
 
 TEST_CASE("imprint baseline: an exclusion added while a volume is detached removes what it covers by row",

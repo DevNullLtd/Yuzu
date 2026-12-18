@@ -28,7 +28,7 @@ std::string relative_dir(const std::string& dir, const std::string& mount) {
 } // namespace
 
 SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
-                             const ExclusionPolicy& policy, fsr::SliceGovernor& governor) {
+                             const ExclusionPolicy& policy, fsr::SliceGovernor& governor, bool whole) {
     if (ctx.stop())
         return SliceOutcome::more;
     const auto stored = ctx.db.progress(volume_id);
@@ -40,6 +40,27 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     BaselineProgress next = **stored;
     if (next.policy != ctx.fence.policy)
         return SliceOutcome::stale; // the exclusion change has not been applied to this volume yet
+    if (whole) {
+        // Held whole by the operator's list: nothing is opened, listed or stamped, and the pass ends over an empty
+        // walk, so the volume keeps its pass record and its reported state.
+        next.phase = BaselinePhase::enumerated;
+        next.walk_cursor.clear();
+        next.stalls = 0;
+        next.idle_slices = 0;
+        const auto ended = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, next, ctx.now);
+        if (!ended) {
+            spdlog::warn("Imprint: the pass of a volume the list holds whole could not be ended: {}", ended.error());
+            return SliceOutcome::store_error;
+        }
+        switch (*ended) {
+        case EnumerationStore::stored:
+            return SliceOutcome::finished;
+        case EnumerationStore::stale:
+            return SliceOutcome::stale;
+        case EnumerationStore::no_space:
+            return SliceOutcome::no_space;
+        }
+    }
 
     // The position to resume from. A token that does not decode restarts the volume from its root.
     fsr::Cursor previous;
@@ -631,7 +652,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             return out;
         }
         out.marked = out.marked || !sync.doomed.empty();
-        out.units.push_back({&unit, synced->volume_id, dev});
+        out.units.push_back({&unit, synced->volume_id, dev, whole});
     }
 
     for (const auto& entry : plan.unsupported) {
@@ -945,7 +966,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         if (ctx.stop())
             return TickOutcome::more;
         fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
-        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor)) {
+        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole)) {
         case SliceOutcome::more:
         case SliceOutcome::removing:
         case SliceOutcome::finished:

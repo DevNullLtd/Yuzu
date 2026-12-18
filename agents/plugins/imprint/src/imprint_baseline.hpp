@@ -462,10 +462,11 @@ enum class SliceOutcome {
 
 /// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows
 /// and next position in ONE transaction after the filesystem work is done (the scope guard is released
-/// first, so no store write runs at throttled priority).
+/// first, so no store write runs at throttled priority). `whole` is the sync's answer that the operator's list holds
+/// the unit whole: it is never opened, listed or stamped, and its pass ends over an empty walk.
 [[nodiscard]] SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
                                            const ExclusionPolicy& policy,
-                                           yuzu::shared::file_search::SliceGovernor& governor);
+                                           yuzu::shared::file_search::SliceGovernor& governor, bool whole);
 
 // ---- keeping the volumes ----
 
@@ -487,6 +488,7 @@ struct SyncedUnit {
     const ImprintUnit* unit{nullptr};
     int64_t volume_id{0};
     std::uint64_t dev{0}; ///< the device this step's listing of the volume's root named (0: not listed)
+    bool whole{false};    ///< the operator's list holds the unit whole: nothing of it is opened, listed or stamped
 };
 
 struct SyncResult {
