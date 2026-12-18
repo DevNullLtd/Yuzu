@@ -16,7 +16,10 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 The server creates the `outbound_connection_store` schema at its first start and refuses to start if
 the schema or its secret codec cannot be opened. There is nothing to configure. `pg_dump` covers the
 new tables; as for every secret column, restore a dump together with the matching KEK files. Nothing
-sends a request yet and there is no management API yet. See
+sends a request yet and there is no management API yet. A KEK rotate or re-wrap is now answered
+`409` while a connection credential is being written (a credential write gives up after 2 seconds
+of waiting for another write, so it cannot hold that up), and a connection credential write is
+refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
