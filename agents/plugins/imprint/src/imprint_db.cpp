@@ -14,6 +14,7 @@
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
+#include <utf8_path.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -437,8 +438,7 @@ ImprintDb::open(const std::filesystem::path& configured, const OpenSeams& seams)
     if (auto refusal = secure())
         return std::unexpected(*refusal);
 #endif
-    const std::u8string utf8 = path.u8string(); // SQLite takes UTF-8 on every OS
-    const std::string open_name(utf8.begin(), utf8.end());
+    const std::string open_name = yuzu::shared::path_to_utf8(path); // SQLite takes UTF-8 on every OS
 
     std::unique_ptr<sqlite3, DbCloser> guard;
     const auto open_main = [&]() -> std::expected<void, std::string> {

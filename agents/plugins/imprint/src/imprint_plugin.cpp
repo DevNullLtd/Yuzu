@@ -139,8 +139,8 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
         // leaves the baseline off rather than running without that rule.
         std::vector<std::string> store_dirs;
         for (const auto& dir : {db.resolved_dir(), db.configured_dir()}) {
-            const std::u8string utf8 = dir.u8string(); // the walk's paths are UTF-8
-            auto named = imprint::normalise_dir(std::string(utf8.begin(), utf8.end()));
+            // the walk's paths are UTF-8
+            auto named = imprint::normalise_dir(yuzu::shared::path_to_utf8(dir));
             if (!named) {
                 spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
                              named.error());

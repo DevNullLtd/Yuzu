@@ -525,8 +525,8 @@ std::optional<std::string> make_echo_files_owner_only(const std::filesystem::pat
         }
         const bool absent = pec == std::errc::no_such_file_or_directory;
         if (pec && !(absent && (*suffix != '\0' || db_may_be_absent))) {
-            return std::format("{} could not be made owner-only ({}); {}", file.string(),
-                               pec.message(), outcome);
+            return std::format("{} could not be made owner-only ({}); {}",
+                               yuzu::shared::path_to_utf8(file), pec.message(), outcome);
         }
     }
     return std::nullopt;
@@ -694,7 +694,8 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         std::filesystem::create_directories(parent, ec);
         if (ec) {
             return std::unexpected(
-                std::format("failed to create directory {}: {}", parent.string(), ec.message()));
+                std::format("failed to create directory {}: {}", yuzu::shared::path_to_utf8(parent),
+                            ec.message()));
         }
     }
 
@@ -709,7 +710,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         return std::unexpected(
             std::format("legacy tar.db present at {} and not adopted - refusing to initialise a "
                         "fresh echo.db beside it",
-                        (path.parent_path() / "tar.db").string()));
+                        yuzu::shared::path_to_utf8(path.parent_path() / "tar.db")));
     }
 
     // #1527 — a link at echo.db or a sidecar is refused before anything touches the paths.
@@ -763,7 +764,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         std::filesystem::canonical(std::filesystem::absolute(path).parent_path(), cec);
     if (cec) {
         return std::unexpected(std::format("cannot resolve the directory of {}: {}",
-                                           path.string(), cec.message()));
+                                           yuzu::shared::path_to_utf8(path), cec.message()));
     }
     const std::string open_name = (resolved_dir / path.filename()).string();
 #endif
@@ -803,7 +804,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         return std::unexpected(std::format(
             "echo.db could not be checked (its identity could not be read after the open): not "
             "quarantined and not opened; retried on the next start: {}",
-            path.string()));
+            yuzu::shared::path_to_utf8(path)));
     }
 #endif
     if (seams.before_integrity_check)
@@ -823,7 +824,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         return std::unexpected(std::format(
             "echo.db could not be checked (sqlite rc {}): not quarantined and not opened; "
             "retried on the next start: {}",
-            checked.rc, path.string()));
+            checked.rc, yuzu::shared::path_to_utf8(path)));
     case IntegrityCheck::busy:
         // Another connection holds the file past the busy timeout. That says nothing about its
         // health, so quarantine nothing (a quarantine would move a healthy file away from its
@@ -832,7 +833,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
         return std::unexpected(std::format(
             "echo.db is busy (another connection holds it for more than {} ms): not quarantined "
             "and not opened; it is retried on the next start: {}",
-            kBusyTimeoutMs, path.string()));
+            kBusyTimeoutMs, yuzu::shared::path_to_utf8(path)));
     case IntegrityCheck::corrupt: {
         // `judged` (read right after the open above) binds the move to the file the verdict was
         // taken on: a link swapped in or a fresh file another process put at the name since is
@@ -856,10 +857,10 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
             return std::unexpected(std::format(
                 "echo.db failed integrity_check and could not be quarantined "
                 "(corrupt and unmovable): {}",
-                path.string()));
+                yuzu::shared::path_to_utf8(path)));
         }
         quarantined_at = epoch;
-        quarantined_file = quarantined->filename().string();
+        quarantined_file = yuzu::shared::path_to_utf8(quarantined->filename());
         spdlog::error("ECHO: echo.db failed PRAGMA integrity_check (echo.db.corruption_detected) — "
                       "quarantined to {} and re-initialising a fresh database",
                       quarantined->string());
@@ -872,7 +873,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
             for (const auto& f : pruned.removed)
                 spdlog::info("EchoDatabase: removed old quarantined database {} (keeping the "
                              "newest {})",
-                             f.string(), kKeepQuarantined);
+                             yuzu::shared::path_to_utf8(f), kKeepQuarantined);
             for (const auto& note : pruned.notes)
                 spdlog::warn("EchoDatabase: {}", note);
         }
@@ -906,7 +907,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
             return std::unexpected(std::format(
                 "echo.db re-initialised after quarantine still fails integrity_check (sqlite rc "
                 "{}): {}",
-                rechecked.rc, path.string()));
+                rechecked.rc, yuzu::shared::path_to_utf8(path)));
         }
         break;
     }
@@ -1456,7 +1457,8 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
             spdlog::error("EchoDatabase: failed to persist db_health_last_quarantine_file");
     }
 
-    spdlog::info("EchoDatabase opened: {} (schema v{})", path.string(), db.schema_version());
+    spdlog::info("EchoDatabase opened: {} (schema v{})", yuzu::shared::path_to_utf8(path),
+                 db.schema_version());
     return db;
 }
 
