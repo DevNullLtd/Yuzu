@@ -2725,6 +2725,7 @@
       "agents/plugins/certificates/src/certificates_discover_macos.cpp",
       "agents/plugins/certificates/src/certificates_discover_win.cpp",
       "agents/plugins/certificates/src/certificates_file_leg.hpp",
+      "agents/plugins/certificates/src/certificates_file_leg_win.cpp",
       "agents/plugins/certificates/src/certificates_firmware.hpp",
       "agents/plugins/certificates/src/certificates_governor.hpp",
       "agents/plugins/certificates/src/certificates_keystore_bks.hpp",
@@ -2756,6 +2757,7 @@
       "agents/plugins/certificates/src/protocols_parsers_ssh.hpp",
       "agents/plugins/certificates/src/protocols_parsers_tls.hpp",
       "agents/plugins/certificates/src/protocols_reader.cpp",
+      "agents/plugins/certificates/src/protocols_registry.hpp",
       "agents/plugins/certificates/src/protocols_win.cpp"
     ],
     "privilege_row": true,

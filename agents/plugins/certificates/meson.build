@@ -11,7 +11,7 @@ cert_deps += dependency('openssl', required: true, include_type: 'system')
 # the cert9 reader opens a SQLite image in memory (sqlite3_deserialize): no path, no journal beside a profile
 cert_deps += sqlite3_dep
 if host_machine.system() == 'windows'
-  # shell32: SHGetKnownFolderPath (the scan roots, certificates_scan_win.cpp); ole32: CoTaskMemFree for its result.
+  # shell32: SHGetKnownFolderPath (the scan roots and the program data folder, certificates_file_leg_win.cpp); ole32: CoTaskMemFree for its result.
   # meson links no default Windows library list, so each is named, as components and autoruns do.
   cert_deps += [cxx.find_library('crypt32'), cxx.find_library('shell32'), cxx.find_library('ole32')]
 endif
@@ -36,6 +36,7 @@ certificates_plugin_lib = shared_library(
     'src/certificates_discover_linux.cpp',
     'src/certificates_discover_macos.cpp',
     'src/certificates_scan_win.cpp',
+    'src/certificates_file_leg_win.cpp',
     'src/certificates_scan_linux.cpp',
     'src/certificates_scan_macos.cpp',
     'src/certificates_walk_linux.cpp',

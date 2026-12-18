@@ -208,8 +208,8 @@ template <class PosixOf>
 
 namespace yuzu::certificates_discover {
 
-/// The Windows file leg and the ProgramData known folder, defined in certificates_scan_win.cpp (the one file that holds the
-/// bounded content read and the known-folder lookups); the `discover` shell reads the machine's SSH directory through them.
+/// The Windows file leg and the known-folder lookup, defined in certificates_file_leg_win.cpp (the one file that holds the
+/// bounded content read and the known-folder API); the `discover` shell reads the machine's SSH directory through them.
 /// The leg is the shared no-reparse listing of fixed drives only, the bounded content read, and the root-state answer that
 /// judges a bare drive root as well as a path below one; the `scan` plan and the `walk` shell (certificates_walk_win.cpp)
 /// build their legs from it too.
@@ -217,7 +217,10 @@ namespace yuzu::certificates_discover {
 /// The same leg over the volume legs walk_held_leg() keeps between slices (one set for the whole walk: every volume's
 /// directory leg, and the pass a slice cut in one of them).
 [[nodiscard]] FileLeg make_held_win_file_leg(std::function<bool()> stop);
-[[nodiscard]] std::optional<std::string> known_folder_program_data();
+/// The known folders a Windows shell asks for: the machine's data and program roots and the Windows directory.
+enum class KnownFolder { program_data, program_files, program_files_x86, windows };
+/// A known folder as a walk path (`C:/Program Files`), or nothing when the lookup failed.
+[[nodiscard]] std::optional<std::string> known_folder(KnownFolder which);
 
 } // namespace yuzu::certificates_discover
 

@@ -139,7 +139,7 @@ std::vector<Source> store_plan() {
 /// leaves no leg and no root: one failing source, never "no SSH directory" (key_source).
 Source ssh_source(const PlatformCtx& ctx) {
     namespace ko = ::yuzu::certificates_ssh_openpgp;
-    const auto program_data = known_folder_program_data();
+    const auto program_data = known_folder(KnownFolder::program_data);
     const std::string root = program_data ? *program_data + "/ssh" : std::string{};
     return ko::key_source(program_data ? "win:ssh:" + root : "win:ssh", "machine", root, ko::kKeyDirDepth,
                           ko::ssh_machine_dir_admit, true,

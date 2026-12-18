@@ -30,7 +30,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
       .claude/routed-concerns-software-estate.md). The certificates plugin has three: the POSIX leg
-      `discover` and `scan` share (certificates_file_leg.hpp), the Windows shell of `scan` (certificates_scan_win.cpp) and
+      `discover` and `scan` share (certificates_file_leg.hpp), the Windows leg they share (certificates_file_leg_win.cpp) and
       protocols_reader.cpp, the one reader TU of the protocols report on every OS;
   (h) no spelling of `read_efi_variable` (agents/core/include/yuzu/agent/efi_variable_read.hpp) in a plugin except
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
@@ -129,10 +129,10 @@ BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTF
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
            # the consumers of the bounded content read (ADR-3010): certificates `discover` and `scan` (the POSIX leg
-           # both shells share, and the Windows leg of `scan`; one file at a time through fs_read::read_bounded), and
+           # and the Windows leg both shells share; one file at a time through fs_read::read_bounded), and
            # the config files and directory typing byte of the certificates protocols report (one reader TU for every OS)
            ("certificates/src/certificates_file_leg.hpp", "read_file_content_chunk"),
-           ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk"),
+           ("certificates/src/certificates_file_leg_win.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
@@ -225,7 +225,7 @@ WIRED = (
      r"[^{}]*\breturn\s+plan\s*;", 1),
     ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
      r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
-     r"\s*out\.profiles\.cause\s*=\s*gap->reason\s*;\s*return\s+out\s*;", 1),
+     r"\s*out\.profiles\.cause\s*=\s*gap->reason\.str\(\)\s*;\s*return\s+out\s*;", 1),
     # A source that did not answer carries the cause a continued call answers `busy` with: the one status source every
     # shell builds its failed sources with.
     ("certificates/src/certificates_discover.hpp", r"\bSource\s+status_source\s*\(",
@@ -705,7 +705,7 @@ class BoundedOsCall(unittest.TestCase):
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
             (certs_discover, r"if \(const auto gap = bounded_gap\(listing\.status\)\) \{", "if (false) {", 1),
             (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
-            (certs_scan, r"out\.profiles\.cause = gap->reason;", "", 1),
+            (certs_scan, r"out\.profiles\.cause = gap->reason\.str\(\);", "", 1),
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
             (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),

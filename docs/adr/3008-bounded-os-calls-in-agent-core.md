@@ -191,7 +191,7 @@ call together.
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
   `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
   `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
-  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
+  `certificates_file_leg_win.cpp`, the Windows leg both shells share (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
   directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
 - The gate allow-lists no plugin for `hash_file_handle_bounded`, `read_tag_ea_bounded` or
   `write_tag_ea_bounded`: the file that first names one adds itself to the gate, on purpose, in the change
