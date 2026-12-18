@@ -71,8 +71,7 @@ public:
     bool is_open = true;
     std::vector<RequestRecord> queue;
     std::expected<Connection, ConnectionError> conn;
-    std::expected<OpenedCredential, ConnectionError> credential =
-        std::unexpected(ConnectionError::CredentialMissing);
+    std::optional<ConnectionError> credential_error; ///< empty: the credential opens
     RequestResult<bool> intent = true;
     RequestResult<bool> settle_result = true;
     RequestResult<bool> release_result = true;
@@ -152,8 +151,8 @@ public:
         ++self->credential_opens;
         self->opened_revision = snapshot.revision;
         note("open_credential");
-        if (!credential)
-            return std::unexpected(credential.error());
+        if (credential_error)
+            return std::unexpected(*credential_error);
         const std::string text = kSecret;
         yuzu::server::SecureBuffer buf(text.size());
         std::copy(text.begin(), text.end(), buf.data());
@@ -431,7 +430,7 @@ TEST_CASE("sender: the credential's own failures: tamper and missing end dead, t
              {ConnectionError::DbError, true, SendRefusal::StoreUnavailable}}) {
         INFO(connection_error_name(row.error));
         Rig rig;
-        rig.backend.credential = std::unexpected(row.error);
+        rig.backend.credential_error = row.error;
         rig.tick();
         CHECK(rig.transport.sends == 0);
         REQUIRE(rig.backend.releases.size() == 1);
