@@ -14,7 +14,8 @@
 /// cap) and expire_due (an unsent request past its time becomes `expired`). Claim, send intent,
 /// settle and reclaim are 1.6; the `attempt` table is created now and holds no row in 1.5.
 ///
-/// Logs name request ids, state names and fault names; never a variable, a caller key or a body.
+/// Logs hold the first line of the database's error text and fault names; never a variable, a
+/// caller key or a body.
 
 #include <cstddef>
 #include <cstdint>
@@ -60,8 +61,9 @@ public:
     /// One transaction: when the caller key was used before, the first request is returned with
     /// `existing` (same payload digest, even when the queue is full) or KeyConflict (another one);
     /// otherwise a new `pending` request is inserted unless the queue is over its cap (QueueFull).
-    /// Busy when the enqueue lock or a statement waited past its bound; DbError when the answer of
-    /// the insert or the COMMIT is not known (read the request to see whether it was stored).
+    /// Busy when the enqueue lock or a statement waited past its bound; DbError when a statement
+    /// failed or the answer of the insert or the COMMIT is not known (read the request to see
+    /// whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
     /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical

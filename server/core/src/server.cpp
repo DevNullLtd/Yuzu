@@ -9574,15 +9574,15 @@ public:
                     [this](const outbound::SubmitAuditRow& row) {
                         if (!audit_store_ || !audit_store_->is_open())
                             return false;
-                        return audit_store_->log({.timestamp = std::time(nullptr),
-                                                  .principal = row.principal,
-                                                  .principal_role = "",
-                                                  .action = row.action,
-                                                  .target_type = "OutboundRequest",
-                                                  .target_id = row.target_id,
-                                                  .detail = row.detail + " correlation_id=" +
-                                                            row.correlation_id,
-                                                  .result = row.result});
+                        return audit_store_->log(
+                            {.timestamp = std::time(nullptr),
+                             .principal = row.principal,
+                             .principal_role = "",
+                             .action = row.action,
+                             .target_type = "OutboundRequest",
+                             .target_id = row.target_id,
+                             .detail = row.detail + " correlation_id=" + row.correlation_id,
+                             .result = row.result});
                     });
                 outbound_enqueue_service_->set_metrics(&metrics_);
             }

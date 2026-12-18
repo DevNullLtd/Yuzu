@@ -17,7 +17,8 @@ namespace {
 
 constexpr const char* kRefusedMetric = "yuzu_server_outbound_submit_refused_total";
 constexpr const char* kSubmitAction = "outbound.request.submit";
-/// Stands in for the real wire key in the dry render: same length class as the one 1.6 derives.
+/// A fixed 32-character stand-in, in the dry render, for the key a receiver-dedup definition sends:
+/// the real key is not known at enqueue.
 constexpr std::string_view kPlaceholderWireKey = "00000000000000000000000000000000";
 /// Hex characters of the payload digest an audit row shows.
 constexpr std::size_t kDigestPrefixChars = 16;

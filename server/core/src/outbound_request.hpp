@@ -84,7 +84,8 @@ state_from_name(std::string_view text) noexcept {
     return std::nullopt;
 }
 
-/// A state no move leaves except the replay moves of a later PR (dead -> pending).
+/// A state that ends a request. The table has one move out of them: dead -> pending (replay, a
+/// later PR).
 [[nodiscard]] constexpr bool is_terminal(RequestState state) noexcept {
     switch (state) {
     case RequestState::Delivered:
@@ -122,11 +123,12 @@ constexpr std::uint16_t bit(RequestState s) noexcept {
 }
 } // namespace detail
 
-/// One row per state, in enumerator order. Owners (later PRs in brackets): pending -> sending,
-/// retry_wait -> sending, sending -> delivered/retry_wait/needs_resolution/dead (1.6, 1.7);
-/// pending/retry_wait -> expired (1.5); pending/retry_wait -> dead (1.6); -> cancelled (1.9);
-/// needs_resolution -> delivered/pending/abandoned and dead -> pending (1.9). A claimed request
-/// never expires: it finishes its attempt first (sending -> expired is absent on purpose).
+/// One row per state, in enumerator order. Who makes each move: pending -> sending,
+/// retry_wait -> sending, sending -> delivered/retry_wait/needs_resolution/dead (PR 1.6, 1.7);
+/// pending/retry_wait -> expired (this PR, expire_due); pending/retry_wait -> dead (1.6);
+/// pending/retry_wait -> cancelled (1.9); needs_resolution -> delivered/pending/abandoned and
+/// dead -> pending (1.9). A claimed request never expires: it finishes its attempt first
+/// (sending -> expired is absent on purpose).
 inline constexpr TransitionRow kTransitions[] = {
     {RequestState::Pending,
      detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |

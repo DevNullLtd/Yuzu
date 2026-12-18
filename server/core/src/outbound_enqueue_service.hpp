@@ -6,12 +6,14 @@
 /// row, hands it to the request store and writes the outcome audit row.
 ///
 /// Every check here is advisory: a connection that exists and is unpaused now can be paused or
-/// removed before the request is sent, so the sender (1.6) repeats each of them on the claimed row.
-/// This service opens no credential and sends nothing. The caller authorises the submitter (1.8:
-/// Execute and Write on the request securable); this service only records who it was told.
+/// removed before the request is sent, so the sender (a later release) must repeat each of them on
+/// the claimed row.
+/// This service opens no credential and sends nothing. The caller authorises the submitter (the
+/// submit surface, a later release); this service only records who it was told.
 ///
-/// Nothing is stored on a refusal. A request, its variables and its caller key never reach an audit
-/// row or a log line; the caller key reaches an audit row only through `audit_token`.
+/// No request is stored on a refusal, and a refusal before the attempted audit row writes no row.
+/// A request's variables and its caller key never reach an audit row or a log line (a row says only
+/// whether there was a key); the principal and correlation id reach a row through `audit_token`.
 
 #include <chrono>
 #include <cstdint>

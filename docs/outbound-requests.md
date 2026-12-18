@@ -41,7 +41,7 @@ The enqueue service refuses a submit, and stores nothing, when:
 6. the audit store cannot store the `attempted` row. No row, no queued request.
 
 Every one of these checks is advisory. A connection can be paused, changed or deleted after the
-check, so the sender repeats each of them on the claimed request. Nothing here opens a credential.
+check, so the sender (a later release) must repeat each of them on the claimed request. Nothing here opens a credential.
 
 ## Caller key and deduplication
 

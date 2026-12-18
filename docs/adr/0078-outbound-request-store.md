@@ -57,9 +57,10 @@ schema change.
    because request rows are the dedup record until then.
 10. **No foreign key across stores.** A deleted connection leaves its requests; the sender ends them
     `dead` with the reason `connection_removed`.
-11. **`audit_owed`** is in the schema from v1 (written `false` here): the sender sets it in the same
-    statement that settles a request and clears it once the outcome audit row is stored, so an audit
-    failure after a send never causes a second send.
+11. **`audit_owed`** is in the schema from v1 and written `false` here. The design is that the sender
+    sets it in the same statement that settles a request and clears it once the outcome audit row is
+    stored, so an audit failure after a send cannot cause a second send; that is the sender's
+    release, not this one.
 
 ## Consequences
 
