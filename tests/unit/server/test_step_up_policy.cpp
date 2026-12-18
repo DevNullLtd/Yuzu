@@ -63,10 +63,10 @@ TEST_CASE("step-up policy: kExempt and kOwnGate rows carry a reason, kRequired a
     }
 }
 
-TEST_CASE("step-up policy: the gated set is exactly the 41 kRequired and 2 kFactorCredential "
+TEST_CASE("step-up policy: the gated set is exactly the 46 kRequired and 2 kFactorCredential "
           "routes with an in-handler call",
           "[stepup][policy]") {
-    CHECK(count_class(StepUpClass::kRequired) == 41);
+    CHECK(count_class(StepUpClass::kRequired) == 46);
     CHECK(count_class(StepUpClass::kFactorCredential) == 2);
     CHECK(count_class(StepUpClass::kOwnGate) == 3);
     CHECK(count_class(StepUpClass::kStrong) == 0);
@@ -105,14 +105,15 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (269 mutating REST routes: 41 required, 2
+    // Executable pins for the table counts (274 mutating REST routes: 46 required, 2
     // factor-credential, 3 own-gate, 150 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
     // cancel/rerun rows, the v1 commands row, the v1 instruction-definition execute row and the
     // v1 workflow execute row, the software-title curation routes added the aliases, reject and
     // pack rows, the per-group collection settings added its PUT row, the lifecycle rule import
-    // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the DEX
+    // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the outbound
+    // connection routes added five rows (create, replace, delete, pause, resume), the DEX
     // Scoring tab added its save, preview and reset rows, the removals feed epoch bump added its
     // POST row, the query-parameter form of the RBAC role unassign added its DELETE row, and the
     // policy fragment re-approve route added its POST row, the DEX per-device perf and procperf
@@ -120,7 +121,7 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // cancel POST rows, and the v1 tag query added one read-shaped POST row). A row added or
     // reclassified without
     // these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 269);
+    CHECK(kStepUpPolicyCount == 274);
     CHECK(count_class(StepUpClass::kExempt) == 150);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
