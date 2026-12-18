@@ -425,13 +425,21 @@ _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
 # disk stage (the disk stage walks every local mount: only a source_kinds of `disk` or an empty one reaches it).
 
 
+# The same parameter name with another contract in one definition: `scan`'s only source kind is `file`.
+_DEFINITION_CONTRACT_STRINGS: dict[tuple[str, str], str] = {
+    ("security.certificates.scan", "source_kinds"): "file",
+}
+
+
 def _contract_string(name: str, def_id: str = "") -> str | None:
+    if (def_id, name) in _DEFINITION_CONTRACT_STRINGS:
+        return _DEFINITION_CONTRACT_STRINGS[(def_id, name)]
     if name == "from":
         return "0"
     if name == "to":
         return str(int(time.time()))
     if name == "source_kinds":
-        return "file" if def_id == "security.certificates.scan" else "trust"
+        return "trust"
     if name == "excluded_dirs":
         return "[]"
     return None
