@@ -45,12 +45,12 @@ inline constexpr std::uint32_t kRegQword = 11;  ///< REG_QWORD
 inline constexpr std::uint32_t kErrorFileNotFound = 2;
 /// ERROR_PATH_NOT_FOUND: the key itself is missing (an empty answer, as with ERROR_FILE_NOT_FOUND).
 inline constexpr std::uint32_t kErrorPathNotFound = 3;
-/// ERROR_ACCESS_DENIED: the agent may not read the key. A key or child that answers it ends the source with
-/// `permission_denied` rather than `unreadable`. (A VALUE's error is not carried, so a refused value stays
-/// `unreadable`.)
+/// ERROR_ACCESS_DENIED: the agent may not read the key or the value. A key, child or value that answers it ends the
+/// source with `permission_denied` rather than `unreadable`.
 inline constexpr std::uint32_t kErrorAccessDenied = 5;
 
-/// The coverage reason of a registry key or child that answered `win_error` (never 0, 2 or 3).
+/// The coverage reason of a registry key, child or value that answered `win_error` (never 2 or 3; 0 when the error is not
+/// known, which reads `unreadable`).
 [[nodiscard]] inline Reason refusal_reason(std::uint32_t win_error) {
     return win_error == kErrorAccessDenied ? reason::permission_denied : reason::unreadable;
 }
@@ -86,12 +86,14 @@ inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
 ///   value       read cleanly (the type may still be the wrong one for the caller: see reg_number, reg_sha1);
 ///   absent      the value is not there (ERROR_FILE_NOT_FOUND): the caller's default applies;
 ///   invalid     the value is there but its data is not usable (wrong type, too short or over the cap);
-///   unreadable  the query failed (ERROR_ACCESS_DENIED, ...): never read as absent, no default row.
+///   unreadable  the query failed (ERROR_ACCESS_DENIED, ...): never read as absent, no default row; the query's
+///               error is carried (`win_error`) and names the reason through refusal_reason.
 enum class RegState { value, absent, invalid, unreadable };
 
 struct RegProbe {
     RegState state = RegState::absent;
     const yuzu::agent::win::RegValue* value = nullptr; ///< set for `value` and `invalid`
+    std::uint32_t win_error = 0;                       ///< set for `unreadable`: the error of the query
 };
 
 /// agent-core reports a value it could not query as not present WITH the error of the query, and a value whose
@@ -102,7 +104,8 @@ struct RegProbe {
         if (v.name != name)
             continue;
         if (!v.present)
-            return {v.win_error == kErrorFileNotFound ? RegState::absent : RegState::unreadable, nullptr};
+            return v.win_error == kErrorFileNotFound ? RegProbe{RegState::absent, nullptr, 0}
+                                                     : RegProbe{RegState::unreadable, nullptr, v.win_error};
         return {v.win_error == 0 ? RegState::value : RegState::invalid, &v};
     }
     return {};
@@ -112,14 +115,15 @@ struct RegProbe {
 struct RegNumber {
     RegState state = RegState::absent;
     std::uint64_t n = 0;
+    std::uint32_t win_error = 0; ///< set for `unreadable`
 };
 [[nodiscard]] inline RegNumber reg_number(const yuzu::agent::win::RegKeyValues& k, std::string_view name) {
     const auto p = reg_probe(k, name);
     if (p.state != RegState::value)
-        return {p.state, 0};
+        return {p.state, 0, p.win_error};
     if (p.value->type != kRegDword && p.value->type != kRegQword)
-        return {RegState::invalid, 0};
-    return {RegState::value, p.value->number};
+        return {RegState::invalid, 0, 0};
+    return {RegState::value, p.value->number, 0};
 }
 
 /// A SHA-1 held either as 20 REG_BINARY bytes or as a REG_SZ hex string; anything else, or the wrong size or
@@ -127,17 +131,18 @@ struct RegNumber {
 struct RegSha1 {
     RegState state = RegState::absent;
     std::string hex;
+    std::uint32_t win_error = 0; ///< set for `unreadable`
 };
 [[nodiscard]] inline RegSha1 reg_sha1(const yuzu::agent::win::RegKeyValues& k, std::string_view name) {
     const auto p = reg_probe(k, name);
     if (p.state != RegState::value)
-        return {p.state, {}};
+        return {p.state, {}, p.win_error};
     if (p.value->type == kRegBinary && p.value->bytes.size() == 20)
-        return {RegState::value, hex_lower(p.value->bytes)};
+        return {RegState::value, hex_lower(p.value->bytes), 0};
     if (p.value->type == kRegSz)
         if (auto h = normalize_thumbprint(p.value->text))
-            return {RegState::value, std::move(*h)};
-    return {RegState::invalid, {}};
+            return {RegState::value, std::move(*h), 0};
+    return {RegState::invalid, {}, 0};
 }
 
 /// How a CHILD key of an each_child read answered: read, gone (ERROR_FILE_NOT_FOUND: deleted since it was
@@ -172,7 +177,7 @@ enum class ChildState { read, gone, refused };
     case RegState::invalid:
         return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::string(key), "invalid_type"));
     case RegState::unreadable:
-        return emit_unreadable(out, where, role, scope, std::string(key));
+        return emit_unreadable(out, where, role, scope, std::string(key), n.win_error);
     case RegState::absent:
         return out.emit(make_default(where, role, scope, std::string(key), kOsDefault));
     case RegState::value:
@@ -267,7 +272,7 @@ inline bool parse_schannel_suite_order(const FileCtx& f, std::string_view scope,
     const auto p = detail::reg_probe(key, "Functions");
     switch (p.state) {
     case detail::RegState::unreadable:
-        return detail::emit_unreadable(out, where, Role::both, std::string(scope), "cipher_suite_order");
+        return detail::emit_unreadable(out, where, Role::both, std::string(scope), "cipher_suite_order", p.win_error);
     case detail::RegState::absent:
         return out.emit(make_default(where, Role::both, std::string(scope), "cipher_suite_order", kOsDefault));
     case detail::RegState::invalid:

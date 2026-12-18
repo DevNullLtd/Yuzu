@@ -783,9 +783,14 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     r.regs["SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp"] = reg_children({child("", {denied})});
     const auto q = collect(find(plan_windows(), "win.rdp"), r);
     CHECK(q.end.state() == CoverageState::inaccessible);
-    CHECK(q.end.reason() == reason::unreadable);
+    CHECK(q.end.reason() == reason::permission_denied); // a refused value is a refusal, as a refused key is
     REQUIRE(!q.rows.empty());
     CHECK(q.rows[0].find("|rdp-tcp|security_layer|unreadable") != std::string::npos);
+    // any other error of the value read stays `unreadable`
+    denied.win_error = 1450;
+    Fake failed_read;
+    failed_read.regs["SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp"] = reg_children({child("", {denied})});
+    CHECK(collect(find(plan_windows(), "win.rdp"), failed_read).end.reason() == reason::unreadable);
 }
 
 TEST_CASE("protocols legs: registry children are emitted in name order whatever order the reader returns them in",

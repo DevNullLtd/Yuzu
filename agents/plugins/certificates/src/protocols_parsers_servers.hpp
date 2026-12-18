@@ -571,7 +571,7 @@ struct HttpSysRecord {
     std::string app_id;
     bool hash_invalid = false; ///< SslCertHash is there but is not a SHA-1 (wrong type, size or digits)
     bool unreadable = false;   ///< its key, or one of its values, could not be read: no certificate is claimed
-    std::uint32_t key_error = 0; ///< the error its key answered when it was refused (else 0)
+    std::uint32_t key_error = 0; ///< the error its key, or its first refused value, answered (else 0)
 };
 
 /// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`. A record deleted
@@ -596,6 +596,9 @@ struct HttpSysRecord {
         const auto app = detail::reg_probe(k, "AppId");
         r.unreadable = hash.state == detail::RegState::unreadable || store.state == detail::RegState::unreadable ||
                        app.state == detail::RegState::unreadable;
+        for (const std::uint32_t error : {hash.win_error, store.win_error, app.win_error}) // the first refused value names the reason
+            if (r.key_error == 0)
+                r.key_error = error;
         r.hash_invalid = hash.state == detail::RegState::invalid;
         r.sha1 = hash.hex;
         if (store.state == detail::RegState::value && store.value->type == detail::kRegSz)
@@ -666,7 +669,7 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
         case detail::RegState::invalid:
             return out.emit(make_setting(where, Role::server, Origin::unknown, 0, "rdp-tcp", std::string(k), "invalid_type"));
         case detail::RegState::unreadable:
-            return detail::emit_unreadable(out, where, Role::server, "rdp-tcp", std::string(k));
+            return detail::emit_unreadable(out, where, Role::server, "rdp-tcp", std::string(k), n.win_error);
         case detail::RegState::absent:
             break;
         }
@@ -682,7 +685,7 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
         return false;
     const auto hash = detail::reg_sha1(key, "SSLCertificateSHA1Hash");
     if (hash.state == detail::RegState::unreadable) {
-        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        out.end().note(CoverageState::inaccessible, detail::refusal_reason(hash.win_error));
         return true;
     }
     if (hash.state == detail::RegState::absent)
@@ -723,7 +726,7 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
         ok = out.emit(make_setting(where, Role::server, Origin::unknown, 0, scope, "force_encryption", "invalid_type"));
         break;
     case detail::RegState::unreadable:
-        ok = detail::emit_unreadable(out, where, Role::server, scope, "force_encryption");
+        ok = detail::emit_unreadable(out, where, Role::server, scope, "force_encryption", n.win_error);
         break;
     case detail::RegState::absent:
         ok = out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault));
@@ -733,7 +736,7 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
         return false;
     const auto hash = detail::reg_sha1(key, "Certificate");
     if (hash.state == detail::RegState::unreadable) {
-        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        out.end().note(CoverageState::inaccessible, detail::refusal_reason(hash.win_error));
         return true;
     }
     if (hash.state == detail::RegState::absent)

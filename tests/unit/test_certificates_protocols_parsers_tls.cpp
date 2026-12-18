@@ -433,7 +433,13 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     for (const auto& row : v.rows)
         CHECK(as_setting(row).origin != Origin::default_);
     CHECK(v.end.state() == CoverageState::inaccessible);
-    CHECK(v.end.reason() == reason::unreadable);
+    CHECK(v.end.reason() == reason::permission_denied); // a refused value is a refusal, as a refused key is
+
+    // any other error of a value read stays `unreadable`
+    const std::vector<win::RegKeyValues> value_failed = {child("Client", {failed("Enabled", 1450U), dword("DisabledByDefault", 0)})};
+    const auto vf = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", value_failed, out)); });
+    CHECK(as_setting(vf.rows[0]).value == "unreadable");
+    CHECK(vf.end.reason() == reason::unreadable);
 
     // The same value absent (win_error 2) is still the OS default, and the source stays complete.
     const std::vector<win::RegKeyValues> value_absent = {
@@ -500,6 +506,7 @@ TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is neve
     CHECK(as_setting(o.rows[0]).origin == Origin::unknown);
     CHECK(as_setting(o.rows[1]).origin == Origin::default_);
     CHECK(o.end.state() == CoverageState::inaccessible);
+    CHECK(o.end.reason() == reason::permission_denied);
 }
 
 TEST_CASE("protocols tls: SCHANNEL ciphers and the suite order from policy and local configuration",

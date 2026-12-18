@@ -701,7 +701,7 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     CHECK(count(r1, Origin::default_) == 1);
     CHECK(bindings(r1) == 0);
     CHECK(r1.end.state() == CoverageState::inaccessible);
-    CHECK(r1.end.reason() == reason::unreadable);
+    CHECK(r1.end.reason() == reason::permission_denied); // a refused value is a refusal, as a refused key is
     // A wrong-type number is invalid_type; a hash that is not a SHA-1 is an unresolvable binding.
     const auto r2 = run([&](Emitter& out) {
         REQUIRE(parse_rdp(rdp, key("", {sz("SecurityLayer", "2"), sz("SSLCertificateSHA1Hash", "nope")}), out));
@@ -721,6 +721,7 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     CHECK(S(s1.rows[0]).value == "unreadable");
     CHECK(count(s1, Origin::default_) == 0);
     CHECK(s1.end.state() == CoverageState::inaccessible);
+    CHECK(s1.end.reason() == reason::permission_denied);
     const auto s2 = run([&](Emitter& out) {
         REQUIRE(parse_sql_server(sqlf, "MSSQLSERVER", key("", {failed("ForceEncryption", NOT_FOUND), failed("Certificate", NOT_FOUND)}), out));
     });
@@ -772,7 +773,15 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
                                            std::span<const HttpSysRecord>(recs.data() + 1, 1), {}, out));
     });
     CHECK(iis2.rows.empty());
-    CHECK(iis2.end.reason() == reason::unreadable);
+    CHECK(iis2.end.reason() == reason::permission_denied); // the hash value answered 5
+
+    // any other error of a value read stays `unreadable`
+    const auto other = read_httpsys_records(std::vector<win::RegKeyValues>{key("10.0.0.1:443", {failed("SslCertHash", 1450U)})});
+    REQUIRE(other.size() == 1);
+    const auto iis3 = run([&](Emitter& out) {
+        REQUIRE(parse_iis_application_host(xml2, ctx("win.iis", "schannel:iis", "applicationHost.config"), other, {}, out));
+    });
+    CHECK(iis3.end.reason() == reason::unreadable);
 }
 
 TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL, a parent reference and an over-long name",
