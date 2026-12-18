@@ -50,6 +50,7 @@ Source keychain_source(const std::string& path, const std::string& kind) {
             return page;
         }
         page.more = read.more;
+        page.changed = read.changed; // a certificate the page could not copy again: the page is read once more
         if (read.capped)
             page.gaps.push_back({CoverageState::partial, "walk_budget"});
         for (const ya::KeychainItem& it : read.items)
@@ -79,6 +80,7 @@ Source trust_source(ya::TrustDomain domain) {
             return page;
         }
         page.more = read.more;
+        page.changed = read.changed; // a certificate the page could not copy again: the page is read once more
         if (read.capped)
             page.gaps.push_back({CoverageState::partial, "walk_budget"});
         for (const ya::TrustSettingsItem& it : read.items) {

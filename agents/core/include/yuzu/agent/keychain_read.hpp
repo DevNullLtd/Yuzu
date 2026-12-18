@@ -69,6 +69,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -265,6 +266,7 @@ struct KeychainPage {
     std::string detail;
     bool more = false;   ///< certificates remain above this page
     bool capped = false; ///< the keychain holds more than kMaxKeychainPageCerts; the rest were not looked at
+    bool changed = false; ///< a certificate the plan chose could not be copied again: it is left out of `items`
     std::vector<KeychainItem> items; ///< in id order, a run of identical ids in dup_index order
 };
 
@@ -300,6 +302,7 @@ struct TrustSettingsRead {
     std::string detail;
     bool more = false;
     bool capped = false;
+    bool changed = false; ///< a certificate the plan chose could not be copied again: it is left out of `items`
     std::vector<TrustSettingsItem> items;
 };
 
@@ -379,6 +382,26 @@ struct PagePlan {
         at = end;
     }
     return plan;
+}
+
+/// A selected certificate's second copy of its DER, filled into its item (KeychainItem or TrustSettingsItem). `bytes` is
+/// nullopt when the copy failed or answered nothing: the item is left untouched and the answer is false, because the plan
+/// chose the certificate under an id these bytes do not carry, and the caller leaves the item out and reports its page
+/// changed. `id` is the SHA-256 of `bytes` as 64 lowercase hex digits. A certificate over kMaxKeychainObjectBytes is
+/// measured and named, never copied. Pure.
+template <class Item>
+[[nodiscard]] bool take_certificate_copy(Item& item, const std::optional<std::span<const unsigned char>>& bytes,
+                                         std::string id, std::uint32_t dup_index) {
+    if (!bytes)
+        return false;
+    item.id = std::move(id);
+    item.der_len = bytes->size();
+    item.dup_index = dup_index;
+    if (bytes->size() > kMaxKeychainObjectBytes)
+        item.over_object_bound = true;
+    else
+        item.der.assign(bytes->begin(), bytes->end());
+    return true;
 }
 
 /// A trust-constraint value with the three separators escaped (`%`, `;`, `=`), so one `key=value;...` text

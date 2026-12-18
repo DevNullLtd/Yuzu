@@ -11,6 +11,9 @@
 #include <spdlog/spdlog.h>
 
 #include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 #include <sha256.hpp>
@@ -335,9 +338,19 @@ SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
     return sha256_of(CFDataGetBytePtr(data.get()), data_size(data));
 }
 
-[[nodiscard]] std::vector<unsigned char> data_copy(const ScopedCFRef<CFDataRef>& data) {
-    const UInt8* p = CFDataGetBytePtr(data.get());
-    return {p, p + data_size(data)};
+/// The bytes of a copy, in place; nullopt for a copy that failed or answered nothing.
+[[nodiscard]] std::optional<std::span<const unsigned char>> data_bytes(const ScopedCFRef<CFDataRef>& data) {
+    if (!data)
+        return std::nullopt;
+    return std::span<const unsigned char>(CFDataGetBytePtr(data.get()), data_size(data));
+}
+
+/// The item a selected certificate becomes from its second copy; false when the copy failed (see take_certificate_copy).
+template <class Item>
+[[nodiscard]] bool take_second_copy(Item& item, CFTypeRef cert, std::uint32_t dup_index) {
+    const auto der = certificate_data(cert);
+    const auto bytes = data_bytes(der);
+    return detail::take_certificate_copy(item, bytes, bytes ? sha256_of(bytes->data(), bytes->size()) : std::string{}, dup_index);
 }
 
 /// The public key hashes of the private keys in `keychain`, and how the list answered: read whole, cut at the page bound
@@ -467,18 +480,10 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
         const CFTypeRef item = items[plan.selected[n]];
         const CFTypeRef cert = cert_of(item);
         KeychainItem out;
-        const auto der = certificate_data(cert);
-        if (der) {
-            out.id = data_sha256(der);
-            out.der_len = data_size(der);
-        } else {
-            out.id = sha256_of(nullptr, 0);
+        if (!take_second_copy(out, cert, plan.dup[n])) {
+            page.changed = true; // never a row under the hash of no bytes: the page says it moved under the read
+            continue;
         }
-        out.dup_index = plan.dup[n];
-        if (data_size(der) > kMaxKeychainObjectBytes)
-            out.over_object_bound = true;
-        else if (der)
-            out.der = data_copy(der);
         if (CFGetTypeID(item) == CFDictionaryGetTypeID()) {
             const auto dict = static_cast<CFDictionaryRef>(item);
             detail::FieldText label = cfstring_text(CFDictionaryGetValue(dict, kSecAttrLabel));
@@ -579,18 +584,10 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
     for (std::size_t n = 0; n < plan.selected.size(); ++n) {
         const CFTypeRef cert = CFArrayGetValueAtIndex(certs.get(), static_cast<CFIndex>(plan.selected[n]));
         TrustSettingsItem item;
-        const auto der = certificate_data(cert);
-        if (der) {
-            item.id = data_sha256(der);
-            item.der_len = data_size(der);
-        } else {
-            item.id = sha256_of(nullptr, 0);
+        if (!take_second_copy(item, cert, plan.dup[n])) {
+            out.changed = true; // never a row under the hash of no bytes: the page says it moved under the read
+            continue;
         }
-        item.dup_index = plan.dup[n];
-        if (data_size(der) > kMaxKeychainObjectBytes)
-            item.over_object_bound = true;
-        else if (der)
-            item.der = data_copy(der);
         CFArrayRef raw_settings = nullptr;
         const OSStatus src = SecTrustSettingsCopyTrustSettings(static_cast<SecCertificateRef>(const_cast<void*>(cert)),
                                                                sdomain, &raw_settings);
