@@ -199,9 +199,9 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
     }
     if (shc::keybox_magic(b))
         return Magic::keybox;
-    if (starts("\xFE\xED\xFE\xED"))
+    if (starts(keystore::kJksMagic))
         return Magic::jks;
-    if (starts("\xCE\xCE\xCE\xCE"))
+    if (starts(keystore::kJceksMagic))
         return Magic::jceks;
     if (starts(keystore::kSqliteMagic))
         return Magic::sqlite;
