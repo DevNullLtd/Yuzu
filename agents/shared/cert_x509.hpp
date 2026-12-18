@@ -356,17 +356,18 @@ inline std::optional<CertFields> parse_der_cert(std::span<const unsigned char> d
     return detail::extract_all(cert.get());
 }
 
-namespace detail {
-
+/// The lowercase hex of `md` over `der`; nullopt when the digest is not available (MD5 is absent under a FIPS provider).
 [[nodiscard]] inline std::optional<std::string> digest_hex(const EVP_MD* md, std::span<const unsigned char> der) {
     unsigned char out[EVP_MAX_MD_SIZE];
     unsigned len = 0;
     if (md == nullptr || EVP_Digest(der.data(), der.size(), out, &len, md, nullptr) != 1) {
-        ERR_clear_error(); // MD5 is absent under a FIPS provider
+        ERR_clear_error();
         return std::nullopt;
     }
     return yuzu::shared::cert::der::hex({out, len});
 }
+
+namespace detail {
 
 [[nodiscard]] inline std::int64_t floor_div(std::int64_t a, std::int64_t b) noexcept {
     const std::int64_t q = a / b;
@@ -511,9 +512,9 @@ namespace detail {
         rec.fields.push_back({std::move(key), t, std::move(value), std::nullopt});
     };
     add("x509.sha256", sc::FieldType::text, rec.id);
-    if (auto h = detail::digest_hex(EVP_sha1(), der))
+    if (auto h = digest_hex(EVP_sha1(), der))
         add("x509.sha1", sc::FieldType::text, *h);
-    if (auto h = detail::digest_hex(EVP_md5(), der))
+    if (auto h = digest_hex(EVP_md5(), der))
         add("x509.md5", sc::FieldType::text, *h);
     else
         note("md5_unavailable");

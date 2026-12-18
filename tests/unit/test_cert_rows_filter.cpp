@@ -584,7 +584,7 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
         for (const auto& c : split.certs)
             for (const auto& f : cert::decode_openpgp({reinterpret_cast<const unsigned char*>(c.bytes.data()), c.bytes.size()},
                                                       [](std::span<const unsigned char> d) {
-                                                          return yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
+                                                          return yuzu::cert_x509::digest_hex(EVP_sha1(), d);
                                                       }).fields)
                 emitted.insert(f.key);
     }

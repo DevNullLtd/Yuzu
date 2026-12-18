@@ -59,7 +59,7 @@ namespace cd = ::yuzu::certificates_discover;
         return sc::decode_ssh(bytes);
     case sc::Kind::openpgp:
         return sc::decode_openpgp(bytes, [](std::span<const unsigned char> d) {
-            return ::yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
+            return ::yuzu::cert_x509::digest_hex(EVP_sha1(), d);
         });
     case sc::Kind::crl:
         return stamped(sc::decode_crl(bytes));

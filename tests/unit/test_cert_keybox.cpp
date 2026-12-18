@@ -57,7 +57,7 @@ std::vector<std::string> ids(const cert::KeyboxSplit& s) {
 cert::ObjectRecord decode(const std::string& bytes) {
     return cert::decode_openpgp({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()},
                                 [](std::span<const unsigned char> d) {
-                                    return yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
+                                    return yuzu::cert_x509::digest_hex(EVP_sha1(), d);
                                 });
 }
 std::string value(const cert::ObjectRecord& r, std::string_view key) {

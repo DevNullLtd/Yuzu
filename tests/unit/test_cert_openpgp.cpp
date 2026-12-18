@@ -59,7 +59,7 @@ using Bytes = std::vector<unsigned char>;
 namespace {
 
 cert::Sha1HexFn sha1() {
-    return [](std::span<const unsigned char> d) { return yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d); };
+    return [](std::span<const unsigned char> d) { return yuzu::cert_x509::digest_hex(EVP_sha1(), d); };
 }
 
 std::span<const unsigned char> sp(const Bytes& b) {
@@ -119,7 +119,7 @@ KeyPkt make_key(unsigned tag, std::uint32_t created, unsigned char fill = 0xAB) 
     k.packet = bld::packet(tag, body);
     Bytes buf{0x99, static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size() & 0xFF)};
     buf.insert(buf.end(), body.begin(), body.end());
-    const auto hex = *yuzu::cert_x509::detail::digest_hex(EVP_sha1(), sp(buf));
+    const auto hex = *yuzu::cert_x509::digest_hex(EVP_sha1(), sp(buf));
     for (std::size_t i = 0; i < 20; ++i)
         k.fingerprint.push_back(static_cast<unsigned char>(std::stoi(hex.substr(2 * i, 2), nullptr, 16)));
     k.key_id.assign(k.fingerprint.begin() + 12, k.fingerprint.end());
