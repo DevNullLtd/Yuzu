@@ -8,7 +8,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace yuzu::imprint {
@@ -248,6 +250,18 @@ struct CoverageVerdict {
     for (const auto n : v.counts)
         v.complete = v.complete && n == 0;
     return v;
+}
+
+/// The verdict as one log line's text: `complete`, or `partial` with each reason that holds and its count.
+[[nodiscard]] inline std::string describe(const CoverageVerdict& v) {
+    if (v.complete)
+        return "complete";
+    std::string out = "partial:";
+    for (std::size_t i = 0; i < kReasonCount; ++i) {
+        if (v.counts[i] != 0)
+            out += std::format(" {}={}", to_string(static_cast<Reason>(i)), v.counts[i]);
+    }
+    return out;
 }
 
 } // namespace yuzu::imprint

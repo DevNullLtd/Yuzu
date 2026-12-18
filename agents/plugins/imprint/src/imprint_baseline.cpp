@@ -314,7 +314,29 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
             spdlog::warn("Imprint: a digest pass could not be ended: {}", done.error());
             return BatchOutcome::store_error;
         }
-        return *done == FencedWrite::stale ? BatchOutcome::stale : BatchOutcome::pass_done;
+        if (*done == FencedWrite::stale)
+            return BatchOutcome::stale;
+        // Files waiting for a hash never hold a state, so nothing waits on this pass for the states to read right;
+        // each volume is settled from its facts and the device's verdict goes to the log once.
+        const auto stored = ctx.db.volumes();
+        if (!stored) {
+            spdlog::warn("Imprint: the stored volumes could not be read after a digest pass: {}", stored.error());
+            return BatchOutcome::store_error;
+        }
+        for (const VolumeRecord& volume : *stored) {
+            const auto settled = ctx.db.settle_volume_state(ctx.fence, volume.volume_id, ctx.now);
+            if (!settled) {
+                spdlog::warn("Imprint: a volume's state could not be settled after a digest pass: {}", settled.error());
+                return BatchOutcome::store_error;
+            }
+            if (!*settled)
+                return BatchOutcome::stale;
+        }
+        if (const auto facts = ctx.db.device_facts())
+            spdlog::info("Imprint: a digest pass ended; the index is {}", describe(verdict_of(*facts)));
+        else
+            spdlog::warn("Imprint: the verdict could not be read after a digest pass: {}", facts.error());
+        return BatchOutcome::pass_done;
     };
     if (pending->empty())
         return finish_pass();

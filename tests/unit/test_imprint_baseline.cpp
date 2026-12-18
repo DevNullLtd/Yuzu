@@ -1374,6 +1374,20 @@ TEST_CASE("imprint baseline: a file read from another device than the volume's r
     CHECK(file_state(r, "a") == "hashed//0");
 }
 
+TEST_CASE("imprint baseline: a digest pass that ends settles each volume from its facts", "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 11);
+    r.enumerate_all();
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(raw, "UPDATE volumes SET state = 'current'", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(r.text("SELECT state FROM volumes") == "building"); // only the baseline has run: never current
+}
+
 TEST_CASE("imprint baseline: a pass over nothing pending still begins and ends", "[imprint][baseline][digest]") {
     Rig r;
     CHECK(r.batch() == BatchOutcome::pass_done);

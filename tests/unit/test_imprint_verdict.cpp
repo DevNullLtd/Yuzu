@@ -211,3 +211,14 @@ TEST_CASE("imprint verdict: a clean pass with files still pending is current and
     f.counted.fill(0); // the digest pass ended with none pending
     CHECK(verdict_of(f).complete);
 }
+
+TEST_CASE("imprint verdict: the verdict reads as one line, each reason that holds with its count", "[imprint][verdict]") {
+    DeviceFacts f;
+    f.add_volume(VolumeState::current);
+    CHECK(describe(verdict_of(f)) == "complete");
+    f.add(Reason::pending, 12);
+    f.add(Reason::unreadable, 3);
+    f.add_volume(VolumeState::detached);
+    CHECK(describe(verdict_of(f)) == "partial: pending=12 detached=1 unreadable=3");
+    CHECK(describe(verdict_of(DeviceFacts{})) == "partial: no_volume=1");
+}
