@@ -698,7 +698,7 @@ TEST_CASE("protocols legs: a registry key the agent may not read does not hide t
     readable(f, "TLS 1.0");
     readable(f, "TLS 1.2");
     const auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
-    CHECK(g.end.state() == CoverageState::inaccessible); // the refusal is told, as before
+    CHECK(g.end.state() == CoverageState::inaccessible); // the refusal is told
     CHECK(g.end.reason() == reason::permission_denied);
     CHECK(rows_of(g.rows, "TLS 1.0") > 0);
     CHECK(rows_of(g.rows, "TLS 1.2") > 0);

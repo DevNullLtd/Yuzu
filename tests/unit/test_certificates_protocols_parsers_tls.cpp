@@ -179,7 +179,7 @@ TEST_CASE("protocols model: the notes of the cut fields stay inside the scope bo
     REQUIRE(bound_row(past));
     CHECK(past.scope == "-;scope_bytes=" + std::to_string(kMaxProtoMetaBytes - note.size() + 1) + note);
 
-    // a scope over the bound alone is cut as before; nothing cut leaves a scope as it is
+    // a scope over the bound alone is cut with its own note; nothing cut leaves a scope as it is
     Setting alone;
     alone.scope = std::string(kMaxProtoMetaBytes + 1, 's');
     REQUIRE(bound_row(alone));
