@@ -78,7 +78,7 @@ not owner-accepted: it is tracked in #8288.
 - **The `firewall` plugin has no plugin-level mutex**, so two protective commands can enter it together.
 - It does not bound a stall inside an ordinary command (that is the helper-thread work in the plugins)
   and does not free a worker that is already stuck: the lane guarantees a worker, not a bounded pool,
-  so a Linux/macOS `filesystem` stall can still hold ordinary workers. A bounded helper can itself stay
+  so a Linux/macOS `files` stall can still hold ordinary workers. A bounded helper can itself stay
   blocked in the kernel until the plugin is unloaded; the host drain barrier is tracked in #8204. A
   `windows_updates.patch_connectivity` dispatch holds an ordinary worker for up to about 60 s. These
   are accepted residuals.

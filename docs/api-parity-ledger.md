@@ -222,6 +222,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **File search job routes and their MCP twins.** `POST /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST /api/v1/file-search/jobs/{id}/cancel` and `GET /api/v1/file-search/jobs/{id}/results` are twinned by the MCP tools `create_file_search_job`, `get_file_search_job`, `cancel_file_search_job` and `get_file_search_job_results`, which call the same ports as the routes (#10065). The 2026-12-11 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes their four exception rows and records where the tools' gates differ from the routes'.
 
+**File search start-token retry.** A first step of `files.search`, `files.search_dir` or `files.find_by_hash` that is `busy` or `failed` answers a start token only when MCP `execute_instruction` dispatched it under an approval. It has no REST twin: the REST route to an approved `files.search` is the file search job, and the job runs `search` only. The 2026-12-13 entry of `docs/adr/1005-headless-platform-use-case-engines.md` records the exception.
+
 **Execution target list route and its MCP twin.** `GET /api/v1/executions/{id}/targets` (one page of a run's recorded target list, including the devices the dispatch never reached) is twinned by the MCP tool `get_execution_targets`, which reads through `ExecutionTracker::get_targets_checked`, admits through `execution_targets_visible` and builds its body with the route's builder. A twinned v1 route carries no ledger row. The 2026-12-15 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes its exception row and records where the tool differs from the route.
 
 ## Summary

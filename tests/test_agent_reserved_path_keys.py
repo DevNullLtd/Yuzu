@@ -1,7 +1,7 @@
 """WP06 F55 tripwire: every path-like `agent.*` plugin-config key agent.cpp publishes must be in
 the authoritative list in agents/shared/agent_reserved_path_keys.hpp (reserved dir/file) or in its
 explicit non-secret allow-list. A new credential path published to plugins without being reserved
-would be readable through filesystem.read (FileRetrieval:Read)."""
+would be readable through files.read (FileRetrieval:Read)."""
 import re
 import unittest
 from pathlib import Path
@@ -94,7 +94,7 @@ class AgentReservedPathKeys(unittest.TestCase):
                          "a key is both reserved and allow-listed as non-secret")
         self.assertEqual({"agent.plugin_dir", "agent.container_runtime_endpoint"}, set(non_secret),
                          "kPublishedNonSecretPathKeys changed: a key added to the allow-list leaves "
-                         "the filesystem plugin able to read it; justify it and update this pin")
+                         "the files plugin able to read it; justify it and update this pin")
 
     def test_every_non_secret_key_carries_its_reason(self):
         text = HEADER.read_text()
@@ -116,13 +116,13 @@ class AgentReservedPathKeys(unittest.TestCase):
         self.assertEqual('x = "a//b"; ', blank_comments('x = "a//b"; // tail')[:12])
 
     def test_plugin_derives_from_the_list_not_a_copy(self):
-        p = (ROOT / "agents/plugins/filesystem/src/filesystem_plugin.cpp").read_text()
+        p = (ROOT / "agents/plugins/files/src/files_actions.cpp").read_text()
         self.assertIn("kReservedDirKeys", p)
         self.assertIn("kReservedFileKeys", p)
         self.assertNotIn('get_config("agent.tls_client_key")', p)
 
     def test_credential_discovery_runs_before_plugin_config_is_published(self):
-        # The filesystem plugin builds its reserved set once at init from plugin_ctx_.config, so
+        # The files plugin builds its reserved set once at init from plugin_ctx_.config, so
         # a client key / CA that auto-discovery fills in AFTER the first publish is never refused
         # (review finding H1). Best-effort lexical pin of the startup order inside run().
         src = (ROOT / "agents/core/src/agent.cpp").read_text()
