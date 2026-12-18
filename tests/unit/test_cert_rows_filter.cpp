@@ -474,7 +474,8 @@ TEST_CASE("cert_rows: a coverage row carries every reason the source met, counte
 }
 
 TEST_CASE("cert_rows: a gap row names the source, the reason and the place, and clamps the place", "[cert_rows]") {
-    CHECK(cert::gap_row("walk:/home", "permission_denied", "/home/a/b.pem") == "gap|walk:/home|permission_denied|/home/a/b.pem");
+    CHECK(cert::gap_row("walk:/home", "permission_denied", "/home/jsmith/b.pem") ==
+          "gap|walk:/home|permission_denied|/home/jsmith/b.pem");
     CHECK(cert::gap_row("walk:/home", "unreadable_file", "/a|b\nc") == "gap|walk:/home|unreadable_file|/a\\|b c");
     const std::string longest = cert::gap_row(std::string(5000, '|'), std::string(500, 'x'), std::string(5000, '|'));
     CHECK(longest.size() <= cert::kMaxRowBytes);
