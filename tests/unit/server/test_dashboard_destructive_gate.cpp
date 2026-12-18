@@ -372,6 +372,28 @@ TEST_CASE("dashboard execute: a secret denial says what it is, never 'Not permit
     CHECK(contains(res->body, "Not permitted: forbidden"));
 }
 
+TEST_CASE("dashboard execute: the two four-eyes refusals say what they are, never 'Not permitted' "
+          "(C-1, ADR-1009)",
+          "[server][dashboard][execute][security][four_eyes]") {
+    using yuzu::server::detail::DispatchDenial;
+    using yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {DispatchDenialReason::SecondPersonRequired,
+                              DispatchDenialReason::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        ExecHarness h;
+        h.resolve_to = {kReadOnly.first, kReadOnly.second};
+        h.deny = DispatchDenial{reason, "Infrastructure", yuzu::server::authz::Operation::Write};
+        auto res = h.post("instruction=version");
+        REQUIRE(h.calls.size() == 1);
+        CHECK(contains(res->body, "data-reason=\"" + token + "\""));
+        CHECK(!contains(res->body, "Not permitted"));
+        CHECK(!contains(res->body, "No agents connected"));
+        CHECK(contains(res->body, "Nothing was sent."));
+        CHECK(h.audits_with("reason=dispatch_denied dispatch_reason=" + token) == 1);
+    }
+}
+
 TEST_CASE("dashboard execute: a Mutating action is unaffected on every fan-out shape",
           "[server][dashboard][execute][destructive][regression]") {
     SECTION("__all__ broadcast") {

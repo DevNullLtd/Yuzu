@@ -94,7 +94,7 @@ struct BackgroundJobDecl {
     std::string_view mechanism;     ///< why the class holds (the recorded rationale)
 };
 
-/// The exhaustive inventory (59 passes). Verified against the source sweep
+/// The exhaustive inventory (60 passes). Verified against the source sweep
 /// 2026-09-07 per the SWEEP METHODOLOGY above (plus the WS-4 4.2a addition of
 /// `gateway_route_store.reap_stale_routes`, 2026-09-11, the HA WS-8 addition
 /// of `pg_reachability_probe.tick`, 2026-09-24, and the #4982 Part B addition
@@ -111,7 +111,8 @@ struct BackgroundJobDecl {
 /// #2673 addition of `execution_tracker.sweep_response_deadlines`, and the device removal feed's
 /// addition of `device_inventory_store.run_retention_prune_removals`, and the addition of
 /// `file_search_job.tick`, and the file search job rows' retention prune
-/// `file_search_job_store.run_retention_prune`); keep the count
+/// `file_search_job_store.run_retention_prune`, and the four-eyes state refresh
+/// `four_eyes_state.refresh`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -409,6 +410,12 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "yuzu_pg_collation_version_mismatch gauge, so it MUST run per-replica and is never "
      "leader-gated (WS-4: do not reclassify it to a leader-only job, a follower's gauge would then "
      "go stale); no shared state, and a failed read leaves the gauge as it was"},
+    {"four_eyes_state.refresh", "FourEyesState::thread_", BackgroundJobClass::ReplicaSafe,
+     "every replica must read the four-eyes row (once a minute, every 10 s after a failed read) "
+     "because its own mode() depends on it, so it is NEVER leader-gated (a follower would act on "
+     "a stale last-known off); the only write is the flag-on transition (an upsert of the row and "
+     "its critical audit row in one transaction under pg_advisory_xact_lock), which is a no-op "
+     "when the row is already on, so concurrent replicas leave one value and one audit row"},
 });
 
 /// Index of `pass` in kBackgroundJobs, or -1 if absent. consteval so a site

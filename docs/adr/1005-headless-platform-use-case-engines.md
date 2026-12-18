@@ -554,6 +554,17 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        exception), sharing the route's run keys, cooldown and pacing budget. Scoping and building
        the list/detail/per-device-sync MCP twins is out of scope for this PR; tracked as
        **#4456**. Until it lands, this row stands as the open exception for those routes.
+     - **Retired 2026-12-15 (issue #4456, closed as completed).** The list,
+       record and per-device-sync MCP twins exist, so the "REST-only, no MCP
+       twin" wording above is the record of the exception while it stood, not the
+       current state. `list_hardware_ci` twins `GET /api/v1/hardware`,
+       `get_hardware_ci` twins `GET /api/v1/hardware/{id}`, `list_device_actions`
+       twins `GET /api/v1/hardware/{id}/actions`, and `sync_hardware_software`
+       covers `POST /api/v1/hardware/{id}/sync` as well as the fan-out route (its
+       `scope` accepts one agent id). The ledger rows `get.fragments-hardware-ci`,
+       `get.fragments-hardware-ci-actions` and `get.fragments-hardware-list` are
+       `twinned`. No exception row for the hardware list or detail routes remains
+       in this entry.
      - Full design record: the round-3 hardware-ci-view plan
        (`docs/user-manual/inventory.md`'s Dashboard section describes the
        shipped REST/HTMX surface); wire reference:
@@ -692,9 +703,12 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      of the set is machine-caught,
      while growth paired with a raise of its maximum, a swap or a rebind to a
      row with the same slug is review-only. These five rows are a disclosed
-     residual not covered by #5955. Nine `twinned-rest-only` rows
-     are open gaps counted by the ratchet, all tracked by #5963 (the hardware
-     list and detail rows also by #4456); the ninth, `get.fragments-access-audit-sample`, was
+     residual not covered by #5955. Six `twinned-rest-only` rows
+     are open gaps counted by the ratchet (counted from the parity ledger on
+     2026-12-15; the set stood at nine when this entry was written, and the
+     hardware list and detail rows left it when their MCP twins landed, see the
+     "Retired 2026-12-15" bullet under the 2026-09-16 hardware row); the nine were all
+     tracked by #5963, and one of them, `get.fragments-access-audit-sample`, was
      added to #5963 by a comment on 2026-10-18 (it was not in the issue's
      original table of eight).
 
