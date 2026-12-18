@@ -225,14 +225,16 @@ public:
         return out;
     }
 
-private:
-    sh::LinuxFdList list_fds(std::size_t cap) {
-        sh::LinuxFdList out;
+    /// Opens the fd directory without following a link: 0, or the errno of the refusal. The two
+    /// halves of list_fds are public so the test seam can act between them.
+    int open_fd_dir() {
         fd_dir_ = sh::open_dir_no_follow_at(pid_dirfd_, "fd");
-        if (!fd_dir_.opened()) {
-            out.err = fd_dir_.err;
-            return out;
-        }
+        return fd_dir_.opened() ? 0 : fd_dir_.err;
+    }
+
+    /// The descriptor numbers of the directory open_fd_dir() opened, at most `cap` of them.
+    sh::LinuxFdList walk_fd_dir(std::size_t cap) {
+        sh::LinuxFdList out;
         const auto walk = sh::walk_dir_capped(fd_dir_.dir.get(), cap, [&out](const dirent* entry) {
             if (const auto number = sh::proc_perf::detail::parse_number<std::uint32_t>(entry->d_name))
                 out.fds.push_back(*number);
@@ -245,6 +247,16 @@ private:
             out.err = err != 0 ? err : EIO;
         }
         return out;
+    }
+
+private:
+    sh::LinuxFdList list_fds(std::size_t cap) {
+        if (const int err = open_fd_dir(); err != 0) {
+            sh::LinuxFdList out;
+            out.err = err;
+            return out;
+        }
+        return walk_fd_dir(cap);
     }
 
     sh::LinuxFdLink link_of(std::uint32_t fd) {
@@ -378,5 +390,26 @@ OpenDescriptorRead read_open_descriptors_for_test(
     std::chrono::milliseconds deadline, const std::function<sh::OpenDescriptorList()>& reader) {
     return run(deadline, reader);
 }
+
+#if defined(__linux__)
+sh::ProcessDescriptors read_linux_descriptors_at_for_test(int pid_dirfd, std::uint32_t pid,
+                                                          void (*after_open)()) {
+    PidBinding binding(pid_dirfd);
+    sh::LinuxFdSource source = binding.source();
+    // The production order, with the caller's hook between the open and the walk.
+    source.list_fds = [&binding, after_open](std::size_t cap) {
+        if (const int err = binding.open_fd_dir(); err != 0) {
+            sh::LinuxFdList refused;
+            refused.err = err;
+            return refused;
+        }
+        if (after_open)
+            after_open();
+        return binding.walk_fd_dir(cap);
+    };
+    sh::DescriptorBudget budget;
+    return sh::assemble_linux_descriptors(pid, source, budget, sh::EndpointJoin{});
+}
+#endif
 
 } // namespace yuzu::agent

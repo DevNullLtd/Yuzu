@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <optional>
@@ -580,5 +581,117 @@ TEST_CASE("a child that has exited and is not yet reaped is one exited entry wit
     CHECK(::waitpid(child, nullptr, 0) == child);
     reaped = true;
 }
+
+#if defined(__linux__)
+
+// The real Linux binding over a directory shaped like /proc/<pid>: a `stat` file and an `fd`
+// directory of links to real files, so the walk, the link read and the statx are the production
+// calls. Temp files under the yuzu_test_ prefix, no process and no timing.
+namespace {
+
+struct PidDirFixture {
+    yuzu::test::TempDir root{"yuzu_test_open_fd_"};
+    std::filesystem::path pid_dir() const { return root.path / "pid"; }
+    std::filesystem::path fd_dir() const { return pid_dir() / "fd"; }
+
+    PidDirFixture() {
+        std::filesystem::create_directories(fd_dir());
+        std::ofstream{pid_dir() / "stat"}
+            << "4242 (bash) S 4200 4242 4100 34816 4242 4194304 100 0 0 0 250 50 0 0 20 0 1 0 "
+               "987654 12345678 100 18446744073709551615 1 1\n";
+        for (const char* name : {"target_a", "target_b"})
+            std::ofstream{root.path / name} << name;
+        std::filesystem::create_symlink(root.path / "target_a", fd_dir() / "3");
+        std::filesystem::create_symlink(root.path / "target_b", fd_dir() / "4");
+    }
+
+    yuzu::agent::ScopedFd open_pid_dir() const {
+        return yuzu::agent::ScopedFd(::open(pid_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    }
+};
+
+std::vector<std::uint64_t> numbers_of(const sh::ProcessDescriptors& process) {
+    std::vector<std::uint64_t> out;
+    for (const auto& row : process.rows)
+        out.push_back(row.number);
+    return out;
+}
+
+// The seam's hook is a plain function: the fixture it acts on is named here.
+const PidDirFixture* g_hook_fixture = nullptr;
+
+void remove_the_fd_directory() {
+    std::error_code ec;
+    std::filesystem::remove_all(g_hook_fixture->fd_dir(), ec);
+}
+
+void swap_the_fd_directory_for_a_link() {
+    std::error_code ec;
+    const auto other = g_hook_fixture->root.path / "other_fd";
+    std::filesystem::create_directories(other, ec);
+    std::filesystem::create_symlink(g_hook_fixture->root.path / "target_a", other / "9", ec);
+    std::filesystem::rename(g_hook_fixture->fd_dir(), g_hook_fixture->pid_dir() / "fd_held", ec);
+    std::filesystem::create_directory_symlink(other, g_hook_fixture->fd_dir(), ec);
+}
+
+} // namespace
+
+TEST_CASE("the real Linux binding lists a directory shaped like /proc/<pid>",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242, nullptr);
+    CHECK(p.outcome == sh::ProcessOutcome::complete);
+    CHECK(p.error == 0);
+    auto numbers = numbers_of(p);
+    std::sort(numbers.begin(), numbers.end());
+    CHECK(numbers == std::vector<std::uint64_t>{3, 4});
+}
+
+TEST_CASE("a descriptor directory that is gone after its open is a failed walk with its errno (#10231)",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    g_hook_fixture = &fixture;
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const auto p =
+        yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242, remove_the_fd_directory);
+    CHECK(p.outcome == sh::ProcessOutcome::partial_enumeration_error);
+    CHECK(p.error == ENOENT);
+    CHECK(p.rows.empty());
+}
+
+TEST_CASE("a descriptor directory swapped for a link after its open changes no row (#10231)",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    g_hook_fixture = &fixture;
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(
+        pid_fd.get(), 4242, swap_the_fd_directory_for_a_link);
+    REQUIRE(std::filesystem::is_symlink(fixture.fd_dir())); // the swap happened
+    CHECK(p.outcome == sh::ProcessOutcome::complete);
+    auto numbers = numbers_of(p);
+    std::sort(numbers.begin(), numbers.end());
+    CHECK(numbers == std::vector<std::uint64_t>{3, 4}); // the held directory, never descriptor 9
+}
+
+TEST_CASE("a descriptor directory that is a link when the reader opens it is refused (#10231)",
+          "[open_descriptors][open_descriptors_real][agent]") {
+    const PidDirFixture fixture;
+    std::filesystem::rename(fixture.fd_dir(), fixture.pid_dir() / "fd_held");
+    std::filesystem::create_directory_symlink(fixture.pid_dir() / "fd_held", fixture.fd_dir());
+    const auto pid_fd = fixture.open_pid_dir();
+    REQUIRE(pid_fd.valid());
+    const int expected = sh::open_dir_no_follow_at(pid_fd.get(), "fd").err; // the helper's own errno
+    REQUIRE(expected != 0);
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242, nullptr);
+    CHECK(p.outcome == sh::ProcessOutcome::unreadable);
+    CHECK(p.error == expected);
+    CHECK(p.rows.empty());
+}
+
+#endif
 
 #endif

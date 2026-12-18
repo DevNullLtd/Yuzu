@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 #include <yuzu/agent/open_descriptor_read.hpp>
@@ -18,6 +19,14 @@ namespace yuzu::agent {
 YUZU_EXPORT OpenDescriptorRead read_open_descriptors_for_test(
     std::chrono::milliseconds deadline,
     const std::function<yuzu::shared::OpenDescriptorList()>& reader);
+
+#if defined(__linux__)
+/// The real Linux binding over the directory `pid_dirfd` instead of /proc/<pid>: its `stat` file and
+/// `fd` directory are read exactly as production reads them. `after_open` (may be null) runs between
+/// the open of the `fd` directory and its walk, so a test can change the directory under the reader.
+YUZU_EXPORT yuzu::shared::ProcessDescriptors read_linux_descriptors_at_for_test(
+    int pid_dirfd, std::uint32_t pid, void (*after_open)());
+#endif
 
 #ifdef _WIN32
 /// Waits up to `wait` for no probe thread, live or parked, and returns how many remain. A parked
