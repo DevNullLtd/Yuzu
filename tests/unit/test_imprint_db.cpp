@@ -16,6 +16,7 @@
 #include "win_acl_test_helpers.hpp" // empty off Windows
 
 #include <sqlite3.h>
+#include <utf8_path.hpp>
 
 #include <atomic>
 #include <cerrno>
@@ -443,7 +444,6 @@ TEST_CASE("imprint db: the log and the store are measured through the path SQLit
     CHECK((*opened)->path() == fs::canonical(first) / "imprint.db");
 }
 
-#ifndef _WIN32
 TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and keeps its settings",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_utf8_"};
@@ -456,6 +456,25 @@ TEST_CASE("imprint db: a store in a directory with a non-ASCII name opens and ke
     CHECK(std::filesystem::exists(data / "imprint.db")); // one file, under the directory's own name
 }
 
+TEST_CASE("imprint db: the store's directory is named to the walk in UTF-8 whatever its name holds",
+          "[imprint][db][open]") {
+    // The baseline keeps the store's own directory out of the index by naming it to the walk from both spellings
+    // the store holds (imprint_plugin.cpp), and a directory that cannot be named leaves the baseline off.
+    const std::string name = "d\xc3\xa9-\xe4\xb8\xad"; // e-acute, then a CJK character
+    ScratchDir dir{"yuzu_test_imprint_utf8_name_"};
+    const auto data = dir.path / yuzu::shared::path_from_utf8(name);
+    auto opened = ImprintDb::open(data / "imprint.db");
+    REQUIRE(opened.has_value());
+    const auto resolved = normalise_dir(yuzu::shared::path_to_utf8((*opened)->resolved_dir()));
+    const auto configured = normalise_dir(yuzu::shared::path_to_utf8((*opened)->configured_dir()));
+    REQUIRE(resolved.has_value());
+    REQUIRE(configured.has_value());
+    CHECK(resolved->ends_with("/" + name)); // the bytes the directory was made with, not a code page's spelling
+    CHECK(configured->ends_with("/" + name));
+    CHECK(*configured == *normalise_dir(yuzu::shared::path_to_utf8(data)));
+}
+
+#ifndef _WIN32
 namespace {
 
 /// Enough coverage rows that listing them, or checking the store, runs well past the 1000 instructions
