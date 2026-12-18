@@ -562,10 +562,12 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # that have no MCP tool; the row is retired, and this baseline lowered, when the tool lands.
 # 189 -> 188 (execution target list MCP twin): get_execution_targets twins
 # GET /api/v1/executions/{param}/targets, so its exception row and pin are removed.
-# 188 -> 193 (outbound connections, ADR-1005 2026-12-16 entry): the create, replace, delete, pause and
+# 188 -> 187 (tags query on the fleet-read gate): post.api-tags-query is twinned (POST /api/v1/tags/query,
+# search_agents_by_tag). It was the generic placeholder, so BASELINE_GENERIC_PLANNED moves by one.
+# 187 -> 192 (outbound connections, ADR-1005 2026-12-16 entry): the create, replace, delete, pause and
 # resume routes of /api/v1/outbound/connections are five v1-keyed `exception:#9381 revisit:2027-03-31`
 # rows. MCP has the two reads only, by owner ruling.
-BASELINE_UNTWINNED = 193
+BASELINE_UNTWINNED = 192
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -586,7 +588,8 @@ GENERIC_PLANNED_ISSUE = 2146
 # 66 -> 63 (generic inventory reads, see the BASELINE_UNTWINNED note): the three legacy /api/inventory
 # rows became twinned.
 # 63 -> 62 (hardware actions read twins): get.fragments-hardware-ci-actions became twinned.
-BASELINE_GENERIC_PLANNED = 62
+# 62 -> 61 (tags query on the fleet-read gate): post.api-tags-query became twinned.
+BASELINE_GENERIC_PLANNED = 61
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.

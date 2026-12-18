@@ -4408,7 +4408,7 @@ Categories with an empty `allowed_values` array accept free-form values.
 
 Identify agents missing required structured tag categories.
 
-**Permission:** `Tag:Read`
+**Permission:** `Tag:Read`, through the fleet-read check: a caller who holds it globally, or while RBAC enforcement is off, sees every agent; a caller who holds it only through a management group is admitted and sees only the agents inside that group's subtree. A service-scoped API token is refused with `403` before any permission is checked (audit action `tag.compliance.access_denied`). A degraded permission lookup is `503` with `retry_after_ms`, never `403`, and a management-group store that is not open is `503` for every caller except an engine principal or a JIT-elevated session.
 
 **Response:**
 
@@ -4424,9 +4424,62 @@ Identify agents missing required structured tag categories.
       "missing_tags": ["service"]
     }
   ],
+  "meta": { "api_version": "v1" },
+  "devices_omitted": 0
+}
+```
+
+`devices_omitted` is a top-level sibling of `data` (the data is an array) and is always present: the number of agents with a gap that the caller's scope withheld. It is `0` for an unconfined caller. The report evaluates only devices that hold at least one tag row, and lists only those missing at least one category. A device that is absent from `data` is therefore one of three things: compliant, holding no tag row at all (never evaluated), or outside the caller's scope. `devices_omitted` counts only the withheld devices with a gap; it does not say which absent device is which, so do not read an absent device as any one of the three.
+
+---
+
+#### `POST /api/v1/tags/query`
+
+Find the agents that carry a tag key, optionally with an exact value. The REST twin of the legacy `POST /api/tags/query` and of the MCP tool `search_agents_by_tag`.
+
+**Permission:** `Tag:Read`, through the fleet-read check, as on `GET /api/v1/tag-compliance`: a caller who holds it globally, or while RBAC enforcement is off, sees every matching agent; a caller who holds it only through a management group is admitted and sees only the matching agents inside that group's subtree, with the scope applied to the list before it is returned. A service-scoped API token is refused with `403` before any permission is checked (audit action `tag.query.access_denied`, no `permission` in the body). A caller with no grant is refused by the fleet-read check and audited as `auth.fleet_read_required`. A successful read writes no audit row. The single-agent read `GET /api/v1/tags?agent_id=X` is unchanged and still needs a global `Tag:Read`.
+
+**Request body:**
+
+```json
+{"key": "environment", "value": "Production"}
+```
+
+```bash
+curl -sS -X POST https://yuzu.example.com/api/v1/tags/query \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"key": "environment", "value": "Production"}'
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `key` | string | Yes | The tag key. Non-empty, at most 64 bytes, no byte below `0x20` |
+| `value` | string | No | An exact value, at most 448 bytes, no NUL byte (every other byte a tag write stores can be searched for). A tag write replaces a NUL byte, and each byte that is not valid UTF-8, with one U+FFFD (three bytes) before storing it, so to find a value written that way send the U+FFFD form. The 448-byte limit applies to the value you send, so a stored value that the replacement grew past 448 bytes can only be found by omitting `value`. Omit it (or send `""`) to match every agent that holds the key, whatever its value |
+
+**Response:**
+
+```json
+{
+  "data": {
+    "agents": ["agent-001", "agent-007"],
+    "count": 2
+  },
   "meta": { "api_version": "v1" }
 }
 ```
+
+`count` is the size of the visible `agents` list. A caller whose authority is confined to a management-group scope also gets `"scope_basis": "authority_scoped"` in `data`; it says the list holds the matching agents inside that scope and nothing about how many matches lie outside it. An unconfined caller gets no `scope_basis`. No count of withheld agents is returned: the match predicate is the caller's own `key` and `value`, so such a count would let a confined caller probe which tags exist on agents outside its scope. No id or location of a withheld agent is ever returned.
+
+**What a client can rely on.** `agents` is the complete list of matching agents the caller may see: there is no paging, no cap and no truncation flag, so on a large fleet a common key returns every matching id in one response. The order is unspecified; sort the list if a stable order matters. The REST field is `agents`; the MCP twin `search_agents_by_tag` names the same list `agent_ids`. Matching is exact and case-sensitive on `key` and on `value`. A confined caller's empty list is not proof that the tag is absent fleet-wide, only that no matching agent is inside its scope. The response lists agent ids only and never a tag value. The `key` and `value` bounds are in bytes (64 and 448), not characters, so a multibyte character counts for each of its bytes.
+
+**Errors:**
+
+| Status | Reason |
+|---|---|
+| 400 | A body that is not a JSON object, a `key` that is missing, not a string, empty, over 64 bytes or holding a byte below `0x20`, or a `value` that is not a string, is over 448 bytes or holds a NUL byte. Checked after the permission check, so a caller with no grant sees `403` first |
+| 403 | A service-scoped API token, or the caller holds `Tag:Read` neither globally nor through any management group |
+| 503 | The tag store could not be read (`retry_after_ms: 5000`; never an empty list, because the answer feeds targeting decisions), the permission lookup is degraded (`retry_after_ms` is set), the management-group store is not open (for every caller except an engine principal or a JIT-elevated session), or the tag store or the fleet-read check is not wired (no retry advice) |
 
 ---
 
@@ -16089,7 +16142,9 @@ A `key` over 64 bytes or with a byte below `0x20` is `400` (`Invalid tag key.`) 
 
 #### `POST /api/tags/query`
 
-Query agents that have a specific tag. Request body: `{"key": "...", "value": "..."}`. Returns `{"agents": [...], "count": N}`.
+Query agents that have a specific tag. Request body: `{"key": "...", "value": "..."}`. Returns `{"agents": [...], "count": N}`, the complete list of matching agents the caller may see (no paging, no cap, no truncation flag; the order is unspecified). The v1 twin is `POST /api/v1/tags/query` (above), which refuses a malformed body strictly and reports `scope_basis` to a confined caller; this legacy route keeps its permissive body parsing and its frozen response shape, so it carries no omitted count.
+
+Requires `Tag:Read`, through the fleet-read check: a caller who holds it globally, or while RBAC enforcement is off, sees every matching agent; a caller who holds it only through a management group is admitted and sees only the matching agents inside that group's subtree, and `count` is the size of that visible list. A service-scoped API token is refused with `403` (audit action `tag.query.access_denied`). A degraded permission lookup, or a management-group store that is not open (for every caller except an engine principal or a JIT-elevated session), is `503`, never `403` or an empty list. The legacy route does not enforce the key and value bounds of the v1 twin: a non-string `value` reads as an empty string (every agent holding the key matches), a missing, empty or non-string `key` is `400 key required`, and the 64- and 448-byte bounds are not enforced, as before.
 
 **Storage failure (all four legacy routes):** a degraded tag store returns `503`
 (`{"error":{"code":503,"message":"tag store unavailable"}}`) instead of an empty

@@ -4755,7 +4755,7 @@ Tag compliance shows how many devices carry each structured tag category. It liv
 Reading it needs the `Tag:Read` permission; without it the panel says so and the rest of the
 page still loads.
 
-Tag compliance data is also available via the REST API (`GET /api/v1/tag-compliance`) for integration with external dashboards and reporting tools.
+Tag compliance data is also available via the REST API (`GET /api/v1/tag-compliance`) for integration with external dashboards and reporting tools. The REST read also admits an operator whose `Tag:Read` is held only through a management group, and lists only the agents inside that group's subtree. The **Compliance by tag** panel keeps the global `Tag:Read` check, so such an operator is refused by the panel (stricter than the REST read, so safe; tracked as a follow-up).
 
 ---
 
@@ -6323,7 +6323,7 @@ Which refusals leave a denied-access audit row differs by panel, because some pa
 | Method | Route | Description |
 |---|---|---|
 | `GET` | `/fragments/settings/tag-compliance` | Render the tag compliance table fragment (HTMX); loaded by the Compliance page. |
-| `GET` | `/api/v1/tag-compliance` | Tag compliance summary (JSON, via REST API v1). |
+| `GET` | `/api/v1/tag-compliance` | Tag compliance summary (JSON, via REST API v1). Admits a management-group-scoped `Tag:Read` holder, filtered to its subtree; the panel above does not (it keeps the global `Tag:Read` check, tracked as a follow-up). |
 
 ### DEX Alerts
 
