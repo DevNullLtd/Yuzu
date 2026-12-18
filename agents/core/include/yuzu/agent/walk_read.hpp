@@ -89,7 +89,10 @@ struct WalkPageRead {
     yuzu::shared::fs_walk::ListResult list; ///< meaningful only when Completed
 };
 
-enum class WalkStampKind { stamped, placeholder, unreadable };
+/// What a stamp found at the entry the listing named a file: `placeholder` a cloud file (known from the listing or
+/// first seen on the opened handle), `link` a link (the entry was swapped after the listing, or the open
+/// refused it as one), `unreadable` anything that could not be opened or is not a regular file.
+enum class WalkStampKind { stamped, placeholder, link, unreadable };
 
 struct WalkStampRead {
     BoundedStatus status{BoundedStatus::Rejected};

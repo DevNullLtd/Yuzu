@@ -370,6 +370,24 @@ WalkPageRead page_os(const WalkVolume& volume, const std::string& dir, const fsw
     return out;
 }
 
+/// What a refused attribute open of an entry says about it. The open asks for a non-directory, so the kernel
+/// answers a directory (a junction or a directory symbolic link at a file's name included) with the same
+/// access-denied error a refused right gets; the name is then opened as a directory under the refusing
+/// policy, which separates the three: a reparse point is a link, a plain directory is not a regular file,
+/// and a name that opens as neither is what the first open said.
+enum class Refusal { other, access_denied, link, directory };
+
+[[nodiscard]] Refusal refusal_of(HANDLE parent, const std::string& name, const cfs::FileIdentity& identity,
+                                 const cfs::OpenFileResult& opened) {
+    if (wr::list_error_of(opened.reason, static_cast<std::uint32_t>(opened.os_error), opened.reparse_tag) !=
+        fsw::ListError::permission_denied)
+        return Refusal::other;
+    const cfs::OpenDirResult dir = cfs::open_dir_at(parent, name, identity, cfs::ReparseDirs::refuse);
+    if (dir.reason == cfs::Reason::ReparseRejected)
+        return Refusal::link;
+    return dir.h.valid() ? Refusal::directory : Refusal::access_denied;
+}
+
 WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const std::string& name) {
     auto leg = leg_of(volume);
     WalkStampRead out;
@@ -377,8 +395,23 @@ WalkStampRead stamp_os(const WalkVolume& volume, const std::string& dir, const s
     if (held.failure)
         return out;
     const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, name, leg.identity());
-    if (!opened.h.valid() || judge(opened) != Judgement::file)
+    if (!opened.h.valid()) {
+        if (refusal_of(held.handle, name, leg.identity(), opened) == Refusal::link)
+            out.kind = WalkStampKind::link;
+        return out;
+    }
+    switch (judge(opened)) {
+    case Judgement::file:
+        break;
+    case Judgement::recalled: // first seen on the opened handle: the listing did not say so
+        out.kind = WalkStampKind::placeholder;
+        return out;
+    case Judgement::link:
+        out.kind = WalkStampKind::link;
+        return out;
+    case Judgement::other:
         return out; // unreadable for this slice
+    }
     if (const auto stamp = fsw::content_stamp(opened.h.get())) {
         out.kind = WalkStampKind::stamped;
         out.stamp = *stamp;
@@ -452,9 +485,19 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
     }
     const cfs::OpenFileResult opened = cfs::open_file_attributes_at(held.handle, path.substr(slash + 1), leg.identity());
     if (!opened.h.valid()) {
-        if (wr::list_error_of(opened.reason, static_cast<std::uint32_t>(opened.os_error), opened.reparse_tag) ==
-            fsw::ListError::permission_denied)
+        switch (refusal_of(held.handle, path.substr(slash + 1), leg.identity(), opened)) {
+        case Refusal::access_denied:
             out.kind = WalkHashKind::access_denied;
+            break;
+        case Refusal::link:
+            out.kind = WalkHashKind::link;
+            break;
+        case Refusal::directory:
+            out.kind = WalkHashKind::not_regular;
+            break;
+        case Refusal::other:
+            break;
+        }
         return out;
     }
     switch (judge(opened)) {

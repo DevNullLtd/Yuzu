@@ -161,8 +161,11 @@ TEST_CASE("imprint fs win: a junction is typed a link and is never stamped", "[i
     const auto it = std::ranges::find(r.entries, "junction", &fsw::DirEntry::name);
     REQUIRE(it != r.entries.end());
     CHECK(it->type == fsw::DirEntry::Type::link);
-    // The listing said "file" (an entry swapped after it): the handle's own tag decides.
-    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("junction")).kind == StampAnswer::Kind::unreadable);
+    // The listing said "file" (an entry swapped after it): the open's own answer decides, and it is a link.
+    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("junction")).kind == StampAnswer::Kind::link);
+    // a plain directory at a file's name is not a regular file and not a link
+    t.write("dir/inner.txt");
+    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("dir")).kind == StampAnswer::Kind::unreadable);
 }
 
 TEST_CASE("imprint fs win: an entry the listing marks recall-on-data-access is a placeholder and is not opened",
@@ -293,11 +296,12 @@ TEST_CASE("imprint fs win: a directory junction at a file's name, and a missing 
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    // The one open is attribute-only and refuses a directory reparse point, so the junction is a refused open
-    // (access_denied: the shell does not tell a refused open from a link there) and nothing is read.
+    // The one open is attribute-only and refuses a directory reparse point: the refused open is told apart
+    // from a refused right by opening the name as a directory, so the junction is a link and nothing is read.
     const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10});
-    CHECK(junction.kind == HashKind::access_denied);
+    CHECK(junction.kind == HashKind::link);
     CHECK(hex_of(junction.sha256) == std::string(64, '0'));
+    CHECK(fs.hash(WinTree::walk(t.root / "target"), std::chrono::seconds{10}).kind == HashKind::not_regular);
     CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}).kind == HashKind::read_failure);
 }
 

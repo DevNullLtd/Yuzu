@@ -99,6 +99,8 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
             file.file.file_id = file_id_of(e.file_id);
             file.skipped_reason = "placeholder";
             ++placeholders[dir];
+        } else if (answer.kind == StampAnswer::Kind::link) {
+            return false; // a link is never an entry of the index, as when the listing typed it so
         } else {
             ++unreadable[dir];
             return false;

@@ -332,6 +332,7 @@ struct Rig {
     fsw::fixture::MemTree tree;
     std::map<std::string, fsd::FileStamp> stamps;      // path -> what a stamp answers
     std::set<std::string> placeholders;                 // paths a stamp answers as a placeholder
+    std::set<std::string> links;                        // paths a stamp finds to be a link
     std::map<std::string, std::uint64_t> listing_ids;   // path -> the file id its listing reports
     std::map<std::string, std::uint64_t> listing_births; // path -> the creation time its listing reports
     std::uint64_t listing_dev{1};                         // the device every listing reports: the one the stamps carry
@@ -480,6 +481,8 @@ struct Rig {
             StampAnswer a;
             if (placeholders.contains(path)) {
                 a.kind = StampAnswer::Kind::placeholder;
+            } else if (links.contains(path)) {
+                a.kind = StampAnswer::Kind::link;
             } else if (const auto it = stamps.find(path); it != stamps.end()) {
                 a.kind = StampAnswer::Kind::stamped;
                 a.stamp = it->second;
@@ -1130,6 +1133,17 @@ TEST_CASE("imprint baseline: the cloud files of a directory add up over the slic
         if (row.reason == "placeholder")
             CHECK(row.entries == 2);
     CHECK(has(r.coverage_of_volume(), "excluded placeholder /r"));
+}
+
+TEST_CASE("imprint baseline: an entry the stamp finds to be a link is no row and no unreadable count",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/real", 1);
+    r.add_file("/r/swapped", 2);
+    r.links.insert("/r/swapped");
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(r.coverage_of_volume().empty());
 }
 
 TEST_CASE("imprint baseline: an entry that cannot be stamped is counted once per directory", "[imprint][baseline]") {
