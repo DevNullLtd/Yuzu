@@ -520,13 +520,12 @@ struct Rig {
                                                    }},
                                   nullptr);
     }
+    StepCtx ctx() const { return StepCtx{*db, boundary, fence, now, stop}; }
     SliceOutcome slice() {
         auto gov = governor();
-        return enumerate_slice(*db, fence, volume_id, unit, policy, boundary, gov, stop, now);
+        return enumerate_slice(ctx(), volume_id, unit, policy, gov);
     }
-    SyncResult sync() {
-        return sync_volumes(*db, fence, plan, excluded, fold_for(Os::linux_os), boundary, stop, now);
-    }
+    SyncResult sync() { return sync_volumes(ctx(), plan, excluded, fold_for(Os::linux_os)); }
     std::string volume_state(const std::string& key) {
         for (const auto& v : *db->volumes())
             if (v.volume_key == key)
@@ -542,7 +541,7 @@ struct Rig {
             for (const ImprintUnit& u : plan.units)
                 if (u.volume_key == v.volume_key && !unsynced.contains(v.volume_id))
                     synced.push_back({&u, v.volume_id});
-        return digest_batch(*db, fence, synced, policy, boundary, limits, load.get(), stop, now);
+        return digest_batch(ctx(), synced, policy, limits, load.get());
     }
     /// Walks the whole volume, so every file is a pending row.
     void enumerate_all() {
@@ -755,8 +754,7 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
     for (int attempt = 1; attempt <= 3; ++attempt) {
         auto gov = r.governor();
         r.tree.clock += 10ms; // the slice's whole time is gone before the first listing
-        const SliceOutcome out = enumerate_slice(*r.db, r.fence, r.volume_id, r.unit, r.policy, r.boundary, gov,
-                                                 r.stop, r.now);
+        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov);
         INFO(attempt);
         CHECK(out == (attempt < 3 ? SliceOutcome::more : SliceOutcome::stalled));
         CHECK(r.progress().stalls == (attempt < 3 ? attempt : 3));
@@ -1901,13 +1899,15 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
     const BaselineProgress held = r.progress();
 
     // a byte-exact rule finds no directory of that spelling
-    CHECK(apply_policy_change(*r.db, fence, volume, held, {"/r/SKIP"}, fold_for(Os::linux_os), r.stop, 5) ==
+    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {"/r/SKIP"},
+                             fold_for(Os::linux_os)) ==
           PolicyChange::applied);
     CHECK(names_in(r) == "x,y,z");
 
     // the folding rule finds both
     REQUIRE(r.db->reset_progress(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
-    CHECK(apply_policy_change(*r.db, fence, volume, held, {"/r/SKIP"}, fold_for(Os::macos), r.stop, 7) ==
+    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 7, r.stop}, volume, held, {"/r/SKIP"},
+                             fold_for(Os::macos)) ==
           PolicyChange::applied);
     CHECK(names_in(r) == "z");
 }
@@ -1931,8 +1931,8 @@ TEST_CASE("imprint baseline: an entry under a mount nested after its rows were s
         const SyncedUnit volume{&nested, r.volume_id};
         const BaselineProgress held = r.progress();
 
-        CHECK(apply_policy_change(*r.db, fence, volume, held, {entry}, fold_for(Os::linux_os), r.stop, 5) ==
-              PolicyChange::applied);
+        CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {entry},
+                                  fold_for(Os::linux_os)) == PolicyChange::applied);
         CHECK(names_in(r) == (std::string{entry} == "/r/data" ? "z" : "y,z")); // the stored rows are gone
         CHECK(r.progress().policy == canonical_text({entry}));                  // and the new list is the position's
         const auto rows = r.coverage_of_volume(); // the nested unit reports the entry, not this volume

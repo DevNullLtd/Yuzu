@@ -336,6 +336,18 @@ enum class Continuity { same, replaced, unknown };
     return Continuity::same;
 }
 
+// ---- one step's context ----
+
+/// What every baseline step reads and writes through: the store, the boundary, the settings fence it holds, the
+/// clock reading it began at and its stop test. It lives for one step and owns nothing.
+struct StepCtx {
+    ImprintDb& db;
+    const Boundary& boundary;
+    const WriteFence& fence;
+    int64_t now;
+    const std::function<bool()>& stop;
+};
+
 // ---- enumerating one volume ----
 
 /// One slice walks at most this many rows or this many estimated store bytes, whichever comes first.
@@ -365,11 +377,9 @@ enum class SliceOutcome {
 /// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows
 /// and next position in ONE transaction after the filesystem work is done (the scope guard is released
 /// first, so no store write runs at throttled priority).
-[[nodiscard]] SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t volume_id,
-                                           const ImprintUnit& unit, const ExclusionPolicy& policy,
-                                           const Boundary& boundary,
-                                           yuzu::shared::file_search::SliceGovernor& governor,
-                                           const std::function<bool()>& stop, int64_t now);
+[[nodiscard]] SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
+                                           const ExclusionPolicy& policy,
+                                           yuzu::shared::file_search::SliceGovernor& governor);
 
 // ---- keeping the volumes ----
 
@@ -405,9 +415,8 @@ struct SyncResult {
 /// with a failed `root_unreadable` row and no walk position of its own; a stored one keeps its position and
 /// rows. A stored volume the plan does not name is detached only when the plan's inventory is
 /// complete. A plan that is not ok changes nothing.
-[[nodiscard]] SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                                      const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
-                                      const Boundary& boundary, const std::function<bool()>& stop, int64_t now);
+[[nodiscard]] SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan,
+                                      const std::vector<std::string>& excluded_dirs, const FoldFn& fold);
 
 
 // ---- hashing what was enumerated ----
@@ -427,11 +436,10 @@ enum class BatchOutcome {
 /// (the units this step confirmed against their stored identity), is passed over and stays pending. Every
 /// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
 /// a stop interrupted stores nothing. `load` may be null.
-[[nodiscard]] BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vector<SyncedUnit>& synced,
-                                        const ExclusionPolicy& policy, const Boundary& boundary,
+[[nodiscard]] BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
+                                        const ExclusionPolicy& policy,
                                         const yuzu::shared::file_search::GovernorLimits& limits,
-                                        yuzu::shared::file_search::LoadTracker* load,
-                                        const std::function<bool()>& stop, int64_t now);
+                                        yuzu::shared::file_search::LoadTracker* load);
 
 // ---- an exclusion change ----
 
@@ -449,10 +457,9 @@ enum class PolicyChange {
 /// does one fenced write replace the volume's operator-exclusion rows with the new list's, one per entry in
 /// the operator's spelling, and start the walk again under the new text. A directory the list drops keeps no
 /// row of its own. A volume holding nothing needs no purge.
-[[nodiscard]] PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const SyncedUnit& volume,
+[[nodiscard]] PolicyChange apply_policy_change(const StepCtx& ctx, const SyncedUnit& volume,
                                                const BaselineProgress& held,
-                                               const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
-                                               const std::function<bool()>& stop, int64_t now);
+                                               const std::vector<std::string>& excluded_dirs, const FoldFn& fold);
 
 /// Brings every stored volume whose walk position holds an older list's text to the fence's list, by row:
 /// nothing is opened or listed, so a volume the plan does not name (detached) and one whose root cannot be
@@ -460,9 +467,8 @@ enum class PolicyChange {
 /// mounts and purges everything stored below its walk root; any other stored volume is taken to span
 /// everything below its mount. `applied` when none is left; a stop, a settings change or a store error ends
 /// it with the volumes done so far brought up.
-[[nodiscard]] PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                                                const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
-                                                const std::function<bool()>& stop, int64_t now);
+[[nodiscard]] PolicyChange apply_policy_changes(const StepCtx& ctx, const ImprintPlan& plan,
+                                                const std::vector<std::string>& excluded_dirs, const FoldFn& fold);
 
 // ---- one step of the baseline ----
 

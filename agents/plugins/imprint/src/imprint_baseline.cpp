@@ -27,20 +27,18 @@ std::string relative_dir(const std::string& dir, const std::string& mount) {
 
 } // namespace
 
-SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t volume_id,
-                             const ImprintUnit& unit, const ExclusionPolicy& policy,
-                             const Boundary& boundary, fsr::SliceGovernor& governor,
-                             const std::function<bool()>& stop, int64_t now) {
-    if (stop())
+SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
+                             const ExclusionPolicy& policy, fsr::SliceGovernor& governor) {
+    if (ctx.stop())
         return SliceOutcome::more;
-    const auto stored = db.progress(volume_id);
+    const auto stored = ctx.db.progress(volume_id);
     if (!stored || !*stored) {
         spdlog::warn("Imprint: the volume's walk position could not be read: {}",
                      stored ? "none stored" : stored.error());
         return SliceOutcome::store_error;
     }
     BaselineProgress next = **stored;
-    if (next.policy != fence.policy)
+    if (next.policy != ctx.fence.policy)
         return SliceOutcome::stale; // the exclusion change has not been applied to this volume yet
 
     // The position to resume from. A token that does not decode restarts the volume from its root.
@@ -63,14 +61,14 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     if (position_lost)
         note(unit.mount_path, CoverageKind::gap, "position_lost", 0);
 
-    const UnitFs fs = boundary.open_unit(unit);
+    const UnitFs fs = ctx.boundary.open_unit(unit);
     bool judge = previous.position.dirs.empty() && previous.position.after.empty();
     const fsw::FsOps ops = paced(
         excluding(fs.ops, policy,
                   [&](std::string_view scope, std::string_view reason) {
                       note(std::string{scope}, CoverageKind::excluded, std::string{reason}, 1);
                   }),
-        governor, boundary.now, judge);
+        governor, ctx.boundary.now, judge);
 
     std::vector<EnumeratedFile> entries;
     std::map<std::string, int64_t> unreadable;   // per directory
@@ -111,7 +109,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     };
     const auto unanswered = [&fs] { return fs.unanswered ? fs.unanswered() : Unanswered::none; };
     const std::function<bool()> rows_full = [&] {
-        return stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes;
+        return ctx.stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes;
     };
 
     fsw::WalkLimits limits;
@@ -120,7 +118,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     limits.max_rows = kSliceEntries;
     fsw::OrderedResult walked;
     {
-        const ScopeGuard hold = boundary.fs_scope();
+        const ScopeGuard hold = ctx.boundary.fs_scope();
         if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
             spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
             return SliceOutcome::store_error;
@@ -132,13 +130,13 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     // is a stall of this position; at kMaxStalls the slice is kept, its gap with it, so the walk moves past what
     // does not answer. (A shutdown also ends a wait at TimedOut: no stall.)
     if (const Unanswered missed = unanswered(); missed != Unanswered::none) {
-        const bool stalled = missed == Unanswered::timed_out && !stop();
+        const bool stalled = missed == Unanswered::timed_out && !ctx.stop();
         if (!stalled || (*stored)->stalls + 1 < kMaxStalls) {
             spdlog::warn("Imprint: a read of a volume did not answer; the slice was not stored");
             if (stalled) {
                 BaselineProgress held = **stored;
                 ++held.stalls;
-                if (const auto counted = db.apply_enumeration(fence, volume_id, {}, {}, held, now); !counted)
+                if (const auto counted = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, held, ctx.now); !counted)
                     spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
             }
             return SliceOutcome::unanswered;
@@ -158,7 +156,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     for (const auto& [dir, count] : placeholders)
         note(dir, CoverageKind::excluded, "placeholder", count);
 
-    const bool ended_by_us = stop() || governor.yield_due();
+    const bool ended_by_us = ctx.stop() || governor.yield_due();
     SliceOutcome outcome = SliceOutcome::more;
     if (walked.stop == fsw::Stop::complete) {
         next.phase = BaselinePhase::enumerated;
@@ -184,7 +182,7 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     if (outcome == SliceOutcome::more && governor.yield_due())
         outcome = SliceOutcome::yielded;
 
-    const auto result = db.apply_enumeration(fence, volume_id, entries, notes, next, now);
+    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, entries, notes, next, ctx.now);
     if (!result) {
         spdlog::warn("Imprint: a baseline slice could not be stored: {}", result.error());
         return SliceOutcome::store_error;
@@ -204,20 +202,18 @@ SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t vol
     return SliceOutcome::no_space;
 }
 
-BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vector<SyncedUnit>& synced,
-                          const ExclusionPolicy& policy, const Boundary& boundary,
-                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load,
-                          const std::function<bool()>& stop, int64_t now) {
-    if (stop())
+BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
+                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load) {
+    if (ctx.stop())
         return BatchOutcome::more;
-    const auto cursor = db.digest_cursor();
+    const auto cursor = ctx.db.digest_cursor();
     if (!cursor) {
         spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
         return BatchOutcome::store_error;
     }
     // A pass begins at the smallest pending file; its start is stamped once, however many batches it takes.
     if (cursor->after_size == 0 && cursor->after_row == 0 && cursor->pass_started_at <= cursor->pass_completed_at) {
-        const auto began = db.mark_digest_pass(fence, DigestPass::started, now);
+        const auto began = ctx.db.mark_digest_pass(ctx.fence, DigestPass::started, ctx.now);
         if (!began) {
             spdlog::warn("Imprint: a digest pass could not be stamped: {}", began.error());
             return BatchOutcome::store_error;
@@ -225,13 +221,13 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
         if (*began == FencedWrite::stale)
             return BatchOutcome::stale;
     }
-    const auto pending = db.pending_batch(cursor->after_size, cursor->after_row, kDigestBatchFiles);
+    const auto pending = ctx.db.pending_batch(cursor->after_size, cursor->after_row, kDigestBatchFiles);
     if (!pending) {
         spdlog::warn("Imprint: the pending files could not be read: {}", pending.error());
         return BatchOutcome::store_error;
     }
     const auto finish_pass = [&] {
-        const auto done = db.mark_digest_pass(fence, DigestPass::completed, now);
+        const auto done = ctx.db.mark_digest_pass(ctx.fence, DigestPass::completed, ctx.now);
         if (!done) {
             spdlog::warn("Imprint: a digest pass could not be ended: {}", done.error());
             return BatchOutcome::store_error;
@@ -243,8 +239,8 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
 
     fsr::GovernorLimits paced_limits = limits;
     paced_limits.slice = fsr::kMaxSlice; // a batch can outlast a listing slice, and pace() does nothing past its deadline
-    fsr::SliceGovernor governor(paced_limits, {boundary.now, boundary.nap}, load);
-    const auto begun = boundary.now();
+    fsr::SliceGovernor governor(paced_limits, {ctx.boundary.now, ctx.boundary.nap}, load);
+    const auto begun = ctx.boundary.now();
 
     struct Volume {
         const ImprintUnit* unit{nullptr};
@@ -253,22 +249,22 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
     std::map<int64_t, Volume> volumes;
     for (const PendingFile& file : *pending) {
         governor.pace();
-        if (stop())
+        if (ctx.stop())
             return BatchOutcome::more;
         if (governor.yield_due())
             return BatchOutcome::yielded;
-        if (boundary.now() - begun >= kDigestBatchWindow)
+        if (ctx.boundary.now() - begun >= kDigestBatchWindow)
             return BatchOutcome::more;
 
         auto at = volumes.find(file.volume_id);
         if (at == volumes.end()) {
             Volume found;
             // A volume this step did not confirm (its root could not be read) is not hashed: the stored
-            // identity was not compared with the volume now at that path.
+            // identity was not compared with the volume ctx.now at that path.
             const auto unit = std::ranges::find(synced, file.volume_id, &SyncedUnit::volume_id);
             if (unit != synced.end()) {
                 found.unit = unit->unit;
-                found.fs = boundary.open_unit(*unit->unit);
+                found.fs = ctx.boundary.open_unit(*unit->unit);
             }
             at = volumes.emplace(file.volume_id, std::move(found)).first;
         }
@@ -281,7 +277,7 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
             verdict.reason = "excluded";
         } else if (at->second.unit) {
             {
-                const ScopeGuard hold = boundary.fs_scope();
+                const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (!hold) {
                     spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
                     return BatchOutcome::yielded;
@@ -294,7 +290,7 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
         if (verdict.kind == Verdict::Kind::interrupted)
             return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
 
-        // One fenced transaction: the result and the position. `true` is a stale fence.
+        // One fenced transaction: the result and the position. `true` is a stale ctx.fence.
         const auto stored = [&]() -> std::expected<bool, std::string> {
             const auto stale_of = [](const auto& r) -> std::expected<bool, std::string> {
                 if (!r)
@@ -303,20 +299,20 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
             };
             switch (verdict.kind) {
             case Verdict::Kind::hashed: {
-                const auto r = db.record_digest(fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
-                                                continuity_of(answer.before), next, now);
+                const auto r = ctx.db.record_digest(ctx.fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
+                                                continuity_of(answer.before), next, ctx.now);
                 if (!r)
                     return std::unexpected(r.error());
                 return *r == DigestRecord::stale;
             }
             case Verdict::Kind::refresh:
-                return stale_of(db.refresh_file(fence, file_info_of(file.volume_id, verdict.stamp), next));
+                return stale_of(ctx.db.refresh_file(ctx.fence, file_info_of(file.volume_id, verdict.stamp), next));
             case Verdict::Kind::pending:
-                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::pending, verdict.reason, next));
+                return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::pending, verdict.reason, next));
             case Verdict::Kind::skipped:
-                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::skipped, verdict.reason, next));
+                return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::skipped, verdict.reason, next));
             case Verdict::Kind::unreadable:
-                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::unreadable, verdict.reason, next));
+                return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::unreadable, verdict.reason, next));
             case Verdict::Kind::interrupted:
                 break;
             }
@@ -335,15 +331,14 @@ BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vec
     return BatchOutcome::more;
 }
 
-SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                        const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
-                        const Boundary& boundary, const std::function<bool()>& stop, int64_t now) {
+SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::vector<std::string>& excluded_dirs,
+                        const FoldFn& fold) {
     SyncResult out;
     if (!plan.ok) {
         spdlog::warn("Imprint: the device's volumes could not be read; no volume was changed");
         return out;
     }
-    const auto stored = db.volumes();
+    const auto stored = ctx.db.volumes();
     if (!stored) {
         spdlog::warn("Imprint: the stored volumes could not be read: {}", stored.error());
         out.outcome = SyncOutcome::store_error;
@@ -376,14 +371,14 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             {plan.units.front().mount_path, CoverageKind::gap, "plan_partial", 0});
 
     for (const ImprintUnit& unit : plan.units) {
-        if (stop()) {
+        if (ctx.stop()) {
             out.outcome = SyncOutcome::more;
             return out;
         }
         const auto known = std::ranges::find(*stored, unit.volume_key, &VolumeRecord::volume_key);
         std::optional<BaselineProgress> held;
         if (known != stored->end()) {
-            auto progress = db.progress(known->volume_id);
+            auto progress = ctx.db.progress(known->volume_id);
             if (!progress)
                 return failed(progress.error());
             held = std::move(*progress);
@@ -398,8 +393,8 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
         if (!whole) {
             fsw::ListResult root;
             {
-                const UnitFs fs = boundary.open_unit(unit);
-                const ScopeGuard hold = boundary.fs_scope();
+                const UnitFs fs = ctx.boundary.open_unit(unit);
+                const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (hold)
                     root = fs.ops.list(unit.walk_root, 1);
                 // A read that never started says nothing about the disk: nothing is written for the volume.
@@ -409,14 +404,14 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             continuity = volume_continuity(identity, root);
             if (continuity == Continuity::unknown) {
                 spdlog::info("Imprint: the root of a volume could not be read; the volume was not walked");
-                // The volume says so in its coverage, stored now if it was not stored yet. No walk position is
+                // The volume says so in its coverage, stored ctx.now if it was not stored yet. No walk position is
                 // written, so the walk begins when the root answers; a stored position and its rows stand.
                 VolumeSync unread;
                 unread.volume_key = unit.volume_key;
                 unread.mount_path = unit.mount_path;
                 unread.fs_type = unit.fs_type;
                 unread.notes.push_back({unit.mount_path, CoverageKind::failed, "root_unreadable", 0});
-                const auto noted = db.apply_volume_sync(fence, unread, now);
+                const auto noted = ctx.db.apply_volume_sync(ctx.fence, unread, ctx.now);
                 if (!noted)
                     return failed(noted.error());
                 if (noted->stale) {
@@ -444,15 +439,15 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
         if (continuity == Continuity::replaced) {
             // Another volume answers to this key: what the store holds of the old one is emptied by row.
             if (known != stored->end()) {
-                const auto root_row = db.root_dir(known->volume_id);
+                const auto root_row = ctx.db.root_dir(known->volume_id);
                 if (!root_row)
                     return failed(root_row.error());
                 for (bool done = !root_row->has_value(); !done;) {
-                    if (stop()) {
+                    if (ctx.stop()) {
                         out.outcome = SyncOutcome::more;
                         return out;
                     }
-                    const auto step = db.purge_dir(fence, known->volume_id, **root_row, true, kPurgeBatchRows);
+                    const auto step = ctx.db.purge_dir(ctx.fence, known->volume_id, **root_row, true, kPurgeBatchRows);
                     if (!step)
                         return failed(step.error());
                     if (step->stale) {
@@ -469,10 +464,10 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             sync.recount = true;
             BaselineProgress fresh;
             fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
-            fresh.policy = fence.policy;
+            fresh.policy = ctx.fence.policy;
             fresh.volume_identity = identity;
             sync.progress = std::move(fresh);
-        } else if (whole && held && held->policy == fence.policy && held->phase != BaselinePhase::enumerated) {
+        } else if (whole && held && held->policy == ctx.fence.policy && held->phase != BaselinePhase::enumerated) {
             BaselineProgress covered = *held;
             covered.phase = BaselinePhase::enumerated;
             covered.walk_cursor.clear();
@@ -483,7 +478,7 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             learned.volume_identity = identity;
             sync.progress = std::move(learned);
         }
-        const auto synced = db.apply_volume_sync(fence, sync, now);
+        const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
         if (!synced)
             return failed(synced.error());
         if (synced->stale) {
@@ -502,7 +497,7 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
         sync.notes.push_back({entry.mount_path,
                               entry.reason == kReasonNotFixed ? CoverageKind::excluded : CoverageKind::gap,
                               entry.reason, 1});
-        const auto synced = db.apply_volume_sync(fence, sync, now);
+        const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
         if (!synced)
             return failed(synced.error());
         if (synced->stale) {
@@ -520,7 +515,7 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
             VolumeSync sync;
             sync.role = VolumeRole::detached;
             sync.volume_key = volume.volume_key;
-            const auto synced = db.apply_volume_sync(fence, sync, now);
+            const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
             if (!synced)
                 return failed(synced.error());
             if (synced->stale) {
@@ -533,15 +528,14 @@ SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPla
     return out;
 }
 
-PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const SyncedUnit& volume,
-                                 const BaselineProgress& held, const std::vector<std::string>& excluded_dirs,
-                                 const FoldFn& fold, const std::function<bool()>& stop, int64_t now) {
+PolicyChange apply_policy_change(const StepCtx& ctx, const SyncedUnit& volume, const BaselineProgress& held,
+                                 const std::vector<std::string>& excluded_dirs, const FoldFn& fold) {
     const ImprintUnit& unit = *volume.unit;
     const auto failed = [](const std::string& what) {
         spdlog::warn("Imprint: an exclusion change could not be applied: {}", what);
         return PolicyChange::store_error;
     };
-    const auto root_row = db.root_dir(volume.volume_id);
+    const auto root_row = ctx.db.root_dir(volume.volume_id);
     if (!root_row)
         return failed(root_row.error());
 
@@ -572,9 +566,9 @@ PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const S
                 for (const int64_t parent : frontier) {
                     std::string after;
                     for (;;) {
-                        if (stop())
+                        if (ctx.stop())
                             return PolicyChange::more;
-                        const auto page = db.child_dirs_page(volume.volume_id, parent, after, kChildPage);
+                        const auto page = ctx.db.child_dirs_page(volume.volume_id, parent, after, kChildPage);
                         if (!page)
                             return failed(page.error());
                         for (const ChildDir& child : *page)
@@ -594,9 +588,9 @@ PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const S
         targets.push_back(**root_row);
     for (const int64_t row : targets) {
         for (bool done = false; !done;) {
-            if (stop())
+            if (ctx.stop())
                 return PolicyChange::more;
-            const auto step = db.purge_dir(fence, volume.volume_id, row, whole, kPurgeBatchRows);
+            const auto step = ctx.db.purge_dir(ctx.fence, volume.volume_id, row, whole, kPurgeBatchRows);
             if (!step)
                 return failed(step.error());
             if (step->stale)
@@ -607,29 +601,28 @@ PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const S
 
     BaselineProgress fresh;
     fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
-    fresh.policy = fence.policy;
+    fresh.policy = ctx.fence.policy;
     fresh.volume_identity = held.volume_identity;
-    const auto written = db.apply_exclusion_change(fence, volume.volume_id, fresh, notes, now);
+    const auto written = ctx.db.apply_exclusion_change(ctx.fence, volume.volume_id, fresh, notes, ctx.now);
     if (!written)
         return failed(written.error());
     return *written == FencedWrite::stale ? PolicyChange::stale : PolicyChange::applied;
 }
 
-PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
-                                  const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
-                                  const std::function<bool()>& stop, int64_t now) {
-    const auto stored = db.volumes();
+PolicyChange apply_policy_changes(const StepCtx& ctx, const ImprintPlan& plan,
+                                  const std::vector<std::string>& excluded_dirs, const FoldFn& fold) {
+    const auto stored = ctx.db.volumes();
     if (!stored) {
         spdlog::warn("Imprint: the stored volumes could not be read for an exclusion change: {}", stored.error());
         return PolicyChange::store_error;
     }
     for (const VolumeRecord& volume : *stored) {
-        const auto held = db.progress(volume.volume_id);
+        const auto held = ctx.db.progress(volume.volume_id);
         if (!held) {
             spdlog::warn("Imprint: a walk position could not be read for an exclusion change: {}", held.error());
             return PolicyChange::store_error;
         }
-        if (!*held || (*held)->policy == fence.policy)
+        if (!*held || (*held)->policy == ctx.fence.policy)
             continue;
         // The plan's unit supplies the mounts nested below it, which decide where a coverage row is reported;
         // the purge reaches everything below the walk root. A stored volume the plan does not name is taken
@@ -637,7 +630,7 @@ PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const 
         const auto planned = std::ranges::find(plan.units, volume.volume_key, &ImprintUnit::volume_key);
         const ImprintUnit recorded{volume.volume_key, volume.mount_path, volume.fs_type, volume.mount_path, {}};
         const SyncedUnit target{planned != plan.units.end() ? &*planned : &recorded, volume.volume_id};
-        if (const PolicyChange done = apply_policy_change(db, fence, target, **held, excluded_dirs, fold, stop, now);
+        if (const PolicyChange done = apply_policy_change(ctx, target, **held, excluded_dirs, fold);
             done != PolicyChange::applied)
             return done;
     }
@@ -653,15 +646,14 @@ struct RoomMade {
 };
 
 /// Makes room while the store reads capped: up to kMaxBatchesPerTick batches, a stop read between them.
-RoomMade make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& boundary,
-                       const std::function<bool()>& stop, int64_t now) {
+RoomMade make_room_for(const StepCtx& ctx) {
     RoomMade made;
     for (int batch = 0; batch < kMaxBatchesPerTick; ++batch) {
-        if (stop()) {
+        if (ctx.stop()) {
             made.ended = TickOutcome::more;
             return made;
         }
-        const auto room = db.make_room(fence, boundary.free_disk(), kBatchRows, now);
+        const auto room = ctx.db.make_room(ctx.fence, ctx.boundary.free_disk(), kBatchRows, ctx.now);
         if (!room) {
             spdlog::warn("Imprint: room could not be made: {}", room.error());
             made.ended = TickOutcome::store_error;
@@ -682,16 +674,14 @@ RoomMade make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& b
 
 namespace {
 
-TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& state, fsr::LoadTracker& load,
-                           const Settings& settings, const WriteFence& fence, const std::function<bool()>& stop,
-                           int64_t now) {
+TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracker& load, const Settings& settings) {
     const FoldFn fold = fold_for(kHostOs);
-    const ExclusionPolicy policy{settings.excluded_dirs, boundary.store_dirs, fold};
+    const ExclusionPolicy policy{settings.excluded_dirs, ctx.boundary.store_dirs, fold};
 
-    const ImprintPlan plan = boundary.plan();
+    const ImprintPlan plan = ctx.boundary.plan();
     // Nothing is walked until what the list covers is removed, from every stored volume: one the device no
     // longer shows, or whose root cannot be read this step, is brought to the list by row like any other.
-    switch (apply_policy_changes(db, fence, plan, settings.excluded_dirs, fold, stop, now)) {
+    switch (apply_policy_changes(ctx, plan, settings.excluded_dirs, fold)) {
     case PolicyChange::applied:
         break;
     case PolicyChange::more:
@@ -700,7 +690,7 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     case PolicyChange::store_error:
         return TickOutcome::store_error;
     }
-    const SyncResult synced = sync_volumes(db, fence, plan, settings.excluded_dirs, fold, boundary, stop, now);
+    const SyncResult synced = sync_volumes(ctx, plan, settings.excluded_dirs, fold);
     switch (synced.outcome) {
     case SyncOutcome::idle:
         return TickOutcome::idle;
@@ -716,7 +706,7 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     // The volumes still being walked, the first first; with none, the digest pass.
     std::vector<const SyncedUnit*> walking;
     for (const SyncedUnit& unit : synced.units) {
-        const auto progress = db.progress(unit.volume_id);
+        const auto progress = ctx.db.progress(unit.volume_id);
         if (!progress) {
             spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
             return TickOutcome::store_error;
@@ -729,18 +719,18 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     // With nothing left to walk, a digest pass runs when a slice stored entries since the last one or the retry
     // interval has passed.
     const bool digest_due = state.entries_since_pass || !state.pass_ended_at ||
-                            boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
+                            ctx.boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
     if (walking.empty() && !digest_due)
         return TickOutcome::idle;
     const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
 
     // Only an active store takes more. A capped one is given room first; every other state waits.
-    // Admission is decided on the settings stored now, behind the fence: none means a switch or a list changed
+    // Admission is decided on the settings stored ctx.now, behind the ctx.fence: none means a switch or a list changed
     // since this step read them, which ends it like a stale slice.
-    const auto decide = [&] { return db.admit(fence, asking, boundary.free_disk(), now); };
+    const auto decide = [&] { return ctx.db.admit(ctx.fence, asking, ctx.boundary.free_disk(), ctx.now); };
     auto decision = decide();
     if (decision && *decision == IndexingState::capped) {
-        if (const auto made = make_room_for(db, fence, boundary, stop, now); made.ended)
+        if (const auto made = make_room_for(ctx); made.ended)
             return *made.ended;
         decision = decide();
     }
@@ -757,10 +747,10 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     // not the digest pass.
     const fsr::GovernorLimits limits;
     for (const SyncedUnit* unit : walking) {
-        if (stop())
+        if (ctx.stop())
             return TickOutcome::more;
-        fsr::SliceGovernor governor(limits, {boundary.now, boundary.nap}, &load);
-        switch (enumerate_slice(db, fence, unit->volume_id, *unit->unit, policy, boundary, governor, stop, now)) {
+        fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
+        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor)) {
         case SliceOutcome::more:
         case SliceOutcome::finished:
         case SliceOutcome::stalled:
@@ -773,7 +763,7 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
         case SliceOutcome::no_space: {
             // The slice was refused by a full store. It is tried again at once only when room was made for it;
             // otherwise the store has nothing to give back and the next tick waits for its interval.
-            const auto made = make_room_for(db, fence, boundary, stop, now);
+            const auto made = make_room_for(ctx);
             if (made.ended)
                 return *made.ended;
             return made.evicted ? TickOutcome::more : TickOutcome::idle;
@@ -786,13 +776,13 @@ TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& s
     }
     if (!digest_due)
         return TickOutcome::idle;
-    switch (digest_batch(db, fence, synced.units, policy, boundary, limits, &load, stop, now)) {
+    switch (digest_batch(ctx, synced.units, policy, limits, &load)) {
     case BatchOutcome::more:
     case BatchOutcome::stale:
         return TickOutcome::more;
     case BatchOutcome::pass_done:
         state.entries_since_pass = false;
-        state.pass_ended_at = boundary.now();
+        state.pass_ended_at = ctx.boundary.now();
         return TickOutcome::idle;
     case BatchOutcome::yielded:
         return TickOutcome::idle;
@@ -821,7 +811,7 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
     if (!load.precheck(boundary.nap))
-        outcome = step_with_load(db, boundary, state, load, *settings, read->fence, stop, now);
+        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop}, state, load, *settings);
     state.latched = load.report().latched;
     return outcome;
 }
