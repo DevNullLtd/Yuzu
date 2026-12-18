@@ -916,8 +916,9 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     if (**decision != IndexingState::active)
         return TickOutcome::idle;
 
-    // A volume whose read does not answer is passed over for this step, so it holds back no other volume and
-    // not the digest pass.
+    // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose
+    // read does not answer is passed over for this step, so it holds back no other volume; with no answering
+    // volume left to walk the step goes on to the digests, so it holds back not the digest pass either.
     const fsr::GovernorLimits limits;
     for (const SyncedUnit* unit : walking) {
         if (ctx.stop())
