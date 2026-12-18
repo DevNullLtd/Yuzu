@@ -23,13 +23,18 @@ once and record what came back, and a crash or a paused leader must never cause 
 2. **Reclaim never returns a request to `pending`.** An expired claim with an `attempt` row ends
    `needs_resolution` (ambiguous), with `audit_owed` set; without one it returns to `retry_wait`.
    Reclaim takes its row locks first and reads the `attempt` table in a later statement, so an intent
-   committed before the lock is seen.
+   committed before the lock is seen. It is two statements in one transaction on purpose: a single
+   statement could read the `attempt` table in a snapshot older than the row lock and return a
+   request to `retry_wait` whose intent had just committed.
 3. **A stale settle changes no state.** It stores the result on the `attempt` row as a late result,
-   insert-only, and counts.
+   insert-only, and counts. A sender that knows it has lost leadership takes the same path: the
+   settle cannot run, so the late result is recorded and counted, and the request is left to expire
+   as ambiguous.
 4. **Send-time checks are repeated on the claimed row**, on one snapshot of the connection. A pause
    and a store or credential-decrypt trouble hold the request; the other refusals end it `dead`. This
    departs from the gold plan for pause only (it says `dead`); with replay deferred, a dead request
-   cannot be sent again under its key.
+   cannot be sent again under its key. The pre-send recheck is also stricter than the spec: the whole
+   send must fit in the claim, so a request that starts late is held, not sent.
 5. **`audit_owed` is set by the settle statement and cleared after the outcome audit row is stored.**
    An audit failure after an effect never causes a second send.
 6. **One thread, one request at a time.** The sender has its own job thread
@@ -37,8 +42,8 @@ once and record what came back, and a crash or a paused leader must never cause 
 7. **The 1.6 result table is one conservative table for every guarantee class.** Nothing is sent twice
    by it; `Retry-After` and class A re-send wait for part 2.
 8. **The sender's source of truth for "may this submitter still send" is a seam**
-   (`SubmitterAuthority`): the Administrator grant today, the `OutboundRequest` permission when the
-   submit surface lands.
+   (`SubmitterAuthority`): the Administrator grant today, replaced by `OutboundRequest:Execute` in
+   PR 1.8.
 
 ## Consequences
 

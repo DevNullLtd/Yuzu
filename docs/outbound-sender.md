@@ -29,11 +29,11 @@ step 8 leaves no `attempt` row.
 | 6 | **Render** from the request's stored variables, the connection's path prefix and a wire key derived from the request id and generation. A render fault is terminal. |
 | 7 | **Prepare and inject**: the transport request is built and the credential header added. The transport still vets every resolved address. |
 | 8 | **Send intent**: the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
-| 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send. |
+| 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends). This is stricter than the spec, which only needs the claim to be live: a request that starts late is held, not sent. |
 | 10 | **Send** with a 30 second deadline. |
 | 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
 | 12 | **Classify** the result and map it to a state (below). |
-| 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A stale settle writes only the late result to the `attempt` row. |
+| 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. |
 | 14 | **Outcome audit** row `outbound.request.outcome`, then the `audit_owed` flag is cleared. |
 
 An exception after step 8 is treated as an ambiguous send, never as "not sent".
@@ -65,7 +65,10 @@ request back to `retry_wait` for 60 seconds and tries again until it expires. A 
 
 The submitter check in this release is "the principal still holds the Administrator role"; the
 first release of the engine is administrator-only. It fails closed: when the grant cannot be read
-the request is held, not sent. A later release replaces it with the `OutboundRequest` permission.
+the request is held, not sent. The principal is looked up byte for byte as a `user` principal id.
+A principal with no Administrator grant row is denied, whether or not RBAC enforcement is on: a
+legacy administrator account that has no grant row is denied too. PR 1.8 replaces this check with
+`OutboundRequest:Execute`.
 
 ## What a result does
 
@@ -89,8 +92,10 @@ A claim lasts two minutes. When it expires, the request is taken back:
   `claim_lost_before_intent`. Nothing was sent.
 
 A request never goes back to `pending`, and a claim is never extended. If a settle arrives after
-the claim was lost, the sender stores the result on the `attempt` row as a late result and changes
-nothing else.
+the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,
+the sender stores the result on the `attempt` row as a late result (insert-only) and changes nothing
+else. The request is left to expire and is reclaimed as ambiguous. A stale or leaderless settle is
+counted in `stale_settlements_total`; a settle that failed with a store error is not.
 
 ## Audit
 
@@ -98,7 +103,7 @@ nothing else.
 |---|---|
 | `outbound.request.send_intent` | before the intent insert, always |
 | `outbound.request.outcome` | after a settle |
-| `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`, at most one row per connection and reason every 5 minutes) |
+| `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled) |
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |
 
 The principal of the first three rows is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
@@ -117,6 +122,9 @@ request is not touched and never sent again: `audit_owed` stays set.
   key.
 - Request variables are kept in plain text in the queue until retention arrives.
 - One request at a time on one thread, so a send in flight delays every request behind it.
+- **Real-socket cases are not tested here.** A 503, a reset before the first byte and an oversized
+  success body are covered by the transport tests and the PR 1.7 plan, not by this PR, whose tests
+  run the sender over fakes.
 
 ## For the operator
 
