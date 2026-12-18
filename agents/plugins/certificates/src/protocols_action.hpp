@@ -195,11 +195,9 @@ struct Resolution {
 
 /// The facts of the references one slice has resolved, keyed by (kind, store, reference as read), and the OS
 /// the paths are spelled for.
-class ResolveMemo {
-public:
-    ResolveMemo(bool macos, bool windows) : macos_(macos), windows_(windows) {}
-    [[nodiscard]] bool macos() const { return macos_; }
-    [[nodiscard]] bool windows() const { return windows_; }
+struct ResolveMemo {
+    ResolveMemo(bool macos_paths, bool windows_paths) : macos(macos_paths), windows(windows_paths) {}
+    const bool macos, windows;
 
     using Key = std::tuple<RefKind, std::string, std::string>;
     [[nodiscard]] const RefFacts* find(const Key& k) const {
@@ -211,8 +209,8 @@ public:
             facts_.emplace(std::move(k), std::move(f));
     }
 
+
 private:
-    bool macos_, windows_;
     std::map<Key, RefFacts> facts_;
 };
 
@@ -294,12 +292,12 @@ namespace detail {
         }
     } else if (b.ref.empty()) {
         facts.fixed = Resolve::unsupported_ref;
-    } else if (path_refused(b.ref, memo.macos(), memo.windows())) {
+    } else if (path_refused(b.ref, memo.macos, memo.windows)) {
         facts.fixed = Resolve::refused_path;
     } else if (!bd.read_cert_file) {
         facts.fixed = Resolve::not_attempted;
     } else {
-        const std::string path = memo.macos() ? macos_private_alias(b.ref) : b.ref;
+        const std::string path = memo.macos ? macos_private_alias(b.ref) : b.ref;
         yuzu::shared::SecretBytes scratch; // it may hold a private key block
         const auto status = bd.read_cert_file(path, scratch);
         if (status == ReadStatus::out_of_time) {
