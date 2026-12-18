@@ -133,6 +133,28 @@ namespace detail {
     return std::ranges::any_of(bytes, [](char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\0'; });
 }
 
+/// What a split of a key text, a keyring or a keybox leaves in the file's gaps, in one mapping: a key or block the
+/// format refuses (or whose size is out of bound) is `unreadable_file`; one of a kind or version this build does not
+/// decode is `format_unsupported`; a cap is the budget's reason, or `walk_budget` when the cap is not the budget's (a
+/// keybox's blob cap).
+inline void note_split(cd::ParsedFile& out, bool refused, bool unsupported, bool capped, const sc::Budget& budget) {
+    if (refused)
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
+    if (unsupported)
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
+    if (capped)
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, budget.stopped() == sc::BudgetStop::none
+                                                                           ? cd::Reason{"walk_budget"}
+                                                                           : cd::reason_of(budget.stopped())});
+}
+
+/// A file opened by NAME that gave no object and no gap yet has text a key file does not hold: said as
+/// `format_unsupported`, never skipped.
+inline void note_unread_text(cd::ParsedFile& out, bool by_name, bool has_text) {
+    if (by_name && has_text && out.objects.empty() && out.gaps.empty())
+        out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
+}
+
 } // namespace detail
 
 /// The line grammar of a file name (lower case), when the name says one: authorized_keys, known_hosts, or a public key
@@ -161,15 +183,10 @@ namespace detail {
             f.props.push_back(std::move(p));
         out.objects.push_back(std::move(f));
     }
-    if (parsed.refused != 0 || parsed.oversized != 0)
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
-    if (parsed.unknown_type != 0)
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
-    if (parsed.capped) // the lines read are kept: a text of public keys has no secret to check for
-        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+    // a cap keeps the lines read: a text of public keys has no secret to check for
+    detail::note_split(out, parsed.refused != 0 || parsed.oversized != 0, parsed.unknown_type != 0, parsed.capped, budget);
     // a key file named for keys that holds prose: said, not skipped (bare keys are the only grammar with other text)
-    if (by_name && out.objects.empty() && out.gaps.empty() && parsed.other_lines != 0)
-        out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
+    detail::note_unread_text(out, by_name, parsed.other_lines != 0);
     return out;
 }
 
@@ -222,17 +239,11 @@ namespace detail {
             out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp,
                                                     binary ? std::optional<std::uint64_t>(c.offset) : std::nullopt, index++,
                                                     "openpgp", true));
-        if (split.refused != 0)
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
-        if (split.unsupported != 0)
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
-        if (split.capped) {
-            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+        detail::note_split(out, split.refused != 0, split.unsupported != 0, split.capped, budget);
+        if (split.capped)
             break; // the budget is spent: no further stream is split
-        }
     }
-    if (by_name && out.objects.empty() && out.gaps.empty() && detail::has_content(bytes))
-        out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
+    detail::note_unread_text(out, by_name, detail::has_content(bytes));
     return out;
 }
 
@@ -245,14 +256,7 @@ namespace detail {
     }
     for (const auto& c : split.certs)
         out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp, c.offset, c.blob, "gnupg_keybox", true));
-    if (split.refused != 0)
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
-    if (split.unsupported != 0)
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
-    if (split.capped) // blobs past the blob cap are the only cap that is not the budget's
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, budget.stopped() == sc::BudgetStop::none
-                                                          ? cd::Reason{"walk_budget"}
-                                                          : cd::reason_of(budget.stopped())});
+    detail::note_split(out, split.refused != 0, split.unsupported != 0, split.capped, budget); // blobs past the blob cap are the only cap that is not the budget's
     return out;
 }
 
