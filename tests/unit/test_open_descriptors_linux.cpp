@@ -339,7 +339,7 @@ TEST_CASE("LX-04 a leader that exits while threads run is leader_exited, seen at
     }
 }
 
-TEST_CASE("LX-05 an empty table is complete only for a process with no resident memory",
+TEST_CASE("LX-05 an empty table is complete unless memory was released during the read",
           "[open_descriptors][agent]") {
     SECTION("no resident memory (a kernel thread): complete and empty") {
         FakeProc fake;
@@ -348,8 +348,16 @@ TEST_CASE("LX-05 an empty table is complete only for a process with no resident 
         CHECK(p.outcome == ProcessOutcome::complete);
         CHECK(p.rows.empty());
     }
-    SECTION("resident memory and no descriptor reads as an exec by another thread") {
+    SECTION("a daemon that holds memory at both reads and no descriptor: complete and empty (#10228)") {
         FakeProc fake;
+        const auto p = run(fake);
+        CHECK(p.outcome == ProcessOutcome::complete);
+        CHECK(p.rows.empty());
+        CHECK(p.error == 0);
+    }
+    SECTION("memory released between the reads is a process leaving, not an empty table (#10228)") {
+        FakeProc fake;
+        fake.stats = {ok(stat_line('S', 1, 987654, 100)), ok(stat_line('S', 1, 987654, 0))};
         const auto p = run(fake);
         CHECK(p.outcome == ProcessOutcome::changed_during_read);
         CHECK(p.rows.empty());

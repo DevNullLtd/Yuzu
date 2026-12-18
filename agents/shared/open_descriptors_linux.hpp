@@ -285,9 +285,12 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
         return finish(changed_during_read);
     if (detail::leaving(*closing))
         return finish(closing->num_threads.value_or(0) > 1 ? leader_exited : changed_during_read);
-    // No descriptor at all while the process holds memory reads the same as an exec by another
-    // thread, so it is not a proven empty table. A zombie or a kernel thread holds no memory.
-    if (list.fds.empty() && cut == complete && opening->rss_pages != std::int64_t{0})
+    // An empty list is a proven empty table when the process held no memory at the opening read (a
+    // kernel thread) or still holds some at the closing read: a daemon that closed every descriptor
+    // keeps its memory. An exit releases the memory before the descriptors, so memory held at the
+    // opening read and gone, or unreadable, at the closing read is a process caught leaving.
+    if (list.fds.empty() && cut == complete && opening->rss_pages != std::int64_t{0} &&
+        !(closing->rss_pages && *closing->rss_pages != 0))
         return finish(changed_during_read);
     return finish(cut != complete ? cut : account.name_cap ? partial_name_cap : complete);
 }
