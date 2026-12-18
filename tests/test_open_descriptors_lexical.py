@@ -207,16 +207,17 @@ WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeSt
 # and a second handle of one object is found by comparing duplicates.
 WIN_OBJECT_READ = re.compile(r"\b(?:entry|key)\s*\.\s*object\b")
 WIN_OBJECT_KEY = re.compile(r"\bProbeKey\s+key\s*\{\s*entry\s*\.\s*pid\s*,\s*created\s*,\s*entry\s*\.\s*value\s*\}")
-WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
-# The job names its duplicate as it takes it, and the name is the member after the duplicate, so it is
-# destroyed before the close.
+WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*held\s*\)\s*,\s*std\s*::\s*move\s*\(\s*"
+                          r"duplicate\s*\)\s*,")
+# The job names its duplicate as it takes it, and the name is the member before the duplicate, so it is
+# destroyed after the close: the value stays named while the close runs.
 WIN_HELD_MADE = re.compile(r"\bmake_unique\s*<\s*HeldProbeHandle\s*>\s*\(\s*g_probe_registry\s*\)")
 WIN_HELD_NAMED = re.compile(
     r"\bheld\s*->\s*hold\s*\(\s*::\s*GetCurrentProcessId\s*\(\s*\)\s*,\s*reinterpret_cast\s*<\s*std\s*::\s*"
     r"uintptr_t\s*>\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*\)\s*\)\s*;\s*return\s+WinProbeJob\s*\{\s*std\s*::\s*"
-    r"move\s*\(\s*duplicate\s*\)\s*,\s*std\s*::\s*move\s*\(\s*held\s*\)")
-WIN_HELD_ORDER = re.compile(r"\bKernelHandle\s+duplicate\s*;\s*std\s*::\s*unique_ptr\s*<\s*HeldProbeHandle\s*>\s*"
-                            r"held\s*;")
+    r"move\s*\(\s*held\s*\)\s*,\s*std\s*::\s*move\s*\(\s*duplicate\s*\)")
+WIN_HELD_ORDER = re.compile(r"\bstd\s*::\s*unique_ptr\s*<\s*HeldProbeHandle\s*>\s*held\s*;\s*"
+                            r"KernelHandle\s+duplicate\s*;")
 WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
 # A handle that was not asked about, or did not answer, reads stalled: never as a described one.
 WIN_STUCK_ANSWER = re.compile(r"\bif\s*\(\s*lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s*\{\s*\.stalled"
@@ -226,12 +227,13 @@ WIN_LANE_ANSWER = re.compile(
     r"\.stalled\s*=\s*true\s*\}\s*:\s*sh\s*::\s*WinDescribe\s*\{\s*\.facts\s*=\s*std\s*::\s*move\s*\(\s*"
     r"answered\s*->\s*facts\s*\)\s*\}\s*;\s*if\s*\(\s*answered\s*\.\s*error\s*\(\s*\)\s*==\s*ProbeMiss\s*::\s*no_job\s*\)\s*return\s*\{\s*"
     r"\.duplicate_err\s*=\s*refused\s*\}\s*;\s*return\s*\{\s*\.stalled\s*=\s*true\s*\}\s*;")
-# A duplicate of the object a stuck probe holds is answered stuck on the lane thread, before the
-# first query (ADR-3008 D3): the one comparison is made in `run`, ahead of `query`, which holds every
-# Nt call, and the factory that makes the duplicate never names it.
+# A retired probe makes no query, and a duplicate of the object a stuck probe holds is answered stuck
+# on the lane thread, before the first query (ADR-3008 D3): the retired flag and the one comparison
+# are read in `run`, ahead of `query`, which holds every Nt call, and the factory that makes the
+# duplicate never names the comparison.
 WIN_RUN = re.compile(
     r"\bProbeAnswer\s+run\s*\(\s*const\s+std\s*::\s*atomic\s*<\s*bool\s*>\s*&\s*retired\s*\)\s*noexcept"
-    r"\s*\{\s*const\s+auto\s+same_object\s*=\s*\[\s*this\s*\]\s*\(\s*void\s*\*\s*a\s*,\s*void\s*\*\s*b\s*\)"
+    r"\s*\{\s*if\s*\(\s*retired\s*\)\s*return\s*\{\s*\}\s*;\s*const\s+auto\s+same_object\s*=\s*\[\s*this\s*\]\s*\(\s*void\s*\*\s*a\s*,\s*void\s*\*\s*b\s*\)"
     r"\s*noexcept\s*\{\s*return\s+nt\s*\.\s*compare\s*\(\s*a\s*,\s*b\s*\)\s*!=\s*FALSE\s*;\s*\}\s*;\s*"
     r"if\s*\(\s*held\s*&&\s*held\s*->\s*same_as_parked\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*"
     r"same_object\s*\)\s*\)\s*return\s*\{\s*\.stuck\s*=\s*true\s*\}\s*;\s*"
@@ -316,7 +318,7 @@ def win_findings(win: str) -> list[str]:
     once(WIN_JOB_OWNS, "the probe job takes the duplicate")
     once(WIN_HELD_MADE, "the duplicate's name is in the probe registry")
     once(WIN_HELD_NAMED, "the duplicate is named before the job takes it")
-    once(WIN_HELD_ORDER, "the duplicate's name is destroyed before its close")
+    once(WIN_HELD_ORDER, "the duplicate's name is destroyed after its close")
     if WIN_OBJECT_READ.search(ident):
         out.append(f"{WIN_TU}: reads a kernel object address")
     once(WIN_OBJECT_KEY, "the probe key is the pid, creation stamp and value of the handle")
@@ -329,7 +331,8 @@ def win_findings(win: str) -> list[str]:
     once(r"\bnt\s*\.\s*compare\s*\(", "one handle comparison")
     once(r'"CompareObjectHandles"', "the comparison is resolved by name", code)
     once(r"\bsame_as_parked\s*\(", "one same_as_parked")
-    once(WIN_RUN, "the lane thread compares the duplicate with the parked ones before any query")
+    once(WIN_RUN, "the lane thread reads retired and compares the duplicate with the parked ones "
+                  "before any query")
     if WIN_COMPARISON.search(factory_body(ident)):
         out.append(f"{WIN_TU}: the factory names a comparison")
     if not WIN_QUERY_ORDER.search(ident):
@@ -393,14 +396,14 @@ def win_self_check(win: str) -> list[str]:
             ("a use before the owner", swap("KernelHandle duplicate{", "use(raw); KernelHandle duplicate{"),
              "owned at once"),
             ("a job without the duplicate",
-             swap("std::move(duplicate), std::move(held)", "KernelHandle{}, std::move(held)"),
+             swap("std::move(held), std::move(duplicate)", "std::move(held), KernelHandle{}"),
              "takes the duplicate"),
             ("an unnamed duplicate", swap("held->hold(", "held->skip("), "is named before"),
             ("a name in another registry",
              swap("HeldProbeHandle>(g_probe_registry)", "HeldProbeHandle>(other)"), "in the probe registry"),
-            ("a name that outlives the close",
-             lambda s: swap(held, "KernelHandle duplicate;", last=True)(swap("KernelHandle duplicate;", held)(s)),
-             "destroyed before its close"),
+            ("a name destroyed before the close",
+             lambda s: swap("KernelHandle duplicate;", held, last=True)(swap(held, "KernelHandle duplicate;")(s)),
+             "destroyed after its close"),
             ("an object address in a log", add("log(entry.object);"), "reads a kernel object address"),
             ("a key's address in a log", add("log(key.object);"), "reads a kernel object address"),
             ("a key with the address", swap("ProbeKey key{entry.pid,", "ProbeKey key{entry.object, entry.pid,"),
@@ -434,7 +437,11 @@ def win_self_check(win: str) -> list[str]:
             ("no comparison", swap("held->same_as_parked(duplicate.get(), same_object)", "false"),
              "before any query"),
             ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
-            ("no retired read before the second query", swap("if (retired)", "if (false)"),
+            ("no retired read before the first query",
+             lambda src: re.sub(r"if \(retired\)(\s*return \{\};)", r"if (false)\1", src, count=1),
+             "before any query"),
+            ("no retired read before the second query",
+             lambda src: re.sub(r"if \(retired\)(\s*return out;)", r"if (false)\1", src, count=1),
              "retired flag"),
             ("no retired read before the third query", swap("if (retired)", "if (false)", last=True),
              "retired flag"),

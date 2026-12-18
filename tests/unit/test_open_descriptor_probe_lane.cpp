@@ -74,6 +74,7 @@ struct FakeJob {
     int block_at{0};
     std::string answer{"answer"};
     std::shared_ptr<Hold> hold{}; ///< keeps the destructor from returning
+    bool retired_first{false};    ///< reads `retired` before its first query, as the Windows job does
     std::unique_ptr<HeldProbeHandle> held{};
 
     /// The registry ticket of the duplicate the job holds, 0 for none.
@@ -94,7 +95,7 @@ struct FakeJob {
 
     std::string run(const std::atomic<bool>& retired) noexcept {
         for (int step = 1; step <= 3; ++step) {
-            if (step > 1 && retired)
+            if ((step > 1 || retired_first) && retired)
                 break;
             trace->add("use" + std::to_string(step));
             if (step == block_at)
@@ -600,4 +601,68 @@ TEST_CASE("probe lane: a job that answers stuck makes no query and is released o
     REQUIRE(trace->closed_on.size() == 2);
     for (const auto& id : trace->closed_on)
         CHECK(id != std::this_thread::get_id());
+}
+
+// ── a retired probe and a closing one ───────────────────────────────────────
+
+TEST_CASE("probe lane: a retired job makes no first query",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto trace = std::make_shared<Trace>();
+    std::promise<void> start;
+    {
+        // The thread does not run until the case lets it, so the stall retires the job unread.
+        ProbeLane<FakeJob> lane{
+            registry, 4, [gate = start.get_future().share()](std::function<void()> body) {
+                std::thread([gate, body = std::move(body)] {
+                    gate.wait();
+                    body();
+                }).detach();
+            }};
+        const auto got = lane.ask({.pid = 10, .created = 100, .value = 4}, kStall, [&]() noexcept {
+            FakeJob job{trace};
+            job.retired_first = true;
+            return std::optional<FakeJob>{std::move(job)};
+        });
+        REQUIRE_FALSE(got);
+        CHECK(got.error() == ProbeMiss::stalled);
+        CHECK(registry->parked() == 1);
+        start.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK(registry->parked() == 0);
+    CHECK(trace->read() == std::vector<std::string>{"close"}); // released, never asked
+}
+
+TEST_CASE("probe lane: a duplicate stays named through its close and is not compared from then on",
+          "[open_descriptors][bounded_os_call][agent]") {
+    object_of() = {{8, 1}, {12, 1}};
+    g_compared = 0;
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto hold = std::make_shared<Hold>();
+    const ProbeKey duplicate{.pid = 5, .created = 200, .value = 8};
+    {
+        ProbeLane<FakeJob> lane{registry, 4};
+        // The job answers at once and then blocks in its release; the stall retires the thread
+        // there, or earlier when the thread starts slowly.
+        const auto got = lane.ask({.pid = 10, .created = 100, .value = 4}, kStall, [&]() noexcept {
+            auto held = std::make_unique<HeldProbeHandle>(registry);
+            held->hold(5, 8);
+            FakeJob job{std::make_shared<Trace>()};
+            job.hold = hold;
+            job.held = std::move(held);
+            return std::optional<FakeJob>{std::move(job)};
+        });
+        REQUIRE_FALSE(got);
+        REQUIRE(hold->entered.get_future().wait_for(kLong) == std::future_status::ready);
+        CHECK(registry->parked() == 1);
+        CHECK(registry->stuck(duplicate)); // still named: no listing duplicates a closing handle
+        // And no comparison reaches it, whichever of the retire and the release came first.
+        CHECK_FALSE(registry->same_as_parked(handle(12), 12, same_object));
+        CHECK(g_compared == 0);
+        hold->release.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK(registry->parked() == 0);
+    CHECK_FALSE(registry->stuck(duplicate)); // forgotten once the release returned
 }

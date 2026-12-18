@@ -351,18 +351,22 @@ struct ProbeAnswer {
 /// The three queries on one duplicate, which the job owns. `run` makes Nt calls on fixed buffers
 /// and allocates nothing: the name goes into the capacity the reader reserved.
 struct WinProbeJob {
-    KernelHandle duplicate;
-    /// Declared after `duplicate`, so destroyed first: the value is forgotten before it is closed.
+    /// Declared before `duplicate`, so destroyed after its close: the value stays named while the
+    /// close runs, which can block, and the lane has ended its parked mark before the close starts.
     std::unique_ptr<HeldProbeHandle> held;
+    KernelHandle duplicate;
     NtApi nt;
     sh::WinFileFacts facts;
 
     /// The registry ticket of the duplicate this job holds, which a retire marks parked.
     std::uint64_t held_ticket() const noexcept { return held ? held->ticket() : 0; }
 
-    /// On the lane thread, before any query: a duplicate of the object a stuck probe holds would
-    /// block as that probe does, so it is answered stuck and closed with the job.
+    /// On the lane thread, before any query: a retired probe makes none, and a duplicate of the
+    /// object a stuck probe holds would block as that probe does, so it is answered stuck and
+    /// closed with the job.
     ProbeAnswer run(const std::atomic<bool>& retired) noexcept {
+        if (retired)
+            return {}; // nobody reads this answer
         const auto same_object = [this](void* a, void* b) noexcept { return nt.compare(a, b) != FALSE; };
         if (held && held->same_as_parked(duplicate.get(), same_object))
             return {.stuck = true};
@@ -436,7 +440,7 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
             }
             held->hold(::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(duplicate.get()));
             return WinProbeJob{
-                std::move(duplicate), std::move(held), nt, {.name = std::move(name)}};
+                std::move(held), std::move(duplicate), nt, {.name = std::move(name)}};
         });
     if (answered)
         return answered->stuck ? sh::WinDescribe{.stalled = true}

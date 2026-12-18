@@ -20,7 +20,9 @@
  *
  * A duplicate is itself a handle, of the process that reads. A job names its own in the registry
  * (HeldProbeHandle), and every lane of that registry reads it as stuck while it is named, so no
- * listing duplicates or queries a duplicate a probe holds, parked or running.
+ * listing duplicates or queries a duplicate a probe holds, parked or running. The name outlives the
+ * close of the duplicate, and the lane ends its parked mark before the close starts, so a duplicate
+ * is compared only while it is open.
  */
 
 #include <algorithm>
@@ -75,7 +77,8 @@ struct HeldEntry {
     std::uint32_t pid{0};
     std::uint64_t value{0};
     std::uint64_t ticket{0};
-    bool parked{false}; ///< the job that holds it was retired and the duplicate is still open
+    bool parked{false};  ///< the job that holds it was retired and the duplicate is still open
+    bool closing{false}; ///< its job is being destroyed: the duplicate is closed from now on
 };
 
 /// The parked threads of every lane given it, their stuck probes, and how many lane threads exist.
@@ -88,8 +91,9 @@ public:
         return parked_;
     }
     /// Whether a listed probe is of the handle `key` names, or `key` is a handle some job holds
-    /// (the same pid and value). A probe is unlisted before its job releases what it holds, unless
-    /// the retire lands during that release: it then stays listed until the job is destroyed.
+    /// (the same pid and value, until its close returned). A probe is unlisted before its job
+    /// releases what it holds, unless the retire lands during that release: it then stays listed
+    /// until the job is destroyed.
     [[nodiscard]] bool stuck(const ProbeKey& key) const {
         const std::lock_guard lock{mutex_};
         return std::ranges::any_of(
@@ -115,6 +119,16 @@ public:
                    same_object(duplicate,
                                reinterpret_cast<void*>(static_cast<std::uintptr_t>(entry.value)));
         });
+    }
+    /// The job with `ticket` starts to release its duplicate: its parked mark ends, and a retire
+    /// that lands later marks nothing. A comparison under way has finished by the time this returns.
+    void closing(std::uint64_t ticket) noexcept {
+        const std::lock_guard lock{mutex_};
+        for (HeldEntry& entry : held_)
+            if (entry.ticket == ticket) {
+                entry.closing = true;
+                entry.parked = false;
+            }
     }
     /// Names `node`'s one entry as held and gives it a ticket. The node exists beforehand, so this
     /// never allocates.
@@ -151,7 +165,7 @@ public:
         listed_.splice(listed_.end(), node);
         if (ticket != 0)
             for (HeldEntry& entry : held_)
-                if (entry.ticket == ticket)
+                if (entry.ticket == ticket && !entry.closing)
                     entry.parked = true;
         return std::prev(listed_.end());
     }
@@ -176,8 +190,9 @@ private:
 };
 
 /// The name of one duplicate a job holds, for as long as this lives. Built before the duplicate is
-/// made, so naming it never allocates. Its owner destroys it before the duplicate is closed: a
-/// value the OS reuses after the close is never skipped for it.
+/// made, so naming it never allocates. Its owner destroys it after the duplicate is closed: the
+/// value stays named while the close runs, which can block, so a listing never duplicates a handle
+/// about to close. A value the OS reuses is skipped only until this is destroyed, just after.
 class HeldProbeHandle {
 public:
     explicit HeldProbeHandle(std::shared_ptr<ProbeRegistry> registry)
@@ -223,8 +238,9 @@ struct ProbeThreadCount {
 
 /// One job at a time, from one caller thread. `Job::run(const std::atomic<bool>& retired) noexcept`
 /// answers, `Job::held_ticket() const noexcept` is the ticket of the duplicate it holds (0: none),
-/// read once the factory has run; its destructor releases what the job owns. The thread starts at the first ask and ends
-/// when the lane is destroyed. `run` reads `retired` between its queries and stops once it is set.
+/// read once the factory has run; its destructor releases what the job owns. The thread starts at the
+/// first ask and ends when the lane is destroyed. `run` reads `retired` before its first query and
+/// between the others, and stops once it is set.
 /// The cap on parked threads is read before each ask, so it is exact while one lane asks at a time.
 template <class Job> class ProbeLane {
 public:
@@ -302,11 +318,17 @@ private:
         if (state.listed)
             registry.unlist(*std::exchange(state.listed, std::nullopt));
     }
-    /// Declared after a job, so it runs before the job releases what it holds.
+    /// Declared after a job, so it runs before the job releases what it holds: the probe is
+    /// unlisted and its duplicate's parked mark ends, so none is compared once the close may start.
     struct UnlistFirst {
         State& state;
         ProbeRegistry& registry;
-        ~UnlistFirst() { unlist(state, registry); }
+        const std::optional<Job>& job;
+        ~UnlistFirst() {
+            unlist(state, registry);
+            if (job)
+                registry.closing(job->held_ticket());
+        }
     };
     /// Declared before every job, so it runs after the last one is destroyed: a retired thread stays
     /// counted until then. A retire may land while a job is being destroyed, so it unlists too.
@@ -327,7 +349,7 @@ private:
             std::optional<Answer> answer;
             { // the job ends with this block, on this thread, before its answer is posted
                 std::optional<Job> job;
-                const UnlistFirst unlist_first{state, registry};
+                const UnlistFirst unlist_first{state, registry, job};
                 {
                     std::unique_lock lock{state.mutex};
                     state.wake.wait(lock, [&state] { return state.stop || state.job; });
