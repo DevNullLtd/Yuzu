@@ -71,6 +71,15 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
 static_assert(sh::kMacFdVnode == PROX_FDTYPE_VNODE);
 static_assert(sh::kMacFdSocket == PROX_FDTYPE_SOCKET);
 static_assert(sh::kMacFdPipe == PROX_FDTYPE_PIPE);
+// Every other kind is a closed label keyed on its number (mac_fd_label): the build fails if one drifts.
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_ATALK) == "atalk");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_PSHM) == "pshm");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_PSEM) == "psem");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_KQUEUE) == "kqueue");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_FSEVENTS) == "fsevents");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_NETPOLICY) == "netpolicy");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_CHANNEL) == "channel");
+static_assert(sh::detail::mac_fd_label(PROX_FDTYPE_NEXUS) == "nexus");
 
 /// The libproc reads. `descriptors` is one buffer reused across pids. Every call clears errno first
 /// and takes it straight after.
