@@ -1,4 +1,4 @@
-# #7051: a repeat of 13.0 finding 10, with the management node as the variable
+# #7051: a repeat of 13.0 finding 10, read against where the management connection sat
 
 Measurement record. **No product code changed. The HA safe-to-scale gate is NOT lifted, and a second server
 replica is NOT a supported deployment.** This advances #7051 (follow-up item 6, the repeat of finding 10); it
@@ -15,8 +15,9 @@ The 13.0 record (`ws13-0-gateway-failover.md`, finding 10) reports that after an
 2 of 4 dispatch probes sent to agents that had **re-attached to another gateway** were accepted by the server and
 never reached an agent. Its follow-up item 6 asks for the run to be repeated with the server's management address
 off the victim, several times. This record answers: **after F2, does a command to an agent that has re-attached to a
-surviving gateway reach it, and does the answer depend on which gateway holds the server's management
-connection?**
+surviving gateway reach it, and does the answer differ with which gateway holds the server's management
+connection?** The placement is an observed covariate, not a manipulated variable (see "What this does and does
+not show").
 
 ## What went wrong first, and why it is recorded
 
@@ -83,7 +84,7 @@ The "Management on" column is `meta.txt` for batch d and an inference from HAPro
   guard exists only in the batch d script, so batch c's validity rests on the recorded HTTP codes and the 100-agent
   settle), and every run settled with 100 agents. 24 of 24 other-node probes were delivered, including all 10 in
   management-on-victim runs. The victim held 27 to 44 agents at fault time (`victim_agents.txt`).
-- **[measured]** Across the batch change the pattern follows the management node: gateway-2 as victim failed with
+- **[measured; batch c placement inferred]** Across the batch change the pattern follows the management node: gateway-2 as victim failed with
   management on gateway-2 and delivered with management on gateway-3; gateway-3 as victim delivered with management
   on gateway-2 and failed with management on gateway-3. Gateway-1 was the victim only with management elsewhere.
   See the confounds below: this is across batches, not within one.
@@ -98,18 +99,22 @@ The "Management on" column is `meta.txt` for batch d and an inference from HAPro
 - **[measured]** In all three of those logged failures the completion is written within 1 to 2 ms of a server log
   line "Agent <id> stream DISCONNECTED at gateway node `<victim>`" for the **same agent** (in `124736` the victim
   is `10.77.12.12`; in `164331` it is `10.77.12.13`, both times), even though that agent had registered and shown
-  CONNECTED at another gateway about 2 minutes earlier. **[inferred]** That fits the command having been sent
-  down the agent's old stream on the partitioned node and failing when that stale stream finally closed; it is not
-  tested, and the harness's own 6 s read lands at about the same time, so a timeout-driven close is not excluded.
+  CONNECTED at another gateway about 2 minutes earlier (server log lines: `124736` 12:50:37.787 / .789; `164331`
+  16:46:35.375 / .376 and 16:46:41.414 / .416). **[inferred, 3 of the 10 failing probes only]** That fits the
+  command having been sent down the agent's old stream on the partitioned node and failing when that stale stream
+  closed. The other seven have no such line, so this says nothing about them. The failure completions were logged 20 to 32 s **after** the
+  harness's read (and 26 to 38 s after the send), so the harness's own 6 s read does not explain them; what set that
+  moment (the stale stream's close, or a timer that expired then) is not established and is untested.
 - **[measured]** The +10 s victim-attached probe was undelivered at the read in all 12 runs (the server log shows
   a status-2 completion for it in `130526` and `161628`, and none in the other ten). It is sent before agents
   have noticed the partition, so it is expected to fail and says nothing about finding 10.
 - **[measured]** The other-node probes were delivered in every run, including the management-on-victim runs.
   **[inferred]** That is expected if they went to agents that had never been on the victim, since the other-node
   probe goes to the first agent routed elsewhere and need not have been on the victim.
-- **[inferred, not tested]** A reading that fits: the management node holds stale local state for the agents that
-  were attached to it, and a command routed through it reaches the old stream instead of following the agent's new
-  route. No gateway-side logging was added to test this.
+- **[inferred, untested, supported by 3 of the 10 failing probes at most]** A reading consistent with the data: the
+  management node holds stale local state for the agents that were attached to it, and a command routed through it
+  reaches the old stream instead of following the agent's new route. No gateway-side logging was added to test
+  this, and nothing here excludes other explanations.
 
 ### Earlier runs that are not counted
 
@@ -144,7 +149,8 @@ carries on after "only 0/100 registered", and nothing checks the enrollment toke
 batch above. `INVALID` is a marker only: the run still finishes and a driver loop goes on to the next run, and a
 later writer overwrites an earlier reason. `rest_login` aborts the whole script instead. An empty
 `victim_agents.txt` (a failed query, a victim holding no agents, or none re-attached) all read as "no re-attached
-probe sent" and none of them marks the run. `mgmt_holder` is read **once**, before the fault, and a failed read or
+probe sent" and none of them marks the run. `mgmt_holder` is read **once**, before the fault (nothing shows the connection did not move mid-run, and batch c recorded
+none at all), and a failed read or
 a two-valued answer only logs a note; the case match is a substring of the gateway's digit, not an exact name. In
 this data the victim held 27 to 44 agents in every run and `mgmt_holder` was a single name in batch d, but the
 harness does not enforce either. The batch c script (`f7b7dd9211d7`) and the 2026-12-17 script are not in git:
@@ -154,7 +160,8 @@ they exist only in the same-machine archive (a changed copy of the committed scr
 
 - **It shows, on this rig, that a command to an agent that re-attached away from a partitioned gateway was not
   delivered at the read in 5 of 5 runs where that gateway held the server's management connection, and was
-  delivered in 7 of 7 where it did not.** That separates the two conditions completely at this sample size, and it
+  delivered in 7 of 7 where it did not [measured; for batch c's 2 on-victim and 4 off-victim runs the placement is
+  inferred, so 2 of the 5 and 4 of the 7 rest on that inference].** That separates the two conditions completely at this sample size, and it
   is an observed correlate of finding 10, not a demonstrated cause (treatment, batch and time are confounded: see
   below). It does **not** say 13.0's two lost probes had the same cause: 13.0's management placement was not
   recorded.
@@ -174,7 +181,7 @@ they exist only in the same-machine archive (a changed copy of the committed scr
   covariate.
 - **What "re-attached" and "accepted" prove.** "Re-attached" is a route-table fact (a row naming another node with
   a session id) at probe time. For each of the ten failing probes the server log also shows that agent's stream
-  CONNECTED at a gateway other than the victim before the probe (nine by a server line, one by a gateway line).
+  CONNECTED at a gateway other than the victim before the probe (all ten by a server log line).
   "Accepted" is only an HTTP 200 from `POST /api/command`; the harness does not record the response body, the
   sent or reached counts, and a failed command-id parse would read as a lost command. For seven of the ten that
   the command left the server is not shown.
