@@ -53,6 +53,8 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include <fs_walk_win.hpp>          // content_stamp(HANDLE): the stamp of the open image, before and after the read
+#include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open of the judged image path
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #endif
 
@@ -266,9 +268,12 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 }
 #endif
 
-// SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (on Linux an image over
-// the cap reads `hash_unavailable:too_large` instead; Windows and macOS give ""). `cache` maps an
-// image identity to its hash (many PIDs share one executable).
+// SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (unreadable, not a
+// regular file, or refused by the path guard). An image over the cap reads `hash_unavailable:too_large`
+// on Linux and Windows, and Linux also gives `changed` and `unverifiable_filesystem` for an image it
+// opened and would not vouch for; Windows gives `changed` for one whose stamp moved during the read;
+// macOS gives "" for an image over the cap. `cache` maps an image identity to its hash (many PIDs
+// share one executable).
 //
 // The path came from QueryFullProcessImageNameW / readlink / proc_pidpath for a process ANY user
 // can start, so it is attacker-influenced:
@@ -278,7 +283,11 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 //             The cache is keyed by (dev, ino), not by path text.
 //   Windows/macOS - refuse a network / device / non-fixed-drive path (agents/shared/
 //             local_path_policy.hpp) before anything opens it: a UNC image path would make the
-//             LocalSystem agent authenticate to the share's host.
+//             LocalSystem agent authenticate to the share's host. On Windows the judged path is then
+//             opened handle-relative with no reparse point followed (win_no_reparse_open.hpp), its
+//             stamp taken from that handle, hashed with a byte cap and a deadline, and its stamp taken
+//             again: a moved stamp or a short count is `changed`. No trusted-volume rule applies on
+//             this leg.
 constexpr std::size_t kMaxImageHashBytes = 512ull * 1024 * 1024; // 512 MiB cap
 using HashCache = std::unordered_map<std::string, std::string>;
 
@@ -375,6 +384,51 @@ using ImageGuard = yuzu::shared::local_path::LocalPathGuard;
 using ActionCache = HashCache; // Windows/macOS: path text within one action (judged local paths)
 ActionCache make_action_cache() { return {}; }
 
+// The hash of an image whose path text is to be judged: "" when the guard refuses the path, the file
+// will not open, is not a disk file or fails to read. The caller runs it on a bounded helper, which
+// owns the handle.
+std::string hash_judged_image(const std::string& path, const ImageGuard& guard,
+                              std::chrono::steady_clock::time_point deadline) {
+    if (yuzu::shared::local_path::refused(guard.refusal(path)))
+        return {};
+#ifdef _WIN32
+    const auto opened = yuzu::win::open_file_no_reparse(yuzu::win::to_wide(path));
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return {};
+    const HANDLE file = opened.file.get(); // owned by `opened`; closed on every exit path
+    if (::GetFileType(file) != FILE_TYPE_DISK)
+        return {};
+    const auto before = yuzu::shared::fs_walk::content_stamp(file);
+    if (!before)
+        return {};
+    if (before->size > kMaxImageHashBytes)
+        return yuzu::shared::kHashUnavailableTooLarge;
+    std::uint64_t bytes = 0;
+    const auto hashed = yuzu::shared::hash_stream_bounded(
+        [&](unsigned char* buf, std::size_t len) -> long long {
+            DWORD got = 0;
+            if (!::ReadFile(file, buf, static_cast<DWORD>(len), &got, nullptr))
+                return -1;
+            bytes += got;
+            return static_cast<long long>(got);
+        },
+        kMaxImageHashBytes, deadline);
+    switch (hashed.status) {
+    case yuzu::shared::HashStatus::ok: break;
+    case yuzu::shared::HashStatus::oversize: return yuzu::shared::kHashUnavailableTooLarge; // grew past the cap
+    case yuzu::shared::HashStatus::timeout: return yuzu::shared::kHashUnavailableTimeout;
+    default: return {};
+    }
+    const auto after = yuzu::shared::fs_walk::content_stamp(file);
+    if (!after || !yuzu::shared::read_was_stable(*after == *before, bytes, before->size))
+        return yuzu::shared::kHashUnavailableChanged;
+    return hashed.hex;
+#else
+    (void)deadline;
+    return yuzu::agent::sha256_file(path, kMaxImageHashBytes);
+#endif
+}
+
 // Windows and macOS: the image path text is judged (UNC/device/non-fixed drive, or on/symlinked into
 // a listed network mount) before anything opens it, and judge + hash run on a bounded helper.
 std::string hash_process_image(unsigned long, const std::string& path, ActionCache& cache,
@@ -392,12 +446,10 @@ std::string hash_process_image(unsigned long, const std::string& path, ActionCac
     } else {
         const auto allowed =
             std::min<std::chrono::steady_clock::duration>(kPerImageBudget, action_deadline - now);
+        const auto deadline = now + allowed;
         auto result = yuzu::shared::bounded_call_ex(
-            std::chrono::duration_cast<std::chrono::milliseconds>(allowed), [path, guard]() -> std::string {
-                if (yuzu::shared::local_path::refused(guard.refusal(path)))
-                    return {};
-                return yuzu::agent::sha256_file(path, kMaxImageHashBytes);
-            });
+            std::chrono::duration_cast<std::chrono::milliseconds>(allowed),
+            [path, guard, deadline]() -> std::string { return hash_judged_image(path, guard, deadline); });
         budget.note(result.status);
         hash = yuzu::shared::hash_field_for(result.status, result.value ? std::move(*result.value) : std::string{});
     }
