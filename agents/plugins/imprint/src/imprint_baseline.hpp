@@ -241,7 +241,9 @@ struct Verdict {
     yuzu::shared::fs_read::FileStamp stamp; // refresh
 };
 
-[[nodiscard]] inline Verdict classify(const PendingFile& row, const HashAnswer& answer) {
+/// `expected_dev` is the device the volume's root listing named in the step that hashes: a file read from another
+/// device is not the one the walk saw, whatever its id says (0: the listing named none, nothing to compare).
+[[nodiscard]] inline Verdict classify(const PendingFile& row, const HashAnswer& answer, std::uint64_t expected_dev) {
     using Kind = Verdict::Kind;
     switch (answer.kind) {
     case HashKind::interrupted:
@@ -271,6 +273,8 @@ struct Verdict {
     }
     // A digest counts only when the file was the same object, with the same bytes' metadata, before and
     // after the read, and is the row the digest is for.
+    if (expected_dev != 0 && answer.after.dev != expected_dev)
+        return {Kind::pending, "volume_mismatch", {}};
     if (!(answer.before == answer.after))
         return {Kind::pending, "changed", {}};
     const FileInfo seen = file_info_of(row.volume_id, answer.after);
@@ -400,6 +404,7 @@ enum class SyncOutcome {
 struct SyncedUnit {
     const ImprintUnit* unit{nullptr};
     int64_t volume_id{0};
+    std::uint64_t dev{0}; ///< the device this step's listing of the volume's root named (0: not listed)
 };
 
 struct SyncResult {

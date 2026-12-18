@@ -334,6 +334,7 @@ struct Rig {
     std::set<std::string> placeholders;                 // paths a stamp answers as a placeholder
     std::map<std::string, std::uint64_t> listing_ids;   // path -> the file id its listing reports
     std::map<std::string, std::uint64_t> listing_births; // path -> the creation time its listing reports
+    std::uint64_t listing_dev{1};                         // the device every listing reports: the one the stamps carry
     std::vector<std::string> excluded;                   // the operator's list, as the settings hold it
     int opened_units{0};
     std::function<void()> on_stamp;                      // runs inside every stamp
@@ -447,6 +448,7 @@ struct Rig {
                 r.file_id = it->second;
             if (const auto it = listing_births.find(dir); it != listing_births.end())
                 r.birth = it->second;
+            r.dev = listing_dev;
             for (auto& e : r.entries)
                 if (const auto it = listing_ids.find(fsw::walk_detail::join(dir, e.name)); it != listing_ids.end())
                     e.file_id = it->second;
@@ -540,7 +542,7 @@ struct Rig {
         for (const auto& v : *db->volumes())
             for (const ImprintUnit& u : plan.units)
                 if (u.volume_key == v.volume_key && !unsynced.contains(v.volume_id))
-                    synced.push_back({&u, v.volume_id});
+                    synced.push_back({&u, v.volume_id, listing_dev});
         return digest_batch(ctx(), synced, policy, limits, load.get());
     }
     /// Walks the whole volume, so every file is a pending row.
@@ -925,26 +927,26 @@ TEST_CASE("imprint baseline: only an unchanged file that is the row's own file i
     using Kind = Verdict::Kind;
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
     const PendingFile row = row_of(st);
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::hashed);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::hashed);
 
     // the file moved under the read
     fsd::FileStamp moved = st;
     moved.mtime_s += 1;
-    const Verdict changed = classify(row, answer_of(HashKind::ok, st, moved));
+    const Verdict changed = classify(row, answer_of(HashKind::ok, st, moved), 1);
     CHECK(changed.kind == Kind::pending);
     CHECK(changed.reason == "changed");
     fsd::FileStamp grown = st;
     grown.size += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, grown)).reason == "changed");
+    CHECK(classify(row, answer_of(HashKind::ok, st, grown), 1).reason == "changed");
     fsd::FileStamp touched = st;
     touched.ctime_s += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, touched)).reason == "changed");
+    CHECK(classify(row, answer_of(HashKind::ok, st, touched), 1).reason == "changed");
 
     // another file at the path: its id, or its creation time, is not the row's
     const fsd::FileStamp other = stamp_of(43, 100, 1'700'000'000, 1'600'000'000);
-    CHECK(classify(row, answer_of(HashKind::ok, other, other)).reason == "identity_mismatch");
+    CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     const fsd::FileStamp reborn = stamp_of(42, 100, 1'700'000'000, 1'650'000'000);
-    CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn)).reason == "identity_mismatch");
+    CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn), 1).reason == "identity_mismatch");
 }
 
 TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshed, not recorded",
@@ -953,16 +955,16 @@ TEST_CASE("imprint baseline: a row that differs from what was hashed is refreshe
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
     PendingFile row = row_of(st);
     row.size = 99; // the row was stored for fewer bytes
-    const Verdict size = classify(row, answer_of(HashKind::ok, st, st));
+    const Verdict size = classify(row, answer_of(HashKind::ok, st, st), 1);
     CHECK(size.kind == Kind::refresh);
     CHECK(size.stamp == st);
     row = row_of(st);
     row.mtime_ns += 1;
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::refresh);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
     // a row stored with no creation time learns it from the stamp
     row = row_of(stamp_of(42, 100, 1'700'000'000));
     CHECK_FALSE(row.incarnation_known);
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::refresh);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::refresh);
 }
 
 TEST_CASE("imprint baseline: two unknown creation times claim no match beyond id, size and time",
@@ -971,17 +973,17 @@ TEST_CASE("imprint baseline: two unknown creation times claim no match beyond id
     const fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000);
     const PendingFile row = row_of(st);
     CHECK_FALSE(row.incarnation_known);
-    CHECK(classify(row, answer_of(HashKind::ok, st, st)).kind == Kind::hashed);
+    CHECK(classify(row, answer_of(HashKind::ok, st, st), 1).kind == Kind::hashed);
     // the same id with other bytes' metadata is a refresh, never a hash
     fsd::FileStamp bigger = st;
     bigger.size = 101;
-    CHECK(classify(row, answer_of(HashKind::ok, bigger, bigger)).kind == Kind::refresh);
+    CHECK(classify(row, answer_of(HashKind::ok, bigger, bigger), 1).kind == Kind::refresh);
     // another id is a mismatch even with no creation times at all
     const fsd::FileStamp other = stamp_of(7, 100, 1'700'000'000);
-    CHECK(classify(row, answer_of(HashKind::ok, other, other)).reason == "identity_mismatch");
+    CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     // a zero-byte file is an ordinary file
     const fsd::FileStamp empty = stamp_of(9, 0, 1'700'000'000);
-    CHECK(classify(row_of(empty), answer_of(HashKind::ok, empty, empty)).kind == Kind::hashed);
+    CHECK(classify(row_of(empty), answer_of(HashKind::ok, empty, empty), 1).kind == Kind::hashed);
 }
 
 TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[imprint][baseline][classify]") {
@@ -1006,7 +1008,7 @@ TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[im
                           Case{HashKind::read_failure, Kind::unreadable, "read_failure"}}) {
         INFO(c.reason);
         // whatever the stamps say, a refused or failed read is its own verdict
-        const Verdict v = classify(row, answer_of(c.kind, st, stamp_of(1, 1, 1)));
+        const Verdict v = classify(row, answer_of(c.kind, st, stamp_of(1, 1, 1)), 1);
         CHECK(v.kind == c.verdict);
         CHECK(v.reason == c.reason);
     }
@@ -1065,6 +1067,20 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
     CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits.duty_percent));
     CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits.duty_percent));
     CHECK(r.calls_outside_scope == 0);
+}
+
+TEST_CASE("imprint baseline: a file read from another device than the volume's root is not hashed to a digest",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    r.stamps.at("/r/a").dev = 2; // only the device differs: the id, size and times are all the row's own
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending/volume_mismatch/1");
+    CHECK(r.text("SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "0");
+    r.stamps.at("/r/a").dev = 1; // read from the root's own device again
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "hashed//0");
 }
 
 TEST_CASE("imprint baseline: a pass over nothing pending still begins and ends", "[imprint][baseline][digest]") {

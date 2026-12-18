@@ -244,6 +244,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
 
     struct Volume {
         const ImprintUnit* unit{nullptr};
+        std::uint64_t dev{0};
         std::optional<UnitFs> fs;
     };
     std::map<int64_t, Volume> volumes;
@@ -264,6 +265,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
             const auto unit = std::ranges::find(synced, file.volume_id, &SyncedUnit::volume_id);
             if (unit != synced.end()) {
                 found.unit = unit->unit;
+                found.dev = unit->dev;
                 found.fs = ctx.boundary.open_unit(*unit->unit);
             }
             at = volumes.emplace(file.volume_id, std::move(found)).first;
@@ -285,7 +287,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
                 answer = at->second.fs->hash(
                     path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent));
             }
-            verdict = classify(file, answer);
+            verdict = classify(file, answer, at->second.dev);
         }
         if (verdict.kind == Verdict::Kind::interrupted)
             return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
@@ -389,6 +391,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             return scope_on(dir, unit.walk_root, unit.prune, fold).kind == ExclusionScope::Kind::whole_volume;
         });
         Continuity continuity = Continuity::same;
+        std::uint64_t dev = 0;
         std::string identity = held ? held->volume_identity : std::string{};
         if (!whole) {
             fsw::ListResult root;
@@ -421,6 +424,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                 continue;
             }
             identity = volume_identity_of(root);
+            dev = root.dev;
         }
 
         VolumeSync sync;
@@ -485,7 +489,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             out.outcome = SyncOutcome::stale;
             return out;
         }
-        out.units.push_back({&unit, synced->volume_id});
+        out.units.push_back({&unit, synced->volume_id, dev});
     }
 
     for (const auto& entry : plan.unsupported) {

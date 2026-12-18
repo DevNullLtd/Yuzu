@@ -348,7 +348,7 @@ TEST_CASE("imprint fs posix: a file replaced after the enumeration stamp is a di
     PendingFile row;
     row.file_id = file_id_of(enumerated.stamp.id);
     row.size = static_cast<int64_t>(enumerated.stamp.size);
-    const Verdict v = classify(row, a);
+    const Verdict v = classify(row, a, enumerated.stamp.dev);
     CHECK(v.kind == Verdict::Kind::pending);
     CHECK(v.reason == "identity_mismatch");
 }
