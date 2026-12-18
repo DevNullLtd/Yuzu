@@ -797,7 +797,7 @@ TEST_CASE("windows reopen: a query that failed or a value that names another obj
     WinFileFacts unanswered; // no query was made
     CHECK(windows_reopen_refusal(unanswered) == failed);
     WinFileFacts mismatch = local_disk_file();
-    mismatch.device_status = kNtObjectTypeMismatch; // the value now names an object that is not a file
+    mismatch.device_status = kNtObjectTypeMismatch; // the value names an object of another type than a file
     CHECK(windows_reopen_refusal(mismatch) == descriptor_reused);
     WinFileFacts refused_standard = local_disk_file();
     refused_standard.standard_status = 0xC0000022; // STATUS_ACCESS_DENIED: neither a file nor a device is known

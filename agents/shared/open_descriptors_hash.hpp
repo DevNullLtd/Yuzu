@@ -205,7 +205,7 @@ enum class HashStage : std::uint8_t { process, pin, open, read };
 
 /// Why the file behind a duplicated Windows handle is not opened for a hash, from the device and the
 /// standard information queries alone; nothing for a file on a local disk device. A query that failed is
-/// `failed` (the caller keeps its code). A value that now names another kind of object is
+/// `failed` (the caller keeps its code). A value that names an object of another type than a file is
 /// `descriptor_reused`. A pipe, socket, mailslot, other device or directory is `not_regular`. A remote
 /// device is `unverifiable_filesystem` whatever its volume calls itself: a share of an NTFS volume
 /// answers "NTFS" too.
