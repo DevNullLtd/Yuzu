@@ -63,8 +63,9 @@ inline constexpr std::string_view kReasonOwnStore = "own_store";
 using FoldFn = std::function<std::string(std::string_view)>;
 
 #if defined(_WIN32)
-/// The invariant-locale upper-case of a UTF-8 name, as the volume's own upcase table folds it. Defined in
-/// imprint_fs_win.cpp, the one file that calls the Windows string API.
+/// The invariant-locale upper-case of a UTF-8 name, as the volume's own upcase table folds it: the shared
+/// yuzu::shared::windows_upcase (win_upcase.hpp), reached from imprint_fs_win.cpp, the one file of the plugin
+/// that calls the Windows string API.
 [[nodiscard]] std::string windows_upcase(std::string_view name);
 #endif
 

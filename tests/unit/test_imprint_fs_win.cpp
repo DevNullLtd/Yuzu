@@ -20,6 +20,8 @@
 #include "test_helpers.hpp"
 #include "win_junction_test_support.hpp"
 
+#include <win_upcase.hpp>
+
 #include <yuzu/agent/win_file_hash.hpp>
 
 #include <algorithm>
@@ -316,6 +318,22 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::link);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
+}
+
+TEST_CASE("imprint fs win: the name fold is the shared windows_upcase and folds the same names as the file search",
+          "[imprint][fs]") {
+    // The expected spellings are the ones the file search pins for its own name rule
+    // (test_file_search_win_shell.cpp): the two compare names through one function.
+    const auto fold = fold_for(Os::windows);
+    CHECK(fold("Report.docx") == "REPORT.DOCX");
+    CHECK(fold("caf\xC3\xA9") == "CAF\xC3\x89");
+    CHECK(fold("caf\xC3\x89") == fold("caf\xC3\xA9"));
+    CHECK(fold("\xCE\xB1\xCE\xB2") == "\xCE\x91\xCE\x92");
+    const std::string broken = "a\xC3";
+    CHECK(fold(broken) == broken);
+    CHECK(fold("").empty());
+    for (const std::string_view name : {"Report.docx", "caf\xC3\xA9", "\xCE\xB1\xCE\xB2"})
+        CHECK(fold(name) == yuzu::shared::windows_upcase(name));
 }
 
 #endif // _WIN32
