@@ -34,6 +34,7 @@
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 #include "test_getenv.hpp"
+#include <utf8_path.hpp>
 
 #include <cstdint>
 #include <cstdlib>
@@ -324,6 +325,73 @@ TEST_CASE("app_usage plugin: StandalonePluginContext-seeded real echo.db — ini
     CHECK(saw_seeded_last_used);
 
     plugin->descriptor->shutdown(ctx.get());
+}
+
+// The agent hands `agent.data_dir` over as UTF-8 text. A data directory named outside ASCII must
+// open the same echo.db the agent made, and the failure row must name it as UTF-8 text. On Windows
+// the active code page spells such a name differently, so the case is discriminating there.
+TEST_CASE("app_usage plugin: a data directory named outside ASCII opens its echo.db and is named "
+          "as UTF-8 text",
+          "[app_usage][actions][utf8]") {
+    auto plugin = load_app_usage_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::test::TempDir dir_guard{"yuzu_test_app_usage_utf8_"};
+    const std::string dir_name = "d\xc3\xa9j\xc3\xa0-\xe4\xb8\xad"; // e-acute, a-grave, a CJK character
+    const fs::path data_dir = dir_guard.path / yuzu::shared::path_from_utf8(dir_name);
+    std::error_code ec;
+    fs::create_directories(data_dir, ec);
+    REQUIRE_FALSE(ec);
+
+    constexpr int64_t kSecondsPerDay = 86400;
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    const int64_t today_ts = now - (now % kSecondsPerDay);
+
+    sqlite3* writer = nullptr;
+    REQUIRE(sqlite3_open(yuzu::shared::path_to_utf8(data_dir / "echo.db").c_str(), &writer) ==
+            SQLITE_OK);
+    seed::exec_or_fail(writer, "PRAGMA journal_mode=WAL");
+    seed::create_schema(writer);
+    seed::insert_usage_daily(writer, today_ts, "utf8_seeded.exe", /*run_count=*/1,
+                             /*total_seconds=*/60, /*first_seen=*/now, /*last_seen=*/now,
+                             /*superseded_runs=*/0, /*expired_runs=*/0);
+    seed::insert_echo_config(writer, "usage_enabled", "true");
+    seed::insert_echo_config(writer, "usage_feeder_enabled", "true");
+    sqlite3_close(writer);
+
+    yuzu::agent::StandalonePluginContext ctx("app_usage",
+                                             {{"agent.data_dir", yuzu::shared::path_to_utf8(data_dir)}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto summary = dispatcher.run(plugin->descriptor, "summary");
+    CHECK(summary.rc == 0);
+    bool saw_seeded_row = false;
+    for (const auto& row : captured_rows(summary.captured)) {
+        if (row.rfind("usage|utf8_seeded.exe|", 0) == 0)
+            saw_seeded_row = true;
+    }
+    CHECK(saw_seeded_row);
+    plugin->descriptor->shutdown(ctx.get());
+
+    // No echo.db in the directory: the refusal row carries the path as UTF-8 text.
+    const fs::path empty_dir = dir_guard.path / yuzu::shared::path_from_utf8(dir_name + "-empty");
+    fs::create_directories(empty_dir, ec);
+    REQUIRE_FALSE(ec);
+    yuzu::agent::StandalonePluginContext empty_ctx(
+        "app_usage", {{"agent.data_dir", yuzu::shared::path_to_utf8(empty_dir)}});
+    REQUIRE(plugin->descriptor->init(empty_ctx.get()) == 0);
+    const auto refused = dispatcher.run(plugin->descriptor, "summary");
+    bool named_in_utf8 = false;
+    for (const auto& row : captured_rows(refused.captured)) {
+        if (row.rfind("constrained|", 0) == 0 &&
+            row.find(yuzu::shared::path_to_utf8(empty_dir / "echo.db")) != std::string::npos)
+            named_in_utf8 = true;
+    }
+    CHECK(named_in_utf8);
+    plugin->descriptor->shutdown(empty_ctx.get());
 }
 
 #ifdef _WIN32

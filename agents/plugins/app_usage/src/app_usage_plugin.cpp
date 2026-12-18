@@ -152,7 +152,9 @@ DbHandle open_readonly(const fs::path& path, std::string& out_err, std::string_v
     }
 #endif
     sqlite3* raw = nullptr;
-    const int rc = sqlite3_open_v2(path.string().c_str(), &raw,
+    // SQLite takes the file name as UTF-8 on every platform; path.string() is the active code page on
+    // Windows, which spells a data directory outside it differently and opens another file or none.
+    const int rc = sqlite3_open_v2(yuzu::shared::path_to_utf8(path).c_str(), &raw,
                                    SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
     // Round-3 review Blocker (policy floor, round 2): owns `raw` from this
     // point forward, even when `rc != SQLITE_OK` -- sqlite3_open_v2 can
@@ -416,7 +418,8 @@ private:
         if (!db) {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
                                   YUZU_RESULT_COMPLETENESS_PARTIAL, err);
-            ctx.write_output("constrained|" + std::string{token} + "|" + path.string() + "|" + err);
+            ctx.write_output("constrained|" + std::string{token} + "|" +
+                             yuzu::shared::path_to_utf8(path) + "|" + err);
             return 1;
         }
 
@@ -492,7 +495,8 @@ private:
         if (!db) {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
                                   YUZU_RESULT_COMPLETENESS_PARTIAL, err);
-            ctx.write_output("constrained|" + std::string{token} + "|" + path.string() + "|" + err);
+            ctx.write_output("constrained|" + std::string{token} + "|" +
+                             yuzu::shared::path_to_utf8(path) + "|" + err);
             return 1;
         }
 
