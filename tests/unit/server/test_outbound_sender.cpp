@@ -1,0 +1,743 @@
+/**
+ * test_outbound_sender.cpp -- PR 1.6 (outbound REST engine): the sender (outbound_sender.hpp) over
+ * a fake store, a fake transport, a fake audit sink and a fake submitter authority. No Postgres.
+ * The order of one attempt, every send-time refusal and hold, what is written before a send, the
+ * result table, the stale-settle path, the wipe and what an audit row may hold.
+ */
+#include "outbound_sender.hpp"
+
+#include "outbound_pack.hpp"
+#include "outbound_render.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <yuzu/metrics.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using namespace std::chrono_literals;
+using Err = RequestError;
+using S = RequestState;
+
+namespace {
+
+const char* sender_pack_json() {
+    return R"json({
+  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
+  "evidence": {"receiver_dedup": {"source": "vendor_documentation",
+      "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
+  "definitions": [
+   {"id": "create_record", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "records"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}},
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"},
+              {"status_lo": 400, "status_hi": 401, "outcome": "rejected"},
+              {"status_lo": 429, "status_hi": 429, "outcome": "throttled"}],
+    "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
+                  "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
+   {"id": "ping", "effect": "read", "method": "get"}]
+})json";
+}
+
+DefinitionCatalogue make_catalogue() {
+    std::vector<Pack> packs;
+    auto pack = parse_pack(sender_pack_json());
+    if (!pack)
+        throw std::runtime_error("fixture pack refused at " + pack.error().where);
+    packs.push_back(std::move(*pack));
+    return DefinitionCatalogue{std::move(packs)};
+}
+
+constexpr const char* kId = "11111111-2222-3333-4444-555555555555";
+constexpr const char* kToken = "99999999-8888-7777-6666-555555555555";
+constexpr const char* kSecret = "SECRET-TOKEN-VALUE";
+constexpr const char* kTitle = "TITLE-VALUE-123";
+constexpr const char* kVendorText = "VENDOR-TEXT-DO-NOT-LEAK";
+
+class FakeBackend final : public SenderBackend {
+public:
+    std::vector<std::string>* log = nullptr; ///< shared event log
+    std::function<void()> on_intent;         ///< runs inside record_send_intent
+    bool is_open = true;
+    std::vector<RequestRecord> queue;
+    std::expected<Connection, ConnectionError> conn;
+    std::expected<OpenedCredential, ConnectionError> credential =
+        std::unexpected(ConnectionError::CredentialMissing);
+    RequestResult<bool> intent = true;
+    RequestResult<bool> settle_result = true;
+    RequestResult<bool> release_result = true;
+    RequestResult<ReclaimCounts> reclaim = ReclaimCounts{};
+    int connection_reads = 0;
+    int credential_opens = 0;
+    std::optional<std::int64_t> opened_revision;
+    std::vector<SettleSpec> settles;
+    std::vector<ReleaseSpec> releases;
+    std::vector<std::pair<std::string, std::string>> late; ///< (token, result)
+    std::vector<std::int32_t> marked;
+    std::optional<LeaderFence> last_fence;
+
+    void note(const std::string& what) const {
+        if (log)
+            log->push_back(what);
+    }
+
+    bool open() const override { return is_open; }
+    RequestResult<std::vector<std::string>> expire_due(std::size_t) override {
+        note("expire");
+        return std::vector<std::string>{};
+    }
+    RequestResult<ReclaimCounts> reclaim_expired(std::size_t, const LeaderFence& f) override {
+        note("reclaim");
+        last_fence = f;
+        return reclaim;
+    }
+    RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence& f,
+                                                           std::chrono::seconds) override {
+        note("claim");
+        last_fence = f;
+        if (queue.empty())
+            return std::optional<RequestRecord>{};
+        auto r = queue.front();
+        queue.erase(queue.begin());
+        return std::optional<RequestRecord>{std::move(r)};
+    }
+    RequestResult<bool> record_send_intent(std::string_view, std::string_view,
+                                           const LeaderFence&) override {
+        note("intent");
+        if (on_intent)
+            on_intent();
+        return intent;
+    }
+    RequestResult<bool> settle(std::string_view, std::string_view, const SettleSpec& spec,
+                               const LeaderFence&) override {
+        note("settle");
+        settles.push_back(spec);
+        return settle_result;
+    }
+    RequestResult<bool> release_unsent(std::string_view, std::string_view,
+                                       const ReleaseSpec& spec, const LeaderFence&) override {
+        note("release");
+        releases.push_back(spec);
+        return release_result;
+    }
+    RequestResult<bool> record_late_result(std::string_view, std::string_view token,
+                                           std::string_view result) override {
+        note("late");
+        late.emplace_back(std::string{token}, std::string{result});
+        return true;
+    }
+    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t attempt_no) override {
+        note("mark");
+        marked.push_back(attempt_no);
+        return true;
+    }
+    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+        ++const_cast<FakeBackend*>(this)->connection_reads;
+        return conn;
+    }
+    std::expected<OpenedCredential, ConnectionError>
+    open_credential(const Connection& snapshot) const override {
+        auto* self = const_cast<FakeBackend*>(this);
+        ++self->credential_opens;
+        self->opened_revision = snapshot.revision;
+        note("open_credential");
+        if (!credential)
+            return std::unexpected(credential.error());
+        const std::string text = kSecret;
+        SecureBuffer buf(text.size());
+        std::copy(text.begin(), text.end(), buf.data());
+        return OpenedCredential{std::move(buf), 0, 0, 0, text.size()};
+    }
+};
+
+class FakeTransport final : public OutboundTransport {
+public:
+    std::vector<std::string>* log = nullptr;
+    SendResult result;
+    bool throws = false;
+    int sends = 0;
+    std::optional<PreparedRequest> seen;
+    std::optional<Deadline> deadline;
+    SendResult send(const PreparedRequest& request, Deadline d) override {
+        ++sends;
+        if (log)
+            log->push_back("send");
+        seen = request;
+        deadline = d;
+        if (throws)
+            throw std::runtime_error("transport blew up");
+        return result;
+    }
+};
+
+class FakeAuthority final : public SubmitterAuthority {
+public:
+    AuthorityVerdict verdict = AuthorityVerdict::Permitted;
+    mutable std::string asked;
+    AuthorityVerdict check(std::string_view submitter) const override {
+        asked = std::string{submitter};
+        return verdict;
+    }
+};
+
+SendResult definite(int status, const std::string& body = R"({"id":"abc"})") {
+    SendResult r;
+    r.core.outcome = SendOutcome::Definite;
+    r.core.reason = OutcomeReason::Complete;
+    r.core.status = status;
+    r.core.response_body = body;
+    return r;
+}
+
+struct Rig {
+    std::vector<std::string> log;
+    FakeBackend backend;
+    FakeTransport transport;
+    FakeAuthority authority;
+    DefinitionCatalogue catalogue = make_catalogue();
+    yuzu::MetricsRegistry metrics;
+    std::vector<SubmitAuditRow> rows;
+    bool audit_ok = true;
+    bool fail_action_only = false;
+    std::string fail_action;
+    std::optional<LeaderFence> fence = LeaderFence{"server_background_leader", 77};
+    bool leader = true;
+    bool stop = false;
+    std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
+    std::vector<std::string> wiped_values; ///< the injected header value as the observer saw it
+    std::unique_ptr<OutboundSender> sender;
+
+    Rig() {
+        backend.log = &log;
+        transport.log = &log;
+        transport.result = definite(201);
+        Connection c;
+        c.id = 7;
+        c.revision = 4;
+        c.spec.slug = "records";
+        c.spec.host = "records.example.com";
+        c.spec.path_prefix = "/a/b";
+        c.spec.auth = AuthScheme::BearerStatic;
+        c.spec.allowed = {{"example_api", "create_record"}, {"example_api", "ping"}};
+        backend.conn = c;
+        backend.queue.push_back(record());
+        SenderDeps deps{backend,
+                        catalogue,
+                        transport,
+                        authority,
+                        [this](const SubmitAuditRow& row) {
+                            log.push_back("audit:" + row.action);
+                            rows.push_back(row);
+                            if (!fail_action.empty() && row.action == fail_action)
+                                return false;
+                            return audit_ok;
+                        },
+                        [this] { return fence; },
+                        [this] { return leader; },
+                        [this] { return stop; },
+                        [this] { return clock; },
+                        [this](const PreparedRequest& request) {
+                            for (const auto& [name, value] : request.headers) {
+                                if (name == "Authorization")
+                                    wiped_values.push_back(value);
+                            }
+                        },
+                        &metrics};
+        sender = std::make_unique<OutboundSender>(std::move(deps));
+        sender->seed_metrics();
+    }
+
+    RequestRecord record() const {
+        const auto* def = catalogue.find("example_api", "create_record");
+        const auto* pack = catalogue.find_pack("example_api");
+        RequestRecord r;
+        r.id = kId;
+        r.connection_id = 7;
+        r.pack = "example_api";
+        r.pack_version = 1;
+        r.pack_digest_hex = to_hex(pack->digest());
+        r.definition_id = "create_record";
+        r.submitter = "alice";
+        r.generation = 1;
+        r.attempt_no = 1;
+        r.attempt_token = kToken;
+        r.expires_at_ms = 4'102'444'800'000; // year 2100
+        r.state = S::Sending;
+        r.variables = *canonical_variable_bytes(*def, {{"title", kTitle}});
+        return r;
+    }
+
+    std::size_t tick() { return sender->tick(); }
+    bool logged(const std::string& what) const {
+        return std::ranges::find(log, what) != log.end();
+    }
+    std::size_t index(const std::string& what) const {
+        return static_cast<std::size_t>(std::ranges::find(log, what) - log.begin());
+    }
+    double counter(const char* name, const char* label_key = nullptr,
+                   const char* label = nullptr) {
+        if (label_key)
+            return metrics.counter(name, {{label_key, label}}).value();
+        return metrics.counter(name).value();
+    }
+};
+
+constexpr const char* kRefused = "yuzu_server_outbound_authorization_refused_total";
+
+} // namespace
+
+TEST_CASE("sender: a clean attempt runs in the fixed order and settles delivered",
+          "[outbound_sender]") {
+    Rig rig;
+    CHECK(rig.tick() == 1);
+    const std::vector<std::string> expected{"expire",  "reclaim", "claim",  "open_credential",
+                                            "audit:outbound.request.send_intent",
+                                            "intent",  "send",    "settle",
+                                            "audit:outbound.request.outcome", "mark", "claim"};
+    CHECK(rig.log == expected);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::Delivered);
+    CHECK(rig.backend.settles[0].reason == "delivered");
+    CHECK(rig.backend.marked == std::vector<std::int32_t>{1});
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->url.starts_with("https://records.example.com:443/a/b/api/records"));
+    CHECK(rig.backend.last_fence->epoch == 77);
+    CHECK(rig.backend.last_fence->lock_name == "server_background_leader");
+    CHECK(rig.authority.asked == "alice");
+    // the local deadline is the send deadline from now
+    CHECK(rig.transport.deadline->at == rig.clock + kSendDeadline);
+}
+
+TEST_CASE("sender: no leadership means nothing is read or written", "[outbound_sender]") {
+    Rig rig;
+    rig.fence = std::nullopt;
+    CHECK(rig.tick() == 0);
+    CHECK(rig.log.empty());
+    rig.fence = LeaderFence{"server_background_leader", 5};
+    rig.backend.is_open = false;
+    CHECK(rig.tick() == 0);
+    CHECK(rig.log.empty());
+}
+
+TEST_CASE("sender: every send-time refusal and hold, in order, with no send and no attempt row",
+          "[outbound_sender]") {
+    struct Row {
+        const char* name;
+        std::function<void(Rig&)> arrange;
+        bool hold; ///< hold (retry_wait) or denial (dead)
+        const char* reason;
+        Refusal refusal;
+    };
+    const std::vector<Row> rows{
+        {"submitter denied",
+         [](Rig& r) { r.authority.verdict = AuthorityVerdict::Denied; }, false,
+         "submitter_not_permitted", Refusal::SubmitterNotPermitted},
+        {"authority cannot tell",
+         [](Rig& r) { r.authority.verdict = AuthorityVerdict::Unknown; }, true,
+         "authority_unavailable", Refusal::AuthorityUnavailable},
+        {"connection removed",
+         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::NotFound); }, false,
+         "connection_removed", Refusal::ConnectionRemoved},
+        {"connection store error is a hold, never a refusal",
+         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::DbError); }, true,
+         "store_unavailable", Refusal::StoreUnavailable},
+        {"connection store unavailable",
+         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::StoreUnavailable); },
+         true, "store_unavailable", Refusal::StoreUnavailable},
+        {"paused", [](Rig& r) { r.backend.conn->paused = true; }, true, "connection_paused",
+         Refusal::ConnectionPaused},
+        {"definition not allowed",
+         [](Rig& r) { r.backend.conn->spec.allowed = {{"example_api", "ping"}}; }, false,
+         "definition_not_allowed", Refusal::DefinitionNotAllowed},
+        {"definition no longer shipped",
+         [](Rig& r) {
+             r.backend.queue[0].definition_id = "gone";
+             r.backend.conn->spec.allowed.push_back({"example_api", "gone"});
+         },
+         false, "definition_not_shipped", Refusal::DefinitionNotShipped},
+        {"pack digest changed",
+         [](Rig& r) { r.backend.queue[0].pack_digest_hex = std::string(64, '0'); }, false,
+         "pack_changed", Refusal::PackChanged},
+        {"row fails the write-time rules",
+         [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, false, "connection_invalid",
+         Refusal::ConnectionInvalid},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        row.arrange(rig);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 0);
+        CHECK_FALSE(rig.logged("intent"));
+        CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.settles.empty());
+        const auto& release = rig.backend.releases[0];
+        CHECK(release.to == (row.hold ? S::RetryWait : S::Dead));
+        CHECK(release.audit_owed == !row.hold);
+        if (row.hold)
+            CHECK(release.delay == kHeldCheckDelay);
+        CHECK(rig.counter(kRefused, "reason", std::string{refusal_name(row.refusal)}.c_str()) ==
+              1.0);
+        // a denial is audited as revoked and then cleared; a hold writes no revoked row
+        const bool audited = rig.logged("audit:outbound.request.authorization_revoked");
+        CHECK(audited == !row.hold);
+        CHECK(rig.backend.marked.size() == (row.hold ? 0U : 1U));
+    }
+}
+
+TEST_CASE("sender: a paused connection's credential is never opened; one snapshot serves every check",
+          "[outbound_sender]") {
+    Rig paused;
+    paused.backend.conn->paused = true;
+    paused.tick();
+    CHECK(paused.backend.credential_opens == 0);
+
+    Rig rig;
+    rig.tick();
+    CHECK(rig.backend.connection_reads == 1);
+    CHECK(rig.backend.credential_opens == 1);
+    CHECK(rig.backend.opened_revision == 4); // the snapshot's revision reached the open
+}
+
+TEST_CASE("sender: the credential's own failures: tamper and missing end dead, the rest hold",
+          "[outbound_sender]") {
+    struct Row {
+        ConnectionError error;
+        bool hold;
+        Refusal refusal;
+    };
+    for (const auto& row : std::vector<Row>{
+             {ConnectionError::CredentialMismatch, false, Refusal::CredentialMismatch},
+             {ConnectionError::CredentialMissing, false, Refusal::CredentialMissing},
+             {ConnectionError::CredentialUnavailable, true, Refusal::CredentialUnavailable},
+             {ConnectionError::Changed, true, Refusal::ConnectionChanged},
+             {ConnectionError::NotFound, false, Refusal::ConnectionRemoved},
+             {ConnectionError::DbError, true, Refusal::StoreUnavailable}}) {
+        INFO(connection_error_name(row.error));
+        Rig rig;
+        rig.backend.credential = std::unexpected(row.error);
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].to == (row.hold ? S::RetryWait : S::Dead));
+        CHECK(rig.counter(kRefused, "reason", std::string{refusal_name(row.refusal)}.c_str()) ==
+              1.0);
+    }
+    // scheme none opens nothing
+    Rig none;
+    none.backend.conn->spec.auth = AuthScheme::None;
+    none.tick();
+    CHECK(none.backend.credential_opens == 0);
+    CHECK(none.transport.sends == 1);
+}
+
+TEST_CASE("sender: a render fault is terminal and names the fault", "[outbound_sender]") {
+    Rig rig;
+    rig.backend.queue[0].variables = std::string{};
+    rig.tick();
+    CHECK(rig.transport.sends == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::Dead);
+    CHECK(rig.backend.releases[0].reason.starts_with("render_"));
+    CHECK(rig.counter(kRefused, "reason", "render_fault") == 1.0);
+}
+
+TEST_CASE("sender: an audit failure at the intent sends nothing and holds", "[outbound_sender]") {
+    Rig rig;
+    rig.fail_action = "outbound.request.send_intent";
+    rig.tick();
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("intent"));
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.counter(kRefused, "reason", "audit_unavailable") == 1.0);
+}
+
+TEST_CASE("sender: an attempt-insert that fails or refuses sends nothing", "[outbound_sender]") {
+    SECTION("zero rows (token, claim or fence refused)") {
+        Rig rig;
+        rig.backend.intent = false;
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.settles.empty());
+        CHECK(rig.backend.releases.empty());
+    }
+    SECTION("a store error") {
+        Rig rig;
+        rig.backend.intent = std::unexpected(Err::DbError);
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.settles.empty());
+    }
+}
+
+TEST_CASE("sender: the pre-send recheck refuses a send and leaves the claim to expire",
+          "[outbound_sender]") {
+    SECTION("leadership lost after the intent") {
+        Rig rig;
+        rig.backend.on_intent = [&] { rig.leader = false; };
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.settles.empty());
+        CHECK(rig.logged("intent"));
+    }
+    SECTION("a stop request after the intent") {
+        Rig rig;
+        rig.backend.on_intent = [&] { rig.stop = true; };
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.settles.empty());
+    }
+    SECTION("the local deadline: not enough of the claim is left to finish a send") {
+        Rig rig;
+        rig.backend.on_intent = [&] { rig.clock += 80s; }; // 120 - 5 - 30.5 s is the latest start
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.settles.empty());
+    }
+    SECTION("just inside the window still sends") {
+        Rig rig;
+        rig.backend.on_intent = [&] { rig.clock += 80s - 1s; };
+        rig.tick();
+        CHECK(rig.transport.sends == 1);
+    }
+}
+
+TEST_CASE("sender: an exception after the intent is ambiguous, never not-sent",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.transport.throws = true;
+    CHECK_NOTHROW(rig.tick());
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+    CHECK(rig.backend.settles[0].reason == "sender_exception");
+    CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
+    using C = ContractOutcome;
+    using T = SendOutcome;
+    const auto check = [](C outcome, T transport, S state, std::string_view reason,
+                          std::chrono::seconds delay) {
+        INFO(static_cast<int>(outcome) << "/" << static_cast<int>(transport));
+        const auto spec = map_result(outcome, transport);
+        CHECK(spec.to == state);
+        CHECK(spec.reason == reason);
+        CHECK(spec.delay == delay);
+        CHECK_FALSE(spec.result.empty());
+        CHECK(spec.result.size() <= 64);
+    };
+    check(C::Delivered, T::Definite, S::Delivered, "delivered", 0s);
+    check(C::Rejected, T::Definite, S::Dead, "rejected_by_vendor", 0s);
+    check(C::AuthFailed, T::Definite, S::Dead, "rejected_by_vendor", 0s);
+    check(C::Throttled, T::Definite, S::RetryWait, "no_effect", kRetryHold);
+    check(C::NoEffect, T::Definite, S::RetryWait, "no_effect", kRetryHold);
+    check(C::NoEffect, T::NotSent, S::RetryWait, "not_sent", kRetryHold);
+    check(C::ReadFailed, T::NotSent, S::RetryWait, "not_sent", kRetryHold);
+    check(C::ReadFailed, T::Ambiguous, S::RetryWait, "no_effect", kRetryHold);
+    check(C::Ambiguous, T::Ambiguous, S::NeedsResolution, "ambiguous_send", 0s);
+    check(C::Ambiguous, T::Definite, S::NeedsResolution, "ambiguous_send", 0s);
+    check(C::EffectAssumed, T::EffectAssumed, S::NeedsResolution, "effect_assumed", 0s);
+    check(C::kCount, T::Definite, S::NeedsResolution, "ambiguous_send", 0s);
+}
+
+TEST_CASE("sender: the table applies end to end for a definite answer", "[outbound_sender]") {
+    SECTION("201 with the id is delivered") {
+        Rig rig;
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::Delivered);
+    }
+    SECTION("400 is dead") {
+        Rig rig;
+        rig.transport.result = definite(400, "{}");
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::Dead);
+    }
+    SECTION("429 waits a fixed hold") {
+        Rig rig;
+        rig.transport.result = definite(429, "{}");
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::RetryWait);
+        CHECK(rig.backend.settles.at(0).delay == kRetryHold);
+    }
+    SECTION("nothing was sent") {
+        Rig rig;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::DestinationRefused;
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::RetryWait);
+        CHECK(rig.backend.settles.at(0).reason == "not_sent");
+    }
+    SECTION("the response was lost after the request") {
+        Rig rig;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::Ambiguous;
+        rig.transport.result.core.reason = OutcomeReason::DeadlineExceeded;
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::NeedsResolution);
+    }
+    SECTION("a 2xx answer that did not finish is an assumed effect") {
+        Rig rig;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::EffectAssumed;
+        rig.transport.result.core.reason = OutcomeReason::SuccessTruncated;
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::NeedsResolution);
+        CHECK(rig.backend.settles.at(0).reason == "effect_assumed");
+    }
+}
+
+TEST_CASE("sender: a stale settle writes only late evidence and counts", "[outbound_sender]") {
+    Rig rig;
+    rig.backend.settle_result = false;
+    rig.tick();
+    REQUIRE(rig.backend.late.size() == 1);
+    CHECK(rig.backend.late[0].first == kToken);
+    CHECK(rig.backend.late[0].second == "delivered");
+    CHECK(rig.counter("yuzu_server_outbound_stale_settlements_total") == 1.0);
+    CHECK_FALSE(rig.logged("audit:outbound.request.outcome")); // the new leader owns the outcome
+    CHECK(rig.backend.marked.empty());
+}
+
+TEST_CASE("sender: a failed outcome audit never re-sends and leaves audit_owed set",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.fail_action = "outbound.request.outcome";
+    rig.tick();
+    CHECK(rig.transport.sends == 1);
+    CHECK(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.marked.empty());
+    CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: the injected header is wiped on success, exception and stale paths",
+          "[outbound_sender]") {
+    const auto all_zero = [](const std::string& v) {
+        return !v.empty() && std::ranges::all_of(v, [](char c) { return c == '\0'; });
+    };
+    SECTION("success") {
+        Rig rig;
+        rig.tick();
+        REQUIRE(rig.wiped_values.size() == 1);
+        CHECK(all_zero(rig.wiped_values[0]));
+    }
+    SECTION("exception during the send") {
+        Rig rig;
+        rig.transport.throws = true;
+        rig.tick();
+        REQUIRE(rig.wiped_values.size() == 1);
+        CHECK(all_zero(rig.wiped_values[0]));
+    }
+    SECTION("stale settle") {
+        Rig rig;
+        rig.backend.settle_result = false;
+        rig.tick();
+        REQUIRE(rig.wiped_values.size() == 1);
+        CHECK(all_zero(rig.wiped_values[0]));
+    }
+    SECTION("a request refused before the send holds no credential") {
+        Rig rig;
+        rig.backend.intent = false;
+        rig.tick();
+        REQUIRE(rig.wiped_values.size() == 1);
+        CHECK(all_zero(rig.wiped_values[0]));
+    }
+}
+
+TEST_CASE("sender[security]: no secret, user, title, wire key or vendor text reaches an audit row",
+          "[outbound_sender][security]") {
+    Rig rig;
+    rig.transport.result = definite(201, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
+    rig.tick();
+    Rig refused; // a denial path too
+    refused.authority.verdict = AuthorityVerdict::Denied;
+    refused.tick();
+    const auto wire_key = derive_wire_key(kId, 1);
+    REQUIRE(wire_key.has_value());
+    for (const auto* r : {&rig, &refused}) {
+        REQUIRE_FALSE(r->rows.empty());
+        for (const auto& row : r->rows) {
+            const std::string all = row.principal + "|" + row.correlation_id + "|" + row.action +
+                                    "|" + row.result + "|" + row.target_id + "|" + row.detail;
+            INFO(all);
+            CHECK(all.find(kSecret) == std::string::npos);
+            CHECK(all.find(kTitle) == std::string::npos);
+            CHECK(all.find(kVendorText) == std::string::npos);
+            CHECK(all.find(*wire_key) == std::string::npos);
+            CHECK(all.find("alice") == std::string::npos); // the submitter is not repeated either
+            CHECK(row.principal == "system:outbound-sender");
+        }
+    }
+}
+
+TEST_CASE("sender: ticks stop at the claim cap, and a stop request ends a tick",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.backend.queue.clear();
+    for (std::size_t i = 0; i < kMaxClaimsPerTick + 5; ++i)
+        rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == kMaxClaimsPerTick);
+    CHECK(rig.backend.queue.size() == 5);
+    rig.stop = true;
+    CHECK(rig.tick() == 0);
+}
+
+TEST_CASE("sender: reclaimed and expired work is counted by kind", "[outbound_sender]") {
+    Rig rig;
+    rig.backend.queue.clear();
+    rig.backend.reclaim = ReclaimCounts{2, 3};
+    rig.tick();
+    CHECK(rig.counter("yuzu_server_outbound_reclaimed_total", "kind", "unsent") == 2.0);
+    CHECK(rig.counter("yuzu_server_outbound_reclaimed_total", "kind", "ambiguous") == 3.0);
+}
+
+TEST_CASE("sender: a non-2xx definite answer counts its status class", "[outbound_sender]") {
+    Rig rig;
+    rig.transport.result = definite(503, "{}");
+    rig.tick();
+    CHECK(rig.counter("yuzu_server_outbound_send_status_class_total", "class", "5xx") == 1.0);
+    CHECK(rig.counter("yuzu_server_outbound_send_status_class_total", "class", "2xx") == 0.0);
+    CHECK(status_class(204) == "2xx");
+    CHECK(status_class(302) == "3xx");
+    CHECK(status_class(404) == "4xx");
+    CHECK(status_class(0) == "none");
+}
+
+TEST_CASE("sender: refusal names are unique and the hold/denial split is the ruled one",
+          "[outbound_sender]") {
+    std::vector<std::string_view> names;
+    for (std::size_t i = 0; i < kRefusalCount; ++i)
+        names.push_back(refusal_name(static_cast<Refusal>(i)));
+    std::ranges::sort(names);
+    CHECK(std::ranges::adjacent_find(names) == names.end());
+    CHECK(refusal_name(Refusal::kCount) == "unknown");
+    CHECK(refusal_is_hold(Refusal::ConnectionPaused));
+    CHECK(refusal_is_hold(Refusal::CredentialUnavailable));
+    CHECK_FALSE(refusal_is_hold(Refusal::CredentialMismatch));
+    CHECK_FALSE(refusal_is_hold(Refusal::CredentialMissing));
+    CHECK_FALSE(refusal_is_hold(Refusal::PackChanged));
+    CHECK_FALSE(refusal_is_hold(Refusal::RenderFault));
+}
+
+TEST_CASE("audit throttle: one row per key per window, a bounded key set", "[outbound_sender]") {
+    AuditThrottle throttle{5min};
+    const auto t0 = AuditThrottle::Clock::now();
+    CHECK(throttle.admit("a", t0));
+    CHECK_FALSE(throttle.admit("a", t0 + 4min));
+    CHECK(throttle.admit("b", t0 + 4min));
+    CHECK(throttle.admit("a", t0 + 5min));
+    for (std::size_t i = 0; i < AuditThrottle::kMaxKeys + 10; ++i)
+        (void)throttle.admit("k" + std::to_string(i), t0 + 5min);
+    CHECK_FALSE(throttle.admit("brand-new", t0 + 5min)); // full of live keys: refused, not unbounded
+    CHECK(throttle.admit("brand-new", t0 + 11min));      // they aged out
+}

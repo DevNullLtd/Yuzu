@@ -11,15 +11,21 @@
 /// statement, and the interface has no parameter that could carry one.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
-/// cap) and expire_due (an unsent request past its time becomes `expired`). Claim, send intent,
-/// settle and reclaim are 1.6; the `attempt` table is created now and holds no row in 1.5.
+/// cap), expire_due (an unsent request past its time becomes `expired`) and, for the sender (PR
+/// 1.6), claim_next, record_send_intent, settle, release_unsent, record_late_result,
+/// reclaim_expired and mark_audit_written. Each of those but record_late_result and
+/// mark_audit_written embeds the leader epoch fence (LeaderElector::epoch_fence_sql) in its write,
+/// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never an
+/// error. The `attempt` table holds one row per send intent and is written by the sender only.
 ///
 /// Logs hold the first line of the database's error text and fault names; never a variable, a
 /// caller key or a body.
 
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,6 +84,44 @@ public:
     /// `expired` (reason `expired_unsent`) and returns their ids. A `sending` request is never
     /// touched. The clock is the database's.
     [[nodiscard]] Result<std::vector<std::string>> expire_due(std::size_t limit);
+
+    // --- the sender's writes (PR 1.6). Every timestamp is the database's; `ttl` and the delays
+    // --- are durations the database adds to its own `now()`.
+
+    /// Claims the oldest due `pending` or `retry_wait` request that has not expired: state
+    /// `sending`, a new attempt token, `attempt_no` plus one, a claim that ends `ttl` from now.
+    /// Returns it WITH its variables (the sender is their only reader), or nullopt when none is due
+    /// or the fence is lost.
+    [[nodiscard]] Result<std::optional<RequestRecord>>
+    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
+    /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
+    /// was inserted and the send may follow; false means the token is not current, the claim has
+    /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative check.
+    [[nodiscard]] Result<bool> record_send_intent(std::string_view id, std::string_view token,
+                                                  const LeaderFence& fence);
+    /// Ends the claim after a send: the new state, `audit_owed` set, the attempt's result stored,
+    /// in one transaction. false means stale (the token is not current, the request is not
+    /// `sending`, or the fence is lost): nothing changed, and the caller records the result with
+    /// record_late_result.
+    [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
+                                      const SettleSpec& spec, const LeaderFence& fence);
+    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. false as
+    /// for settle.
+    [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
+                                              const ReleaseSpec& spec, const LeaderFence& fence);
+    /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it
+    /// changes no request, is not fenced (it must record a former leader's result) and never
+    /// overwrites a result. false when the attempt row has a result already or does not exist.
+    [[nodiscard]] Result<bool> record_late_result(std::string_view id, std::string_view token,
+                                                  std::string_view result);
+    /// Takes back up to `limit` claims that have expired. With an attempt row for the token the
+    /// request goes to `needs_resolution` (reason claim_lost_after_intent, `audit_owed` set, the
+    /// attempt result left NULL); without one it goes to `retry_wait`, due now (reason
+    /// claim_lost_before_intent). Never to `pending`.
+    [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit, const LeaderFence& fence);
+    /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
+    /// was not set or is another attempt's. Not fenced: it only lowers a flag.
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
 
 private:
     void refresh_gauges() const;

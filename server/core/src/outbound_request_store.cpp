@@ -745,4 +745,35 @@ OutboundRequestStore::expire_due(std::size_t limit) {
     return ids;
 }
 
+// RED STUBS (PR 1.6): replaced by the real statements in the next commit.
+OutboundRequestStore::Result<std::optional<RequestRecord>>
+OutboundRequestStore::claim_next(const LeaderFence&, std::chrono::seconds) {
+    return std::unexpected(Error::Unavailable);
+}
+OutboundRequestStore::Result<bool> OutboundRequestStore::record_send_intent(
+    std::string_view, std::string_view, const LeaderFence&) {
+    return std::unexpected(Error::Unavailable);
+}
+OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view, std::string_view,
+                                                                const SettleSpec&,
+                                                                const LeaderFence&) {
+    return std::unexpected(Error::Unavailable);
+}
+OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(
+    std::string_view, std::string_view, const ReleaseSpec&, const LeaderFence&) {
+    return std::unexpected(Error::Unavailable);
+}
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_late_result(std::string_view, std::string_view, std::string_view) {
+    return std::unexpected(Error::Unavailable);
+}
+OutboundRequestStore::Result<ReclaimCounts> OutboundRequestStore::reclaim_expired(
+    std::size_t, const LeaderFence&) {
+    return std::unexpected(Error::Unavailable);
+}
+OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_written(std::string_view,
+                                                                            std::int32_t) {
+    return std::unexpected(Error::Unavailable);
+}
+
 } // namespace yuzu::server::outbound

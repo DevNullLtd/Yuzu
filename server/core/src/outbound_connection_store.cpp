@@ -644,4 +644,10 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::remove(std::int64
     return done;
 }
 
+// RED STUB (PR 1.6): replaced by the real code in the next commit.
+OutboundConnectionStore::Result<OpenedCredential>
+OutboundConnectionStore::open_credential(const Connection&) const {
+    return std::unexpected(Error::StoreUnavailable);
+}
+
 } // namespace yuzu::server::outbound

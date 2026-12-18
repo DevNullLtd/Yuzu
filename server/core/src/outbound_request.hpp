@@ -34,6 +34,24 @@ inline constexpr std::size_t kMaxVariablesBytes = 262144;
 inline constexpr std::int64_t kMaxQueuedRequests = 10000;
 inline constexpr std::int64_t kMaxQueuedBytes = 64 * 1024 * 1024;
 
+// Sender timing (PR 1.6). Named so they can be tuned later; the static_assert ties them.
+/// Longest one send may run: the transport's total deadline.
+inline constexpr std::chrono::seconds kSendDeadline{30};
+/// The transport may return up to this long after its deadline (the close guard's drain wait).
+inline constexpr std::chrono::milliseconds kTransportDrainAllowance{500};
+/// How long a claim lasts before reclaim may take the request back.
+inline constexpr std::chrono::seconds kClaimTtl{120};
+/// Slack kept between the end of a send and the end of its claim.
+inline constexpr std::chrono::seconds kClaimMargin{5};
+/// How long a request waits after a send that had no effect (a fixed hold, not Retry-After).
+inline constexpr std::chrono::seconds kRetryHold{60};
+/// How long a request waits after a send-time check held it (paused connection, store down).
+inline constexpr std::chrono::seconds kHeldCheckDelay{60};
+/// Most requests one sender tick claims, so the stop flag and the leader check run between batches.
+inline constexpr std::size_t kMaxClaimsPerTick = 20;
+static_assert(kClaimTtl > kSendDeadline + kTransportDrainAllowance + kClaimMargin,
+              "a claim must outlast a send, its drain wait and the margin");
+
 enum class RequestState : std::uint8_t {
     Pending,
     Sending,
@@ -374,6 +392,55 @@ struct RequestRecord {
     std::optional<std::string> external_ref;
     bool audit_owed = false;
 };
+
+/// The leader fence of a write: the lock name and epoch `LeaderElector::epoch_fence_sql` embeds.
+struct LeaderFence {
+    std::string lock_name;
+    std::int64_t epoch = 0;
+};
+
+/// Fixed reason strings the sender writes to `outcome_reason` (at most 128 characters each).
+namespace reason {
+inline constexpr std::string_view kDelivered = "delivered";
+inline constexpr std::string_view kRejectedByVendor = "rejected_by_vendor";
+inline constexpr std::string_view kNotSent = "not_sent";
+inline constexpr std::string_view kNoEffect = "no_effect";
+inline constexpr std::string_view kAmbiguousSend = "ambiguous_send";
+inline constexpr std::string_view kEffectAssumed = "effect_assumed";
+inline constexpr std::string_view kSenderException = "sender_exception";
+inline constexpr std::string_view kClaimLostBeforeIntent = "claim_lost_before_intent";
+inline constexpr std::string_view kClaimLostAfterIntent = "claim_lost_after_intent";
+} // namespace reason
+
+/// How a sender ends an attempt after a send: the new state, the attempt's result text (at most
+/// 64 characters), the reason, and for retry_wait how long until the next attempt.
+struct SettleSpec {
+    RequestState to = RequestState::NeedsResolution;
+    std::string result;
+    std::string reason;
+    std::chrono::seconds delay{0}; ///< retry_wait only
+};
+
+/// How a claimed request leaves `sending` when nothing was sent (no attempt row exists): back to
+/// retry_wait after `delay`, or dead. `audit_owed` is set for a request an audit row must follow.
+struct ReleaseSpec {
+    RequestState to = RequestState::RetryWait;
+    std::string reason;
+    std::chrono::seconds delay{0};
+    bool audit_owed = false;
+};
+
+/// What one reclaim pass did.
+struct ReclaimCounts {
+    std::size_t unsent = 0;    ///< claim lost before intent: back to retry_wait
+    std::size_t ambiguous = 0; ///< claim lost after intent: needs_resolution
+};
+
+/// The key a receiver-dedup definition sends: 32 lower-case hex characters of SHA-256 over the
+/// length-prefixed fields "yuzu-outbound-wire-key-v1", the request id and the generation. Derived,
+/// never stored and never the caller's string. nullopt when the digest provider fails.
+[[nodiscard]] std::optional<std::string> derive_wire_key(std::string_view request_id,
+                                                         std::int32_t generation);
 
 /// Requests per state and the rendered bytes of the queued ones.
 struct QueueCounts {

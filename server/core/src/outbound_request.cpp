@@ -37,6 +37,15 @@ payload_digest(std::string_view pack, std::uint32_t pack_version, const Sha256Di
                           canonical_variables});
 }
 
+std::optional<std::string> derive_wire_key(std::string_view request_id,
+                                           std::int32_t generation) {
+    const std::string gen = std::to_string(generation);
+    const auto digest = digest_fields({"yuzu-outbound-wire-key-v1", request_id, gen});
+    if (!digest)
+        return std::nullopt;
+    return to_hex(*digest).substr(0, 32);
+}
+
 std::string to_hex(const Sha256Digest& digest) {
     static constexpr char kDigits[] = "0123456789abcdef";
     std::string out;
