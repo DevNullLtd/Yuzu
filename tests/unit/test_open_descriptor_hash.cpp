@@ -4,31 +4,49 @@
  * The injected-body cases run on every OS over a slot of their own (win::detail::new_slot(), never
  * destroyed), so the case that blocks a body opens its gate with a ScopeExit and waits for the slot
  * to recover. Ordering comes from promises; anything an abandonable body touches is captured BY
- * VALUE. Nothing here opens a file or another process.
+ * VALUE. The cache cases run the real flow and the real cache over an injected source. The cases at
+ * the end ask the shipped function about descriptors of THIS process.
  *
- * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock): the deadline on a detached worker is
- * the property under test (a few 200-300 ms waits); no disk, network or process is used.
+ * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock, files and /proc): the deadline on a
+ * detached worker is the property under test (a few 200-300 ms waits); the real-descriptor cases
+ * need one 5 KB temp file, a pipe, a directory and a memfd of this process and one listing of it,
+ * which is what an OS leg exists to answer, and no process is spawned.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/open_descriptor_hash.hpp>
+#include <yuzu/agent/open_descriptor_read.hpp>
 
 #include "open_descriptor_hash_seam.hpp"
 #include "win_bounded_run.hpp" // new_slot (agents/core/src)
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <future>
-#include <algorithm>
 #include <limits>
-#include <span>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
+
+#if defined(__linux__)
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <sha256.hpp>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
@@ -465,3 +483,179 @@ TEST_CASE("cache: a descriptor number that now names another file misses",
     CHECK_FALSE(reused.from_cache);
     CHECK(a.file->reads > reads);
 }
+
+// ── one real descriptor of this process, through the OS leg ─────────────────
+
+#if defined(__linux__)
+
+namespace {
+
+/// What a listing of this process says of a descriptor: the process's start stamp and the object's id.
+struct Listed {
+    std::uint64_t start_token = 0;
+    std::uint64_t object_id = 0;
+    bool found = false;
+};
+
+Listed list_own_descriptor(std::uint64_t descriptor) {
+    Listed out;
+    const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::getpid()), 20s);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    out.start_token = read.list.processes[0].start_token;
+    for (const auto& row : read.list.processes[0].rows) {
+        if (row.number == descriptor) {
+            out.object_id = row.object_id;
+            out.found = true;
+        }
+    }
+    return out;
+}
+
+DescriptorHashRequest request_for(std::uint64_t descriptor, const Listed& listed, std::uint64_t action_token = 0) {
+    DescriptorHashRequest request;
+    request.pid = static_cast<std::uint32_t>(::getpid());
+    request.start_token = listed.start_token;
+    request.descriptor = descriptor;
+    request.expected_object_id = listed.object_id;
+    request.action_token = action_token;
+    return request;
+}
+
+std::vector<unsigned char> patterned(std::size_t size) {
+    std::vector<unsigned char> bytes(size);
+    for (std::size_t i = 0; i < size; ++i)
+        bytes[i] = static_cast<unsigned char>(i * 7 + 3);
+    return bytes;
+}
+
+/// A file of known bytes, opened read-only and owned here.
+struct HeldFile {
+    yuzu::test::TempDbFile file{"yuzu_test_descriptor_hash_"};
+    std::vector<unsigned char> bytes = patterned(5000);
+    yuzu::agent::ScopedFd fd;
+    HeldFile() {
+        {
+            std::ofstream out(file.path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        fd.reset(::open(file.path.c_str(), O_RDONLY | O_CLOEXEC));
+        REQUIRE(fd.valid());
+    }
+    [[nodiscard]] std::string digest() const {
+        sh::Sha256 h;
+        h.update(bytes.data(), bytes.size());
+        return h.hex_digest();
+    }
+    [[nodiscard]] std::uint64_t number() const { return static_cast<std::uint64_t>(fd.get()); }
+};
+
+} // namespace
+
+TEST_CASE("a file this process holds is hashed through a new open and its position is untouched",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held;
+    REQUIRE(::lseek(held.fd.get(), 1234, SEEK_SET) == 1234);
+    const Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    const auto token = fresh_token();
+
+    const auto hashed = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed, token), 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    const bool trusted = sh::posix_fs_trusted(held.fd.get());
+    INFO("the file's filesystem is " << (trusted ? "trusted: the digest is asserted" : "not trusted: the refusal is asserted"));
+    if (!trusted) {
+        CHECK(hashed.outcome == DescriptorHashOutcome::unverifiable_filesystem);
+        CHECK(hashed.hex.empty());
+    } else if (hashed.outcome != DescriptorHashOutcome::changed) { // a whole-second filesystem reads a fresh file as changed
+        CHECK(hashed.outcome == DescriptorHashOutcome::ok);
+        CHECK(hashed.hex == held.digest());
+        CHECK(hashed.bytes == held.bytes.size());
+        CHECK(hashed.identity.size == held.bytes.size());
+        CHECK(hashed.identity.id == listed.object_id);
+        const auto again = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed, token), 20s);
+        CHECK(again.from_cache);
+        CHECK(again.hex == hashed.hex);
+    }
+    CHECK(::lseek(held.fd.get(), 0, SEEK_CUR) == 1234); // the holder's file position was not moved
+}
+
+TEST_CASE("a pipe, a directory and a memfd are refused and never read",
+          "[open_descriptors][bounded_os_call][agent]") {
+    int ends[2];
+    REQUIRE(::pipe2(ends, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd read_end{ends[0]};
+    yuzu::agent::ScopedFd write_end{ends[1]};
+    yuzu::agent::ScopedFd directory{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    yuzu::agent::ScopedFd memory{static_cast<int>(::memfd_create("yuzu_test_hash", MFD_CLOEXEC))};
+    REQUIRE(directory.valid());
+    REQUIRE(memory.valid());
+    REQUIRE(::write(memory.get(), "abc", 3) == 3);
+
+    const auto asked = [](int fd) {
+        const Listed listed = list_own_descriptor(static_cast<std::uint64_t>(fd));
+        REQUIRE(listed.found);
+        return yuzu::agent::hash_open_descriptor(request_for(static_cast<std::uint64_t>(fd), listed), 20s);
+    };
+    CHECK(asked(read_end.get()).outcome == DescriptorHashOutcome::not_regular);
+    CHECK(asked(directory.get()).outcome == DescriptorHashOutcome::not_regular);
+    const auto anonymous = asked(memory.get());
+    CHECK(anonymous.outcome == DescriptorHashOutcome::memfd);
+    CHECK(anonymous.hex.empty());
+}
+
+TEST_CASE("a descriptor number that was closed or now names another file is refused",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile first;
+    HeldFile second;
+    const Listed listed = list_own_descriptor(first.number());
+    REQUIRE(listed.found);
+
+    REQUIRE(::dup2(second.fd.get(), first.fd.get()) == first.fd.get()); // the same number, another file
+    const auto reused = yuzu::agent::hash_open_descriptor(request_for(first.number(), listed), 20s);
+    CHECK(reused.outcome == DescriptorHashOutcome::descriptor_reused);
+    CHECK(reused.hex.empty());
+
+    const std::uint64_t number = first.number();
+    first.fd.reset(); // closed
+    const auto closed = yuzu::agent::hash_open_descriptor(request_for(number, listed), 20s);
+    CHECK(closed.outcome == DescriptorHashOutcome::descriptor_closed);
+}
+
+TEST_CASE("a process that is another one now, or gone, answers by its own cause",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held;
+    Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    listed.start_token += 1; // a different process of the same pid
+    CHECK(yuzu::agent::hash_open_descriptor(request_for(held.number(), listed), 20s).outcome ==
+          DescriptorHashOutcome::pid_reused);
+
+    DescriptorHashRequest gone = request_for(held.number(), listed);
+    gone.pid = 0x3FFFFFFF; // above any pid_max
+    const auto missing = yuzu::agent::hash_open_descriptor(gone, 20s);
+    CHECK((missing.outcome == DescriptorHashOutcome::exited || missing.outcome == DescriptorHashOutcome::exited_or_hidden));
+}
+
+TEST_CASE("another account's process is permission_denied, never a digest",
+          "[open_descriptors][bounded_os_call][agent]") {
+    if (::geteuid() == 0)
+        SKIP("run as root: no process of another account is refused");
+    struct stat init{};
+    if (::stat("/proc/1", &init) != 0 || init.st_uid == ::geteuid())
+        SKIP("pid 1 belongs to this account: nothing of it is refused");
+    const auto read = yuzu::agent::read_open_descriptors(1u, 20s);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    DescriptorHashRequest request;
+    request.pid = 1;
+    request.start_token = read.list.processes[0].start_token;
+    request.descriptor = 0;
+    if (request.start_token == 0)
+        SKIP("the start stamp of pid 1 is not readable here");
+    const auto hashed = yuzu::agent::hash_open_descriptor(request, 20s);
+    CHECK(hashed.outcome == DescriptorHashOutcome::permission_denied);
+    CHECK(hashed.hex.empty());
+}
+
+#endif // __linux__

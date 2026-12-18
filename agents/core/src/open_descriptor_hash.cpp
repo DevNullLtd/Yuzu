@@ -17,8 +17,25 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+
+#if defined(__linux__)
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <open_descriptors_model.hpp>
+#include <posix_secure_read.hpp>
+#include <proc_stat.hpp>
+#include <proc_visibility.hpp>
+#include <process_detail.hpp>
+
+#include <cerrno>
+#include <cstdio>
+
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace yuzu::agent {
 
@@ -86,14 +103,156 @@ ActionCache& g_action_cache = *new ActionCache;
     return out;
 }
 
-/// The worker's body on this OS, until `stop_at`: the one place an OS leg binds. A platform with no leg answers
-/// `unsupported`, a refusal with its own cause, never an empty success.
-[[nodiscard]] DescriptorHashRead hash_descriptor_os([[maybe_unused]] const DescriptorHashRequest& request,
-                                                    [[maybe_unused]] std::chrono::steady_clock::time_point stop_at) {
+[[nodiscard]] DescriptorHashRead refusal(sh::DescriptorHashOutcome outcome, int error = 0) {
     DescriptorHashRead out;
-    out.outcome = sh::DescriptorHashOutcome::unsupported;
+    out.outcome = outcome;
+    out.error = error;
     return out;
 }
+
+#if defined(__linux__)
+
+/// What /proc's own mount options say about other accounts' processes (hidepid): this process's mount table, read
+/// once through held descriptors from the open /proc directory. `unknown` when it cannot be read. The reader of
+/// open descriptors judges a vanished pid by the same text.
+sh::ProcVisibility own_proc_visibility(int proc_fd) {
+    const sh::DirOpen self = sh::open_dir_no_follow_at(proc_fd, std::to_string(::getpid()).c_str());
+    if (!self.opened())
+        return sh::ProcVisibility::unknown;
+    const sh::RawRead mounts = sh::bind_proc_dir(self.dir.fd()).read("mountinfo", sh::kMountInfoCap);
+    return mounts.error == sh::RawRead::Err::none ? sh::proc_visibility(mounts.data) : sh::ProcVisibility::unknown;
+}
+
+/// The calls of one request on Linux, over one /proc/<pid> held open. The descriptor is first PINNED: an `O_PATH`
+/// descriptor on the object, which grants no right to read it, so every judgement is made on the object itself and
+/// a device or FIFO is never opened. The one data open is then made through the pin, as a new open file
+/// description with a position of its own, so the target's file position is never touched. Every descriptor is a
+/// guard built straight after the call that returned it.
+class LinuxHashBinding {
+public:
+    explicit LinuxHashBinding(sh::DirOpen pid_dir) : pid_dir_(std::move(pid_dir)) {}
+    LinuxHashBinding(const LinuxHashBinding&) = delete;
+    LinuxHashBinding& operator=(const LinuxHashBinding&) = delete;
+
+    /// The source of the flow over this binding. It borrows the binding, which outlives the flow.
+    sh::DescriptorHashSource source() {
+        return {.start_token = [this] { return start_token(); },
+                .pin = [this](std::uint64_t number) { return pin(number); },
+                .wall_seconds = [] { return sh::wall_clock_seconds(); },
+                .open_data = [this] { return open_data(); },
+                .read = [this](std::span<unsigned char> buf) -> std::ptrdiff_t {
+                    return static_cast<std::ptrdiff_t>(sh::posix_read_retrying(data_.get(), buf.data(), buf.size()));
+                },
+                .restat = [this] { return sh::posix_file_facts(data_.get()); }};
+    }
+
+private:
+    /// The start ticks of the process, read through the held directory.
+    sh::DescriptorHashSource::Token start_token() {
+        sh::DescriptorHashSource::Token out;
+        const sh::FileRead file = sh::read_file_no_follow_at(pid_dir_.dir.fd(), "stat", sh::kStatCap);
+        if (!file.ok()) {
+            out.err = file.error == sh::ReadError::io && file.err != 0 ? file.err : EIO;
+            return out;
+        }
+        const auto started = sh::parse_stat_start_ticks(file.data);
+        if (!started)
+            out.err = EIO;
+        else
+            out.token = *started;
+        return out;
+    }
+
+    sh::DescriptorHashSource::Pin pin(std::uint64_t number) {
+        sh::DescriptorHashSource::Pin out;
+        if (!fd_dir_.opened()) {
+            fd_dir_ = sh::open_dir_no_follow_at(pid_dir_.dir.fd(), "fd");
+            if (!fd_dir_.opened()) {
+                // A process that is gone has no fd directory: that is not a closed descriptor.
+                out.err = fd_dir_.err == ENOENT ? ESRCH : fd_dir_.err != 0 ? fd_dir_.err : EIO;
+                return out;
+            }
+        }
+        const std::string name = std::to_string(number);
+        const int opened = sh::detail::openat_retry(fd_dir_.dir.fd(), name.c_str(), O_PATH | O_CLOEXEC);
+        const int open_err = opened >= 0 ? 0 : errno;
+        pin_.reset(opened);
+        if (open_err != 0) {
+            out.err = open_err;
+            return out;
+        }
+        out.facts = sh::posix_file_facts(pin_.get());
+        if (out.facts.err != 0) {
+            out.err = out.facts.err;
+            return out;
+        }
+        std::string target(4096, '\0');
+        const ssize_t length = ::readlink(own_path().c_str(), target.data(), target.size());
+        if (length < 0) {
+            out.err = errno;
+            return out;
+        }
+        target.resize(static_cast<std::size_t>(length));
+        out.name = std::move(target);
+        out.fs_trusted = sh::posix_fs_trusted(pin_.get());
+        return out;
+    }
+
+    sh::DescriptorHashSource::Data open_data() {
+        sh::DescriptorHashSource::Data out;
+        int opened = -1;
+        do {
+            opened = ::open(own_path().c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        } while (opened < 0 && errno == EINTR);
+        const int open_err = opened >= 0 ? 0 : errno;
+        data_.reset(opened);
+        if (open_err != 0) {
+            out.err = open_err;
+            return out;
+        }
+        out.facts = sh::posix_file_facts(data_.get());
+        out.err = out.facts.err;
+        return out;
+    }
+
+    /// The agent's own name for the pin: /proc/self/fd/<pin> reaches the object the pin holds.
+    [[nodiscard]] std::string own_path() const { return "/proc/self/fd/" + std::to_string(pin_.get()); }
+
+    sh::DirOpen pid_dir_;
+    sh::DirOpen fd_dir_;
+    ScopedFd pin_;
+    ScopedFd data_;
+};
+
+/// The hash on Linux, until `stop_at`: /proc/<pid> held open (never followed through a link), then the flow.
+[[nodiscard]] DescriptorHashRead hash_descriptor_os(const DescriptorHashRequest& request,
+                                                    std::chrono::steady_clock::time_point stop_at) {
+    const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
+    if (!proc.opened())
+        return refusal(sh::DescriptorHashOutcome::failed, proc.err != 0 ? proc.err : EIO);
+    sh::DirOpen pid_dir = sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(request.pid).c_str());
+    if (!pid_dir.opened()) {
+        // "No such file" is a process that is gone and one that /proc hides from this account: it is `exited`
+        // only where /proc shows every account's processes.
+        const int err = pid_dir.err != 0 ? pid_dir.err : EIO;
+        return refusal(err == ENOENT && own_proc_visibility(proc.dir.fd()) != sh::ProcVisibility::visible
+                           ? sh::DescriptorHashOutcome::exited_or_hidden
+                           : sh::posix_hash_outcome(sh::HashStage::process, err),
+                       err);
+    }
+    LinuxHashBinding binding(std::move(pid_dir));
+    return run_pinned(binding.source(), request, stop_at);
+}
+
+#else
+
+/// The worker's body on a platform with no leg: a refusal with its own cause, never an empty success.
+[[nodiscard]] DescriptorHashRead hash_descriptor_os([[maybe_unused]] const DescriptorHashRequest& request,
+                                                    [[maybe_unused]] std::chrono::steady_clock::time_point stop_at) {
+    return refusal(sh::DescriptorHashOutcome::unsupported);
+}
+
+#endif
 
 // The driver is instantiated here so every byte the detached thread runs is agent-core text. The worker owns the
 // request and the body; nothing of the caller's frame is touched after the call returns.
