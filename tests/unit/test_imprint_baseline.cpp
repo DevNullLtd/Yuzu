@@ -1487,7 +1487,7 @@ TEST_CASE("imprint baseline: a file read from another device than the volume's r
     CHECK(r.hashed_paths.size() == 1);
 }
 
-TEST_CASE("imprint baseline: a path that now names another file is told by its stamp and never read",
+TEST_CASE("imprint baseline: a path that names another file at hash time is told by its stamp and never read",
           "[imprint][baseline][digest]") {
     Rig r;
     r.add_file("/r/a", 1);

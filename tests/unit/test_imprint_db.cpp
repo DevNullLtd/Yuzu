@@ -435,7 +435,7 @@ TEST_CASE("imprint db: the log and the store are measured through the path SQLit
     auto opened = ImprintDb::open(link / "imprint.db", seams);
     REQUIRE(opened.has_value());
     fs::remove(link);
-    fs::create_directory_symlink(second, link, ec); // the link now names another directory
+    fs::create_directory_symlink(second, link, ec); // the link is repointed at another directory
     REQUIRE_FALSE(ec);
     CHECK((*opened)->storage_bytes().ok);
     REQUIRE_FALSE(measured.empty());
@@ -3364,7 +3364,7 @@ TEST_CASE("imprint db: a log that outgrew the budget while the pages fit is chec
     CHECK(count_of(s, "SELECT count(*) FROM paths") == names);
     CHECK(count_of(s, "SELECT count(*) FROM coverage WHERE kind = 'evicted'") == "0");
     CHECK(fs::file_size(log_file) == 0); // the log was checkpointed and truncated
-    // the log is back inside its allowance: the store is no longer capped
+    // the log is inside its allowance: the store reads not capped
     extra_log_bytes = 0;
     CHECK(*s.db->make_room(fence, plenty, 200, 6) == MakeRoom::not_capped);
 }
