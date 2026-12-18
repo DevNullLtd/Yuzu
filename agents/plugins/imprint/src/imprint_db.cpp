@@ -2455,7 +2455,7 @@ ImprintDb::admit(const WriteFence& fence, int64_t volume_id, std::optional<int64
             if (auto r = set_volume_state_locked(volume_id, VolumeState::capped, now); !r)
                 return std::unexpected(std::move(r.error()));
         } else if (decision == IndexingState::active) {
-            // The cap no longer holds any volume: each volume it held reads what its own facts say.
+            // Admission is open: each volume the cap held reads what its own facts say.
             const auto held = select_pairs(db_.get(), "SELECT volume_id, 0 FROM volumes WHERE state = 'capped'");
             if (!held)
                 return std::unexpected(std::move(held.error()));
