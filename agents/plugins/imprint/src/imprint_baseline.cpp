@@ -441,25 +441,14 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
 
         bool restart = !held;
         if (continuity == Continuity::replaced) {
-            // Another volume answers to this key: what the store holds of the old one is emptied by row.
+            // Another volume answers to this key: the new identity, the gap row and a mark on the old one's tree
+            // are one write, and the removal runs from the step in bounded batches.
             if (known != stored->end()) {
                 const auto root_row = ctx.db.root_dir(known->volume_id);
                 if (!root_row)
                     return failed(root_row.error());
-                for (bool done = !root_row->has_value(); !done;) {
-                    if (ctx.stop()) {
-                        out.outcome = SyncOutcome::more;
-                        return out;
-                    }
-                    const auto step = ctx.db.purge_dir(ctx.fence, known->volume_id, **root_row, true, kPurgeBatchRows);
-                    if (!step)
-                        return failed(step.error());
-                    if (step->stale) {
-                        out.outcome = SyncOutcome::stale;
-                        return out;
-                    }
-                    done = step->done;
-                }
+                if (*root_row)
+                    sync.doomed.push_back(**root_row);
             }
             sync.notes.push_back({unit.mount_path, CoverageKind::gap, "volume_replaced", 0});
             restart = true;

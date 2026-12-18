@@ -1513,7 +1513,7 @@ TEST_CASE("imprint baseline: a unit the operator's list covers whole reads enume
     CHECK(walking.progress().walk_cursor.empty());
 }
 
-TEST_CASE("imprint baseline: a root that is another volume is emptied by row, restarted and recorded as replaced",
+TEST_CASE("imprint baseline: a root that is another volume is recorded as replaced in one write and emptied by row across steps",
           "[imprint][baseline][volumes]") {
     Rig r;
     for (int i = 0; i < 1100; ++i)
@@ -1523,24 +1523,30 @@ TEST_CASE("imprint baseline: a root that is another volume is emptied by row, re
     REQUIRE(r.db->reset_progress(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
     r.listing_ids["/r"] = 77; // the volume the device shows now
 
-    // a stop between purge batches leaves the old identity, so the next sync empties the rest
-    r.stop = [&r] {
-        const auto left = *r.db->entry_count();
-        return left > 0 && left < 1100;
-    };
-    CHECK(r.sync().outcome == SyncOutcome::more);
-    CHECK(*r.db->entry_count() > 0);
-    CHECK(*r.db->entry_count() < 1100);
-    CHECK(r.progress().volume_identity == "99:0");
-
-    r.stop = [] { return false; };
-    const auto result = r.sync();
-    CHECK(result.outcome == SyncOutcome::synced);
-    CHECK(*r.db->entry_count() == 0);
+    // One write: the new identity, the gap row and the mark on the old tree. Nothing is removed by the sync.
+    CHECK(r.sync().outcome == SyncOutcome::synced);
     CHECK(r.progress().volume_identity == "77:0");
     CHECK(r.progress().phase == BaselinePhase::enumerating);
     CHECK(r.progress().walk_cursor.empty());
     CHECK(has(r.coverage_of_volume(), "gap volume_replaced /r"));
+    CHECK(r.removal_marked());
+    CHECK(*r.db->entry_count() == 1100);
+
+    // A stop between batches, and a restart: the mark is durable, so the removal resumes before the walk.
+    r.stop = [&r] {
+        const auto left = *r.db->entry_count();
+        return left > 0 && left < 1100;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(*r.db->entry_count() > 0);
+    CHECK(*r.db->entry_count() < 1100);
+    r.reopen();
+    r.stop = [] { return false; };
+    r.finish_removal();
+    CHECK_FALSE(r.removal_marked());
+    for (int i = 0; i < 200 && r.progress().phase != BaselinePhase::enumerated; ++i)
+        (void)r.step();
+    CHECK(*r.db->entry_count() == 1100); // the volume now answering is walked from its root
 }
 
 TEST_CASE("imprint baseline: a root with no creation time on either side is the same volume",

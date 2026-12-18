@@ -1531,6 +1531,8 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
             if (auto r = write_progress_locked(id, *sync.progress, now); !r)
                 return std::unexpected(std::move(r.error()));
         }
+        if (auto r = doom_dirs_locked(id, sync.doomed); !r)
+            return std::unexpected(std::move(r.error()));
         for (const auto& note : sync.notes) {
             if (auto r = record_coverage_locked(id, note.scope_path, note.kind, note.reason, note.entries, now); !r)
                 return std::unexpected(std::move(r.error()));
