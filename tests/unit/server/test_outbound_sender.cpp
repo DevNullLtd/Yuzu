@@ -335,41 +335,41 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         std::function<void(Rig&)> arrange;
         bool hold; ///< hold (retry_wait) or denial (dead)
         const char* reason;
-        Refusal refusal;
+        SendRefusal refusal;
     };
     const std::vector<Row> rows{
         {"submitter denied",
          [](Rig& r) { r.authority.verdict = AuthorityVerdict::Denied; }, false,
-         "submitter_not_permitted", Refusal::SubmitterNotPermitted},
+         "submitter_not_permitted", SendRefusal::SubmitterNotPermitted},
         {"authority cannot tell",
          [](Rig& r) { r.authority.verdict = AuthorityVerdict::Unknown; }, true,
-         "authority_unavailable", Refusal::AuthorityUnavailable},
+         "authority_unavailable", SendRefusal::AuthorityUnavailable},
         {"connection removed",
          [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::NotFound); }, false,
-         "connection_removed", Refusal::ConnectionRemoved},
+         "connection_removed", SendRefusal::ConnectionRemoved},
         {"connection store error is a hold, never a refusal",
          [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::DbError); }, true,
-         "store_unavailable", Refusal::StoreUnavailable},
+         "store_unavailable", SendRefusal::StoreUnavailable},
         {"connection store unavailable",
          [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::StoreUnavailable); },
-         true, "store_unavailable", Refusal::StoreUnavailable},
+         true, "store_unavailable", SendRefusal::StoreUnavailable},
         {"paused", [](Rig& r) { r.backend.conn->paused = true; }, true, "connection_paused",
-         Refusal::ConnectionPaused},
+         SendRefusal::ConnectionPaused},
         {"definition not allowed",
          [](Rig& r) { r.backend.conn->spec.allowed = {{"example_api", "ping"}}; }, false,
-         "definition_not_allowed", Refusal::DefinitionNotAllowed},
+         "definition_not_allowed", SendRefusal::DefinitionNotAllowed},
         {"definition no longer shipped",
          [](Rig& r) {
              r.backend.queue[0].definition_id = "gone";
              r.backend.conn->spec.allowed.push_back({"example_api", "gone"});
          },
-         false, "definition_not_shipped", Refusal::DefinitionNotShipped},
+         false, "definition_not_shipped", SendRefusal::DefinitionNotShipped},
         {"pack digest changed",
          [](Rig& r) { r.backend.queue[0].pack_digest_hex = std::string(64, '0'); }, false,
-         "pack_changed", Refusal::PackChanged},
+         "pack_changed", SendRefusal::PackChanged},
         {"row fails the write-time rules",
          [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, false, "connection_invalid",
-         Refusal::ConnectionInvalid},
+         SendRefusal::ConnectionInvalid},
     };
     for (const auto& row : rows) {
         INFO(row.name);
@@ -386,7 +386,7 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         CHECK(release.audit_owed == !row.hold);
         if (row.hold)
             CHECK(release.delay == kHeldCheckDelay);
-        CHECK(rig.counter(kRefused, "reason", std::string{refusal_name(row.refusal)}.c_str()) ==
+        CHECK(rig.counter(kRefused, "reason", std::string{send_refusal_name(row.refusal)}.c_str()) ==
               1.0);
         // a denial is audited as denied and then cleared; a hold writes a (throttled) held row and
         // clears nothing
@@ -416,15 +416,15 @@ TEST_CASE("sender: the credential's own failures: tamper and missing end dead, t
     struct Row {
         ConnectionError error;
         bool hold;
-        Refusal refusal;
+        SendRefusal refusal;
     };
     for (const auto& row : std::vector<Row>{
-             {ConnectionError::CredentialMismatch, false, Refusal::CredentialMismatch},
-             {ConnectionError::CredentialMissing, false, Refusal::CredentialMissing},
-             {ConnectionError::CredentialUnavailable, true, Refusal::CredentialUnavailable},
-             {ConnectionError::Changed, true, Refusal::ConnectionChanged},
-             {ConnectionError::NotFound, false, Refusal::ConnectionRemoved},
-             {ConnectionError::DbError, true, Refusal::StoreUnavailable}}) {
+             {ConnectionError::CredentialMismatch, false, SendRefusal::CredentialMismatch},
+             {ConnectionError::CredentialMissing, false, SendRefusal::CredentialMissing},
+             {ConnectionError::CredentialUnavailable, true, SendRefusal::CredentialUnavailable},
+             {ConnectionError::Changed, true, SendRefusal::ConnectionChanged},
+             {ConnectionError::NotFound, false, SendRefusal::ConnectionRemoved},
+             {ConnectionError::DbError, true, SendRefusal::StoreUnavailable}}) {
         INFO(connection_error_name(row.error));
         Rig rig;
         rig.backend.credential = std::unexpected(row.error);
@@ -432,7 +432,7 @@ TEST_CASE("sender: the credential's own failures: tamper and missing end dead, t
         CHECK(rig.transport.sends == 0);
         REQUIRE(rig.backend.releases.size() == 1);
         CHECK(rig.backend.releases[0].to == (row.hold ? S::RetryWait : S::Dead));
-        CHECK(rig.counter(kRefused, "reason", std::string{refusal_name(row.refusal)}.c_str()) ==
+        CHECK(rig.counter(kRefused, "reason", std::string{send_refusal_name(row.refusal)}.c_str()) ==
               1.0);
     }
     // scheme none opens nothing
@@ -720,17 +720,17 @@ TEST_CASE("sender: a non-2xx definite answer counts its status class", "[outboun
 TEST_CASE("sender: refusal names are unique and the hold/denial split is the ruled one",
           "[outbound_sender]") {
     std::vector<std::string_view> names;
-    for (std::size_t i = 0; i < kRefusalCount; ++i)
-        names.push_back(refusal_name(static_cast<Refusal>(i)));
+    for (std::size_t i = 0; i < kSendRefusalCount; ++i)
+        names.push_back(send_refusal_name(static_cast<SendRefusal>(i)));
     std::ranges::sort(names);
     CHECK(std::ranges::adjacent_find(names) == names.end());
-    CHECK(refusal_name(Refusal::kCount) == "unknown");
-    CHECK(refusal_is_hold(Refusal::ConnectionPaused));
-    CHECK(refusal_is_hold(Refusal::CredentialUnavailable));
-    CHECK_FALSE(refusal_is_hold(Refusal::CredentialMismatch));
-    CHECK_FALSE(refusal_is_hold(Refusal::CredentialMissing));
-    CHECK_FALSE(refusal_is_hold(Refusal::PackChanged));
-    CHECK_FALSE(refusal_is_hold(Refusal::RenderFault));
+    CHECK(send_refusal_name(SendRefusal::kCount) == "unknown");
+    CHECK(send_refusal_is_hold(SendRefusal::ConnectionPaused));
+    CHECK(send_refusal_is_hold(SendRefusal::CredentialUnavailable));
+    CHECK_FALSE(send_refusal_is_hold(SendRefusal::CredentialMismatch));
+    CHECK_FALSE(send_refusal_is_hold(SendRefusal::CredentialMissing));
+    CHECK_FALSE(send_refusal_is_hold(SendRefusal::PackChanged));
+    CHECK_FALSE(send_refusal_is_hold(SendRefusal::RenderFault));
 }
 
 TEST_CASE("audit throttle: one row per key per window, a bounded key set", "[outbound_sender]") {

@@ -97,11 +97,11 @@ public:
             spdlog::error("outbound_sender: request {}: exception before the send: {}", rec_.id,
                           e.what());
             if (!intent_written)
-                finish_unsent_quietly(Refusal::InternalError);
+                finish_unsent_quietly(SendRefusal::InternalError);
             return;
         } catch (...) {
             if (!intent_written)
-                finish_unsent_quietly(Refusal::InternalError);
+                finish_unsent_quietly(SendRefusal::InternalError);
             return;
         }
         try {
@@ -154,17 +154,17 @@ private:
         return deps_.fence ? deps_.fence() : std::nullopt;
     }
 
-    void count_refusal(Refusal r) const {
+    void count_refusal(SendRefusal r) const {
         if (deps_.metrics)
-            deps_.metrics->counter(kRefusedMetric, {{"reason", std::string{refusal_name(r)}}})
+            deps_.metrics->counter(kRefusedMetric, {{"reason", std::string{send_refusal_name(r)}}})
                 .increment();
     }
 
     /// End the claim before any send: a hold back to retry_wait, or a denial to dead with an audit
     /// row. `reason_text` is a fixed name.
-    void finish_unsent(Refusal r, const std::string& reason_text) {
+    void finish_unsent(SendRefusal r, const std::string& reason_text) {
         count_refusal(r);
-        const bool hold = refusal_is_hold(r);
+        const bool hold = send_refusal_is_hold(r);
         const auto f = fence();
         if (!f) {
             spdlog::warn("outbound_sender: request {}: no leadership to release the claim", rec_.id);
@@ -200,9 +200,9 @@ private:
                          rec_.id);
     }
 
-    void finish_unsent_quietly(Refusal r) noexcept {
+    void finish_unsent_quietly(SendRefusal r) noexcept {
         try {
-            finish_unsent(r, std::string{refusal_name(r)});
+            finish_unsent(r, std::string{send_refusal_name(r)});
         } catch (...) {
         }
     }
@@ -215,36 +215,36 @@ private:
         case AuthorityVerdict::Permitted:
             break;
         case AuthorityVerdict::Denied:
-            finish_unsent(Refusal::SubmitterNotPermitted, std::string{refusal_name(Refusal::SubmitterNotPermitted)});
+            finish_unsent(SendRefusal::SubmitterNotPermitted, std::string{send_refusal_name(SendRefusal::SubmitterNotPermitted)});
             return false;
         case AuthorityVerdict::Unknown:
-            finish_unsent(Refusal::AuthorityUnavailable, std::string{refusal_name(Refusal::AuthorityUnavailable)});
+            finish_unsent(SendRefusal::AuthorityUnavailable, std::string{send_refusal_name(SendRefusal::AuthorityUnavailable)});
             return false;
         }
         const auto connection = deps_.backend.connection(rec_.connection_id);
         if (!connection) {
             // A store error is a hold, never a refusal (ADR-0036): only NotFound is "removed".
-            const Refusal r = connection.error() == ConnectionError::NotFound
-                                  ? Refusal::ConnectionRemoved
-                                  : Refusal::StoreUnavailable;
-            finish_unsent(r, std::string{refusal_name(r)});
+            const SendRefusal r = connection.error() == ConnectionError::NotFound
+                                  ? SendRefusal::ConnectionRemoved
+                                  : SendRefusal::StoreUnavailable;
+            finish_unsent(r, std::string{send_refusal_name(r)});
             return false;
         }
         const Connection& snapshot = *connection;
-        const auto refuse = [&](Refusal r) {
-            finish_unsent(r, std::string{refusal_name(r)});
+        const auto refuse = [&](SendRefusal r) {
+            finish_unsent(r, std::string{send_refusal_name(r)});
             return false;
         };
         if (snapshot.paused)
-            return refuse(Refusal::ConnectionPaused);
+            return refuse(SendRefusal::ConnectionPaused);
         if (!snapshot.allows(rec_.pack, rec_.definition_id))
-            return refuse(Refusal::DefinitionNotAllowed);
+            return refuse(SendRefusal::DefinitionNotAllowed);
         const RequestDefinition* definition = deps_.catalogue.find(rec_.pack, rec_.definition_id);
         const Pack* pack = deps_.catalogue.find_pack(rec_.pack);
         if (definition == nullptr || pack == nullptr)
-            return refuse(Refusal::DefinitionNotShipped);
+            return refuse(SendRefusal::DefinitionNotShipped);
         if (to_hex(pack->digest()) != rec_.pack_digest_hex)
-            return refuse(Refusal::PackChanged);
+            return refuse(SendRefusal::PackChanged);
         definition_ = definition;
 
         // 4. Row re-validation: rows are not re-validated on read. Only this request's definition
@@ -253,7 +253,7 @@ private:
         ConnectionSpec checked = snapshot.spec;
         checked.allowed = {DefinitionRef{rec_.pack, rec_.definition_id}};
         if (validate_connection(checked, deps_.catalogue))
-            return refuse(Refusal::ConnectionInvalid);
+            return refuse(SendRefusal::ConnectionInvalid);
 
         // 5. Open the credential on that snapshot. Scheme none has no credential.
         std::optional<OpenedCredential> opened;
@@ -262,17 +262,17 @@ private:
             if (!got) {
                 switch (got.error()) {
                 case ConnectionError::CredentialMismatch:
-                    return refuse(Refusal::CredentialMismatch);
+                    return refuse(SendRefusal::CredentialMismatch);
                 case ConnectionError::CredentialMissing:
-                    return refuse(Refusal::CredentialMissing);
+                    return refuse(SendRefusal::CredentialMissing);
                 case ConnectionError::CredentialUnavailable:
-                    return refuse(Refusal::CredentialUnavailable);
+                    return refuse(SendRefusal::CredentialUnavailable);
                 case ConnectionError::Changed:
-                    return refuse(Refusal::ConnectionChanged);
+                    return refuse(SendRefusal::ConnectionChanged);
                 case ConnectionError::NotFound:
-                    return refuse(Refusal::ConnectionRemoved);
+                    return refuse(SendRefusal::ConnectionRemoved);
                 default:
-                    return refuse(Refusal::StoreUnavailable);
+                    return refuse(SendRefusal::StoreUnavailable);
                 }
             }
             opened.emplace(std::move(*got));
@@ -282,9 +282,9 @@ private:
         const auto values = decode_canonical_variables(rec_.variables.value_or(std::string{}));
         const auto wire_key = derive_wire_key(rec_.id, rec_.generation);
         if (!wire_key)
-            return refuse(Refusal::InternalError);
+            return refuse(SendRefusal::InternalError);
         if (!values) {
-            finish_unsent(Refusal::RenderFault, "render_bad_variables");
+            finish_unsent(SendRefusal::RenderFault, "render_bad_variables");
             return false;
         }
         std::optional<PreparedSend> prepared;
@@ -296,7 +296,7 @@ private:
             auto rendered = render(*definition, input);
             if (!rendered) {
                 // A deterministic fault: retrying would loop (#10490).
-                finish_unsent(Refusal::RenderFault,
+                finish_unsent(SendRefusal::RenderFault,
                               "render_" + std::string{render_fault_name(rendered.error())});
                 return false;
             }
@@ -304,7 +304,7 @@ private:
             auto made = to_prepared_request(std::move(*rendered), "https", snapshot.host_port(),
                                             snapshot.destination_policy());
             if (!made)
-                return refuse(Refusal::PrepareFailed);
+                return refuse(SendRefusal::PrepareFailed);
             prepared.emplace(std::move(*made));
         }
         prepared_ = std::move(prepared);
@@ -312,7 +312,7 @@ private:
         if (opened) {
             const CredentialView view{opened->user(), opened->secret()};
             if (!inject_credential(prepared_->request, prepared_->auth, view).has_value())
-                return refuse(Refusal::InjectFailed);
+                return refuse(SendRefusal::InjectFailed);
             wipe_.injected_at(prepared_->request.headers.size() - 1);
         }
         opened.reset(); // the credential bytes are wiped here; only the header value remains
@@ -323,7 +323,7 @@ private:
             return false;
         }
         if (!audit(kIntentAction, "attempted", base_detail()))
-            return refuse(Refusal::AuditUnavailable);
+            return refuse(SendRefusal::AuditUnavailable);
         const auto f = fence();
         if (!f)
             return false;
@@ -585,8 +585,8 @@ void OutboundSender::seed_metrics() {
                 "counter");
     m->describe(kAuditOwedMetric, "Outbound requests whose outcome audit row is still owed",
                 "gauge");
-    for (std::size_t i = 0; i < kRefusalCount; ++i)
-        m->counter(kRefusedMetric, {{"reason", std::string{refusal_name(static_cast<Refusal>(i))}}});
+    for (std::size_t i = 0; i < kSendRefusalCount; ++i)
+        m->counter(kRefusedMetric, {{"reason", std::string{send_refusal_name(static_cast<SendRefusal>(i))}}});
     m->counter(kStaleMetric);
     for (const char* kind : {"unsent", "ambiguous"})
         m->counter(kReclaimedMetric, {{"kind", kind}});

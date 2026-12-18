@@ -53,7 +53,7 @@ class OutboundRequestStore;
 /// Why an attempt ended before a send. Each has a fixed name (the `reason` label of
 /// `yuzu_server_outbound_authorization_refused_total`) and is either a hold (the request goes back
 /// to retry_wait and is tried again) or a denial (the request ends `dead`).
-enum class Refusal : std::uint8_t {
+enum class SendRefusal : std::uint8_t {
     SubmitterNotPermitted, ///< denial: the submitter is gone or no longer permitted
     AuthorityUnavailable,  ///< hold: the authority could not say
     ConnectionRemoved,     ///< denial
@@ -75,62 +75,62 @@ enum class Refusal : std::uint8_t {
     kCount,
 };
 
-inline constexpr std::size_t kRefusalCount = static_cast<std::size_t>(Refusal::kCount);
+inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRefusal::kCount);
 
-[[nodiscard]] constexpr std::string_view refusal_name(Refusal r) noexcept {
+[[nodiscard]] constexpr std::string_view send_refusal_name(SendRefusal r) noexcept {
     switch (r) {
-    case Refusal::SubmitterNotPermitted:
+    case SendRefusal::SubmitterNotPermitted:
         return "submitter_not_permitted";
-    case Refusal::AuthorityUnavailable:
+    case SendRefusal::AuthorityUnavailable:
         return "authority_unavailable";
-    case Refusal::ConnectionRemoved:
+    case SendRefusal::ConnectionRemoved:
         return "connection_removed";
-    case Refusal::ConnectionPaused:
+    case SendRefusal::ConnectionPaused:
         return "connection_paused";
-    case Refusal::StoreUnavailable:
+    case SendRefusal::StoreUnavailable:
         return "store_unavailable";
-    case Refusal::DefinitionNotAllowed:
+    case SendRefusal::DefinitionNotAllowed:
         return "definition_not_allowed";
-    case Refusal::DefinitionNotShipped:
+    case SendRefusal::DefinitionNotShipped:
         return "definition_not_shipped";
-    case Refusal::PackChanged:
+    case SendRefusal::PackChanged:
         return "pack_changed";
-    case Refusal::ConnectionInvalid:
+    case SendRefusal::ConnectionInvalid:
         return "connection_invalid";
-    case Refusal::ConnectionChanged:
+    case SendRefusal::ConnectionChanged:
         return "connection_changed";
-    case Refusal::CredentialMismatch:
+    case SendRefusal::CredentialMismatch:
         return "credential_mismatch";
-    case Refusal::CredentialMissing:
+    case SendRefusal::CredentialMissing:
         return "credential_missing";
-    case Refusal::CredentialUnavailable:
+    case SendRefusal::CredentialUnavailable:
         return "credential_unavailable";
-    case Refusal::RenderFault:
+    case SendRefusal::RenderFault:
         return "render_fault";
-    case Refusal::PrepareFailed:
+    case SendRefusal::PrepareFailed:
         return "prepare_failed";
-    case Refusal::InjectFailed:
+    case SendRefusal::InjectFailed:
         return "inject_failed";
-    case Refusal::AuditUnavailable:
+    case SendRefusal::AuditUnavailable:
         return "audit_unavailable";
-    case Refusal::InternalError:
+    case SendRefusal::InternalError:
         return "internal_error";
-    case Refusal::kCount:
+    case SendRefusal::kCount:
         break;
     }
     return "unknown";
 }
 
 /// true: the request is held and tried again; false: it ends `dead`.
-[[nodiscard]] constexpr bool refusal_is_hold(Refusal r) noexcept {
+[[nodiscard]] constexpr bool send_refusal_is_hold(SendRefusal r) noexcept {
     switch (r) {
-    case Refusal::AuthorityUnavailable:
-    case Refusal::ConnectionPaused:
-    case Refusal::StoreUnavailable:
-    case Refusal::ConnectionChanged:
-    case Refusal::CredentialUnavailable:
-    case Refusal::AuditUnavailable:
-    case Refusal::InternalError:
+    case SendRefusal::AuthorityUnavailable:
+    case SendRefusal::ConnectionPaused:
+    case SendRefusal::StoreUnavailable:
+    case SendRefusal::ConnectionChanged:
+    case SendRefusal::CredentialUnavailable:
+    case SendRefusal::AuditUnavailable:
+    case SendRefusal::InternalError:
         return true;
     default:
         return false;
