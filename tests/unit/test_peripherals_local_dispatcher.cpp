@@ -52,6 +52,7 @@
 
 #include "peripherals_legs.hpp"
 #include "peripherals_parsers.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -108,7 +109,7 @@ std::vector<std::string> captured_rows(const std::string& captured) {
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("peripherals plugin library not found under meson test -- the plugin did not build, "
              "or link_depends is not forcing it to build before this test runs");
     }
@@ -133,7 +134,7 @@ fs::path find_peripherals_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

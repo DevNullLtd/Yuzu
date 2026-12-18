@@ -36,6 +36,7 @@
 
 #include "printing_ipp.hpp"
 #include "printing_parsers.hpp"
+#include "test_getenv.hpp"
 #include <session_bridge_wire.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -60,7 +61,7 @@ std::vector<uint8_t> read_fixture(const std::string& name, const std::string& os
         fs::path{"tests/unit/fixtures/wave9/printing"} / os_dir / name,
         fs::path{".."} / "tests" / "unit" / "fixtures" / "wave9" / "printing" / os_dir / name,
     };
-    if (const char* src_root = std::getenv("MESON_SOURCE_ROOT")) {
+    if (const char* src_root = yuzu::test::get_env("MESON_SOURCE_ROOT")) {
         candidates.emplace_back(fs::path{src_root} / "tests" / "unit" / "fixtures" / "wave9" /
                                 "printing" / os_dir / name);
     }

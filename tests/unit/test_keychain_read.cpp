@@ -29,6 +29,7 @@
 #include <yuzu/agent/keychain_read.hpp>
 
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -40,7 +41,7 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::detail::{g_outstanding_bounded_calls,kMaxOutstandingBoundedCalls,OutstandingCallGuard}
 
-#include <cstdlib> // std::getenv
+#include <cstdlib> // yuzu::test::get_env
 
 using namespace std::chrono_literals;
 using yuzu::agent::classify_empty_query;
@@ -352,7 +353,7 @@ TEST_CASE("the bounded keychain read reports OpenFailed for a non-keychain file"
 // copy at WS-B wave-1 integration to fill in the measured-bits comment in
 // keychain_read.cpp -- see the WS-B integration plan. Asserts nothing.
 TEST_CASE("keychain-probe: manual read of YUZU_KEYCHAIN_PROBE_PATH", "[.][keychain-probe]") {
-    const char* path = std::getenv("YUZU_KEYCHAIN_PROBE_PATH");
+    const char* path = yuzu::test::get_env("YUZU_KEYCHAIN_PROBE_PATH");
     if (!path) {
         WARN("YUZU_KEYCHAIN_PROBE_PATH not set -- nothing to probe");
         return;

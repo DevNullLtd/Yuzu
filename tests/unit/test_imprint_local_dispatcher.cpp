@@ -27,6 +27,7 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 #include "utf8_path.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -80,7 +81,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    const char* build_root = std::getenv("MESON_BUILD_ROOT");
+    const char* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
