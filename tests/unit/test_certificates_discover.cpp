@@ -1860,11 +1860,11 @@ TEST_CASE("discover slices: a deadline ends the slice between two objects with a
 TEST_CASE("discover slices: coverage reasons are the closed table, and a reader that throws ends the slice as an internal error",
           "[certificates_discover]") {
     for (const auto r : {"absent", "permission_denied", "root_is_link", "profile_hive_not_loaded", "hku_list_incomplete", "needs_user_session",
-                         "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "deadline_exceeded",
+                         "user_stores_absent", "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "deadline_exceeded",
                          "resource_exhausted", "abandoned_call_pending", "call_in_progress", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
-    CHECK(cd::kCoverageReasons.size() == 71);
+    CHECK(cd::kCoverageReasons.size() == 72);
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 

@@ -1250,12 +1250,12 @@ TEST_CASE("discover windows profile plan: a loaded profile is skipped only when 
     REQUIRE(steps.size() == 1);
     CHECK(steps[0].id == std::string("win:profile:") + kSid1);
     CHECK(steps[0].status.state == cd::CoverageState::partial);
-    CHECK(steps[0].status.reason.view() == "store_changed_during_read");
+    CHECK(steps[0].status.reason.view() == "user_stores_absent");
     // a hive with only its Classes half loaded is no user hive either
     f.hku_names = {std::string(kSid1) + "_Classes"};
     const auto classes = win::plan_profiles(f);
     REQUIRE(classes.size() == 1);
-    CHECK(classes[0].status.reason.view() == "store_changed_during_read");
+    CHECK(classes[0].status.reason.view() == "user_stores_absent");
 }
 
 TEST_CASE("discover windows profile plan: a cut or failed profile list is a row, a service account is none",

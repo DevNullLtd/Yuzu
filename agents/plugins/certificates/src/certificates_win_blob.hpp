@@ -227,8 +227,8 @@ struct ProfileStep {
 /// whose SID that location's names actually carry is skipped. Every other profile is ONE row, `win:profile:<sid>`,
 /// and nothing is read: a hive that is not loaded is `not_attempted` (no hive is mounted, so none of its stores
 /// is read), and a hive HKEY_USERS calls loaded that the Users listing did not carry (a logon between the two
-/// reads) is `partial`. A list that was cut, ended on a registry error or did not open is a row too: no silent
-/// skip.
+/// reads) is `partial` with `user_stores_absent`. A list that was cut, ended on a registry error or did not open is a
+/// row too: no silent skip.
 [[nodiscard]] inline std::vector<ProfileStep> plan_profiles(const ProfileFacts& f) {
     std::vector<ProfileStep> out;
     if (!f.list_ok) {
@@ -250,7 +250,7 @@ struct ProfileStep {
         out.push_back({"win:profile:" + rec.sid,
                        state == yuzu::profiles::HiveState::not_loaded
                            ? cd::SourceStatus{cd::CoverageState::not_attempted, "profile_hive_not_loaded"}
-                           : cd::SourceStatus{cd::CoverageState::partial, "store_changed_during_read"}});
+                           : cd::SourceStatus{cd::CoverageState::partial, "user_stores_absent"}});
     }
     return out;
 }
