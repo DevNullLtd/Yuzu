@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 
+#include "outbound_connection.hpp"
 #include "outbound_render.hpp"
 #include "outbound_request.hpp"
 
