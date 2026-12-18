@@ -630,6 +630,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             out.outcome = SyncOutcome::stale;
             return out;
         }
+        out.marked = out.marked || !sync.doomed.empty();
         out.units.push_back({&unit, synced->volume_id, dev});
     }
 
@@ -871,6 +872,10 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     case SyncOutcome::synced:
         break;
     }
+    // A volume whose old tree the sync marked is not walked in this step: the next step removes the marked tree in
+    // batches before any walk, so a slice of the new volume is never purged after it was stored.
+    if (synced.marked)
+        return TickOutcome::more;
 
     // The volumes still being walked, the first first; with none, the digest pass.
     // A volume whose last pass ended an interval ago begins the next one.

@@ -492,6 +492,7 @@ struct SyncedUnit {
 struct SyncResult {
     SyncOutcome outcome{SyncOutcome::idle};
     std::vector<SyncedUnit> units;
+    bool marked{false}; ///< a volume's old tree was marked for removal in this sync: the step does not walk
 };
 
 /// Brings the store's volumes to the plan's: each unit is added or refreshed, with the walk position

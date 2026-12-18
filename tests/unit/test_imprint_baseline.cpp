@@ -2090,6 +2090,31 @@ TEST_CASE("imprint baseline: a root that is another volume is recorded as replac
     CHECK(*r.db->entry_count() == 1100); // the volume now answering is walked from its root
 }
 
+TEST_CASE("imprint baseline: the step that marks a replaced volume walks nothing and the next steps empty it first",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    for (int i = 0; i < 5; ++i)
+        r.add_file("/r/d/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+    r.enumerate_all();
+    REQUIRE(*r.db->entry_count() == 5);
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "99:0", r.now).value() == FencedWrite::stored); // the old volume
+    r.listing_ids["/r"] = 77; // the volume the device shows now
+
+    const int stamped = r.stamp_calls;
+    CHECK(r.step() == TickOutcome::more); // through the step, so the order of purge, sync and walk is the production one
+    CHECK(r.removal_marked());
+    CHECK(r.stamp_calls == stamped); // none of the new volume was walked in the step that marked the old tree
+    CHECK(r.progress().walk_cursor.empty());
+    CHECK(*r.db->entry_count() == 5); // the old rows are still there, for the next steps to remove
+
+    r.finish_removal();
+    CHECK_FALSE(r.removal_marked());
+    for (int i = 0; i < 50 && r.progress().phase != BaselinePhase::enumerated; ++i)
+        (void)r.step();
+    CHECK(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(*r.db->entry_count() == 5); // walked from its root after the removal
+}
+
 TEST_CASE("imprint baseline: a root with no creation time on either side is the same volume",
           "[imprint][baseline][volumes]") {
     Rig r;
