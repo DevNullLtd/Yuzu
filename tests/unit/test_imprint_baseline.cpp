@@ -356,7 +356,8 @@ struct Rig {
     int calls_outside_scope{0};
     int releases{0};
     int64_t volume_id{0};
-    ImprintUnit unit{"ext4\x1f/\x1f/r", "/r", "ext4", "/r", {}};
+    std::string root; // the volume's root in the tree's spelling: `/r`, or `C:/r` where a stored list must name it
+    ImprintUnit unit;
     ImprintPlan plan;
     WriteFence fence{canonical_text({})};
     ExclusionPolicy policy{{}, {}, fold_for(Os::linux_os)};
@@ -364,7 +365,11 @@ struct Rig {
     int64_t now{1'000};
     Boundary boundary;
 
-    Rig() {
+    /// The tree's directory `/skip` below the root, and so on: `at("")` is the root.
+    [[nodiscard]] std::string at(std::string_view tail) const { return root + std::string{tail}; }
+
+    explicit Rig(std::string root_dir = "/r")
+        : root{std::move(root_dir)}, unit{"ext4\x1f/\x1f" + root, root, "ext4", root, {}} {
         open();
         SettingsChange on;
         on.enabled = true;
@@ -599,6 +604,10 @@ std::string host_dir(std::string posix) {
     return posix;
 #endif
 }
+
+/// The root of a tree a stored exclusion list names: the host's own spelling, so the list the store keeps and the
+/// directories the walk lists are one spelling on every host.
+std::string rig_root() { return host_dir("/r"); }
 
 } // namespace
 
@@ -2454,14 +2463,9 @@ TEST_CASE("imprint baseline: a list changed mid-hash records no digest and leave
 
 namespace {
 
-/// Sets the stored list. The Rig's tree is spelt in POSIX paths ("/r/..."), and the store keeps only the host's own
-/// spelling of a directory (Windows: X:/dir), so a case that stores a list naming that tree runs where the tree's
-/// spelling is the host's and is a visible skip on Windows. The rules it proves are host-independent; the Windows
-/// spelling is proved by test_imprint_exclusions.cpp and by the shell's own cases.
+/// Sets the stored list. The store keeps only the host's own spelling of a directory (Windows: X:/dir), so a case that
+/// stores a list naming the Rig's tree builds that Rig as `Rig r{rig_root()}` and names the tree through `r.at(...)`.
 void set_excluded(Rig& r, std::vector<std::string> dirs) {
-#ifdef _WIN32
-    SKIP("this case names the Rig's POSIX-spelt tree in the stored list, which Windows refuses");
-#endif
     SettingsChange list;
     list.excluded_dirs = std::move(dirs);
     REQUIRE(r.db->update_settings(list).has_value());
@@ -2473,35 +2477,35 @@ std::string names_in(Rig& r) { return r.text("SELECT group_concat(name, ',') FRO
 
 TEST_CASE("imprint baseline: adding a directory removes its entries when the new list takes effect, and removing it indexes it again",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/keep/a", 1);
-    r.add_file("/r/skip/b", 2);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/keep/a"), 1);
+    r.add_file(r.at("/skip/b"), 2);
     r.enumerate_all();
     REQUIRE(r.batch() == BatchOutcome::pass_done); // both files hashed
     REQUIRE(names_in(r) == "a,b");
 
-    set_excluded(r, {"/r/skip"});
+    set_excluded(r, {r.at("/skip")});
     CHECK(r.step() == TickOutcome::more);
     CHECK(names_in(r) == "a");                                       // the directory's entries are gone
-    CHECK(r.progress().policy == canonical_text({"/r/skip"}));       // and the new list is the position's
-    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")}));       // and the new list is the position's
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.at("/skip")));
     CHECK(file_state(r, "a") == "hashed//0");                         // a file the list does not touch keeps its digest
 
     set_excluded(r, {});
     CHECK(r.step() == TickOutcome::more);
     CHECK(names_in(r) == "a,b");                                     // the next slice indexed it again
-    CHECK_FALSE(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+    CHECK_FALSE(has(r.coverage_of_volume(), "excluded operator_excluded " + r.at("/skip")));
     CHECK(file_state(r, "a") == "hashed//0");
 }
 
 TEST_CASE("imprint baseline: an entry that holds the whole volume empties it when the new list takes effect",
           "[imprint][baseline][policy]") {
-    for (const char* entry : {"/r", "/"}) { // the volume's own root, and an ancestor of it
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/a", 1);
-        r.add_file("/r/d/b", 2);
+    for (const std::string& entry : {rig_root(), host_dir("/")}) { // the volume's own root, and an ancestor of it
+        Rig r{rig_root()};
+        r.listing_ids[r.root] = 77;
+        r.add_file(r.at("/a"), 1);
+        r.add_file(r.at("/d/b"), 2);
         r.enumerate_all();
         REQUIRE(*r.db->entry_count() == 2);
         set_excluded(r, {entry});
@@ -2517,20 +2521,20 @@ TEST_CASE("imprint baseline: an entry that holds the whole volume empties it whe
 
 TEST_CASE("imprint baseline: under a folding rule an entry in another case purges every stored spelling",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/Skip/x", 1);
-    r.add_file("/r/skip/y", 2);
-    r.add_file("/r/keep/z", 3);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/Skip/x"), 1);
+    r.add_file(r.at("/skip/y"), 2);
+    r.add_file(r.at("/keep/z"), 3);
     r.enumerate_all();
     REQUIRE(names_in(r) == "x,y,z");
-    set_excluded(r, {"/r/SKIP"});
-    const WriteFence fence{canonical_text({"/r/SKIP"}), r.db->fenced_settings()->fence.generation};
+    set_excluded(r, {r.at("/SKIP")});
+    const WriteFence fence{canonical_text({r.at("/SKIP")}), r.db->fenced_settings()->fence.generation};
     const SyncedUnit volume{&r.unit, r.volume_id};
     const BaselineProgress held = r.progress();
 
     // a byte-exact rule finds no directory of that spelling
-    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {"/r/SKIP"},
+    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {r.at("/SKIP")},
                              fold_for(Os::linux_os)) ==
           PolicyChange::applied);
     r.drain(fence);
@@ -2538,7 +2542,7 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
 
     // the folding rule finds both
     REQUIRE(r.db->begin_pass(WriteFence{r.fence}, r.volume_id, "", 6).value() == FencedWrite::stale); // old fence is gone
-    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 7, r.stop}, volume, held, {"/r/SKIP"},
+    CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 7, r.stop}, volume, held, {r.at("/SKIP")},
                              fold_for(Os::macos)) ==
           PolicyChange::applied);
     r.drain(fence);
@@ -2548,26 +2552,27 @@ TEST_CASE("imprint baseline: under a folding rule an entry in another case purge
 TEST_CASE("imprint baseline: an entry under a mount nested after its rows were stored purges them and is reported by the nested unit",
           "[imprint][baseline][policy]") {
     // The entry names a directory below the mount (a), or the mount point itself (b).
-    for (const char* entry : {"/r/data/secret", "/r/data"}) {
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/data/secret/x", 1);
-        r.add_file("/r/data/y", 2);
-        r.add_file("/r/keep/z", 3);
+    for (const char* tail : {"/data/secret", "/data"}) {
+        Rig r{rig_root()};
+        const std::string entry = r.at(tail);
+        r.listing_ids[r.root] = 77;
+        r.add_file(r.at("/data/secret/x"), 1);
+        r.add_file(r.at("/data/y"), 2);
+        r.add_file(r.at("/keep/z"), 3);
         r.enumerate_all();
         INFO(entry);
         REQUIRE(names_in(r) == "x,y,z");
         set_excluded(r, {entry});
         const WriteFence fence{canonical_text({entry}), r.db->fenced_settings()->fence.generation};
         ImprintUnit nested = r.unit; // a plan that holds /r/data as a unit of its own
-        nested.prune = {"/r/data"};
+        nested.prune = {r.at("/data")};
         const SyncedUnit volume{&nested, r.volume_id};
         const BaselineProgress held = r.progress();
 
         CHECK(apply_policy_change(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, volume, held, {entry},
                                   fold_for(Os::linux_os)) == PolicyChange::applied);
         r.drain(fence);
-        CHECK(names_in(r) == (std::string{entry} == "/r/data" ? "z" : "y,z")); // the stored rows are gone
+        CHECK(names_in(r) == (entry == r.at("/data") ? "z" : "y,z")); // the stored rows are gone
         CHECK(r.progress().policy == canonical_text({entry}));                  // and the new list is the position's
         const auto rows = r.coverage_of_volume(); // the nested unit reports the entry, not this volume
         CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.starts_with("excluded operator_excluded "); }));
@@ -2579,24 +2584,25 @@ TEST_CASE("imprint baseline: an exclusion change reaches each stored volume thro
     // A parent volume holds /r and a second volume holds the mount nested at /r/data. The entry names a
     // directory of the parent (a), a directory below the nested mount (b), or the mount point itself (c).
     struct Expected {
-        const char* entry;
+        const char* tail;   // the excluded directory, below the tree's root
         const char* parent; // the names the parent volume keeps
         const char* nested; // the names the nested volume keeps
     };
-    for (const Expected& expected : {Expected{"/r/skip", "z", "w,x"}, Expected{"/r/data/secret", "y,z", "w"},
-                                     Expected{"/r/data", "y,z", ""}}) {
-        Rig r;
-        r.plan.units[0].prune = {"/r/data"};
-        const ImprintUnit nested{"ext4\x1f/\x1f/r/data", "/r/data", "ext4", "/r/data", {}};
+    for (const Expected& expected : {Expected{"/skip", "z", "w,x"}, Expected{"/data/secret", "y,z", "w"},
+                                     Expected{"/data", "y,z", ""}}) {
+        Rig r{rig_root()};
+        const std::string entry = r.at(expected.tail);
+        r.plan.units[0].prune = {r.at("/data")};
+        const ImprintUnit nested{"ext4\x1f/\x1f" + r.at("/data"), r.at("/data"), "ext4", r.at("/data"), {}};
         r.plan.units.push_back(nested);
-        r.listing_ids["/r"] = 77;
-        r.listing_ids["/r/data"] = 88;
-        r.listing_devs = {{"/r/data", 2}, {"/r/data/secret", 2}}; // the mount's own device: the parent's walk stops at it
-        r.add_file("/r/keep/z", 1);
-        r.add_file("/r/skip/y", 2);
-        r.add_file("/r/data/w", 3);
-        r.add_file("/r/data/secret/x", 4);
-        r.stamps["/r/data/w"].dev = r.stamps["/r/data/secret/x"].dev = 2;
+        r.listing_ids[r.root] = 77;
+        r.listing_ids[r.at("/data")] = 88;
+        r.listing_devs = {{r.at("/data"), 2}, {r.at("/data/secret"), 2}}; // the mount's own device: the parent's walk stops at it
+        r.add_file(r.at("/keep/z"), 1);
+        r.add_file(r.at("/skip/y"), 2);
+        r.add_file(r.at("/data/w"), 3);
+        r.add_file(r.at("/data/secret/x"), 4);
+        r.stamps[r.at("/data/w")].dev = r.stamps[r.at("/data/secret/x")].dev = 2;
         for (int i = 0; i < 20; ++i)
             (void)r.step();
         const auto nested_id = [&] {
@@ -2611,32 +2617,32 @@ TEST_CASE("imprint baseline: an exclusion change reaches each stored volume thro
                                     std::to_string(volume) + " ORDER BY p.name)";
             return r.text(sql.c_str());
         };
-        INFO(expected.entry);
+        INFO(entry);
         REQUIRE(nested_id != 0);
         REQUIRE(names_of(r.volume_id) == "y,z");
         REQUIRE(names_of(nested_id) == "w,x");
 
-        set_excluded(r, {expected.entry});
-        const WriteFence fence{canonical_text({expected.entry}), r.db->fenced_settings()->fence.generation};
-        CHECK(apply_policy_changes(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, r.plan, {expected.entry},
+        set_excluded(r, {entry});
+        const WriteFence fence{canonical_text({entry}), r.db->fenced_settings()->fence.generation};
+        CHECK(apply_policy_changes(StepCtx{*r.db, r.boundary, fence, 5, r.stop}, r.plan, {entry},
                                    fold_for(Os::linux_os)) == PolicyChange::applied);
         for (int i = 0; i < 200 && r.removal_marked(); ++i)
             for (const auto& v : *r.db->volumes())
                 REQUIRE(r.db->purge_doomed(fence, v.volume_id, kPurgeBatchRows, 6).has_value());
         CHECK(names_of(r.volume_id) == expected.parent);
         CHECK(names_of(nested_id) == expected.nested);
-        CHECK(r.progress().policy == canonical_text({expected.entry}));
-        CHECK((*r.db->progress(nested_id))->policy == canonical_text({expected.entry}));
+        CHECK(r.progress().policy == canonical_text({entry}));
+        CHECK((*r.db->progress(nested_id))->policy == canonical_text({entry}));
     }
 }
 
 TEST_CASE("imprint baseline: the new list is stored before the first purge batch, so a stop and the list put back return the names",
           "[imprint][baseline][policy]") {
     const auto fixture = [](Rig& r) {
-        r.listing_ids["/r"] = 77;
+        r.listing_ids[r.root] = 77;
         for (int i = 0; i < 1100; ++i)
-            r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
-        r.add_file("/r/keep", 1);
+            r.add_file(r.at("/skip/f") + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+        r.add_file(r.at("/keep"), 1);
         r.enumerate_all();
         REQUIRE(*r.db->entry_count() == 1101);
     };
@@ -2648,18 +2654,18 @@ TEST_CASE("imprint baseline: the new list is stored before the first purge batch
     };
     {
         // The fixture reaches enumerated with no stop: the removal runs, the list is lifted, the walk returns the names.
-        Rig clean;
+        Rig clean{rig_root()};
         fixture(clean);
-        set_excluded(clean, {"/r/skip"});
+        set_excluded(clean, {clean.at("/skip")});
         REQUIRE(walked_again(clean));
         REQUIRE(names_in(clean) == "keep");
         set_excluded(clean, {});
         REQUIRE(walked_again(clean));
         REQUIRE(*clean.db->entry_count() == 1101);
     }
-    Rig r;
+    Rig r{rig_root()};
     fixture(r);
-    set_excluded(r, {"/r/skip"});
+    set_excluded(r, {r.at("/skip")});
     r.stop = [&r] {
         const auto left = *r.db->entry_count();
         return left > 1 && left < 1101;
@@ -2667,7 +2673,7 @@ TEST_CASE("imprint baseline: the new list is stored before the first purge batch
     CHECK(r.step() == TickOutcome::more);
     CHECK(*r.db->entry_count() > 1);
     CHECK(*r.db->entry_count() < 1101);
-    CHECK(r.progress().policy == canonical_text({"/r/skip"})); // stored before the first batch
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")})); // stored before the first batch
     CHECK(r.removal_marked());
 
     // The list is put back while the removal is half done: it differs from the stored one, so the volume is walked again.
@@ -2680,12 +2686,12 @@ TEST_CASE("imprint baseline: the new list is stored before the first purge batch
 
 TEST_CASE("imprint baseline: a switch turned off during a purge ends it with nothing more removed",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
     for (int i = 0; i < 1100; ++i)
-        r.add_file("/r/skip/f" + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
+        r.add_file(r.at("/skip/f") + std::to_string(i), 1000 + static_cast<std::uint64_t>(i));
     r.enumerate_all();
-    set_excluded(r, {"/r/skip"});
+    set_excluded(r, {r.at("/skip")});
     bool off_done = false;
     r.stop = [&] {
         if (!off_done && *r.db->entry_count() < 1100) { // after the first purge batch
@@ -2700,16 +2706,16 @@ TEST_CASE("imprint baseline: a switch turned off during a purge ends it with not
     const auto left = *r.db->entry_count();
     CHECK(left > 0);
     CHECK(left < 1100);
-    CHECK(r.progress().policy == canonical_text({"/r/skip"})); // stored before the first batch
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")})); // stored before the first batch
     CHECK(r.step() == TickOutcome::idle);                      // off: nothing at all
     CHECK(*r.db->entry_count() == left);
 }
 
 TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the plan, with nothing opened or listed",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/a", 1);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/a"), 1);
     r.enumerate_all();
     REQUIRE(*r.db->entry_count() == 1);
     r.tree.listed.clear();
@@ -2718,15 +2724,15 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
         FAIL("a unit the operator's list holds whole was opened");
         return {};
     };
-    set_excluded(r, {"/r"});
+    set_excluded(r, {r.root});
     (void)r.step();
     r.finish_removal();
     CHECK(r.tree.listed.empty());
     CHECK(r.opened_units == 0);
     CHECK(*r.db->entry_count() == 0); // what the list covers is still removed, by row
     CHECK(r.progress().phase == BaselinePhase::enumerated);
-    CHECK(r.progress().policy == canonical_text({"/r"}));
-    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r"));
+    CHECK(r.progress().policy == canonical_text({r.root}));
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.root));
     // The list is lifted: the volume's identity, never read while it was covered, is read, and it is walked again.
     r.boundary.open_unit = [&r](const ImprintUnit&) { return r.open_unit(); };
     set_excluded(r, {});
@@ -2738,22 +2744,22 @@ TEST_CASE("imprint baseline: a unit the list holds whole is recorded from the pl
 TEST_CASE("imprint baseline: an exclusion added while a volume is detached removes what it covers by row",
           "[imprint][baseline][policy]") {
     for (const bool plan_ok : {true, false}) { // a plan that does not name the volume, and no plan at all
-        Rig r;
-        r.listing_ids["/r"] = 77;
-        r.add_file("/r/keep/a", 1);
-        r.add_file("/r/skip/b", 2);
+        Rig r{rig_root()};
+        r.listing_ids[r.root] = 77;
+        r.add_file(r.at("/keep/a"), 1);
+        r.add_file(r.at("/skip/b"), 2);
         r.enumerate_all();
         REQUIRE(names_in(r) == "a,b");
         r.plan.units.clear();
         r.plan.ok = plan_ok;
         r.tree.listed.clear();
         r.opened_units = 0;
-        set_excluded(r, {"/r/skip"});
+        set_excluded(r, {r.at("/skip")});
         INFO(plan_ok);
         (void)r.step();
         CHECK(names_in(r) == "a");
-        CHECK(r.progress().policy == canonical_text({"/r/skip"}));
-        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r/skip"));
+        CHECK(r.progress().policy == canonical_text({r.at("/skip")}));
+        CHECK(has(r.coverage_of_volume(), "excluded operator_excluded " + r.at("/skip")));
         CHECK(r.tree.listed.empty()); // by row: nothing of the device was read
         CHECK(r.opened_units == 0);
     }
@@ -2761,17 +2767,17 @@ TEST_CASE("imprint baseline: an exclusion added while a volume is detached remov
 
 TEST_CASE("imprint baseline: an exclusion added while a volume's root cannot be listed removes what it covers",
           "[imprint][baseline][policy]") {
-    Rig r;
-    r.listing_ids["/r"] = 77;
-    r.add_file("/r/keep/a", 1);
-    r.add_file("/r/skip/b", 2);
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/keep/a"), 1);
+    r.add_file(r.at("/skip/b"), 2);
     r.enumerate_all();
     REQUIRE(names_in(r) == "a,b");
-    r.listing_ids.erase("/r"); // from here the root answers with no file id: the volume cannot be told
-    set_excluded(r, {"/r/skip"});
+    r.listing_ids.erase(r.root); // from here the root answers with no file id: the volume cannot be told
+    set_excluded(r, {r.at("/skip")});
     (void)r.step();
     CHECK(names_in(r) == "a");
-    CHECK(r.progress().policy == canonical_text({"/r/skip"}));
+    CHECK(r.progress().policy == canonical_text({r.at("/skip")}));
 }
 
 // ---- yielding to the device ----
@@ -2859,7 +2865,7 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     CHECK(r.hashed_paths.size() == 2);
 
     // a slice that stores entries makes the next pass due at once
-    set_excluded(r, {"/r/none"});
+    set_excluded(r, {host_dir("/r/none")});
     REQUIRE(r.step() == TickOutcome::more); // the walk starts again under the new list
     CHECK(r.step() == TickOutcome::idle);
     CHECK(r.hashed_paths.size() == 3);
