@@ -1326,7 +1326,7 @@ struct Located {
             Found f;
             f.path = path;
             f.stamp = stamp;
-            sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // one for the image's regions together
+            sc::Budget budget = sc::production_budget(leg.stop); // one for the image's regions together
             // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
             if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
                 detail::push_unique(f.parsed.gaps, {CoverageState::partial, "format_unsupported"});
@@ -1483,7 +1483,7 @@ struct Located {
                     return emit_gap(path, {CoverageState::partial, "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({CoverageState::partial, read.stop == rd::ReadStop::budget_bytes ? Reason{"walk_budget"} : Reason{"deadline_exceeded"}});
-                sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // a fresh budget for each file
+                sc::Budget budget = sc::production_budget(leg.stop); // a fresh budget for each file
                 ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
                 // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
                 // any other decoder spending this budget: budget_reason gives that reason to the stop and the deadline and
@@ -2126,7 +2126,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             run.tally.add(CoverageState::partial, "over_object_bound");
         } else {
             // the object's own budget: the action's stop, the production limits, and nothing else
-            sc::Budget decode_budget = sc::production_budget({}, [&env] { return env.stop && env.stop(); });
+            sc::Budget decode_budget = sc::production_budget([&env] { return env.stop && env.stop(); });
             rec = env.decode(item.kind, {item.bytes.data(), item.bytes.size()}, req.as_of, decode_budget);
             if (decode_budget.stopped() == sc::BudgetStop::stop) { // the stop cut the decode: a deadline between two objects
                 end_in_source(s, run, si, item.position_before, at);

@@ -314,7 +314,7 @@ namespace detail {
         if (status != ReadStatus::ok) {
             facts = detail::fixed_facts(map_read_status(status));
         } else {
-            auto budget = yuzu::shared::cert::production_budget({}, bd.out_of_time); // the file's own budget, the slice's clock as its stop
+            auto budget = yuzu::shared::cert::production_budget(bd.out_of_time); // the file's own budget, the slice's clock as its stop
             auto parsed = yuzu::certificates_discover::parse_cert_file(detail::last_component(b.ref), scratch.view(), budget);
             if (budget.stopped() == yuzu::shared::cert::BudgetStop::stop) { // the clock ran out in the framing: as for a read cut by it
                 res.out_of_time = true;

@@ -1016,7 +1016,7 @@ TEST_CASE("p11-kit: the stanzas are bounded by the read budget, and the file is 
     // the action's stop ends the read between two stanzas and is the deadline's reason: each stanza asks it twice, once
     // for the stanza and once for its block
     int asked = 0;
-    auto budget = sc::production_budget({}, [&] { return ++asked > 4; });
+    auto budget = sc::production_budget([&] { return ++asked > 4; });
     const auto stopped = yuzu::certificates_p11kit::parse(text, budget);
     CHECK(stopped.objects.size() == 2);
     CHECK(stopped.cut);

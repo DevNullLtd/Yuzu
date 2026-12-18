@@ -93,7 +93,7 @@ std::vector<Fixture> fixtures() {
 }
 
 sc::ObjectRecord decode(sc::Kind kind, const Bytes& bytes) {
-    auto budget = sc::production_budget({}, {});
+    auto budget = sc::production_budget({});
     return so::decode_object(kind, span_of(bytes), std::nullopt, budget);
 }
 

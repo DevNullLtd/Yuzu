@@ -546,7 +546,7 @@ TEST_CASE("cert_ssh: the budget ends the read: the cap is the budget's, a step l
         CHECK(budget.stopped() == cert::BudgetStop::steps);
     }
     SECTION("an action stop before the first line reads nothing and says so") {
-        auto budget = cert::production_budget({}, [] { return true; });
+        auto budget = cert::production_budget([] { return true; });
         const auto r = cert::parse_ssh_text(text, cert::SshGrammar::bare_keys, budget);
         CHECK(r.objects.empty());
         CHECK(r.capped);

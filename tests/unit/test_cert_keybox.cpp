@@ -384,7 +384,7 @@ TEST_CASE("cert_keybox: the budget: a cut before the secret packet delivers noth
     // CONSTRUCTED: the secret key packet is filler of tag 5, placed last so every cut point is before it
     const Bytes secret_packet = bld::packet(5, Bytes(20, 's'));
     const Bytes file = cat({kbx_header(), kbx_blob(2, 1, 0, kAliceKeyblock), kbx_blob(2, 1, 0, cat({kBobKeyblock, secret_packet}))});
-    auto count = cert::production_budget({}, {});
+    auto count = cert::production_budget({});
     const auto whole = cert::frame_keybox(sp(file), cert::kMaxKeyboxBlobs, count);
     REQUIRE(whole.whole);
     REQUIRE(whole.secret_seen);
@@ -403,7 +403,7 @@ TEST_CASE("cert_keybox: the budget: a cut before the secret packet delivers noth
 TEST_CASE("cert_keybox: the budget: a stop in the split of a whole, secret-free file keeps the certificates split so far",
           "[cert_keybox][budget]") {
     const Bytes file = cat({kbx_header(), kbx_blob(2, 1, 0, kAliceKeyblock), kbx_blob(2, 1, 0, kBobKeyblock)});
-    auto count = cert::production_budget({}, {});
+    auto count = cert::production_budget({});
     const auto both = cert::split_keybox(sp(file), count);
     REQUIRE(both.certs.size() == 2);
     cert::Budget budget(cert::BudgetLimits{.steps = count.steps() - 1}, {}, std::nullopt, {});

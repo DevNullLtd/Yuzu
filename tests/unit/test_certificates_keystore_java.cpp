@@ -77,7 +77,7 @@ cd::ParsedFile read(const std::string& name, std::string bytes) {
 /// read whole and refuses every derivation.
 int stop_asks(const std::string& name, std::string bytes, const char* operator_password) {
     int asks = 0;
-    auto budget = sc::production_budget({}, [&] {
+    auto budget = sc::production_budget([&] {
         ++asks;
         return false;
     });
@@ -219,7 +219,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     bytes[at + 1] = '\x10'; // 0x00100000 = 1,048,576 > 1,000,000
     bytes[at + 2] = '\x00';
     bytes[at + 3] = '\x00';
-    auto budget = sc::production_budget({}, {});
+    auto budget = sc::production_budget({});
     yuzu::shared::SecretBytes scratch;
     std::string copy = bytes;
     const auto got = scan::parse_scan_file("a.bks", copy, budget, scratch, nullptr);
@@ -229,7 +229,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     CHECK(prop(got.objects[0], "ks.opened_with") == "not_verified");
     CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "kdf_over_bound"; }));
     // the control: the real count (1,814) is admitted, derived and verified
-    auto real = sc::production_budget({}, {});
+    auto real = sc::production_budget({});
     std::string again = fx::kBks2Changeit;
     const auto ok = scan::parse_scan_file("a.bks", again, real, scratch, nullptr);
     CHECK(real.derivations() == 2); // the empty password, then the default
@@ -240,7 +240,7 @@ TEST_CASE("bks budget: the stop predicate is asked before the derivation", "[cer
     // the empty password, then the default one: two derivations, each asked first
     const int fires_from = stop_asks("a.bks", fx::kBks2Changeit, nullptr) - 2;
     int asked = 0;
-    auto budget = sc::production_budget({}, [&] { return ++asked > fires_from; });
+    auto budget = sc::production_budget([&] { return ++asked > fires_from; });
     yuzu::shared::SecretBytes scratch;
     std::string bytes = fx::kBks2Changeit;
     const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, nullptr);
@@ -384,7 +384,7 @@ TEST_CASE("jks: a stop or an expired deadline ends the integrity check between c
     yuzu::shared::SecretBytes scratch;
     // the control: a delivered password that matches nothing, then the empty and the default one: three candidates
     {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         const auto got = scan::parse_scan_file("a.jks", bytes, budget, scratch, "wrong");
         REQUIRE(got.objects.size() == 3);
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "default_password");
@@ -524,7 +524,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     const std::string sealed = op::reseal_bks(fx::kBks2Changeit, op::kPassword);
     // exactly one derivation when the delivered password matches, and three when it does not (it, empty, default)
     {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
@@ -532,7 +532,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "operator_password");
     }
     {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         std::string bytes = fx::kBks2Changeit;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kWrongPassword);
@@ -543,7 +543,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     {
         const int fires_from = stop_asks("a.bks", sealed, op::kPassword) - 1;
         int asked = 0;
-        auto budget = sc::production_budget({}, [&] { return ++asked > fires_from; });
+        auto budget = sc::production_budget([&] { return ++asked > fires_from; });
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
@@ -559,7 +559,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         bytes[at + 1] = '\x10';
         bytes[at + 2] = '\x00';
         bytes[at + 3] = '\x00';
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 0);

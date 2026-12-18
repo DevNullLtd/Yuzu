@@ -217,10 +217,10 @@ private:
     BudgetStop stopped_ = BudgetStop::none;
 };
 
-/// The one factory production text builds a Budget with: the production limits, the caller's clock and the action's
-/// stop, and no deadline of its own, so a decoder's `deadline_exceeded` always means the action ran out of time.
-[[nodiscard]] inline Budget production_budget(Budget::Clock now, Budget::StopFn stop) {
-    return Budget(BudgetLimits{}, std::move(now), std::nullopt, std::move(stop));
+/// The one factory production text builds a Budget with: the production limits and the action's stop, and no clock or
+/// deadline of its own, so a decoder's `deadline_exceeded` always means the action ran out of time.
+[[nodiscard]] inline Budget production_budget(Budget::StopFn stop) {
+    return Budget(BudgetLimits{}, {}, std::nullopt, std::move(stop));
 }
 
 } // namespace yuzu::shared::cert

@@ -2558,9 +2558,9 @@ def self_check() -> list[str]:
         errs.append("self-check: flagged a comment or a string that names a 4096 constant")
     # the one way to build a Budget: production_budget() and parameters pass; any other construction does not
     budget_good = (
-        "sc::Budget budget = sc::production_budget(leg.now, leg.stop);\n"
-        "yuzu::shared::cert::Budget b2 = production_budget({}, {});\n"
-        "auto b3 = shc::production_budget({}, stop);\n"
+        "sc::Budget budget = sc::production_budget(leg.stop);\n"
+        "yuzu::shared::cert::Budget b2 = production_budget({});\n"
+        "auto b3 = shc::production_budget(stop);\n"
         "bool f(sc::Budget& b, const shc::Budget& c, Budget* p, BudgetLimits l = {}) { return true; }\n"
         "// sc::Budget c(limits, now, {}, stop);\n"
         "constexpr auto s = \"Budget d{limits}\";\n")
@@ -2579,8 +2579,8 @@ def self_check() -> list[str]:
         if not budget_construction_findings("p.hpp", bad):
             errs.append(f"self-check: did not flag {what}")
     # production_budget() is called only at the named container sites, as many times as each holds
-    site = "sc::Budget b = sc::production_budget({}, stop);\n"
-    site_comment = "// production_budget({}, stop) is named here\nconstexpr auto s = \"production_budget(\";\n"
+    site = "sc::Budget b = sc::production_budget(stop);\n"
+    site_comment = "// production_budget(stop) is named here\nconstexpr auto s = \"production_budget(\";\n"
     if budget_site_findings("certificates_firmware.hpp", site) or budget_site_findings("p.hpp", site_comment):
         errs.append("self-check: flagged a container's one budget, or a comment or a string that names the factory")
     if budget_site_findings(CAP_FILE, site + site):
@@ -2591,7 +2591,7 @@ def self_check() -> list[str]:
             ("a container that lost its budget", "certificates_firmware.hpp", "int x = 0;\n"),
             ("a row decode with no budget of its own", "certificates_discover.hpp", site + site),
             ("the factory under a namespace in a plain file", "certificates_scan.hpp",
-             "auto b = yuzu::shared::cert::production_budget({}, {});\n")):
+             "auto b = yuzu::shared::cert::production_budget({});\n")):
         if not budget_site_findings(name, text):
             errs.append(f"self-check: did not flag {what}")
     if budget_site_findings("certificates_discover.hpp", site * 3):

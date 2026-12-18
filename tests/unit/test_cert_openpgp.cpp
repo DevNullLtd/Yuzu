@@ -995,10 +995,10 @@ TEST_CASE("cert_openpgp: the budget: a stop in the framing delivers nothing, a s
           "[cert_openpgp][budget]") {
     const Bytes bob = bytes_of(fx::kBob.binary);
     const Bytes stream = cat({bob, bob, bob});
-    auto count = cert::production_budget({}, {});
+    auto count = cert::production_budget({});
     REQUIRE(cert::frame_openpgp_stream(sp(stream), count).whole);
     const std::uint64_t frame_steps = count.steps();
-    auto one = cert::production_budget({}, {});
+    auto one = cert::production_budget({});
     REQUIRE(cert::frame_openpgp_stream(sp(bob), one).whole);
     const std::uint64_t per_cert = one.steps();
     REQUIRE(frame_steps == 3 * per_cert);
@@ -1025,7 +1025,7 @@ TEST_CASE("cert_openpgp: the budget: a stop in the framing delivers nothing, a s
         CHECK(budget.stopped() == cert::BudgetStop::steps);
     }
     SECTION("an action stop is the deadline reason") {
-        auto budget = cert::production_budget({}, [] { return true; });
+        auto budget = cert::production_budget([] { return true; });
         const auto split = cert::split_openpgp_keyring(sp(stream), budget);
         CHECK(split.certs.empty());
         CHECK(split.capped);

@@ -107,7 +107,7 @@ struct Read {
 };
 
 Read read_p12(const std::string& bytes, std::function<bool()> stop = {}, const char* operator_password = nullptr) {
-    auto budget = sc::production_budget({}, std::move(stop));
+    auto budget = sc::production_budget(std::move(stop));
     Read r;
     auto parsed = ks::parse_pkcs12(bytes, budget, r.scratch, operator_password);
     REQUIRE(parsed.has_value());
@@ -555,7 +555,7 @@ TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a mi
     int parsed = 0;
     // sampled, not every prefix: a cut that still decodes runs the real key derivations, so each cut costs a MAC check
     for (std::size_t cut = 0; cut < whole.size(); cut += whole.size() / 24) {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         if (ks::parse_pkcs12(std::string_view(whole).substr(0, cut), budget, scratch, nullptr))
             ++parsed;
@@ -564,14 +564,14 @@ TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a mi
     for (std::size_t at = 0; at < whole.size(); at += 37) {
         std::string flipped = whole;
         flipped[at] = static_cast<char>(flipped[at] ^ 0x5a);
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         (void)ks::parse_pkcs12(flipped, budget, scratch, nullptr);
     }
     // every scratch block the loops held left all zero (a cut or flipped file mostly ends before a safe is decrypted)
     CHECK(yuzu::test::WipeProbe::every_record_zero());
     // the control: the whole file reads
-    auto budget = sc::production_budget({}, {});
+    auto budget = sc::production_budget({});
     yuzu::shared::SecretBytes scratch;
     const auto ok = ks::parse_pkcs12(whole, budget, scratch, nullptr);
     REQUIRE(ok.has_value());
@@ -645,13 +645,13 @@ TEST_CASE("pkcs12 budget: a plaintext safe with no MAC is read under the file's 
     const std::string file = build_p12(nullptr, 2048, {plain});
     yuzu::shared::SecretBytes scratch;
     // the control: three certificates, three bags, nothing refused
-    auto open = sc::production_budget({}, {});
+    auto open = sc::production_budget({});
     const auto whole = ks::parse_pkcs12(file, open, scratch, nullptr);
     REQUIRE(whole.has_value());
     CHECK(whole->objects.size() == 3);
     CHECK(whole->gaps.empty());
     // the action's stop already raised: no bag is read, no object stands, and the reason is the deadline
-    auto stopped = sc::production_budget({}, [] { return true; });
+    auto stopped = sc::production_budget([] { return true; });
     const auto cut = ks::parse_pkcs12(file, stopped, scratch, nullptr);
     REQUIRE(cut.has_value());
     CHECK(cut->objects.empty());
@@ -703,7 +703,7 @@ TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusa
         const void* block = nullptr;
         std::size_t cap = 0;
         {
-            auto budget = sc::production_budget({}, {});
+            auto budget = sc::production_budget({});
             yuzu::shared::SecretBytes scratch;
             REQUIRE(ks::parse_pkcs12(whole, budget, scratch, nullptr).has_value());
             REQUIRE(scratch.size() > 100); // the control: it held the decrypted safe
@@ -718,7 +718,7 @@ TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusa
         const void* block = nullptr;
         std::size_t cap = 0;
         {
-            auto budget = sc::production_budget({}, [asked = 0]() mutable { return ++asked >= 3; });
+            auto budget = sc::production_budget([asked = 0]() mutable { return ++asked >= 3; });
             yuzu::shared::SecretBytes scratch;
             (void)ks::parse_pkcs12(whole, budget, scratch, nullptr);
             block = scratch.data();
@@ -734,7 +734,7 @@ TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusa
         const void* block = nullptr;
         std::size_t cap = 0;
         try {
-            auto budget = sc::production_budget({}, [asked = 0]() mutable -> bool {
+            auto budget = sc::production_budget([asked = 0]() mutable -> bool {
                 if (++asked == 3)
                     throw std::runtime_error("stop");
                 return false;
@@ -954,7 +954,7 @@ TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and af
     const void* block = nullptr;
     std::size_t cap = 0;
     {
-        auto budget = sc::production_budget({}, [asked = 0]() mutable -> bool {
+        auto budget = sc::production_budget([asked = 0]() mutable -> bool {
             if (++asked == 3)
                 throw std::runtime_error("stop");
             return false;

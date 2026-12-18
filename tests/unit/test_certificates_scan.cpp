@@ -1447,7 +1447,7 @@ TEST_CASE("scan parser: signed_data_objects charges the caller's budget once per
     CHECK(one.stopped() == sc::BudgetStop::objects);
     CHECK(stopped_with(cut, "resource_exhausted"));
     // a stop already raised: no object, and the reason is the action's deadline
-    sc::Budget stopped = sc::production_budget({}, [] { return true; });
+    sc::Budget stopped = sc::production_budget([] { return true; });
     const auto none = scan::detail::signed_data_objects(blob, "catalogue", stopped);
     CHECK(none.objects.empty());
     CHECK(stopped.stopped() == sc::BudgetStop::stop);
@@ -3701,12 +3701,12 @@ TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names re
     }
     SECTION("a stop at the third key of the walk keeps the two admitted before it") {
         int asked = 0, total = 0;
-        auto counting = sc::production_budget({}, [&] {
+        auto counting = sc::production_budget([&] {
             ++total;
             return false;
         });
         REQUIRE(scan::detail::parse_jwk_text(jwks, counting).objects.size() == 3);
-        auto budget = sc::production_budget({}, [&] { return ++asked >= total; }); // the walk's last ask is the third key
+        auto budget = sc::production_budget([&] { return ++asked >= total; }); // the walk's last ask is the third key
         const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
         CHECK(parsed.objects.size() == 2);
         CHECK(says(parsed, "deadline_exceeded"));
@@ -3717,13 +3717,13 @@ TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names re
         for (int i = 1; i < 1024; ++i)
             many += "," + chained;
         many += "]}";
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         const auto parsed = scan::detail::parse_jwk_text(many, budget);
         CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
         CHECK(says(parsed, "resource_exhausted"));
     }
     SECTION("an action stop in the scan for a private member delivers nothing and says deadline_exceeded") {
-        auto budget = sc::production_budget({}, [] { return true; });
+        auto budget = sc::production_budget([] { return true; });
         const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
         CHECK(parsed.objects.empty());
         CHECK(says(parsed, "deadline_exceeded"));
@@ -3741,7 +3741,7 @@ TEST_CASE("scan parser: a JWKS entry whose key is left out still gives its x5c, 
     };
     for (const char* entry : {R"({"kty":"oct","x5c":["AA=="]})", R"({"kty":"AKP","x5c":["AA=="]})"}) {
         INFO(entry);
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         const auto parsed = scan::detail::parse_jwk_text(std::string(R"({"keys":[)") + entry + "," + key + "]}", budget);
         REQUIRE(parsed.objects.size() == 2); // the Ed25519 key, then the certificate the other entry holds
         CHECK(parsed.objects[0].kind == sc::Kind::jwk);
@@ -3749,7 +3749,7 @@ TEST_CASE("scan parser: a JWKS entry whose key is left out still gives its x5c, 
         CHECK(says_format_unsupported(parsed)); // the entry's key was not read
     }
     // an entry with no chain and no readable key gives no object and the same gap
-    auto budget = sc::production_budget({}, {});
+    auto budget = sc::production_budget({});
     const auto bare = scan::detail::parse_jwk_text(R"({"keys":[{"kty":"oct"}]})", budget);
     CHECK(bare.objects.empty());
     CHECK(says_format_unsupported(bare));
@@ -3759,7 +3759,7 @@ TEST_CASE("scan parser: a budget that ends an armored file before the secret che
           "[certificates_scan][parser][openpgp][budget]") {
     namespace ssh = yuzu::certificates_ssh_openpgp;
     const std::string two = std::string(sfx::kAlice.armored) + std::string(sfx::kBob.armored);
-    auto count = sc::production_budget({}, {});
+    auto count = sc::production_budget({});
     {
         yuzu::shared::SecretBytes scratch;
         const auto full = ssh::parse_openpgp_file(two, false, scratch, count);
@@ -3767,7 +3767,7 @@ TEST_CASE("scan parser: a budget that ends an armored file before the secret che
         REQUIRE(full.gaps.empty());
     }
     // the steps of the de-armor pass and of the framing of both streams: a cut inside them has seen no secret check end
-    auto passes = sc::production_budget({}, {});
+    auto passes = sc::production_budget({});
     yuzu::shared::SecretBytes decoded;
     std::vector<sc::ArmorBlock> blocks;
     REQUIRE(sc::dearmor_public_blocks(two, decoded, blocks, passes));
@@ -4015,7 +4015,7 @@ TEST_CASE("scan passwords: the password reaches a parser only for a directory th
     const auto password_opens = [&](const cd::DirRule* rule) {
         // the parser the source uses in a directory: the rule's, or the root's own (which holds no password)
         std::string bytes = sealed;
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         const cd::ParsedFile parsed = rule != nullptr && rule->parse ? rule->parse("k.p12", bytes, budget)
                                                                        : scan::scan_parser(nullptr)("k.p12", bytes, budget);
         return std::ranges::any_of(parsed.objects, [](const cd::FileObject& o) {
@@ -5533,7 +5533,7 @@ TEST_CASE("scan relatives: a throw inside the scan leaves the decoded request bo
         sc::PemScan scan;
         int calls = 0;
         // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(
                             scan, text,
                             [&](std::string_view label) {
@@ -6261,7 +6261,7 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
     for (const std::string plist : {"bplist00" + std::string(64, '\0'), std::string("this is no property list")}) {
         INFO(plist);
         const yuzu::test::WipeProbe probe;
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
         CHECK(parsed.objects.empty());

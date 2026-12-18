@@ -1299,13 +1299,13 @@ TEST_CASE("carried roles: the zero padding of a PE table entry is not read as a 
     }
     SECTION("a Mach-O blob is read as it is: one trailing zero byte is still the gap") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob, budget);
         CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     }
     SECTION("the same one byte after a PE blob is not") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob, budget);
         CHECK(parsed.gaps.empty());
         CHECK(parsed.objects.size() == 4);

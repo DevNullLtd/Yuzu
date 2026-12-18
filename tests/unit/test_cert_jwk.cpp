@@ -835,10 +835,10 @@ TEST_CASE("jwk budget: a cut inside the scan for a private member yields nothing
     namespace cert = yuzu::shared::cert;
     const std::string chain = "\"x5c\":[" + q(kCertB64) + "]";
     const std::string file = "{\"keys\":[" + ed_key({chain}) + "," + ed_key({chain}) + "]}";
-    auto scan_only = cert::production_budget({}, {});
+    auto scan_only = cert::production_budget({});
     REQUIRE(jwk::detail::preflight(file, &scan_only) == jwk::detail::Refusal::none);
     const std::uint64_t scan_steps = scan_only.steps();
-    auto whole = cert::production_budget({}, {});
+    auto whole = cert::production_budget({});
     const auto full = jwk::parse_jwk_file(file, whole);
     REQUIRE(full.ok);
     REQUIRE_FALSE(full.stopped);

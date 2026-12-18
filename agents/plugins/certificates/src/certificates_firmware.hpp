@@ -135,7 +135,7 @@ struct VariableResult {
         break;
     case ya::EfiVariableStatus::ok: {
         out.answered = true;
-        sc::Budget budget = sc::production_budget({}, stop); // one for the variable, carrying the action's stop
+        sc::Budget budget = sc::production_budget(stop); // one for the variable, carrying the action's stop
         const sc::efi::SigLists lists = sc::efi::parse_signature_lists(got.data, budget);
         if (!lists.ok || lists.unknown_lists != 0)
             out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
