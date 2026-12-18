@@ -156,6 +156,9 @@ EXPECTED: list[Row] = [
         "asset_tags.sync push (system_reserved): .system = true, no operator session exists"),
     Row(SRC + "server.cpp", "start_web_server/command_dispatch_fn", "system", U, 1,
         "background engines and legacy callers dispatch as SYSTEM (command_dispatch_fn): .system = true, no operator session exists"),
+    Row(SRC + "server.cpp", "start_web_server/quarantine_replay_dispatch_fn", "system", U, 1,
+        "four-eyes P1: the quarantine reconciler's own closure, command_dispatch_fn plus approval_provenance = "
+        "StoredContainmentReplay (the fifth approval-provenance stamping site, dispatch_caller.hpp): .system = true, no operator session exists"),
     Row(SRC + "server.cpp", "start_web_server/guardian_push_fn_", "system", U, 1,
         "__guard__.push_rules guardian push (system_reserved): .system = true, no operator session exists"),
     Row(SRC + "server.cpp", "derive_live_dispatch_caller", "system", U, 1,

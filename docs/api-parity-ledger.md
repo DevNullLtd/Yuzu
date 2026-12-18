@@ -36,7 +36,7 @@ churns the ledger. Each row records:
   `twinned-rest-only` / `twinned-mcp-only` (exactly one machine twin exists;
   counts as untwinned, because ADR-1005 expects both; for a NEW one-sided
   row, name the tracker for the missing side in an issue or an ADR-1005
-  entry - the nine existing ones are tracked by #5963), `planned:#N` (tracked, not yet built -
+  entry - the existing ones are tracked by #5963), `planned:#N` (tracked, not yet built -
   `#2146` is the generic placeholder used when no more specific tracking
   issue exists yet, and its row count may only shrink),
   `composed-of:<capability-ids>` (this row's capability is covered by the
@@ -255,12 +255,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 82 | 37 | 45 |
-| **Total** | **355** | **167** | **188** |
+| other | 82 | 38 | 44 |
+| **Total** | **355** | **168** | **187** |
 
-Registered `/api/vN/*` routes: 321. OpenAPI `paths` entries: 320. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 263.
+Registered `/api/vN/*` routes: 322. OpenAPI `paths` entries: 321. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 263.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 188. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 62.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 187. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 61.
 
 <!-- END GENERATED -->
 

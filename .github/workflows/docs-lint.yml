@@ -697,6 +697,18 @@ jobs:
       - name: DispatchCaller stamping sites gate (#9193)
         run: python3 -I tests/test_dispatch_caller_stamping_sites_lexical.py
 
+      # Four-eyes (ADR-1009, #6498): every production chokepoint call passes four_eyes_mode() as its
+      # last argument, the replay provenance has one stamping site, the state thread starts in run(),
+      # and a null state reads as StateUnknown. Own in-memory mutation self-test (about 6 s). Stdlib
+      # only.
+      - name: Four-eyes chokepoint wiring gate (#6498)
+        run: python3 -I tests/test_four_eyes_chokepoint_wiring_lexical.py
+
+      # The files that decide four-eyes are code-owned by both named owners; fails on a CODEOWNERS
+      # rule form its matcher cannot model. Own in-memory self-test. Stdlib only.
+      - name: Four-eyes CODEOWNERS coverage (#6498)
+        run: python3 -I tests/test_codeowners_four_eyes_coverage.py
+
   changelog-order:
     name: CHANGELOG order
     needs: [docs-lint-changelog-docs, docs-lint-wiring-tripwires, docs-lint-wiring-selftests, docs-lint-release-packaging]

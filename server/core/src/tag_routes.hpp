@@ -12,6 +12,10 @@
 /// `deps.audit_fn(...)`), and the one `ServerImpl`-member side-effect call
 /// (`push_asset_tags_to_agent(...)` -> `deps.push_asset_tags_to_agent_fn(...)`).
 ///
+/// `fleet_read_fn` / `deny_service_scoped_fn` serve POST /query only: it is the
+/// admit-then-filter list read (see "Routes" below). They are the same two
+/// closures `data_inventory::Deps` takes, wired from the same server.cpp lambdas.
+///
 /// NEW DEPS FIELD — `deny_service_scoped_tag_mutation_fn`. Wraps
 /// `AuthRoutes::deny_service_scoped_service_tag_mutation` (#3289) — a
 /// service-scoped token must not rewrite/delete its own cohort's `service`
@@ -36,19 +40,30 @@
 ///                            then scoped_perm_fn Tag:Write agent_id)
 ///   POST /api/tags/delete  (auth_fn, then deny_service_scoped_tag_mutation_fn,
 ///                            then scoped_perm_fn Tag:Delete agent_id)
-///   POST /api/tags/query   (perm_fn Tag:Read)
+///   POST /api/tags/query   (deny_service_scoped_fn, then fleet_read_fn Tag:Read
+///                            as the SOLE gate; the id list is filtered through
+///                            `authz::in_scope`)
 ///
 /// #3289/K-04/CDX-R4-08: /set and /delete gate on PER-TARGET
 /// `require_scoped_permission`, never a bare global `require_permission` —
 /// the old global `Tag:Write` gate admitted a service-scoped token with no
 /// target check, letting it rewrite the `service` tag on an out-of-scope
-/// agent and escape its own dispatch confinement. GET and /query stay
-/// global `Tag:Read` (a caller enumerating/querying tags fleet-wide, not
-/// mutating a specific agent's row) — matches server.cpp's original code
-/// exactly.
+/// agent and escape its own dispatch confinement. GET stays on the global
+/// `Tag:Read` check (a single-agent read, not a mutation). POST /query is
+/// different: it answers "which agents carry this tag" for the whole fleet, so
+/// it is an admit-then-filter list read. The fleet-read gate admits a holder of
+/// a global grant (unfiltered) or of a group-scoped grant (filtered to the
+/// agents inside its management-group subtree), and `perm_fn` is never stacked
+/// with it: a global-only `perm_fn` would refuse the group-scoped holder the
+/// gate admits. A service-scoped token is refused first, as before. The gate
+/// fails closed with a 503 for every non-engine caller while the
+/// management-group store is not open, and when its own authority read degrades.
 ///
 /// AUDIT ASYMMETRY (preserved verbatim, not a defect introduced by this
-/// move): GET and POST /query are UNAUDITED (pure reads). POST /set audits
+/// move): GET is UNAUDITED (a pure read), and so is a served POST /query (no row
+/// on success); only a service-scoped refusal of POST /query is audited, as
+/// `tag.query.access_denied` (written by `deny_service_scoped_fn`; the
+/// fleet-read gate's own denial is the gate's, not a row of this module). POST /set audits
 /// a store-level write failure (`"tag.set"`/`"failure"`, distinguishing a
 /// `kTagDbErrorPrefix`-prefixed DB error -> 503 from a caller/validation
 /// error -> 400) and a genuine success (`"tag.set"`/`"success"`); its own
@@ -65,6 +80,8 @@
 /// every other #2542 module's convention. POST /delete's two original
 /// `audit_log` calls were 5-arg (relying on that default); this move makes
 /// both 6-arg with an explicit `""` for `detail`, same observable behaviour.
+
+#include "authz_gates.hpp" // authz::FleetReadGate
 
 #include <yuzu/server/auth.hpp>
 
@@ -100,6 +117,19 @@ struct Deps {
         std::function<bool(const httplib::Request&, httplib::Response&,
                            const std::string& action, const std::string& agent_id,
                            const std::string& key)>;
+    /// The shared admit-then-filter gate (`AuthRoutes::require_fleet_read` behind a closure).
+    /// Empty = misconfigured call site: POST /query answers 503, never an unrestricted read.
+    using FleetReadFn =
+        std::function<authz::FleetReadGate(const httplib::Request&, httplib::Response&,
+                                           const std::string& securable_type,
+                                           const std::string& operation)>;
+    /// `AuthRoutes::deny_service_scoped_session` (the shared server.cpp closure): true = the
+    /// caller must return, a 401 or the 403 is already written and audited. The argument order is
+    /// (action, message, target_type, target_id).
+    using DenyServiceScopedFn =
+        std::function<bool(const httplib::Request&, httplib::Response&, const std::string& action,
+                           const std::string& message, const std::string& target_type,
+                           const std::string& target_id)>;
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
@@ -112,6 +142,10 @@ struct Deps {
     DenyServiceScopedTagMutationFn deny_service_scoped_tag_mutation_fn;
     AuditFn audit_fn;
     PushAssetTagsToAgentFn push_asset_tags_to_agent_fn;
+    /// POST /api/tags/query's gates (see the header comment). Placed before `store` so the
+    /// existing designated initialisers keep their relative order.
+    FleetReadFn fleet_read_fn;
+    DenyServiceScopedFn deny_service_scoped_fn;
     /// `ServerImpl::tag_store_`. Null -> every route answers 503 without
     /// touching it; GET additionally checks `is_open()` (see this file's
     /// header comment for the per-route asymmetry).

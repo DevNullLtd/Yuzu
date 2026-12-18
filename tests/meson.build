@@ -2305,6 +2305,8 @@ if build_server
       'unit/server/test_session_account_active.cpp',
       'unit/server/test_clock_drift_monitor.cpp',
       'unit/server/test_dispatch_chokepoint.cpp',
+      'unit/server/test_four_eyes_gate.cpp', # four-eyes P1: the chokepoint matrix while enforcing (pure)
+      'unit/server/test_four_eyes_state.cpp', # four-eyes P1: durable flag state (PG-executed) + boot/stale rules
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
@@ -5651,6 +5653,23 @@ test('bundle service ceiling wiring lexical gate (#9162)',
   args: [files('test_bundle_service_ceiling_wiring_lexical.py')],
   suite: 'docs',
   timeout: 90,
+)
+
+# Four-eyes P1 (ADR-1009): every production chokepoint call passes four_eyes_mode(), the replay
+# provenance is stamped once (the quarantine reconciler's closure), a null state reads as
+# StateUnknown. Own in-memory mutation self-test, no build.
+test('four-eyes chokepoint wiring lexical gate (#6498)',
+  _python3_test,
+  args: [files('test_four_eyes_chokepoint_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
+test('four-eyes CODEOWNERS coverage (#6498)',
+  _python3_test,
+  args: [files('test_codeowners_four_eyes_coverage.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #9193: every DispatchCaller construction site under server/core/src is a recorded decision, stamped
