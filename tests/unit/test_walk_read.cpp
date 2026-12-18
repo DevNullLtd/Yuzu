@@ -10,6 +10,7 @@
 
 #include <yuzu/agent/walk_read.hpp>
 
+#include "busy_device_load.hpp"
 #include "device_load_read.hpp" // set_device_load_for_test
 #include "volume_slots.hpp"     // agents/core/src
 
@@ -43,15 +44,6 @@ std::shared_future<void>& stall() {
 std::promise<void>& inside_read() {
     static std::promise<void> inside;
     return inside;
-}
-
-std::atomic<int> g_load_reads{0};
-
-yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBaseline&) {
-    ++g_load_reads;
-    yuzu::shared::DeviceLoadReading r;
-    r.cpu_pct = 99.0;
-    return r;
 }
 
 } // namespace
@@ -149,16 +141,16 @@ TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_
     // 4 MiB is 64 reads of 64 KiB: the pace reads the clock and the load only once a 1 ms work quantum has
     // passed, so the file must take longer than that to hash on any host, hardware SHA-256 included.
     std::ofstream(file, std::ios::binary) << std::string(4 * 1024 * 1024, 'z');
-    g_load_reads = 0;
+    yuzu::test::busy_load_reads = 0;
     yuzu::shared::file_search::GovernorLimits pace;
     pace.work_quantum = 1ms;
     pace.load.interval = 1ms;
     pace.load.busy_pause = 1ms;
-    yuzu::agent::detail::set_device_load_for_test(&counted_busy_reading, true);
+    yuzu::agent::detail::set_device_load_for_test(&yuzu::test::counted_busy_reading, true);
     const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_device_load_for_test(nullptr, false); }};
     const auto r = yuzu::agent::hash_walk_file({}, file.string(), pace, nullptr, 60s);
     CHECK(r.kind == yuzu::agent::WalkHashKind::ok);
-    CHECK(g_load_reads.load() > 0);
+    CHECK(yuzu::test::busy_load_reads.load() > 0);
 }
 #endif
 

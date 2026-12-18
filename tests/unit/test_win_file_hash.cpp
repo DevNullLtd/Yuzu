@@ -15,6 +15,7 @@
 #include <yuzu/agent/bounded_single_flight.hpp>
 #include <yuzu/agent/win_file_hash.hpp>
 
+#include "busy_device_load.hpp"
 #include "device_load_read.hpp" // set_device_load_for_test
 
 #include "test_bounded_return.hpp"
@@ -182,15 +183,6 @@ void check_ended(const HandleHashResult& r, HandleHashOutcome why) {
     CHECK(r.bytes_hashed == 0);
 }
 
-std::atomic<int> g_load_reads{0};
-
-yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBaseline&) {
-    ++g_load_reads;
-    yuzu::shared::DeviceLoadReading r;
-    r.cpu_pct = 99.0;
-    return r;
-}
-
 /// An open gate-controlled stall of the held-facts query: the first call into it announces itself on
 /// `entered`, then waits for `opened`.
 std::unique_ptr<HandleHashOps> stalled_ops(const std::shared_ptr<Calls>& calls, std::shared_future<void> opened,
@@ -299,13 +291,13 @@ TEST_CASE("a paced handle hash reads the device's load between its reads", "[win
     pace.work_quantum = 1ms;
     pace.load.interval = 1ms;
     pace.load.busy_pause = 1ms;
-    g_load_reads = 0;
-    yuzu::agent::detail::set_device_load_for_test(&counted_busy_reading, true);
+    yuzu::test::busy_load_reads = 0;
+    yuzu::agent::detail::set_device_load_for_test(&yuzu::test::counted_busy_reading, true);
     const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_device_load_for_test(nullptr, false); }};
     const auto r = hash_file_handle_for_test(fresh_slot(), serving_ops(calls, content, content->size(), nullptr),
                                              8 * kMiB, kNeverHit, nullptr, pace);
     CHECK(r.outcome == HandleHashOutcome::ok);
-    CHECK(g_load_reads.load() > 0);
+    CHECK(yuzu::test::busy_load_reads.load() > 0);
 }
 
 TEST_CASE("a handle that is not a plain disk file is refused before any data-right open",
