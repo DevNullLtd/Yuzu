@@ -1051,7 +1051,10 @@ TEST_CASE("files plugin: find_by_hash with many multi-link files still refuses t
           "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_walk_"};
+    const auto searched = yuzu::file_search_test::searched_fixture_base();
+    if (!searched)
+        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_walk_", *searched};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1099,7 +1102,10 @@ TEST_CASE(
     "[agent][filesystem_plugin][reserved][hardlink]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_diff_"};
+    const auto searched = yuzu::file_search_test::searched_fixture_base();
+    if (!searched)
+        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_diff_", *searched};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1195,7 +1201,10 @@ TEST_CASE(
     "[agent][filesystem_plugin][reserved][hardlink][walk_cache]") {
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_cost_"};
+    const auto searched = yuzu::file_search_test::searched_fixture_base();
+    if (!searched)
+        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_cost_", *searched};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1242,7 +1251,10 @@ TEST_CASE("files plugin: find_by_hash refuses a hard link to a key in an UNREADA
         SKIP("running as root: chmod does not hide a directory from root");
     auto handle = load_fs_plugin();
     REQUIRE(handle);
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_sdlock_"};
+    const auto searched = yuzu::file_search_test::searched_fixture_base();
+    if (!searched)
+        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_sdlock_", *searched};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
@@ -1283,7 +1295,10 @@ TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved 
     auto handle = load_fs_plugin();
     REQUIRE(handle);
     // Under the build root: the walk refuses a root reached through a link (macOS $TMPDIR is one).
-    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_fbh_"};
+    const auto searched = yuzu::file_search_test::searched_fixture_base();
+    if (!searched)
+        SKIP("no directory on this host is on a filesystem the files plugin searches (tmpfs only, say)");
+    const yuzu::file_search_test::Fixture root{"yuzu_test_fs_reserved_fbh_", *searched};
     const yuzu::file_search_test::QuietDeviceLoad quiet;
     std::error_code ec;
     const auto data_dir = root.root / "data";
