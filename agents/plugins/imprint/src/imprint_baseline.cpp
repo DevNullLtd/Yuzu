@@ -517,6 +517,10 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                 unread.volume_key = unit.volume_key;
                 unread.mount_path = unit.mount_path;
                 unread.fs_type = unit.fs_type;
+                // What the plan itself says about the unit does not wait for its root to answer.
+                unread.retract_plan_partial = !plan.partial;
+                if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
+                    unread.notes = noted->second;
                 unread.notes.push_back({unit.mount_path, CoverageKind::failed, "root_unreadable", 0});
                 const auto noted = ctx.db.apply_volume_sync(ctx.fence, unread, ctx.now);
                 if (!noted)
@@ -536,7 +540,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
         sync.mount_path = unit.mount_path;
         sync.fs_type = unit.fs_type;
         sync.retract_plan_partial = !plan.partial;
-        sync.retract_root_unreadable = !whole; // an unread root has left the loop above
+        sync.retract_root_unreadable = true; // an unread root has left the loop above, and a list that covers it whole reads nothing
         if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
             sync.notes = noted->second;
 
@@ -558,6 +562,11 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             restart = true;
         }
         if (restart) {
+            // The list's directories below this unit's root are standing rows from its first sync on.
+            for (const std::string& dir : excluded_dirs) {
+                if (!whole && scope_on(dir, unit.walk_root, unit.prune, fold).kind == ExclusionScope::Kind::below)
+                    sync.notes.push_back({dir, CoverageKind::excluded, std::string{kReasonOperator}, 1});
+            }
             sync.recount = true;
             BaselineProgress fresh;
             fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;

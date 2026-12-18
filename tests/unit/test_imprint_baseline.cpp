@@ -1785,6 +1785,57 @@ TEST_CASE("imprint baseline: an unsupported volume, a refused mount and a partia
     CHECK(has(r.coverage_of_volume(), "excluded network_mount /r/net"));
 }
 
+TEST_CASE("imprint baseline: a directory of the operator's list below a volume is a row from the volume's first sync",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    const ImprintUnit fresh{"ext4\x1f/\x1f/r/new", "/r/new", "ext4", "/r/new", {}};
+    r.plan.units.push_back(fresh);
+    r.tree.add_dir("/r/new/skip");
+    r.listing_ids["/r/new"] = 78;
+    r.excluded = {"/r/new/skip", "/elsewhere"};
+    REQUIRE(r.sync().units.size() == 2);
+    std::vector<std::string> rows;
+    for (const auto& v : *r.db->volumes())
+        if (v.volume_key == fresh.volume_key)
+            for (const auto& c : *r.db->coverage(v.volume_id))
+                rows.push_back(c.kind + " " + c.reason + " " + c.scope_path);
+    // The unit that holds the directory records it; the volume that was already walking is not rewritten, and a
+    // directory on no unit of the plan is no row.
+    CHECK(rows == std::vector<std::string>{"excluded operator_excluded /r/new/skip"});
+}
+
+TEST_CASE("imprint baseline: a root that cannot be read still records what the plan says about the unit",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.tree.add_dir("/r/x"); // the root answers with no file id: unreadable
+    r.plan.partial = true;
+    r.plan.refusals.push_back({"/r/net", "network_mount"});
+    const auto result = r.sync();
+    CHECK(result.units.empty());
+    const auto rows = r.coverage_of_volume();
+    CHECK(has(rows, "failed root_unreadable /r"));
+    CHECK(has(rows, "excluded network_mount /r/net"));
+    CHECK(has(rows, "gap plan_partial /r"));
+    // A whole plan retracts the partial row on an unreadable root as well.
+    r.plan.partial = false;
+    (void)r.sync();
+    CHECK_FALSE(has(r.coverage_of_volume(), "gap plan_partial /r"));
+    CHECK(has(r.coverage_of_volume(), "excluded network_mount /r/net"));
+}
+
+TEST_CASE("imprint baseline: a list that covers a volume whole retracts its unreadable-root row",
+          "[imprint][baseline][volumes]") {
+    Rig r;
+    r.tree.add_dir("/r/x");
+    (void)r.sync(); // no file id for the root
+    REQUIRE(has(r.coverage_of_volume(), "failed root_unreadable /r"));
+    r.excluded = {"/r"};
+    CHECK(r.sync().outcome == SyncOutcome::synced);
+    CHECK_FALSE(has(r.coverage_of_volume(), "failed root_unreadable /r"));
+    CHECK(has(r.coverage_of_volume(), "excluded operator_excluded /r"));
+}
+
 TEST_CASE("imprint baseline: a unit the operator's list covers whole reads enumerated with nothing to list",
           "[imprint][baseline][volumes]") {
     Rig r;
