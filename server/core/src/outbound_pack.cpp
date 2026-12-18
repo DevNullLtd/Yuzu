@@ -645,3 +645,9 @@ const RequestDefinition* DefinitionCatalogue::find(std::string_view pack,
 }
 
 } // namespace yuzu::server::outbound
+
+namespace yuzu::server::outbound {
+const Pack* DefinitionCatalogue::find_pack(std::string_view) const noexcept {
+    return nullptr;
+}
+} // namespace yuzu::server::outbound
