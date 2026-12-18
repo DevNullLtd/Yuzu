@@ -212,13 +212,13 @@ constexpr const char* kCreateSchema = R"(
         volume_key           TEXT NOT NULL UNIQUE,
         mount_path           TEXT NOT NULL,
         fs_type              TEXT NOT NULL,
-        tag_capable          INTEGER NOT NULL DEFAULT 0,
+        tag_capable          INTEGER NOT NULL DEFAULT 0 CHECK (tag_capable IN (0, 1)),
         state                TEXT NOT NULL CHECK (state IN
             ('building', 'current', 'reconciling', 'capped', 'unsupported', 'detached')),
-        identity_established INTEGER NOT NULL DEFAULT 0,
+        identity_established INTEGER NOT NULL DEFAULT 0 CHECK (identity_established IN (0, 1)),
         notify_position      BLOB,
-        notify_position_set  INTEGER NOT NULL DEFAULT 0,
-        coverage_generation  INTEGER NOT NULL DEFAULT 0,
+        notify_position_set  INTEGER NOT NULL DEFAULT 0 CHECK (notify_position_set IN (0, 1)),
+        coverage_generation  INTEGER NOT NULL DEFAULT 0 CHECK (coverage_generation >= 0),
         last_reconcile_at    INTEGER NOT NULL DEFAULT 0,
         state_changed_at     INTEGER NOT NULL
     );
@@ -230,7 +230,7 @@ constexpr const char* kCreateSchema = R"(
         volume_id        INTEGER NOT NULL REFERENCES volumes ON DELETE CASCADE,
         parent_dir_row   INTEGER REFERENCES dirs ON DELETE CASCADE,
         name             TEXT NOT NULL,
-        depth            INTEGER NOT NULL,
+        depth            INTEGER NOT NULL CHECK (depth >= 0),
         newest_change_at INTEGER NOT NULL DEFAULT 0,
         -- 1: a removal of this directory's subtree is in progress and must be finished before the
         -- volume is walked again (one mark on the top row, however large the subtree).
@@ -251,9 +251,9 @@ constexpr const char* kCreateSchema = R"(
         volume_id         INTEGER NOT NULL REFERENCES volumes ON DELETE CASCADE,
         file_id           BLOB NOT NULL CHECK (length(file_id) = 16),
         incarnation       INTEGER NOT NULL,
-        incarnation_known INTEGER NOT NULL,
+        incarnation_known INTEGER NOT NULL CHECK (incarnation_known IN (0, 1)),
         stream            TEXT NOT NULL DEFAULT '',
-        size              INTEGER NOT NULL,
+        size              INTEGER NOT NULL CHECK (size >= 0),
         mtime_ns          INTEGER NOT NULL,
         continuity        BLOB,
         sha256            BLOB CHECK (sha256 IS NULL OR length(sha256) = 32),
@@ -289,10 +289,10 @@ constexpr const char* kCreateSchema = R"(
         kind         TEXT NOT NULL CHECK (kind IN
             ('excluded', 'evicted', 'unadmitted', 'gap', 'failed')),
         reason       TEXT NOT NULL DEFAULT '',
-        entries      INTEGER NOT NULL DEFAULT 0,
+        entries      INTEGER NOT NULL DEFAULT 0 CHECK (entries >= 0),
         recorded_at  INTEGER NOT NULL,
         -- 0: a standing row written by the policy or the plan; N: written in reconcile pass N.
-        pass         INTEGER NOT NULL DEFAULT 0,
+        pass         INTEGER NOT NULL DEFAULT 0 CHECK (pass >= 0),
         UNIQUE (volume_id, scope_path, kind, reason)
     );
 
@@ -305,10 +305,10 @@ constexpr const char* kCreateSchema = R"(
         walk_cursor     TEXT NOT NULL,
         policy          TEXT NOT NULL,
         volume_identity TEXT NOT NULL DEFAULT '',
-        stalls          INTEGER NOT NULL DEFAULT 0,
+        stalls          INTEGER NOT NULL DEFAULT 0 CHECK (stalls >= 0),
         -- The pass this position belongs to: 1 is the baseline, N is the Nth reconcile pass.
-        pass            INTEGER NOT NULL DEFAULT 1,
-        idle_slices     INTEGER NOT NULL DEFAULT 0,
+        pass            INTEGER NOT NULL DEFAULT 1 CHECK (pass >= 1),
+        idle_slices     INTEGER NOT NULL DEFAULT 0 CHECK (idle_slices >= 0),
         updated_at      INTEGER NOT NULL
     );
 )";

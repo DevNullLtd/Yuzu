@@ -1978,6 +1978,64 @@ TEST_CASE("imprint db: the store is opened with incremental auto_vacuum, a cappe
     CHECK_FALSE(s.db->pragma_value("").has_value());
 }
 
+TEST_CASE("imprint db: the schema refuses a flag, a size or a counter outside its range",
+          "[imprint][db][schema]") {
+    Store s{"yuzu_test_imprint_checks_"};
+    auto raw = raw_open(s.db_path());
+    raw_exec(raw.get(), "PRAGMA foreign_keys=ON");
+    const std::string v = std::to_string(s.volume);
+    const auto file_row = [&](const std::string& known, const std::string& size) {
+        return "INSERT INTO files(volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, "
+               "hash_state, changed_at) VALUES (" + v + ", zeroblob(16), 1, " + known + ", " + size +
+               ", 1, 'pending', 1)";
+    };
+    const auto coverage_row = [&](const std::string& entries, const std::string& pass) {
+        return "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at, pass) "
+               "VALUES (" + v + ", '/x', 'gap', 'r', " + entries + ", 1, " + pass + ")";
+    };
+    const auto progress_row = [&](const std::string& stalls, const std::string& pass,
+                                  const std::string& idle) {
+        return "INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, stalls, pass, "
+               "idle_slices, updated_at) VALUES (" + v + ", 'enumerating', '', '', " + stalls + ", " +
+               pass + ", " + idle + ", 1)";
+    };
+    const auto refused = [&](const std::string& sql) {
+        char* message = nullptr;
+        const int rc = sqlite3_exec(raw.get(), sql.c_str(), nullptr, nullptr, &message);
+        sqlite3_free(message);
+        return rc == SQLITE_CONSTRAINT;
+    };
+    const std::vector<std::pair<std::string, std::string>> bad{
+        {"tag_capable 2", "UPDATE volumes SET tag_capable = 2"},
+        {"identity_established -1", "UPDATE volumes SET identity_established = -1"},
+        {"notify_position_set 2", "UPDATE volumes SET notify_position_set = 2"},
+        {"coverage_generation -1", "UPDATE volumes SET coverage_generation = -1"},
+        {"state 'partial'", "UPDATE volumes SET state = 'partial'"},
+        {"depth -1", "UPDATE dirs SET depth = -1"},
+        {"doomed 2", "UPDATE dirs SET doomed = 2"},
+        {"incarnation_known 2", file_row("2", "1")},
+        {"size -1", file_row("1", "-1")},
+        {"entries -1", coverage_row("-1", "0")},
+        {"coverage pass -1", coverage_row("0", "-1")},
+        {"stalls -1", progress_row("-1", "1", "0")},
+        {"progress pass 0", progress_row("0", "0", "0")},
+        {"idle_slices -1", progress_row("0", "1", "-1")},
+    };
+    for (const auto& [what, sql] : bad) {
+        INFO("value=" << what);
+        CHECK(refused(sql));
+    }
+    // The same statements with a value in range are stored.
+    raw_exec(raw.get(), "UPDATE volumes SET tag_capable = 1, identity_established = 1, "
+                        "notify_position_set = 1, coverage_generation = 0");
+    raw_exec(raw.get(), file_row("0", "0").c_str());
+    raw_exec(raw.get(), coverage_row("0", "0").c_str());
+    raw_exec(raw.get(), progress_row("0", "1", "0").c_str());
+    CHECK(count_of(s, "SELECT count(*) FROM files") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM coverage") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM baseline_progress") == "1");
+}
+
 TEST_CASE("imprint db: a store that is not in WAL mode refuses the open", "[imprint][db][open]") {
     CHECK_FALSE(wal_mode_refusal("wal").has_value());
     for (const char* mode : {"delete", "memory", "truncate", "off", "WAL", ""}) {
