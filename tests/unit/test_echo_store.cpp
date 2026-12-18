@@ -2445,12 +2445,88 @@ TEST_CASE("EchoDatabase (Windows): a foreign-owned echo.db refuses the open",
     CHECK(EchoDatabase::open(d.db).has_value());
 }
 
+// The refusals of the DACL and hardening passes (#10399). A store that cannot be shown to be
+// owner-only is not opened, and each refusal says what it leaves.
+TEST_CASE("EchoDatabase (Windows): an owner-only DACL that was not built refuses before anything "
+          "is touched",
+          "[echo][store][lifecycle][hardening]") {
+    AclDir d;
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    const auto listing = [&] {
+        std::map<std::string, std::uintmax_t> entries;
+        for (const auto& e : fs::directory_iterator(d.dir.path))
+            entries[e.path().filename().string()] = e.is_regular_file() ? e.file_size() : 0;
+        return entries;
+    };
+    const auto before_listing = listing();
+    const auto before_bytes = read_file(d.db);
+    REQUIRE(before_listing.contains("echo.db"));
+
+    OpenSeams seams;
+    seams.dacl_build_error = ERROR_ACCESS_DENIED;
+    auto refused = EchoDatabase::open(d.db, seams);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("owner-only DACL for echo.db was not built (error 5)") !=
+          std::string::npos);
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
+    CHECK(listing() == before_listing); // no sidecar created, nothing moved
+    CHECK(read_file(d.db) == before_bytes);
+    CHECK(EchoDatabase::open(d.db).has_value()); // the fault removed, the next open works
+}
+
+TEST_CASE("EchoDatabase (Windows): an echo.db that withholds WRITE_DAC is refused and stays in "
+          "place",
+          "[echo][store][lifecycle][hardening]") {
+    AclDir d;
+    ShutOutGuard guard{d.dir.path};
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    set_only_dacl(d.db, FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                  {kSystem, token_user_sid(), "S-1-3-4"});
+    REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_SUCCESS);
+    REQUIRE(open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED);
+    const auto bytes = read_file(d.db);
+
+    auto refused = EchoDatabase::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("could not be shown to be owner-only") != std::string::npos);
+    CHECK(refused.error().find("keeps its current ACL") != std::string::npos); // the cause
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
+    CHECK(read_file(d.db) == bytes);
+    for (const auto& e : fs::directory_iterator(d.dir.path)) {
+        const std::string name = e.path().filename().string();
+        CHECK_FALSE(name.starts_with("echo.db.corrupt-")); // nothing was quarantined
+        CHECK_FALSE(name.starts_with("echo.db.planted-"));
+    }
+    CHECK(open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED); // it kept its ACL
+}
+
+TEST_CASE("EchoDatabase (Windows): a sidecar replaced before a refusal is named in it",
+          "[echo][store][lifecycle][hardening]") {
+    if (!enable_restore_privilege())
+        SKIP("SeRestorePrivilege unavailable");
+    AclDir d;
+    ShutOutGuard guard{d.dir.path};
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    set_only_dacl(d.db, FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                  {kSystem, token_user_sid(), "S-1-3-4"});
+    const fs::path wal = d.file("-wal");
+    { std::ofstream plant(wal, std::ios::binary | std::ios::trunc); }
+    set_owner(wal, kUsers); // foreign: the pass replaces it, then the main file's refusal stands
+
+    auto refused = EchoDatabase::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("keeps its current ACL") != std::string::npos);
+    CHECK(refused.error().find("replaced ") != std::string::npos);
+    CHECK(refused.error().find("echo.db-wal") != std::string::npos);
+}
+
 // The counterpart of the mode-000 case (#7470): KvStore moves aside a kv_store.db that denies the
 // agent account all access, but EchoDatabase::open does not move such an echo.db (the
 // corrupt-database quarantine and the tar.db adoption step are separate). The shared pass reports
-// it as `main_access_denied`, echo ignores that, and the open fails at SQLite as before.
+// it as `main_access_denied` and as incomplete hardening, and the open refuses before SQLite is
+// asked for the file.
 TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all access is not "
-          "moved and fails the open as before",
+          "moved and is refused unopened",
           "[echo][store][lifecycle][hardening]") {
     AclDir d;
     const BackupRestoreOff privileges_off; // the cases above leave SeRestorePrivilege on
@@ -2468,10 +2544,10 @@ TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all 
         SKIP("SeRestorePrivilege unavailable");
     REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_ACCESS_DENIED); // premise
 
-    // Slow by SQLite's own Windows open retry.
     auto refused = EchoDatabase::open(d.db);
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().find("failed to open echo.db") != std::string::npos);
+    CHECK(refused.error().find("could not be shown to be owner-only") != std::string::npos);
+    CHECK(refused.error().find("echo.db was not opened") != std::string::npos);
 
     // Still at its name, the same size (read from the listing: a shut-out file refuses an open),
     // nothing was moved aside, and no -wal or -shm was created beside it.

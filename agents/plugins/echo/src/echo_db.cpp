@@ -424,10 +424,19 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //  - A foreign-owned or hard-linked echo.db REFUSES the open. So does one that cannot be opened
 //    to check it, for any answer but access denied to both opens, before any sidecar is looked
 //    at. One that answers access denied to both opens is reported by the shared pass as
-//    `main_access_denied`: echo ignores that, the pass removes and creates nothing beside it, and
-//    the open then fails at SQLite. EchoDatabase::open moves aside none of these (KvStore moves
-//    its store aside instead). The corrupt-database quarantine and the tar.db adoption step are
-//    separate, and each can move an echo.db.
+//    `main_access_denied` and as incomplete hardening: the pass removes and creates nothing
+//    beside it, and the open refuses on the incomplete hardening. EchoDatabase::open moves aside
+//    none of these (KvStore moves its store aside instead). The corrupt-database quarantine and
+//    the tar.db adoption step are separate, and each can move an echo.db.
+//  - Fail closed (the routed-concern row for Echo, clause 1): the open also REFUSES when the
+//    owner-only DACL could not be built, and when either pass (before SQLite opens the file, and
+//    at the end of open) reports that a file kept the ACL it had or that its owner could not be
+//    read, since such a store cannot be shown to be owner-only. What a refusal leaves depends on
+//    where it falls. Before the open, echo.db is not opened, read or moved; the one change the
+//    shared pass can have made is the replacement it makes for every caller, of a sidecar that
+//    failed the owner or link test beside an echo.db that is the agent's own, and the refusal
+//    text names it. At the end of open the schema steps have run, the connection is closed and
+//    nothing is moved or quarantined.
 //  - RESIDUAL (#1527): both the pass and refuse_linked_db_files judge the directory ENTRY, and
 //    SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
 //    link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
@@ -454,17 +463,36 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //    host, for a service account after LocalSystem).
 
 // The shared pass returns notes; this is where Echo logs them, under its own prefix. Returns the
-// pass's refusal message when one must stop the open, else nullopt: an echo.db that is
-// foreign-owned or hard-linked, or that could not be opened to check it; a sidecar that fails
-// the owner or link test beside an echo.db not established as the agent's own (it is left in
-// place); or a sidecar entry that could not be removed or re-created. `main_not_ours` and
-// `main_access_denied` are deliberately ignored: this open moves neither.
+// text of the refusal when the pass or its result must stop the open, else nullopt: an echo.db
+// that is foreign-owned or hard-linked, or that could not be opened to check it; a sidecar that
+// fails the owner or link test beside an echo.db not established as the agent's own (it is left
+// in place); a sidecar entry that could not be removed or re-created; or a file the pass could
+// not show to be owner-only (`hardening_incomplete`). `outcome` says what the open leaves, which
+// depends on where this pass runs. The notes follow the cause, so a sidecar the pass replaced
+// before it stopped is named. `main_not_ours` and `main_access_denied` are deliberately ignored:
+// this open moves neither.
 std::optional<std::string> secure_echo_db_files(const std::filesystem::path& db,
-                                               yuzu::win::OwnerOnlyDbDacl& dacl) {
+                                               yuzu::win::OwnerOnlyDbDacl& dacl,
+                                               std::string_view outcome) {
     auto secured = yuzu::win::secure_db_files(db, dacl, "echo.db");
     for (const auto& note : secured.notes)
         spdlog::warn("EchoDatabase: {}", note);
-    return std::move(secured.refusal);
+    if (secured.refusal)
+        return std::move(secured.refusal);
+    if (!secured.hardening_incomplete)
+        return std::nullopt;
+    std::string text = std::format("echo.db at {} could not be shown to be owner-only ({}); {}",
+                                   yuzu::win::from_wide(db.c_str()),
+                                   secured.incomplete_note.value_or("see the log"), outcome);
+    std::string others;
+    for (const auto& note : secured.notes) {
+        if (secured.incomplete_note && note == *secured.incomplete_note)
+            continue;
+        others += others.empty() ? note : "; " + note;
+    }
+    if (!others.empty())
+        text += std::format(" (the pass also reported: {})", others);
+    return text;
 }
 #endif // _WIN32
 
@@ -660,14 +688,17 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
     // Create or re-secure echo.db, -wal, -shm and -journal BEFORE SQLite touches them, and
     // refuse a planted file (foreign owner or extra hard link); see the DACL block above.
     yuzu::win::OwnerOnlyDbDacl dacl;
-    if (!dacl.ok()) {
-        // Without the DACL there is no token user to compare owners against, so the foreign-owner
-        // and hard-link checks on echo.db and its sidecars are skipped as well.
-        spdlog::warn("EchoDatabase: owner-only DACL not built (error {}); echo.db keeps the "
-                     "directory's inherited ACL, and the owner and hard-link checks are skipped",
-                     dacl.build_error());
+    if (seams.dacl_build_error || !dacl.ok()) {
+        // Without the DACL there is no protected descriptor to give the files and no token user to
+        // compare owners against: a store that cannot be shown to be owner-only is not opened.
+        // Nothing has been opened, read, created or moved when this answers.
+        const DWORD error = seams.dacl_build_error ? static_cast<DWORD>(*seams.dacl_build_error)
+                                                   : dacl.build_error();
+        return std::unexpected(std::format(
+            "the owner-only DACL for echo.db was not built (error {}); echo.db was not opened",
+            error));
     }
-    if (auto refusal = secure_echo_db_files(path, dacl))
+    if (auto refusal = secure_echo_db_files(path, dacl, "echo.db was not opened"))
         return std::unexpected(*refusal);
 #endif
 
@@ -814,7 +845,8 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
             return std::unexpected(*refusal);
 #ifdef _WIN32
         // The quarantine rename left no echo.db: pre-create it (and any sidecar) protected again.
-        if (auto refusal = secure_echo_db_files(path, dacl))
+        if (auto refusal = secure_echo_db_files(
+                path, dacl, "the corrupt echo.db stays moved aside, and no new echo.db was opened"))
             return std::unexpected(*refusal);
 #endif
         if (auto reopened = open_main(); !reopened) {
@@ -1338,7 +1370,7 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
     // database SQLite deletes the pre-created -wal and recreates it with the inherited ACL on
     // the first write. This end-of-open pass closes that one-time window and refuses a foreign
     // file raced in meanwhile. `db` owns raw_db, so returning here closes it.
-    if (auto refusal = secure_echo_db_files(path, dacl))
+    if (auto refusal = secure_echo_db_files(path, dacl, "the connection to echo.db was closed"))
         return std::unexpected(*refusal);
 #endif
 
