@@ -3,8 +3,8 @@
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the request, enqueue service and request store test files
-are compiled with the compile commands of an existing build directory, the runner's own main, and linked against that build's libraries; only those objects
-come from the copy. The real files are only ever read: their SHA-256 is checked before and after.
+are compiled with the compile commands of an existing build directory, the runner's own main,
+and linked against that build's libraries; only those objects come from the copy. The real files are only ever read: their SHA-256 is checked before and after.
 The wiring mutants are judged by the seam gate's check 15 on the patched server.cpp text, not by
 a build.
 
