@@ -314,9 +314,22 @@ batches, a `volume_replaced` gap row recorded and its walk begun again as the ba
   call (ADR-3019 D6): a read, write, sync or file lock inside SQLite, the file checks of an open and the close
   of the store wait for the disk. A shutdown waiting on one ends at the agent's shutdown deadline, where the
   process exits with code 4; a `configure` still running is waited for outside that deadline, and a thread
-  inside an uninterruptible disk wait can still delay the exit. The measured store-call, pass-length and
-  large-directory figures are not stated here: this page names no figure it has not measured, and the walk and
-  hash deadlines on a rotating disk and on a Windows cold cache are unmeasured (ADR-3008 D6).
+  inside an uninterruptible disk wait can still delay the exit. The walk and hash deadlines on a rotating disk
+  and on a Windows cold cache are unmeasured (ADR-3008 D6).
+- **Measured figures** (2026-12-18, debug builds, probe programs that are not committed; the whole account and what
+  each host was is in ADR-3008 D6). Windows (one Windows 11 host, an NTFS volume on a virtual disk, warm cache,
+  stamp and hash taken at commit 1b3665a84b): a page of 50,000 names 405 ms on the first read and about 366 ms
+  warm (deadline 60,000 ms); a stamp, worst of 20, 0.61 ms (deadline 10,000 ms); a 1 GiB hash at duty 50 33.3 s
+  and 33.6 s; a directory of 100,000 names 1.17 s raw listing, and 604.7 s for the baseline's enumeration of the
+  tree holding it (103,609 entries over 260 steps, duty-paced); `ImprintDb::open` of a 3.5 GB store of
+  10,700,000 files 362.8 s against the 515 s deadline computed for that size (a ratio of 1.42, below four times),
+  and the slowest store call, `evict_coldest` of 1,000 names, 4.93 s against its 30 s deadline. Linux (one WSL2
+  host, ext4 on a virtual disk, root): a page of 50,000 names, worst of 10, 178 ms warm and 228 ms cold; a
+  directory of 100,000 names 584 ms warm and 616 ms cold in three pages; a stamp, worst of 50,000, 13.3 ms warm
+  and 2.1 ms cold; a 1 GiB hash at duty 50, worst of 3, 27.4 s warm and 27.5 s cold, and 27.3 s under a cgroup
+  limit of 100 MB/s and 150 IOPS, which the paced hash (about 39 MiB/s) stays below. Not measured: a physical
+  rotating disk, a Windows cold cache, the length of a reconcile pass, a network filesystem, a 4 GiB file, a
+  saturating load, a release build and a non-root uid.
 - A file whose hash timed out is pending and is retried by the hourly rule above.
 - A directory is listed again from its start by each slice that works in it, so a directory of very many
   names takes many slices, and the removal of names a pass found absent goes at most 500 a slice.
