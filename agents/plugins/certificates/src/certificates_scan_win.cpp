@@ -26,6 +26,7 @@
 
 #include <yuzu/agent/file_content_read.hpp>
 #include <yuzu/agent/win_profile_list_read.hpp>
+#include <yuzu/agent/win_volumes.hpp>
 
 #include <memory>
 #include <optional>
@@ -127,6 +128,23 @@ WindowsFacts read_windows_facts() {
             continue;
         const char letter = static_cast<char>('A' + bit);
         out.drives.push_back({letter, drive_class_of(fsw::live_drive_class(letter))});
+    }
+
+    // The volume behind each letter: ONE bounded names-only listing (ADR-3008; it opens no volume), so two letters of one
+    // volume are known as one. A listing that did not answer, or did not end whole (a failed or capped enumeration), names
+    // no volume and says why; the plan then walks no drive.
+    const auto names = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
+    if (const auto gap = cd::bounded_gap(names.status)) {
+        out.volumes_cause = gap->reason;
+    } else if (names.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete) {
+        out.volumes_cause = "read_failed";
+    } else {
+        std::vector<VolumeMounts> listed; // a volume whose mount points could not be read names no letter
+        for (const auto& v : names.volumes)
+            if (!v.unread && !v.mounts_error)
+                listed.push_back({v.name, v.mount_points});
+        for (WinDrive& drive : out.drives)
+            drive.volume = volume_of_letter(drive.letter, listed);
     }
 
     // The profile list, whole: the plan judges it before it drops any record. One bounded call (ADR-3008): a call that

@@ -797,6 +797,31 @@ TEST_CASE("walk windows: the profile list is judged whole before any record is d
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), good_list())));
 }
 
+TEST_CASE("walk windows: the volume behind a drive letter is the one whose mount points hold the letter's root",
+          "[certificates_walk][windows][volumes]") {
+    const std::string a = R"(\\?\Volume{aaaaaaaa-0000-0000-0000-000000000001}\)";
+    const std::string b = R"(\\?\Volume{bbbbbbbb-0000-0000-0000-000000000002}\)";
+    const std::vector<scan::VolumeMounts> listed = {
+        {a, {R"(C:\)", R"(E:\)"}},                // one volume with two letters
+        {b, {R"(D:\)", R"(C:\Mounts\data\)"}},    // a folder mount is not the root of a letter
+        {R"(\\?\Volume{cccccccc-0000-0000-0000-000000000003}\)", {}},
+    };
+    CHECK(scan::volume_of_letter('C', listed) == a);
+    CHECK(scan::volume_of_letter('E', listed) == a);
+    CHECK(scan::volume_of_letter('D', listed) == b);
+    CHECK(scan::volume_of_letter('c', listed) == a); // either case of the letter
+    CHECK(scan::volume_of_letter('F', listed).empty()); // no volume names it
+    CHECK(scan::volume_of_letter('C', {}).empty());
+    // a mount point that is not a letter's root never names one
+    const std::vector<scan::VolumeMounts> odd = {{a, {R"(C:)", R"(C:\x)", R"(\\server\share\)", ""}}};
+    CHECK(scan::volume_of_letter('C', odd).empty());
+    // two volumes that both claim a letter name neither for it; one volume that lists it twice still names itself
+    const std::vector<scan::VolumeMounts> twice = {{a, {R"(C:\)", R"(C:\)"}}};
+    CHECK(scan::volume_of_letter('C', twice) == a);
+    const std::vector<scan::VolumeMounts> rival = {{a, {R"(C:\)"}}, {b, {R"(C:\)"}}};
+    CHECK(scan::volume_of_letter('C', rival).empty());
+}
+
 TEST_CASE("walk windows: an unanswered ProfileList read walks no drive, and the disk stage carries its cause",
           "[certificates_walk][profiles]") {
     auto facts = good_list();

@@ -1632,7 +1632,33 @@ enum class DriveClass { fixed, not_fixed, unknown };
 struct WinDrive {
     char letter = 'C'; ///< upper case, 'A' to 'Z': judge_profile_list compares it with the upper-cased letter of a profile path
     DriveClass cls = DriveClass::unknown;
+    /// The volume (`\\?\Volume{guid}\`) whose mount points hold this letter's root, as the bounded volume listing named it;
+    /// empty when no listed volume names the letter, or when the listing did not answer (WindowsFacts::volumes_cause).
+    std::string volume{};
 };
+
+/// One volume of the bounded volume-names listing: its name and its mount points, UTF-8 (`C:\`, `D:\data\`).
+struct VolumeMounts {
+    std::string name;
+    std::vector<std::string> mount_points;
+};
+
+/// The volume whose mount points hold the root of drive `letter` (`X:\`, either case of the letter), or empty when none
+/// does or when more than one volume claims it. A mount point inside a volume (`D:\data\`) is a folder, not the letter's root.
+[[nodiscard]] inline std::string volume_of_letter(char letter, std::span<const VolumeMounts> volumes) {
+    const auto upper = [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; };
+    const std::string root = {upper(letter), ':', '\\'};
+    std::string found;
+    for (const VolumeMounts& v : volumes)
+        for (const std::string& mount : v.mount_points) {
+            if (mount.size() != root.size() || std::string{upper(mount[0]), mount[1], mount[2]} != root)
+                continue;
+            if (!found.empty() && found != v.name)
+                return {};
+            found = v.name;
+        }
+    return found;
+}
 
 /// What the shell found when it opened one profile's directory without following a reparse point and listed nothing.
 enum class ProfileRoot { ok, absent, link, unknown };
@@ -1748,6 +1774,10 @@ struct ProfileJudgement {
 struct WindowsFacts {
     std::vector<WinDrive> drives;
     ProfileListFacts profiles;
+    /// Why the volume listing gave no answer: the cause token of a bounded call that did not complete (`bounded_gap`), or
+    /// `read_failed` for a listing that did not end whole. Empty: the listing answered and each drive's `volume` is as it
+    /// named it.
+    std::string volumes_cause;
 };
 
 /// Where a plan gets the Windows facts when it is built inside a walk: the snapshot the walk already read, so one slice reads
