@@ -2041,7 +2041,7 @@ TEST_CASE("scan unanswered: the real file source gives the cause and the call re
         CHECK(tree.reads.empty()); // no file of the other two roots was read
         for (const char* root : {"/r1", "/r2", "/r3"})
             CHECK(any_row_has(slice, std::string("coverage|scan:") + root + "|file|inaccessible|" + std::string(cause) + "|"));
-        CHECK(slice.trailer.ends_with("|coverage=partial"));
+        CHECK(slice.trailer.contains("|coverage=partial|"));
         // the control: the reader answering, every root is read
         FakeTree answered;
         for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
@@ -2051,7 +2051,7 @@ TEST_CASE("scan unanswered: the real file source gives the cause and the call re
             whole.push_back(scan::scan_source({root, 2}, answered.leg(), nullptr));
         const Slice read = run_slice_rows(std::move(whole), req);
         CHECK(answered.reads.size() == 3);
-        CHECK(read.trailer.ends_with("|coverage=complete"));
+        CHECK(read.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     }
 }
 
@@ -4058,7 +4058,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
                    }).exit_code;
         },
         [&] {
-            recovery.push_back(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000", std::nullopt, false));
+            recovery.push_back(::yuzu::shared::cert::trailer_row("discover", "internal_error", "action_failed", 0, "00000000", std::nullopt, {}));
         },
         [&] { ++statuses; }, "scan");
     log.stop();

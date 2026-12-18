@@ -433,7 +433,7 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
     CHECK(result.exit_code == 0);
     REQUIRE_FALSE(rows.empty());
     CHECK(rows.back().starts_with("discover|ok|-|seq=1|q="));
-    CHECK(rows.back().ends_with("|coverage=complete"));
+    CHECK(rows.back().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     std::size_t certs = 0, occs = 0, bytes_rows = 0, exts = 0;
     for (const auto& r : rows) {
         if (r.starts_with("cert|")) ++certs;
@@ -502,7 +502,7 @@ TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row a
     write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
     const auto rows = driver_rows(root);
     REQUIRE_FALSE(rows.empty());
-    CHECK(rows.back().ends_with("|coverage=partial")); // the unreadable block is a gap, never a clean sweep
+    CHECK(rows.back().contains("|coverage=partial|")); // the unreadable block is a gap, never a clean sweep
     std::size_t certs = 0, coverage_partial = 0;
     const std::string key_hex = sc::der::hex({reinterpret_cast<const unsigned char*>(key_der.data()), key_der.size()});
     for (const auto& r : rows) {
@@ -527,7 +527,7 @@ TEST_CASE("discover file leg: a CERTIFICATE block holding a malformed certificat
     write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
     const auto rows = driver_rows(root);
     REQUIRE_FALSE(rows.empty());
-    CHECK(rows.back().ends_with("|coverage=complete")); // nothing was left unread
+    CHECK(rows.back().ends_with("|coverage=complete|gaps=0|not_attempted=0")); // nothing was left unread
     const std::string id = object_id_of(bad);
     std::size_t certs = 0, bad_cert = 0, bad_fields = 0, bad_bytes = 0;
     for (const auto& r : rows) {
@@ -997,7 +997,7 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
     std::vector<std::string> rows;
     (void)cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
     REQUIRE_FALSE(rows.empty());
-    CHECK(rows.back().ends_with("|coverage=complete"));
+    CHECK(rows.back().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(rows.front() == "coverage|win:CurrentUser\\SmartCardRoot|user|complete|absent|objects=0");
 }
 
@@ -1068,7 +1068,7 @@ TEST_CASE("discover windows profile plan: an unloaded profile is one not_attempt
     REQUIRE(rows.size() == 2);
     CHECK(rows[0] == std::string("coverage|win:profile:") + kSid1 + "|user|not_attempted|profile_hive_not_loaded|objects=0");
     CHECK(rows[1].starts_with("discover|"));
-    CHECK(rows[1].ends_with("|coverage=partial"));
+    CHECK(rows[1].contains("|coverage=partial|"));
 }
 
 TEST_CASE("discover windows profile plan: a loaded profile is skipped only when the Users names carry it",
@@ -1159,7 +1159,7 @@ TEST_CASE("discover windows profile plan: a failed walk is partial even when eve
     const auto rows = plan_rows(steps);
     REQUIRE(rows.size() == 2);
     CHECK(rows[0] == "coverage|win:profiles|user|inaccessible|read_failed|objects=0");
-    CHECK(rows[1].ends_with("|coverage=partial"));
+    CHECK(rows[1].contains("|coverage=partial|"));
 }
 
 TEST_CASE("discover windows profile plan: a cut list is the names row alone, not also a failed walk",

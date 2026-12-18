@@ -1837,13 +1837,13 @@ struct SliceAnswer {
         : write(w), req(*env.request),
           q8(sc::der::hex(std::span<const unsigned char>(env.request->query_hash.data(), 4))) {}
 
-    void trailer(std::string_view status, std::string_view reason, std::uint64_t seq, bool complete) {
-        write(sc::trailer_row(status, reason, seq, q8, req.as_of, complete));
+    void trailer(std::string_view status, std::string_view reason, std::uint64_t seq, const sc::TrailerCounts& counts = {}) {
+        write(sc::trailer_row("discover", status, reason, seq, q8, req.as_of, counts));
         result.status = std::string(status);
         result.reason = std::string(reason);
     }
     [[nodiscard]] SliceResult invalid(std::string_view reason) {
-        trailer("invalid", reason, 0, false);
+        trailer("invalid", reason, 0);
         result.exit_code = 1;
         return result;
     }
@@ -1892,7 +1892,7 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
     if (!req.error.empty())
         return ans.invalid(req.error);
     if (!st::key_is_set(env.key.value)) {
-        ans.trailer("internal_error", "key_unavailable", 0, false);
+        ans.trailer("internal_error", "key_unavailable", 0);
         return ans.result;
     }
     if (!req.cursor.empty()) {
@@ -1908,7 +1908,7 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
         if (const std::string_view why = env.busy_reason(); !why.empty()) {
             if (!req.cursor.empty())
                 ans.write(sc::cursor_row(req.cursor));
-            ans.trailer("busy", why, cur.sequence, false);
+            ans.trailer("busy", why, cur.sequence);
             return ans.result;
         }
     }
@@ -2085,7 +2085,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
     if (s.failed) {
         if (!ans.req.cursor.empty())
             s.write(sc::cursor_row(ans.req.cursor));
-        ans.trailer("internal_error", "slice_failed", cur.sequence, false);
+        ans.trailer("internal_error", "slice_failed", cur.sequence);
         return ans.result;
     }
     s.next.prior_gaps = s.gaps;
@@ -2093,12 +2093,13 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
     if (s.ended) {
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
-            ans.trailer("internal_error", "cursor_unavailable", cur.sequence, false);
+            ans.trailer("internal_error", "cursor_unavailable", cur.sequence);
             return ans.result;
         }
         s.write(sc::cursor_row(token));
     }
-    ans.trailer("ok", "", s.next.sequence, s.gaps == 0);
+    const auto not_attempted = std::ranges::count_if(s.runs, [](const SourceRun& r) { return r.tally.state() == CoverageState::not_attempted; });
+    ans.trailer("ok", "", s.next.sequence, {!s.ended, s.gaps, static_cast<std::uint32_t>(not_attempted)});
     return ans.result;
 }
 
@@ -2143,7 +2144,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             plan = stages[sg].make_plan();
         } catch (...) {
             if (first_stage) { // nothing was written: the cursor that was sent is still the one to send
-                ans.trailer("internal_error", "plan_failed", cur.sequence, false);
+                ans.trailer("internal_error", "plan_failed", cur.sequence);
                 return ans.result;
             }
             park();
@@ -2160,7 +2161,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         if (resumed_stage && (cur.plan != plan_h || cur.source_index > plan.size())) {
             if (cur.plan != plan_h && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
                 write(sc::cursor_row(req.cursor));
-                ans.trailer("busy", plan_unanswered, cur.sequence, false); // nothing was read
+                ans.trailer("busy", plan_unanswered, cur.sequence); // nothing was read
                 return ans.result;
             }
             return ans.invalid("bad_cursor");

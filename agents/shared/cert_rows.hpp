@@ -18,7 +18,7 @@
  *   coverage|source_id|source_kind|state|reasons|objects=n
  *   gap|source_id|reason|at
  *   cursor|token
- *   discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial
+ *   discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial|gaps=n|not_attempted=n
  *
  * VALUE REPRESENTATION. Two cases, never mixed. (1) A value read from the object's own bytes (ext, field,
  * name, san): `off|len` name the span of its encoded value in the object, `-|-` for a computed value; a
@@ -513,16 +513,33 @@ static_assert(3 + 3 + kEscape * (kMaxCoverageIdBytes + kToken + kMaxGapAtBytes) 
     return row;
 }
 
-/// The trailer: `discover|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial`.
-[[nodiscard]] inline std::string trailer_row(std::string_view status, std::string_view reason, std::uint64_t seq,
-                                             std::string_view query8, std::optional<std::int64_t> as_of, bool complete) {
-    std::string row = "discover";
+/// What a trailer says about the whole call so far: whether the plan is finished, and how many of its sources ended
+/// with a gap (`partial` or `inaccessible`) and how many were never attempted. A source is counted once, however many
+/// slices it spans.
+struct TrailerCounts {
+    bool finished = false;
+    std::uint32_t gaps = 0;
+    std::uint32_t not_attempted = 0;
+    /// `coverage=complete` is the one verdict this rule gives: the plan is finished and no source ended with a gap or
+    /// was left unattempted.
+    [[nodiscard]] constexpr bool complete() const noexcept { return finished && gaps == 0 && not_attempted == 0; }
+};
+
+/// The one trailer of every action: `<kind>|status|reason|seq=n|q=8hex|as_of=..|coverage=complete-or-partial|gaps=n|
+/// not_attempted=n`. `kind` is `discover` for discover, scan and walk and `protocols` for protocols; `as_of` is `-`
+/// for an action that has none.
+[[nodiscard]] inline std::string trailer_row(std::string_view kind, std::string_view status, std::string_view reason,
+                                             std::uint64_t seq, std::string_view query8, std::optional<std::int64_t> as_of,
+                                             const TrailerCounts& counts) {
+    std::string row(kind);
     detail::put(row, status, kToken);
     detail::put(row, reason.empty() ? "-" : reason, kToken);
     row += "|seq=" + std::to_string(seq);
     row += "|q=" + std::string(query8.substr(0, 8));
     row += "|as_of=" + (as_of ? der::rfc3339_from_epoch(*as_of) : std::string("-"));
-    row += complete ? "|coverage=complete" : "|coverage=partial";
+    row += counts.complete() ? "|coverage=complete" : "|coverage=partial";
+    row += "|gaps=" + std::to_string(counts.gaps);
+    row += "|not_attempted=" + std::to_string(counts.not_attempted);
     return row;
 }
 

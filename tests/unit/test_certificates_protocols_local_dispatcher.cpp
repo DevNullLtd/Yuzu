@@ -186,7 +186,7 @@ TEST_CASE("certificates plugin: protocols answers busy|call_in_progress while it
         REQUIRE(rows.size() == 1); // the trailer alone: no boundary was built, nothing was read
         INFO(rows[0]);
         CHECK(rows[0].starts_with("protocols|busy|call_in_progress|seq=0|q="));
-        CHECK(rows[0].ends_with("|coverage=partial"));
+        CHECK(rows[0].contains("|coverage=partial|"));
     }
     plugin->descriptor->shutdown(ctx.get());
 }
@@ -215,7 +215,7 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
         const auto rows = captured_rows(r.captured);
         REQUIRE_FALSE(rows.empty());
         const auto trailer = columns(rows.back());
-        REQUIRE(trailer.size() == 6);
+        REQUIRE(trailer.size() == 9);
         CHECK(trailer[0] == "protocols");
         if (trailer[1] == "busy") { // a loaded host answers busy: valid, and nothing more is asserted
             WARN("the host answered busy to the load reading: the rows of this answer were not asserted");
@@ -225,7 +225,10 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
         CHECK(trailer[1] == "ok");
         CHECK(trailer[3].starts_with("seq="));
         CHECK(trailer[4].starts_with("q="));
-        CHECK((trailer[5] == "coverage=complete" || trailer[5] == "coverage=partial"));
+        CHECK(trailer[5] == "as_of=-");
+        CHECK((trailer[6] == "coverage=complete" || trailer[6] == "coverage=partial"));
+        CHECK(trailer[7].starts_with("gaps="));
+        CHECK(trailer[8].starts_with("not_attempted="));
         cursor.clear();
         for (const auto& row : rows) {
             const auto kind = columns(row)[0];

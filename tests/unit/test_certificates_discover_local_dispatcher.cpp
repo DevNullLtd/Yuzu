@@ -258,7 +258,7 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
         REQUIRE(trailer.starts_with("discover|"));
         trailers.push_back(trailer);
         const auto t = columns(trailer);
-        REQUIRE(t.size() == 7);
+        REQUIRE(t.size() == 9);
         if (t[1] == "busy") { // a loaded host: the same cursor is returned, nothing was read
             CHECK(t[2] == "device_busy");
             CHECK(t[6] == "coverage=partial");
@@ -268,6 +268,8 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
         REQUIRE(t[1] == "ok");
         CHECK(t[4].size() == 10); // q=8hex
         CHECK((t[6] == "coverage=complete" || t[6] == "coverage=partial"));
+        CHECK(t[7].starts_with("gaps="));
+        CHECK(t[8].starts_with("not_attempted="));
         std::string next;
         for (const auto& row : rows) {
             const auto c = columns(row);
@@ -523,7 +525,7 @@ TEST_CASE("certificates plugin: discover and scan answer busy|call_in_progress w
         REQUIRE(rows.size() == 1);
         INFO(rows[0]);
         CHECK(rows[0].starts_with("discover|busy|call_in_progress|seq=0|q="));
-        CHECK(rows[0].ends_with("|coverage=partial"));
+        CHECK(rows[0].contains("|coverage=partial|"));
         CHECK(busy_count() == std::optional<std::string>{std::to_string(++busy)});
         // a forged cursor is refused first, as without a held slot
         const auto bad = run(*plugin, action, {{"cursor", forged}});

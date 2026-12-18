@@ -963,7 +963,7 @@ TEST_CASE("protocols request: an implementation known on another OS answers ok w
     CHECK(a.exit_code == 0);
     CHECK(a.lines.size() == 1);
     CHECK(a.trailer.starts_with("protocols|ok|no_source_here|"));
-    CHECK(a.trailer.ends_with("|coverage=complete"));
+    CHECK(a.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(w.boundary_builds == 0);
     CHECK(w.busy_reads == 0);
 }
@@ -1081,11 +1081,11 @@ TEST_CASE("protocols paging: a plan that exceeds one slice is delivered once and
     // every slice but the last ends with a cursor and a partial trailer; the last is complete
     for (std::size_t i = 0; i + 1 < slices.size(); ++i) {
         CHECK_FALSE(slices[i].cursor.empty());
-        CHECK(slices[i].trailer.ends_with("|coverage=partial"));
+        CHECK(slices[i].trailer.contains("|coverage=partial|"));
     }
     CHECK(slices.back().cursor.empty());
     CHECK(slices.back().trailer.starts_with("protocols|ok|-|"));
-    CHECK(slices.back().trailer.ends_with("|coverage=complete"));
+    CHECK(slices.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     // a slice that only continues names no gap of its own, whatever its trailer says: it counts `ok`
     for (const auto& a : slices)
         CHECK_FALSE(a.slice_gap);
@@ -1148,7 +1148,7 @@ TEST_CASE("protocols paging: a digest mismatch at the cursor row ends the source
             for (const char* key : {"|b0|", "|b1|", "|b2|"}) // source b's keys; every row of this fixture has role both
                 b_rows += l.find(key) != std::string::npos ? 1 : 0;
     CHECK(b_rows == 3);
-    CHECK(rest.back().trailer.ends_with("|coverage=partial")); // the changed source is a gap
+    CHECK(rest.back().trailer.contains("|coverage=partial|")); // the changed source is a gap
 }
 
 TEST_CASE("protocols paging: a binding whose resolve answer differs between slices does not read as a changed source",
@@ -1201,14 +1201,14 @@ TEST_CASE("protocols resume: a source that now ends before the cursor row is par
         last = w.run(cursor);
         cursor = last.cursor;
     }
-    CHECK(last.trailer.ends_with("|coverage=partial"));
+    CHECK(last.trailer.contains("|coverage=partial|"));
 
     // control: the unchanged source resumes and the run ends complete
     World c;
     c.plan = {scripted("t.a", Family::tls, "a", rows_script(100)), scripted("t.b", Family::tls, "b", rows_script(2, "b"))};
     c.small_slice(30);
     const auto slices = c.run_all();
-    CHECK(slices.back().trailer.ends_with("|coverage=complete"));
+    CHECK(slices.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
 TEST_CASE("protocols resume: a source gone on resume, or ending exactly at the cursor row, is judged by its prefix",
@@ -1225,7 +1225,7 @@ TEST_CASE("protocols resume: a source gone on resume, or ending exactly at the c
     script->why = reason::absent;
     const auto gone = w.run(first.cursor);
     CHECK(gone.first("coverage|").find("|partial|source_changed|") != std::string::npos);
-    CHECK(gone.trailer.ends_with("|coverage=partial"));
+    CHECK(gone.trailer.contains("|coverage=partial|"));
 
     // exactly at the cursor row, with the same prefix: validated, complete, no row repeated, no gap
     World e;
@@ -1239,14 +1239,14 @@ TEST_CASE("protocols resume: a source gone on resume, or ending exactly at the c
     const auto same = e.run(head.cursor);
     CHECK(same.with("proto|").empty());
     CHECK(same.first("coverage|").find("|t.a|file|complete|") != std::string::npos);
-    CHECK(same.trailer.ends_with("|coverage=complete"));
+    CHECK(same.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 
     // the same length with a different prefix: partial, source_changed
     auto changed = rows_script(written, "z");
     six->rows = changed->rows;
     const auto diff = e.run(head.cursor);
     CHECK(diff.first("coverage|").find("|partial|source_changed|") != std::string::npos);
-    CHECK(diff.trailer.ends_with("|coverage=partial"));
+    CHECK(diff.trailer.contains("|coverage=partial|"));
 }
 
 TEST_CASE("protocols resume: a source that fails before the cursor row keeps its own reason and is never complete",
@@ -1262,7 +1262,7 @@ TEST_CASE("protocols resume: a source that fails before the cursor row keeps its
     script->why = reason::permission_denied;
     const auto second = w.run(first.cursor);
     CHECK(second.first("coverage|").find("|t.a|file|inaccessible|permission_denied|") != std::string::npos);
-    CHECK(second.trailer.ends_with("|coverage=partial")); // a gap
+    CHECK(second.trailer.contains("|coverage=partial|")); // a gap
 }
 
 TEST_CASE("protocols paging: a clock that expires before the cursor row closes the source and names the next",
@@ -1288,7 +1288,7 @@ TEST_CASE("protocols paging: a clock that expires before the cursor row closes t
         cursor = last.cursor;
     }
     CHECK(after->reads >= 1);
-    CHECK(last.trailer.ends_with("|coverage=partial"));
+    CHECK(last.trailer.contains("|coverage=partial|"));
 }
 
 TEST_CASE("protocols paging: a source that throws is partial, source_failed, and later sources still answer",
@@ -1301,7 +1301,7 @@ TEST_CASE("protocols paging: a source that throws is partial, source_failed, and
     CHECK(a.exit_code == 0);
     CHECK(a.first("coverage|").find("|t.boom|file|partial|source_failed|") != std::string::npos);
     CHECK(a.with("proto|").size() == 3); // one row of the failed source (written before it threw) and two of the next
-    CHECK(a.trailer.ends_with("|coverage=partial"));
+    CHECK(a.trailer.contains("|coverage=partial|"));
 }
 
 TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols][action]") {
@@ -1312,7 +1312,7 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
     unsupported->why = reason::no_fixed_location;
     u.plan = {scripted("t.u", Family::tls, "a", unsupported, "unsupported")};
     const auto a = u.run();
-    CHECK(a.trailer.ends_with("|coverage=complete"));
+    CHECK(a.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(a.with("coverage|").size() == 1);
     CHECK(a.first("coverage|").find("|t.u|unsupported|unsupported|no_fixed_location|") != std::string::npos);
 
@@ -1331,7 +1331,7 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
         n.plan = {scripted("t.n", Family::tls, "a", script)};
         const auto r = n.run();
         INFO(why.view());
-        CHECK(r.trailer.ends_with(trailer_ok ? "|coverage=complete" : "|coverage=partial"));
+        CHECK(r.trailer.contains(trailer_ok ? "|coverage=complete|" : "|coverage=partial|"));
     }
 
     // an inaccessible source in slice 1 keeps the LAST slice partial
@@ -1343,7 +1343,7 @@ TEST_CASE("protocols trailer: only a gap makes the answer partial", "[protocols]
     i.small_slice(8);
     const auto slices = i.run_all();
     REQUIRE(slices.size() > 1);
-    CHECK(slices.back().trailer.ends_with("|coverage=partial"));
+    CHECK(slices.back().trailer.contains("|coverage=partial|"));
     CHECK(slices.front().slice_gap);       // the slice that named the source's gap counts `gapped`
     CHECK_FALSE(slices.back().slice_gap);  // the last slice's own rows name none: it counts `ok`
 
@@ -1368,7 +1368,7 @@ TEST_CASE("protocols busy: one device-load reading, the given cursor echoed, and
     const auto busy = w.run(first.cursor);
     CHECK(busy.cursor == first.cursor);
     CHECK(busy.trailer.starts_with("protocols|busy|device_busy|"));
-    CHECK(busy.trailer.ends_with("|coverage=partial"));
+    CHECK(busy.trailer.contains("|coverage=partial|"));
     CHECK(script->reads == reads);
     CHECK(w.busy_reads == 2); // one reading per slice that got that far
     w.boundary_builds = 0;
@@ -1461,7 +1461,7 @@ TEST_CASE("protocols driver: a binding whose read could not find out ends its so
     ok.plan = {scripted("t.b", Family::tls, "a", bindings_script(ok, 3))};
     const auto clean = ok.run();
     CHECK(clean.first("coverage|").find("|t.b|file|complete|") != std::string::npos);
-    CHECK(clean.trailer.ends_with("|coverage=complete"));
+    CHECK(clean.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 
     // a permission_denied read (the file is there and the agent may not read it)
     World w;
@@ -1469,7 +1469,7 @@ TEST_CASE("protocols driver: a binding whose read could not find out ends its so
     w.cert.status["/etc/ssl/c1.pem"] = ReadStatus::permission_denied;
     const auto a = w.run();
     CHECK(a.first("coverage|").find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
-    CHECK(a.trailer.ends_with("|coverage=partial"));
+    CHECK(a.trailer.contains("|coverage=partial|"));
     const auto rows = a.with("binding|");
     REQUIRE(rows.size() == 3); // the unreadable binding is still a row, with its token
     CHECK(rows[1].find("|unreadable|") != std::string::npos);
@@ -1487,7 +1487,7 @@ TEST_CASE("protocols driver: a binding whose read could not find out ends its so
         INFO(static_cast<int>(status));
         const auto r = s.run();
         CHECK(r.first("coverage|").find("|t.s|file|partial|binding_unresolved|") != std::string::npos);
-        CHECK(r.trailer.ends_with("|coverage=partial"));
+        CHECK(r.trailer.contains("|coverage=partial|"));
     }
     // the control for the find: the thumbprint found ends the source complete
     World f;
@@ -1517,7 +1517,7 @@ TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byt
     REQUIRE(slices.size() >= 2);
     CHECK(slices.front().first("coverage|").find("|continuing|-|") != std::string::npos); // slice 1 only continues
     CHECK(last_coverage(slices).find("|t.b|file|partial|binding_unresolved|") != std::string::npos);
-    CHECK(slices.back().trailer.ends_with("|coverage=partial"));
+    CHECK(slices.back().trailer.contains("|coverage=partial|"));
     CHECK(data_rows(slices).size() == 6); // every binding exactly once
 
     // the control: the same plan with every certificate readable ends complete
@@ -1527,7 +1527,7 @@ TEST_CASE("protocols driver: the unresolved flag crosses a slice, and a flag byt
     const auto clean = c.run_all();
     REQUIRE(clean.size() >= 2);
     CHECK(last_coverage(clean).find("|t.b|file|complete|") != std::string::npos);
-    CHECK(clean.back().trailer.ends_with("|coverage=complete"));
+    CHECK(clean.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 
     // a cursor sealed with an unresolved byte of 2 is refused before any boundary call; 1 and 0 are believed
     const auto query = parse_protocols_request([](std::string_view) { return std::string{}; }).query_hash;
@@ -1572,7 +1572,7 @@ TEST_CASE("protocols driver: a binding refused by the byte budget does not carry
     }
     // the refused row's gap died with it: it was resolved again and read, so the source ends complete
     CHECK(last.first("coverage|").find("|t.b|file|complete|") != std::string::npos);
-    CHECK(last.trailer.ends_with("|coverage=complete"));
+    CHECK(last.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
 TEST_CASE("protocols driver: a read cut by the clock writes no row and the cursor names it", "[protocols][action]") {
@@ -1583,7 +1583,7 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
     CHECK(first.with("binding|").size() == 2); // c0 and c1; the cut row is not written
     REQUIRE_FALSE(first.cursor.empty());
     CHECK(first.first("coverage|").find("|t.b|file|continuing|-|") != std::string::npos);
-    CHECK(first.trailer.ends_with("|coverage=partial"));
+    CHECK(first.trailer.contains("|coverage=partial|"));
     w.cert.status.clear(); // the next slice has time
     const auto second = w.run(first.cursor);
     const auto rows = second.with("binding|");
@@ -1592,7 +1592,7 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
     CHECK(rows[0].find("|resolved|") != std::string::npos);
     CHECK(second.first("coverage|").find("|t.b|file|complete|") != std::string::npos); // nothing was lost, nothing unresolved
     CHECK(second.cursor.empty());
-    CHECK(second.trailer.ends_with("|coverage=complete"));
+    CHECK(second.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1708,7 +1708,7 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
         cursor = all.back().cursor;
     }
     CHECK(data_rows(all).size() == 7);
-    CHECK(all.back().trailer.ends_with("|coverage=complete"));
+    CHECK(all.back().trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 
     // a clock that is out before the first row of a fresh slice: nothing is written and the source is closed
     // source_work_budget (no cursor may repeat), with the next source named
@@ -1723,7 +1723,7 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
     const auto next = f.run(fresh.cursor);
     CHECK(next.with("proto|").size() == 1);
     CHECK(next.cursor.empty());
-    CHECK(next.trailer.ends_with("|coverage=partial")); // the closed source was a gap
+    CHECK(next.trailer.contains("|coverage=partial|")); // the closed source was a gap
 }
 
 TEST_CASE("protocols busy: a held family slot answers call_in_progress with no load reading, and no boundary is built",
@@ -1741,7 +1741,7 @@ TEST_CASE("protocols busy: a held family slot answers call_in_progress with no l
     const auto held = w.run(first.cursor);
     CHECK(held.cursor == first.cursor); // the cursor it was given
     CHECK(held.trailer.starts_with("protocols|busy|call_in_progress|"));
-    CHECK(held.trailer.ends_with("|coverage=partial"));
+    CHECK(held.trailer.contains("|coverage=partial|"));
     CHECK(script->reads == reads);
     CHECK(w.busy_reads == 0);      // the slot answered first: no load was read
     CHECK(w.boundary_builds == 0); // and no boundary was built
@@ -1770,7 +1770,7 @@ TEST_CASE("protocols driver: the work deadline is the clock plus the slice's wor
     CHECK(busy.cursor.empty());
     CHECK(busy.with("cursor|").empty());
     CHECK(busy.trailer.starts_with("protocols|busy|device_busy|seq=0|q="));
-    CHECK(busy.trailer.ends_with("|coverage=partial"));
+    CHECK(busy.trailer.contains("|coverage=partial|"));
     CHECK(b.boundary_builds == 0);
 }
 
@@ -1793,7 +1793,7 @@ TEST_CASE("protocols driver: no key and boundaries that cannot be built are inte
     boom.throw_boundaries = true;
     const auto b = boom.run();
     CHECK(b.trailer.starts_with("protocols|internal_error|boundaries_failed|"));
-    CHECK(b.trailer.ends_with("|coverage=partial"));
+    CHECK(b.trailer.contains("|coverage=partial|"));
     CHECK(b.with("proto|").empty());
     CHECK(read->reads == 0);
 }

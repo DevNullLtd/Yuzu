@@ -489,10 +489,17 @@ TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shap
     CHECK(cert::coverage_row("linux:/etc/ssl/certs", "trust", "inaccessible", "permission_denied", 0) ==
           "coverage|linux:/etc/ssl/certs|trust|inaccessible|permission_denied|objects=0");
     CHECK(cert::cursor_row("cd1.abc.def") == "cursor|cd1.abc.def");
-    CHECK(cert::trailer_row("ok", "", 3, "0123456789abcdef", std::nullopt, true) ==
-          "discover|ok|-|seq=3|q=01234567|as_of=-|coverage=complete");
-    CHECK(cert::trailer_row("invalid", "bad_cursor", 0, "deadbeef", 1767225600, false) ==
-          "discover|invalid|bad_cursor|seq=0|q=deadbeef|as_of=2026-01-01T00:00:00Z|coverage=partial");
+    CHECK(cert::trailer_row("discover", "ok", "", 3, "0123456789abcdef", std::nullopt, {true, 0, 0}) ==
+          "discover|ok|-|seq=3|q=01234567|as_of=-|coverage=complete|gaps=0|not_attempted=0");
+    CHECK(cert::trailer_row("discover", "invalid", "bad_cursor", 0, "deadbeef", 1767225600, {}) ==
+          "discover|invalid|bad_cursor|seq=0|q=deadbeef|as_of=2026-01-01T00:00:00Z|coverage=partial|gaps=0|not_attempted=0");
+    // protocols has no time: as_of is "-"; a finished plan is complete only with both counts zero
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 2, 1}) ==
+          "protocols|ok|-|seq=2|q=00ff00ff|as_of=-|coverage=partial|gaps=2|not_attempted=1");
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 0, 1}).contains("|coverage=partial|"));
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 1, 0}).contains("|coverage=partial|"));
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {false, 0, 0}).contains("|coverage=partial|")); // more slices follow
+    CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 0, 0}).contains("|coverage=complete|"));
     CHECK(cert::kRowKinds.size() == 12);
 }
 

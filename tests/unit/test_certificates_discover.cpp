@@ -315,6 +315,49 @@ std::map<std::string, std::vector<std::string>> coverage_by_source(const Answer&
 
 } // namespace
 
+namespace {
+
+/// A source that answers at once: finished and clean when `failure` is empty, else a failed read with that status.
+cd::Source answering(const std::string& id, std::optional<cd::SourceStatus> failure) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    s.read = [failure](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (failure) {
+            c.ok = false;
+            c.failure = *failure;
+        } else {
+            c.finished = true;
+        }
+        return c;
+    };
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("discover trailer: the gap and not-attempted counts are sources, and complete needs both at zero on a finished plan",
+          "[certificates_discover][trailer]") {
+    const auto trailer_of = [](std::vector<cd::Source> plan) {
+        const cd::Request req = request_of({});
+        return run(env_for(req, &plan), req).trailer();
+    };
+    const std::string tail_clean = "|coverage=complete|gaps=0|not_attempted=0";
+    CHECK(trailer_of({answering("a", std::nullopt), answering("b", std::nullopt)}).ends_with(tail_clean));
+    // a partial and an inaccessible source are gaps; a not-attempted source is the other count
+    CHECK(trailer_of({answering("a", std::nullopt), answering("b", cd::SourceStatus{cd::CoverageState::partial, "walk_budget"})})
+              .ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::inaccessible, "permission_denied"}),
+                      answering("b", cd::SourceStatus{cd::CoverageState::partial, "walk_budget"})})
+              .ends_with("|coverage=partial|gaps=2|not_attempted=0"));
+    const std::string untried = trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::not_attempted, "user_dir_unmeasured"})});
+    CHECK(untried.contains("|coverage=partial|"));
+    CHECK(untried.ends_with("|not_attempted=1"));
+    // an unsupported source is neither
+    CHECK(trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::unsupported, "not_supported_here"})}).ends_with(tail_clean));
+}
+
 TEST_CASE("discover firmware: the kind is a source kind, selects the firmware sources alone, and each leg's firmware sources answer as they state",
           "[certificates_discover][firmware]") {
     // the vocabulary: `firmware` is the seventh kind, and a name that only starts with it is no kind
@@ -492,7 +535,7 @@ TEST_CASE("discover slices: thousands of certificates across slices, every ident
     CHECK(ids.size() == 4000);
     // the final slice states the end of both sources, and a clean search is complete
     const auto& last = answers.back();
-    CHECK(last.trailer().ends_with("|coverage=complete"));
+    CHECK(last.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(last.trailer().starts_with("discover|ok|-|seq="));
     std::map<std::string, std::string> final_state;
     for (const auto& ans : answers)
@@ -818,7 +861,7 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
     CHECK(cov["win:B"][4] == "permission_denied");
     CHECK(cov["win:C"][3] == "complete");
     CHECK(cov["win:C"][5] == "objects=5");
-    CHECK(ans.trailer().ends_with("|coverage=partial")); // a search that reported a gap never ends complete
+    CHECK(ans.trailer().contains("|coverage=partial|")); // a search that reported a gap never ends complete
     CHECK(ans.result.exit_code == 0);                    // an answered slice is not an error
 
     // the gap is cumulative across slices
@@ -831,7 +874,7 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
     const auto many = run_all(env_for(req, &plan2, 96u << 10, 24u << 10));
     REQUIRE(many.size() > 2);
     for (const auto& ans2 : many)
-        CHECK(ans2.trailer().ends_with("|coverage=partial")); // the first slice's gap is carried by the cursor
+        CHECK(ans2.trailer().contains("|coverage=partial|")); // the first slice's gap is carried by the cursor
     // ... but the counter is per slice: only the slice whose own rows name a gap counts `gapped`
     const auto outcome = [](const cd::SliceResult& r) {
         return yuzu::certificates_governor::outcome_of(r.status, r.reason, !r.slice_gap);
@@ -980,7 +1023,7 @@ TEST_CASE("discover slices: an empty store and a filter that matches nothing sti
     CHECK(a[0].rows.size() == 2);
     CHECK(a[0].rows[0] == "coverage|win:E|machine|complete|-|objects=0");
     CHECK(a[0].trailer().starts_with("discover|ok|-|seq=1|q="));
-    CHECK(a[0].trailer().ends_with("|coverage=complete"));
+    CHECK(a[0].trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 
     FakeStore some;
     for (int i = 0; i < 20; ++i)
@@ -1037,7 +1080,7 @@ TEST_CASE("discover slices: an object over the bound is reported, not delivered,
         if (r.starts_with("coverage|"))
             cov = r;
     CHECK(cov == "coverage|fake:big|file|partial|over_object_bound|objects=1");
-    CHECK(a[0].trailer().ends_with("|coverage=partial"));
+    CHECK(a[0].trailer().contains("|coverage=partial|"));
 }
 
 TEST_CASE("discover slices: a file whose stamp moved restarts, with generation + 1 and the pending row cleared",
@@ -1115,7 +1158,7 @@ TEST_CASE("discover keyed adapter: a changed page is read once more, and a secon
     REQUIRE(clean.size() == 1);
     CHECK(store.page_calls == 2);
     CHECK(clean[0].count("cert") == 10);
-    CHECK(clean[0].trailer().ends_with("|coverage=complete"));
+    CHECK(clean[0].trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(store.floors == std::vector<std::string>{"", ""}); // the same floor
 
     store.page_calls = 0;
@@ -1130,7 +1173,7 @@ TEST_CASE("discover keyed adapter: a changed page is read once more, and a secon
         if (r.starts_with("coverage|"))
             cov = r;
     CHECK(cov == "coverage|win:A|machine|partial|store_changed_during_read|objects=10");
-    CHECK(twice[0].trailer().ends_with("|coverage=partial"));
+    CHECK(twice[0].trailer().contains("|coverage=partial|"));
 }
 
 TEST_CASE("discover keyed adapter: a resume inside a run never drops a different certificate",
@@ -1312,8 +1355,8 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     CHECK(busy_first.cursor().empty());
     CHECK(busy_first.trailer().starts_with("discover|busy|device_busy|"));
     // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
-    CHECK(busy.trailer().ends_with("|coverage=partial"));
-    CHECK(busy_first.trailer().ends_with("|coverage=partial"));
+    CHECK(busy.trailer().contains("|coverage=partial|"));
+    CHECK(busy_first.trailer().contains("|coverage=partial|"));
     CHECK(plans_built == 0);
 }
 
@@ -1352,7 +1395,7 @@ TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the
     // each source reports it, and the trailer never claims the sweep complete
     CHECK(states["win:A"].count("partial/read_failed") == 1);
     CHECK(states["win:B"].count("partial/read_failed") == 1);
-    CHECK(answers.back().trailer().ends_with("|coverage=partial"));
+    CHECK(answers.back().trailer().contains("|coverage=partial|"));
     CHECK(answers.back().trailer().starts_with("discover|ok|-|seq="));
 }
 
@@ -1422,7 +1465,7 @@ TEST_CASE("discover slices: a decode the budget refuses for a cap is the source'
     CHECK(ids.count(sc::object_id(bytes_of("cert-1"))) == 0);
     CHECK(states.count("partial/resource_exhausted") == 1);
     CHECK(states.count("partial/read_failed") == 0);
-    CHECK(answers.back().trailer().ends_with("|coverage=partial"));
+    CHECK(answers.back().trailer().contains("|coverage=partial|"));
 }
 
 TEST_CASE("discover slices: a property over its bound makes the source partial, whichever shell produced it",
@@ -1454,7 +1497,7 @@ TEST_CASE("discover slices: a property over its bound makes the source partial, 
     auto env = env_for(req, &plan);
     const Answer a = run(env, req);
     CHECK(a.count("cert") == 2);
-    CHECK(a.trailer().ends_with("|coverage=partial"));
+    CHECK(a.trailer().contains("|coverage=partial|"));
     bool reported = false;
     for (const auto& r : a.rows)
         if (r.starts_with("coverage|")) {
@@ -1479,7 +1522,7 @@ TEST_CASE("discover slices: a property over its bound makes the source partial, 
     };
     std::vector<cd::Source> clean_plan = {clean};
     const Answer b = run(env_for(req, &clean_plan), req);
-    CHECK(b.trailer().ends_with("|coverage=complete"));
+    CHECK(b.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
 TEST_CASE("discover slices: an object whose decode failed is delivered under a filter on its decoded fields",

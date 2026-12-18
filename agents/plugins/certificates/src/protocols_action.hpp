@@ -503,15 +503,6 @@ struct ProtoEnv {
     std::size_t tail_reserve = sc::kTailReserve;
 };
 
-/// `protocols|status|reason|seq=n|q=8hex|coverage=complete-or-partial`
-[[nodiscard]] inline std::string protocols_trailer_row(std::string_view status, std::string_view reason, std::uint64_t seq,
-                                                       std::string_view query8, bool complete) {
-    std::string row = "protocols|" + detail::field(status) + '|' + (reason.empty() ? std::string("-") : detail::field(reason));
-    row += "|seq=" + std::to_string(seq) + "|q=" + std::string(query8.substr(0, 8));
-    row += complete ? "|coverage=complete" : "|coverage=partial";
-    return row;
-}
-
 namespace detail {
 
 struct Covered {
@@ -535,20 +526,20 @@ struct Covered {
     SliceResult result;
     const ProtoRequest& req = *env.request;
     const std::string q8 = sc::der::hex(std::span<const unsigned char>(req.query_hash.data(), 4));
-    const auto trailer = [&](std::string_view status, std::string_view why, std::uint64_t seq, bool complete) {
-        write(protocols_trailer_row(status, why, seq, q8, complete));
+    const auto trailer = [&](std::string_view status, std::string_view why, std::uint64_t seq, const sc::TrailerCounts& counts = {}) {
+        write(sc::trailer_row("protocols", status, why, seq, q8, std::nullopt, counts));
         result.status = std::string(status);
         result.reason = std::string(why);
     };
     const auto invalid = [&](std::string_view why) {
-        trailer("invalid", why, 0, false);
+        trailer("invalid", why, 0);
         result.exit_code = 1;
         return result;
     };
     if (!req.error.empty())
         return invalid(req.error);
     if (!st::key_is_set(env.key.value)) {
-        trailer("internal_error", "key_unavailable", 0, false);
+        trailer("internal_error", "key_unavailable", 0);
         return result;
     }
 
@@ -568,7 +559,7 @@ struct Covered {
     if (cur.source_index > selected.size())
         return invalid("bad_cursor");
     if (selected.empty()) { // an implementation or family this OS has no source for: not a failure, not a read
-        trailer("ok", reason::no_source_here.view(), cur.sequence + 1, true);
+        trailer("ok", reason::no_source_here.view(), cur.sequence + 1, {true, 0, 0});
         return result;
     }
 
@@ -577,7 +568,7 @@ struct Covered {
         if (const std::string_view why = env.busy_reason(); !why.empty()) {
             if (!req.cursor.empty())
                 write(sc::cursor_row(req.cursor));
-            trailer("busy", why, cur.sequence, false); // nothing was read: never `complete`
+            trailer("busy", why, cur.sequence); // nothing was read: never `complete`
             return result;
         }
     }
@@ -587,7 +578,7 @@ struct Covered {
     try {
         bd = env.make_boundaries(env.clock() + env.work);
     } catch (...) {
-        trailer("internal_error", "boundaries_failed", cur.sequence, false);
+        trailer("internal_error", "boundaries_failed", cur.sequence);
         return result;
     }
     ResolveMemo memo(env.macos, env.windows);
@@ -726,14 +717,13 @@ struct Covered {
     if (ended) {
         const std::string tok = encode_cursor(next, env.key.value);
         if (tok.empty()) { // a key that cannot seal: refuse rather than loop
-            trailer("internal_error", "cursor_unavailable", cur.sequence, false);
+            trailer("internal_error", "cursor_unavailable", cur.sequence);
             return result;
         }
         write(sc::cursor_row(tok));
-        trailer("ok", "", next.sequence, false);
-    } else {
-        trailer("ok", "", next.sequence, gaps == 0);
     }
+    const auto not_attempted = std::ranges::count_if(covered, [](const detail::Covered& c) { return c.tally.state() == CoverageState::not_attempted; });
+    trailer("ok", "", next.sequence, {!ended, gaps, static_cast<std::uint32_t>(not_attempted)});
     return result;
 }
 

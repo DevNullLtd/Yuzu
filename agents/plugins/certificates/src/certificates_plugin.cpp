@@ -2537,8 +2537,8 @@ int run_protocols_contained(yuzu::CommandContext& ctx, yuzu::Params params) noex
         [&] { return run_protocols(ctx, params); },
         [&] {
             g_heartbeat.count(yuzu::certificates_governor::Outcome::failed);
-            ctx.write_output(yuzu::certificates_protocols::protocols_trailer_row("internal_error", "action_failed", 0,
-                                                                                "00000000", false));
+            ctx.write_output(::yuzu::shared::cert::trailer_row("protocols", "internal_error", "action_failed", 0, "00000000",
+                                                                std::nullopt, {}));
         },
         [&] {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
@@ -2561,8 +2561,8 @@ int run_slice_contained(YuzuPluginContext* plugin_ctx, yuzu::CommandContext& ctx
         },
         [&] {
             g_heartbeat.count(yuzu::certificates_governor::Outcome::failed);
-            ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
-                                                                std::nullopt, false));
+            ctx.write_output(::yuzu::shared::cert::trailer_row("discover", "internal_error", "action_failed", 0, "00000000",
+                                                                std::nullopt, {}));
         },
         [&] {
             ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,

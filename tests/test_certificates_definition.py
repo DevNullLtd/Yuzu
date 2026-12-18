@@ -168,6 +168,10 @@ class CertificatesDiscoverColumns(unittest.TestCase):
         text = _text(CERT_ROWS)
         for kind in _row_kinds():
             with self.subTest(kind=kind):
+                if kind == "discover":  # the one trailer builder takes its kind; the driver names it
+                    self.assertIn("std::string row(kind);", text)
+                    self.assertIn('trailer_row("discover"', _text(DISCOVER), "the driver does not write the discover trailer")
+                    continue
                 self.assertRegex(text, rf'std::string row = "{kind}"', f"no writer starts a `{kind}` row")
 
     def test_each_column_names_every_kind_that_fills_it(self):
@@ -379,11 +383,11 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
         self.assertIn('std::string r = "binding|"', model)
         self.assertIn('std::string row = "coverage"', _text(CERT_ROWS))
         self.assertIn('std::string row = "cursor"', _text(CERT_ROWS))
-        self.assertIn('"protocols|"', action)
+        self.assertIn('trailer_row("protocols"', action)
 
     def test_each_column_names_every_kind_that_fills_it(self):
         columns = {c["name"]: c for c in _protocols()["spec"]["result"]["columns"]}
-        widths = {"proto": 9, "binding": 12, "coverage": 5, "cursor": 1, "protocols": 5}
+        widths = {"proto": 9, "binding": 12, "coverage": 5, "cursor": 1, "protocols": 8}
         for kind, width in widths.items():
             for i in range(1, width + 1):
                 with self.subTest(kind=kind, field=i):
