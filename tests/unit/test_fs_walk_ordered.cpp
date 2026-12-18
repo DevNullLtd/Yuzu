@@ -2930,9 +2930,10 @@ struct HookLog {
 };
 
 OrderedResult slice_hooked(Rig& r, const fsr::Position& resume, const WalkLimits& lim, const OrderedPageHooks& h,
-                           std::chrono::milliseconds budget = 1h) {
+                           std::chrono::milliseconds budget = 1h,
+                           std::size_t max_retained = kMaxOrderedRetainedBytes) {
     auto ops = r.ops();
-    return walk_ordered("/r", resume, lim, ops, r.fs.clock + budget, r.visitor(), kMaxOrderedRetainedBytes, {}, &h);
+    return walk_ordered("/r", resume, lim, ops, r.fs.clock + budget, r.visitor(), max_retained, {}, &h);
 }
 
 } // namespace
@@ -3015,6 +3016,51 @@ TEST_CASE("walk_ordered page hooks: a page the walker refuses is reported to nei
     const auto res = slice_hooked(r, {}, paged(10), h);
     CHECK(res.stop == Stop::complete);
     CHECK(tokens(res) == Strs{"dir_unreadable /r/bad"});
+    CHECK(log.events == Strs{"before /r", "after /r||a,bad|whole|bad|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a refused, interrupted, truncated-without-id, other-device or over-memory page "
+          "is reported to neither hook",
+          "[fs_walk][paged][hooks]") {
+    enum class Fault { unreadable, interrupted, truncated_without_id, other_device, over_memory };
+    const auto fault = GENERATE(Fault::unreadable, Fault::interrupted, Fault::truncated_without_id,
+                                Fault::other_device, Fault::over_memory);
+    INFO("fault " << static_cast<int>(fault));
+
+    // /r is whole and fits every limit; /r/bad is the one page the walker refuses.
+    Rig r;
+    r.dir("/r", {D("bad"), F("a")});
+    r.ids["/r"] = {1, 5};
+    auto lim = paged(10);
+    std::size_t max_retained = kMaxOrderedRetainedBytes;
+    const char* cause = "dir_unreadable";
+    switch (fault) {
+    case Fault::unreadable:
+        break; // no listing at all
+    case Fault::interrupted:
+        r.causes["/r/bad"] = ListError::interrupted; // a leg that was cut with no stop asked for
+        break;
+    case Fault::truncated_without_id:
+        r.dir("/r/bad", {F("x"), F("y"), F("z")}); // more follows, and the leg reports no file id
+        lim = paged(2);
+        cause = "dir_truncated";
+        break;
+    case Fault::other_device:
+        r.dir("/r/bad", {F("x")});
+        r.ids["/r/bad"] = {2, 10};
+        cause = "other_device";
+        break;
+    case Fault::over_memory:
+        r.dir("/r/bad", {F("x"), F("y"), F("z")});
+        max_retained = charge_of(r.fs.dirs["/r"]) + charge_of(r.fs.dirs["/r/bad"]) - 1;
+        cause = "memory_cap";
+        break;
+    }
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = slice_hooked(r, {}, lim, h, 1h, max_retained);
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{std::string(cause) + " /r/bad"});
     CHECK(log.events == Strs{"before /r", "after /r||a,bad|whole|bad|last"});
 }
 
