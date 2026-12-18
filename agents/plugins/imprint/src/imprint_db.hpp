@@ -286,6 +286,7 @@ struct PendingFile {
     bool incarnation_known{false};
     int64_t size{0};
     int64_t mtime_ns{0};
+    std::vector<std::uint8_t> continuity; ///< what its last sighting stored (`continuity_of`); empty: none
     std::string path;
 };
 
@@ -390,7 +391,7 @@ inline constexpr const char* kCoalesceNameCountSql =
 /// read by (size, file row). An index scan in order on files_pending_by_size, so it needs no
 /// temporary b-tree. ?1 and ?2 are the position, ?3 the limit.
 inline constexpr const char* kPendingBatchSql =
-    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns FROM files "
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
 /// One page of a directory's child directories in name order, resumed after the last name read: an
 /// index scan on the dirs table's UNIQUE (volume_id, parent_dir_row, name). ?1 volume, ?2 parent
@@ -555,7 +556,9 @@ public:
                   const DigestPosition& next, int64_t now);
     /// Records why a pending file stored no digest and moves the digest position, in one
     /// transaction. `reason` is a token, never empty text for a skipped or unreadable file; sha256
-    /// stays NULL. Only a row that still reads pending changes; a stale fence stores nothing.
+    /// stays NULL. A file that stays pending keeps the evidence its row was stored with (the next
+    /// pass judges it again); a skipped or unreadable one holds none. Only a row that still reads
+    /// pending changes; a stale fence stores nothing.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     set_hash_state(const WriteFence& fence, int64_t file_row, DigestState state,
                    std::string_view reason, const DigestPosition& next);

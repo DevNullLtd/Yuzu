@@ -2444,6 +2444,7 @@ TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 st
                 position(fence, "c"), 1) == EnumerationStore::stored);
     const auto rows = *s.db->pending_batch(-1, 0, 10);
     REQUIRE(rows.size() == 3);
+    CHECK(rows[0].continuity == std::vector<std::uint8_t>{1, 1, 10}); // the batch hands over the stored evidence
     const auto state_of = [&](const PendingFile& f) {
         return count_of(s, "SELECT hash_state || '/' || hash_reason || '/' || (sha256 IS NULL) FROM files WHERE "
                            "file_row = " + std::to_string(f.file_row));
@@ -2457,6 +2458,13 @@ TEST_CASE("imprint db: a file that stored no digest keeps a reason and sha256 st
     CHECK(state_of(rows[0]) == "pending/changed/1");
     CHECK(state_of(rows[1]) == "skipped/link/1");
     CHECK(state_of(rows[2]) == "unreadable/access_denied/1");
+    // A file that stays pending keeps the evidence it was stored with; a skipped or unreadable one holds none.
+    const auto continuity_of_row = [&](const PendingFile& f) {
+        return count_of(s, "SELECT length(continuity) FROM files WHERE file_row = " + std::to_string(f.file_row));
+    };
+    CHECK(continuity_of_row(rows[0]) == "3");
+    CHECK(continuity_of_row(rows[1]) == "");
+    CHECK(continuity_of_row(rows[2]) == "");
     CHECK(*s.db->digest_cursor() == DigestCursor{rows[2].size, rows[2].file_row, 0, 0});
     // Only the pending one is offered again, and a skipped row is never returned.
     CHECK(s.db->pending_batch(-1, 0, 10)->size() == 1);

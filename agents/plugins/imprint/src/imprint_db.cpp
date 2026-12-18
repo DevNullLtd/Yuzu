@@ -1036,6 +1036,8 @@ ImprintDb::pending_batch(int64_t after_size, int64_t after_row, int64_t limit) {
         f.incarnation_known = sqlite3_column_int64(stmt->get(), 4) != 0;
         f.size = sqlite3_column_int64(stmt->get(), 5);
         f.mtime_ns = sqlite3_column_int64(stmt->get(), 6);
+        if (const auto* blob = static_cast<const std::uint8_t*>(sqlite3_column_blob(stmt->get(), 7)))
+            f.continuity.assign(blob, blob + sqlite3_column_bytes(stmt->get(), 7));
         out.push_back(std::move(f));
     }
     if (rc != SQLITE_DONE)
@@ -1706,7 +1708,8 @@ ImprintDb::set_hash_state(const WriteFence& fence, int64_t file_row, DigestState
                                                               : "pending";
         if (auto r = run_write(db_.get(),
                                "UPDATE files SET hash_state = ?2, hash_reason = ?3, sha256 = NULL, "
-                               "continuity = NULL WHERE file_row = ?1 AND hash_state = 'pending'",
+                               "continuity = CASE WHEN ?2 = 'pending' THEN continuity END "
+                               "WHERE file_row = ?1 AND hash_state = 'pending'",
                                file_row, std::string_view{name}, reason);
             !r)
             return std::unexpected(std::move(r.error()));
