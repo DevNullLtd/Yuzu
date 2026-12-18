@@ -243,13 +243,34 @@ WIN_COMPARISON = re.compile(r"\b(?:same_as_parked|compare|CompareObjectHandles)\
 WIN_QUERY_ORDER = re.compile(
     r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
     r".*?nt\.file\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;.*?nt\.object\s*\(", re.S)
+# Each query is asked of the job's own duplicate, with its one information class (a changed handle or
+# class is a different question of a different object).
+WIN_NT_CALLS = (
+    ("volume", r"\bnt\s*\.\s*volume\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*&device\s*,\s*"
+               r"sizeof\s+device\s*,\s*kFileFsDeviceInformation\s*\)", "kFileFsDeviceInformation", 4),
+    ("file", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*&standard\s*,\s*"
+             r"sizeof\s+standard\s*,\s*kFileStandardInformation\s*\)", "kFileStandardInformation", 5),
+    ("object", r"\bnt\s*\.\s*object\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*kObjectNameInformation\s*,\s*"
+               r"info\s*,\s*sizeof\s+info\s*,\s*&needed\s*\)", "kObjectNameInformation", 1),
+)
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
 WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
 # The snapshot's ceiling (ADR-3012 D6): the buffer grows only to what snapshot_capacity_for allows.
 WIN_SNAPSHOT_CAPACITY = re.compile(
-    r"\bconst\s+auto\s+capacity\s*=\s*sh::snapshot_capacity_for\s*\(\s*needed\s*\)\s*;\s*"
+    r"\bif\s*\(\s*status\s*==\s*kStatusMismatch\s*\)\s*\{\s*"
+    r"const\s+auto\s+capacity\s*=\s*sh::snapshot_capacity_for\s*\(\s*needed\s*\)\s*;\s*"
     r"if\s*\(\s*!\s*capacity\s*\)\s*return\s+failed\s*\(\s*status\s*\)\s*;\s*"
-    r"buf\.resize\s*\(\s*\*\s*capacity\s*\)\s*;")
+    r"buf\.resize\s*\(\s*\*\s*capacity\s*\)\s*;\s*continue\s*;\s*\}")
+# The handle snapshot's buffer (ADR-3012 D6) is one vector of 1 MiB that only the capped resize grows,
+# and the capped block runs only for a length mismatch, inside the retry loop. `buf` is named nowhere
+# else: any other member, an assignment or a second buffer would raise the ceiling.
+WIN_SNAPSHOT_FUNCTION = re.compile(r"\bHandleSnapshot\s+fetch_system_handle_snapshot\s*\(\s*const\s+NtApi\s*&\s*nt\s*\)\s*\{")
+WIN_SNAPSHOT_BUFFER = re.compile(r"\bstd\s*::\s*vector\s*<\s*unsigned\s+char\s*>\s*buf\s*\(\s*std\s*::\s*size_t\s*\{\s*1\s*\}"
+                                 r"\s*<<\s*20\s*\)\s*;")
+WIN_SNAPSHOT_USE = re.compile(r"\bbuf\s*\.\s*(?:data|size|resize)\b|\bstd\s*::\s*move\s*\(\s*buf\s*\)")
+WIN_SNAPSHOT_LOOP = re.compile(r"\bfor\s*\(\s*int\s+attempt\s*=\s*0\s*;\s*attempt\s*<\s*6\s*;\s*\+\+\s*attempt\s*\)\s*\{")
+# No branch is dead: a guard written `if (false)` would leave a check in the text that never runs.
+WIN_DEAD_BRANCH = re.compile(r"\bif\s*(?:constexpr\s*)?\(\s*(?:false|0|nullptr)\s*\)")
 # One describe can wait out a whole stall, so the budget counts it first.
 WIN_BUDGET = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,\s*"
                         r"std::chrono::steady_clock::now\s*\(\s*\)\s*\+\s*kDescriptorProbeStall\s*\)")
@@ -281,18 +302,48 @@ WIN_LITERALS = {"ntdll.dll", "kernelbase.dll", "NUL", "NtQuerySystemInformation"
                 "RtlNtStatusToDosError", "CompareObjectHandles"}
 
 
+def braced(ident: str, start: int) -> tuple[int, int]:
+    """The span of the `{...}` block whose opening brace is the first at or after `start`, or an
+    empty span when there is none."""
+    open_at = ident.find("{", start)
+    if open_at < 0:
+        return (0, 0)
+    depth = 0
+    for at in range(open_at, len(ident)):
+        depth += {"{": 1, "}": -1}.get(ident[at], 0)
+        if depth == 0:
+            return (open_at, at + 1)
+    return (0, 0)
+
+
 def factory_body(ident: str) -> str:
     """The text of the lambda the lane calls to make the duplicate (empty when it is not found)."""
     m = WIN_FACTORY.search(ident)
-    if not m:
-        return ""
-    start = ident.index("{", m.start())
-    depth = 0
-    for at in range(start, len(ident)):
-        depth += {"{": 1, "}": -1}.get(ident[at], 0)
-        if depth == 0:
-            return ident[start:at + 1]
-    return ""
+    return ident[slice(*braced(ident, m.start()))] if m else ""
+
+
+def snapshot_findings(ident: str) -> list[str]:
+    """The rules for the handle snapshot buffer, over the text of its function."""
+    fn = WIN_SNAPSHOT_FUNCTION.search(ident)
+    if not fn:
+        return [f"{WIN_TU}: fetch_system_handle_snapshot is not found"]
+    begin, end = braced(ident, fn.start())
+    body = ident[begin:end]
+    out = []
+    if len(WIN_SNAPSHOT_BUFFER.findall(body)) != 1 or len(re.findall(r"\bstd\s*::\s*vector\b", body)) != 1:
+        out.append(f"{WIN_TU}: the snapshot buffer is one vector, of 1 MiB at the start")
+    rest = WIN_SNAPSHOT_BUFFER.sub("", WIN_SNAPSHOT_USE.sub("", body))
+    if re.search(r"\bbuf\b", rest):
+        out.append(f"{WIN_TU}: the snapshot buffer is used only through data, size, move and the one resize")
+    if len(re.findall(r"\bbuf\s*\.\s*resize\b", body)) != 1:
+        out.append(f"{WIN_TU}: the snapshot buffer is resized once")
+    block = WIN_SNAPSHOT_CAPACITY.search(body)
+    loop = WIN_SNAPSHOT_LOOP.search(body)
+    if not block or len(WIN_SNAPSHOT_CAPACITY.findall(body)) != 1:
+        out.append(f"{WIN_TU}: the snapshot buffer grows only to a capped capacity, under a length mismatch")
+    elif not loop or not (loop.end() <= block.start() and block.end() <= braced(body, loop.start())[1]):
+        out.append(f"{WIN_TU}: the capped resize is inside the retry loop")
+    return out
 
 
 def win_findings(win: str) -> list[str]:
@@ -329,6 +380,9 @@ def win_findings(win: str) -> list[str]:
     for member in ("query_system", "volume", "file", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
     once(r"\bnt\s*\.\s*compare\s*\(", "one handle comparison")
+    for member, shape, const, value in WIN_NT_CALLS:
+        once(shape, f"the {member} query is asked of the job's duplicate with {const}")
+        once(rf"\bconstexpr\s+ULONG\s+{const}\s*=\s*{value}\s*;", f"{const} is {value}")
     once(r'"CompareObjectHandles"', "the comparison is resolved by name", code)
     once(r"\bsame_as_parked\s*\(", "one same_as_parked")
     once(WIN_RUN, "the lane thread reads retired and compares the duplicate with the parked ones "
@@ -339,7 +393,9 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: the retired flag is read before the second and the third query")
     once(WIN_SNAPSHOT, "the handle snapshot class is 64")
     once(WIN_SNAPSHOT_CALL, "the snapshot call names that class")
-    once(WIN_SNAPSHOT_CAPACITY, "the snapshot buffer grows only to a capped capacity")
+    out += snapshot_findings(ident)
+    for m in WIN_DEAD_BRANCH.finditer(ident):
+        out.append(f"{WIN_TU}: a dead branch ({m.group(0)})")
     once(r"\btime_budget_spent\b", "one time budget check")
     once(WIN_BUDGET, "the time budget adds the stall to now")
     once(WIN_REGISTRY, "the probe registry is never destroyed (bound through *new)")
@@ -450,6 +506,45 @@ def win_self_check(win: str) -> list[str]:
              "class is 64"),
             ("a second system query", add("nt.query_system(5, b, n, &x);"), "one query_system query"),
             ("an uncapped snapshot buffer", swap("resize(*capacity)", "resize(needed)"), "capped capacity"),
+            ("a second resize of the snapshot buffer",
+             swap("buf.resize(*capacity);", "buf.resize(*capacity); buf.resize(needed);"), "resized once"),
+            ("an assign to the snapshot buffer",
+             swap("buf.resize(*capacity);", "buf.resize(*capacity); buf.assign(8, 0);"), "used only through"),
+            ("a reserve of the snapshot buffer",
+             swap("buf.resize(*capacity);", "buf.resize(*capacity); buf.reserve(needed);"), "used only through"),
+            ("a second snapshot vector",
+             swap("std::vector<unsigned char> buf(", "std::vector<unsigned char> spare(8); "
+                                                     "std::vector<unsigned char> buf("), "one vector"),
+            ("the capped block under a dead branch",
+             swap("buf.resize(*capacity);", "if (false) { buf.resize(*capacity); }"), "dead branch"),
+            ("a raised initial snapshot size", swap("std::size_t{1} << 20", "std::size_t{1} << 24"),
+             "one vector"),
+            ("the capped block outside the length mismatch",
+             swap("if (status == kStatusMismatch) {", "if (status != 0) {"), "under a length mismatch"),
+            ("the capped block outside the retry loop",
+             swap("attempt < 6; ++attempt) {", "attempt < 6; ++attempt) { }\n {"), "inside the retry loop"),
+            ("a changed handle of the volume query", swap("nt.volume(duplicate.get()", "nt.volume(other.get()"),
+             "volume query is asked"),
+            ("a changed class of the volume query",
+             swap("sizeof device, kFileFsDeviceInformation)", "sizeof device, kFileStandardInformation)"),
+             "volume query is asked"),
+            ("a changed value of the volume class",
+             swap("kFileFsDeviceInformation = 4;", "kFileFsDeviceInformation = 3;"), "kFileFsDeviceInformation is 4"),
+            ("a changed handle of the file query", swap("nt.file(duplicate.get()", "nt.file(other.get()"),
+             "file query is asked"),
+            ("a changed class of the file query",
+             swap("sizeof standard, kFileStandardInformation)", "sizeof standard, kFileFsDeviceInformation)"),
+             "file query is asked"),
+            ("a changed value of the file class",
+             swap("kFileStandardInformation = 5;", "kFileStandardInformation = 6;"),
+             "kFileStandardInformation is 5"),
+            ("a changed handle of the object query", swap("nt.object(duplicate.get()", "nt.object(other.get()"),
+             "object query is asked"),
+            ("a changed class of the object query",
+             swap("nt.object(duplicate.get(), kObjectNameInformation,", "nt.object(duplicate.get(), 2,"),
+             "object query is asked"),
+            ("a changed value of the object class",
+             swap("kObjectNameInformation = 1;", "kObjectNameInformation = 2;"), "kObjectNameInformation is 1"),
             ("a budget without the stall", swap(" + kDescriptorProbeStall", ""), "adds the stall"),
             ("a second budget check", add("bool b = time_budget_spent(started, deadline, now);"),
              "one time budget check"),
@@ -494,11 +589,17 @@ PORTABLE = (SHARED[0], WIN_CORE, *SHARED[5:])
 WINDOWS_TEXT = re.compile(r"#\s*include\s*<(?:windows|winsock2|ws2tcpip|winternl|winioctl|iphlpapi)\.h>|"
                           r"\b(?:HANDLE|DWORD|NTSTATUS)\b")
 # The lane's thread is detached once and never joined, and it releases nothing by hand or log.
-LANE_BANS = re.compile(r"(?:\.|->)\s*join\s*\(|\bjthread\b|\basync\b|\bspdlog\b|\bCloseHandle\b")
+LANE_BANS = re.compile(r"(?:\.|->)\s*join\s*\(|\bjthread\b|\basync\b|\bspdlog\b|\bCloseHandle\b|"
+                       r"\b(?:TerminateThread|SuspendThread|AdjustTokenPrivileges|SetThreadToken|"
+                       r"ImpersonateLoggedOnUser)\b")
 # One planted sample per alternative of LANE_BANS (join through either member access).
 LANE_BAN_SAMPLES = (("thread.join();", "join("), ("thread->join();", "join("),
                     ("std::jthread t;", "jthread"), ("auto f = std::async(g);", "async"),
-                    ("spdlog::warn(x);", "spdlog"), ("::CloseHandle(h);", "CloseHandle"))
+                    ("spdlog::warn(x);", "spdlog"), ("::CloseHandle(h);", "CloseHandle"),
+                    ("::TerminateThread(h, 1);", "TerminateThread"), ("::SuspendThread(h);", "SuspendThread"),
+                    ("::AdjustTokenPrivileges(t, 0, 0, 0, 0, 0);", "AdjustTokenPrivileges"),
+                    ("::SetThreadToken(0, t);", "SetThreadToken"),
+                    ("::ImpersonateLoggedOnUser(t);", "ImpersonateLoggedOnUser"))
 LANE_DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
 # A job is made once, after the cap and the thread were checked: what a refused one would own is
 # released on the caller's thread.
@@ -869,7 +970,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
              "#include <yuzu/agent/open_descriptor_read.hpp>", "a plugin names the descriptor reader"),
             ("a plugin quoting the public header",
              '#include "yuzu/agent/open_descriptor_read.hpp"', "a plugin names the descriptor reader")):
-        mutated = {"agents/plugins/x/src/x.cpp": text}
+        # Through the real selection: a file the selection drops is never read.
+        mutated = {n: t for n, t in {"agents/plugins/x/src/x.cpp": text}.items() if mentions_reader(t)}
         if not any(expected in f for f in findings(tu, public, shared, mutated)):
             errs.append(f"self-check: did not flag the plugin mutant: {name}")
     quiet = {"agents/plugins/x/src/x.cpp":
@@ -879,14 +981,21 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     return errs
 
 
+def mentions_reader(text: str) -> bool:
+    """Whether a plugin source can name the reader or a test seam: the names the checks match, so a
+    file that spells only one seam (parked_descriptor_probes_for_test has no `open_descriptor` in it)
+    is still read. Comments count here, and the checks then ignore them."""
+    return bool(SEAM.search(text) or READER.search(text))
+
+
 def plugin_texts() -> dict[str, str]:
-    """The plugin sources that mention the reader at all; the others cannot name its seam."""
+    """The plugin sources that mention the reader or a seam; the others cannot name either."""
     found = {}
     for path in sorted((ROOT / PLUGINS).rglob("*")):
         if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        if "open_descriptor" in text:
+        if mentions_reader(text):
             found[str(path.relative_to(ROOT))] = text
     return found
 
