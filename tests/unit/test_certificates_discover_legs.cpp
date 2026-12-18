@@ -159,7 +159,7 @@ Walked walk_all(const cd::ReadFn& read) {
         for (auto& g : c.gaps)
             out.gaps.push_back(g);
         if (!c.complete_reason.empty())
-            out.complete_reason = c.complete_reason;
+            out.complete_reason = std::string(c.complete_reason.view());
         out.restarted = out.restarted || c.restarted;
         for (auto& i : c.items)
             out.items.push_back(std::move(i));
@@ -296,8 +296,8 @@ TEST_CASE("discover file leg: an absent root is complete, a link root is not att
     fs::create_symlink(base / "real", base / "linked_root");
     const auto linked = walk_all(cd::file_reader(root_of(base / "linked_root"), real_leg()));
     REQUIRE(linked.failures.size() == 1);
-    CHECK(linked.failures[0].state == "not_attempted");
-    CHECK(linked.failures[0].reason == "root_is_link");
+    CHECK(linked.failures[0].state == cd::CoverageState::not_attempted);
+    CHECK(linked.failures[0].reason.view() == "root_is_link");
 
     write_file(base / "real" / "ok.pem", pem("CERTIFICATE", raw_of(corpus::kEd25519Hex)));
     write_file(base / "real" / "locked" / "hidden.pem", pem("CERTIFICATE", raw_of(corpus::kEcCaHex)));
@@ -309,10 +309,10 @@ TEST_CASE("discover file leg: an absent root is complete, a link root is not att
         CHECK(walked.items.size() == 1); // ok.pem; hidden.pem was not readable
         REQUIRE_FALSE(walked.gaps.empty()); // an unreadable directory is never a clean result
         CHECK(std::ranges::any_of(walked.gaps, [](const cd::SourceStatus& g) {
-            return g.state == "partial" && (g.reason == "permission_denied" || g.reason == "unreadable_directory");
+            return g.state == cd::CoverageState::partial && (g.reason.view() == "permission_denied" || g.reason.view() == "unreadable_directory");
         }));
         for (const auto& g : walked.gaps)
-            CHECK(cd::known_reason(g.reason));
+            CHECK(cd::known_reason(g.reason.view()));
     }
 }
 
@@ -638,7 +638,7 @@ TEST_CASE("discover certificate files: a DER key file is not a certificate and a
     const auto c = cd::parse_cert_file("c.pem", corrupt);
     CHECK(c.objects.size() == 1);
     REQUIRE(c.gaps.size() == 1);
-    CHECK(c.gaps[0].reason == "unreadable_file");
+    CHECK(c.gaps[0].reason.view() == "unreadable_file");
 
     // a real DER certificate file is one object at offset 0
     std::string der = cert_der;
@@ -726,8 +726,8 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
     CHECK(chunk.items.empty());
     CHECK(chunk.finished);
     REQUIRE(chunk.gaps.size() == 1);
-    CHECK(chunk.gaps[0].state == "partial");
-    CHECK(chunk.gaps[0].reason == "walk_budget");
+    CHECK(chunk.gaps[0].state == cd::CoverageState::partial);
+    CHECK(chunk.gaps[0].reason.view() == "walk_budget");
     CHECK(lists == 1);
     CHECK(pages == 0);
     CHECK(reads == 0);
@@ -826,8 +826,8 @@ TEST_CASE("p11-kit: the stanzas are bounded by the read budget, and the file is 
     const auto file = cd::parse_cert_file("big.p11-kit", text);
     CHECK(file.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(file.gaps.size() == 1);
-    CHECK(file.gaps[0].state == "partial");
-    CHECK(file.gaps[0].reason == "resource_exhausted");
+    CHECK(file.gaps[0].state == cd::CoverageState::partial);
+    CHECK(file.gaps[0].reason.view() == "resource_exhausted");
     // the action's stop ends the read between two stanzas and is the deadline's reason: each stanza asks it twice, once
     // for the stanza and once for its block
     int asked = 0;
@@ -959,18 +959,18 @@ TEST_CASE("discover windows mapping: a store's identity columns by location", "[
 
 TEST_CASE("discover windows mapping: a store the system says is not there is complete and absent, not a failure",
           "[certificates_discover_legs][windows_blob]") {
-    CHECK(win::open_status(2).state == "complete");
-    CHECK(win::open_status(2).reason == "absent");
-    CHECK(win::open_status(5).state == "inaccessible");
-    CHECK(win::open_status(5).reason == "permission_denied");
-    CHECK(win::open_status(1168).reason == "open_failed");
-    CHECK(win::open_status(0).reason == "open_failed");
+    CHECK(win::open_status(2).state == cd::CoverageState::complete);
+    CHECK(win::open_status(2).reason.view() == "absent");
+    CHECK(win::open_status(5).state == cd::CoverageState::inaccessible);
+    CHECK(win::open_status(5).reason.view() == "permission_denied");
+    CHECK(win::open_status(1168).reason.view() == "open_failed");
+    CHECK(win::open_status(0).reason.view() == "open_failed");
     // CryptoAPI's HRESULT spelling of the same codes (measured: a per-user SmartCardRoot store answers 0x80070005)
-    CHECK(win::open_status(0x80070005u).state == "inaccessible");
-    CHECK(win::open_status(0x80070005u).reason == "permission_denied");
-    CHECK(win::open_status(0x80070002u).state == "complete");
-    CHECK(win::open_status(0x80070002u).reason == "absent");
-    CHECK(win::open_status(0x80004005u).reason == "open_failed"); // another facility is not a Win32 code
+    CHECK(win::open_status(0x80070005u).state == cd::CoverageState::inaccessible);
+    CHECK(win::open_status(0x80070005u).reason.view() == "permission_denied");
+    CHECK(win::open_status(0x80070002u).state == cd::CoverageState::complete);
+    CHECK(win::open_status(0x80070002u).reason.view() == "absent");
+    CHECK(win::open_status(0x80004005u).reason.view() == "open_failed"); // another facility is not a Win32 code
     // through the driver: a source whose open answers 2 ends complete, with the reason shown, never partial
     cd::Source s;
     s.id = "win:CurrentUser\\SmartCardRoot";
@@ -1061,8 +1061,8 @@ TEST_CASE("discover windows profile plan: an unloaded profile is one not_attempt
     const auto steps = win::plan_profiles(f);
     REQUIRE(steps.size() == 1);
     CHECK(steps[0].id == std::string("win:profile:") + kSid1);
-    CHECK(steps[0].status.state == "not_attempted");
-    CHECK(steps[0].status.reason == "profile_hive_not_loaded");
+    CHECK(steps[0].status.state == cd::CoverageState::not_attempted);
+    CHECK(steps[0].status.reason.view() == "profile_hive_not_loaded");
     // through the driver: the one coverage row and the trailer, and no object of any kind
     const auto rows = plan_rows(steps);
     REQUIRE(rows.size() == 2);
@@ -1082,13 +1082,13 @@ TEST_CASE("discover windows profile plan: a loaded profile is skipped only when 
     const auto steps = win::plan_profiles(f);
     REQUIRE(steps.size() == 1);
     CHECK(steps[0].id == std::string("win:profile:") + kSid1);
-    CHECK(steps[0].status.state == "partial");
-    CHECK(steps[0].status.reason == "store_changed_during_read");
+    CHECK(steps[0].status.state == cd::CoverageState::partial);
+    CHECK(steps[0].status.reason.view() == "store_changed_during_read");
     // a hive with only its Classes half loaded is no user hive either
     f.hku_names = {std::string(kSid1) + "_Classes"};
     const auto classes = win::plan_profiles(f);
     REQUIRE(classes.size() == 1);
-    CHECK(classes[0].status.reason == "store_changed_during_read");
+    CHECK(classes[0].status.reason.view() == "store_changed_during_read");
 }
 
 TEST_CASE("discover windows profile plan: a cut or failed profile list is a row, a service account is none",
@@ -1098,8 +1098,8 @@ TEST_CASE("discover windows profile plan: a cut or failed profile list is a row,
         const auto steps = win::plan_profiles(f);
         REQUIRE(steps.size() == 1);
         CHECK(steps[0].id == "win:profiles");
-        CHECK(steps[0].status.state == "inaccessible");
-        CHECK(steps[0].status.reason == "read_failed");
+        CHECK(steps[0].status.state == cd::CoverageState::inaccessible);
+        CHECK(steps[0].status.reason.view() == "read_failed");
     }
     {
         auto f = facts_of({});
@@ -1107,8 +1107,8 @@ TEST_CASE("discover windows profile plan: a cut or failed profile list is a row,
         const auto steps = win::plan_profiles(f);
         REQUIRE(steps.size() == 1);
         CHECK(steps[0].id == "win:profiles:names");
-        CHECK(steps[0].status.state == "partial");
-        CHECK(steps[0].status.reason == "walk_budget");
+        CHECK(steps[0].status.state == cd::CoverageState::partial);
+        CHECK(steps[0].status.reason.view() == "walk_budget");
     }
     CHECK(win::plan_profiles(facts_of({"S-1-5-18"})).empty()); // the Services locations are its stores
 }
@@ -1141,8 +1141,8 @@ TEST_CASE("discover windows profile plan: a walk that ended on an error is a row
     REQUIRE(steps.size() == 3);
     const win::ProfileStep* list = step_of(steps, "win:profiles");
     REQUIRE(list != nullptr);
-    CHECK(list->status.state == "inaccessible");
-    CHECK(list->status.reason == "read_failed");
+    CHECK(list->status.state == cd::CoverageState::inaccessible);
+    CHECK(list->status.reason.view() == "read_failed");
     CHECK(step_of(steps, std::string("win:profile:") + kSid1) != nullptr);
     CHECK(step_of(steps, std::string("win:profile:") + kSid2) != nullptr);
 }

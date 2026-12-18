@@ -171,7 +171,7 @@ using scan::without_volume;
     WalkVolumes v;
     v.os = os;
     if (!plan || !plan->valid) {
-        v.notes.push_back({"walk:mounts", {"inaccessible", "read_failed"}});
+        v.notes.push_back({"walk:mounts", {cd::CoverageState::inaccessible, "read_failed"}});
     } else {
         bool dropped = plan->volumes_dropped != 0;
         for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
@@ -192,13 +192,14 @@ using scan::without_volume;
                 continue;
             }
             v.notes.push_back({"walk:" + r.mount_point,
-                               {r.reason == fsr::Reason::firmlinks_only ? "partial" : "not_attempted", fsr::to_token(r.reason)}});
+                               {r.reason == fsr::Reason::firmlinks_only ? cd::CoverageState::partial : cd::CoverageState::not_attempted,
+                                cd::reason_of(fsr::to_token(r.reason))}});
         }
         if (dropped)
-            v.notes.push_back({"walk:volumes", {"partial", "walk_budget"}});
+            v.notes.push_back({"walk:volumes", {cd::CoverageState::partial, "walk_budget"}});
     }
     if (os != fsr::Os::linux_os)
-        v.notes.push_back({"walk:user_directories", {"not_attempted", "user_dir_unmeasured"}});
+        v.notes.push_back({"walk:user_directories", {cd::CoverageState::not_attempted, "user_dir_unmeasured"}});
     return v;
 }
 
@@ -235,7 +236,7 @@ using scan::WinDrive;
     scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
     v.unanswered = facts.cause;
     if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
-        v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
+        v.notes.push_back({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}});
     if (const auto status = judged.status()) {
         v.notes.push_back({"walk:profiles", *status});
     } else {
@@ -244,12 +245,12 @@ using scan::WinDrive;
             const std::string root = std::string(1, d.letter) + ":/";
             switch (d.cls) {
             case DriveClass::fixed: v.units.push_back({root, root, {}}); break;
-            case DriveClass::not_fixed: v.notes.push_back({"walk:" + root, {"not_attempted", "fstype_not_allowed"}}); break;
-            case DriveClass::unknown: v.notes.push_back({"walk:" + root, {"inaccessible", "read_failed"}}); break;
+            case DriveClass::not_fixed: v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "fstype_not_allowed"}}); break;
+            case DriveClass::unknown: v.notes.push_back({"walk:" + root, {cd::CoverageState::inaccessible, "read_failed"}}); break;
             }
         }
     }
-    v.notes.push_back({"walk:user_directories", {"not_attempted", "user_dir_unmeasured"}});
+    v.notes.push_back({"walk:user_directories", {cd::CoverageState::not_attempted, "user_dir_unmeasured"}});
     return v;
 }
 
@@ -290,7 +291,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 [[nodiscard]] inline cd::Source disk_source(const WalkUnit& unit, const cd::FileLeg& leg, bool links_are_gaps) {
     const std::string id = "walk:" + unit.path;
     if (!fsw::is_drive_root_walk_path(unit.walk_root) && !scan::valid_root(unit.walk_root))
-        return note_source({id, {"inaccessible", "read_failed"}});
+        return note_source({id, {cd::CoverageState::inaccessible, "read_failed"}});
     cd::FileRoot fr;
     fr.id = id;
     fr.kind = std::string(kDiskKind);
@@ -391,12 +392,12 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
     stages.push_back({[ctx, volumes, leg_for = std::move(leg_for)] {
                           std::vector<cd::Source> plan;
                           if (!ctx.view_ok) { // the thread's view of the disks is not in place: nothing is walked
-                              plan.push_back(note_source({"walk:disks", {"inaccessible", "read_failed"}}));
+                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}}));
                               return plan;
                           }
                           const auto all = volumes();
                           if (!all->unanswered.empty()) { // no unit: the disks were not walked, and why is the read's cause
-                              plan.push_back(note_source({"walk:disks", {"inaccessible", all->unanswered}}));
+                              plan.push_back(note_source({"walk:disks", {cd::CoverageState::inaccessible, cd::reason_of(all->unanswered)}}));
                               return plan;
                           }
                           for (const WalkUnit& unit : all->units)

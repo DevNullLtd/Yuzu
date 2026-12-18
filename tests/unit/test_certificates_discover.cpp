@@ -101,7 +101,7 @@ struct FakeStore {
     int page_calls = 0;
     std::vector<std::string> floors;
     bool fail = false;
-    cd::SourceStatus failure{"inaccessible", "permission_denied"};
+    cd::SourceStatus failure{cd::CoverageState::inaccessible, "permission_denied"};
     int changed_answers = 0; // the next N pages answer `changed`
 
     cd::KeyedPage page(const std::string& floor, std::size_t max_items, std::size_t) {
@@ -856,7 +856,7 @@ TEST_CASE("discover slices: a resumed stage whose plan an unanswered read change
     missed.read = [](const std::string&, std::size_t, std::size_t) {
         cd::Chunk c;
         c.ok = false;
-        c.failure = {"inaccessible", "deadline_exceeded"};
+        c.failure = {cd::CoverageState::inaccessible, "deadline_exceeded"};
         return c;
     };
     std::vector<cd::Source> settled = {keyed("win:BIG", "machine", big), keyed("win:OTHER", "machine", other)};
@@ -1197,15 +1197,15 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
     auto r2 = cd::keyed_reader([&dups](const std::string& f, std::size_t n, std::size_t b) { return dups.page(f, n, b); });
     const auto stuck = r2("", 3, 1u << 20);
     CHECK_FALSE(stuck.ok);
-    CHECK(stuck.failure.state == "partial");
-    CHECK(stuck.failure.reason == "duplicate_run_over_page");
+    CHECK(stuck.failure.state == cd::CoverageState::partial);
+    CHECK(stuck.failure.reason.view() == "duplicate_run_over_page");
     // the failure of the store itself passes through
     FakeStore failing;
     failing.fail = true;
     auto r3 = cd::keyed_reader([&failing](const std::string& f, std::size_t n, std::size_t b) { return failing.page(f, n, b); });
     const auto f = r3("", 10, 1u << 20);
     CHECK_FALSE(f.ok);
-    CHECK(f.failure.reason == "permission_denied");
+    CHECK(f.failure.reason.view() == "permission_denied");
 }
 
 TEST_CASE("discover slices: a busy device answers busy with the cursor it was given", "[certificates_discover]") {
@@ -1469,7 +1469,7 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
                          "resource_exhausted", "abandoned_call_pending", "call_in_progress", "slice_continues", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
-    CHECK(cd::kCoverageReasons.size() == 39);
+    CHECK(cd::kCoverageReasons.size() == 72);
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 
@@ -1620,7 +1620,7 @@ TEST_CASE("discover file source: a read the stop cut, whose parse answers deadli
           "[certificates_discover][wipe]") {
     const yuzu::test::WipeProbe probe;
     const void* der_block = nullptr;
-    const cd::FileRoot root = one_object_root(64, cd::SourceStatus{"partial", "deadline_exceeded"}, der_block);
+    const cd::FileRoot root = one_object_root(64, cd::SourceStatus{cd::CoverageState::partial, "deadline_exceeded"}, der_block);
     const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
     CHECK(chunk.interrupted); // the retry: nothing from this read is kept
     CHECK_FALSE(chunk.finished);
@@ -2299,9 +2299,9 @@ TEST_CASE("file source: a read the content reader did not answer is one row with
         const DirRuleRun run = run_to_end(root, tree);
         CHECK(run.paths == std::vector<std::string>{"/r/a.pem"});
         REQUIRE(run.gaps.size() == 1);
-        CHECK(run.gaps[0].state == "inaccessible");
-        CHECK(run.gaps[0].reason == cause);
-        CHECK(cd::known_reason(run.gaps[0].reason));
+        CHECK(run.gaps[0].state == cd::CoverageState::inaccessible);
+        CHECK(run.gaps[0].reason.view() == cause);
+        CHECK(cd::known_reason(run.gaps[0].reason.view()));
         // the one call that went unanswered is the last: the files after it were never asked for
         CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem"});
         // the control: every file answered, every file read
@@ -2383,8 +2383,8 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
         CHECK(ranges.status() == cd::rd::ReadStatus::unanswered);
         CHECK(ranges.cause() == cause);
         const cd::SourceStatus gap = cd::detail::range_gap(ranges);
-        CHECK(gap.state == "inaccessible");
-        CHECK(gap.reason == cause);
+        CHECK(gap.state == cd::CoverageState::inaccessible);
+        CHECK(gap.reason.view() == cause);
         CHECK_FALSE(ranges.read(16, 16).has_value()); // the first end is kept: no second call is made
         CHECK(calls == 1);
     }
@@ -2392,8 +2392,8 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
     for (const std::string_view cause : {std::string_view{}, std::string_view{"made_up"}}) {
         const auto gap = cd::detail::read_gap(cd::rd::ReadStatus::unanswered, cause);
         REQUIRE(gap.has_value());
-        CHECK(gap->state == "partial");
-        CHECK(gap->reason == "unreadable_file");
+        CHECK(gap->state == cd::CoverageState::partial);
+        CHECK(gap->reason.view() == "unreadable_file");
     }
 }
 
@@ -2409,9 +2409,9 @@ TEST_CASE("bounded_gap: a bounded call that did not answer is inaccessible with 
                          Row{ya::BoundedStatus::Abandoned, "abandoned_call_pending"}}) {
         const auto gap = cd::bounded_gap(r.status);
         REQUIRE(gap.has_value());
-        CHECK(gap->state == "inaccessible");
-        CHECK(gap->reason == r.cause);
-        CHECK(cd::known_reason(gap->reason)); // a reason the coverage table carries, never one the driver rewrites
+        CHECK(gap->state == cd::CoverageState::inaccessible);
+        CHECK(gap->reason.view() == r.cause);
+        CHECK(cd::known_reason(gap->reason.view())); // a reason the coverage table carries, never one the driver rewrites
     }
 }
 
@@ -2444,7 +2444,7 @@ TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace
     // root or the containing directory's owner, and one link: the foreign owner and the second link are refused, never parsed
     CHECK(run.paths == std::vector<std::string>{"/r/k/ok.pem", "/r/plain.pem"});
     CHECK(rule_parses == 1);
-    CHECK(std::ranges::count_if(run.gaps, [](const cd::SourceStatus& g) { return g.reason == "owner_or_link_refused"; }) == 2);
+    CHECK(std::ranges::count_if(run.gaps, [](const cd::SourceStatus& g) { return g.reason.view() == "owner_or_link_refused"; }) == 2);
     CHECK_FALSE(tree.opened.contains("/r/k/skipme.txt")); // the rule's admit, not the root's, judged the name
     // a directory whose owner the listing does not say refuses every file in it before any read
     DirRuleTree unknown;
@@ -2454,7 +2454,7 @@ TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace
     const DirRuleRun refused = run_to_end(root, unknown);
     CHECK(refused.paths.empty());
     REQUIRE(refused.gaps.size() == 1);
-    CHECK(refused.gaps[0].reason == "owner_or_link_refused");
+    CHECK(refused.gaps[0].reason.view() == "owner_or_link_refused");
     CHECK(unknown.opened.empty());
 }
 
@@ -2489,7 +2489,7 @@ StorePlanRun run_store_plan(const std::optional<std::vector<std::string>>& netwo
         const cd::Chunk c = s.read("", 256, 1u << 20);
         if (c.ok)
             ++out.read_ok;
-        else if (c.failure.state == "inaccessible" && c.failure.reason == "read_failed")
+        else if (c.failure.state == cd::CoverageState::inaccessible && c.failure.reason.view() == "read_failed")
             ++out.refused;
     }
     return out;

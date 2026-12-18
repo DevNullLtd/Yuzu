@@ -453,11 +453,11 @@ Walked walk_root(Tree& tree, const std::string& root = "/r") {
 }
 
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 bool has_gap(const std::vector<cd::SourceStatus>& gaps, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 /// Every read after the first (the sniff) stays out of the image's code, and the reads together stay small.
@@ -953,8 +953,8 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK(r.stop() == cd::detail::RangeStop::budget);
         CHECK(refused.empty());
         const cd::SourceStatus gap = cd::detail::range_gap(r);
-        CHECK(gap.state == "partial");
-        CHECK(gap.reason == "walk_budget");
+        CHECK(gap.state == cd::CoverageState::partial);
+        CHECK(gap.reason.view() == "walk_budget");
     }
     SECTION("bytes: one read past what is left is refused whole, whatever came before") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
@@ -969,7 +969,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK(r.stop() == cd::detail::RangeStop::none);
         CHECK_FALSE(r.read_into(4096, 1, out));
         CHECK(r.stop() == cd::detail::RangeStop::budget);
-        CHECK(cd::detail::range_gap(r).reason == "walk_budget");
+        CHECK(cd::detail::range_gap(r).reason.view() == "walk_budget");
     }
     SECTION("once a read ended short every later read answers nothing") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
@@ -2455,7 +2455,7 @@ TEST_CASE("carried layers: a metadata file that changed between its two reads is
     const Walked changed = walk_store(tree);
     CHECK(first_chunks >= 2);
     CHECK(std::ranges::any_of(changed.gaps, [](const cd::SourceStatus& g) {
-        return g.state == "partial" && g.reason == "store_changed_during_read";
+        return g.state == cd::CoverageState::partial && g.reason.view() == "store_changed_during_read";
     }));
     // the file is not used: no tag reaches a layer, and the layers the rest of the metadata names are still read
     for (const cd::Item& item : changed.items)
@@ -2748,9 +2748,9 @@ TEST_CASE("carried layers: the container stores are one row of their own on macO
     CHECK(source.kind == "file");
     const cd::Chunk chunk = source.read("", 256, 1u << 20);
     CHECK_FALSE(chunk.ok);
-    CHECK(chunk.failure.state == "unsupported");
-    CHECK(chunk.failure.reason == "not_supported_here");
-    CHECK(cd::known_reason(chunk.failure.reason));
+    CHECK(chunk.failure.state == cd::CoverageState::unsupported);
+    CHECK(chunk.failure.reason.view() == "not_supported_here");
+    CHECK(cd::known_reason(chunk.failure.reason.view()));
     std::vector<cd::Source> plan;
     plan.push_back(source);
     CHECK(coverage_row_has(rows_of(std::move(plan)), "|scan:container_layers|file|unsupported|not_supported_here|"));

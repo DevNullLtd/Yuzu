@@ -96,7 +96,7 @@ std::string opened_with(const cd::FileObject& o) {
 }
 
 bool has_gap(const cd::ParsedFile& f, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 struct Read {
@@ -161,8 +161,8 @@ TEST_CASE("pkcs12 legacy: a safe that needs the legacy provider is reported, nev
     CHECK(r.file.objects.empty());
     // exactly one gap, on every OS: the shrouded key bag in the plain safe next to it was walked, not parsed or failed
     REQUIRE(r.file.gaps.size() == 1);
-    CHECK(r.file.gaps[0].state == "partial");
-    CHECK(r.file.gaps[0].reason == "legacy_cipher_unavailable");
+    CHECK(r.file.gaps[0].state == cd::CoverageState::partial);
+    CHECK(r.file.gaps[0].reason.view() == "legacy_cipher_unavailable");
     CHECK(r.derivations == 3); // the three MAC checks (the password is the third candidate): the legacy safe was never derived
     // the control: the same file's modern sibling reads
     CHECK(read_p12(fx::kP12ModernKey).file.objects.size() == 1);
@@ -975,7 +975,7 @@ TEST_CASE("pkcs12 operator password: a legacy-cipher safe whose MAC the delivere
     const Read r = read_p12(fx::kP12Rc2Key, {}, "changeit");
     CHECK(r.file.objects.empty());
     REQUIRE(r.file.gaps.size() == 1);
-    CHECK(r.file.gaps[0].reason == "legacy_cipher_unavailable");
+    CHECK(r.file.gaps[0].reason.view() == "legacy_cipher_unavailable");
     CHECK(r.derivations == 1); // the MAC verified by the first candidate, and the legacy safe was never derived
 }
 

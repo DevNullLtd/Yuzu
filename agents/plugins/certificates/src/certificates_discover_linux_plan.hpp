@@ -65,7 +65,7 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
             s.read = [](const std::string&, std::size_t, std::size_t) {
                 Chunk c;
                 c.ok = false;
-                c.failure = {"inaccessible", "read_failed"};
+                c.failure = {CoverageState::inaccessible, "read_failed"};
                 return c;
             };
         } else {

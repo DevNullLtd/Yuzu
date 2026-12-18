@@ -49,6 +49,7 @@
 #include <binary_header_macho.hpp>
 #include <binary_header_pe.hpp>
 #include <cert_budget.hpp>
+#include <cert_coverage.hpp>
 #include <cert_filter.hpp>
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
@@ -102,54 +103,21 @@ inline constexpr std::array<std::string_view, 7> kSourceKinds = {"machine", "use
 /// `scan` refuses the seven above (both answer `bad_source_kinds`), so neither silently reads nothing.
 inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
 
-/// The states of a coverage row, and every reason a shell may give one. Closed: a token not in these tables
-/// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
-inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
-                                                                    "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 39> kCoverageReasons = {
-    "absent",
-    "permission_denied",
-    "root_is_link",
-    "network_mount",
-    "profile_hive_not_loaded",
-    "hku_list_incomplete",
-    "needs_user_session",
-    "store_changed_during_read",
-    "duplicate_run_over_page",
-    "over_object_bound",
-    "prop_over_bound",
-    "deadline_exceeded",
-    "resource_exhausted",
-    "call_in_progress",
-    "abandoned_call_pending",
-    "open_failed",
-    "not_readable",
-    "read_failed",
-    "unreadable_directory",
-    "unreadable_file",
-    "walk_budget",
-    "name_too_long",
-    "not_supported_here",
-    "no_progress",
-    "slice_continues",
-    "refused_mount",
-    "keystore_locked",
-    "format_unsupported",
-    "kdf_over_bound",
-    "user_dir_unmeasured",
-    "legacy_cipher_unavailable",
-    "owner_or_link_refused",
-    "reparse_point_not_read",
-    "private_namespace",
-    "fstype_not_allowed",
-    "duplicate_mount",
-    "behind_network_mount",
-    "firmlinks_only",
-    "snapshot",
-};
+/// The states of a coverage row and every reason a shell may give one are the shared model's (cert_coverage.hpp): one
+/// closed table. A token not in it is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to it).
+using sc::CoverageState;
+using sc::Reason;
+using sc::SourceStatus;
+inline constexpr const auto& kCoverageStates = sc::kCoverageStateTokens;
+inline constexpr const auto& kCoverageReasons = sc::kReasons;
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
-    return r.empty() || std::ranges::find(kCoverageReasons, r) != kCoverageReasons.end();
+    return r.empty() || sc::is_reason(r);
+}
+
+/// A run-time reason token as a Reason: a token the table does not hold is `read_failed`, never a free string.
+[[nodiscard]] constexpr Reason reason_of(std::string_view token) noexcept {
+    return sc::reason_from(token).value_or(Reason{"read_failed"});
 }
 
 /// Bytes one cursor position may take (not a count of certificates).
@@ -169,25 +137,30 @@ struct CursorShape {
     std::size_t max_token = kMaxCursorBytes;
 };
 
-struct SourceStatus {
-    std::string state = "complete";
-    std::string reason;
-};
-
 /// How a bounded agent-core call that did not answer is reported: `inaccessible` with the call's own cause token
 /// (`bounded_cause`), the one mapping every shell uses. Nothing for a call that Completed (its own answer is judged by
 /// the caller), so a failed call is never read as an empty one.
 [[nodiscard]] inline std::optional<SourceStatus> bounded_gap(yuzu::agent::BoundedStatus status) {
     if (status == yuzu::agent::BoundedStatus::Completed)
         return std::nullopt;
-    return SourceStatus{"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
+    return SourceStatus{CoverageState::inaccessible, reason_of(yuzu::agent::bounded_cause(status))};
+}
+
+/// A status from the tokens of a reader that answers in strings: a state or reason the closed tables do not hold is a
+/// partial `read_failed`, never a free string.
+[[nodiscard]] inline SourceStatus status_of(std::string_view state, std::string_view reason) {
+    const auto s = sc::state_from(state);
+    const auto r = sc::reason_from(reason);
+    if (!s || !r)
+        return {CoverageState::partial, "read_failed"};
+    return {*s, *r};
 }
 
 /// The cause a status-only plan source carries when the read behind it did not answer (`Source::unanswered`): one of
 /// the three causes of a bounded call that did not complete, on an `inaccessible` status. Empty otherwise.
 [[nodiscard]] inline std::string unanswered_cause(const SourceStatus& s) {
     const bool cause = s.reason == "deadline_exceeded" || s.reason == "call_in_progress" || s.reason == "abandoned_call_pending";
-    return s.state == "inaccessible" && cause ? s.reason : std::string{};
+    return s.state == CoverageState::inaccessible && cause ? s.reason.str() : std::string{};
 }
 
 /// One object occurrence a source delivers: its exact bytes (empty when over the object bound), where it
@@ -208,7 +181,7 @@ struct Chunk {
     std::vector<Item> items;
     std::string end_position; ///< where the next read starts when !finished
     bool finished = true;
-    std::string complete_reason; ///< informational, with a complete source: `absent` for a root that is not there
+    Reason complete_reason; ///< informational, with a complete source: `absent` for a root that is not there
     bool changed = false;   ///< a keyed store changed between its two passes
     bool restarted = false; ///< a file's stamp moved: this read restarted from the file's start
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
@@ -448,7 +421,7 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
         }
         if (p.items.empty() && p.more) {
             chunk.ok = false;
-            chunk.failure = {"partial", "duplicate_run_over_page"};
+            chunk.failure = {CoverageState::partial, "duplicate_run_over_page"};
             return chunk;
         }
         std::string run_floor = floor;
@@ -938,13 +911,13 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     case rd::ReadStatus::not_found:
     case rd::ReadStatus::link:
     case rd::ReadStatus::not_regular: return std::nullopt; // gone or not a file any more: nothing to say
-    case rd::ReadStatus::mount_refused: return SourceStatus{"partial", "network_mount"};
-    case rd::ReadStatus::permission_denied: return SourceStatus{"partial", "permission_denied"};
+    case rd::ReadStatus::mount_refused: return SourceStatus{CoverageState::partial, "network_mount"};
+    case rd::ReadStatus::permission_denied: return SourceStatus{CoverageState::partial, "permission_denied"};
     case rd::ReadStatus::unanswered:
         if (!cause.empty() && known_reason(cause))
-            return SourceStatus{"inaccessible", std::string(cause)};
-        return SourceStatus{"partial", "unreadable_file"};
-    default: return SourceStatus{"partial", "unreadable_file"};
+            return SourceStatus{CoverageState::inaccessible, reason_of(cause)};
+        return SourceStatus{CoverageState::partial, "unreadable_file"};
+    default: return SourceStatus{CoverageState::partial, "unreadable_file"};
     }
 }
 
@@ -1057,8 +1030,8 @@ private:
 /// (file_reader, `cut`), so a caller asks `r.stop() == RangeStop::stopped` before this.
 [[nodiscard]] inline SourceStatus range_gap(const RangeReader& r) {
     switch (r.stop()) {
-    case RangeStop::budget: return {"partial", "walk_budget"};
-    case RangeStop::deadline: return {"partial", "deadline_exceeded"};
+    case RangeStop::budget: return {CoverageState::partial, "walk_budget"};
+    case RangeStop::deadline: return {CoverageState::partial, "deadline_exceeded"};
     case RangeStop::failed:
         if (const auto gap = read_gap(r.status(), r.cause()))
             return *gap;
@@ -1067,7 +1040,7 @@ private:
     case RangeStop::changed:
     case RangeStop::none: break;
     }
-    return {"partial", "store_changed_during_read"};
+    return {CoverageState::partial, "store_changed_during_read"};
 }
 
 /// One signature region of an image, as a file range.
@@ -1134,7 +1107,7 @@ struct Located {
         const auto resume = detail::decode_file_pos(position);
         if (!resume) {
             chunk.ok = false;
-            chunk.failure = {"partial", "read_failed"};
+            chunk.failure = {CoverageState::partial, "read_failed"};
             return chunk;
         }
         if (position.empty()) { // the first read of this source: the root itself, once
@@ -1149,15 +1122,15 @@ struct Located {
             case fsw::RootState::not_found: chunk.complete_reason = "absent"; return chunk;
             case fsw::RootState::is_link:
                 chunk.ok = false;
-                chunk.failure = {"not_attempted", "root_is_link"};
+                chunk.failure = {CoverageState::not_attempted, "root_is_link"};
                 return chunk;
             case fsw::RootState::not_a_directory:
                 chunk.ok = false;
-                chunk.failure = {"partial", "unreadable_directory"};
+                chunk.failure = {CoverageState::partial, "unreadable_directory"};
                 return chunk;
             case fsw::RootState::other:
                 chunk.ok = false;
-                chunk.failure = {"inaccessible", "read_failed"};
+                chunk.failure = {CoverageState::inaccessible, "read_failed"};
                 return chunk;
             }
         }
@@ -1199,15 +1172,15 @@ struct Located {
             if (status != rd::ReadStatus::unanswered)
                 return;
             ended = true;
-            if (const auto gap = detail::read_gap(status, cause); gap && gap->state == "inaccessible")
-                unanswered_cause = gap->reason;
+            if (const auto gap = detail::read_gap(status, cause); gap && gap->state == CoverageState::inaccessible)
+                unanswered_cause = gap->reason.str();
         };
         const auto cut = [&](const std::string& path) {
             if (tries_remain()) {
                 retry = true;
                 return true;
             }
-            return emit_gap(path, {"partial", "deadline_exceeded"});
+            return emit_gap(path, {CoverageState::partial, "deadline_exceeded"});
         };
         // A read that failed while the action's stop is up is no verdict on the file: the paced leg answers a read it did not
         // make once the stop is up, so such a read is cut, as one the stop ended.
@@ -1241,8 +1214,8 @@ struct Located {
             if (!located) {
                 switch (located.error()) {
                 case bh::ParseError::not_this_format: return false; // a magic that is no image: not a signed file
-                case bh::ParseError::limit_exceeded: return emit_gap(path, {"partial", "walk_budget"});
-                default: return emit_gap(path, {"partial", "unreadable_file"});
+                case bh::ParseError::limit_exceeded: return emit_gap(path, {CoverageState::partial, "walk_budget"});
+                default: return emit_gap(path, {CoverageState::partial, "unreadable_file"});
                 }
             }
             Found f;
@@ -1251,16 +1224,16 @@ struct Located {
             sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // one for the image's regions together
             // what the locator left out is a gap before any blob is read: the file is partial whatever the blobs hold
             if (located->other_type) // a certificate-table entry that is no PKCS#7 SignedData is not read
-                detail::push_unique(f.parsed.gaps, {"partial", "format_unsupported"});
+                detail::push_unique(f.parsed.gaps, {CoverageState::partial, "format_unsupported"});
             if (located->more) // PKCS#7 entries past the locator's bound are not listed
-                detail::push_unique(f.parsed.gaps, {"partial", "walk_budget"});
+                detail::push_unique(f.parsed.gaps, {CoverageState::partial, "walk_budget"});
             for (const detail::SignatureRange& range : located->ranges) {
                 if (!budget.ok()) // a refusal of the budget is already the file's gap (the parser names it), and no further region is read
                     break;
                 if (range.size == 0)
                     continue;
                 if (range.size > sc::kMaxObjectBytes) { // never read: the blob is over what one object may be
-                    detail::push_unique(f.parsed.gaps, {"partial", "over_object_bound"});
+                    detail::push_unique(f.parsed.gaps, {CoverageState::partial, "over_object_bound"});
                     continue;
                 }
                 const auto len = static_cast<std::size_t>(range.size);
@@ -1272,7 +1245,7 @@ struct Located {
                 if (!ranges.read_into(range.offset, len, second))
                     return ended_short();
                 if (first != second) // both buffers are in memory: compared as they are
-                    return emit_gap(path, {"partial", "store_changed_during_read"});
+                    return emit_gap(path, {CoverageState::partial, "store_changed_during_read"});
                 ParsedFile parsed = root.parse_signature(name, format, first.view(), budget);
                 if (budget.stopped() == sc::BudgetStop::stop) // the action's stop cut the decode: as a cut read, the next slice reads the image again
                     return cut(path);
@@ -1312,7 +1285,7 @@ struct Located {
                 const fsw::ListResult& dir = listed();
                 expected_owner = dir.error ? std::nullopt : dir.owner;
                 if (!expected_owner)
-                    return emit_gap(path, {"partial", "owner_or_link_refused"});
+                    return emit_gap(path, {CoverageState::partial, "owner_or_link_refused"});
             }
             // The stamp of the read that delivered the bytes must say root (uid 0) or the expected owner, and one link. An
             // absent stamp, owner or link count refuses (an unknown is never an accepted).
@@ -1340,9 +1313,9 @@ struct Located {
                 if (sniff.stop == rd::ReadStop::stopped)
                     return cut(path);
                 if (sniff.stop == rd::ReadStop::budget_time)
-                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                    return emit_gap(path, {CoverageState::partial, "deadline_exceeded"});
                 if (stamp_refused(sniff.stamp))
-                    return emit_gap(path, {"partial", "owner_or_link_refused"});
+                    return emit_gap(path, {CoverageState::partial, "owner_or_link_refused"});
                 image = binary_format_of(sniff.bytes.view());
                 if (image != BinaryFormat::none)
                     image_stamp = sniff.stamp;
@@ -1353,7 +1326,7 @@ struct Located {
                 if (!root.parse_signature)
                     return false;
                 if (!image_stamp) // a sniff that saw no file has no size to read ranges against
-                    return emit_gap(path, {"partial", "unreadable_file"});
+                    return emit_gap(path, {CoverageState::partial, "unreadable_file"});
                 return read_signatures(name, path, image, *image_stamp);
             }
             std::size_t chunk_calls = 0; // chunk calls that delivered bytes: the bytes of one call rest on one handle
@@ -1375,7 +1348,7 @@ struct Located {
             if (root.verify_multi_chunk && read.stop != rd::ReadStop::failed && chunk_calls > 1) {
                 // The first read is classified BEFORE the second: one cut by the clock is that, never a content change
                 if (read.stop == rd::ReadStop::budget_time)
-                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                    return emit_gap(path, {CoverageState::partial, "deadline_exceeded"});
                 chunk_calls = 0;
                 rd::ReadResult again = read_whole();
                 // The second read is classified BEFORE its content is compared: one that failed or was cut is that,
@@ -1386,14 +1359,14 @@ struct Located {
                     note_unanswered(again.status, again.cause);
                     if (const auto gap = detail::read_gap(again.status, again.cause))
                         return emit_gap(path, *gap);
-                    return emit_gap(path, {"partial", "store_changed_during_read"}); // gone or no longer a file: changed
+                    return emit_gap(path, {CoverageState::partial, "store_changed_during_read"}); // gone or no longer a file: changed
                 }
                 if (again.stop == rd::ReadStop::stopped)
                     return cut(path);
                 if (again.stop == rd::ReadStop::budget_time)
-                    return emit_gap(path, {"partial", "deadline_exceeded"});
+                    return emit_gap(path, {CoverageState::partial, "deadline_exceeded"});
                 if (again.stop != read.stop || again.bytes != read.bytes) // both buffers are in memory: compared as they are
-                    return emit_gap(path, {"partial", "store_changed_during_read"});
+                    return emit_gap(path, {CoverageState::partial, "store_changed_during_read"});
             }
             f.stamp = read.stamp;
             if (read.stop == rd::ReadStop::failed) {
@@ -1402,9 +1375,9 @@ struct Located {
                     f.parsed.gaps.push_back(*gap); // what a failed read left is not parsed
             } else {
                 if (stamp_refused(f.stamp)) // the parser is never called: nothing of the file reaches a row
-                    return emit_gap(path, {"partial", "owner_or_link_refused"});
+                    return emit_gap(path, {CoverageState::partial, "owner_or_link_refused"});
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
-                    f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
+                    f.parsed.gaps.push_back({CoverageState::partial, read.stop == rd::ReadStop::budget_bytes ? Reason{"walk_budget"} : Reason{"deadline_exceeded"}});
                 sc::Budget budget = sc::production_budget(leg.fs.now, leg.stop); // a fresh budget for each file
                 ParsedFile parsed = (rule != nullptr && rule->parse ? rule->parse : root.parse)(name, read.bytes.view(), budget);
                 // A parser answers deadline_exceeded when the action's stop cut it, in a key derivation, a framing pass or
@@ -1459,9 +1432,9 @@ struct Located {
             const std::string path = fsw::walk_detail::join(dir, entry.name);
             // a path the identity fields of a row cannot hold whole is never read, so no row carries a cut path
             if (path.size() > sc::kMaxIdentityFieldBytes)
-                return emit_gap(path, {"partial", "name_too_long"});
+                return emit_gap(path, {CoverageState::partial, "name_too_long"});
             if (admit == Admit::unsupported) // recognised by name, never read
-                return emit_gap(path, {"unsupported", "format_unsupported"});
+                return emit_gap(path, {CoverageState::unsupported, "format_unsupported"});
             // ONE file's failure is that file's gap: a throw from the reader or the parser must not end the slice with
             // the cursor it was given (every retry would fail the same way and spend an approval)
             try {
@@ -1469,7 +1442,7 @@ struct Located {
             } catch (...) { // fixed text: what() of a reader or a parser can carry a path or a certificate subject
                 spdlog::warn("certificates: a file's read or parse ended with an exception");
             }
-            return emit_gap(path, {"partial", "unreadable_file"});
+            return emit_gap(path, {CoverageState::partial, "unreadable_file"});
         };
         fsw::OrderedResult res;
         try {
@@ -1510,7 +1483,7 @@ struct Located {
                 chunk.end_position = detail::encode_file_pos({res.position, resume->skip, resume->stamp, resume->count, tries});
                 return chunk;
             }
-            chunk.gaps.push_back({"partial", "no_progress"});
+            chunk.gaps.push_back({CoverageState::partial, "no_progress"});
             if (res.position.dirs.empty()) {
                 chunk.finished = true;
                 return chunk;
@@ -1522,11 +1495,11 @@ struct Located {
             return chunk;
         }
         for (const fsw::OrderedGap& g : res.gaps)
-            detail::push_unique(chunk.gaps, {"partial", std::string(detail::gap_reason(g.cause))});
+            detail::push_unique(chunk.gaps, {CoverageState::partial, reason_of(detail::gap_reason(g.cause))});
         if (res.gaps_dropped != 0)
-            detail::push_unique(chunk.gaps, {"partial", "walk_budget"});
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "walk_budget"});
         if (root.links_are_gaps && res.stats.links_skipped != 0)
-            detail::push_unique(chunk.gaps, {"partial", "reparse_point_not_read"});
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "reparse_point_not_read"});
         chunk.restarted = res.restarted;
         chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
         if (!found) {
@@ -1601,7 +1574,7 @@ struct Located {
         auto parsed = yuzu::certificates_p11kit::parse(bytes, budget);
         for (auto& o : parsed.objects) {
             if (o.malformed) {
-                detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+                detail::push_unique(out.gaps, {CoverageState::partial, "unreadable_file"});
                 continue;
             }
             FileObject object;
@@ -1611,7 +1584,7 @@ struct Located {
             out.objects.push_back(std::move(object));
         }
         if (parsed.cut)
-            detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            detail::push_unique(out.gaps, {CoverageState::partial, reason_of(sc::budget_reason(budget.stopped()))});
         return out;
     }
     if (p11kit_only)
@@ -1627,7 +1600,7 @@ struct Located {
                 continue;
             }
             if (!block.der) {
-                detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+                detail::push_unique(out.gaps, {CoverageState::partial, "unreadable_file"});
                 continue;
             }
             FileObject o;
@@ -1637,7 +1610,7 @@ struct Located {
                 const auto body = body_of;
                 const auto len = sc::der_object_length(body);
                 if (!len) {
-                    detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+                    detail::push_unique(out.gaps, {CoverageState::partial, "unreadable_file"});
                     continue;
                 }
                 o.der.assign(body.first(*len));
@@ -1648,7 +1621,7 @@ struct Located {
             out.objects.push_back(std::move(o));
         }
         if (scan.cut) // the budget refused: the blocks framed before it are delivered, the file is partial
-            detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            detail::push_unique(out.gaps, {CoverageState::partial, reason_of(sc::budget_reason(budget.stopped()))});
         return out;
     }
     if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {
@@ -1847,7 +1820,7 @@ struct SourceRun {
 };
 
 [[nodiscard]] inline bool is_gap(const SourceStatus& s) noexcept {
-    return s.state != "complete" && s.reason != "slice_continues";
+    return s.state != CoverageState::complete && s.reason != "slice_continues";
 }
 
 /// The answer in flight: the writer, the trailer's query tag and the result the caller gets back.
@@ -1948,8 +1921,8 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
             // a property over its bound is a prop row with no value: the source is partial
             // whichever shell produced it (before any predicate, so a filter never hides it)
-            if (run.status.state == "complete")
-                run.status = {"partial", "prop_over_bound"};
+            if (run.status.state == CoverageState::complete)
+                run.status = {CoverageState::partial, "prop_over_bound"};
             ++s.gaps;
         }
         sc::ObjectRecord rec;
@@ -1958,8 +1931,8 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             rec.kind = item.kind;
             rec.decode = sc::DecodeStatus::skipped;
             rec.notes.push_back("over_object_bound");
-            if (run.status.state == "complete")
-                run.status = {"partial", "over_object_bound"};
+            if (run.status.state == CoverageState::complete)
+                run.status = {CoverageState::partial, "over_object_bound"};
             ++s.gaps;
         } else {
             // the object's own budget: the action's stop, the production limits, and nothing else
@@ -1970,8 +1943,8 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 return;
             }
             if (!decode_budget.ok()) { // another refusal of the budget: the object is unread, not malformed
-                if (run.status.state == "complete")
-                    run.status = {"partial", std::string(sc::budget_reason(decode_budget.stopped()))};
+                if (run.status.state == CoverageState::complete)
+                    run.status = {CoverageState::partial, reason_of(sc::budget_reason(decode_budget.stopped()))};
                 ++s.gaps;
                 return;
             }
@@ -1980,8 +1953,8 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none
                 // of its bytes leave the device, and the buffer is wiped. The source reports the
                 // gap; the position moves on. A malformed certificate is not here: it is kept.
-                if (run.status.state == "complete")
-                    run.status = {"partial", "unreadable_file"};
+                if (run.status.state == CoverageState::complete)
+                    run.status = {CoverageState::partial, "unreadable_file"};
                 ++s.gaps;
                 return;
             }
@@ -2014,8 +1987,8 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         s.seen_ids.insert(rec.id);
         ++run.objects;
     } catch (...) {
-        if (run.status.state == "complete")
-            run.status = {"partial", "read_failed"};
+        if (run.status.state == CoverageState::complete)
+            run.status = {CoverageState::partial, "read_failed"};
         ++s.gaps; // the source reports it, the position moves past it, and the slice goes on
     }
 }
@@ -2042,7 +2015,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             chunk = std::move(again);
             if (chunk.ok && still) {
                 chunk.changed = false;
-                chunk.gaps.push_back({"partial", "store_changed_during_read"});
+                chunk.gaps.push_back({CoverageState::partial, "store_changed_during_read"});
             }
         }
         if (s.unanswered.empty() && !chunk.unanswered.empty())
@@ -2053,7 +2026,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
                 ++s.gaps;
             break;
         }
-        if (!chunk.complete_reason.empty() && run.status.state == "complete")
+        if (!chunk.complete_reason.empty() && run.status.state == CoverageState::complete)
             run.status.reason = chunk.complete_reason;
         if (chunk.restarted) {
             ++s.next.generation;
@@ -2061,7 +2034,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             at.pending_row = 0;
         }
         for (const SourceStatus& g : chunk.gaps) {
-            if (run.status.state == "complete")
+            if (run.status.state == CoverageState::complete)
                 run.status = g;
             ++s.gaps;
         }
@@ -2079,24 +2052,24 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         } else if (chunk.interrupted) { // the action's stop cut this read: the next slice starts where it says
             end_in_source(s, run, si, chunk.end_position, at);
         } else if (chunk.items.empty() && chunk.end_position == at.position) {
-            run.status = {"partial", "no_progress"}; // a read that gives nothing and moves nowhere
+            run.status = {CoverageState::partial, "no_progress"}; // a read that gives nothing and moves nowhere
             ++s.gaps;
             source_done = true;
         } else {
             at.position = chunk.end_position;
         }
     }
-    if (!s.ended && run.status.state != "complete" && run.status.reason.empty())
+    if (!s.ended && run.status.state != CoverageState::complete && run.status.reason.empty())
         run.status.reason = "read_failed";
-    if (run.continues && run.status.state == "complete")
-        run.status = {"partial", "slice_continues"};
+    if (run.continues && run.status.state == CoverageState::complete)
+        run.status = {CoverageState::partial, "slice_continues"};
 }
 
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
     ans.result.slice_gap = s.gaps != cur.prior_gaps;
     for (const SourceRun& run : s.runs)
-        s.write(sc::coverage_row(run.id, run.kind, run.status.state, run.status.reason, run.objects));
+        s.write(sc::coverage_row(run.id, run.kind, sc::token(run.status.state), run.status.reason.view(), run.objects));
     if (s.failed) {
         if (!ans.req.cursor.empty())
             s.write(sc::cursor_row(ans.req.cursor));
@@ -2209,7 +2182,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
                     // the content reader did not answer an earlier read of this call: this file source is a gap with the
                     // same cause, counted like any failed source, and the reader is not asked again. A store, a keychain
                     // and a firmware source read through their own calls and are still read.
-                    run.status = {"inaccessible", s.unanswered};
+                    run.status = {CoverageState::inaccessible, reason_of(s.unanswered)};
                     ++s.gaps;
                 } else {
                     detail::read_source(s, src, si, resumed ? &cur : nullptr, run);

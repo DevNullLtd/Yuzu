@@ -64,7 +64,7 @@ inline constexpr std::string_view kMoreReasons = "more_reasons";
 
 /// EVERY reason token a coverage row (or an `ok` trailer) can carry; the definition, the README and the tests are
 /// pinned to this table. A reason added to a source is added here in the same change.
-inline constexpr auto kReasons = std::to_array<std::string_view>({
+inline constexpr std::array<std::string_view, 72> kReasons = {
     "absent", "permission_denied", "root_is_link", "network_mount", "profile_hive_not_loaded", "hku_list_incomplete",
     "needs_user_session", "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "prop_over_bound",
     "deadline_exceeded", "resource_exhausted", "call_in_progress", "abandoned_call_pending", "open_failed", "not_readable",
@@ -78,8 +78,7 @@ inline constexpr auto kReasons = std::to_array<std::string_view>({
     "malformed_config", "malformed_xml", "block_ref_cap", "path_unresolved", "binary_plist_unsupported",
     "no_fixed_location", "implicit_certificate_selection", "no_system_policy_file", "ipsec_policy_format",
     "profiles_not_readable", "winrm_listener_format", "changed", "source_row_cap", "binding_unresolved",
-    "source_changed", "source_work_budget", "source_failed", "no_source_here"});
-static_assert(kReasons.size() == 72);
+    "source_changed", "source_work_budget", "source_failed", "no_source_here"};
 // kMoreReasons marks a cut list: it is never a source's own reason, so it is not in the table.
 
 [[nodiscard]] constexpr bool is_reason(std::string_view t) noexcept {
@@ -96,6 +95,7 @@ public:
     }
     [[nodiscard]] constexpr std::string_view view() const noexcept { return v_; }
     [[nodiscard]] constexpr bool empty() const noexcept { return v_.empty(); }
+    [[nodiscard]] std::string str() const { return std::string(v_); } // a token of the closed table, never secret
     friend constexpr bool operator==(const Reason&, const Reason&) noexcept = default;
 
 private:

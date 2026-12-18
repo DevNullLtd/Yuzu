@@ -169,14 +169,14 @@ namespace detail {
         out.objects.push_back(std::move(f));
     }
     if (parsed.refused != 0 || parsed.oversized != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
     if (parsed.unknown_type != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     if (parsed.capped) // the lines read are kept: a text of public keys has no secret to check for
-        cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
     // a key file named for keys that holds prose: said, not skipped (bare keys are the only grammar with other text)
     if (by_name && out.objects.empty() && out.gaps.empty() && parsed.other_lines != 0)
-        out.gaps.push_back({"unsupported", "format_unsupported"});
+        out.gaps.push_back({cd::CoverageState::unsupported, "format_unsupported"});
     return out;
 }
 
@@ -186,7 +186,7 @@ namespace detail {
 [[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, yuzu::shared::SecretBytes& scratch,
                                                        sc::Budget& budget) {
     cd::ParsedFile out;
-    const auto cut = [&] { cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))}); };
+    const auto cut = [&] { cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))}); };
     const bool binary = sc::openpgp_public_magic(bytes);
     std::vector<std::span<const unsigned char>> streams;
     if (binary) {
@@ -198,7 +198,7 @@ namespace detail {
                 cut();
                 return out;
             }
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); // a block refused: no object from it
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"}); // a block refused: no object from it
         }
         for (const auto& b : blocks)
             if (!b.refused)
@@ -209,7 +209,7 @@ namespace detail {
     for (const auto s : streams) {
         const auto framing = sc::frame_openpgp_stream(s, budget);
         if (framing.secret_seen) {
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
             return out;
         }
         if (framing.stopped) {
@@ -221,7 +221,7 @@ namespace detail {
     std::size_t index = 0;
     for (std::size_t i = 0; i < streams.size(); ++i) {
         if (!whole[i]) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         const auto split = sc::split_openpgp_keyring(streams[i], budget);
@@ -230,16 +230,16 @@ namespace detail {
                                                     binary ? std::optional<std::uint64_t>(c.offset) : std::nullopt, index++,
                                                     "openpgp", true));
         if (split.refused != 0)
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
         if (split.unsupported != 0)
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         if (split.capped) {
-            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
             break; // the budget is spent: no further stream is split
         }
     }
     if (by_name && out.objects.empty() && out.gaps.empty() && detail::has_content(bytes))
-        out.gaps.push_back({"unsupported", "format_unsupported"});
+        out.gaps.push_back({cd::CoverageState::unsupported, "format_unsupported"});
     return out;
 }
 
@@ -247,19 +247,19 @@ namespace detail {
     cd::ParsedFile out;
     const auto split = sc::split_keybox(detail::bytes_of(bytes), budget);
     if (split.secret_seen) {
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     for (const auto& c : split.certs)
         out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp, c.offset, c.blob, "gnupg_keybox", true));
     if (split.refused != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
     if (split.unsupported != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     if (split.capped) // blobs past the blob cap are the only cap that is not the budget's
-        cd::detail::push_unique(out.gaps, {"partial", budget.stopped() == sc::BudgetStop::none
-                                                          ? std::string("walk_budget")
-                                                          : std::string(sc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, budget.stopped() == sc::BudgetStop::none
+                                                          ? cd::Reason{"walk_budget"}
+                                                          : cd::reason_of(sc::budget_reason(budget.stopped()))});
     return out;
 }
 
@@ -390,7 +390,7 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     s.read = [](const std::string&, std::size_t, std::size_t) {
         cd::Chunk c;
         c.ok = false;
-        c.failure = {"inaccessible", "read_failed"};
+        c.failure = {cd::CoverageState::inaccessible, "read_failed"};
         return c;
     };
     return s;

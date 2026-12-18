@@ -31,6 +31,7 @@ PROTOCOLS_MODEL = PLUGIN_SRC / "protocols_model.hpp"
 PROTOCOLS_LEGS = PLUGIN_SRC / "protocols_legs.hpp"
 PROTOCOLS_ACTION = PLUGIN_SRC / "protocols_action.hpp"
 CERT_ROWS = SHARED / "cert_rows.hpp"
+CERT_COVERAGE = SHARED / "cert_coverage.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
 CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
@@ -123,8 +124,8 @@ def _source_kinds() -> list:
 
 
 def _coverage_reasons() -> list:
-    m = re.search(r"kCoverageReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(DISCOVER))
-    assert m, "kCoverageReasons not found in certificates_discover.hpp"
+    m = re.search(r"kReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(CERT_COVERAGE))
+    assert m, "kReasons not found in cert_coverage.hpp"
     return re.findall(r'"(\w+)"', m.group(1))
 
 
@@ -834,7 +835,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
 
     def test_every_reason_it_names_is_in_the_closed_table_and_every_mount_reason_is_named(self):
         text = _words(_walk_definition()["metadata"]["description"])
-        reasons = set(_coverage_reasons()) | set(_constant_list(DISCOVER, "kCoverageStates"))
+        reasons = set(_coverage_reasons()) | set(_constant_list(CERT_COVERAGE, "kCoverageStateTokens"))
         for token in sorted(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))):
             if token in ("occ_id", "opened_with", "source_kinds"):  # a column, a property and a parameter, not reasons
                 continue
@@ -912,7 +913,7 @@ class CertificatesWalkReadme(unittest.TestCase):
                        "no_progress", "deadline_exceeded", "unreadable_file", "read_failed"):
             with self.subTest(reason=reason):
                 self.assertIn(reason, section)
-                self.assertIn(reason, _coverage_reasons() + _constant_list(DISCOVER, "kCoverageStates"))
+                self.assertIn(reason, _coverage_reasons() + _constant_list(CERT_COVERAGE, "kCoverageStateTokens"))
         for source in ("walk:user_directories", "walk:volumes", "walk:mounts", "walk:disks", "walk:profiles"):
             self.assertIn(source, section)
         self.assertIn("`PUT /api/v1/plugin-config/certificates/kill-switch?action=walk", section)

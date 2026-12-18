@@ -92,7 +92,7 @@ Source store_source(const LocationInfo& loc, const std::string& system_name) {
         for (const wcs::CertStoreItem& it : read.items) {
             page.items.push_back(yuzu::certificates_win::store_item(it, where));
             if (it.props_cut)
-                page.gaps.push_back({"partial", "walk_budget"});
+                page.gaps.push_back({CoverageState::partial, "walk_budget"});
         }
         return page;
     });
@@ -118,7 +118,7 @@ std::vector<Source> store_plan() {
             continue;
         }
         if (names.truncated)
-            plan.push_back(failing_source("win:" + location_name + ":names", loc.kind, {"partial", "walk_budget"}));
+            plan.push_back(failing_source("win:" + location_name + ":names", loc.kind, {CoverageState::partial, "walk_budget"}));
         for (const std::string& name : names.names) {
             plan.push_back(store_source(loc, name));
             if (loc.location == wcs::CertStoreLocation::Users) // the profiles the live Users sources cover
@@ -140,7 +140,7 @@ std::vector<Source> store_plan() {
     for (const auto& rec : listing.records)
         facts.records.push_back({rec.sid});
     if (!listing.hku_error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
-        plan.push_back(failing_source("win:profiles", "user", {"inaccessible", "hku_list_incomplete"}));
+        plan.push_back(failing_source("win:profiles", "user", {CoverageState::inaccessible, "hku_list_incomplete"}));
         return plan;
     }
     facts.hku_names = listing.hku_names; // read at once: the HKU gate pins that no return lies between the check and this

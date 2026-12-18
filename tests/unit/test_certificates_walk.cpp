@@ -483,16 +483,16 @@ TEST_CASE("walk plan: every reason a plan refuses a mount is one note, its token
         INFO(id);
         const auto* note = note_named(v, id);
         REQUIRE(note != nullptr);
-        CHECK(note->status.state == "not_attempted");
-        CHECK(note->status.reason == fsr::to_token(reason));
-        CHECK(cd::known_reason(note->status.reason));
+        CHECK(note->status.state == cd::CoverageState::not_attempted);
+        CHECK(note->status.reason.view() == fsr::to_token(reason));
+        CHECK(cd::known_reason(note->status.reason.view()));
     }
     // the macOS data volume is a firmlink of the system volume: partial, not refused outright
     const auto mac = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);
     const auto* data = note_named(mac, "walk:/System/Volumes/Data");
     REQUIRE(data != nullptr);
-    CHECK(data->status.state == "partial");
-    CHECK(data->status.reason == "firmlinks_only");
+    CHECK(data->status.state == cd::CoverageState::partial);
+    CHECK(data->status.reason.view() == "firmlinks_only");
     CHECK(cd::known_reason("firmlinks_only"));
     // every mount reason is in the closed table
     for (const char* token : {"network_mount", "private_namespace", "fstype_not_allowed", "firmlinks_only",
@@ -519,14 +519,14 @@ TEST_CASE("walk plan: the overlay root of a container is walked, one over a netw
     CHECK(unit_paths(over_nfs).empty());
     const auto* net = note_named(over_nfs, "walk:/");
     REQUIRE(net != nullptr);
-    CHECK(net->status.state == "not_attempted");
-    CHECK(net->status.reason == "network_mount");
+    CHECK(net->status.state == cd::CoverageState::not_attempted);
+    CHECK(net->status.reason.view() == "network_mount");
 
     const auto unjudged = volumes_over({overlay_root("rw")}, fsr::Os::linux_os);
     CHECK(unit_paths(unjudged).empty());
     const auto* why = note_named(unjudged, "walk:/");
     REQUIRE(why != nullptr);
-    CHECK(why->status.reason == "fstype_not_allowed");
+    CHECK(why->status.reason.view() == "fstype_not_allowed");
 }
 
 TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itself; its mount point is pruned from /",
@@ -549,8 +549,8 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
     CHECK(v.units[0].prune == std::vector<std::string>{"/System/Volumes/Data"});
     const auto* users = note_named(v, "walk:user_directories");
     REQUIRE(users != nullptr);
-    CHECK(users->status.state == "not_attempted");
-    CHECK(users->status.reason == "user_dir_unmeasured");
+    CHECK(users->status.state == cd::CoverageState::not_attempted);
+    CHECK(users->status.reason.view() == "user_dir_unmeasured");
     CHECK(cw::user_dir_pruned("/Users", "alice", v));
     CHECK(cw::user_dir_pruned("/private/var", "root", v));
     CHECK_FALSE(cw::user_dir_pruned("/Users", "Shared", v));
@@ -574,9 +574,9 @@ TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of i
           std::vector<std::string>{"/System/Volumes/VM", "/Volumes/Ext", "/Volumes/snap"}); // every mount below is pruned
     const auto* snap = note_named(v, "walk:/Volumes/snap"); // a snapshot is a not-attempted note, never a source
     REQUIRE(snap != nullptr);
-    CHECK(snap->status.state == "not_attempted");
-    CHECK(snap->status.reason == "snapshot");
-    CHECK(cd::known_reason(snap->status.reason));
+    CHECK(snap->status.state == cd::CoverageState::not_attempted);
+    CHECK(snap->status.reason.view() == "snapshot");
+    CHECK(cd::known_reason(snap->status.reason.view()));
     CHECK(cd::known_reason("snapshot"));
 }
 
@@ -658,8 +658,8 @@ TEST_CASE("walk plan: more than kMaxVolumes mounts, and a mount point of 241 byt
     CHECK(capped.units.size() == fsr::kMaxVolumes);
     const auto* dropped = note_named(capped, "walk:volumes");
     REQUIRE(dropped != nullptr);
-    CHECK(dropped->status.state == "partial");
-    CHECK(dropped->status.reason == "walk_budget");
+    CHECK(dropped->status.state == cd::CoverageState::partial);
+    CHECK(dropped->status.reason.view() == "walk_budget");
 
     const std::string at_bound = "/" + std::string(239, 'a'); // 240 bytes
     const std::string over = "/" + std::string(240, 'b');     // 241 bytes
@@ -689,8 +689,8 @@ TEST_CASE("walk plan: a mount-table read plans only when it was read in full and
         CHECK(refused.units.empty());
         const auto* note = note_named(refused, "walk:mounts");
         REQUIRE(note != nullptr);
-        CHECK(note->status.state == "inaccessible");
-        CHECK(note->status.reason == "read_failed");
+        CHECK(note->status.state == cd::CoverageState::inaccessible);
+        CHECK(note->status.reason.view() == "read_failed");
         // the control: the same table with every line parsed is a plan
         const auto planned = cw::volumes_of_table(good(), os);
         CHECK(note_named(planned, "walk:mounts") == nullptr);
@@ -704,8 +704,8 @@ TEST_CASE("walk plan: no mount table, or a table that describes no root, is one 
     CHECK(none.units.empty());
     REQUIRE(none.notes.size() == 1);
     CHECK(none.notes[0].id == "walk:mounts");
-    CHECK(none.notes[0].status.state == "inaccessible");
-    CHECK(none.notes[0].status.reason == "read_failed");
+    CHECK(none.notes[0].status.state == cd::CoverageState::inaccessible);
+    CHECK(none.notes[0].status.reason.view() == "read_failed");
     const auto rootless = volumes_over({mount("/data", "ext4", 1)}, fsr::Os::linux_os);
     CHECK(rootless.units.empty());
     CHECK(note_named(rootless, "walk:mounts") != nullptr);
@@ -731,7 +731,7 @@ TEST_CASE("walk plan: a mount point with a pipe, a newline and a control byte is
           "[certificates_walk][plan]") {
     const std::string odd = "walk:/mnt/a|b\nc\x01" "d";
     const auto req = request_of();
-    cd::SliceEnv env = walk_env(req, {{[&] { return std::vector<cd::Source>{cw::note_source({odd, {"not_attempted", "network_mount"}})}; }, false}});
+    cd::SliceEnv env = walk_env(req, {{[&] { return std::vector<cd::Source>{cw::note_source({odd, {cd::CoverageState::not_attempted, "network_mount"}})}; }, false}});
     const Answer a = run(env, req);
     REQUIRE(a.count("coverage") == 1);
     for (const auto& row : a.rows) {
@@ -751,12 +751,12 @@ TEST_CASE("walk windows: a fixed drive is a unit, a drive that is not fixed or u
     CHECK(v.units[0].walk_root == "C:/");
     const auto* e = note_named(v, "walk:E:/");
     REQUIRE(e != nullptr);
-    CHECK(e->status.state == "not_attempted");
-    CHECK(e->status.reason == "fstype_not_allowed");
+    CHECK(e->status.state == cd::CoverageState::not_attempted);
+    CHECK(e->status.reason.view() == "fstype_not_allowed");
     const auto* f = note_named(v, "walk:F:/");
     REQUIRE(f != nullptr);
-    CHECK(f->status.state == "inaccessible");
-    CHECK(f->status.reason == "read_failed");
+    CHECK(f->status.state == cd::CoverageState::inaccessible);
+    CHECK(f->status.reason.view() == "read_failed");
     CHECK(note_named(v, "walk:user_directories") != nullptr);
     CHECK(v.user_roots == std::vector<std::string>{"/C:/Users/alice", "/D:/Profiles/bob"});
 }
@@ -771,8 +771,8 @@ TEST_CASE("walk windows: the profile list is judged whole before any record is d
         CHECK(walks_no_drive(v));
         const auto* n = note_named(v, "walk:profiles");
         REQUIRE(n != nullptr);
-        CHECK(n->status.state == "inaccessible");
-        CHECK(n->status.reason == "read_failed");
+        CHECK(n->status.state == cd::CoverageState::inaccessible);
+        CHECK(n->status.reason.view() == "read_failed");
     };
     failed("the key did not open", [](cw::ProfileListFacts& f) { f.root_rc = 5; });
     failed("the walk ended on another code", [](cw::ProfileListFacts& f) { f.last_rc = 5; });
@@ -833,8 +833,8 @@ TEST_CASE("walk windows: a profile path that is not the walker's spelling (an em
         CHECK(walks_no_drive(v)); // the profile is neither walked nor left unnamed: the plan is failed
         const auto* n = note_named(v, "walk:profiles");
         REQUIRE(n != nullptr);
-        CHECK(n->status.state == "inaccessible");
-        CHECK(n->status.reason == "read_failed");
+        CHECK(n->status.state == cd::CoverageState::inaccessible);
+        CHECK(n->status.reason.view() == "read_failed");
         CHECK(v.user_roots.empty());
     }
     // a record on a drive no unit reaches is still judged: the list is judged whole
@@ -860,8 +860,8 @@ TEST_CASE("walk windows: a truncated list walks no drive and exactly the cap wit
     CHECK(walks_no_drive(v));
     const auto* n = note_named(v, "walk:profiles");
     REQUIRE(n != nullptr);
-    CHECK(n->status.state == "partial");
-    CHECK(n->status.reason == "walk_budget");
+    CHECK(n->status.state == cd::CoverageState::partial);
+    CHECK(n->status.reason.view() == "walk_budget");
     auto whole = good_list();
     whole.at_cap = true;
     whole.last_rc = cw::kErrorSuccess;
@@ -877,8 +877,8 @@ TEST_CASE("walk windows: a linked profile directory stops the disk stage, an abs
     CHECK(walks_no_drive(v));
     const auto* n = note_named(v, "walk:profiles");
     REQUIRE(n != nullptr);
-    CHECK(n->status.state == "not_attempted");
-    CHECK(n->status.reason == "root_is_link");
+    CHECK(n->status.state == cd::CoverageState::not_attempted);
+    CHECK(n->status.reason.view() == "root_is_link");
 
     auto absent = good_list();
     absent.records[1].root = cw::ProfileRoot::absent;
@@ -909,8 +909,8 @@ TEST_CASE("walk windows: a drive list with no drive is one failed read and no un
     CHECK(v.units.empty());
     const auto* disks = note_named(v, "walk:disks");
     REQUIRE(disks != nullptr);
-    CHECK(disks->status.state == "inaccessible");
-    CHECK(disks->status.reason == "read_failed");
+    CHECK(disks->status.state == cd::CoverageState::inaccessible);
+    CHECK(disks->status.reason.view() == "read_failed");
     CHECK(note_named(cw::windows_volumes(drives(), good_list()), "walk:disks") == nullptr); // the control
 }
 
@@ -1038,7 +1038,7 @@ TEST_CASE("walk disk source: a bare drive root reaches the leg's root check, any
         CHECK(source.kind == "disk");
         const cd::Chunk c = source.read("", 256, 1u << 24);
         CHECK(c.ok);
-        CHECK(c.complete_reason == "absent"); // the leg's own answer for the drive root, not the plan's refusal
+        CHECK(c.complete_reason.view() == "absent"); // the leg's own answer for the drive root, not the plan's refusal
     }
     CHECK(checked == std::vector<std::string>{"C:/", "z:/"});
     // the controls: a root that is not a bare drive root and not a valid root opens nothing and is one failed unit
@@ -1047,8 +1047,8 @@ TEST_CASE("walk disk source: a bare drive root reaches the leg's root check, any
         const cd::Source source = cw::disk_source({bad, bad, {}}, leg, true);
         const cd::Chunk c = source.read("", 256, 1u << 24);
         CHECK_FALSE(c.ok);
-        CHECK(c.failure.state == "inaccessible");
-        CHECK(c.failure.reason == "read_failed");
+        CHECK(c.failure.state == cd::CoverageState::inaccessible);
+        CHECK(c.failure.reason.view() == "read_failed");
         CHECK(source.kind == "disk");
     }
     CHECK(checked.size() == 2); // no refused root reached the leg
@@ -1076,7 +1076,7 @@ TEST_CASE("walk pace: the hook runs before every source read of the discover and
             [] {
                 cw::WalkVolumes v;
                 v.units.push_back({"/r", "/r", {}});
-                v.notes.push_back({"walk:/proc", {"not_attempted", "fstype_not_allowed"}});
+                v.notes.push_back({"walk:/proc", {cd::CoverageState::not_attempted, "fstype_not_allowed"}});
                 return v;
             },
             [&](const cw::WalkUnit&, const std::function<bool()>&) {
@@ -1199,7 +1199,7 @@ std::size_t items_at(const KeyDirRun& r, std::string_view path) {
 
 bool refused(const KeyDirRun& r) {
     return std::ranges::any_of(r.gaps, [](const cd::SourceStatus& g) {
-        return g.state == "partial" && g.reason == "owner_or_link_refused";
+        return g.state == cd::CoverageState::partial && g.reason.view() == "owner_or_link_refused";
     });
 }
 
@@ -1700,7 +1700,7 @@ TEST_CASE("walk stages: discover, then scan, then the notes, then the units, eac
     const auto volumes = [] {
         cw::WalkVolumes v;
         v.units.push_back({"/r", "/r", {}});
-        v.notes.push_back({"walk:/proc", {"not_attempted", "fstype_not_allowed"}});
+        v.notes.push_back({"walk:/proc", {cd::CoverageState::not_attempted, "fstype_not_allowed"}});
         return v;
     };
     const auto stages = [&] {
@@ -1779,7 +1779,7 @@ TEST_CASE("walk stages: a changed note list never refuses the cursor, a changed 
                                });
     };
     const cw::WalkUnit unit{"/r", "/r", {}};
-    const std::vector<cw::WalkNote> notes = {{"walk:/proc", {"not_attempted", "fstype_not_allowed"}}};
+    const std::vector<cw::WalkNote> notes = {{"walk:/proc", {cd::CoverageState::not_attempted, "fstype_not_allowed"}}};
     const auto req = request_of();
     const Answer first = run(walk_env(req, make({unit}, notes), [&] { return park; }), req);
     REQUIRE_FALSE(first.cursor().empty()); // the slice ended inside the units stage
@@ -1788,7 +1788,7 @@ TEST_CASE("walk stages: a changed note list never refuses the cursor, a changed 
 
     // the notes stage is not built again: its list changing is never seen
     park = false;
-    const Answer other_notes = run(walk_env(resume, make({unit}, {{"walk:/sys", {"not_attempted", "fstype_not_allowed"}}}),
+    const Answer other_notes = run(walk_env(resume, make({unit}, {{"walk:/sys", {cd::CoverageState::not_attempted, "fstype_not_allowed"}}}),
                                             [&] { return park; }),
                                    resume);
     CHECK(other_notes.result.exit_code == 0);
@@ -2801,28 +2801,28 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
     const std::vector<Row> rows = {
         {"a whole list", [](scan::ProfileListFacts&) {}, std::nullopt},
         {"a bounded read that gave no answer in time", [](scan::ProfileListFacts& f) { f.cause = "deadline_exceeded"; },
-         cd::SourceStatus{"inaccessible", "deadline_exceeded"}},
+         cd::SourceStatus{cd::CoverageState::inaccessible, "deadline_exceeded"}},
         {"a bounded read that met a read in flight", [](scan::ProfileListFacts& f) { f.cause = "call_in_progress"; },
-         cd::SourceStatus{"inaccessible", "call_in_progress"}},
+         cd::SourceStatus{cd::CoverageState::inaccessible, "call_in_progress"}},
         {"a bounded read whose worker is still blocked", [](scan::ProfileListFacts& f) { f.cause = "abandoned_call_pending"; },
-         cd::SourceStatus{"inaccessible", "abandoned_call_pending"}},
-        {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, cd::SourceStatus{"inaccessible", "read_failed"}},
-        {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, cd::SourceStatus{"inaccessible", "read_failed"}},
-        {"a failed SID key or path read", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, cd::SourceStatus{"inaccessible", "read_failed"}},
-        {"a path that could not be read", [](scan::ProfileListFacts& f) { f.records[1].unreadable = true; }, cd::SourceStatus{"inaccessible", "read_failed"}},
-        {"a path with no label", [](scan::ProfileListFacts& f) { f.records[1].path = "alice"; }, cd::SourceStatus{"inaccessible", "read_failed"}},
+         cd::SourceStatus{cd::CoverageState::inaccessible, "abandoned_call_pending"}},
+        {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}},
+        {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}},
+        {"a failed SID key or path read", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}},
+        {"a path that could not be read", [](scan::ProfileListFacts& f) { f.records[1].unreadable = true; }, cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}},
+        {"a path with no label", [](scan::ProfileListFacts& f) { f.records[1].path = "alice"; }, cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}},
         {"a profile directory in an unknown state", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::unknown; },
-         cd::SourceStatus{"inaccessible", "read_failed"}},
+         cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}},
         {"a profile directory that is a link", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::link; },
-         cd::SourceStatus{"not_attempted", "root_is_link"}},
+         cd::SourceStatus{cd::CoverageState::not_attempted, "root_is_link"}},
         {"a profile directory that is absent", [](scan::ProfileListFacts& f) { f.records[1].root = scan::ProfileRoot::absent; }, std::nullopt},
-        {"a truncated list", [](scan::ProfileListFacts& f) { f.truncated = true; }, cd::SourceStatus{"partial", "walk_budget"}},
+        {"a truncated list", [](scan::ProfileListFacts& f) { f.truncated = true; }, cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}},
         {"the cap, with a further record",
          [](scan::ProfileListFacts& f) {
              f.at_cap = true;
              f.probe_rc = scan::kErrorSuccess;
          },
-         cd::SourceStatus{"partial", "walk_budget"}},
+         cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}},
     };
     for (const Row& row : rows) {
         INFO(row.what);

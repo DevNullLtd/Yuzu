@@ -305,8 +305,8 @@ TEST_CASE("scan file source: the admit rule decides what is opened, and an unsup
     REQUIRE(walked.items.size() == 1);
     CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
     REQUIRE(walked.gaps.size() == 1);
-    CHECK(walked.gaps[0].state == "unsupported");
-    CHECK(walked.gaps[0].reason == "format_unsupported");
+    CHECK(walked.gaps[0].state == cd::CoverageState::unsupported);
+    CHECK(walked.gaps[0].reason.view() == "format_unsupported");
     CHECK(tree.reads.contains("/r/a.pem"));
     CHECK_FALSE(tree.reads.contains("/r/skipped.txt")); // never opened
     CHECK_FALSE(tree.reads.contains("/r/old.kdb"));     // recognised by name, never read
@@ -404,8 +404,8 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
         CHECK(walked.items.empty());
         REQUIRE(walked.gaps.size() == 1);
-        CHECK(walked.gaps[0].state == "partial");
-        CHECK(walked.gaps[0].reason == "store_changed_during_read");
+        CHECK(walked.gaps[0].state == cd::CoverageState::partial);
+        CHECK(walked.gaps[0].reason.view() == "store_changed_during_read");
     }
     SECTION("the second read is cut by the stop: the file is read again by the next slice, never a content change") {
         bool stop = false;
@@ -452,7 +452,7 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
         const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
         CHECK(walked.items.empty());
         REQUIRE(walked.gaps.size() == 1);
-        CHECK(walked.gaps[0].reason == "permission_denied");
+        CHECK(walked.gaps[0].reason.view() == "permission_denied");
     }
     SECTION("the second read finds the file gone, or a link or a non-regular file in its place: store_changed_during_read and no object") {
         for (const auto place : {cd::rd::ReadStatus::not_found, cd::rd::ReadStatus::link, cd::rd::ReadStatus::not_regular}) {
@@ -472,8 +472,8 @@ TEST_CASE("scan integrity: bytes assembled from two chunk calls are read twice a
             const Walked walked = walk_all(cd::file_reader(root, leg));
             CHECK(walked.items.empty()); // nothing from the file is parsed or emitted
             REQUIRE(walked.gaps.size() == 1);
-            CHECK(walked.gaps[0].state == "partial");
-            CHECK(walked.gaps[0].reason == "store_changed_during_read");
+            CHECK(walked.gaps[0].state == cd::CoverageState::partial);
+            CHECK(walked.gaps[0].reason.view() == "store_changed_during_read");
         }
     }
     SECTION("the control: a second read that is not cut and does not differ delivers the certificate with no gap") {
@@ -607,8 +607,8 @@ TEST_CASE("scan sniff: a tier 2 file is read in full, from offset 0, only when i
         const Walked walked = walk_all(cd::file_reader(scan_root("/r"), tree.leg()));
         CHECK(walked.items.empty());
         REQUIRE(walked.gaps.size() == 1);
-        CHECK(walked.gaps[0].state == "partial");
-        CHECK(walked.gaps[0].reason == "permission_denied");
+        CHECK(walked.gaps[0].state == cd::CoverageState::partial);
+        CHECK(walked.gaps[0].reason.view() == "permission_denied");
     }
 }
 
@@ -694,8 +694,8 @@ TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file
     const Walked over = walk_all(scan::scan_source({"/r", 2}, tree.leg(), nullptr).read);
     CHECK(over.items.empty()); // no derivation ran, so nothing was opened
     REQUIRE(over.gaps.size() == 1);
-    CHECK(over.gaps[0].state == "partial");
-    CHECK(over.gaps[0].reason == "kdf_over_bound");
+    CHECK(over.gaps[0].state == cd::CoverageState::partial);
+    CHECK(over.gaps[0].reason.view() == "kdf_over_bound");
     // the control: the same file at the bound's edge opens and delivers its certificate with no gap
     FakeTree edge;
     edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(sc::kKdfMaxIterations));
@@ -788,8 +788,8 @@ TEST_CASE("scan stop: the third cut at one position consumes the file as deadlin
     CHECK(third.items.empty());
     CHECK_FALSE(third.interrupted);
     REQUIRE(third.gaps.size() == 1);
-    CHECK(third.gaps[0].state == "partial");
-    CHECK(third.gaps[0].reason == "deadline_exceeded");
+    CHECK(third.gaps[0].state == cd::CoverageState::partial);
+    CHECK(third.gaps[0].reason.view() == "deadline_exceeded");
     cutting = false;
     const Walked rest = walk_all_from(read, third.end_position);
     REQUIRE(rest.items.size() == 1); // the next file is read, and the count did not carry to it
@@ -814,7 +814,7 @@ TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once,
     REQUIRE(c.ok);
     CHECK_FALSE(c.interrupted); // the positive control of the retry: the file's own deadline is not the action's stop
     REQUIRE_FALSE(c.gaps.empty());
-    CHECK(c.gaps[0].reason == "deadline_exceeded");
+    CHECK(c.gaps[0].reason.view() == "deadline_exceeded");
 }
 
 TEST_CASE("scan clock: a leg whose clock is far from the system clock still lists and reads inside its budget",
@@ -848,7 +848,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
         if (name == "store.pem") {
             ++parses;
             if (cut_parse) // the stop cut the derivations after some certificates were parsed
-                parsed.gaps.push_back({"partial", "deadline_exceeded"});
+                parsed.gaps.push_back({cd::CoverageState::partial, "deadline_exceeded"});
         }
         return parsed;
     };
@@ -877,7 +877,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     CHECK_FALSE(last.interrupted);
     CHECK(last.items.size() == 1);
     REQUIRE(last.gaps.size() == 1);
-    CHECK(last.gaps[0].reason == "deadline_exceeded");
+    CHECK(last.gaps[0].reason.view() == "deadline_exceeded");
 }
 
 TEST_CASE("scan unanswered: a read the content reader did not answer reports its cause and ends the source",
@@ -896,9 +896,9 @@ TEST_CASE("scan unanswered: a read the content reader did not answer reports its
             REQUIRE(walked.items.size() == 1);
             CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
             REQUIRE(walked.gaps.size() == 1); // one row, never one per file left
-            CHECK(walked.gaps[0].state == "inaccessible");
-            CHECK(walked.gaps[0].reason == cause);
-            CHECK(cd::known_reason(walked.gaps[0].reason));
+            CHECK(walked.gaps[0].state == cd::CoverageState::inaccessible);
+            CHECK(walked.gaps[0].reason.view() == cause);
+            CHECK(cd::known_reason(walked.gaps[0].reason.view()));
             CHECK(tree.unanswered_calls == 1);
             CHECK_FALSE(tree.reads.contains("/r/c.pem")); // no later file is read
         }
@@ -912,8 +912,8 @@ TEST_CASE("scan unanswered: a read the content reader did not answer reports its
             const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
             CHECK(walked.items.empty());
             REQUIRE(walked.gaps.size() == 1);
-            CHECK(walked.gaps[0].state == "inaccessible");
-            CHECK(walked.gaps[0].reason == cause);
+            CHECK(walked.gaps[0].state == cd::CoverageState::inaccessible);
+            CHECK(walked.gaps[0].reason.view() == cause);
             CHECK(tree.unanswered_calls == 1);
             CHECK(tree.reads.empty()); // the files after it are not sniffed
         }
@@ -930,8 +930,8 @@ TEST_CASE("scan unanswered: a read the content reader did not answer reports its
             const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
             CHECK(walked.items.empty()); // nothing of a file that was not verified
             REQUIRE(walked.gaps.size() == 1);
-            CHECK(walked.gaps[0].state == "inaccessible");
-            CHECK(walked.gaps[0].reason == cause);
+            CHECK(walked.gaps[0].state == cd::CoverageState::inaccessible);
+            CHECK(walked.gaps[0].reason.view() == cause);
             CHECK_FALSE(tree.reads.contains("/r/z.pem"));
         }
     }
@@ -987,8 +987,8 @@ TEST_CASE("scan throw: a throw from the reader or the parser of one file is that
                 paths.push_back(item.occ.store_or_path);
             CHECK(paths == std::vector<std::string>{"/r/a.pem", "/r/c.pem"}); // the files around it are answered
             REQUIRE(walked.gaps.size() == 1);
-            CHECK(walked.gaps[0].state == "partial");
-            CHECK(walked.gaps[0].reason == "unreadable_file");
+            CHECK(walked.gaps[0].state == cd::CoverageState::partial);
+            CHECK(walked.gaps[0].reason.view() == "unreadable_file");
         }
     }
     SECTION("the reader throws on the second read of a multi-chunk file") {
@@ -1005,7 +1005,7 @@ TEST_CASE("scan throw: a throw from the reader or the parser of one file is that
         REQUIRE(walked.items.size() == 1);
         CHECK(walked.items[0].occ.store_or_path == "/r/z.pem");
         REQUIRE(walked.gaps.size() == 1);
-        CHECK(walked.gaps[0].reason == "unreadable_file");
+        CHECK(walked.gaps[0].reason.view() == "unreadable_file");
     }
     SECTION("the reader throws during a tier 2 sniff") {
         FakeTree tree;
@@ -1019,7 +1019,7 @@ TEST_CASE("scan throw: a throw from the reader or the parser of one file is that
         REQUIRE(walked.items.size() == 1);
         CHECK(walked.items[0].occ.store_or_path == "/r/z.pem");
         REQUIRE(walked.gaps.size() == 1);
-        CHECK(walked.gaps[0].reason == "unreadable_file");
+        CHECK(walked.gaps[0].reason.view() == "unreadable_file");
     }
     SECTION("the control: with no throw all three files are answered and nothing is a gap") {
         FakeTree tree;
@@ -1180,7 +1180,7 @@ TEST_CASE("scan parser: a tier 2 file that no reader claims reports nothing, a t
         const auto got = report(tier1, der_like);
         CHECK(got.objects.empty());
         REQUIRE(got.gaps.size() == 1);
-        CHECK(got.gaps[0].reason == "format_unsupported");
+        CHECK(got.gaps[0].reason.view() == "format_unsupported");
     }
     // a SQLite database of another program: nothing for an extensionless name, a gap for the NSS name
     sqlite3* db = nullptr;
@@ -1198,7 +1198,7 @@ TEST_CASE("scan parser: a tier 2 file that no reader claims reports nothing, a t
     const auto named = report("cert9.db", other);
     CHECK(named.objects.empty());
     REQUIRE(named.gaps.size() == 1);
-    CHECK(named.gaps[0].reason == "unreadable_file");
+    CHECK(named.gaps[0].reason.view() == "unreadable_file");
     // the control: a real NSS database is claimed under any name
     const auto nss = report("state", fx::kCert9);
     CHECK(nss.objects.size() == 3);
@@ -1343,8 +1343,8 @@ TEST_CASE("scan parser: more certificates than the cap is partial with resource_
     const auto got = scan::parse_scan_file("big.p7b", big);
     CHECK(got.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "resource_exhausted");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "resource_exhausted");
     // the control: exactly the cap is complete
     std::string exact = pkcs7_of(sc::kMaxCertsPerSource);
     const auto full = scan::parse_scan_file("exact.p7b", exact);
@@ -1374,8 +1374,8 @@ TEST_CASE("scan parser: a DER PKCS#7 bundle admits each certificate once, whatev
     const auto cut = scan::parse_scan_file("four.p7b", four, short_of, scratch, nullptr);
     CHECK(cut.objects.size() == 3);
     REQUIRE(cut.gaps.size() == 1);
-    CHECK(cut.gaps[0].state == "partial");
-    CHECK(cut.gaps[0].reason == "resource_exhausted");
+    CHECK(cut.gaps[0].state == cd::CoverageState::partial);
+    CHECK(cut.gaps[0].reason.view() == "resource_exhausted");
 }
 
 TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by the budget, and says so",
@@ -1389,14 +1389,14 @@ TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by t
     std::string over = pkcs7_of(sc::kMaxCertsPerSource + 1);
     const auto got = scan::parse_scan_file("over.cat", over);
     CHECK(got.objects.size() == sc::kMaxCertsPerSource);
-    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "resource_exhausted"; }));
 }
 
 TEST_CASE("scan parser: signed_data_objects charges the caller's budget once per certificate and names why it stopped",
           "[certificates_scan][parser][budget]") {
     const std::string blob = pkcs7_of(3); // the corpus leaf, the CA, the leaf again: three occurrences
     const auto stopped_with = [](const cd::ParsedFile& f, std::string_view reason) {
-        return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == reason; });
+        return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == reason; });
     };
     // a cap of exactly the three: each is admitted once (the walker's admission and the listing's are one), so no gap
     sc::Budget three = sc::budget_with_cap(3);
@@ -1454,7 +1454,7 @@ TEST_CASE("scan parser: a signature never gives more certificates than the budge
     CHECK(std::ranges::equal(got.objects[0].der.view(), std::span(reinterpret_cast<const unsigned char*>(ca.data()), ca.size())));
     CHECK(one.objects() == 1);
     CHECK(one.bytes() == ca.size());
-    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "resource_exhausted"; }));
 }
 
 TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's objects and partial|resource_exhausted; a stop in the framing is deadline_exceeded",
@@ -1463,7 +1463,7 @@ TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's ob
     const auto reasons = [](const cd::ParsedFile& f) {
         std::vector<std::string> out;
         for (const cd::SourceStatus& g : f.gaps)
-            out.push_back(g.state + "|" + g.reason);
+            out.push_back(std::string(sc::token(g.state)) + "|" + std::string(g.reason.view()));
         return out;
     };
     std::string exact;
@@ -1486,7 +1486,7 @@ TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's ob
     for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 1; ++i)
         relatives += "-----BEGIN X509 CRL-----\nYWJj\n-----END X509 CRL-----\n";
     const auto crls = scan::parse_scan_file("lists.pem", relatives);
-    CHECK(std::ranges::any_of(crls.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+    CHECK(std::ranges::any_of(crls.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "resource_exhausted"; }));
 }
 
 TEST_CASE("scan parser: a capped PEM file of relative blocks delivers the blocks framed before the refusal",
@@ -1500,7 +1500,7 @@ TEST_CASE("scan parser: a capped PEM file of relative blocks delivers the blocks
         return scan::parse_scan_file("lists.pem", text, budget, scratch, nullptr);
     };
     const auto past_the_cap = [](const cd::ParsedFile& f) {
-        return f.gaps.size() == 1 && f.gaps[0].state == "partial" && f.gaps[0].reason == "resource_exhausted";
+        return f.gaps.size() == 1 && f.gaps[0].state == cd::CoverageState::partial && f.gaps[0].reason.view() == "resource_exhausted";
     };
     const auto at = capped(crl + crl + crl);
     CHECK(at.objects.size() == 3);
@@ -1521,7 +1521,7 @@ TEST_CASE("scan parser: a capped PEM file of relative blocks delivers the blocks
         int asked = 0;
         const auto got = scan::parse_scan_file("lists.pem", crl + crl + crl, [&] { return ++asked > k; });
         REQUIRE(got.gaps.size() == 1);
-        CHECK(got.gaps[0].reason == "deadline_exceeded");
+        CHECK(got.gaps[0].reason.view() == "deadline_exceeded");
         cut_in_the_framing = cut_in_the_framing || (!got.objects.empty() && got.objects.size() < 3);
     }
     CHECK(cut_in_the_framing);
@@ -1544,8 +1544,8 @@ TEST_CASE("scan parser: the PKCS#7 blocks of one PEM file share the one cap, and
     const auto past = scan::parse_scan_file("chain.p7b", blocks({third, third, cap - 2 * third + 1}));
     CHECK(past.objects.size() == cap);
     REQUIRE(past.gaps.size() == 1);
-    CHECK(past.gaps[0].state == "partial");
-    CHECK(past.gaps[0].reason == "resource_exhausted");
+    CHECK(past.gaps[0].state == cd::CoverageState::partial);
+    CHECK(past.gaps[0].reason.view() == "resource_exhausted");
 }
 
 TEST_CASE("scan budget: each file of one slice is read under a budget of its own, spent by no file before it",
@@ -1564,7 +1564,7 @@ TEST_CASE("scan budget: each file of one slice is read under a budget of its own
         if (name == "a.pem") { // the first file spends its whole budget and is refused at the cap
             while (budget.admit_object(1)) {
             }
-            parsed.gaps.push_back({"partial", std::string(yuzu::shared::cert::budget_reason(budget.stopped()))});
+            parsed.gaps.push_back({cd::CoverageState::partial, cd::reason_of(yuzu::shared::cert::budget_reason(budget.stopped()))});
         }
         return parsed;
     };
@@ -1602,8 +1602,8 @@ TEST_CASE("scan budget: the action's stop raised inside a file reaches the decod
         last = got.objects.size();
         if (k < total) {
             REQUIRE(got.gaps.size() == 1);
-            CHECK(got.gaps[0].state == "partial");
-            CHECK(got.gaps[0].reason == "deadline_exceeded");
+            CHECK(got.gaps[0].state == cd::CoverageState::partial);
+            CHECK(got.gaps[0].reason.view() == "deadline_exceeded");
         }
         cut_inside_the_reader = cut_inside_the_reader || (!got.objects.empty() && got.objects.size() < 6);
     }
@@ -1615,18 +1615,18 @@ TEST_CASE("scan parser: a stop that throws in the signature walk is partial|dead
           "[certificates_scan][parser][budget]") {
     std::string two = pkcs7_of(2);
     const auto got = scan::parse_scan_file("two.cat", two, [] { return true; });
-    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "deadline_exceeded"; }));
     const auto thrown = scan::parse_scan_file("two.cat", two, []() -> bool { throw std::bad_alloc(); });
-    CHECK(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
-    CHECK_FALSE(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.reason == "unreadable_file"; }));
+    CHECK(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "deadline_exceeded"; }));
+    CHECK_FALSE(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.reason.view() == "unreadable_file"; }));
 }
 
 TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, never a clean answer",
           "[certificates_scan][parser]") {
     const auto unsupported = [](std::string bytes) {
         const auto got = scan::parse_scan_file("x.bin", bytes);
-        return got.objects.empty() && got.gaps.size() == 1 && got.gaps[0].state == "unsupported" &&
-               got.gaps[0].reason == "format_unsupported";
+        return got.objects.empty() && got.gaps.size() == 1 && got.gaps[0].state == cd::CoverageState::unsupported &&
+               got.gaps[0].reason.view() == "format_unsupported";
     };
     CHECK(unsupported(std::string("\x30\x82\x00\x04\xde\xad\xbe\xef", 8)));       // DER-shaped, neither certificate nor PKCS#7
     CHECK(unsupported(std::string("\xFE\xED\xFE\xED\x00\x00\x00\x02", 8)));       // a JKS header with no entry count: the layout reader declines it
@@ -1705,8 +1705,8 @@ TEST_CASE("scan roots: a root spelled /a/../refused opens nothing", "[certificat
     const cd::Source bad = scan::scan_source({"/a/../refused", 2}, tree.leg(), nullptr);
     const cd::Chunk chunk = bad.read("", 256, 1u << 20);
     CHECK_FALSE(chunk.ok);
-    CHECK(chunk.failure.state == "inaccessible");
-    CHECK(chunk.failure.reason == "read_failed");
+    CHECK(chunk.failure.state == cd::CoverageState::inaccessible);
+    CHECK(chunk.failure.reason.view() == "read_failed");
     CHECK(tree.reads.empty()); // nothing was opened
     // the control: the same tree under a valid spelling is walked and read
     FakeTree good;
@@ -1953,16 +1953,16 @@ TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine 
 }
 
 TEST_CASE("scan roots: a status source answers its status and nothing else", "[certificates_scan][roots]") {
-    const cd::Source failing = scan::status_source("scan:x", {"inaccessible", "read_failed"});
+    const cd::Source failing = scan::status_source("scan:x", {cd::CoverageState::inaccessible, "read_failed"});
     const cd::Chunk f = failing.read("", 256, 1u << 20);
     CHECK_FALSE(f.ok);
-    CHECK(f.failure.reason == "read_failed");
-    const cd::Source gap = scan::status_source("scan:users", {"partial", "walk_budget"}, true);
+    CHECK(f.failure.reason.view() == "read_failed");
+    const cd::Source gap = scan::status_source("scan:users", {cd::CoverageState::partial, "walk_budget"}, true);
     const cd::Chunk g = gap.read("", 256, 1u << 20);
     CHECK(g.ok);
     CHECK(g.finished);
     REQUIRE(g.gaps.size() == 1);
-    CHECK(g.gaps[0].reason == "walk_budget");
+    CHECK(g.gaps[0].reason.view() == "walk_budget");
 }
 
 // ---- the rows a scan writes ----
@@ -2322,9 +2322,9 @@ TEST_CASE("scan roots: the per-user profiles row is one definition, in the close
     CHECK(source.kind == "file");
     const cd::Chunk chunk = source.read("", 256, 1u << 20);
     CHECK_FALSE(chunk.ok);
-    CHECK(chunk.failure.state == "not_attempted");
-    CHECK(chunk.failure.reason == "user_dir_unmeasured");
-    CHECK(cd::known_reason(chunk.failure.reason));
+    CHECK(chunk.failure.state == cd::CoverageState::not_attempted);
+    CHECK(chunk.failure.reason.view() == "user_dir_unmeasured");
+    CHECK(cd::known_reason(chunk.failure.reason.view()));
 }
 
 // ---- paging: off for every root but the disk walk's (#9609) ----
@@ -2382,8 +2382,8 @@ TEST_CASE("scan paging: a scan root over a 50,001-entry directory is walk_budget
     const Walked walked = walk_all(cd::file_reader(scan_root("/r"), big.leg(true))); // list_page is offered
     CHECK(walked.items.empty());
     REQUIRE_FALSE(walked.gaps.empty());
-    CHECK(walked.gaps[0].state == "partial");
-    CHECK(walked.gaps[0].reason == "walk_budget");
+    CHECK(walked.gaps[0].state == cd::CoverageState::partial);
+    CHECK(walked.gaps[0].reason.view() == "walk_budget");
     CHECK(big.mem.page_calls.empty()); // the root does not set paged_dirs, so no page is read
     // the same walk through the scan source of the plugin
     BigDir again;
@@ -2406,7 +2406,7 @@ TEST_CASE("scan paging: with FileRoot.paged_dirs the certificate at the far end 
     const Walked blind = walk_all(cd::file_reader(pem_only_root(true), no_id.leg(false)));
     CHECK(blind.items.empty());
     REQUIRE_FALSE(blind.gaps.empty());
-    CHECK(blind.gaps[0].reason == "walk_budget");
+    CHECK(blind.gaps[0].reason.view() == "walk_budget");
 }
 
 // ---- the stall rule: a listing that cannot finish is tried three times, then skipped ----
@@ -2460,7 +2460,7 @@ std::size_t depth_of(const cd::Chunk& c) {
 }
 
 bool has_gap(const cd::Chunk& c, std::string_view reason) {
-    return std::ranges::any_of(c.gaps, [&](const cd::SourceStatus& g) { return g.reason == reason; });
+    return std::ranges::any_of(c.gaps, [&](const cd::SourceStatus& g) { return g.reason.view() == reason; });
 }
 
 } // namespace
@@ -2578,8 +2578,8 @@ TEST_CASE("scan links: with links_are_gaps a skipped link is partial|reparse_poi
     const Walked on = walk(true);
     CHECK(on.items.size() == 1);
     REQUIRE(on.gaps.size() == 1);
-    CHECK(on.gaps[0].state == "partial");
-    CHECK(on.gaps[0].reason == "reparse_point_not_read");
+    CHECK(on.gaps[0].state == cd::CoverageState::partial);
+    CHECK(on.gaps[0].reason.view() == "reparse_point_not_read");
     const Walked off = walk(false); // the control
     CHECK(off.items.size() == 1);
     CHECK(off.gaps.empty());
@@ -2609,8 +2609,8 @@ TEST_CASE("scan names: a path of 4,096 bytes is read whole and one of 4,097 is p
     REQUIRE(long_size == 4097);
     CHECK(long_one.items.empty());
     REQUIRE(long_one.gaps.size() == 1);
-    CHECK(long_one.gaps[0].state == "partial");
-    CHECK(long_one.gaps[0].reason == "name_too_long");
+    CHECK(long_one.gaps[0].state == cd::CoverageState::partial);
+    CHECK(long_one.gaps[0].reason.view() == "name_too_long");
 }
 
 TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are three gaps on one row with one reason",
@@ -2630,7 +2630,7 @@ TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are 
     CHECK(walked.items.size() == 1); // the certificate after the three gaps is read
     std::vector<std::string> reasons;
     for (const auto& g : walked.gaps)
-        reasons.push_back(g.reason);
+        reasons.push_back(std::string(g.reason.view()));
     std::ranges::sort(reasons);
     CHECK(reasons == std::vector<std::string>{"no_progress", "permission_denied", "reparse_point_not_read"});
 
@@ -2741,8 +2741,8 @@ void expect_listing_gap(const TriedWalk& w, const LogCapture& log, std::size_t i
     CHECK(w.tries == 0);
     CHECK(w.walked.items.size() == items);
     REQUIRE(w.walked.gaps.size() == 1);
-    CHECK(w.walked.gaps[0].state == "partial");
-    CHECK(w.walked.gaps[0].reason == "unreadable_directory");
+    CHECK(w.walked.gaps[0].state == cd::CoverageState::partial);
+    CHECK(w.walked.gaps[0].reason.view() == "unreadable_directory");
     const std::string logged = log.text();
     const std::string line = "a directory listing ended with an exception";
     CHECK(logged.find(line) != std::string::npos);
@@ -2844,8 +2844,8 @@ TEST_CASE("scan throw: a listing that throws once is that directory's gap with n
     leg.root_state = [](const std::string&) -> cd::fsw::RootState { throw std::runtime_error("/home/alice/secret-store"); };
     const cd::Chunk c = cd::file_reader(pem_only_root(true), leg)("", 256, 1u << 24);
     CHECK_FALSE(c.ok);
-    CHECK(c.failure.state == "inaccessible");
-    CHECK(c.failure.reason == "read_failed");
+    CHECK(c.failure.state == cd::CoverageState::inaccessible);
+    CHECK(c.failure.reason.view() == "read_failed");
     CHECK(log.text().find("secret-store") == std::string::npos);
     CHECK(log.text().find("a root check ended with an exception") != std::string::npos);
 }
@@ -2939,7 +2939,7 @@ std::string dss_line() {
 }
 
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 Walked scan_walk(FakeTree& tree, const std::string& root = "/r") {
@@ -3459,8 +3459,8 @@ TEST_CASE("scan retry: a parser the stop cut is read again while tries remain, t
     const std::vector<std::string> all = ids_of(whole.items);
     CHECK(ids_of(last.items) == std::vector<std::string>(all.begin(), all.begin() + 2));
     REQUIRE(last.gaps.size() == 1);
-    CHECK(last.gaps[0].state == "partial");
-    CHECK(last.gaps[0].reason == "deadline_exceeded");
+    CHECK(last.gaps[0].state == cd::CoverageState::partial);
+    CHECK(last.gaps[0].reason.view() == "deadline_exceeded");
     CHECK(last.end_position != positions.back());
     c.cut_at = 0;
     const Walked rest = walk_all_from(read, last.end_position);
@@ -3482,8 +3482,8 @@ TEST_CASE("scan retry: a cap stop delivers its objects at once with resource_exh
     CHECK_FALSE(got.interrupted);
     CHECK(got.items.size() == sc::kMaxCertsPerSource);
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "resource_exhausted");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "resource_exhausted");
 }
 
 TEST_CASE("scan retry: a keyring cut in its framing pass delivers nothing on any try; a cut after it keeps the keys decoded, never unreadable",
@@ -3513,8 +3513,8 @@ TEST_CASE("scan retry: a keyring cut in its framing pass delivers nothing on any
         }
         ++cuts;
         REQUIRE(last.gaps.size() == 1); // the stop's reason alone, never unreadable_file
-        CHECK(last.gaps[0].state == "partial");
-        CHECK(last.gaps[0].reason == "deadline_exceeded");
+        CHECK(last.gaps[0].state == cd::CoverageState::partial);
+        CHECK(last.gaps[0].reason.view() == "deadline_exceeded");
         CHECK_FALSE(last.interrupted);
         CHECK(last.items.size() < 2);
         CHECK(last.items.size() >= delivered);
@@ -3541,7 +3541,7 @@ TEST_CASE("scan parser: a known_hosts with more lines than a container may deliv
     const auto parsed = yuzu::certificates_ssh_openpgp::parse_key_file("known_hosts", bytes, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, false);
     CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(parsed.gaps.size() == 1);
-    CHECK(parsed.gaps[0].reason == "resource_exhausted");
+    CHECK(parsed.gaps[0].reason.view() == "resource_exhausted");
 }
 
 TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names resource_exhausted, a stop in the scan gives no object",
@@ -3549,7 +3549,7 @@ TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names re
     const std::string key = R"({"kty":"OKP","crv":"Ed25519","x":"cxcDW-Px_7vvt1XiTqj8b0acpgy_1RgMjszVgntdMyk"})";
     const std::string jwks = R"({"keys":[)" + key + "," + key + "," + key + "]}";
     const auto says = [](const cd::ParsedFile& p, std::string_view reason) {
-        return std::ranges::any_of(p.gaps, [&](const auto& g) { return g.state == "partial" && g.reason == reason; });
+        return std::ranges::any_of(p.gaps, [&](const auto& g) { return g.state == cd::CoverageState::partial && g.reason.view() == reason; });
     };
     SECTION("exactly the cap is delivered whole") {
         auto budget = sc::budget_with_cap(3);
@@ -3591,7 +3591,7 @@ TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names re
         const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
         CHECK(parsed.objects.empty());
         CHECK(says(parsed, "deadline_exceeded"));
-        CHECK_FALSE(std::ranges::any_of(parsed.gaps, [](const auto& g) { return g.state == "unsupported"; }));
+        CHECK_FALSE(std::ranges::any_of(parsed.gaps, [](const auto& g) { return g.state == cd::CoverageState::unsupported; }));
     }
 }
 
@@ -3621,7 +3621,7 @@ TEST_CASE("scan parser: a budget that ends an armored file before the secret che
         yuzu::shared::SecretBytes scratch;
         const auto parsed = ssh::parse_openpgp_file(two, false, scratch, budget);
         const auto says = [&](std::string_view reason) {
-            return std::ranges::any_of(parsed.gaps, [&](const auto& g) { return g.state == "partial" && g.reason == reason; });
+            return std::ranges::any_of(parsed.gaps, [&](const auto& g) { return g.state == cd::CoverageState::partial && g.reason.view() == reason; });
         };
         CHECK(says("resource_exhausted"));
         CHECK_FALSE(says("unreadable_file"));
@@ -3639,8 +3639,8 @@ TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is
     const auto by_name = k::parse_key_file("x.pub", prose, k::KeyFormat::ssh, true);
     CHECK(by_name.objects.empty());
     REQUIRE(by_name.gaps.size() == 1);
-    CHECK(by_name.gaps[0].state == "unsupported");
-    CHECK(by_name.gaps[0].reason == "format_unsupported");
+    CHECK(by_name.gaps[0].state == cd::CoverageState::unsupported);
+    CHECK(by_name.gaps[0].reason.view() == "format_unsupported");
     std::string again = prose;
     const auto sniffed = k::parse_key_file("x.pub", again, k::KeyFormat::ssh, false);
     CHECK(sniffed.objects.empty());
@@ -3650,7 +3650,7 @@ TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is
     std::string garbage = "not a keyring at all";
     const auto pgp = k::parse_key_file("pubring.gpg", garbage, k::KeyFormat::openpgp, true);
     REQUIRE(pgp.gaps.size() == 1);
-    CHECK(pgp.gaps[0].state == "unsupported");
+    CHECK(pgp.gaps[0].state == cd::CoverageState::unsupported);
     std::string pgp_again = garbage;
     CHECK(k::parse_key_file("pubring.gpg", pgp_again, k::KeyFormat::openpgp, false).gaps.empty());
 }
@@ -4743,8 +4743,8 @@ TEST_CASE("discover key directories: no leg (an unreadable mount table, a failed
         CHECK(failing.kind == r.kind);
         const cd::Chunk c = failing.read("", 256, 1u << 20);
         CHECK_FALSE(c.ok);
-        CHECK(c.failure.state == "inaccessible");
-        CHECK(c.failure.reason == "read_failed");
+        CHECK(c.failure.state == cd::CoverageState::inaccessible);
+        CHECK(c.failure.reason.view() == "read_failed");
         CHECK(c.items.empty());
         CHECK(c.gaps.empty());
         // the same arguments with a leg are the reader of the directory: the files are read and rows come out
@@ -4996,8 +4996,8 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
             ids.push_back(s.id);
             const cd::Chunk c = s.read("", 256, 1u << 20);
             CHECK_FALSE(c.ok);
-            CHECK(c.failure.state == "inaccessible");
-            CHECK(c.failure.reason == "read_failed");
+            CHECK(c.failure.state == cd::CoverageState::inaccessible);
+            CHECK(c.failure.reason.view() == "read_failed");
         }
         return ids;
     };
@@ -5025,7 +5025,7 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
         CHECK(plan.back().id == "scan:users");
         const cd::Chunk c = plan.back().read("", 256, 1u << 20);
         CHECK_FALSE(c.ok);
-        CHECK(c.failure.reason == "read_failed");
+        CHECK(c.failure.reason.view() == "read_failed");
     }
 
 #if !defined(_WIN32)
@@ -5105,8 +5105,8 @@ TEST_CASE("scan passwd: a read that never answers is one users row with its caus
             CHECK(plan.back().id == "scan:users");
             const cd::Chunk row = plan.back().read("", 256, 1u << 20);
             CHECK_FALSE(row.ok);
-            CHECK(row.failure.state == "inaccessible");
-            CHECK(row.failure.reason == cause);
+            CHECK(row.failure.state == cd::CoverageState::inaccessible);
+            CHECK(row.failure.reason.view() == cause);
             CHECK(plan.back().unanswered == cause); // a resumed scan answers busy with it
         }
     }
@@ -5117,8 +5117,8 @@ TEST_CASE("scan passwd: a read that never answers is one users row with its caus
             REQUIRE_FALSE(plan.empty());
             CHECK(plan.back().id == "scan:users");
             const cd::Chunk row = plan.back().read("", 256, 1u << 20);
-            CHECK(row.failure.state == "inaccessible");
-            CHECK(row.failure.reason == "read_failed");
+            CHECK(row.failure.state == cd::CoverageState::inaccessible);
+            CHECK(row.failure.reason.view() == "read_failed");
             CHECK(plan.back().unanswered.empty()); // a read that answered with a failure is not an unanswered one
         }
     }
@@ -5518,8 +5518,8 @@ TEST_CASE("scan relatives: a file named for a relative that no decoder accepts i
     const cd::ParsedFile over = scan::parse_scan_file("big.crl", big);
     CHECK(over.objects.empty());
     REQUIRE(over.gaps.size() == 1);
-    CHECK(over.gaps[0].state == "partial");
-    CHECK(over.gaps[0].reason == "over_object_bound");
+    CHECK(over.gaps[0].state == cd::CoverageState::partial);
+    CHECK(over.gaps[0].reason.view() == "over_object_bound");
 }
 
 TEST_CASE("scan relatives: a status-only OCSP response (a short-form DER length) is read by its name, never by a sniff",
@@ -5565,8 +5565,8 @@ TEST_CASE("scan relatives: a status-only OCSP response (a short-form DER length)
         const cd::ParsedFile parsed = scan::parse_scan_file("answer.ocsp", bad);
         CHECK(parsed.objects.empty());
         REQUIRE(parsed.gaps.size() == 1);
-        CHECK(parsed.gaps[0].state == "partial");
-        CHECK(parsed.gaps[0].reason == "unreadable_file");
+        CHECK(parsed.gaps[0].state == cd::CoverageState::partial);
+        CHECK(parsed.gaps[0].reason.view() == "unreadable_file");
     }
 }
 
@@ -5744,8 +5744,8 @@ TEST_CASE("scan source: a root that is, or lies below, a user directory is not o
         const cd::Chunk chunk = source.read("", 256, 1u << 20);
         if (c.user) {
             CHECK_FALSE(chunk.ok);
-            CHECK(chunk.failure.state == "not_attempted");
-            CHECK(chunk.failure.reason == "user_dir_unmeasured");
+            CHECK(chunk.failure.state == cd::CoverageState::not_attempted);
+            CHECK(chunk.failure.reason.view() == "user_dir_unmeasured");
             CHECK(root_states == 0);
             CHECK(tree.listed.empty());
             CHECK(tree.reads.empty());
@@ -5803,8 +5803,8 @@ TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each ro
             ++roots;
             const cd::Chunk chunk = s.read("", 256, 1u << 20);
             CHECK_FALSE(chunk.ok);
-            CHECK(chunk.failure.state == c.state);
-            CHECK(chunk.failure.reason == c.reason);
+            CHECK(sc::token(chunk.failure.state) == c.state);
+            CHECK(chunk.failure.reason.view() == c.reason);
         }
         CHECK(roots == scan::windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive).size());
         CHECK(tree.reads.empty());     // no root was walked, so no parser held the pointer
@@ -5991,7 +5991,7 @@ TEST_CASE("scan reader: every exit of the whole-file reader wipes every block it
              cut.parse = [&calls](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) {
                  if (++calls == 1) {
                      cd::ParsedFile p;
-                     p.gaps.push_back({"partial", "deadline_exceeded"});
+                     p.gaps.push_back({cd::CoverageState::partial, "deadline_exceeded"});
                      return p;
                  }
                  return cd::parse_cert_file(name, bytes);
@@ -6035,7 +6035,7 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
         const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
         CHECK(parsed.objects.empty());
         REQUIRE(parsed.gaps.size() == 1);
-        CHECK(parsed.gaps[0].state == "unsupported"); // the control: the early return after the unwrap was the one taken
+        CHECK(parsed.gaps[0].state == cd::CoverageState::unsupported); // the control: the early return after the unwrap was the one taken
         CHECK(yuzu::test::WipeProbe::count() == 1);   // the unwrapped list's block, and no other
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }

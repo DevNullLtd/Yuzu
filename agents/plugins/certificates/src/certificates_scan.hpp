@@ -273,11 +273,11 @@ inline void set_format(cd::ParsedFile& file, std::string_view format) {
 /// was skipped) is a gap too, never a clean answer.
 inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign) {
     if (foreign)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     switch (end) {
     case keystore::StoreEnd::complete: break;
-    case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
-    case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"}); break;
+    case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"}); break;
     case keystore::StoreEnd::budget: break; // the budget names its own reason: gap_of_budget
     }
 }
@@ -309,7 +309,7 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
 /// the file's read.
 inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
     if (!budget.ok())
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
 }
 
 /// The coverage reason of how a cert9 read ended, or null when the ending names none. A stop under a budget that is
@@ -356,7 +356,7 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
         if (!block.der ||
             !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_object) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         out.objects.push_back(ssh::detail::object_of(block.der->view(), kind, block.offset, std::nullopt, "pem", false));
@@ -435,7 +435,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         admitted.insert(bytes_view(der));
     std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob, 0, budget, 0, std::move(admitted));
     if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
-        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
         return out;
     }
     if (outer)
@@ -470,8 +470,8 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     case cms::Stop::none:
     case cms::Stop::budget: break; // the budget's own gap is above
     case cms::Stop::depth:
-    case cms::Stop::count: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
-    case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case cms::Stop::count: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "walk_budget"}); break;
+    case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"}); break;
     case cms::Stop::failed: break; // an allocation failure: the budget holds it as resource_exhausted
     }
     return out;
@@ -508,21 +508,21 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     cd::ParsedFile out;
     const jwk::JwkFile file = jwk::parse_jwk_file(bytes, budget);
     if (file.private_seen) {
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     if (file.stopped && !file.ok) {
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
         return out;
     }
     if (!file.ok) {
-        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::unsupported, "format_unsupported"});
         return out;
     }
     if (file.dropped)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     if (file.stopped) // the walk ended after the check for a private member: what was admitted is delivered
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
     std::size_t index = 0;
     for (const jwk::JwkKey& key : file.keys) {
         cd::FileObject o;
@@ -590,8 +590,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         const auto signed_data = cms::read_signed_data(as_bytes(bytes), budget);
         if (!signed_data) {
             // a read the budget refused is the budget's reason; a SignedData that does not read is format_unsupported
-            cd::detail::push_unique(out.gaps, budget.ok() ? cd::SourceStatus{"partial", "format_unsupported"}
-                                                          : cd::SourceStatus{"partial", std::string(shc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, budget.ok() ? cd::SourceStatus{cd::CoverageState::partial, "format_unsupported"}
+                                                          : cd::SourceStatus{cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
             return out;
         }
         unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
@@ -600,11 +600,11 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     profiles::Profile profile = profiles::parse_profile(plist, budget);
     const auto read_stop = budget.stopped(); // a payload cut here is the budget's; a later pkcs12 payload may stop it too
     if (profile.over_bound) { // a bound reached (ADR-3010 D10b): partial, never unsupported
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     if (profile.binary_plist || profile.kind.empty()) {
-        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::unsupported, "format_unsupported"});
         return out;
     }
     std::size_t index = 0;
@@ -615,11 +615,11 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             if (p12)
                 part = std::move(*p12);
             else
-                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+                cd::detail::push_unique(part.gaps, {cd::CoverageState::partial, "format_unsupported"});
         } else {
             part = cd::parse_cert_file(name, payload.bytes.view(), budget);
             if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
-                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+                cd::detail::push_unique(part.gaps, {cd::CoverageState::partial, "format_unsupported"});
         }
         for (cd::FileObject& o : part.objects) { // the payloads were admitted to the budget as they were taken
             o.offset.reset();
@@ -632,8 +632,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             cd::detail::push_unique(out.gaps, std::move(g));
     }
     if (!profile.ok) // a bound or a payload that did not read, or the budget that ended the read
-        cd::detail::push_unique(out.gaps, {"partial", read_stop == shc::BudgetStop::none ? std::string("format_unsupported")
-                                                                                          : std::string(shc::budget_reason(read_stop))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, read_stop == shc::BudgetStop::none ? cd::Reason{"format_unsupported"}
+                                                                                          : cd::reason_of(shc::budget_reason(read_stop))});
     return out;
 }
 
@@ -658,9 +658,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     const bool relative_name = detail::has_relative_extension(name);
     const auto unsupported = [&] {
         if (relative_name)
-            cd::detail::push_unique(out.gaps, {"partial", bytes.size() > shc::kMaxObjectBytes ? "over_object_bound" : "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, bytes.size() > shc::kMaxObjectBytes ? cd::Reason{"over_object_bound"} : cd::Reason{"unreadable_file"}});
         else if (!tier2)
-            cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::unsupported, "format_unsupported"});
     };
     // the names of a catalogue, a JWK file and a profile are read by their own reader, whatever the first bytes are
     {
@@ -794,9 +794,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         }
         detail::set_format(out, "cert9");
         if (nss->wal_mode) // pages still in the write-ahead log are not in the image
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         if (const char* reason = detail::nss_end_reason(nss->end, budget.ok()))
-            cd::detail::push_unique(out.gaps, {"partial", reason});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(reason)});
         detail::gap_of_budget(out, budget);
         return out;
     }
@@ -1238,7 +1238,7 @@ struct DirVerdict {
 /// them under antivirus, cloud placeholders and consent prompts). Both shells add exactly this source, so the status
 /// they report is one definition, pinned by a test.
 [[nodiscard]] inline cd::Source user_profiles_source() {
-    return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
+    return status_source("scan:user_profiles", {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
 }
 
 /// `leg` with `retype` applied to every listing it gives (a directory and its entries): the way a walk keeps out of a
@@ -1329,13 +1329,13 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                                             std::shared_ptr<const Accounts> accounts = nullptr) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
-        return status_source(id, {"inaccessible", "read_failed"});
+        return status_source(id, {cd::CoverageState::inaccessible, "read_failed"});
     // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
     // root, and not as the root itself
     cd::FileLeg walked = leg;
     if (accounts && accounts->os != fsr::Os::linux_os) {
         if (classify_dir(root.path, *accounts).cls == DirClass::user)
-            return status_source(id, {"not_attempted", "user_dir_unmeasured"});
+            return status_source(id, {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
         walked = retyped_listings(std::move(walked), [accounts](const std::string& dir, std::vector<cd::fsw::DirEntry>& entries) {
             for (cd::fsw::DirEntry& e : entries)
                 if (e.type == cd::fsw::DirEntry::Type::dir && !e.gap &&
@@ -1380,7 +1380,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 
 /// The one row that says the container stores of Windows and macOS are not read.
 [[nodiscard]] inline cd::Source container_layers_unsupported_source() {
-    return status_source("scan:container_layers", {"unsupported", "not_supported_here"});
+    return status_source("scan:container_layers", {cd::CoverageState::unsupported, "not_supported_here"});
 }
 
 /// The boundary of resolve_layers over the leg: every byte comes from the leg's bounded content read and every listing
@@ -1559,7 +1559,7 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     const layers::Layers& answer = *run.answer;
     if (answer.state == "inaccessible") {
         chunk.ok = false;
-        chunk.failure = {answer.state, answer.reason};
+        chunk.failure = cd::status_of(answer.state, answer.reason);
         return chunk;
     }
     if (answer.state == "complete" && answer.reason == "absent") {
@@ -1569,9 +1569,9 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     if (!run.gaps_given) { // the store's own gaps, once per slice
         run.gaps_given = true;
         if (answer.state == "partial") {
-            chunk.gaps.push_back({answer.state, answer.reason});
+            chunk.gaps.push_back(cd::status_of(answer.state, answer.reason));
             for (const auto& [state, reason] : answer.more)
-                chunk.gaps.push_back({state, reason});
+                chunk.gaps.push_back(cd::status_of(state, reason));
         }
     }
     // the first layer whose key is not below the position: a layer that is gone starts the next one from its beginning,
@@ -1588,7 +1588,7 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     fr.links_are_gaps = true; // a link in a layer is never read: it is a gap, so a layer with one does not read complete
     cd::Chunk read = cd::file_reader(std::move(fr), leg)(inner, max_items, max_bytes);
     if (!read.ok) { // that layer gave no answer: a gap on the store, and the read goes on with the next layer
-        chunk.gaps.push_back({"partial", read.failure.reason});
+        chunk.gaps.push_back({cd::CoverageState::partial, read.failure.reason});
     } else {
         for (cd::SourceStatus& gap : read.gaps)
             chunk.gaps.push_back(std::move(gap));
@@ -1712,11 +1712,11 @@ struct ProfileJudgement {
     [[nodiscard]] std::optional<cd::SourceStatus> status() const {
         switch (state) {
         case ProfileListState::whole: return std::nullopt;
-        case ProfileListState::failed: return cd::SourceStatus{"inaccessible", cause.empty() ? "read_failed" : cause};
-        case ProfileListState::linked: return cd::SourceStatus{"not_attempted", "root_is_link"};
-        case ProfileListState::cut: return cd::SourceStatus{"partial", "walk_budget"};
+        case ProfileListState::failed: return cd::SourceStatus{cd::CoverageState::inaccessible, cause.empty() ? cd::Reason{"read_failed"} : cd::reason_of(cause)};
+        case ProfileListState::linked: return cd::SourceStatus{cd::CoverageState::not_attempted, "root_is_link"};
+        case ProfileListState::cut: return cd::SourceStatus{cd::CoverageState::partial, "walk_budget"};
         }
-        return cd::SourceStatus{"inaccessible", "read_failed"};
+        return cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"};
     }
 };
 
@@ -1821,18 +1821,17 @@ linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, c
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
     std::optional<cd::Source> users_gap;
     if (!passwd)
-        users_gap = status_source("scan:users", {"inaccessible", passwd_cause.empty() || !cd::known_reason(passwd_cause)
-                                                                     ? std::string("read_failed")
-                                                                     : std::string(passwd_cause)});
+        users_gap = status_source("scan:users", {cd::CoverageState::inaccessible, passwd_cause.empty() ? cd::Reason{"read_failed"}
+                                                                                                           : cd::reason_of(passwd_cause)});
     else if (users.truncated || users.dropped != 0 || !accounts->complete)
-        users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
-    push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+        users_gap = status_source("scan:users", {cd::CoverageState::partial, "walk_budget"}, /*finished_gap=*/true);
+    push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
                       leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
         plan.push_back(table_ok ? container_layer_source(store, leg)
-                                : status_source(std::string(store.id), {"inaccessible", "read_failed"}));
+                                : status_source(std::string(store.id), {cd::CoverageState::inaccessible, "read_failed"}));
     if (users_gap)
         plan.push_back(std::move(*users_gap));
     return plan;
@@ -1851,7 +1850,7 @@ macos_scan_plan(const std::optional<std::vector<std::string>>& network_mounts,
     std::vector<ScanRoot> roots;
     for (const RootSpec& spec : kMacosRoots)
         roots.push_back({std::string(spec.path), spec.depth});
-    push_root_sources(plan, roots, table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+    push_root_sources(plan, roots, table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
                       leg, operator_password, accounts);
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
@@ -1869,7 +1868,7 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     const cd::FileLeg leg = make_leg({});
     const auto accounts = std::make_shared<Accounts>();
     accounts->os = fsr::Os::windows;
-    std::optional<cd::SourceStatus> refusal = cd::SourceStatus{"inaccessible", "read_failed"}; // no facts: no root is walked
+    std::optional<cd::SourceStatus> refusal = cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}; // no facts: no root is walked
     if (in.windows && !in.windows->drives.empty()) { // no drive letter is a drive list that could not be read
         ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles);
         refusal = judged.status();
@@ -1878,7 +1877,7 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), refusal, leg,
                       operator_password, accounts);
     if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
-        plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
+        plan.push_back(status_source("scan:known_folders", {cd::CoverageState::inaccessible, "read_failed"}));
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;

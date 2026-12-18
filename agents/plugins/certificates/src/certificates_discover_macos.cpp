@@ -60,12 +60,12 @@ Source keychain_source(const std::string& path, const std::string& kind) {
         }
         if (read.keychain != ya::KeychainReadStatus::Completed) {
             page.ok = false;
-            page.failure = {"inaccessible", read.keychain == ya::KeychainReadStatus::NotReadable ? "not_readable" : "open_failed"};
+            page.failure = {CoverageState::inaccessible, read.keychain == ya::KeychainReadStatus::NotReadable ? Reason{"not_readable"} : Reason{"open_failed"}};
             return page;
         }
         page.more = read.more;
         if (read.capped)
-            page.gaps.push_back({"partial", "walk_budget"});
+            page.gaps.push_back({CoverageState::partial, "walk_budget"});
         for (const ya::KeychainItem& it : read.items)
             page.items.push_back(keychain_item(it, kind, id, path));
         return page;
@@ -89,18 +89,18 @@ Source trust_source(ya::TrustDomain domain) {
         }
         if (read.os_status != 0) {
             page.ok = false;
-            page.failure = {"inaccessible", "read_failed"};
+            page.failure = {CoverageState::inaccessible, "read_failed"};
             return page;
         }
         page.more = read.more;
         if (read.capped)
-            page.gaps.push_back({"partial", "walk_budget"});
+            page.gaps.push_back({CoverageState::partial, "walk_budget"});
         for (const ya::TrustSettingsItem& it : read.items) {
             page.items.push_back(trust_item(it, name, id));
             if (it.settings_unreadable)
-                page.gaps.push_back({"partial", "read_failed"});
+                page.gaps.push_back({CoverageState::partial, "read_failed"});
             if (it.constraint_over_bound)
-                page.gaps.push_back({"partial", "prop_over_bound"});
+                page.gaps.push_back({CoverageState::partial, "prop_over_bound"});
         }
         return page;
     });
@@ -116,29 +116,29 @@ Source login_source(const PlatformCtx& ctx) {
         Chunk chunk;
         if (!login) {
             chunk.ok = false;
-            chunk.failure = {"not_attempted", "needs_user_session"};
+            chunk.failure = {CoverageState::not_attempted, "needs_user_session"};
             return chunk;
         }
         LoginKeychain lk = login();
         if (lk.state == LoginKeychain::State::no_session) {
             chunk.ok = false;
-            chunk.failure = {"not_attempted", "needs_user_session"};
+            chunk.failure = {CoverageState::not_attempted, "needs_user_session"};
             return chunk;
         }
         if (lk.state != LoginKeychain::State::read) {
             chunk.ok = false;
-            chunk.failure = {"inaccessible", "read_failed"};
+            chunk.failure = {CoverageState::inaccessible, "read_failed"};
             return chunk;
         }
         sc::Budget budget = sc::production_budget({}, stop); // the login keychain's own read: one budget for its framing
         const sc::PemScan scan = sc::scan_pem(lk.pem, budget);
         if (scan.cut)
-            chunk.gaps.push_back({"partial", std::string(sc::budget_reason(budget.stopped()))});
+            chunk.gaps.push_back({CoverageState::partial, reason_of(sc::budget_reason(budget.stopped()))});
         std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
         std::vector<std::string> ids;
         for (const sc::PemBlock& block : scan.blocks) {
             if (!block.der && !block.oversize) {
-                chunk.gaps.push_back({"partial", "unreadable_file"});
+                chunk.gaps.push_back({CoverageState::partial, "unreadable_file"});
                 continue;
             }
             blocks.push_back(&block);
@@ -190,18 +190,18 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     if (list.status != ya::BoundedStatus::Completed)
         plan.push_back(failing_source("mac:search-list", "machine", *bounded_gap(list.status)));
     else if (list.os_status != 0)
-        plan.push_back(failing_source("mac:search-list", "machine", {"inaccessible", "read_failed"}));
+        plan.push_back(failing_source("mac:search-list", "machine", {CoverageState::inaccessible, "read_failed"}));
     else {
         for (const std::string& p : list.paths)
             add_path(p);
         if (list.truncated)
-            plan.push_back(failing_source("mac:search-list:names", "machine", {"partial", "walk_budget"}));
+            plan.push_back(failing_source("mac:search-list:names", "machine", {CoverageState::partial, "walk_budget"}));
     }
     // every *.keychain and *.keychain-db under /Library/Keychains (links are not followed)
     ::yuzu::shared::fs_walk::PosixFs posix;
     const auto dir = posix.list(std::string(kKeychainDir), 1024);
     if (dir.error)
-        plan.push_back(failing_source("mac:/Library/Keychains", "machine", {"partial", "unreadable_directory"}));
+        plan.push_back(failing_source("mac:/Library/Keychains", "machine", {CoverageState::partial, "unreadable_directory"}));
     else {
         std::vector<std::string> found;
         for (const auto& e : dir.entries)
@@ -212,16 +212,16 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
         for (auto& p : found)
             add_path(std::move(p));
         if (dir.truncated)
-            plan.push_back(failing_source("mac:/Library/Keychains:names", "machine", {"partial", "walk_budget"}));
+            plan.push_back(failing_source("mac:/Library/Keychains:names", "machine", {CoverageState::partial, "walk_budget"}));
     }
     for (const std::string& p : paths)
         plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine"));
 
     plan.push_back(login_source(ctx));
-    plan.push_back(failing_source("mac:other-users-login-keychains", "user", {"not_attempted", "needs_user_session"}));
+    plan.push_back(failing_source("mac:other-users-login-keychains", "user", {CoverageState::not_attempted, "needs_user_session"}));
     plan.push_back(trust_source(ya::TrustDomain::System));
     plan.push_back(trust_source(ya::TrustDomain::Admin));
-    plan.push_back(failing_source("mac:trust:user", "trust", {"not_attempted", "needs_user_session"}));
+    plan.push_back(failing_source("mac:trust:user", "trust", {CoverageState::not_attempted, "needs_user_session"}));
 
     // The machine's SSH directory: the system known_hosts and the host public keys. There is no system OpenPGP keyring
     // location on macOS and none is read. An unreadable mount table leaves no leg: one failing source (key_source).

@@ -188,8 +188,8 @@ struct StoreIdentity {
     if ((win_error & 0xFFFF0000u) == 0x80070000u) // HRESULT_FROM_WIN32
         win_error &= 0xFFFFu;
     if (win_error == 2)
-        return {"complete", "absent"};
-    return {"inaccessible", win_error == 5 ? "permission_denied" : "open_failed"};
+        return {cd::CoverageState::complete, "absent"};
+    return {cd::CoverageState::inaccessible, win_error == 5 ? cd::Reason{"permission_denied"} : cd::Reason{"open_failed"}};
 }
 
 // ---- the profile plan ----
@@ -232,13 +232,13 @@ struct ProfileStep {
 [[nodiscard]] inline std::vector<ProfileStep> plan_profiles(const ProfileFacts& f) {
     std::vector<ProfileStep> out;
     if (!f.list_ok) {
-        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
+        out.push_back({"win:profiles", {cd::CoverageState::inaccessible, "read_failed"}});
         return out;
     }
     if (f.truncated)
-        out.push_back({"win:profiles:names", {"partial", "walk_budget"}});
+        out.push_back({"win:profiles:names", {cd::CoverageState::partial, "walk_budget"}});
     else if (!f.walk_complete) // an error ended the walk: the profiles after it were never listed
-        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
+        out.push_back({"win:profiles", {cd::CoverageState::inaccessible, "read_failed"}});
     for (const ProfileFacts::Record& rec : f.records) {
         if (yuzu::profiles::is_system_sid(rec.sid))
             continue; // a service account: the Services locations are its stores
@@ -249,8 +249,8 @@ struct ProfileStep {
             continue; // the live Users location reads its stores
         out.push_back({"win:profile:" + rec.sid,
                        state == yuzu::profiles::HiveState::not_loaded
-                           ? cd::SourceStatus{"not_attempted", "profile_hive_not_loaded"}
-                           : cd::SourceStatus{"partial", "store_changed_during_read"}});
+                           ? cd::SourceStatus{cd::CoverageState::not_attempted, "profile_hive_not_loaded"}
+                           : cd::SourceStatus{cd::CoverageState::partial, "store_changed_during_read"}});
     }
     return out;
 }

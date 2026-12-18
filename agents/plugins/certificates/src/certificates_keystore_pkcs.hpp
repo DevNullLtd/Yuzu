@@ -186,11 +186,11 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
             admitted.erase(paid);
         } else if (static_cast<std::size_t>(i) >= charged &&
                    !budget.admit_object(len > 0 ? static_cast<std::uint64_t>(len) : 0)) {
-            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
             continue; // an admitted certificate can follow
         }
         if (!encoded) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         o.offset = offset;
@@ -209,13 +209,13 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
     cd::ParsedFile out;
     for (std::size_t at = text.find(kBegin); at != std::string_view::npos; at = text.find(kBegin, at + kBegin.size())) {
         if (!budget.step()) {
-            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
             break;
         }
         const std::size_t body = at + kBegin.size();
         const std::size_t end = text.find(kEnd, body);
         if (end == std::string_view::npos) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             break;
         }
         yuzu::shared::SecretBytes stripped; // the body's base64 text
@@ -226,7 +226,7 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
         const auto der = ::yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(stripped.view());
         auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at, budget) : std::nullopt;
         if (!parsed) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         for (cd::FileObject& o : parsed->objects)
@@ -735,11 +735,11 @@ struct PbeInfo {
     const std::unique_ptr<STACK_OF(PKCS7), detail::SafesDeleter> safes(PKCS12_unpack_authsafes(p12.get()));
     ERR_clear_error();
     cd::ParsedFile out;
-    const auto gap = [&](std::string_view state, std::string_view reason) {
-        cd::detail::push_unique(out.gaps, {std::string(state), std::string(reason)});
+    const auto gap = [&](cd::CoverageState state, cd::Reason reason) {
+        cd::detail::push_unique(out.gaps, {state, reason});
     };
     if (!safes) {
-        gap("partial", "unreadable_file");
+        gap(cd::CoverageState::partial, "unreadable_file");
         return out;
     }
 
@@ -747,7 +747,7 @@ struct PbeInfo {
     bool refused = false;
     const auto note_refusal = [&] {
         refused = true;
-        gap("partial", sc::budget_reason(budget.stopped()));
+        gap(cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped())));
     };
     const bool has_mac = PKCS12_mac_present(p12.get()) == 1;
     std::optional<OpenedWith> password; // the candidate that opens the safes, once known
@@ -756,7 +756,7 @@ struct PbeInfo {
         const detail::PbeInfo mac = detail::mac_info(p12.get());
         mac_unreadable = mac.kind != detail::PbeKind::supported;
         if (mac_unreadable)
-            gap("partial", "format_unsupported");
+            gap(cd::CoverageState::partial, "format_unsupported");
         for (const OpenedWith candidate : candidates(operator_password)) {
             if (mac_unreadable)
                 break;
@@ -781,18 +781,18 @@ struct PbeInfo {
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
             if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
                                             budget)) {
-                gap("partial", "unreadable_file");
+                gap(cd::CoverageState::partial, "unreadable_file");
                 all_read = false;
             }
         } else if (type == NID_pkcs7_encrypted && safe->d.encrypted != nullptr && safe->d.encrypted->enc_data != nullptr) {
             const detail::PbeInfo info = detail::pbe_info(safe->d.encrypted->enc_data->algorithm);
             if (info.kind != detail::PbeKind::supported) {
-                gap("partial", info.kind == detail::PbeKind::legacy_cipher ? "legacy_cipher_unavailable" : "format_unsupported");
+                gap(cd::CoverageState::partial, info.kind == detail::PbeKind::legacy_cipher ? cd::Reason{"legacy_cipher_unavailable"} : cd::Reason{"format_unsupported"});
                 all_read = false;
                 continue;
             }
             if (!password && (has_mac || guessed)) { // no candidate opens this file's safes
-                gap("partial", mac_unreadable ? "format_unsupported" : "keystore_locked");
+                gap(cd::CoverageState::partial, mac_unreadable ? cd::Reason{"format_unsupported"} : cd::Reason{"keystore_locked"});
                 all_read = false;
                 continue;
             }
@@ -821,11 +821,11 @@ struct PbeInfo {
             }
             guessed = guessed || !has_mac;
             if (!opened && !refused) {
-                gap("partial", has_mac ? "unreadable_file" : "keystore_locked");
+                gap(cd::CoverageState::partial, has_mac ? cd::Reason{"unreadable_file"} : cd::Reason{"keystore_locked"});
                 all_read = false;
             }
         } else { // a safe of any other type (enveloped, signed, ...) is not read: the walk is not whole
-            gap("partial", "format_unsupported");
+            gap(cd::CoverageState::partial, "format_unsupported");
             all_read = false;
         }
         if (!budget.ok() && !refused) { // a certificate or a read the budget refused, and so was whatever follows: nothing after it is known
@@ -834,7 +834,7 @@ struct PbeInfo {
         }
     }
     if (walk.nested || walk.foreign) {
-        gap("partial", "format_unsupported");
+        gap(cd::CoverageState::partial, "format_unsupported");
         all_read = false;
     }
 
