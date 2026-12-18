@@ -15,6 +15,15 @@
 #if defined(__linux__)
 #include <mount_table_read.hpp>
 #endif
+#if !defined(_WIN32)
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#include <sys/param.h>
+#else
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
+#endif
 
 #include <cstdlib>
 #include <filesystem>
@@ -53,6 +62,27 @@ inline std::vector<std::string> split(const std::string& row) {
 inline bool starts(const std::string& s, const std::string& p) {
     return s.rfind(p, 0) == 0;
 }
+
+#if !defined(_WIN32)
+/// What the OS itself says about `root`'s filesystem, independent of the rows under test: true when it is a type the
+/// plan's allow-list admits. That allow-list is `is_searchable_local_fstype` in agents/shared/network_fstype.hpp. macOS
+/// calls it over the statfs type name. Linux statfs returns no type name, so the Linux branch spells ext4, xfs and
+/// btrfs by magic number: a hand-kept subset of that allow-list, which must stay inside it (0xEF53 covers ext2, ext3
+/// and ext4). No runner-specific flag is needed or trusted: a host whose workspace is on another filesystem keeps the
+/// refused branch of its caller, and a host whose workspace is on one of these must have searched it.
+inline bool filesystem_is_searchable(const std::filesystem::path& root) {
+    struct statfs sf {};
+    if (::statfs(root.c_str(), &sf) != 0)
+        return false;
+#if defined(__APPLE__)
+    return yuzu::shared::is_searchable_local_fstype(sf.f_fstypename);
+#else
+    const auto magic = static_cast<unsigned long>(sf.f_type);
+    return magic == static_cast<unsigned long>(EXT4_SUPER_MAGIC) || magic == static_cast<unsigned long>(XFS_SUPER_MAGIC) ||
+           magic == static_cast<unsigned long>(BTRFS_SUPER_MAGIC);
+#endif
+}
+#endif
 
 /// Whether the files plugin's volume plan over `table` searches `root`, as Linux plans it: some unit holds it. A
 /// root on a filesystem off the allow-list (tmpfs, say) has none, and the plugin answers `not_searched` for it.
