@@ -1684,6 +1684,9 @@ TEST_CASE("helper_budget: too_large is a distinguishable marker with the shared 
     CHECK(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableSkipped));
     CHECK(yuzu::shared::is_image_neutral_hash(""));
     CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableTooLarge));
+    // The two causes a stable hash adds are claims about one image too: a recycled pid converts them.
+    CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableChanged));
+    CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableUnverifiable));
     // An oversize file through the shared POSIX hash seam is `oversize`, which the plugins map to it.
     yuzu::test::TempDir tmp{"yuzu_test_bigfile_"};
     REQUIRE(fs::create_directory(tmp.path));
@@ -1763,6 +1766,33 @@ TEST_CASE("helper budget: a stuck helper counts, the cap is reached, and a skipp
     CHECK(yuzu::shared::hash_unavailable("not_regular").rfind(yuzu::shared::kHashUnavailablePrefix, 0) == 0);
     // The cap sits below action budget / per-image budget, or it could never trip first (2 x 30 s < 120 s).
     static_assert(2 * 30 < 120);
+}
+
+TEST_CASE("helper_budget: a stable hash reads as its digest or as the marker of a cause a reader can act on",
+          "[shared][helper_budget]") {
+    using yuzu::shared::DescriptorHashOutcome;
+    using yuzu::shared::stable_hash_field;
+    const auto field_of = [](DescriptorHashOutcome outcome, std::string hex = {}) {
+        yuzu::shared::StableHash hashed;
+        hashed.outcome = outcome;
+        hashed.hex = std::move(hex);
+        return stable_hash_field(hashed);
+    };
+    const std::string digest(64, 'a');
+    CHECK(field_of(DescriptorHashOutcome::ok, digest) == digest);
+    CHECK(field_of(DescriptorHashOutcome::too_large) == "hash_unavailable:too_large");
+    CHECK(field_of(DescriptorHashOutcome::changed) == "hash_unavailable:changed");
+    CHECK(field_of(DescriptorHashOutcome::unverifiable_filesystem) == "hash_unavailable:unverifiable_filesystem");
+    CHECK(field_of(DescriptorHashOutcome::timeout) == "hash_unavailable:timeout");
+    CHECK(field_of(DescriptorHashOutcome::too_large) == yuzu::shared::kHashUnavailableTooLarge);
+    CHECK(field_of(DescriptorHashOutcome::changed) == yuzu::shared::kHashUnavailableChanged);
+    CHECK(field_of(DescriptorHashOutcome::unverifiable_filesystem) == yuzu::shared::kHashUnavailableUnverifiable);
+    CHECK(yuzu::shared::hash_unavailable("changed") == yuzu::shared::kHashUnavailableChanged);
+    // Every other outcome is an empty field, as an unreadable or non-regular file always was.
+    for (const auto outcome :
+         {DescriptorHashOutcome::not_regular, DescriptorHashOutcome::read_failed, DescriptorHashOutcome::failed,
+          DescriptorHashOutcome::permission_denied, DescriptorHashOutcome::path_unavailable})
+        CHECK(field_of(outcome).empty());
 }
 
 TEST_CASE("ioc: a timeout (which includes a throwing helper) and a refused helper are never examined and never absent",

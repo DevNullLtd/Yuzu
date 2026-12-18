@@ -12,10 +12,13 @@
 // it carries `hash_unavailable:timeout` (a helper was started and did not finish, or was refused)
 // or `hash_unavailable:skipped` (not started: the cap or the action budget was already reached). An
 // image over the byte cap carries `hash_unavailable:too_large` on procfetch (Linux and macOS) and
-// processes (Linux). Pure; no OS calls.
+// processes (Linux). An image that changed while it was read carries `hash_unavailable:changed`, and one
+// on a filesystem whose stamp does not move with every write carries
+// `hash_unavailable:unverifiable_filesystem` (stable_hash_field). Pure; no OS calls.
 #pragma once
 
 #include "bounded_wait.hpp"
+#include "open_descriptors_hash.hpp" // StableHash, DescriptorHashOutcome
 
 #include <string>
 #include <string_view>
@@ -26,6 +29,8 @@ namespace yuzu::shared {
 inline constexpr const char* kHashUnavailableTimeout = "hash_unavailable:timeout";
 inline constexpr const char* kHashUnavailableSkipped = "hash_unavailable:skipped";
 inline constexpr const char* kHashUnavailableTooLarge = "hash_unavailable:too_large";
+inline constexpr const char* kHashUnavailableChanged = "hash_unavailable:changed";
+inline constexpr const char* kHashUnavailableUnverifiable = "hash_unavailable:unverifiable_filesystem";
 
 /// The causes a row may carry after `hash_unavailable:`: `timeout` and `skipped` come from a bounded
 /// helper, and the Windows `procfetch` leg adds `not_examined` (a policy refusal), `not_regular`
@@ -56,6 +61,21 @@ private:
     int max_;
     int stuck_{0};
 };
+
+/// The `hash` field of a row whose image was hashed by hash_fd_stable: the digest for `ok`; a marker for the four
+/// causes a reader of the row can act on (`too_large`, `changed`, `unverifiable_filesystem`, `timeout`); and an
+/// empty string for every other outcome, which is what a failed open or read has always read.
+[[nodiscard]] inline std::string stable_hash_field(const StableHash& hashed) {
+    using enum DescriptorHashOutcome;
+    switch (hashed.outcome) {
+    case ok: return hashed.hex;
+    case too_large: return kHashUnavailableTooLarge;
+    case changed: return kHashUnavailableChanged;
+    case unverifiable_filesystem: return kHashUnavailableUnverifiable;
+    case timeout: return kHashUnavailableTimeout;
+    default: return {};
+    }
+}
 
 /// The `hash` field for one row: the hash itself (possibly empty: genuinely not hashable), or the
 /// marker for a helper that did not finish (`status` != Completed).
