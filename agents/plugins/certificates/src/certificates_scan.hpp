@@ -1215,30 +1215,14 @@ struct DirVerdict {
     return out;
 }
 
-/// A source that only answers with a coverage status: a root or a step the shell could not take.
-[[nodiscard]] inline cd::Source status_source(std::string id, cd::SourceStatus status, bool finished_gap = false) {
-    cd::Source s;
-    s.id = std::move(id);
-    s.kind = std::string(cd::kScanSourceKinds[0]);
-    s.unanswered = cd::unanswered_cause(status);
-    s.read = [status = std::move(status), finished_gap](const std::string&, std::size_t, std::size_t) {
-        cd::Chunk c;
-        if (finished_gap)
-            c.gaps.push_back(status); // answered, with a gap: the source is partial
-        else {
-            c.ok = false;
-            c.failure = status;
-        }
-        return c;
-    };
-    return s;
-}
+/// The source kind of every scan source.
+inline const std::string kScanKind(cd::kScanSourceKinds[0]);
 
 /// The one row that says the per-user profile directories of Windows and macOS are not read (ADR-3010 D10a: nothing measured
 /// them under antivirus, cloud placeholders and consent prompts). Both shells add exactly this source, so the status
 /// they report is one definition, pinned by a test.
 [[nodiscard]] inline cd::Source user_profiles_source() {
-    return status_source("scan:user_profiles", {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
+    return cd::status_source("scan:user_profiles", kScanKind, {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
 }
 
 /// `leg` with `retype` applied to every listing it gives (a directory and its entries): the way a walk keeps out of a
@@ -1329,13 +1313,13 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                                             std::shared_ptr<const Accounts> accounts = nullptr) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
-        return status_source(id, {cd::CoverageState::inaccessible, "read_failed"});
+        return cd::status_source(id, kScanKind, {cd::CoverageState::inaccessible, "read_failed"});
     // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
     // root, and not as the root itself
     cd::FileLeg walked = leg;
     if (accounts && accounts->os != fsr::Os::linux_os) {
         if (classify_dir(root.path, *accounts).cls == DirClass::user)
-            return status_source(id, {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
+            return cd::status_source(id, kScanKind, {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
         walked = retyped_listings(std::move(walked), [accounts](const std::string& dir, std::vector<cd::fsw::DirEntry>& entries) {
             for (cd::fsw::DirEntry& e : entries)
                 if (e.type == cd::fsw::DirEntry::Type::dir && !e.gap &&
@@ -1380,7 +1364,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 
 /// The one row that says the container stores of Windows and macOS are not read.
 [[nodiscard]] inline cd::Source container_layers_unsupported_source() {
-    return status_source("scan:container_layers", {cd::CoverageState::unsupported, "not_supported_here"});
+    return cd::status_source("scan:container_layers", kScanKind, {cd::CoverageState::unsupported, "not_supported_here"});
 }
 
 /// The boundary of resolve_layers over the leg: every byte comes from the leg's bounded content read and every listing
@@ -1795,7 +1779,7 @@ inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<S
                               const std::optional<cd::SourceStatus>& refusal, const cd::FileLeg& leg, const char* operator_password,
                               const std::shared_ptr<const Accounts>& accounts) {
     for (const ScanRoot& root : roots)
-        plan.push_back(refusal ? status_source("scan:" + root.path, *refusal) : scan_source(root, leg, operator_password, accounts));
+        plan.push_back(refusal ? cd::status_source("scan:" + root.path, kScanKind, *refusal) : scan_source(root, leg, operator_password, accounts));
 }
 
 /// The Linux plan over the network mounts and the passwd its shell read, each `nullopt` for a read that failed (ADR-3010
@@ -1821,17 +1805,17 @@ linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, c
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
     std::optional<cd::Source> users_gap;
     if (!passwd)
-        users_gap = status_source("scan:users", {cd::CoverageState::inaccessible, passwd_cause.empty() ? cd::Reason{"read_failed"}
-                                                                                                           : cd::reason_of(passwd_cause)});
+        users_gap = cd::status_source("scan:users", kScanKind, {cd::CoverageState::inaccessible, passwd_cause.empty() ? cd::Reason{"read_failed"}
+                                                                                                                          : cd::reason_of(passwd_cause)});
     else if (users.truncated || users.dropped != 0 || !accounts->complete)
-        users_gap = status_source("scan:users", {cd::CoverageState::partial, "walk_budget"}, /*finished_gap=*/true);
+        users_gap = cd::status_source("scan:users", kScanKind, {cd::CoverageState::partial, "walk_budget"}, /*finished_gap=*/true);
     push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
                       leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
         plan.push_back(table_ok ? container_layer_source(store, leg)
-                                : status_source(std::string(store.id), {cd::CoverageState::inaccessible, "read_failed"}));
+                                : cd::status_source(std::string(store.id), kScanKind, {cd::CoverageState::inaccessible, "read_failed"}));
     if (users_gap)
         plan.push_back(std::move(*users_gap));
     return plan;
@@ -1877,7 +1861,7 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), refusal, leg,
                       operator_password, accounts);
     if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
-        plan.push_back(status_source("scan:known_folders", {cd::CoverageState::inaccessible, "read_failed"}));
+        plan.push_back(cd::status_source("scan:known_folders", kScanKind, {cd::CoverageState::inaccessible, "read_failed"}));
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;

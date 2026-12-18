@@ -1961,11 +1961,16 @@ TEST_CASE("scan roots: a per-user root's rows carry the account name, a machine 
 }
 
 TEST_CASE("scan roots: a status source answers its status and nothing else", "[certificates_scan][roots]") {
-    const cd::Source failing = scan::status_source("scan:x", {cd::CoverageState::inaccessible, "read_failed"});
+    const cd::Source failing = cd::status_source("scan:x", "file", {cd::CoverageState::inaccessible, "read_failed"});
     const cd::Chunk f = failing.read("", 256, 1u << 20);
     CHECK_FALSE(f.ok);
     CHECK(f.failure.reason.view() == "read_failed");
-    const cd::Source gap = scan::status_source("scan:users", {cd::CoverageState::partial, "walk_budget"}, true);
+    CHECK(failing.kind == "file");
+    CHECK(failing.unanswered.empty());
+    // a read that did not answer carries its cause, for the busy answer of a continued call
+    CHECK(cd::status_source("scan:y", "file", {cd::CoverageState::inaccessible, "call_in_progress"}).unanswered == "call_in_progress");
+    CHECK(cd::status_source("scan:y", "file", {cd::CoverageState::partial, "call_in_progress"}).unanswered.empty());
+    const cd::Source gap = cd::status_source("scan:users", "file", {cd::CoverageState::partial, "walk_budget"}, true);
     const cd::Chunk g = gap.read("", 256, 1u << 20);
     CHECK(g.ok);
     CHECK(g.finished);

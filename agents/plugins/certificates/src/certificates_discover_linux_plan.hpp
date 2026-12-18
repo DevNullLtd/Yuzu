@@ -58,23 +58,19 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     const FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
     const auto add = [&](std::string_view root, bool p11kit_only) {
-        Source s;
-        s.id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
-        s.kind = "trust";
-        if (!table_ok) {
-            s.read = [](const std::string&, std::size_t, std::size_t) {
-                Chunk c;
-                c.ok = false;
-                c.failure = {CoverageState::inaccessible, "read_failed"};
-                return c;
-            };
-        } else {
-            s.read = file_reader(FileRoot{s.id, s.kind, std::string(root), std::string(root),
-                                          [p11kit_only](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
-                                              return parse_cert_file(name, bytes, budget, p11kit_only);
-                                          }},
-                                 leg);
+        std::string id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
+        if (!table_ok) { // no mount table: no leg, and a failed source that keeps its id and kind
+            plan.push_back(status_source(std::move(id), "trust", {CoverageState::inaccessible, "read_failed"}));
+            return;
         }
+        Source s;
+        s.id = std::move(id);
+        s.kind = "trust";
+        s.read = file_reader(FileRoot{s.id, s.kind, std::string(root), std::string(root),
+                                      [p11kit_only](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
+                                          return parse_cert_file(name, bytes, budget, p11kit_only);
+                                      }},
+                             leg);
         plan.push_back(std::move(s));
     };
     for (const auto root : kLinuxTrustRoots)

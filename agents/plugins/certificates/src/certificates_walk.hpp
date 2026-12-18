@@ -280,9 +280,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
 
 /// A source that answers with a coverage status of the walk itself: a note.
 [[nodiscard]] inline cd::Source note_source(const WalkNote& note) {
-    cd::Source s = scan::status_source(note.id, note.status);
-    s.kind = std::string(kDiskKind);
-    return s;
+    return cd::status_source(note.id, std::string(kDiskKind), note.status);
 }
 
 /// One unit: the walk of its root with the scan's candidate rule, key-directory rule, sniff, parser and integrity

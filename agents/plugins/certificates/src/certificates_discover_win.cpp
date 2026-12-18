@@ -53,20 +53,6 @@ constexpr std::array<LocationInfo, 8> kLocations = {{
     {wcs::CertStoreLocation::CurrentService, "service"},
 }};
 
-Source failing_source(std::string id, std::string kind, SourceStatus status) {
-    Source s;
-    s.id = std::move(id);
-    s.kind = std::move(kind);
-    s.unanswered = unanswered_cause(status);
-    s.read = [status](const std::string&, std::size_t, std::size_t) {
-        Chunk c;
-        c.ok = false;
-        c.failure = status;
-        return c;
-    };
-    return s;
-}
-
 Source store_source(const LocationInfo& loc, const std::string& system_name) {
     const yuzu::certificates_win::StoreIdentity where =
         yuzu::certificates_win::store_identity(loc.location, loc.kind, system_name);
@@ -109,16 +95,16 @@ std::vector<Source> store_plan() {
         const std::string location_name = wcs::cert_store_location_name(loc.location);
         const wcs::CertStoreNames names = wcs::read_cert_store_names(loc.location, wcs::kCertStoreNamesDeadline);
         if (const auto gap = bounded_gap(names.status)) {
-            plan.push_back(failing_source("win:" + location_name, loc.kind, *gap));
+            plan.push_back(status_source("win:" + location_name, loc.kind, *gap));
             continue;
         }
         if (names.win_error != 0) {
             plan.push_back(
-                failing_source("win:" + location_name, loc.kind, yuzu::certificates_win::open_status(names.win_error)));
+                status_source("win:" + location_name, loc.kind, yuzu::certificates_win::open_status(names.win_error)));
             continue;
         }
         if (names.truncated)
-            plan.push_back(failing_source("win:" + location_name + ":names", loc.kind, {CoverageState::partial, "walk_budget"}));
+            plan.push_back(status_source("win:" + location_name + ":names", loc.kind, {CoverageState::partial, "walk_budget"}));
         for (const std::string& name : names.names) {
             plan.push_back(store_source(loc, name));
             if (loc.location == wcs::CertStoreLocation::Users) // the profiles the live Users sources cover
@@ -131,7 +117,7 @@ std::vector<Source> store_plan() {
     // ProfileList and the HKEY_USERS names (ADR-3008); a call that did not answer is one failing source.
     const auto listing = yuzu::agent::win::read_profile_list(yuzu::agent::win::kProfileListDeadline);
     if (const auto gap = bounded_gap(listing.status)) {
-        plan.push_back(failing_source("win:profiles", "user", *gap));
+        plan.push_back(status_source("win:profiles", "user", *gap));
         return plan;
     }
     facts.list_ok = listing.root_rc == yuzu::agent::win::kProfileListSuccess;
@@ -140,13 +126,13 @@ std::vector<Source> store_plan() {
     for (const auto& rec : listing.records)
         facts.records.push_back({rec.sid});
     if (!listing.hku_error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
-        plan.push_back(failing_source("win:profiles", "user", {CoverageState::inaccessible, "hku_list_incomplete"}));
+        plan.push_back(status_source("win:profiles", "user", {CoverageState::inaccessible, "hku_list_incomplete"}));
         return plan;
     }
     facts.hku_names = listing.hku_names; // read at once: the HKU gate pins that no return lies between the check and this
 
     for (const auto& step : yuzu::certificates_win::plan_profiles(facts))
-        plan.push_back(failing_source(step.id, "user", step.status));
+        plan.push_back(status_source(step.id, "user", step.status));
     return plan;
 }
 

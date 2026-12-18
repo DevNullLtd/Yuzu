@@ -32,20 +32,6 @@ namespace ya = ::yuzu::agent;
 
 constexpr std::string_view kKeychainDir = "/Library/Keychains";
 
-Source failing_source(std::string id, std::string kind, SourceStatus status) {
-    Source s;
-    s.id = std::move(id);
-    s.kind = std::move(kind);
-    s.unanswered = unanswered_cause(status);
-    s.read = [status](const std::string&, std::size_t, std::size_t) {
-        Chunk c;
-        c.ok = false;
-        c.failure = status;
-        return c;
-    };
-    return s;
-}
-
 Source keychain_source(const std::string& path, const std::string& kind) {
     Source s;
     s.id = "mac:" + path;
@@ -188,20 +174,20 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     };
     const ya::KeychainList list = ya::read_keychain_search_list_bounded(ya::kKeychainListDeadline);
     if (list.status != ya::BoundedStatus::Completed)
-        plan.push_back(failing_source("mac:search-list", "machine", *bounded_gap(list.status)));
+        plan.push_back(status_source("mac:search-list", "machine", *bounded_gap(list.status)));
     else if (list.os_status != 0)
-        plan.push_back(failing_source("mac:search-list", "machine", {CoverageState::inaccessible, "read_failed"}));
+        plan.push_back(status_source("mac:search-list", "machine", {CoverageState::inaccessible, "read_failed"}));
     else {
         for (const std::string& p : list.paths)
             add_path(p);
         if (list.truncated)
-            plan.push_back(failing_source("mac:search-list:names", "machine", {CoverageState::partial, "walk_budget"}));
+            plan.push_back(status_source("mac:search-list:names", "machine", {CoverageState::partial, "walk_budget"}));
     }
     // every *.keychain and *.keychain-db under /Library/Keychains (links are not followed)
     ::yuzu::shared::fs_walk::PosixFs posix;
     const auto dir = posix.list(std::string(kKeychainDir), 1024);
     if (dir.error)
-        plan.push_back(failing_source("mac:/Library/Keychains", "machine", {CoverageState::partial, "unreadable_directory"}));
+        plan.push_back(status_source("mac:/Library/Keychains", "machine", {CoverageState::partial, "unreadable_directory"}));
     else {
         std::vector<std::string> found;
         for (const auto& e : dir.entries)
@@ -212,16 +198,16 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
         for (auto& p : found)
             add_path(std::move(p));
         if (dir.truncated)
-            plan.push_back(failing_source("mac:/Library/Keychains:names", "machine", {CoverageState::partial, "walk_budget"}));
+            plan.push_back(status_source("mac:/Library/Keychains:names", "machine", {CoverageState::partial, "walk_budget"}));
     }
     for (const std::string& p : paths)
         plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine"));
 
     plan.push_back(login_source(ctx));
-    plan.push_back(failing_source("mac:other-users-login-keychains", "user", {CoverageState::not_attempted, "needs_user_session"}));
+    plan.push_back(status_source("mac:other-users-login-keychains", "user", {CoverageState::not_attempted, "needs_user_session"}));
     plan.push_back(trust_source(ya::TrustDomain::System));
     plan.push_back(trust_source(ya::TrustDomain::Admin));
-    plan.push_back(failing_source("mac:trust:user", "trust", {CoverageState::not_attempted, "needs_user_session"}));
+    plan.push_back(status_source("mac:trust:user", "trust", {CoverageState::not_attempted, "needs_user_session"}));
 
     // The machine's SSH directory: the system known_hosts and the host public keys. There is no system OpenPGP keyring
     // location on macOS and none is read. An unreadable mount table leaves no leg: one failing source (key_source).

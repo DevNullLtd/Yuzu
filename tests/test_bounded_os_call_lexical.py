@@ -223,10 +223,10 @@ WIRED = (
     ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
      r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
      r"\s*out\.profiles\.cause\s*=\s*gap->reason\s*;\s*return\s+out\s*;", 1),
-    # A source of `discover` that did not answer carries the cause a continued call answers `busy` with.
-    *((f"certificates/src/certificates_discover_{leg}.cpp", r"\bSource\s+failing_source\s*\(",
-       r"[^{}]*\{[^{}]*\bs\.unanswered\s*=\s*unanswered_cause\s*\(\s*status\s*\)\s*;", 1)
-      for leg in ("win", "macos")),
+    # A source that did not answer carries the cause a continued call answers `busy` with: the one status source every
+    # shell builds its failed sources with.
+    ("certificates/src/certificates_discover.hpp", r"\bSource\s+status_source\s*\(",
+     r"[^{}]*\{[^{}]*\bs\.unanswered\s*=\s*unanswered_cause\s*\(\s*status\s*\)\s*;", 1),
     # The Linux leg of `scan` reads /etc/passwd through the bounded content read only, whole or not at all: the file
     # names no other reader.
     ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
@@ -674,7 +674,7 @@ class BoundedOsCall(unittest.TestCase):
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
-        certs_discover_mac = "certificates/src/certificates_discover_macos.cpp"
+        certs_discover_hpp = "certificates/src/certificates_discover.hpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
         certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
@@ -705,8 +705,7 @@ class BoundedOsCall(unittest.TestCase):
             (certs_scan, r"out\.profiles\.cause = gap->reason;", "", 1),
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
-            (certs_discover, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
-            (certs_discover_mac, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
+            (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))

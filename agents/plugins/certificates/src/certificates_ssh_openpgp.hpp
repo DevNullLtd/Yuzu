@@ -384,16 +384,7 @@ inline constexpr std::size_t kKeyDirDepth = 1;
                                            const std::optional<cd::FileLeg>& leg) {
     if (leg)
         return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg);
-    cd::Source s;
-    s.id = std::move(id);
-    s.kind = std::move(kind);
-    s.read = [](const std::string&, std::size_t, std::size_t) {
-        cd::Chunk c;
-        c.ok = false;
-        c.failure = {cd::CoverageState::inaccessible, "read_failed"};
-        return c;
-    };
-    return s;
+    return cd::status_source(std::move(id), std::move(kind), {cd::CoverageState::inaccessible, "read_failed"});
 }
 
 } // namespace yuzu::certificates_ssh_openpgp

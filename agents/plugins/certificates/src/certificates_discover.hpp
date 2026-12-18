@@ -212,6 +212,27 @@ struct Source {
     [[nodiscard]] bool content_reader() const noexcept { return read.content_reader; }
 };
 
+/// A source that only answers with a coverage status: a root, a store or a step the shell could not take. It reads
+/// nothing. Its answer is a failed read carrying `status`, or, with `finished_gap`, a finished read that names `status`
+/// as its gap (the source is then partial, not failed).
+[[nodiscard]] inline Source status_source(std::string id, std::string kind, SourceStatus status, bool finished_gap = false) {
+    Source s;
+    s.id = std::move(id);
+    s.kind = std::move(kind);
+    s.unanswered = unanswered_cause(status);
+    s.read = [status = std::move(status), finished_gap](const std::string&, std::size_t, std::size_t) {
+        Chunk c;
+        if (finished_gap)
+            c.gaps.push_back(status);
+        else {
+            c.ok = false;
+            c.failure = status;
+        }
+        return c;
+    };
+    return s;
+}
+
 // ---- the request ----
 
 struct Request {
