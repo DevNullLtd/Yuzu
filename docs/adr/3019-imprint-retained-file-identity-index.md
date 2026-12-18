@@ -99,7 +99,9 @@ eligible local volume, each volume enumerated in its own right, except:
 - pseudo-filesystems that expose no stored content;
 - Imprint's own store.
 
-A removable volume is indexed while attached. While detached it reports `detached` and its retained
+A removable volume is indexed while attached on macOS and Linux. On Windows, Imprint indexes fixed NTFS
+drives that have a drive letter; removable drives, other fixed filesystems and volumes mounted only on a
+folder are not indexed and are reported. While detached a volume reports `detached` and its retained
 entries are labelled historical; it is never reported as "not present", and Imprint never spins up media
 to read it.
 
@@ -132,7 +134,9 @@ to read it.
   cannot show the content unchanged.
 - **Build without a gap.** Notification capture starts before baseline enumeration, changes made during
   enumeration are replayed, and the notification position is committed in the same transaction as the
-  index updates it covers.
+  index updates it covers. This build captures no notifications and replays nothing: a volume reads
+  `current` only after a reconcile pass that began after its baseline finished has ended with no gap, stall
+  or removal in progress.
 - **Recover.** Where notification is lost (an overflow, a wrapped journal, a platform that keeps no
   journal across an agent restart), the volume is reconciled and the gap recorded. A slow periodic
   reconcile also runs when no gap is reported, to bound the life of an event the platform dropped without
@@ -140,13 +144,17 @@ to read it.
 - **Hash safely.** Files are read and tagged through held handles, never by re-resolving a path; the
   file's identity and stability are checked across hashing and tagging, and a failed check leaves the work
   pending. Imprint never changes a file's permissions to read or tag it. A file is hashed after it closes
-  and stops changing; under backlog that delay grows, and answers say so.
+  and stops changing; under backlog that delay grows, and answers say so. This build cannot see a file
+  close: a file is hashed when its identity, size and times are unchanged since an earlier maintenance step
+  and across the read.
 - **Bound everything.** Every blocking call (enumeration, opens, reads, metadata writes, notification
   reads, store waits) is bounded under ADR-3008, queues are bounded, and hashing runs at low priority
   within a budget that yields to the device's load and power state. A crash resumes from the last
   committed position. A policy change (exclusions, the cap) takes effect by invalidating what it
   affects. Amended 2026-12-16: file and database calls on a disk that never answers are not
-  time-limited per call. Agent shutdown is bounded by the agent's shutdown deadline; a command still
+  time-limited per call. The calls with no per-call limit are SQLite's reads, writes, syncs and checkpoints
+  of the store files, the resolution and owner-only securing of the store at open, and the quarantine
+  rename. Agent shutdown is bounded by the agent's shutdown deadline; a command still
   running is waited for outside that deadline, and a thread inside an uninterruptible operating system
   disk wait can still delay process exit.
 - **State.** Each volume reports one of `building`, `current`, `reconciling`, `capped`, `unsupported` or
