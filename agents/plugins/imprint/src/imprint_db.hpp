@@ -591,6 +591,15 @@ public:
     [[nodiscard]] std::expected<PurgeStep, std::string>
     purge_dir(const WriteFence& fence, int64_t volume_id, int64_t dir_row, bool keep_row,
               int64_t batch_rows);
+    /// Marks each directory row as the top of a removal in progress: one write per row, however large the
+    /// subtree below it. A marked volume is not walked and cannot read `current` until purge_doomed has
+    /// removed every marked subtree.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    doom_dirs(const WriteFence& fence, int64_t volume_id, std::span<const int64_t> dir_rows);
+    /// Removes at most `max_rows` names of the volume's first doomed subtree (purge_dir's batch), and the mark
+    /// with it. `done` once the volume holds no doomed directory; a stale fence removes nothing.
+    [[nodiscard]] std::expected<PurgeStep, std::string>
+    purge_doomed(const WriteFence& fence, int64_t volume_id, int64_t max_rows);
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
@@ -691,6 +700,9 @@ private:
     std::expected<std::string, std::string> dir_scope_locked(int64_t dir_row,
                                                              const std::string& mount_path);
     std::expected<int64_t, std::string> evict_batch_locked(int64_t dir_row, int64_t batch_rows);
+    std::expected<PurgeStep, std::string> purge_dir_locked(int64_t volume_id, int64_t dir_row, bool keep_row,
+                                                           int64_t batch_rows);
+    std::expected<void, std::string> doom_dirs_locked(int64_t volume_id, std::span<const int64_t> dir_rows);
     std::expected<void, std::string> add_evicted_locked(int64_t volume_id, std::string_view scope,
                                                         int64_t entries, int64_t now);
     std::expected<bool, std::string> make_room_locked(const VolumeRecord& volume,

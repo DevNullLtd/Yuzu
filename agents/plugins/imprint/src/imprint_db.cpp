@@ -1807,50 +1807,124 @@ std::expected<PurgeStep, std::string> ImprintDb::purge_dir(const WriteFence& fen
         const auto holds = fence_holds_locked(fence);
         if (!holds)
             return std::unexpected(std::move(holds.error()));
+        if (!*holds) {
+            PurgeStep stale;
+            stale.stale = true;
+            return stale;
+        }
+        return purge_dir_locked(volume_id, dir_row, keep_row, batch_rows);
+    });
+}
+
+std::expected<PurgeStep, std::string> ImprintDb::purge_dir_locked(int64_t volume_id, int64_t dir_row,
+                                                                 bool keep_row, int64_t batch_rows) {
+    PurgeStep step;
+    const auto one_row = [&](const char* sql, auto... args) -> std::expected<std::optional<int64_t>, std::string> {
+        auto rows = select_pairs(db_.get(), sql, args...);
+        if (!rows)
+            return std::unexpected(std::move(rows.error()));
+        return rows->empty() ? std::optional<int64_t>{} : std::optional<int64_t>{rows->front().first};
+    };
+    const auto here = one_row("SELECT dir_row, 0 FROM dirs WHERE dir_row = ?1 AND volume_id = ?2", dir_row, volume_id);
+    if (!here)
+        return std::unexpected(std::move(here.error()));
+    if (!*here) {
+        step.done = true; // already gone
+        return step;
+    }
+    // Down to a directory with no directory below it.
+    int64_t leaf = dir_row;
+    for (std::size_t hops = 0;; ++hops) {
+        const auto child = one_row("SELECT dir_row, 0 FROM dirs WHERE volume_id = ?1 AND "
+                                   "parent_dir_row = ?2 LIMIT 1", volume_id, leaf);
+        if (!child)
+            return std::unexpected(std::move(child.error()));
+        if (!*child)
+            break;
+        if (hops >= kMaxStoredDirDepth)
+            return std::unexpected(std::format("directory {} is nested past {} levels", dir_row, kMaxStoredDirDepth));
+        leaf = **child;
+    }
+    auto removed = evict_batch_locked(leaf, batch_rows);
+    if (!removed)
+        return std::unexpected(std::move(removed.error()));
+    step.removed = *removed;
+    const auto names_left = one_row("SELECT path_row, 0 FROM paths WHERE dir_row = ?1 LIMIT 1", leaf);
+    if (!names_left)
+        return std::unexpected(std::move(names_left.error()));
+    const bool empty = !*names_left;
+    if (empty && (leaf != dir_row || !keep_row)) {
+        if (auto r = run_write(db_.get(), "DELETE FROM dirs WHERE dir_row = ?1", leaf); !r)
+            return std::unexpected(std::move(r.error()));
+    }
+    step.done = leaf == dir_row && empty;
+    return step;
+}
+
+std::expected<void, std::string> ImprintDb::doom_dirs_locked(int64_t volume_id, std::span<const int64_t> dir_rows) {
+    for (const int64_t row : dir_rows) {
+        if (auto r = run_write(db_.get(), "UPDATE dirs SET doomed = 1 WHERE dir_row = ?1 AND volume_id = ?2", row,
+                               volume_id);
+            !r)
+            return std::unexpected(std::move(r.error()));
+    }
+    return {};
+}
+
+std::expected<FencedWrite, std::string> ImprintDb::doom_dirs(const WriteFence& fence, int64_t volume_id,
+                                                             std::span<const int64_t> dir_rows) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        if (auto r = doom_dirs_locked(volume_id, dir_rows); !r)
+            return std::unexpected(std::move(r.error()));
+        return FencedWrite::stored;
+    });
+}
+
+std::expected<PurgeStep, std::string> ImprintDb::purge_doomed(const WriteFence& fence, int64_t volume_id,
+                                                              int64_t max_rows) {
+    return in_write_txn([&]() -> std::expected<PurgeStep, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
         PurgeStep step;
         if (!*holds) {
             step.stale = true;
             return step;
         }
-        const auto one_row = [&](const char* sql, auto... args) -> std::expected<std::optional<int64_t>, std::string> {
-            auto rows = select_pairs(db_.get(), sql, args...);
-            if (!rows)
-                return std::unexpected(std::move(rows.error()));
-            return rows->empty() ? std::optional<int64_t>{} : std::optional<int64_t>{rows->front().first};
-        };
-        const auto here = one_row("SELECT dir_row, 0 FROM dirs WHERE dir_row = ?1 AND volume_id = ?2", dir_row, volume_id);
-        if (!here)
-            return std::unexpected(std::move(here.error()));
-        if (!*here) {
-            step.done = true; // already gone
+        // The top row of one doomed subtree; a volume's root row is emptied and kept.
+        const auto top = select_pairs(db_.get(),
+                                      "SELECT dir_row, parent_dir_row IS NULL FROM dirs WHERE volume_id = ?1 AND "
+                                      "doomed = 1 ORDER BY dir_row LIMIT 1",
+                                      volume_id);
+        if (!top)
+            return std::unexpected(std::move(top.error()));
+        if (top->empty()) {
+            step.done = true;
             return step;
         }
-        // Down to a directory with no directory below it.
-        int64_t leaf = dir_row;
-        for (std::size_t hops = 0;; ++hops) {
-            const auto child = one_row("SELECT dir_row, 0 FROM dirs WHERE volume_id = ?1 AND "
-                                       "parent_dir_row = ?2 LIMIT 1", volume_id, leaf);
-            if (!child)
-                return std::unexpected(std::move(child.error()));
-            if (!*child)
-                break;
-            if (hops >= kMaxStoredDirDepth)
-                return std::unexpected(std::format("directory {} is nested past {} levels", dir_row, kMaxStoredDirDepth));
-            leaf = **child;
-        }
-        auto removed = evict_batch_locked(leaf, batch_rows);
-        if (!removed)
-            return std::unexpected(std::move(removed.error()));
-        step.removed = *removed;
-        const auto names_left = one_row("SELECT path_row, 0 FROM paths WHERE dir_row = ?1 LIMIT 1", leaf);
-        if (!names_left)
-            return std::unexpected(std::move(names_left.error()));
-        const bool empty = !*names_left;
-        if (empty && (leaf != dir_row || !keep_row)) {
-            if (auto r = run_write(db_.get(), "DELETE FROM dirs WHERE dir_row = ?1", leaf); !r)
+        const int64_t row = top->front().first;
+        const bool keep_row = top->front().second != 0;
+        auto purged = purge_dir_locked(volume_id, row, keep_row, max_rows);
+        if (!purged)
+            return std::unexpected(std::move(purged.error()));
+        step = *purged;
+        if (step.done && keep_row) {
+            if (auto r = run_write(db_.get(), "UPDATE dirs SET doomed = 0 WHERE dir_row = ?1", row); !r)
                 return std::unexpected(std::move(r.error()));
         }
-        step.done = leaf == dir_row && empty;
+        // Done means no doomed directory is left on the volume, not that this subtree is.
+        const auto more = select_pairs(db_.get(),
+                                       "SELECT count(*), 0 FROM (SELECT 1 FROM dirs WHERE volume_id = ?1 AND "
+                                       "doomed = 1 LIMIT 1)",
+                                       volume_id);
+        if (!more)
+            return std::unexpected(std::move(more.error()));
+        step.done = more->front().first == 0;
         return step;
     });
 }
