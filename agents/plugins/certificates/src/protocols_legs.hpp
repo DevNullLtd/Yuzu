@@ -996,7 +996,7 @@ inline FileParse eap_xml_parse() {
 
 /// crypto-policies, TLS: one parser per file, chosen by its name. A fragment is not a whole configuration, so no
 /// default rows are added. The openssh and libreswan back-ends are two sources of their own (one family and one
-/// implementation each, so a filter on either is exact).
+/// implementation each, so a filter on either is exact; plan_linux binds their parsers).
 inline FileParse crypto_policies_parse() {
     return [](Src& s, const std::string& path, std::string_view text) {
         const auto name = path.substr(path.find_last_of('/') + 1);
@@ -1013,23 +1013,6 @@ inline FileParse crypto_policies_parse() {
         if (name == "java.config")
             return parse_java_security(text, s.ctx(path), s.out(), JavaSource::fragment);
         return true;
-    };
-}
-
-/// crypto-policies, SSH: the client and server back-ends, the dialect by file name.
-inline FileParse crypto_policies_ssh_parse() {
-    return [](Src& s, const std::string& path, std::string_view text) {
-        const auto name = path.substr(path.find_last_of('/') + 1);
-        SshState st;
-        st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
-        return parse_ssh_config(text, s.ctx(path), st, s.out(), nullptr);
-    };
-}
-
-/// crypto-policies, IPsec: the libreswan back-end.
-inline FileParse crypto_policies_ipsec_parse() {
-    return [](Src& s, const std::string& path, std::string_view text) {
-        return parse_ipsec_conf(text, s.ctx(path), s.out(), nullptr);
     };
 }
 
@@ -1311,13 +1294,23 @@ inline SourceSpec sqlserver() {
                                             "/etc/crypto-policies/back-ends/nss.config",
                                             "/etc/crypto-policies/back-ends/java.config"},
                                            crypto_policies_parse()));
+        // the SSH back-ends: the client and server files, the dialect by file name
         p.push_back(crypto_policies_source("linux.crypto_policies_ssh", Family::ssh, "openssh",
                                            {"/etc/crypto-policies/back-ends/openssh.config",
                                             "/etc/crypto-policies/back-ends/opensshserver.config"},
-                                           crypto_policies_ssh_parse()));
+                                           [](Src& s, const std::string& path, std::string_view text) {
+                                               SshState st;
+                                               st.dialect = path.substr(path.find_last_of('/') + 1) == "openssh.config"
+                                                                ? SshDialect::client
+                                                                : SshDialect::server;
+                                               return parse_ssh_config(text, s.ctx(path), st, s.out(), nullptr);
+                                           }));
+        // the libreswan back-end
         p.push_back(crypto_policies_source("linux.crypto_policies_ipsec", Family::ipsec, "libreswan",
                                            {"/etc/crypto-policies/back-ends/libreswan.config"},
-                                           crypto_policies_ipsec_parse()));
+                                           [](Src& s, const std::string& path, std::string_view text) {
+                                               return parse_ipsec_conf(text, s.ctx(path), s.out(), nullptr);
+                                           }));
         p.push_back(file_source("linux.gnutls", Family::tls, "gnutls", {"/etc/gnutls/config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
                                     return parse_gnutls_config(text, s.ctx(path), "gnutls", s.out());
