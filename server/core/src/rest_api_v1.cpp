@@ -1375,7 +1375,8 @@ const std::string& openapi_spec() {
       "MgmtGroupAgentCountPreviewResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agent_count", "unindexed_filter_keys"], "properties": {"agent_count": {"type": "integer", "description": "Visible agents matching the filters; 0 when no filter is supplied."}, "unindexed_filter_keys": {"type": "array", "items": {"type": "string"}, "description": "Mangled column keys of filters whose value exceeds the ingest bound, so the count can be 0 or an undercount; empty when none."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiCategory": {"type": "object", "required": ["key", "display_name", "allowed_values"], "properties": {"key": {"type": "string"}, "display_name": {"type": "string"}, "allowed_values": {"type": "array", "items": {"type": "string"}, "description": "Empty when the category is free-form."}}},
       "TagApiCategoryListResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/TagApiCategory"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
-      "TagApiComplianceListResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"type": "object", "required": ["agent_id", "missing_tags"], "properties": {"agent_id": {"type": "string"}, "missing_tags": {"type": "array", "items": {"type": "string"}, "description": "Required tag keys the agent lacks."}}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
+      "TagApiComplianceListResponse": {"type": "object", "required": ["data", "meta", "devices_omitted"], "properties": {"data": {"type": "array", "items": {"type": "object", "required": ["agent_id", "missing_tags"], "properties": {"agent_id": {"type": "string"}, "missing_tags": {"type": "array", "items": {"type": "string"}, "description": "Required tag keys the agent lacks."}}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "devices_omitted": {"type": "integer", "minimum": 0, "description": "How many devices the caller's management-group scope withheld from this report. An unrestricted caller always sees 0. A non-zero value means the list is partial for the caller, so an empty list is not proof that every device is compliant. The report lists only devices holding at least one tag row, so an absent device is compliant, untagged or out of scope."}}},
+      "TagApiQueryResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agents", "count"], "properties": {"agents": {"type": "array", "items": {"type": "string"}, "description": "Ids of the visible agents that carry the key (and the value, when one was sent). Never an id outside the caller's scope."}, "count": {"type": "integer", "description": "The number of ids in agents."}, "scope_basis": {"type": "string", "enum": ["authority_scoped"], "description": "Present only when the caller's authority is confined to a management-group scope: the list holds the matching agents inside that scope and says nothing about how many matches lie outside it. Absent for an unconfined caller."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiMapResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Tag key to value for the requested agent; empty object when it has no tags."}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiSetResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["set"], "properties": {"set": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "TagApiDeletedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["deleted"], "properties": {"deleted": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
@@ -2113,8 +2114,8 @@ const std::string& openapi_spec() {
     {"name": "Tags", "description": "Read and set the key and value tags on devices, list the four structured tag categories, and find devices that are missing category tags.", "x-yuzu-guide": {
       "overview": ["A tag is a key and value label on one device. Tags feed scope expressions such as tag:environment, so they decide which devices a command reaches, and the service tag also confines service-scoped API tokens. Four keys are structured categories: role, environment, location and service. Environment accepts only Dev, UAT or Production. The other three, and any other key, take free text.", "Tags come from operators and automation through this API or MCP, and from agents that report tags when they register. Every tag remembers its source. An operator write always wins over an agent report for the same device and key, and an agent can never set the service tag."],
       "tables": [{"title": "Tag sources", "caption": "The source is stored with each tag and decides who can overwrite it.", "columns": ["Source", "Written by", "Overwritten by"], "rows": [["api", "PUT /tags on this API", "Any later operator write"], ["mcp", "The set_tag MCP tool", "Any later operator write"], ["agent", "The agent, from its self-reported tags at registration", "An operator write, or another agent report"]]}, {"title": "Structured categories", "caption": "Keys are matched to these names in lower case when they are set.", "columns": ["Key", "Allowed values"], "rows": [["role", "Free text"], ["environment", "Dev, UAT, Production"], ["location", "Free text"], ["service", "Free text, operator or API assigned only"]]}],
-      "access": {"permissions": ["Tag:Read, gates GET /tag-categories, GET /tag-compliance and GET /tags. This is a global check that does not look at management-group assignments, so an operator who holds the permission only through a group is refused.", "Tag:Write, gates PUT /tags per target device, with management-group scope.", "Tag:Delete, gates DELETE /tags/{agent_id}/{key} per target device, with management-group scope."], "audit": ["tag.set, written with result success, failure or denied. Denied is written when a service-scoped token tries to change the service tag. A failed audit write does not fail the request.", "tag.delete, written with result success, failure, not_found or denied. Denied is written when a service-scoped token tries to delete the service tag. A failed audit write does not fail the request."], "notes": ["A service-scoped token cannot set or delete the service tag on any device, whatever its value. This is checked before the per-device permission.", "Service-scoped tokens are also refused on the three reads, because the service-scope allow-list for plain permission checks is empty.", "The MCP tools set_tag, delete_tag and get_tags cover the same writes and the per-device read."]},
-      "good_to_know": [{"label": "Limits", "text": "A key is 1 to 64 characters from letters, digits and the characters underscore, hyphen, dot and colon. A value is at most 448 bytes. An empty value is accepted."}, {"label": "Compliance scope", "text": "The compliance report checks only devices that have at least one tag. A device with no tags at all is not listed. A category counts as missing when it has no tag or an empty value."}, {"label": "Reads fail closed", "text": "If the tag store cannot be read, the compliance report and the tag read return a retryable 503. They never return an empty result that looks fully compliant."}, {"label": "Agent reports", "text": "An agent report is stored only when no operator, API or MCP tag exists for that key. A report that loses is accepted silently. Agent reports are limited to 256 tags and a larger sync is refused whole."}, {"label": "Category pushes", "text": "After a write to one of the four category keys the server sends the device its updated asset tags."}, {"label": "Delete is exact", "text": "Deleting a tag that does not exist returns 404, and a store failure returns 503, so the two are never confused."}, {"label": "Response shape", "text": "GET /tags returns a plain object of key to value inside data, with agent_id as a required query parameter."}],
+      "access": {"permissions": ["Tag:Read, gates GET /tag-categories and GET /tags. This is a global check that does not look at management-group assignments, so an operator who holds the permission only through a group is refused.", "Tag:Read through the fleet-read check, for GET /tag-compliance and POST /tags/query. A management-group-confined operator sees only the devices in its scope. GET /tag-compliance reports in devices_omitted how many were withheld; POST /tags/query reports scope_basis authority_scoped and no count.", "Tag:Write, gates PUT /tags per target device, with management-group scope.", "Tag:Delete, gates DELETE /tags/{agent_id}/{key} per target device, with management-group scope."], "audit": ["tag.set, written with result success, failure or denied. Denied is written when a service-scoped token tries to change the service tag. A failed audit write does not fail the request.", "tag.delete, written with result success, failure, not_found or denied. Denied is written when a service-scoped token tries to delete the service tag. A failed audit write does not fail the request."], "notes": ["A service-scoped token cannot set or delete the service tag on any device, whatever its value. This is checked before the per-device permission.", "Service-scoped tokens are also refused on the four reads. GET /tag-categories and GET /tags are refused because the service-scope allow-list for plain permission checks is empty, and GET /tag-compliance and POST /tags/query are refused before the fleet-read check.", "The MCP tools set_tag, delete_tag and get_tags cover the same writes and the per-device read."]},
+      "good_to_know": [{"label": "Limits", "text": "A key is 1 to 64 characters from letters, digits and the characters underscore, hyphen, dot and colon. A value is at most 448 bytes. An empty value is accepted."}, {"label": "Compliance scope", "text": "The compliance report checks only devices that have at least one tag. A device with no tags at all is not listed. A category counts as missing when it has no tag or an empty value."}, {"label": "Reads fail closed", "text": "If the tag store cannot be read, the compliance report, the tag query and the tag read return a retryable 503. They never return an empty result that looks fully compliant."}, {"label": "Agent reports", "text": "An agent report is stored only when no operator, API or MCP tag exists for that key. A report that loses is accepted silently. Agent reports are limited to 256 tags and a larger sync is refused whole."}, {"label": "Category pushes", "text": "After a write to one of the four category keys the server sends the device its updated asset tags."}, {"label": "Delete is exact", "text": "Deleting a tag that does not exist returns 404, and a store failure returns 503, so the two are never confused."}, {"label": "Response shape", "text": "GET /tags returns a plain object of key to value inside data, with agent_id as a required query parameter."}],
       "docs": ["docs/asset-tagging-guide.md"]
     }},
     {"name": "Topology", "description": "A legacy placeholder. It returns a fixed message and no topology data.", "x-yuzu-guide": {
@@ -2410,8 +2411,13 @@ const std::string& openapi_spec() {
       "get": {"operationId": "getTagCategories", "summary": "List tag categories and allowed values", "tags": ["Tags"], "responses": {"200": {"description": "List of tag categories", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiCategoryListResponse"}}}}}}
     },
     "/tag-compliance": {
-      "get": {"operationId": "getTagCompliance", "summary": "Get tag compliance gaps", "tags": ["Tags"], "responses": {"200": {"description": "Agents with missing required tags", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiComplianceListResponse"}}}}}}
-    },
+      "get": {"operationId": "getTagCompliance", "summary": "Get tag compliance gaps", "tags": ["Tags"], "description": "Requires Tag:Read through the fleet-read check. A management-group-confined caller sees only the devices in its scope, and devices_omitted reports how many were withheld. The report covers only devices that hold at least one tag row and lack at least one required category, so a device missing from the data array can be compliant, untagged, or out of the caller scope: read devices_omitted for the withheld ones and never treat an absent device as out of scope or as compliant. A service-scoped token is refused with 403.", "responses": {"200": {"description": "Agents with missing required tags", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiComplianceListResponse"}}}}, "403": {"description": "A service-scoped API token, or a caller without Tag:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the tag store is degraded: the error envelope carries retry_after_ms. A fleet-read check that is not wired is a 503 without retry_after_ms. A read failure is never answered as an empty report.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+    },)json"
+        R"json(
+    "/tags/query": {
+      "post": {"operationId": "postTagsQuery", "summary": "List the agents that carry a tag", "tags": ["Tags"], "description": "Requires Tag:Read through the fleet-read check. A management-group-confined caller sees only the agents in its scope and the response carries scope_basis authority_scoped; no count of withheld agents is given. A service-scoped token is refused with 403. A store failure is a retryable 503, never an empty list.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 64, "description": "The tag key to match, exactly as stored. Must not contain a byte below 0x20."}, "value": {"type": "string", "maxLength": 448, "description": "When present and not empty, only agents whose tag has exactly this value match. Omitted or empty matches every agent holding the key. Must not contain a NUL byte."}}}}}}, "responses": {"200": {"description": "The visible agents that match", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiQueryResponse"}}}}, "400": {"description": "The body is not a JSON object, key is missing, empty or not a string, key is over 64 bytes or has a byte below 0x20, or value is not a string, over 448 bytes or holds a NUL byte (standard error envelope)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "403": {"description": "A service-scoped API token, or a caller without Tag:Read", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}, "503": {"description": "The permission lookup could not be read, or the tag store is degraded: the error envelope carries retry_after_ms. A store that is not available, or a fleet-read check that is not wired, is a 503 without retry_after_ms. A read failure is never answered as an empty list.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/A4ErrorEnvelope"}}}}}}
+    },)json"
+        R"json(
     "/tags": {
       "get": {"operationId": "getTags", "summary": "Get tags for an agent", "tags": ["Tags"], "parameters": [{"name": "agent_id", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Tag key-value map", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiMapResponse"}}}}}},
       "put": {"operationId": "putTags", "summary": "Set a tag on an agent", "tags": ["Tags"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Tag"}}}}, "responses": {"200": {"description": "Tag set", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TagApiSetResponse"}}}}, "400": {"description": "Invalid JSON, agent_id or key missing, agent_id over 256 bytes or key over 64 bytes or either carrying a byte below 0x20 (refused before the service-tag guard and the permission check; no audit row), or the tag store refused the key or value"}}}
@@ -11006,10 +11012,33 @@ void RestApiV1::register_routes(
 
     // ── Tag Compliance (/api/v1/tag-compliance) ──────────────────────────
 
+    // Admit-then-filter list read: the fleet-read gate is the SOLE authorization gate (never
+    // stacked with `perm_fn`, whose global-only check would refuse a group-scoped holder the gate
+    // admits). The service-scoped deny runs FIRST because the gate admits a service-scoped token
+    // narrowed to its minter's authority, and a service-scoped token is refused on this read.
+    // Rows are filtered through `authz::in_scope` on agent_id; `devices_omitted` (top level, as
+    // `data` is an array) is how many rows the caller's scope withheld. It does not make an absent
+    // device readable: only devices with at least one tag row are evaluated, so an absent
+    // device is compliant, untagged or out of scope.
     sink.Get("/api/v1/tag-compliance",
-             [perm_fn, tag_store](const httplib::Request& req, httplib::Response& res) {
-                 if (!perm_fn(req, res, "Tag", "Read"))
+             [fleet_read_fn, tag_store, deny_fleet_wide_service_scoped](
+                 const httplib::Request& req, httplib::Response& res) {
+                 if (deny_fleet_wide_service_scoped(
+                         req, res, "tag.compliance.access_denied", "Tag",
+                         "service-scoped token denied on the tag compliance read",
+                         "service-scoped tokens may not read tag compliance", "", ""))
                      return;
+                 if (!fleet_read_fn) {
+                     spdlog::error("tag.compliance: fleet_read_fn unwired - misconfigured call "
+                                   "site; failing closed");
+                     res.status = 503;
+                     res.set_content(detail::a4_error(res, "service unavailable"),
+                                     "application/json");
+                     return;
+                 }
+                 auto gate = fleet_read_fn(req, res, "Tag", "Read");
+                 if (!gate.admitted)
+                     return; // the gate already wrote the A4 error body + status.
                  if (!tag_store) {
                      res.status = 503;
                      res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
@@ -11028,14 +11057,124 @@ void RestApiV1::register_routes(
                      return;
                  }
                  JArr arr;
+                 std::size_t dropped = 0;
                  for (const auto& [agent_id, missing] : *gaps) {
+                     if (!authz::in_scope(gate.scope, agent_id)) {
+                         ++dropped;
+                         continue;
+                     }
                      JArr m;
                      for (const auto& k : missing)
                          m.add(k);
                      arr.add(JObj().add("agent_id", agent_id).raw("missing_tags", m.str()));
                  }
-                 res.set_content(ok_json(arr.str()), "application/json");
+                 res.set_content(JObj()
+                                     .raw("data", arr.str())
+                                     .raw("meta", R"({"api_version":"v1"})")
+                                     .add("devices_omitted", static_cast<int64_t>(dropped))
+                                     .str(),
+                                 "application/json");
              });
+
+    // POST /api/v1/tags/query - which agents carry a tag key (and optionally an exact value).
+    // The REST twin of the legacy POST /api/tags/query and of the MCP search_agents_by_tag tool.
+    // Same gate shape as POST /api/v1/inventory/query: service-scoped deny FIRST, then the
+    // fleet-read gate as the SOLE authorization gate (an unwired closure is a 503, never an
+    // unrestricted read), then the store. The store answers fleet-wide and the ids are filtered
+    // through `authz::in_scope`. No dropped-agent count is reported: the predicate is the caller's
+    // own (key, value), so a count of what the scope withheld would let a confined caller probe
+    // which tags exist on agents outside its scope. A confined caller instead gets
+    // `scope_basis: "authority_scoped"` (as the MCP twin does), which says the list is filtered
+    // without saying by how much. `count` is the visible list's size.
+    // A degraded store is a retryable 503, never an empty list: this result feeds targeting
+    // decisions (#3097). Strict body: an object, `key` a non-empty string, `value` a string when
+    // present (an empty value is the same as omitting it: every agent holding the key).
+    sink.Post("/api/v1/tags/query", [fleet_read_fn, tag_store, deny_fleet_wide_service_scoped](
+                                        const httplib::Request& req, httplib::Response& res) {
+        if (deny_fleet_wide_service_scoped(
+                req, res, "tag.query.access_denied", "Tag",
+                "service-scoped token denied on the tag query",
+                "service-scoped tokens may not query tags fleet-wide", "", ""))
+            return;
+        if (!fleet_read_fn) {
+            spdlog::error("tags.query: fleet_read_fn unwired - misconfigured call site; "
+                          "failing closed");
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+            return;
+        }
+        auto gate = fleet_read_fn(req, res, "Tag", "Read");
+        if (!gate.admitted)
+            return; // the gate already wrote the A4 error body + status.
+        if (!tag_store) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+            return;
+        }
+
+        auto body = nlohmann::json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, "invalid JSON: expected an object"),
+                            "application/json");
+            return;
+        }
+        const auto key_it = body.find("key");
+        if (key_it == body.end() || !key_it->is_string() ||
+            key_it->get_ref<const std::string&>().empty()) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, "key required: a non-empty string"),
+                            "application/json");
+            return;
+        }
+        const std::string key = key_it->get<std::string>();
+        if (detail::refuse_unsafe_tag_key_a4(res, key))
+            return;
+        std::string value;
+        if (const auto value_it = body.find("value"); value_it != body.end()) {
+            constexpr std::size_t kMaxTagValueBytes = 448;
+            if (!value_it->is_string()) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "value must be a string when present"),
+                                "application/json");
+                return;
+            }
+            value = value_it->get<std::string>();
+            // NUL only: `pg::exec_params` cannot bind one and fails the statement, which
+            // would surface as a retryable 503 for a caller-input fault (the writer stores a
+            // NUL as U+FFFD, so no stored value holds one). Every other byte, newline and tab
+            // included, is a value the writer stores, so it must be findable. The value is
+            // never audited.
+            const bool nul_byte = value.find('\0') != std::string::npos;
+            if (value.size() > kMaxTagValueBytes || nul_byte) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "Invalid tag value."), "application/json");
+                return;
+            }
+        }
+
+        auto agents = tag_store->agents_with_tag(key, value);
+        if (!agents) {
+            res.status = 503;
+            res.set_content(
+                detail::a4_error(res, "tag store unavailable",
+                                 detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                "application/json");
+            return;
+        }
+        JArr arr;
+        for (const auto& a : *agents) {
+            if (!authz::in_scope(gate.scope, a))
+                continue;
+            arr.add(a);
+        }
+        JObj data;
+        data.raw("agents", arr.str());
+        data.add("count", arr.size());
+        if (gate.scope.has_value())
+            data.add("scope_basis", "authority_scoped");
+        res.set_content(ok_json(data.str()), "application/json");
+    });
 
     // ── Tags (/api/v1/tags) ──────────────────────────────────────────────
 

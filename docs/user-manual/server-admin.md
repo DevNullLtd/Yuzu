@@ -4757,7 +4757,7 @@ Tag compliance shows how many devices carry each structured tag category. It liv
 Reading it needs the `Tag:Read` permission; without it the panel says so and the rest of the
 page still loads.
 
-Tag compliance data is also available via the REST API (`GET /api/v1/tag-compliance`) for integration with external dashboards and reporting tools.
+Tag compliance data is also available via the REST API (`GET /api/v1/tag-compliance`) for integration with external dashboards and reporting tools. The REST read also admits an operator whose `Tag:Read` is held only through a management group, and lists only the agents inside that group's subtree. The **Compliance by tag** panel keeps the global `Tag:Read` check, so such an operator is refused by the panel (stricter than the REST read, so safe; tracked as a follow-up).
 
 ---
 
@@ -5458,7 +5458,10 @@ advisory lock (`secrets_kek_op`), non-blocking. A second concurrent attempt
 gets `409` on REST ("another KEK operation is in progress") or a retryable
 MCP error with an honest `retry_after_ms` — that is expected behaviour under
 contention, not a fault. Wait for the in-flight operation to finish and
-retry. **`GET /status` deliberately never takes this lock** — a status poll
+retry. The same lock is taken, shared, by a write of an outbound connection credential (create or
+update with a credential): such a write is refused (`store_unavailable`) while a rotation or
+re-wrap runs, and a rotation or re-wrap asked for while one is being written gets the same `409`.
+**`GET /status` deliberately never takes this lock** — a status poll
 during a long-running rotation would otherwise itself be blocked, which is
 the opposite of what a diagnostic endpoint is for; see "Diagnosing a stuck
 KEK op lock" below for how `/status` observes lock state without taking it.
@@ -6322,7 +6325,7 @@ Which refusals leave a denied-access audit row differs by panel, because some pa
 | Method | Route | Description |
 |---|---|---|
 | `GET` | `/fragments/settings/tag-compliance` | Render the tag compliance table fragment (HTMX); loaded by the Compliance page. |
-| `GET` | `/api/v1/tag-compliance` | Tag compliance summary (JSON, via REST API v1). |
+| `GET` | `/api/v1/tag-compliance` | Tag compliance summary (JSON, via REST API v1). Admits a management-group-scoped `Tag:Read` holder, filtered to its subtree; the panel above does not (it keeps the global `Tag:Read` check, tracked as a follow-up). |
 
 ### DEX Alerts
 

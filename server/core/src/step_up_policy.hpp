@@ -406,6 +406,7 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     step_up_detail::exempt("DELETE",R"(/api/v1/result-sets/(rs_[0-9a-f]+))",                                      step_up_detail::kOperationalData),
     step_up_detail::exempt("POST",  R"(/api/v1/scope/validate)",                                                  step_up_detail::kReadShaped),
     step_up_detail::exempt("POST",  R"(/api/v1/scope/preview)",                                                   step_up_detail::kReadShaped),
+    step_up_detail::exempt("POST",  R"(/api/v1/tags/query)",                                                      step_up_detail::kReadShaped),
     step_up_detail::pending("POST",  R"(/api/v1/device-tokens)"),
     step_up_detail::pending("DELETE",R"(/api/v1/device-tokens/([a-f0-9]+))"),
     step_up_detail::pending("POST",  R"(/api/v1/software-deployments)"),

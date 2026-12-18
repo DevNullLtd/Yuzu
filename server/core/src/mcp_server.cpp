@@ -1135,9 +1135,29 @@ static const ToolDef kTools[] = {
      R"({"type":"object","properties":{"agent_id":{"type":"string","description":"Agent ID"}},"required":["agent_id"]})",
      R"j({"type":"object","properties":{"tags":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"source":{"type":"string"},"updated_at":{"type":"integer"}},"required":["key","value","source","updated_at"]}}},"required":["tags"]})j"},
 
-    {"search_agents_by_tag", "Find agents that have a specific tag key (and optionally value).",
-     R"({"type":"object","properties":{"key":{"type":"string","description":"Tag key"},"value":{"type":"string","description":"Optional tag value filter"}},"required":["key"]})",
-     R"j({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}}},"required":["agent_ids"]})j"},
+    {"search_agents_by_tag",
+     "Find the agents that have a stored tag key (and optionally an exact value). Read-only. "
+     "Requires Tag:Read. Use it to resolve a tag to device ids; list_agents lists the agents "
+     "connected right now, query_inventory reads typed inventory, and get_tags reads one "
+     "agent's tags (global grant only, not management-group scoped). It reads STORED tags, "
+     "not live agent state, and returns the complete list with no paging, cap or truncation "
+     "flag; the order is unspecified. The ids feed targeting and dispatch, which filter them "
+     "again to the caller's authority. Confined: when the caller's authority is confined to a "
+     "management-group scope, the result lists only the matching agents inside that scope and "
+     "carries scope_basis authority_scoped, and the text content is the object {agent_ids, "
+     "scope_basis} instead of the bare array of an unscoped read (structuredContent is always "
+     "the object; REST POST /api/v1/tags/query names the field agents). scope_basis is a "
+     "status, set whether or not anything was hidden; the number of hidden agents is never "
+     "reported, so a confined caller's empty list is NOT proof that the tag is absent "
+     "fleet-wide. Errors: a key over 64 bytes or with a byte below 0x20, a value over 448 "
+     "bytes or holding a NUL byte, a missing, empty or non-string key, or a value that is "
+     "present but not a string, is "
+     "refused with kInvalidParams (the maxLength bounds are in BYTES and are enforced; fix "
+     "the argument, do not retry); a service-scoped token, or a tier or grant "
+     "that does not allow Tag:Read, is refused and is terminal; a degraded tag store, RBAC "
+     "lookup or management-group store is a retryable error, never an empty list.",
+     R"j({"type":"object","properties":{"key":{"type":"string","minLength":1,"maxLength":64,"description":"Tag key (non-empty, at most 64 bytes, no byte below 0x20)"},"value":{"type":"string","maxLength":448,"description":"Optional exact tag value filter (at most 448 bytes, no NUL byte); omit or empty matches any value"}},"required":["key"]})j",
+     R"j({"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"scope_basis":{"type":"string","enum":["authority_scoped"],"description":"Present only when the caller is confined to a management-group scope: agent_ids lists only the matching agents inside it, and agents outside it are not counted or named"}},"required":["agent_ids"]})j"},
 
     {"list_policies", "List compliance policies.",
      R"({"type":"object","properties":{"enabled":{"type":"boolean"}}})",
@@ -10747,6 +10767,31 @@ McpServer::HandlerFn McpServer::build_handler(
                 return true;
             };
 
+            // The tag-VALUE twin, for the one tool that takes a value filter
+            // (`search_agents_by_tag`): the 448-byte bound `TagStore::validate_value` enforces
+            // on a write and the schema publishes. A filter is never stored and never audited
+            // (the success and failure rows carry the key alone); it reaches only the store
+            // read, where it is a text bind parameter. `pg::exec_params` cannot bind a NUL and
+            // fails the statement, which would surface as a retryable "Tag store unavailable"
+            // for a caller-input fault, so a NUL is refused here instead. `set_tag` stores a
+            // NUL as U+FFFD, so no stored value holds one. Every other byte, newline and tab
+            // included, is a value `set_tag` stores, so it must be findable.
+            // Same contract as `refuse_unsafe_tag_key`: fixed text, no request data, no audit
+            // row.
+            const auto refuse_unsafe_tag_value = [&](const std::string& value) -> bool {
+                constexpr std::size_t kMaxTagValueBytes = 448;
+                if (value.size() <= kMaxTagValueBytes &&
+                    std::none_of(value.begin(), value.end(),
+                                 [](unsigned char c) { return c == 0; }))
+                    return false;
+                // retry-hint-exempt: caller-input rejection
+                res.set_content(a4_error(kInvalidParams,
+                                         "value must be at most 448 bytes with no NUL byte",
+                                         "fix the argument and re-call"),
+                                "application/json");
+                return true;
+            };
+
             // A4 envelope that also carries the durable execution handle. Used by
             // the two streamed-POST 500s, which are the only refusals raised AFTER
             // dispatch - the work is running, so the client needs the id to find it
@@ -16324,40 +16369,86 @@ McpServer::HandlerFn McpServer::build_handler(
 
             // ── search_agents_by_tag ──────────────────────────────────────
             if (tool_name == "search_agents_by_tag") {
-                if (!tier_allows(tier, "Tag", "Read")) {
-                    res.set_content(
-                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
-                        "application/json");
+                // A fan-out read of per-agent data: the fleet-read chokepoint (admit-then-filter)
+                // is the SOLE gate in this handler, no separate tier_allows/perm_fn (the C8 gate
+                // above has already tier-checked this tool's pair for every principal class, and a
+                // stacked perm_fn would refuse the group-scoped caller this gate admits). A
+                // service-scoped token never reaches this point (the tool class is `denied`).
+                // Unwired fails closed. Same shape as list_agents and query_inventory.
+                if (!fleet_read_fn_) {
+                    spdlog::error("search_agents_by_tag: fleet_read_fn_ unwired - misconfigured "
+                                  "call site; failing closed");
+                    mcp_audit("failure");
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json");
                     return;
                 }
-                if (!perm_fn(req, res, "Tag", "Read"))
-                    return;
+                auto gate = fleet_read_fn_(req, res, "Tag", "Read");
+                if (!gate.admitted)
+                    return; // gate already wrote the A4 error body + status
                 if (!tag_store) {
                     res.set_content(error_response(id, kInternalError, "Tag store unavailable"),
                                     "application/json");
                     return;
                 }
+                // Strict argument types: `param_str` turns a number, null or object into "", and
+                // an empty `value` means "every agent holding the key", so a malformed filter
+                // would answer a wider question than the caller asked. `key` must be present
+                // and a non-empty string (both REST twins answer 400 on an empty key);
+                // `value` may be absent but, when present, must be a string.
+                // After the gate (a denied caller sees the gate's answer first), before any
+                // store read or audit row. Fixed text, no request data.
+                const bool key_ok = args.contains("key") && args["key"].is_string() &&
+                                    !args["key"].get_ref<const std::string&>().empty();
+                const bool value_ok = !args.contains("value") || args["value"].is_string();
+                if (!key_ok || !value_ok) {
+                    // retry-hint-exempt: caller-input rejection
+                    res.set_content(a4_error(kInvalidParams,
+                                             "key is required (a non-empty string) and value, "
+                                             "when given, must be a string",
+                                             "fix the argument and re-call"),
+                                    "application/json");
+                    return;
+                }
                 auto key = param_str(args, "key");
                 auto value = param_str(args, "value");
+                // The bounds the input schema publishes, enforced: BEFORE the store read and
+                // before any audit row, so an oversized or control-byte key never reaches
+                // `mcp_audit` (CWE-117). After the gate, so a denied caller sees the gate's
+                // answer first.
+                if (refuse_unsafe_tag_key(key) || refuse_unsafe_tag_value(value))
+                    return;
                 auto agent_ids = tag_store->agents_with_tag(key, value);
                 if (!agent_ids) {
                     // Degrade → tool error, never an empty agent list — the
                     // result feeds the agentic caller's subsequent targeting
-                    // (ADR-0050 / #3097 classification).
+                    // (ADR-0050 / #3097 classification). Retryable: the hint is
+                    // honest, the store read is a transient fault.
                     mcp_audit("failure", key);
-                    res.set_content(error_response(id, kInternalError, "Tag store unavailable"),
+                    res.set_content(a4_error(kInternalError, "Tag store unavailable",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs),
                                     "application/json");
                     return;
                 }
+                // The store answers fleet-wide; the caller sees only the agents inside its
+                // authority. Confinement is reported as a STATUS, never a count of withheld
+                // agents (the list_agents precedent), in both channels so a client reading only
+                // the text sees it; gate.scope == nullopt keeps the bare array of a global read,
+                // where nothing was dropped.
                 JArr arr;
-                for (const auto& aid : *agent_ids)
-                    arr.add(aid);
+                for (const auto& aid : *agent_ids) {
+                    if (authz::in_scope(gate.scope, aid))
+                        arr.add(aid);
+                }
+                JObj structured;
+                structured.raw("agent_ids", arr.str());
+                if (gate.scope)
+                    structured.add("scope_basis", "authority_scoped");
+                const std::string body = structured.str();
                 mcp_audit("success", key);
                 res.set_content(
-                    success_response(
-                        id, tool_result_split(arr.str(),
-                                              JObj().raw("agent_ids", arr.str()).str(),
-                                              kObjectOutputSchema)),
+                    success_response(id, tool_result_split(gate.scope ? body : arr.str(), body,
+                                                           kObjectOutputSchema)),
                     "application/json");
                 return;
             }
@@ -29204,11 +29295,13 @@ McpServer::HandlerFn McpServer::build_handler(
                                 req_copy->body.shrink_to_fit();
 
                                 auto revalidate = [req_copy, principal = session->username,
+                                                   admitted = *session,
                                                    revalidate_fn]() -> mcp::StreamRevalidate {
                                     if (!revalidate_fn) {
                                         return mcp::StreamRevalidate::kValid; // test seam
                                     }
-                                    return revalidate_fn(*req_copy, principal);
+                                    return mcp::revalidate_attached(revalidate_fn, admitted,
+                                                                    *req_copy, principal);
                                 };
                                 // Also the TTL slide: a live streamed POST keeps its
                                 // session alive exactly as a GET tick does.
@@ -39002,8 +39095,8 @@ McpServer::HandlerFn McpServer::build_get_handler(AuthFn auth_fn, AuditFn audit_
             .id = session->username,
             .role = auth::role_to_string(auth::effective_role(*session)),
             .cls = session->is_engine() ? std::string("engine") : std::string{}};
-        handle_get_tail(req, res, binding_for(*session), *sessions, stream_budget, revalidate_fn,
-                        metrics, audit_fn, per_principal_cap, std::move(actor),
+        handle_get_tail(req, res, binding_for(*session), *session, *sessions, stream_budget,
+                        revalidate_fn, metrics, audit_fn, per_principal_cap, std::move(actor),
                         principal_audit_fn);
     };
 }
