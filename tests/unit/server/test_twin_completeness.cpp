@@ -63,8 +63,8 @@ namespace {
 //    name on 2026-11-27 (Dave); the ruling is to be posted on #6700 at push time (the hardware
 //    entry's approval does not cover it).
 //  - `list_outbound_connections` and `get_outbound_connection` (REST twins
-//    GET /api/v1/outbound/connections[/{id}]): the same reason. NO OWNER APPROVAL IS RECORDED for
-//    these two names yet.
+//    GET /api/v1/outbound/connections[/{id}]): the same reason. The owner of the outbound REST
+//    engine work approved both names on 2026-12-18, recorded on #6700.
 // The change that lands #6700's row shape deletes all seven names and lowers the cap back to 0.
 const std::set<std::string> kLedgerBackfill{"export_crypto_cbom", "list_crypto_widgets",
                                             "set_crypto_dashboard_layout",

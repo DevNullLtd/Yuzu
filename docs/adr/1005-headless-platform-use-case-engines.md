@@ -2988,8 +2988,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      `list_outbound_connections` and `get_outbound_connection`. Ledgered as five v1-keyed
      `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. The same
      connections surface has no definitions catalogue on REST or MCP yet: an operator names
-     definitions by pack and id (tracked in #10490). Recorded by the change author; ADR-owner
-     acceptance pending.
+     definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
+     engine work on 2026-12-18, recorded on #6700.
 
 ## Interim rules (until the named follow-ups ship)
 
