@@ -8,6 +8,7 @@
 
 #include "device_load_read.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <network_fstype.hpp>
 
@@ -68,7 +69,7 @@ struct Fixture {
     explicit Fixture(const char* prefix) {
         namespace fs = std::filesystem;
         fs::path base;
-        if (const char* b = std::getenv("MESON_BUILD_ROOT"); b != nullptr && *b != '\0')
+        if (const char* b = yuzu::test::get_env("MESON_BUILD_ROOT"); b != nullptr && *b != '\0')
             base = fs::canonical(fs::path{b});
         else
             base = fs::canonical(fs::temp_directory_path());

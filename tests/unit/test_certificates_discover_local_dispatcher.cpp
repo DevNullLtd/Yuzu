@@ -30,6 +30,7 @@
 #include "local_dispatcher.hpp"
 
 #include "certificates_discover.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -88,7 +89,7 @@ constexpr const char* kPluginExt = ".so";
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("certificates plugin library not found under meson test -- the plugin did not build, or "
              "link_depends is not forcing it to build before this test runs");
     WARN("certificates plugin library not found -- skipping the LocalDispatcher round-trip");
@@ -97,7 +98,7 @@ void require_plugin_or_skip() {
 fs::path find_plugin() {
     const std::string lib_name = std::string{"certificates"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "certificates" / lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "certificates" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "certificates" / lib_name);

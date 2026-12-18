@@ -13,6 +13,7 @@
 #include "filesystem_stdio_identity.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <sha256.hpp>
 
@@ -1142,8 +1143,8 @@ struct HomeGuard {
     std::string old_home, old_xdg;
     bool had_home = false, had_xdg = false;
     explicit HomeGuard(const fs::path& home) {
-        if (const char* v = std::getenv("HOME")) { had_home = true; old_home = v; }
-        if (const char* v = std::getenv("XDG_DATA_HOME")) { had_xdg = true; old_xdg = v; }
+        if (const char* v = yuzu::test::get_env("HOME")) { had_home = true; old_home = v; }
+        if (const char* v = yuzu::test::get_env("XDG_DATA_HOME")) { had_xdg = true; old_xdg = v; }
         ::setenv("HOME", home.c_str(), 1);
         ::setenv("XDG_DATA_HOME", (home / "xdg").c_str(), 1);
     }

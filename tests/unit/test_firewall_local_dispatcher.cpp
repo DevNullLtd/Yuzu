@@ -47,6 +47,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #if defined(__linux__)
 #include "firewall_snapshot_reader.hpp"
@@ -130,7 +131,7 @@ std::expected<yuzu::agent::PluginHandle, yuzu::agent::LoadError> load_firewall_p
         fs::path{".."} / "agents" / "plugins" / "firewall",
         fs::path{"builddir"} / "agents" / "plugins" / "firewall",
     };
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         search_dirs.push_back(fs::path{build_root} / "agents" / "plugins" / "firewall");
     }
     for (const char* os_dir : {"build-macos", "build-linux", "build-windows"}) {
@@ -158,7 +159,7 @@ std::expected<yuzu::agent::PluginHandle, yuzu::agent::LoadError> load_firewall_p
     const std::expected<yuzu::agent::PluginHandle, yuzu::agent::LoadError>& ph) {
     if (ph)
         return false;
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("firewall plugin missing or unloadable under MESON_BUILD_ROOT: the agent shards "
              "depend on its build, so it must load");
     WARN("firewall plugin not found in build tree -- skipping (build with -Dbuild_agent=true)");

@@ -33,6 +33,7 @@
 #include "app_usage_test_seed.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -93,7 +94,7 @@ std::vector<std::string> split_fields(const std::string& row) {
 }
 
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("app_usage plugin library not found under meson test — the plugin did not build, "
              "or link_depends is not forcing it to build before this test runs");
     }
@@ -116,7 +117,7 @@ fs::path find_app_usage_plugin() {
     const std::string lib_name = std::string{"app_usage"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "app_usage" /
                                 lib_name);
     }

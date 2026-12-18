@@ -34,6 +34,7 @@
 
 #include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <file_search_position.hpp>
 #include <fs_walk.hpp>
@@ -2167,7 +2168,7 @@ namespace {
 /// paged walk is measured against). A value that is not a positive number is the default.
 [[nodiscard]] std::size_t bigdir_entries() {
     constexpr std::size_t kDefault = 50001;
-    const char* raw = std::getenv("YUZU_TEST_BIGDIR_ENTRIES");
+    const char* raw = yuzu::test::get_env("YUZU_TEST_BIGDIR_ENTRIES");
     if (raw == nullptr || *raw == '\0')
         return kDefault;
     char* end = nullptr;
