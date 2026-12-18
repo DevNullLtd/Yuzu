@@ -684,10 +684,12 @@ bool for_each_logical_line(std::string_view text, F&& f, LogicalComments comment
 /// else in a file (secrets above all) is dropped unparsed.
 using AllowList = std::span<const std::string_view>;
 
+/// `s` with the letters A to Z in lower case and every other byte as it is: ASCII only, whatever the C locale.
 [[nodiscard]] inline std::string lower_ascii(std::string_view s) {
     std::string out(s);
     for (auto& c : out)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
     return out;
 }
 

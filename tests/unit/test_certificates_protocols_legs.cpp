@@ -976,6 +976,33 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     CHECK(both.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.SHARED"),
                                                  "reg32 " + netlib("MSSQL12.ONLY32")});
 
+    // a name that begins in lower case, listed by one view and again by the other, is one instance: the prefix test folds
+    // case as the merge does, the key is read at the spelling the first view gave it and the row names it so
+    Fake lower;
+    lower.regs[root] = reg_children({child("mssql16.shared"), child("MsSql15.Mixed")});
+    lower.regs32[root] = reg_children({child("MSSQL16.SHARED"), child("Instance Names"), child("mssql")});
+    lower.regs[netlib("mssql16.shared")] = with_one_value(1);
+    lower.regs[netlib("MsSql15.Mixed")] = with_one_value(0);
+    lower.regs32[netlib("mssql")] = with_one_value(1);
+    const auto lc = collect(find(plan_windows(), "win.sqlserver"), lower);
+    CHECK(lc.end.state() == CoverageState::complete);
+    CHECK(instance_rows(lc, "mssql16.shared") == 1);
+    CHECK(instance_rows(lc, "MSSQL16.SHARED") == 0);
+    CHECK(instance_rows(lc, "MsSql15.Mixed") == 1);
+    CHECK(instance_rows(lc, "mssql") == 1);
+    CHECK(lower.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MsSql15.Mixed"),
+                                                  "reg " + netlib("mssql16.shared"), "reg32 " + netlib("mssql")}); // byte order
+
+    // a name outside the ASCII range beside a valid one is refused and never read, whatever its first letters
+    Fake wide;
+    wide.regs[root] = reg_children({child("MSSQL16.\xc3\xa9"), child("MSSQL16.OK")});
+    wide.regs[netlib("MSSQL16.OK")] = with_one_value(1);
+    const auto wc = collect(find(plan_windows(), "win.sqlserver"), wide);
+    CHECK(wc.end.state() == CoverageState::partial);
+    CHECK(wc.end.reason() == reason::malformed_config);
+    CHECK(instance_rows(wc, "MSSQL16.OK") == 1);
+    CHECK(wide.calls == std::vector<std::string>{"reg " + root, "reg32 " + root, "reg " + netlib("MSSQL16.OK")});
+
     // a 32-bit view the registry refuses ends the source inaccessible, never complete, and the 64-bit rows stay
     Fake denied;
     denied.regs[root] = reg_children({child("MSSQL16.SIXTYFOUR")});

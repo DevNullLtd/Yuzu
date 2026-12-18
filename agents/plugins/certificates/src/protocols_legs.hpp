@@ -1221,7 +1221,7 @@ inline SourceSpec sqlserver() {
                     instances.push_back({child.child, wow64});
         }
         for (const auto& inst : instances) {
-            if (!inst.name.starts_with("MSSQL"))
+            if (!lower_ascii(inst.name).starts_with("mssql")) // the registry folds case: so does the merge above
                 continue;
             if (!valid_sql_instance_key(inst.name)) { // an instance key the report will not put into a path
                 s.end().partial(reason::malformed_config);

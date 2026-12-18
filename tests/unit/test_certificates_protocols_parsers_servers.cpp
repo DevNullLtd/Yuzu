@@ -802,6 +802,23 @@ TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL,
     CHECK_FALSE(valid_sql_instance_key(std::string(65, 'a')));
 }
 
+TEST_CASE("protocols servers: valid_sql_instance_key takes ASCII letters and digits only, in any locale", "[protocols][servers]") {
+    for (const char c : std::string("aZ09_$")) {
+        INFO(c);
+        CHECK(valid_sql_instance_key(std::string("MSSQL16.") + c));
+    }
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16.\xc3\xa9"));  // UTF-8 e-acute
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16.\xe9"));       // the same letter in a single-byte code page
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16.\xaa"));       // a letter of a single-byte code page, an ordinal indicator elsewhere
+    CHECK_FALSE(valid_sql_instance_key("MSSQL16.\xb2"));       // a superscript digit in some code pages
+    CHECK_FALSE(valid_sql_instance_key("\xc3\x9c" "ber"));
+    for (int byte = 0x80; byte <= 0xff; ++byte) {
+        INFO(byte);
+        CHECK_FALSE(valid_sql_instance_key(std::string("MSSQL16.") + static_cast<char>(byte)));
+    }
+    CHECK(lower_ascii("MSSQL16.\xc3\x9c") == "mssql16.\xc3\x9c"); // the fold touches A to Z alone
+}
+
 TEST_CASE("protocols servers: an ssl_conf_command or SSLOpenSSLConfCmd value that names a PIN is withheld",
           "[protocols][servers]") {
     // One setting row, its value `-`, origin explicit, the source complete; nothing of the PIN, its source, the

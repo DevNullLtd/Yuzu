@@ -700,9 +700,11 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
 [[nodiscard]] inline bool valid_sql_instance_key(std::string_view k) {
     if (k.empty() || k.size() > 64 || k.front() == '.' || k.back() == '.' || k.find("..") != std::string_view::npos)
         return false;
-    for (const char c : k)
-        if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_' && c != '.' && c != '$')
+    for (const char c : k) { // ASCII letters and digits only, whatever the C locale
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '_' && c != '.' && c != '$')
             return false;
+    }
     return true;
 }
 
