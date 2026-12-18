@@ -15,8 +15,8 @@
  *
  * COMPLETENESS RULE. Nothing that hides rows may read as complete. Every directory the ordered walk
  * could not search (a bound, a read failure, a mount, a device change) is an OrderedGap, never a silent
- * cut; links are skipped and counted, not followed, and what a resume cannot see is listed under NOT
- * DETECTED on walk_ordered().
+ * cut; links are skipped and counted, not followed (a consumer that asks, WalkLimits::report_links, also gets each
+ * skipped link with its text), and what a resume cannot see is listed under NOT DETECTED on walk_ordered().
  *
  * Paths are joined with '/' on every leg; the Windows leg converts at its own seam (fs_walk_win.hpp).
  * Links and network mounts are never listed; each is counted in its own stat. Any other entry type is
@@ -165,7 +165,15 @@ struct FsOps {
     // nullopt = not opened: a link, not a regular file, refused or gone.
     std::function<std::optional<FileView>(const std::string& path)> open_file;
     std::function<std::chrono::steady_clock::time_point()> now;
+    /// OPTIONAL: the text of the link `name` of directory `dir`, read from the held directory with no link followed
+    /// (readlinkat on the POSIX leg). nullopt: the text could not be read, or is longer than kMaxLinkTextBytes. The
+    /// walker asks only when WalkLimits::report_links is set and only for a link it skips; a leg with no link text
+    /// (the Windows leg) leaves it empty.
+    std::function<std::optional<std::string>(const std::string& dir, const std::string& name)> read_link;
 };
+
+/// The longest link text a leg returns: a longer one is not read.
+inline constexpr std::size_t kMaxLinkTextBytes = 4096;
 
 /// `fs` with every file read refused once `deadline` has passed: a read_at after it answers nullopt, as
 /// an I/O error does. scan_native and sweep() hand their readers this copy, because a reader issues
@@ -200,6 +208,10 @@ struct WalkLimits {
     // FsOps::list_page instead of being one dir_truncated gap. Off for every consumer that does not ask; with it
     // off, or with no list_page, the walk is exactly what it was.
     bool paged_dirs{false};
+    // Opt-in: every link the walk skips is also returned in OrderedResult::links, with its text from FsOps::read_link
+    // (at most kMaxOrderedLinks of them; the rest are counted in links_dropped). Off for every consumer that does not
+    // ask, and then the walk reads no link text.
+    bool report_links{false};
 };
 
 struct WalkStats {
@@ -525,6 +537,14 @@ struct OrderedGap {
     Cause cause;
 };
 
+/// A link the ordered walk skipped, for a consumer that asked (WalkLimits::report_links). `text` is nullopt when the
+/// leg could not read it or it is over kMaxLinkTextBytes.
+struct SkippedLink {
+    std::string path;
+    std::optional<std::string> text;
+};
+
+inline constexpr std::size_t kMaxOrderedLinks = 256;
 inline constexpr std::size_t kMaxOrderedGaps = 1000;
 inline constexpr std::size_t kMaxOrderedRetainedBytes = 48 * 1024 * 1024;
 static_assert(WalkLimits{}.max_dir_entries * (yuzu::shared::file_search::kMaxNameBytes + sizeof(DirEntry)) <=
@@ -536,6 +556,8 @@ struct OrderedResult {
     yuzu::shared::file_search::Position position; // the last completed point
     std::vector<OrderedGap> gaps;
     std::size_t gaps_dropped{0}; // gaps past kMaxOrderedGaps, counted not kept
+    std::vector<SkippedLink> links;  // skipped links, only when WalkLimits::report_links (at most kMaxOrderedLinks)
+    std::size_t links_dropped{0};    // skipped links past kMaxOrderedLinks, counted not kept
     WalkStats stats;
     std::size_t rows{0};
     std::size_t retained_bytes_peak{0};
@@ -932,7 +954,11 @@ private:
             ++out_.stats.entries;
 
             switch (e.type) {
-            case Type::link: ++out_.stats.links_skipped; complete(e.name); continue;
+            case Type::link:
+                ++out_.stats.links_skipped;
+                note_link(path, e.name);
+                complete(e.name);
+                continue;
             case Type::network_mount:
                 ++out_.stats.mounts_skipped;
                 add_gap(walk_detail::join(path, e.name), Cause::network_mount);
@@ -968,6 +994,17 @@ private:
                 return stop(Stop::section_rows);
         }
         return true;
+    }
+
+    // A skipped link is returned with its text when the consumer asked: one read of the link on the held directory.
+    void note_link(const std::string& dir, const std::string& name) {
+        if (!limits_.report_links)
+            return;
+        if (out_.links.size() >= kMaxOrderedLinks) {
+            ++out_.links_dropped;
+            return;
+        }
+        out_.links.push_back({walk_detail::join(dir, name), fs_.read_link ? fs_.read_link(dir, name) : std::nullopt});
     }
 
     // Enters a directory named by the resume position without visiting its entry a second time.

@@ -771,6 +771,21 @@ public:
         return a.opened() && ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
     }
 
+    /// The text of the link `name` of directory `dir`, read with readlinkat on the directory the hop-by-hop open holds:
+    /// nothing is followed. nullopt for a directory that does not open, a name that is not a link or cannot be read,
+    /// and a text over kMaxLinkTextBytes.
+    [[nodiscard]] std::optional<std::string> read_link(const std::string& dir, const std::string& name) const {
+        const Acquired a = acquire(dir);
+        if (!a.opened())
+            return std::nullopt;
+        std::string text(kMaxLinkTextBytes + 1, '\0'); // one byte past the bound: its arrival proves the text is over it
+        const ssize_t n = ::readlinkat(a.fd(), name.c_str(), text.data(), text.size());
+        if (n < 0 || static_cast<std::size_t>(n) > kMaxLinkTextBytes)
+            return std::nullopt;
+        text.resize(static_cast<std::size_t>(n));
+        return text;
+    }
+
     [[nodiscard]] RootState root_state(const std::string& path) const {
         const Acquired a = acquire(path);
         if (a.opened())

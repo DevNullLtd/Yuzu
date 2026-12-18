@@ -959,6 +959,27 @@ TEST_CASE("fs_walk_posix leg: root_state tells a link at any component, a missin
     CHECK(st("relative") == RootState::other);
 }
 
+TEST_CASE("fs_walk_posix leg: read_link returns the text of a link on the held directory and follows nothing",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d" / "sub"));
+    write_file(t.root / "d" / "f.txt", "f");
+    fs::create_symlink("../elsewhere/file", t.root / "d" / "rel");
+    fs::create_symlink("/abs/target", t.root / "d" / "abs");
+    fs::create_directory_symlink(t.root / "d", t.root / "lnk");
+    const std::string d = (t.root / "d").string();
+    const PosixFs fs_{{}};
+
+    CHECK(fs_.read_link(d, "rel") == std::optional<std::string>{"../elsewhere/file"});
+    CHECK(fs_.read_link(d, "abs") == std::optional<std::string>{"/abs/target"});
+    CHECK_FALSE(fs_.read_link(d, "f.txt").has_value());   // a regular file has no link text
+    CHECK_FALSE(fs_.read_link(d, "sub").has_value());     // nor a directory
+    CHECK_FALSE(fs_.read_link(d, "missing").has_value()); // nor a name that is not there
+    CHECK_FALSE(fs_.read_link((t.root / "nope").string(), "rel").has_value());
+    // the directory is reached with no link followed: a directory named through a link is not opened
+    CHECK_FALSE(fs_.read_link((t.root / "lnk").string(), "rel").has_value());
+}
+
 TEST_CASE("fs_walk_posix leg: a root the account may not open is permission_denied, not other",
           "[runtime][fs_walk][fs_posix]") {
     Tree t;

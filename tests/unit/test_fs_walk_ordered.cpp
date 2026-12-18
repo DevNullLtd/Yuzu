@@ -571,6 +571,61 @@ TEST_CASE("walk_ordered: a network mount is one gap, counted, never visited or l
     CHECK(r.fs.listed == Strs{"/r"});
 }
 
+TEST_CASE("walk_ordered: a skipped link is returned with its text only when the consumer asks, bounded in count",
+          "[fs_walk][walk_ordered]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), L("l1"), L("l2")});
+    r.dir("/r/d", {L("l3")});
+    auto ops = r.ops();
+    Strs asked;
+    ops.read_link = [&asked](const std::string& dir, const std::string& name) -> std::optional<std::string> {
+        asked.push_back(walk_detail::join(dir, name));
+        return name == "l2" ? std::nullopt : std::optional<std::string>("to-" + name); // l2's text cannot be read
+    };
+
+    // off by default: the links are counted and no text is read
+    const auto off = walk_ordered("/r", {}, {}, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(off.stats.links_skipped == 3);
+    CHECK(off.links.empty());
+    CHECK(asked.empty());
+
+    WalkLimits ask;
+    ask.report_links = true;
+    const auto on = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(on.stats.links_skipped == 3);
+    REQUIRE(on.links.size() == 3);
+    CHECK(asked == Strs{"/r/d/l3", "/r/l1", "/r/l2"}); // in walk order, one read each
+    CHECK(on.links[0].path == "/r/d/l3");
+    CHECK(on.links[0].text == std::optional<std::string>{"to-l3"});
+    CHECK(on.links[1].text == std::optional<std::string>{"to-l1"});
+    CHECK(on.links[2].path == "/r/l2");
+    CHECK_FALSE(on.links[2].text.has_value()); // unread text is nullopt, the link is still returned
+    CHECK(on.links_dropped == 0);
+
+    // a leg with no link text still returns the link, with no text
+    ops.read_link = {};
+    const auto bare = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    REQUIRE(bare.links.size() == 3);
+    CHECK_FALSE(bare.links[0].text.has_value());
+}
+
+TEST_CASE("walk_ordered: skipped links past the bound are counted, not kept", "[fs_walk][walk_ordered]") {
+    Rig r;
+    std::vector<DirEntry> many;
+    for (std::size_t i = 0; i < kMaxOrderedLinks + 44; ++i)
+        many.push_back(L("l" + std::to_string(1000 + i)));
+    r.dir("/r", many);
+    auto ops = r.ops();
+    ops.read_link = [](const std::string&, const std::string&) { return std::optional<std::string>{"t"}; };
+    WalkLimits ask;
+    ask.report_links = true;
+    ask.max_entries = 1000;
+    const auto res = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(res.stats.links_skipped == kMaxOrderedLinks + 44);
+    CHECK(res.links.size() == kMaxOrderedLinks);
+    CHECK(res.links_dropped == 44);
+}
+
 TEST_CASE("walk_ordered: a directory on another device is one gap and none of its entries is visited",
           "[fs_walk][walk_ordered][file_search]") {
     Rig r;
