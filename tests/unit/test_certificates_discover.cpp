@@ -37,6 +37,7 @@
 #include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
 #include <certificates_governor.hpp>
+#include <protocols_action.hpp>
 
 #include "secret_wipe_probe.hpp"
 
@@ -45,6 +46,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <new>
 #include <optional>
@@ -61,6 +63,7 @@ namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace st = yuzu::shared::sealed_token;
 namespace fw = yuzu::certificates_firmware;
+namespace cp = yuzu::certificates_protocols;
 namespace ya = yuzu::agent;
 
 namespace {
@@ -2442,6 +2445,151 @@ TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and
     CHECK(yuzu::certificates::run_contained([] { return 7; }, count_trailer, count_status, "test") == 7);
     CHECK(trailers == 0);
     CHECK(statuses == 0);
+}
+
+namespace {
+
+/// What the one containment route of a paged action left behind: the rows it wrote, how often the plugin's failure
+/// counter ran, every status the setter was given and the exit code.
+struct Contained {
+    std::vector<std::string> rows;
+    int failures = 0;
+    std::vector<std::string> statuses;
+    int exit_code = -1;
+    [[nodiscard]] std::size_t count(std::string_view prefix) const {
+        return static_cast<std::size_t>(std::ranges::count_if(rows, [&](const auto& r) { return r.starts_with(prefix); }));
+    }
+};
+
+/// `body(write)` under `run_action_contained`, the template the plugin's `run_action` calls for all four actions. The
+/// writer throws once, on the first row that starts with `throw_on` (never, when it is empty); the recovery writes its
+/// trailer through the same writer.
+template <class Body>
+Contained contained_run(std::string_view action, std::string_view trailer_kind, std::string_view throw_on, Body body) {
+    Contained c;
+    bool thrown = false;
+    const cd::RowWriter write = [&](std::string_view row) {
+        if (!thrown && !throw_on.empty() && row.starts_with(throw_on)) {
+            thrown = true;
+            throw std::runtime_error("the output callback threw");
+        }
+        c.rows.emplace_back(row);
+    };
+    c.exit_code = yuzu::certificates::run_action_contained(
+        action, trailer_kind, write, [&] { ++c.failures; }, [&](const std::string& text) { c.statuses.push_back(text); },
+        [&] { return body(write); });
+    return c;
+}
+
+/// One text row of protocols (a setting), the smallest row a source of that action delivers.
+cp::Row one_setting_row() {
+    cp::Setting x;
+    x.family = cp::Family::tls;
+    x.implementation = "x";
+    x.role = cp::Role::both;
+    x.origin = cp::Origin::explicit_;
+    x.source_id = "s";
+    x.locator = "/p";
+    x.scope = "g";
+    x.key = "k";
+    x.value = "v";
+    return x;
+}
+
+/// The four paged actions, each as the body its plugin function builds: the driver over a fake plan (discover, scan and
+/// walk differ from one another only by the plan and the request kinds, none of which the route reads), and protocols
+/// over its adapter with a scripted source and fake boundaries.
+struct PagedActionBody {
+    std::string action, trailer_kind;
+    std::function<Contained(std::string_view throw_on)> run;
+};
+
+std::vector<PagedActionBody> paged_action_bodies() {
+    std::vector<PagedActionBody> out;
+    for (const char* action : {"discover", "scan", "walk"})
+        out.push_back({action, "discover", [action](std::string_view throw_on) {
+                           FakeStore store;
+                           store.certs = {"alpha", "beta"};
+                           std::vector<cd::Source> plan = {keyed("store", "machine", store)};
+                           const cd::Request req = request_of({});
+                           const cd::SliceEnv env = env_for(req, &plan);
+                           return contained_run(action, "discover", throw_on,
+                                                [&](const cd::RowWriter& w) { return cd::run_slice(env, w).exit_code; });
+                       }});
+    out.push_back({"protocols", "protocols", [](std::string_view throw_on) {
+                       static const std::array<cp::SourceSpec, 1> plan = {[] {
+                           cp::SourceSpec spec;
+                           spec.id = "t.one";
+                           spec.family = cp::Family::tls;
+                           spec.implementation = "alpha";
+                           spec.source_kind = "file";
+                           spec.collect = [](const cp::Boundaries&, const cp::RowSink& sink) {
+                               cp::SourceEnd e;
+                               e.interrupted = !sink(one_setting_row());
+                               return e;
+                           };
+                           return spec;
+                       }()};
+                       const cp::ProtoRequest req = cp::parse_protocols_request([](std::string_view) { return std::string{}; });
+                       cp::ProtoEnv env;
+                       env.request = &req;
+                       env.plan = plan;
+                       env.key.value = test_key();
+                       env.make_boundaries = [](std::chrono::steady_clock::time_point) {
+                           cp::Boundaries b;
+                           b.out_of_time = [] { return false; };
+                           return b;
+                       };
+                       env.clock = [] { return std::chrono::steady_clock::time_point{}; };
+                       return contained_run("protocols", "protocols", throw_on, [&](const cd::RowWriter& w) {
+                           return cd::run_slice(cp::protocols_slice_env(env), w).exit_code;
+                       });
+                   }});
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("run_action_contained: a writer that throws on the coverage row ends each paged action with one internal_error trailer",
+          "[certificates_discover][contained]") {
+    for (const auto& action : paged_action_bodies()) {
+        INFO(action.action);
+        const Contained clean = action.run({}); // the rows the same body writes with no throw, for the comparison
+        REQUIRE(clean.exit_code == 0);
+        const std::size_t first_coverage = static_cast<std::size_t>(
+            std::ranges::find_if(clean.rows, [](const auto& r) { return r.starts_with("coverage|"); }) - clean.rows.begin());
+        REQUIRE(first_coverage > 0); // there is a row before the coverage row, so a row is there to be kept
+        REQUIRE(first_coverage < clean.rows.size());
+
+        const Contained c = action.run("coverage|");
+        CHECK(c.exit_code == 1);
+        CHECK(c.failures == 1);
+        // the rows written before the throw stay, in order, and the trailer follows them
+        REQUIRE(c.rows.size() == first_coverage + 1);
+        CHECK(std::equal(clean.rows.begin(), clean.rows.begin() + static_cast<std::ptrdiff_t>(first_coverage), c.rows.begin()));
+        CHECK(c.count(action.trailer_kind + "|") == 1);
+        CHECK(c.rows.back().starts_with(action.trailer_kind + "|internal_error|action_failed|seq=0|q=00000000|"));
+        CHECK(c.count("coverage|") == 0); // the row the writer refused is not written
+        CHECK(c.count("cursor|") == 0);
+        CHECK(c.statuses == std::vector<std::string>{"certificates:" + action.action + ":internal_error"});
+    }
+}
+
+TEST_CASE("run_action_contained: a writer that throws on an object row is that object's read_failed gap and the slice answers",
+          "[certificates_discover][contained]") {
+    const auto bodies = paged_action_bodies();
+    const Contained c = bodies.front().run("cert|"); // the driver actions share one per-object catch
+    CHECK(c.exit_code == 0);
+    CHECK(c.failures == 0);
+    CHECK(c.statuses.empty());
+    CHECK(c.count("discover|ok|") == 1);
+    CHECK(c.count("discover|internal_error|") == 0);
+    bool read_failed = false;
+    for (const auto& r : c.rows)
+        if (r.starts_with("coverage|"))
+            read_failed = read_failed || col(r)[3] == "partial";
+    CHECK(read_failed);
+    CHECK(c.rows.back().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
 }
 
 namespace {
