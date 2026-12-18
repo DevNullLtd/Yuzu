@@ -2277,6 +2277,21 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
         s.next.source_counted = run.counted_before || gap;
 }
 
+/// A source id the slice meets twice is one coverage row: the second run folds into the first, and the trailer's counts
+/// follow the merged row, so the counts and the rows name the same sources.
+inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t si) {
+    const CoverageState before = into.tally.state();
+    if ((before == CoverageState::partial || before == CoverageState::inaccessible) && !into.counted_before)
+        --s.gaps;
+    if (before == CoverageState::not_attempted)
+        --s.not_attempted;
+    into.tally.merge(from.tally);
+    into.objects += from.objects;
+    into.continues = from.continues;
+    into.gap_rows += from.gap_rows;
+    count_source(s, into, si);
+}
+
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
     ans.result.slice_gap = s.slice_gap;
@@ -2402,6 +2417,10 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
                 run.unit = src.unit;
                 run.counted_before = resumed && cur.source_counted;
                 detail::read_source(s, src, si, resumed ? &cur : nullptr, run);
+                if (const auto same = std::ranges::find(s.runs, run.id, &detail::SourceRun::id); same != s.runs.end()) {
+                    detail::fold_run(s, *same, std::move(run), si);
+                    continue;
+                }
                 detail::count_source(s, run, si);
                 s.runs.push_back(std::move(run));
             }

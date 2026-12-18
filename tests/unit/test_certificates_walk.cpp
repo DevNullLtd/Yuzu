@@ -1083,6 +1083,22 @@ TEST_CASE("walk windows: a drive list with no drive is one failed read and no un
     CHECK(note_named(cw::windows_volumes(drives(), good_list()), "walk:disks") == nullptr); // the control
 }
 
+TEST_CASE("walk windows: a drive list that did not answer is one walk:disks row, written by the disk stage with the cause (G8-10)",
+          "[certificates_walk][plan]") {
+    const auto v = cw::windows_volumes(std::span<const cw::WinDrive>{}, good_list(), "deadline_exceeded");
+    CHECK(note_named(v, "walk:disks") == nullptr); // the note stage leaves it to the disk stage
+    cw::WalkCtx ctx;
+    ctx.view_ok = true;
+    auto stages = cw::walk_stages(ctx, no_sources(), no_sources(), [v] { return v; },
+                                  [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
+    std::size_t disks_rows = 0;
+    for (std::size_t sg : {2u, 3u})
+        for (const cd::Source& src : stages[sg].make_plan())
+            disks_rows += src.id == "walk:disks";
+    CHECK(disks_rows == 1);
+    CHECK(stages[3].make_plan()[0].unanswered == "deadline_exceeded");
+}
+
 TEST_CASE("walk windows: profile directories are pruned in either letter case, a sibling that only starts with one is not",
           "[certificates_walk][plan]") {
     const auto v = cw::windows_volumes(drives(), good_list());

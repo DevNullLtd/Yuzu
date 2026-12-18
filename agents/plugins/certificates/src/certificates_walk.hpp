@@ -275,7 +275,9 @@ using scan::WinDrive;
     v.os = fsr::Os::windows;
     scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts, volumes_cause);
     v.unanswered = facts.cause.empty() ? std::string(volumes_cause) : facts.cause;
-    if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
+    // a running Windows device has a system drive: no letter is a drive list that could not be read (when the list's
+    // own read did not answer, the disk stage's `walk:disks` row carries that cause instead)
+    if (drives.empty() && v.unanswered.empty())
         v.notes.push_back({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}});
     if (const auto status = judged.status()) {
         v.notes.push_back({"walk:profiles", *status});

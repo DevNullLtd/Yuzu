@@ -358,6 +358,41 @@ TEST_CASE("discover trailer: the gap and not-attempted counts are sources, and c
     CHECK(trailer_of({answering("a", cd::SourceStatus{cd::CoverageState::unsupported, "not_supported_here"})}).ends_with(tail_clean));
 }
 
+TEST_CASE("discover trailer: a source id met twice in a slice is one coverage row, and the counts name that row (G8-10)",
+          "[certificates_discover][trailer]") {
+    const auto coverage_rows = [](const Answer& a) {
+        std::vector<std::vector<std::string>> rows;
+        for (const auto& r : a.rows)
+            if (r.starts_with("coverage|"))
+                rows.push_back(col(r));
+        return rows;
+    };
+    const auto req = request_of({});
+    // two gaps on one id: one row with both reasons, and the trailer counts one source, not two
+    std::vector<cd::Source> gaps = {answering("walk:disks", cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
+                                    answering("walk:disks", cd::SourceStatus{cd::CoverageState::inaccessible, "deadline_exceeded"})};
+    const Answer a = run(env_for(req, &gaps), req);
+    const auto rows = coverage_rows(a);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0][1] == "walk:disks");
+    CHECK(rows[0][3] == "inaccessible");
+    CHECK(rows[0][4] == "read_failed,deadline_exceeded");
+    CHECK(a.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    // a clean run and a not-attempted one: the row reads not_attempted and is counted once
+    std::vector<cd::Source> mixed = {answering("walk:disks", std::nullopt),
+                                     answering("walk:disks", cd::SourceStatus{cd::CoverageState::not_attempted, "volume_unidentified"})};
+    const Answer b = run(env_for(req, &mixed), req);
+    REQUIRE(coverage_rows(b).size() == 1);
+    CHECK(coverage_rows(b)[0][3] == "not_attempted");
+    CHECK(b.trailer().ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+    // the control: two ids stay two rows
+    std::vector<cd::Source> two = {answering("a", cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
+                                   answering("b", cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"})};
+    const Answer c = run(env_for(req, &two), req);
+    CHECK(coverage_rows(c).size() == 2);
+    CHECK(c.trailer().ends_with("|coverage=partial|gaps=2|not_attempted=0"));
+}
+
 namespace {
 
 /// A source read in two chunks: the first chunk has no objects and carries `first`, the second carries `second`; the read
