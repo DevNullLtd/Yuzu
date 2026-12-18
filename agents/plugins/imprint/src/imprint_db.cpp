@@ -1893,6 +1893,70 @@ ImprintDb::child_dirs_page(int64_t volume_id, int64_t parent_dir_row, std::strin
     return out;
 }
 
+std::expected<std::vector<AbsentName>, std::string>
+ImprintDb::absent_in_range(int64_t volume_id, std::string_view rel_dir, const NameRange& range,
+                           std::span<const ListedName> listed, std::size_t limit) {
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    // The stored directory the listing is of: the root, then one child per component.
+    auto at = select_pairs(db_.get(), "SELECT dir_row, 0 FROM dirs WHERE volume_id = ?1 AND parent_dir_row IS NULL",
+                           volume_id);
+    if (!at)
+        return std::unexpected(std::move(at.error()));
+    for (std::size_t from = 0; !at->empty() && from < rel_dir.size();) {
+        const auto cut = std::min(rel_dir.find('/', from), rel_dir.size());
+        at = select_pairs(db_.get(),
+                          "SELECT dir_row, 0 FROM dirs WHERE volume_id = ?1 AND parent_dir_row = ?2 AND name = ?3",
+                          volume_id, at->front().first, rel_dir.substr(from, cut - from));
+        if (!at)
+            return std::unexpected(std::move(at.error()));
+        from = cut + 1;
+    }
+    std::vector<AbsentName> out;
+    if (at->empty())
+        return out; // the store holds no such directory, so it holds no name in it
+    const int64_t dir_row = at->front().first;
+    const auto holds = [&listed](std::string_view name, bool dir) {
+        auto it = std::lower_bound(listed.begin(), listed.end(), name,
+                                   [](const ListedName& l, std::string_view n) { return l.name < n; });
+        for (; it != listed.end() && it->name == name; ++it)
+            if (dir ? it->dir : it->file)
+                return true;
+        return false;
+    };
+    const char* above = range.floor_inclusive ? ">=" : ">";
+    for (const bool dirs : {false, true}) {
+        const std::string sql = std::format(
+            "SELECT {} FROM {} WHERE {} AND name {} ?2{} ORDER BY name",
+            dirs ? "dir_row, name" : "path_row, name", dirs ? "dirs" : "paths",
+            dirs ? "volume_id = ?3 AND parent_dir_row = ?1 AND doomed = 0" : "dir_row = ?1", above,
+            range.through ? " AND name <= ?4" : "");
+        auto stmt = prepare(db_.get(), sql.c_str());
+        if (!stmt)
+            return std::unexpected(std::move(stmt.error()));
+        const bool bound = dirs ? (range.through ? bind_all(stmt->get(), dir_row, std::string_view{range.floor},
+                                                            volume_id, std::string_view{*range.through})
+                                                 : bind_all(stmt->get(), dir_row, std::string_view{range.floor}, volume_id))
+                                : (range.through ? bind_all(stmt->get(), dir_row, std::string_view{range.floor},
+                                                            int64_t{0}, std::string_view{*range.through})
+                                                 : bind_all(stmt->get(), dir_row, std::string_view{range.floor}));
+        if (!bound)
+            return std::unexpected(std::format("absent in range: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = SQLITE_OK;
+        while (out.size() <= limit && (rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
+            const std::string name = column_text(stmt->get(), 1).value_or("");
+            if (!holds(name, dirs))
+                out.push_back({dirs, sqlite3_column_int64(stmt->get(), 0), name});
+        }
+        if (out.size() > limit)
+            break;
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("absent in range: {}", sqlite3_errmsg(db_.get())));
+    }
+    return out;
+}
+
 std::expected<PurgeStep, std::string> ImprintDb::purge_dir(const WriteFence& fence, int64_t volume_id,
                                                           int64_t dir_row, bool keep_row,
                                                           int64_t batch_rows) {

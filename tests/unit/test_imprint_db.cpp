@@ -1351,6 +1351,59 @@ TEST_CASE("imprint db: a slice planned under settings that are gone stores nothi
                     .has_value());
 }
 
+TEST_CASE("imprint db: absent_in_range answers the stored names and directories a listing lacks",
+          "[imprint][db][enumeration]") {
+    Store s{"yuzu_test_imprint_absent_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 1), enumerated("d", "b", 2, 2),
+                                                 enumerated("d", "c", 3, 3), enumerated("d/sub", "x", 4, 4),
+                                                 enumerated("d/gone", "y", 5, 5), enumerated("d/linked", "z", 6, 6)},
+                                     {}, position(fence, "c"), 100) == EnumerationStore::stored);
+    const auto absent = [&](const NameRange& range, std::vector<ListedName> listed, std::size_t limit = 100,
+                            std::string_view dir = "d") {
+        const auto rows = s.db->absent_in_range(s.volume, dir, range, listed, limit);
+        REQUIRE(rows.has_value());
+        std::string out;
+        for (const auto& r : *rows)
+            out += (out.empty() ? "" : ",") + std::string{r.is_dir ? "dir:" : ""} + r.name;
+        return out;
+    };
+    const ListedName a{"a", true, false}, c{"c", true, false}, sub{"sub", false, true};
+    // A deleted file and two deleted subdirectories.
+    CHECK(absent({}, {a, c, sub}) == "b,dir:gone,dir:linked");
+    // A file replaced by a link (listed, but not a file) and a directory replaced by a file are absent too.
+    CHECK(absent({}, {a, {"b", false, false}, c, {"gone", true, false}, {"linked", false, true}, sub}) ==
+          "b,dir:gone");
+    // A name the walk could not stamp is still a file of the listing, and an entry it could not search keeps both.
+    CHECK(absent({}, {a, {"b", true, false}, c, {"gone", true, true}, {"linked", true, true}, sub}) == "");
+    // At most limit + 1 rows.
+    CHECK(absent({}, {a, c, sub}, 1) == "b,dir:gone");
+    CHECK(absent({}, {a, c, sub}, 0) == "b");
+    // A range holds only the names inside it.
+    CHECK(absent({"", false, std::string{"b"}}, {a}) == "b");
+    CHECK(absent({"a", false, std::string{"b"}}, {}) == "b");
+    CHECK(absent({"b", true, std::string{"b"}}, {}) == "b");
+    CHECK(absent({"b", false, std::string{"b"}}, {}) == "");
+    CHECK(absent({"z", false, std::nullopt}, {}) == "");
+    // A directory that is not stored holds nothing; one already marked for removal is not answered again.
+    CHECK(absent({}, {}, 100, "nowhere") == "");
+    CHECK(absent({}, {}, 100, "d/sub") == "x");
+    const auto gone = s.db->child_dirs_page(s.volume, **s.db->root_dir(s.volume), "", 100);
+    REQUIRE(gone.has_value());
+    REQUIRE(!gone->empty());
+    const auto d_row = gone->front().dir_row;
+    const auto children = s.db->child_dirs_page(s.volume, d_row, "", 100);
+    REQUIRE(children.has_value());
+    std::vector<int64_t> doomed;
+    for (const auto& ch : *children)
+        if (ch.name == "gone")
+            doomed.push_back(ch.dir_row);
+    REQUIRE(doomed.size() == 1);
+    REQUIRE(*s.db->doom_dirs(fence, s.volume, doomed) == FencedWrite::stored);
+    CHECK(absent({}, {a, c, sub}) == "b,dir:linked");
+}
+
 TEST_CASE("imprint db: a placeholder entry is stored skipped and never costs a digest",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_enum_placeholder_"};

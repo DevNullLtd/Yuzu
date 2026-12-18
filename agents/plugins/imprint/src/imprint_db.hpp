@@ -291,6 +291,29 @@ struct FileInfo {
     std::vector<std::uint8_t> continuity;
 };
 
+/// A name a directory listing holds, for `ImprintDb::absent_in_range`: whether the entry is a file and whether
+/// it is a directory. An entry the walk could not search is both, so its rows stay.
+struct ListedName {
+    std::string name;
+    bool file{false};
+    bool dir{false};
+};
+
+/// The names of a directory a range covers: above `floor` (at it, when `floor_inclusive`) up to `through`,
+/// inclusive; no `through` runs to the end of the directory.
+struct NameRange {
+    std::string floor;
+    bool floor_inclusive{false};
+    std::optional<std::string> through;
+};
+
+/// A stored name (`row` is its path row) or child directory (`row` is its directory row) that a listing lacks.
+struct AbsentName {
+    bool is_dir{false};
+    int64_t row{0};
+    std::string name;
+};
+
 /// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, in the walk's
 /// own spelling: the volume's mount path followed by the names under it).
 struct PendingFile {
@@ -590,6 +613,14 @@ public:
     [[nodiscard]] std::expected<std::vector<ChildDir>, std::string>
     child_dirs_page(int64_t volume_id, int64_t parent_dir_row, std::string_view after_name,
                     int64_t limit);
+    /// The stored names and child directories of `rel_dir` (the volume's own directories, '/'-separated, empty for
+    /// the root) inside `range` that `listed` (sorted by name bytes) does not hold, in name order within each
+    /// kind, at most `limit + 1` of them: one more than `limit` says the range holds more. A stored name is
+    /// absent when the listing holds no file of that name, a stored child directory when it holds no directory of
+    /// that name; a directory already marked as being removed is not answered. Reads only.
+    [[nodiscard]] std::expected<std::vector<AbsentName>, std::string>
+    absent_in_range(int64_t volume_id, std::string_view rel_dir, const NameRange& range,
+                    std::span<const ListedName> listed, std::size_t limit);
     /// Removes what the store holds in `dir_row` and everything below it, by row, a bounded batch per
     /// call in one transaction: it descends to a directory with no directory below it, removes up to
     /// `batch_rows` of its names (a file goes with its last name, a file with a name outside the scope
