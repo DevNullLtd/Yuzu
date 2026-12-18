@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include "guard_win_handle.hpp" // agents/core/src
+#include "win_held_file.hpp"    // hash_held_file_on_worker, HeldHashCache (agents/core/src)
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -50,6 +51,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -806,3 +808,303 @@ TEST_CASE("a dataless guard that did not engage answers failed before anything i
 #endif // __APPLE__
 
 #endif // __linux__ || __APPLE__
+
+// ── one real handle of this process, through the Windows leg ────────────────
+
+#ifdef _WIN32
+
+namespace {
+
+using WinHandle = yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_>;
+
+constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+std::uint64_t value_of(const WinHandle& handle) {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get()));
+}
+
+/// This process's start stamp as a listing gives it. It is the same for every case, so one listing serves the binary.
+std::uint64_t own_start_token() {
+    static const std::uint64_t token = [] {
+        const auto read =
+            yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
+        REQUIRE(read.status == BoundedStatus::Completed);
+        REQUIRE(read.list.processes.size() == 1);
+        return read.list.processes[0].start_token;
+    }();
+    return token;
+}
+
+/// The handle's value in this process, the process's stamp and the action's token. The listing of a Windows handle
+/// carries no file id, so none is expected.
+DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t action_token = 0) {
+    DescriptorHashRequest request;
+    request.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    request.start_token = own_start_token();
+    request.descriptor = value_of(handle);
+    request.action_token = action_token;
+    return request;
+}
+
+WinHandle open_for_read(const std::filesystem::path& path, DWORD share) {
+    return WinHandle{::CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr)};
+}
+
+/// Whether the leg believes the stamp of the volume `handle` is on: it refuses every other volume.
+bool volume_trusted(const WinHandle& handle) {
+    wchar_t name[MAX_PATH + 1] = {};
+    REQUIRE(::GetVolumeInformationByHandleW(handle.get(), nullptr, 0, nullptr, nullptr, nullptr, name,
+                                            static_cast<DWORD>(std::size(name))));
+    std::string narrow;
+    for (const wchar_t* c = name; *c != L'\0'; ++c)
+        narrow.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+    return sh::stamp_trusted_windows_volume(narrow);
+}
+
+/// A file of known bytes on the temp volume, written and closed: a case opens it as it needs.
+struct WinFile {
+    yuzu::test::TempDbFile file{"yuzu_test_descriptor_hash_"};
+    std::vector<unsigned char> bytes;
+    explicit WinFile(unsigned char salt = 0) : bytes(patterned(5000, salt)) {
+        std::ofstream out(file.path, std::ios::binary);
+        REQUIRE(out);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        REQUIRE(!out.fail());
+    }
+    [[nodiscard]] std::string digest() const { return digest_of(bytes); }
+};
+
+} // namespace
+
+TEST_CASE("a file this process holds is hashed through an attribute-only reopen and its position and bytes are untouched",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file;
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    LARGE_INTEGER to{};
+    to.QuadPart = 1234;
+    REQUIRE(::SetFilePointerEx(holder.get(), to, nullptr, FILE_BEGIN));
+    const auto token = fresh_token();
+
+    const auto hashed = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    const bool trusted = volume_trusted(holder);
+    INFO("the file's volume is " << (trusted ? "trusted: the digest is asserted" : "not trusted: the refusal is asserted"));
+    if (!trusted) {
+        CHECK(hashed.outcome == DescriptorHashOutcome::unverifiable_filesystem);
+        CHECK(hashed.hex.empty());
+    } else {
+        CHECK(hashed.outcome == DescriptorHashOutcome::ok);
+        CHECK(hashed.hex == file.digest());
+        CHECK(hashed.bytes == file.bytes.size());
+        CHECK(hashed.identity.size == file.bytes.size());
+        CHECK_FALSE(hashed.from_cache);
+        const auto again = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+        CHECK(again.from_cache);
+        CHECK(again.hex == hashed.hex);
+        CHECK(again.bytes == 0);
+    }
+    LARGE_INTEGER here{};
+    REQUIRE(::SetFilePointerEx(holder.get(), LARGE_INTEGER{}, &here, FILE_CURRENT));
+    CHECK(here.QuadPart == 1234); // the holder's file position was not moved
+    CHECK(read_back(file.file.path) == as_string(file.bytes)); // and nothing was written to the file
+}
+
+TEST_CASE("a file its holder keeps from readers is sharing_violation with its code, and nothing of the call stays open",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file;
+    WinHandle holder = open_for_read(file.file.path, 0); // shares nothing: no one else may read or write it
+    REQUIRE(holder);
+    const auto hashed = yuzu::agent::hash_open_descriptor(handle_request(holder), 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    if (!volume_trusted(holder)) {
+        CHECK(hashed.outcome == DescriptorHashOutcome::unverifiable_filesystem);
+    } else {
+        CHECK(hashed.outcome == DescriptorHashOutcome::sharing_violation);
+        CHECK(hashed.error == static_cast<int>(ERROR_SHARING_VIOLATION));
+    }
+    CHECK(hashed.hex.empty());
+    CHECK(hashed.bytes == 0);
+    holder.reset();
+    // Nothing the call opened holds the file once its holder is gone: it can be deleted at once.
+    CHECK(::DeleteFileW(file.file.path.c_str()));
+}
+
+TEST_CASE("a handle value reused for another file hashes the new file and misses the cache",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile first(0);
+    WinFile second(1); // the same size, other bytes
+    const auto token = fresh_token();
+    std::uint64_t value = 0;
+    {
+        const WinHandle holder = open_for_read(first.file.path, kShareAll);
+        REQUIRE(holder);
+        if (!volume_trusted(holder))
+            SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+        value = value_of(holder);
+        const auto hashed = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+        REQUIRE(hashed.outcome == DescriptorHashOutcome::ok);
+        REQUIRE(hashed.hex == first.digest());
+    }
+    const WinHandle reused = open_for_read(second.file.path, kShareAll);
+    REQUIRE(reused);
+    if (value_of(reused) != value)
+        SKIP("the OS gave the second file another handle value");
+    const auto again = yuzu::agent::hash_open_descriptor(handle_request(reused, token), 20s);
+    CHECK(again.outcome == DescriptorHashOutcome::ok);
+    CHECK_FALSE(again.from_cache);
+    CHECK(again.hex == second.digest());
+    CHECK(again.hex != first.digest());
+}
+
+TEST_CASE("a limit under a cached file's size is too_large, and a request that fits is answered from the cache",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file;
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    if (!volume_trusted(holder))
+        SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+    const auto token = fresh_token();
+    const auto first = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+    REQUIRE(first.outcome == DescriptorHashOutcome::ok);
+
+    auto limited = handle_request(holder, token);
+    limited.max_bytes = 100;
+    const auto refused = yuzu::agent::hash_open_descriptor(limited, 20s);
+    CHECK(refused.outcome == DescriptorHashOutcome::too_large);
+    CHECK_FALSE(refused.from_cache);
+    CHECK(refused.hex.empty());
+
+    const auto fits = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+    CHECK(fits.outcome == DescriptorHashOutcome::ok);
+    CHECK(fits.from_cache);
+    CHECK(fits.hex == first.hex);
+}
+
+TEST_CASE("after a cache hit, a holder that shares nothing makes the next call sharing_violation, not a hit",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file;
+    const auto token = fresh_token();
+    {
+        const WinHandle holder = open_for_read(file.file.path, kShareAll);
+        REQUIRE(holder);
+        if (!volume_trusted(holder))
+            SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+        REQUIRE(yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s).outcome ==
+                DescriptorHashOutcome::ok);
+        CHECK(yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s).from_cache);
+    }
+    const WinHandle closed_to_readers = open_for_read(file.file.path, 0);
+    REQUIRE(closed_to_readers);
+    const auto refused = yuzu::agent::hash_open_descriptor(handle_request(closed_to_readers, token), 20s);
+    CHECK(refused.outcome == DescriptorHashOutcome::sharing_violation);
+    CHECK_FALSE(refused.from_cache);
+    CHECK(refused.hex.empty());
+}
+
+TEST_CASE("an alternate stream of a file is named_stream and stores nothing; the default stream hashes under the same token",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file(0);
+    const auto stream_a = patterned(5000, 1); // the same size as the default stream and as each other
+    const auto stream_b = patterned(5000, 2);
+    const auto open_stream = [&file](const wchar_t* name, const std::vector<unsigned char>& data) {
+        const std::wstring path = file.file.path.wstring() + name;
+        WinHandle stream{::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr, OPEN_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr)};
+        if (stream) {
+            DWORD written = 0;
+            REQUIRE(::WriteFile(stream.get(), data.data(), static_cast<DWORD>(data.size()), &written, nullptr));
+            REQUIRE(written == data.size());
+        }
+        return stream;
+    };
+    const WinHandle held_a = open_stream(L":yuzu_test_a", stream_a);
+    const WinHandle held_b = open_stream(L":yuzu_test_b", stream_b);
+    if (!held_a || !held_b)
+        SKIP("the temp volume holds no alternate data streams");
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    if (!volume_trusted(holder))
+        SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+
+    const auto token = fresh_token();
+    const auto on_a = yuzu::agent::hash_open_descriptor(handle_request(held_a, token), 20s);
+    const auto on_b = yuzu::agent::hash_open_descriptor(handle_request(held_b, token), 20s);
+    CHECK(on_a.outcome == DescriptorHashOutcome::named_stream);
+    CHECK(on_b.outcome == DescriptorHashOutcome::named_stream);
+    CHECK(on_a.hex.empty());
+    CHECK(on_b.hex.empty());
+    // Both streams belong to the one file the default stream is of: had either stored a digest under the file's
+    // identity, the default stream would read it back.
+    const auto plain = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+    CHECK(plain.outcome == DescriptorHashOutcome::ok);
+    CHECK_FALSE(plain.from_cache);
+    CHECK(plain.hex == file.digest());
+}
+
+TEST_CASE("a delete by the file's owner while the hash holds its data handle succeeds at once and the answer is ok or changed",
+          "[open_descriptors][bounded_os_call][agent]") {
+    // The shared hash body asks its cache after its data-right open and before its first read: that is the one
+    // point at which the file is held open by the call and no byte is read, so the owner deletes it there.
+    WinFile file;
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    if (!volume_trusted(holder))
+        SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+    bool deleted = false;
+    const yuzu::agent::win::detail::HeldHashCache cache{
+        .lookup = [&deleted, path = file.file.path](const sh::fs_read::FileStamp&) -> std::optional<std::string> {
+            deleted = ::DeleteFileW(path.c_str()) != FALSE;
+            return std::nullopt;
+        },
+        .store = [](const sh::fs_read::FileStamp&, const std::string&) {}};
+    const auto stop_at = std::chrono::steady_clock::now() + 30s;
+    const auto result =
+        yuzu::agent::win::detail::hash_held_file_on_worker(holder.get(), 1 << 20, stop_at, nullptr, &cache);
+    CHECK(deleted);
+    CHECK((result.outcome == yuzu::agent::win::HandleHashOutcome::ok ||
+           result.outcome == yuzu::agent::win::HandleHashOutcome::changed));
+    CHECK(std::chrono::steady_clock::now() < stop_at); // never a wait for the owner or the deadline
+}
+
+TEST_CASE("a pipe and a directory handle are refused as not_regular and never read",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HANDLE read_end = nullptr;
+    HANDLE write_end = nullptr;
+    REQUIRE(::CreatePipe(&read_end, &write_end, nullptr, 0));
+    const WinHandle pipe_read{read_end};
+    const WinHandle pipe_write{write_end};
+    DWORD stored = 0;
+    REQUIRE(::WriteFile(pipe_write.get(), "p", 1, &stored, nullptr)); // a byte waits for a reader: it must still be there
+    const auto directory_path = std::filesystem::temp_directory_path();
+    const WinHandle directory{::CreateFileW(directory_path.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+                                            FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(directory);
+
+    const auto on_pipe = yuzu::agent::hash_open_descriptor(handle_request(pipe_read), 20s);
+    CHECK(on_pipe.outcome == DescriptorHashOutcome::not_regular);
+    CHECK(on_pipe.hex.empty());
+    CHECK(yuzu::agent::hash_open_descriptor(handle_request(directory), 20s).outcome ==
+          DescriptorHashOutcome::not_regular);
+    char waiting = 0;
+    DWORD got = 0;
+    DWORD available = 0;
+    REQUIRE(::PeekNamedPipe(pipe_read.get(), &waiting, 1, &got, &available, nullptr));
+    CHECK(got == 1);
+    CHECK(waiting == 'p');
+}
+
+TEST_CASE("a process that is another one of the same pid answers pid_reused", "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file;
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    auto request = handle_request(holder);
+    request.start_token += 1;
+    const auto hashed = yuzu::agent::hash_open_descriptor(request, 20s);
+    CHECK(hashed.outcome == DescriptorHashOutcome::pid_reused);
+    CHECK(hashed.hex.empty());
+}
+
+#endif // _WIN32
