@@ -346,3 +346,180 @@ TEST_CASE("stable read: the POSIX binding never gives a digest with another outc
     ::close(ends[1]);
 }
 #endif
+
+// ── the flow over a pinned descriptor ───────────────────────────────────────
+
+namespace {
+
+constexpr std::uint64_t kStart = 777;
+constexpr std::uint64_t kDescriptor = 5;
+constexpr std::uint64_t kInode = 9; // the inode file() gives
+
+/// One process, one pinned descriptor and the calls made on them, each counted.
+struct Process {
+    DescriptorHashSource::Token token{.token = kStart};
+    DescriptorHashSource::Pin pin{.facts = file(100), .name = "/data/file", .fs_trusted = true};
+    DescriptorHashSource::Data data{.facts = file(100)};
+    PosixFileFacts after = file(100);
+    std::int64_t wall{kNow};
+    std::uint64_t left{100};
+    int pins{0}, opens{0}, reads{0}, stats{0}, clocks{0};
+
+    DescriptorHashSource source() {
+        return {.start_token = [this] { return token; },
+                .pin =
+                    [this](std::uint64_t) {
+                        ++pins;
+                        return pin;
+                    },
+                .wall_seconds =
+                    [this] {
+                        ++clocks;
+                        return wall;
+                    },
+                .open_data =
+                    [this] {
+                        ++opens;
+                        return data;
+                    },
+                .read =
+                    [this](std::span<unsigned char> buf) -> std::ptrdiff_t {
+                    ++reads;
+                    const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(left, buf.size()));
+                    std::memset(buf.data(), 0, n);
+                    left -= n;
+                    return static_cast<std::ptrdiff_t>(n);
+                },
+                .restat =
+                    [this] {
+                        ++stats;
+                        return after;
+                    }};
+    }
+    StableHash hash(std::uint64_t start = kStart, std::uint64_t inode = kInode,
+                    std::uint64_t max_bytes = 1 << 20) {
+        const auto result = hash_pinned_descriptor(source(), start, kDescriptor, inode, max_bytes,
+                                                   HashClock::now() + kFar);
+        // The rule of the whole flow: a digest is given with `ok` and with nothing else.
+        CHECK((result.outcome == ok) == !result.hex.empty());
+        return result;
+    }
+};
+
+} // namespace
+
+TEST_CASE("pinned descriptor: a regular file on a trusted filesystem is hashed after one open",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process p;
+    const auto hashed = p.hash();
+    CHECK(hashed.outcome == ok);
+    CHECK(hashed.hex == zeros_digest(100));
+    CHECK(hashed.bytes == 100);
+    CHECK(p.opens == 1);
+    CHECK(p.stats == 1);
+    // The expected inode is optional: zero asks for no such check.
+    Process unchecked;
+    unchecked.pin.facts.ino = 12345;
+    unchecked.data.facts.ino = 12345;
+    unchecked.after.ino = 12345;
+    CHECK(unchecked.hash(kStart, 0).outcome == ok);
+}
+
+TEST_CASE("pinned descriptor: an errno at the process, the pin and the open has its own cause",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    struct Row {
+        int err;
+        DescriptorHashOutcome process, pin, open;
+    };
+    for (const Row row : {Row{EPERM, permission_denied, permission_denied, permission_denied},
+                          Row{ESRCH, exited, exited, exited},
+                          Row{ENOENT, exited, descriptor_closed, path_unavailable}}) {
+        Process at_process;
+        at_process.token.err = row.err;
+        const auto first = at_process.hash();
+        CHECK(first.outcome == row.process);
+        CHECK(first.err == row.err);
+        CHECK(at_process.pins == 0);
+
+        Process at_pin;
+        at_pin.pin.err = row.err;
+        CHECK(at_pin.hash().outcome == row.pin);
+        CHECK(at_pin.opens == 0);
+
+        Process at_open;
+        at_open.data.err = row.err;
+        const auto last = at_open.hash();
+        CHECK(last.outcome == row.open);
+        CHECK(last.err == row.err);
+        CHECK(at_open.reads == 0);
+    }
+}
+
+TEST_CASE("pinned descriptor: a descriptor that is not the file the listing named opens nothing",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process memfd;
+    memfd.pin.name = "/memfd:shm (deleted)";
+    CHECK(memfd.hash().outcome == DescriptorHashOutcome::memfd);
+    CHECK(memfd.opens == 0);
+
+    Process fork;
+    fork.pin.named_fork = true;
+    CHECK(fork.hash().outcome == named_stream);
+    CHECK(fork.opens == 0);
+
+    Process directory;
+    directory.pin.facts.mode = 0040755;
+    CHECK(directory.hash().outcome == not_regular);
+    CHECK(directory.opens == 0);
+
+    Process reused;
+    CHECK(reused.hash(kStart, kInode + 1).outcome == descriptor_reused);
+    CHECK(reused.opens == 0);
+
+    Process untrusted;
+    untrusted.pin.fs_trusted = false;
+    CHECK(untrusted.hash().outcome == unverifiable_filesystem);
+    CHECK(untrusted.opens == 0);
+
+    Process big;
+    CHECK(big.hash(kStart, kInode, 99).outcome == too_large);
+    CHECK(big.opens == 0);
+
+    Process fresh;
+    fresh.pin.facts = file(100, kNow, 0, 0); // whole seconds, changed this second
+    CHECK(fresh.hash().outcome == changed);
+    CHECK(fresh.opens == 0);
+}
+
+TEST_CASE("pinned descriptor: another process asks nothing but its start stamp",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process p;
+    const auto reused = p.hash(kStart + 1);
+    CHECK(reused.outcome == pid_reused);
+    CHECK(p.pins == 0);
+    CHECK(p.opens == 0);
+    CHECK(p.clocks == 0);
+    CHECK(p.reads == 0);
+}
+
+TEST_CASE("pinned descriptor: a file swapped or written between the pin and the end is changed",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process swapped; // the data open found another file than the pin held
+    swapped.data.facts.ino = kInode + 1;
+    CHECK(swapped.hash().outcome == changed);
+    CHECK(swapped.reads == 0);
+
+    Process resized; // the same file, longer, by the time it was opened
+    resized.data.facts.size = 101;
+    CHECK(resized.hash().outcome == changed);
+    CHECK(resized.reads == 0);
+
+    Process written; // written during the read
+    written.after.ctime_ns += 1;
+    CHECK(written.hash().outcome == changed);
+    CHECK(written.reads > 0);
+
+    Process short_read; // the file ended before its size
+    short_read.left = 60;
+    CHECK(short_read.hash().outcome == changed);
+}

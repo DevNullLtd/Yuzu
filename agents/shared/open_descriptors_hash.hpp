@@ -17,7 +17,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -314,26 +316,13 @@ struct StableHash {
     PosixFileFacts facts; ///< the file as it was before the read
 };
 
-/// The flow over four injected calls: `facts()` stats the open file, `trusted()` says whether its
-/// filesystem keeps a stamp every write moves, `wall_s()` is the clock in seconds and
-/// `read(buf, len)` reads (bytes, 0 at the end, negative with errno set). Nothing is read before
-/// every refusal of stable_before was made, and a digest is given only when the stat after the read
-/// is the stat before it and the bytes read are the size.
-template <class Facts, class Trusted, class Wall, class Read>
-[[nodiscard]] StableHash hash_fd_stable_with(Facts&& facts, Trusted&& trusted, Wall&& wall_s,
-                                             Read&& read, std::uint64_t max_bytes,
-                                             HashClock::time_point deadline) {
-    StableHash out;
-    out.facts = facts();
-    if (out.facts.err != 0) {
-        out.outcome = posix_hash_outcome(HashStage::read, out.facts.err);
-        out.err = out.facts.err;
-        return out;
-    }
-    if (const auto refused = stable_before(out.facts, trusted(), max_bytes, wall_s())) {
-        out.outcome = *refused;
-        return out;
-    }
+/// The read and the check after it, for a file that passed every refusal before the read:
+/// `out.facts` is its stat before, `facts()` stats it again and `read(buf, len)` reads (bytes, 0 at
+/// the end, negative with errno set). A digest is given only when the stat after the read is the
+/// stat before it and the bytes read are the size: one tail for every flow that reads a file.
+template <class Facts, class Read>
+[[nodiscard]] StableHash hash_then_check(StableHash out, Facts&& facts, Read&& read,
+                                         std::uint64_t max_bytes, HashClock::time_point deadline) {
     std::uint64_t bytes = 0;
     int read_err = 0;
     const BoundedHash hashed = hash_stream_bounded(
@@ -374,6 +363,27 @@ template <class Facts, class Trusted, class Wall, class Read>
     out.outcome = DescriptorHashOutcome::ok;
     out.hex = hashed.hex;
     return out;
+}
+
+/// The flow over four injected calls: `facts()` stats the open file, `trusted()` says whether its
+/// filesystem keeps a stamp every write moves, `wall_s()` is the clock in seconds and `read(buf,
+/// len)` reads. Nothing is read before every refusal of stable_before was made.
+template <class Facts, class Trusted, class Wall, class Read>
+[[nodiscard]] StableHash hash_fd_stable_with(Facts&& facts, Trusted&& trusted, Wall&& wall_s,
+                                             Read&& read, std::uint64_t max_bytes,
+                                             HashClock::time_point deadline) {
+    StableHash out;
+    out.facts = facts();
+    if (out.facts.err != 0) {
+        out.outcome = posix_hash_outcome(HashStage::read, out.facts.err);
+        out.err = out.facts.err;
+        return out;
+    }
+    if (const auto refused = stable_before(out.facts, trusted(), max_bytes, wall_s())) {
+        out.outcome = *refused;
+        return out;
+    }
+    return hash_then_check(std::move(out), facts, read, max_bytes, deadline);
 }
 
 #ifndef _WIN32
@@ -433,5 +443,87 @@ template <class Facts, class Trusted, class Wall, class Read>
 }
 
 #endif
+
+// ── the flow over a pinned descriptor ───────────────────────────────────────
+
+/// The calls the flow makes on the descriptor of another process, injected so a fixture answers
+/// them. A real source asks the OS; none of these is made by the flow before the one above it
+/// passed.
+struct DescriptorHashSource {
+    struct Token {
+        int err{0};
+        std::uint64_t token{0};
+    };
+    /// The descriptor held without the right to read it: its stat, its name (the link text), whether
+    /// its filesystem keeps a trusted stamp, and whether its path names a fork of the file.
+    struct Pin {
+        int err{0};
+        PosixFileFacts facts;
+        std::string name;
+        bool fs_trusted{false};
+        bool named_fork{false};
+    };
+    struct Data {
+        int err{0};
+        PosixFileFacts facts;
+    };
+    std::function<Token()> start_token;                  ///< the process's start stamp, now
+    std::function<Pin(std::uint64_t descriptor)> pin;
+    std::function<std::int64_t()> wall_seconds;
+    std::function<Data()> open_data;                     ///< a new open file description on the pin
+    std::function<std::ptrdiff_t(std::span<unsigned char>)> read;
+    std::function<PosixFileFacts()> restat;              ///< the data descriptor's stat, again
+};
+
+/// What one request asks for, in the order the flow refuses it: the process is the one listed (a
+/// differing start stamp is `pid_reused`, and nothing else is asked), the descriptor can be pinned,
+/// its name is not anonymous memory (`/memfd:`), it is not a fork of a file, it is a regular file,
+/// it is the object the listing saw (`expected_object_id` is an inode, 0 for not checked), and
+/// stable_before allows it. Only then is the data opened, and the data's stat must equal the pin's:
+/// a swap between the two is `changed`. Every outcome but `ok` has no digest, and `ok` always has.
+[[nodiscard]] inline StableHash
+hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_token,
+                       std::uint64_t descriptor, std::uint64_t expected_object_id,
+                       std::uint64_t max_bytes, HashClock::time_point deadline) {
+    StableHash out;
+    const auto refuse = [&out](DescriptorHashOutcome outcome, int err = 0) {
+        out.outcome = outcome;
+        out.err = err;
+        return out;
+    };
+    const auto token = source.start_token();
+    if (token.err != 0)
+        return refuse(posix_hash_outcome(HashStage::process, token.err), token.err);
+    if (token.token != start_token)
+        return refuse(DescriptorHashOutcome::pid_reused);
+
+    const auto pinned = source.pin(descriptor);
+    if (pinned.err != 0)
+        return refuse(posix_hash_outcome(HashStage::pin, pinned.err), pinned.err);
+    out.facts = pinned.facts;
+    if (std::string_view{pinned.name}.starts_with("/memfd:"))
+        return refuse(DescriptorHashOutcome::memfd);
+    if (pinned.named_fork)
+        return refuse(DescriptorHashOutcome::named_stream);
+    if (!is_regular_file(pinned.facts))
+        return refuse(DescriptorHashOutcome::not_regular);
+    if (expected_object_id != 0 && pinned.facts.ino != expected_object_id)
+        return refuse(DescriptorHashOutcome::descriptor_reused);
+    if (const auto refused = stable_before(pinned.facts, pinned.fs_trusted, max_bytes,
+                                           source.wall_seconds()))
+        return refuse(*refused);
+
+    const auto data = source.open_data();
+    if (data.err != 0)
+        return refuse(posix_hash_outcome(HashStage::open, data.err), data.err);
+    if (!same_file_state(pinned.facts, data.facts))
+        return refuse(DescriptorHashOutcome::changed);
+    return hash_then_check(
+        std::move(out), [&source] { return source.restat(); },
+        [&source](unsigned char* buf, std::size_t len) -> long long {
+            return source.read(std::span<unsigned char>{buf, len});
+        },
+        max_bytes, deadline);
+}
 
 } // namespace yuzu::shared
