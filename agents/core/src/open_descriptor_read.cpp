@@ -17,6 +17,7 @@
 
 #include "open_descriptor_read_seam.hpp"
 #include "win_bounded_run.hpp"
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 
 #include <chrono>
 #include <cstddef>

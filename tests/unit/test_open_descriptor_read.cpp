@@ -34,6 +34,7 @@
 #include <yuzu/agent/open_descriptor_read.hpp>
 
 #include "open_descriptor_read_seam.hpp"
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 #include "test_helpers.hpp"
 
 #include <algorithm>

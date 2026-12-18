@@ -39,6 +39,7 @@
 
 #include <yuzu/agent/open_descriptor_read.hpp> // kOpenDescriptorsDeadline
 
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 #include <open_descriptors_win.hpp>
 
 #include <array>
