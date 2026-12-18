@@ -56,14 +56,32 @@ AGENTS = "agents"
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".mm", ".m"}
 
-BANS = re.compile(
-    r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
-    r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
-    r"proc_pidpath|proc_regionfilename|proc_name|proc_listpids|proc_listpidspath|"
-    r"proc_pidfileportinfo|proc_regionfilename|sysctl|sysctlbyname|"
-    r"OpenProcess\w*|DuplicateHandle|PROCESS_\w+|(?:Nt|Zw)[A-Z]\w*|CreateFile\w*|ReadFile\w*|"
-    r"DeviceIoControl|ReadProcessMemory|CreateToolhelp32Snapshot|"
-    r"process_vm_readv|pidfd_getfd|pidfd_open)\b")
+# Every ban list is a tuple of (regex, sample): the regexes build the pattern, and the self-check plants
+# each sample once, so an alternative that stops matching fails the gate (#10230).
+BAN_NAMES = (
+    ("task_for_pid", "task_for_pid"), ("task_read_for_pid", "task_read_for_pid"),
+    ("task_inspect_for_pid", "task_inspect_for_pid"), ("task_name_for_pid", "task_name_for_pid"),
+    (r"processor_set_tasks\w*", "processor_set_tasks"), ("task_threads", "task_threads"),
+    ("task_info", "task_info"), (r"vm_\w+", "vm_read"), (r"mach_vm_\w+", "mach_vm_read"),
+    ("ptrace", "ptrace"), ("proc_pidpath", "proc_pidpath"),
+    ("proc_regionfilename", "proc_regionfilename"), ("proc_name", "proc_name"),
+    ("proc_listpids", "proc_listpids"), ("proc_listpidspath", "proc_listpidspath"),
+    ("proc_pidfileportinfo", "proc_pidfileportinfo"), ("sysctl", "sysctl"),
+    ("sysctlbyname", "sysctlbyname"), (r"OpenProcess\w*", "OpenProcess"),
+    ("DuplicateHandle", "DuplicateHandle"), (r"PROCESS_\w+", "PROCESS_QUERY_INFORMATION"),
+    (r"Nt[A-Z]\w*", "NtQuerySystemInformation"), (r"Zw[A-Z]\w*", "ZwQueryObject"),
+    (r"CreateFile\w*", "CreateFileW"), (r"ReadFile\w*", "ReadFile"),
+    ("DeviceIoControl", "DeviceIoControl"), ("ReadProcessMemory", "ReadProcessMemory"),
+    ("CreateToolhelp32Snapshot", "CreateToolhelp32Snapshot"), ("process_vm_readv", "process_vm_readv"),
+    ("pidfd_getfd", "pidfd_getfd"), ("pidfd_open", "pidfd_open"),
+)
+
+
+def alternatives(table) -> str:
+    return "|".join(regex for regex, _ in table)
+
+
+BANS = re.compile(rf"\b({alternatives(BAN_NAMES)})\b")
 MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
 PROC_PID = re.compile(r"\bPROC_PID\w*")
 PROC_PID_ALLOWED = {"PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE", "PROC_PIDFDVNODEPATHINFO",
@@ -83,13 +101,25 @@ LIBPROC_CALL = {
 }
 # A call to the syscall or stdio name, qualified (any file) or bare (the TU and the public header,
 # which hold no callable of that name). `read(` as a member or a parameter's call is not matched.
-LINUX_SYSCALL = r"(?:openat2?|open|creat|fopen|freopen|read|pread|pread64|readv|preadv|recv|recvfrom|recvmsg|ioctl|mmap|readlink)"
+LINUX_SYSCALLS = (
+    ("openat", "openat"), ("openat2", "openat2"), ("open", "open"), ("creat", "creat"),
+    ("fopen", "fopen"), ("freopen", "freopen"), ("read", "read"), ("pread", "pread"),
+    ("pread64", "pread64"), ("readv", "readv"), ("preadv", "preadv"), ("recv", "recv"),
+    ("recvfrom", "recvfrom"), ("recvmsg", "recvmsg"), ("ioctl", "ioctl"), ("mmap", "mmap"),
+    ("readlink", "readlink"), ("fcntl", "fcntl"), ("lseek", "lseek"), ("fstat", "fstat"),
+    ("getsockopt", "getsockopt"), ("sendmsg", "sendmsg"), ("splice", "splice"), ("flock", "flock"),
+    (r"pidfd_\w+", "pidfd_send_signal"),
+)
+LINUX_SYSCALL = rf"(?:{alternatives(LINUX_SYSCALLS)})"
 LINUX_QUALIFIED = re.compile(rf"(?<![\w>])::\s*({LINUX_SYSCALL})\s*\(")
 LINUX_BARE = re.compile(rf"(?<![\w.>:])({LINUX_SYSCALL})\s*\(")
-LINUX_STREAMS = re.compile(r"\b(ifstream|ofstream|fstream|FILE)\b")
-OWN_WALK = re.compile(r"\b(opendir|fdopendir|readdir|readdir_r|closedir|scandir|ftw|nftw)\b")
+STREAM_NAMES = ("ifstream", "ofstream", "fstream", "FILE")
+LINUX_STREAMS = re.compile(rf"\b({'|'.join(STREAM_NAMES)})\b")
+WALK_NAMES = ("opendir", "fdopendir", "readdir", "readdir_r", "closedir", "scandir", "ftw", "nftw")
+OWN_WALK = re.compile(rf"\b({'|'.join(WALK_NAMES)})\b")
 # A literal that is one of these /proc entries, or a path that ends in one.
-LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem|fdinfo)"')
+PROC_ENTRIES = ("exe", "cmdline", "environ", "maps", "mem", "fdinfo")
+LINUX_LITERALS = re.compile(rf'"(?:[^"\n]*/)?({"|".join(PROC_ENTRIES)})"')
 READLINKAT_CALL = re.compile(r"\breadlinkat\s*\(")
 STATX_CALL = re.compile(r"\bstatx\s*\(")
 STATX_NAME = re.compile(r"\b(?:AT_)?STATX_\w+|\bAT_(?:NO_AUTOMOUNT|EMPTY_PATH|SYMLINK_NOFOLLOW|SYMLINK_FOLLOW)\b")
@@ -142,12 +172,21 @@ READER_ALLOWED: set[str] = set()
 
 # ── the Windows leg's own TU ────────────────────────────────────────────────
 # The one place that duplicates another process's handle, so its calls are pinned by shape.
-WIN_BANS = re.compile(
-    r"\b(ReadFile\w*|WriteFile\w*|DeviceIoControl|ReadProcessMemory|WriteProcessMemory|"
-    r"OpenThread\w*|OpenProcessToken|AdjustToken\w+|LookupPrivilege\w+|SetThreadToken|"
-    r"Impersonate\w+|TerminateThread|SuspendThread|TerminateProcess|CreateRemoteThread\w*|"
-    r"CreateThread\w*|_beginthread\w*|Sleep\w*|WaitFor\w+|SwitchToThread|GetTickCount\w*|"
-    r"QueryPerformance\w+|thread|jthread|this_thread|async|DUPLICATE_\w+|CloseHandle)\b")
+WIN_BAN_NAMES = (
+    (r"ReadFile\w*", "ReadFile"), (r"WriteFile\w*", "WriteFile"), ("DeviceIoControl", "DeviceIoControl"),
+    ("ReadProcessMemory", "ReadProcessMemory"), ("WriteProcessMemory", "WriteProcessMemory"),
+    (r"OpenThread\w*", "OpenThread"), ("OpenProcessToken", "OpenProcessToken"),
+    (r"AdjustToken\w+", "AdjustTokenPrivileges"), (r"LookupPrivilege\w+", "LookupPrivilegeValueW"),
+    ("SetThreadToken", "SetThreadToken"), (r"Impersonate\w+", "ImpersonateLoggedOnUser"),
+    ("TerminateThread", "TerminateThread"), ("SuspendThread", "SuspendThread"),
+    ("TerminateProcess", "TerminateProcess"), (r"CreateRemoteThread\w*", "CreateRemoteThreadEx"),
+    (r"CreateThread\w*", "CreateThread"), (r"_beginthread\w*", "_beginthreadex"),
+    (r"Sleep\w*", "Sleep"), (r"WaitFor\w+", "WaitForSingleObject"), ("SwitchToThread", "SwitchToThread"),
+    (r"GetTickCount\w*", "GetTickCount64"), (r"QueryPerformance\w+", "QueryPerformanceCounter"),
+    ("thread", "thread"), ("jthread", "jthread"), ("this_thread", "this_thread"), ("async", "async"),
+    (r"DUPLICATE_\w+", "DUPLICATE_SAME_ACCESS"), ("CloseHandle", "CloseHandle"),
+)
+WIN_BANS = re.compile(rf"\b({alternatives(WIN_BAN_NAMES)})\b")
 # A hand-written release, and an Nt call that does not go through the resolved entry points.
 WIN_RELEASE = re.compile(r"(?:\.|->)\s*reset\s*\(|\bclose_handle_\s*\(")
 WIN_DIRECT_NT = re.compile(r"\b(?:Nt|Zw|Rtl)[A-Z]\w*\s*\(")
@@ -325,7 +364,6 @@ def win_self_check(win: str) -> list[str]:
             ("a failed duplication read as stalled",
              swap("return {.duplicate_err = refused};", "return {.stalled = true};"),
              "did not answer reads stalled"),
-            ("a close of the duplicate", add("::CloseHandle(raw);"), "names CloseHandle"),
             ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
             ("no retired read before the second query", swap("if (retired)", "if (false)"),
              "retired flag"),
@@ -345,14 +383,6 @@ def win_self_check(win: str) -> list[str]:
             ("another stall", swap("ProbeStall{250}", "ProbeStall{5000}"), "stall wait is 250"),
             ("the snapshot class as a number",
              swap("nt.query_system(kSystemExtendedHandleInformation,", "nt.query_system(64,"), "names that class"),
-            ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
-            ("a file write", add("WriteFile(h, b, n, &w, 0);"), "names WriteFile"),
-            ("a thread suspended", add("SuspendThread(t);"), "names SuspendThread"),
-            ("a process kill", add("TerminateProcess(p, 0);"), "names TerminateProcess"),
-            ("a token opened", add("OpenProcessToken(p, 0, &t);"), "names OpenProcessToken"),
-            ("a privilege looked up", add("LookupPrivilegeValueW(0, n, &l);"), "names LookupPrivilegeValueW"),
-            ("a thread token", add("SetThreadToken(&t, token);"), "names SetThreadToken"),
-            ("an impersonation", add("ImpersonateLoggedOnUser(t);"), "names ImpersonateLoggedOnUser"),
             ("a hand release", add("close_handle_(raw);"), "names close_handle_("),
             ("an unzeroed exit time", swap("exited{},", "exited,"), "is zeroed"),
             ("no endpoint tables after the processes", swap("tables = read_endpoint_tables()", "tables = no_tables"),
@@ -362,17 +392,12 @@ def win_self_check(win: str) -> list[str]:
             ("another entry point", add('x = "NtReadVirtualMemory";'), "allow-list"),
             ("NUL opened for reading", swap('L"NUL", 0,', 'L"NUL", GENERIC_READ,'), "NUL with no access"),
             ("another file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "one file open"),
-            ("a file read", add("ReadFile(h, b, n, &r, 0);"), "names ReadFile"),
-            ("a memory read", add("ReadProcessMemory(h, a, b, n, &r);"), "names ReadProcessMemory"),
-            ("a thread kill", add("TerminateThread(t, 0);"), "names TerminateThread"),
-            ("a privilege change", add("AdjustTokenPrivileges(t, 0, &p, 0, 0, 0);"),
-             "names AdjustTokenPrivileges"),
-            ("a thread of its own", add("std::thread t(f);"), "names thread"),
-            ("a sleep", add("::Sleep(10);"), "names Sleep"),
-            ("a wait", add("::WaitForSingleObject(h, 1);"), "names WaitForSingleObject"),
             ("a direct Nt call", add("NtClose(h);"), "names NtClose(")):
         if not any(expected in f for f in win_findings(mutate(win))):
             errs.append(f"self-check: did not flag the Windows mutant: {name}")
+    for _, sample in WIN_BAN_NAMES:  # one mutant per alternative of the ban list (#10230)
+        if not any(f"names {sample}" in f for f in win_findings(add(f"auto x = {sample};")(win))):
+            errs.append(f"self-check: did not flag the Windows mutant: the banned name {sample}")
     return errs
 
 
@@ -383,6 +408,10 @@ WINDOWS_TEXT = re.compile(r"#\s*include\s*<(?:windows|winsock2|ws2tcpip|winternl
                           r"\b(?:HANDLE|DWORD|NTSTATUS)\b")
 # The lane's thread is detached once and never joined, and it releases nothing by hand or log.
 LANE_BANS = re.compile(r"(?:\.|->)\s*join\s*\(|\bjthread\b|\basync\b|\bspdlog\b|\bCloseHandle\b")
+# One planted sample per alternative of LANE_BANS (join through either member access).
+LANE_BAN_SAMPLES = (("thread.join();", "join("), ("thread->join();", "join("),
+                    ("std::jthread t;", "jthread"), ("auto f = std::async(g);", "async"),
+                    ("spdlog::warn(x);", "spdlog"), ("::CloseHandle(h);", "CloseHandle"))
 LANE_DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
 # A job is made once, after the cap and the thread were checked: what a refused one would own is
 # released on the caller's thread.
@@ -391,7 +420,8 @@ LANE_ADMISSION = re.compile(r"parked\s*\(\s*\)\s*>=\s*max_parked_\s*\|\|\s*\(\s*
                             r"\s*\(\s*\)\s*\)\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*ProbeMiss\s*::\s*"
                             r"no_lane\s*\)\s*;.*?\bmake\s*\(\s*\)", re.S)
 # A right to another process's handles, and a duplication whose source is not this process.
-FOREIGN_RIGHT = re.compile(r"\b(PROCESS_DUP_HANDLE|PROCESS_ALL_ACCESS|(?:Nt|Zw)DuplicateObject)\b")
+FOREIGN_RIGHTS = ("PROCESS_DUP_HANDLE", "PROCESS_ALL_ACCESS", "NtDuplicateObject", "ZwDuplicateObject")
+FOREIGN_RIGHT = re.compile(rf"\b({'|'.join(FOREIGN_RIGHTS)})\b")
 FOREIGN_SOURCE = re.compile(r"\bDuplicateHandle\s*\((?!\s*(?:::\s*)?GetCurrentProcess\s*\(\s*\)\s*,)")
 
 
@@ -425,11 +455,9 @@ def scope_self_check(shared: dict[str, str]) -> list[str]:
     for name, path, text, expected in (
             ("a Windows include", SHARED[0], "#include <windows.h>", "portable header"),
             ("a Windows type", WIN_CORE, "HANDLE held;", "portable header"),
-            ("a join", LANE, "thread.join();", "join("),
             ("a second detach", LANE, "thread.detach();", "one detach"),
-            ("a log line", LANE, "spdlog::warn(x);", "spdlog"),
             ("an OS header", LANE, "#include <windows.h>", "std only"),
-            ("a hand close", LANE, "::CloseHandle(h);", "CloseHandle")):
+            *((f"the lane ban {sample}", LANE, sample, expected) for sample, expected in LANE_BAN_SAMPLES)):
         mutated = dict(shared, **{path: shared[path] + "\n" + text + "\n"})
         if not any(expected in f for f in scope_findings(mutated, {})):
             errs.append(f"self-check: did not flag the scope mutant: {name}")
@@ -443,13 +471,7 @@ def scope_self_check(shared: dict[str, str]) -> list[str]:
             errs.append(f"self-check: did not flag the lane mutant: {name}")
     other = "agents/core/src/x.cpp"
     for name, text, expected in (
-            ("the right in a second file", "OpenProcess(PROCESS_DUP_HANDLE, FALSE, 1);",
-             "names PROCESS_DUP_HANDLE"),
-            ("every right", "auto r = PROCESS_ALL_ACCESS;", "names PROCESS_ALL_ACCESS"),
-            ("the native call by name", 'p = GetProcAddress(n, "NtDuplicateObject");',
-             "names NtDuplicateObject"),
-            ("the native call by its Zw name", 'p = GetProcAddress(n, "ZwDuplicateObject");',
-             "names ZwDuplicateObject"),
+            *((f"the right {right}", f"auto r = {right};", f"names {right}") for right in FOREIGN_RIGHTS),
             ("a foreign source", "::DuplicateHandle(process, h, GetCurrentProcess(), &d, 0, FALSE, 0);",
              "from another process")):
         if not any(expected in f for f in scope_findings(shared, {other: text})):
@@ -601,31 +623,6 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a bare libproc reference", add("auto* fn = &proc_pidfdinfo;"), "allowed flavour"),
         ("a numeric rusage flavour", add("proc_pid_rusage(1, 2, &info);"), "allowed flavour"),
         ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
-        ("a task port", add("task_for_pid(a, b, &t);"), "names task_for_pid"),
-        ("a Mach VM read", add("mach_vm_read(t, a, n, &p, &c);"), "names mach_vm_read"),
-        ("a path call", add("proc_pidpath(1, b, n);"), "names proc_pidpath"),
-        ("a sysctl", add("sysctlbyname(n, 0, 0, 0, 0);"), "names sysctlbyname"),
-        ("a ptrace", add("ptrace(0, 1, 0, 0);"), "names ptrace"),
-        ("an open", add("int fd = ::open(p, 0);"), "calls ::open"),
-        ("an openat", add("int fd = ::openat(d, p, 0);"), "calls ::openat"),
-        ("a bare open", add("int fd = open(p, 0);"), "calls open"),
-        ("a read", add("::read(fd, b, n);"), "calls ::read"),
-        ("a bare read", add("read(fd, b, n);"), "calls read"),
-        ("a pread", add("::pread(fd, b, n, 0);"), "calls ::pread"),
-        ("a recv", add("::recv(fd, b, n, 0);"), "calls ::recv"),
-        ("an ioctl", add("::ioctl(fd, 1, 0);"), "calls ::ioctl"),
-        ("a mmap", add("::mmap(0, n, 1, 1, fd, 0);"), "calls ::mmap"),
-        ("a path readlink", add("::readlink(p, b, n);"), "calls ::readlink"),
-        ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
-        ("a stdio read", add('FILE* f = nullptr;'), "names FILE"),
-        ("an own directory open", add("DIR* d = opendir(p);"), "walks a directory itself (opendir)"),
-        ("an own walk", add("while (readdir(d)) {}"), "walks a directory itself (readdir)"),
-        ("the fdinfo entry", add('open_dir_no_follow_at(d, "fdinfo");'), 'entry "fdinfo"'),
-        ("the exe entry", add('x = "/proc/1/exe";'), 'entry "exe"'),
-        ("the cmdline entry", add('x = "cmdline";'), 'entry "cmdline"'),
-        ("the environ entry", add('x = "/proc/1/environ";'), 'entry "environ"'),
-        ("the maps entry", add('x = "maps";'), 'entry "maps"'),
-        ("the mem entry", add('x = "/proc/1/mem";'), 'entry "mem"'),
         ("a second readlinkat", add("::readlinkat(d, n, b, 1);"), "readlinkat must be called exactly once"),
         ("a second statx", add("::statx(d, n, 0, 0, &s);"), "statx must be called exactly once"),
         ("a wider statx", swap("STATX_TYPE | STATX_INO | STATX_NLINK", "STATX_ALL"),
@@ -652,16 +649,6 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          swap("only && absent ?", "absent ?"), "unopened pid must be settled"),
         ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
         ("no fd walk", swap("walk_dir_capped", "walk_all"), "vacuously"),
-        ("an open process", add("OpenProcess(0, FALSE, pid);"), "names OpenProcess"),
-        ("a duplicated handle", add("DuplicateHandle(a, b, c, &d, 0, 0, 0);"),
-         "names DuplicateHandle"),
-        ("a process right", add("DWORD r = PROCESS_QUERY_INFORMATION;"),
-         "names PROCESS_QUERY_INFORMATION"),
-        ("an Nt call", add("NtQuerySystemInformation(1, 0, 0, 0);"), "names NtQuerySystemInformation"),
-        ("a Zw call", add("ZwQueryObject(h, 1, 0, 0, 0);"), "names ZwQueryObject"),
-        ("a file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "names CreateFileW"),
-        ("a file read", add("ReadFile(h, b, n, &r, 0);"), "names ReadFile"),
-        ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
         ("a plugin include", add('#include "../../plugins/echo/src/echo_proc_perf.hpp"'),
          "plugin header"),
         ("a constant deadline",
@@ -712,6 +699,19 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("a second slot definition",
          add("SingleFlightSlot& g_open_descriptor_slot = other;"), "defined exactly once"),
     ]
+    # One mutant per alternative of every ban list (#10230): the samples are the lists' own.
+    tu_mutants += [(f"the banned name {sample}", add(f"auto x = {sample};"), f"names {sample}")
+                   for _, sample in BAN_NAMES]
+    tu_mutants += [(f"a qualified call of {sample}", add(f"::{sample}(fd, b, n);"), f"calls ::{sample}")
+                   for _, sample in LINUX_SYSCALLS]
+    tu_mutants += [(f"a bare call of {sample}", add(f"{sample}(fd, b, n);"), f"calls {sample} (")
+                   for _, sample in LINUX_SYSCALLS]
+    tu_mutants += [(f"the stream {name}", add(f"{name} f;"), f"names {name} (/proc")
+                   for name in STREAM_NAMES]
+    tu_mutants += [(f"the walk {name}", add(f"{name}(d);"), f"walks a directory itself ({name})")
+                   for name in WALK_NAMES]
+    tu_mutants += [(f'the /proc entry {name}', add(f'x = "{name}";'), f'entry "{name}"')
+                   for name in PROC_ENTRIES]
 
     errs = []
     got = findings(tu, public, shared, plugin)
@@ -732,8 +732,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             ("a plugin include", add('#include "echo_proc_perf.hpp"'), "plugin header")):
         if not any(expected in f for f in findings(tu, mutate(public), shared, plugin)):
             errs.append(f"self-check: did not flag the header mutant: {name}")
+    for _, sample in LINUX_SYSCALLS:
+        mutated = dict(shared, **{opened: add(f"::{sample}(fd, b, n);")(shared[opened])})
+        if not any(f"calls ::{sample} (" in f for f in findings(tu, public, mutated, plugin)):
+            errs.append(f"self-check: did not flag a qualified call of {sample} in the assembly")
     for name, path, mutate, expected in (
-            ("a read in the assembly", opened, add("::read(fd, b, n);"), "calls ::read"),
             ("an open in the net parser", net, add("::open(p, 0);"), "calls ::open"),
             ("a task port in the assembly", opened, add("task_for_pid(a, b, &t);"),
              "names task_for_pid"),
