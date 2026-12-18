@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -496,6 +497,42 @@ std::optional<std::string> secure_echo_db_files(const std::filesystem::path& db,
 }
 #endif // _WIN32
 
+#ifndef _WIN32
+// Owner-only (0600) on echo.db and its three sidecars, as command_dedup_store does
+// (security-hardening.md "chmod 600 *.db"): the packaged state directory is not a confidentiality
+// boundary (agent-privilege-model.md), and echo.db holds every capture source. Returns the
+// refusal text when a file that exists could not be made owner-only, else nullopt. `outcome` says
+// what the open leaves at the pass that called. A sidecar that does not exist has nothing to
+// harden; echo.db itself may be absent only at the first pass (a fresh store), before SQLite
+// creates it. `nofollow`: a link swapped in since the link check must not have its target changed
+// (a regular file is unaffected).
+std::optional<std::string> make_echo_files_owner_only(const std::filesystem::path& db,
+                                                      const OpenSeams& seams, bool db_may_be_absent,
+                                                      std::string_view outcome) {
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        std::filesystem::path file = db;
+        file += suffix;
+        std::error_code pec;
+        if (seams.set_owner_only) {
+            pec = seams.set_owner_only(file);
+        } else {
+            std::filesystem::permissions(file,
+                                         std::filesystem::perms::owner_read |
+                                             std::filesystem::perms::owner_write,
+                                         std::filesystem::perm_options::replace |
+                                             std::filesystem::perm_options::nofollow,
+                                         pec);
+        }
+        const bool absent = pec == std::errc::no_such_file_or_directory;
+        if (pec && !(absent && (*suffix != '\0' || db_may_be_absent))) {
+            return std::format("{} could not be made owner-only ({}); {}", file.string(),
+                               pec.message(), outcome);
+        }
+    }
+    return std::nullopt;
+}
+#endif // !_WIN32
+
 } // namespace
 
 int parse_schema_version(const std::string& text) {
@@ -699,6 +736,13 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
             error));
     }
     if (auto refusal = secure_echo_db_files(path, dacl, "echo.db was not opened"))
+        return std::unexpected(*refusal);
+#else
+    // An echo.db that exists and cannot be made owner-only is refused here, unopened and unread,
+    // before any schema step; a store that does not exist yet is created and covered by the pass at
+    // the end of open.
+    if (auto refusal = make_echo_files_owner_only(path, seams, /*db_may_be_absent=*/true,
+                                                  "echo.db was not opened"))
         return std::unexpected(*refusal);
 #endif
 
@@ -1348,23 +1392,13 @@ std::expected<EchoDatabase, std::string> EchoDatabase::open(const std::filesyste
     }
 
 #ifndef _WIN32
-    // Owner-only (0600) on the db and its WAL sidecars, as command_dedup_store does
-    // (security-hardening.md "chmod 600 *.db"): the packaged state directory is not a
-    // confidentiality boundary (agent-privilege-model.md), and echo.db now holds every
-    // capture source. Best-effort per file (-wal/-shm/-journal may not exist yet); a chmod
-    // failure never fails an otherwise-healthy open. SQLite derives later sidecar modes from
-    // the db file. POSIX mode bits only; Windows applies a protected DACL in the #else arm.
-    // `nofollow`: the link check ran at the start of open(), so a link swapped in since must not
-    // have its target chmod'ed (a regular file is unaffected).
-    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
-        std::error_code pec;
-        std::filesystem::permissions(path.string() + suffix,
-                                     std::filesystem::perms::owner_read |
-                                         std::filesystem::perms::owner_write,
-                                     std::filesystem::perm_options::replace |
-                                         std::filesystem::perm_options::nofollow,
-                                     pec);
-    }
+    // The files SQLite created: echo.db itself exists now, and a sidecar that does not exist yet has
+    // nothing to harden. SQLite derives later sidecar modes from the db file. A refusal closes
+    // the connection (`db` owns raw_db) and moves nothing. Windows applies a protected DACL in the
+    // #else arm.
+    if (auto refusal = make_echo_files_owner_only(path, seams, /*db_may_be_absent=*/false,
+                                                  "the connection to echo.db was closed"))
+        return std::unexpected(*refusal);
 #else
     // The pre-open pass created or re-secured the four files, but on a FRESH (0-page)
     // database SQLite deletes the pre-created -wal and recreates it with the inherited ACL on
