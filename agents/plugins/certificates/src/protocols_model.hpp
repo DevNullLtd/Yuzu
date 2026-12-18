@@ -325,44 +325,61 @@ inline void wipe(std::string& s) {
     return names("pin-value") || names("pin-source");
 }
 
-// Replaces an over-bound field with `-` and notes its byte length in `scope`. True when replaced. The
+// Replaces an over-bound field with `-` and appends the note of its byte length to `notes` (bound_scope puts the notes
+// into the scope). True when replaced. The
 // replacement is swapped in, not assigned: an assignment keeps the old heap capacity (it only shrinks size()),
 // so a row a parser retains would still hold the whole token.
-inline bool bound_field(std::string& field, std::size_t max, std::string_view name, std::string& scope) {
+inline bool bound_field(std::string& field, std::size_t max, std::string_view name, std::string& notes) {
     if (field.size() <= max)
         return false;
     const auto bytes = field.size();
     std::string("-").swap(field);
-    scope += ";";
-    scope += name;
-    scope += "_bytes=" + std::to_string(bytes);
+    notes += ";";
+    notes += name;
+    notes += "_bytes=" + std::to_string(bytes);
     return true;
+}
+
+/// Joins the notes of the fields a row cut (`;<field>_bytes=<n>`, in the order the fields were cut) onto its scope, the
+/// scope last: a scope over kMaxProtoMetaBytes, or one that cannot hold the notes within it, is itself replaced by `-`
+/// with its own note first, so a scope is never larger than the bound once the notes are in it. True when the scope was
+/// replaced.
+inline bool bound_scope(std::string& scope, const std::string& notes) {
+    const bool cut = scope.size() + notes.size() > kMaxProtoMetaBytes;
+    std::string head;
+    if (cut) {
+        head = ";scope_bytes=" + std::to_string(scope.size());
+        std::string("-").swap(scope);
+    }
+    scope += head;
+    scope += notes;
+    return cut;
 }
 } // namespace detail
 
 /// Applies the bounds of this header to a setting in place; true when any field was replaced.
 inline bool bound_row(Setting& s) {
+    std::string notes;
     bool cut = false;
-    cut |= detail::bound_field(s.scope, kMaxProtoMetaBytes, "scope", s.scope);
-    cut |= detail::bound_field(s.value, kMaxProtoValueBytes, "value", s.scope);
-    cut |= detail::bound_field(s.locator, kMaxProtoMetaBytes, "locator", s.scope);
-    cut |= detail::bound_field(s.key, kMaxProtoMetaBytes, "key", s.scope);
-    return cut;
+    cut |= detail::bound_field(s.value, kMaxProtoValueBytes, "value", notes);
+    cut |= detail::bound_field(s.locator, kMaxProtoMetaBytes, "locator", notes);
+    cut |= detail::bound_field(s.key, kMaxProtoMetaBytes, "key", notes);
+    return detail::bound_scope(s.scope, notes) || cut;
 }
 
 /// The same for a binding. A parser that must RETAIN a binding (a pending certificate reference) bounds it
 /// with this before keeping it, so what it holds is never larger than the row it will become.
 inline bool bound_row(Binding& b) {
+    std::string notes;
     bool cut = false;
-    cut |= detail::bound_field(b.scope, kMaxProtoMetaBytes, "scope", b.scope);
     // a reference cut to `-` names nothing the resolver could read: it must not answer refused_path or the like
-    if (detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", b.scope)) {
+    if (detail::bound_field(b.ref, kMaxProtoValueBytes, "ref", notes)) {
         b.resolve = Resolve::unsupported_ref;
         cut = true;
     }
-    cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", b.scope);
-    cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", b.scope);
-    return cut;
+    cut |= detail::bound_field(b.locator, kMaxProtoMetaBytes, "locator", notes);
+    cut |= detail::bound_field(b.endpoint, kMaxProtoMetaBytes, "endpoint", notes);
+    return detail::bound_scope(b.scope, notes) || cut;
 }
 
 inline bool bound_row(Row& row) {

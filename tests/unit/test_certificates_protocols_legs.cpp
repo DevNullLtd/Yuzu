@@ -682,6 +682,56 @@ TEST_CASE("protocols legs: a registry child listing cut at the cap yields regist
           }) == 1);
 }
 
+TEST_CASE("protocols legs: a registry key the agent may not read does not hide the keys read after it", "[protocols][legs]") {
+    const std::string base = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\";
+    const auto readable = [&](Fake& f, const char* protocol) {
+        f.regs[base + protocol] = reg_children({child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    };
+    const auto rows_of = [](const std::vector<std::string>& rows, const char* protocol) {
+        return std::count_if(rows.begin(), rows.end(), [&](const std::string& r) {
+            return r.find(std::string("protocol=") + protocol) != std::string::npos;
+        });
+    };
+    Fake f; // the first protocol key is refused, the rest read
+    f.regs[base + "SSL 2.0"] = reg_children({});
+    f.regs[base + "SSL 2.0"].win_error = 5;
+    readable(f, "TLS 1.0");
+    readable(f, "TLS 1.2");
+    const auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
+    CHECK(g.end.state() == CoverageState::inaccessible); // the refusal is told, as before
+    CHECK(g.end.reason() == reason::permission_denied);
+    CHECK(rows_of(g.rows, "TLS 1.0") > 0);
+    CHECK(rows_of(g.rows, "TLS 1.2") > 0);
+    CHECK(rows_of(g.rows, "SSL 2.0") == 0);
+    Fake whole; // the control: the same keys with no refusal are complete
+    readable(whole, "TLS 1.0");
+    CHECK(collect(find(plan_windows(), "win.schannel.protocols"), whole).end.state() == CoverageState::complete);
+
+    // a call that did not answer ends every later call of the source: the later keys are neither read nor reported
+    Fake dead;
+    readable(dead, "TLS 1.0");
+    dead.reg_status = Bounded::TimedOut;
+    const auto d = collect(find(plan_windows(), "win.schannel.protocols"), dead);
+    CHECK(d.end.state() == CoverageState::inaccessible);
+    CHECK(rows_of(d.rows, "TLS 1.0") == 0);
+
+    // the suite order keys: a refused policy key does not hide the local one
+    const std::string policy = "SOFTWARE\\Policies\\Microsoft\\Cryptography\\Configuration\\SSL\\00010002";
+    const std::string local = "SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\Local\\SSL\\00010002";
+    Fake order;
+    order.regs[policy] = reg_children({});
+    order.regs[policy].win_error = 5;
+    win::RegValue functions;
+    functions.name = "Functions";
+    functions.present = true;
+    functions.type = 1;
+    functions.text = "TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256";
+    order.regs[local] = reg_children({child("", {functions})});
+    const auto o = collect(find(plan_windows(), "win.schannel.suite_order"), order);
+    CHECK(o.end.state() == CoverageState::inaccessible);
+    CHECK(std::count_if(o.rows.begin(), o.rows.end(), [](const std::string& r) { return r.find("|local|") != std::string::npos; }) > 0);
+}
+
 TEST_CASE("protocols legs: every reason a source ends with is in the shared reason table", "[protocols][legs]") {
     CHECK(sc::is_reason("permission_denied"));
     CHECK(sc::is_reason("abandoned_call_pending"));

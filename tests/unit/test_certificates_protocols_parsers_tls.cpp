@@ -146,6 +146,59 @@ TEST_CASE("protocols model: an over-bound reference or meta field is bounded the
     CHECK(std::get<Binding>(r2).resolve == Resolve::not_attempted);
 }
 
+TEST_CASE("protocols model: the notes of the cut fields stay inside the scope bound", "[protocols][model]") {
+    // a scope that fits on its own keeps itself and gains the notes while the whole stays within the bound
+    Setting fits;
+    fits.scope = std::string(100, 's');
+    fits.value.assign(kMaxProtoValueBytes + 1, 'v');
+    REQUIRE(bound_row(fits));
+    CHECK(fits.scope == std::string(100, 's') + ";value_bytes=16385");
+    CHECK(fits.value == "-");
+
+    // a scope that fills the bound leaves no room for a note: it is cut too, with its own note first, and the whole fits
+    Setting full;
+    full.scope = std::string(kMaxProtoMetaBytes, 's');
+    full.value.assign(kMaxProtoValueBytes + 1, 'v');
+    full.locator.assign(kMaxProtoMetaBytes + 1, 'l');
+    full.key.assign(kMaxProtoMetaBytes + 1, 'k');
+    REQUIRE(bound_row(full));
+    CHECK(full.scope == "-;scope_bytes=4096;value_bytes=16385;locator_bytes=4097;key_bytes=4097");
+    CHECK(full.scope.size() <= kMaxProtoMetaBytes);
+
+    // exactly the bound with the notes in is kept whole
+    const std::string note = ";value_bytes=16385";
+    Setting edge;
+    edge.scope = std::string(kMaxProtoMetaBytes - note.size(), 's');
+    edge.value.assign(kMaxProtoValueBytes + 1, 'v');
+    REQUIRE(bound_row(edge));
+    CHECK(edge.scope == std::string(kMaxProtoMetaBytes - note.size(), 's') + note);
+    CHECK(edge.scope.size() == kMaxProtoMetaBytes);
+    Setting past; // one byte more cuts it
+    past.scope = std::string(kMaxProtoMetaBytes - note.size() + 1, 's');
+    past.value.assign(kMaxProtoValueBytes + 1, 'v');
+    REQUIRE(bound_row(past));
+    CHECK(past.scope == "-;scope_bytes=" + std::to_string(kMaxProtoMetaBytes - note.size() + 1) + note);
+
+    // a scope over the bound alone is cut as before; nothing cut leaves a scope as it is
+    Setting alone;
+    alone.scope = std::string(kMaxProtoMetaBytes + 1, 's');
+    REQUIRE(bound_row(alone));
+    CHECK(alone.scope == "-;scope_bytes=4097");
+    Setting none;
+    none.scope = std::string(kMaxProtoMetaBytes, 's');
+    CHECK_FALSE(bound_row(none));
+    CHECK(none.scope.size() == kMaxProtoMetaBytes);
+
+    // a binding follows the same rule
+    Binding b;
+    b.ref_kind = RefKind::path;
+    b.scope = std::string(kMaxProtoMetaBytes, 's');
+    b.ref.assign(kMaxProtoValueBytes + 1, 'p');
+    REQUIRE(bound_row(b));
+    CHECK(b.scope == "-;scope_bytes=4096;ref_bytes=16385");
+    CHECK(b.resolve == Resolve::unsupported_ref);
+}
+
 TEST_CASE("protocols model: the largest possible row fits kMaxProtoRowBytes", "[protocols][model]") {
     Setting s;
     s.implementation = std::string(40, '|');

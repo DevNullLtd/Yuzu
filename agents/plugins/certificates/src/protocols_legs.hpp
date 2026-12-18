@@ -1110,8 +1110,8 @@ inline SourceSpec schannel_protocols() {
             const std::string key = std::string(kSchannel) + "\\Protocols\\" + std::string(p);
             bool cut = false;
             const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}), &cut);
-            if (!kids)
-                return;
+            if (!kids) // noted by Src::reg: a key that failed does not hide the protocols after it (once the registry is dead
+                continue; // or the slice has ended, every later call answers with no OS call)
             if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out(), cut))
                 return;
         }
@@ -1134,8 +1134,8 @@ inline SourceSpec schannel_suite_order() {
             {"SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\Local\\SSL\\00010002", "local"}};
         for (const auto& [key, scope] : keys) {
             auto r = s.reg(RegRequest{key, sv_list({"Functions"}), false, false});
-            if (!r)
-                return;
+            if (!r) // the policy key failing does not hide the local one
+                continue;
             const yuzu::agent::win::RegKeyValues empty;
             if (!parse_schannel_suite_order(s.ctx(key), scope, r->keys.empty() ? empty : r->keys[0], s.out()))
                 return;
@@ -1155,8 +1155,8 @@ inline SourceSpec httpsys() {
     return registry_source("win.httpsys", "schannel:httpsys", [](Src& s) {
         for (const std::string_view branch : {"SslBindingInfo", "SslSniBindingInfo"}) {
             const auto recs = httpsys_records(s, branch);
-            if (!recs)
-                return;
+            if (!recs) // the IP bindings failing does not hide the SNI bindings
+                continue;
             if (!parse_httpsys(s.ctx("SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\" + std::string(branch)), *recs,
                                s.out()))
                 return;
