@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -277,6 +278,96 @@ TEST_CASE("name: a pipe whose name query finds no path reads empty, any other fa
     f.name_status = 0xC0000022;
     f.name_win32 = kWinAccessDenied;
     CHECK(settle(f).row.name.error() == FieldCause::permission_denied);
+}
+
+// ── the object name answer ──────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::uint64_t kAnswerBase = 0x0000'7000'1000'0000;
+
+/// An ObjectNameInformation answer: the 16-byte string header, then `text` as UTF-16. `length`
+/// and `pointer` override the header's fields.
+std::vector<unsigned char> name_answer(std::u16string_view text,
+                                       std::optional<std::uint16_t> length = std::nullopt,
+                                       std::optional<std::uint64_t> pointer = std::nullopt) {
+    std::vector<unsigned char> buf(unicode_string::kSize + text.size() * sizeof(char16_t));
+    put<std::uint16_t>(buf, unicode_string::kLength,
+                       length.value_or(static_cast<std::uint16_t>(text.size() * sizeof(char16_t))));
+    put<std::uint64_t>(buf, unicode_string::kBuffer,
+                       pointer.value_or(kAnswerBase + unicode_string::kSize));
+    std::memcpy(buf.data() + unicode_string::kSize, text.data(), text.size() * sizeof(char16_t));
+    return buf;
+}
+
+} // namespace
+
+TEST_CASE("object name: the text after the header is copied, an empty name is empty",
+          "[open_descriptors][agent]") {
+    std::u16string out = u"stale";
+    REQUIRE(copy_object_name(name_answer(u"\\Device\\HarddiskVolume3\\a"), kAnswerBase, out));
+    CHECK(out == u"\\Device\\HarddiskVolume3\\a");
+    REQUIRE(copy_object_name(name_answer(u""), kAnswerBase, out)); // an object with no name
+    CHECK(out.empty());
+}
+
+TEST_CASE("object name: only the returned bytes are read, never what the buffer held before",
+          "[open_descriptors][agent]") {
+    // The buffer once held a longer name; the call returned only the header and 4 bytes of text.
+    auto buffer = name_answer(u"\\Device\\Stale\\Name");
+    put<std::uint16_t>(buffer, unicode_string::kLength, 4);
+    std::u16string out;
+    CHECK(copy_object_name(std::span{buffer}.first(unicode_string::kSize + 4), kAnswerBase, out));
+    CHECK(out == u"\\D");
+    // A length that reaches past the returned bytes is a failure, not a shorter name.
+    put<std::uint16_t>(buffer, unicode_string::kLength, 6);
+    out = u"kept";
+    CHECK_FALSE(copy_object_name(std::span{buffer}.first(unicode_string::kSize + 4), kAnswerBase, out));
+    CHECK(out == u"kept");
+    // Nothing is decoded from fewer bytes than the header.
+    CHECK_FALSE(copy_object_name(std::span{buffer}.first(unicode_string::kSize - 1), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name({}, kAnswerBase, out));
+}
+
+TEST_CASE("object name: a string that does not lie inside the answer is rejected",
+          "[open_descriptors][agent]") {
+    std::u16string out = u"kept";
+    const auto at = [](std::uint64_t offset) { return kAnswerBase + offset; };
+    const std::u16string_view text = u"abcd";
+    CHECK_FALSE(copy_object_name(name_answer(text, 3), kAnswerBase, out));    // odd length
+    CHECK_FALSE(copy_object_name(name_answer(text, 1), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 10), kAnswerBase, out)); // past the answer
+    CHECK_FALSE(copy_object_name(name_answer(text, 65534), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(0)), kAnswerBase, out)); // over the header
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(15)), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(17)), kAnswerBase, out)); // 1 byte past
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, at(24)), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, kAnswerBase - 1), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, 0), kAnswerBase, out));
+    CHECK_FALSE(copy_object_name(name_answer(text, 8, ~std::uint64_t{0}), kAnswerBase, out));
+    CHECK(out == u"kept");
+    CHECK(copy_object_name(name_answer(text, 8, at(16)), kAnswerBase, out)); // the exact fit
+    CHECK(out == text);
+    CHECK(copy_object_name(name_answer(text, 4, at(20)), kAnswerBase, out)); // the last two units
+    CHECK(out == u"cd");
+}
+
+TEST_CASE("handle snapshot: only the returned bytes are walked", "[open_descriptors][agent]") {
+    // Two entries in the buffer, one in what the call returned: the second is not read.
+    const auto buffer = handle_snapshot({{.value = 4}, {.value = 8}}, 1);
+    std::vector<WinHandleEntry> seen;
+    CHECK(walk_handle_snapshot(std::span{buffer}.first(syshandle::kHeaderSize + syshandle::kEntrySize),
+                               [&seen](const WinHandleEntry& e) { seen.push_back(e); }) ==
+          HandleWalkEnd::complete);
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].value == 4);
+    // A count the returned bytes cannot hold is malformed, even where the buffer held the entries.
+    const auto counted = handle_snapshot({{.value = 4}, {.value = 8}});
+    seen.clear();
+    CHECK(walk_handle_snapshot(
+              std::span{counted}.first(syshandle::kHeaderSize + syshandle::kEntrySize),
+              [&seen](const WinHandleEntry& e) { seen.push_back(e); }) == HandleWalkEnd::malformed);
+    CHECK(seen.empty());
 }
 
 TEST_CASE("link state is a file's or a directory's, and there is no object id",

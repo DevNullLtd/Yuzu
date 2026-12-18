@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -197,6 +198,36 @@ constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
     default:
         return device;
     }
+}
+
+/// x64 UNICODE_STRING, the head of an ObjectNameInformation answer: the byte length of the text at
+/// 0 and the absolute address of its first character at 8.
+namespace unicode_string {
+inline constexpr std::size_t kLength = 0, kBuffer = 8, kSize = 16;
+} // namespace unicode_string
+
+/// The name of an ObjectNameInformation answer, copied into `out` (empty for an object with no
+/// name). `answer` is the bytes the call RETURNED, never the buffer it was given: nothing past them
+/// is read. `base` is the address of `answer`'s first byte, since the string's pointer is absolute.
+/// False, with `out` untouched, when the text is of odd length or does not lie wholly inside
+/// `answer` after the string header. The caller reserves `out`, so this allocates nothing.
+inline bool copy_object_name(std::span<const unsigned char> answer, std::uint64_t base,
+                             std::u16string& out) noexcept {
+    namespace us = unicode_string;
+    if (answer.size() < us::kSize)
+        return false;
+    const auto length = detail::load_at<std::uint16_t>(answer, us::kLength);
+    if (length == 0) {
+        out.clear();
+        return true;
+    }
+    const auto text = detail::load_at<std::uint64_t>(answer, us::kBuffer);
+    if (length % sizeof(char16_t) != 0 || length > answer.size() - us::kSize || text < base ||
+        text - base < us::kSize || text - base > answer.size() - length)
+        return false;
+    out.resize(length / sizeof(char16_t));
+    std::memcpy(out.data(), answer.data() + (text - base), length);
+    return true;
 }
 
 /// One row from a handle's facts. A name past the name cap in UTF-8, or one that overflowed the

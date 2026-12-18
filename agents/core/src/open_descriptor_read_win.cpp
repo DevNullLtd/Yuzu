@@ -51,6 +51,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -131,6 +132,9 @@ static_assert(offsetof(FILE_STANDARD_INFO, Directory) == 21);
 constexpr std::size_t kNameUnits = sh::kDescriptorNameCap + 1;
 constexpr std::size_t kNameInfoBytes = sizeof(UNICODE_STRING) + kNameUnits * sizeof(wchar_t);
 static_assert(sizeof(wchar_t) == sizeof(char16_t));
+static_assert(sizeof(UNICODE_STRING) == sh::unicode_string::kSize);
+static_assert(offsetof(UNICODE_STRING, Length) == sh::unicode_string::kLength);
+static_assert(offsetof(UNICODE_STRING, Buffer) == sh::unicode_string::kBuffer);
 
 constexpr ULONG kFileFsDeviceInformation = 4; // FS_INFORMATION_CLASS
 constexpr ULONG kFileStandardInformation = 5; // FILE_INFORMATION_CLASS
@@ -246,8 +250,8 @@ sh::WinEndpointTables read_endpoint_tables() {
     return sh::parse_win_endpoint_tables({raw[0], raw[1], raw[2], raw[3]}, address_text);
 }
 
-/// The system handle snapshot; empty on any failure and past the ceiling. Only a successful fill is
-/// returned: a mismatched call leaves partial writes.
+/// The system handle snapshot, exactly the bytes the call returned; empty on any failure and past
+/// the ceiling. Only a successful fill is returned: a mismatched call leaves partial writes.
 std::vector<unsigned char> fetch_system_handle_snapshot(const NtApi& nt) {
     constexpr ULONG kSystemExtendedHandleInformation = 64;
     constexpr auto kStatusMismatch = static_cast<NTSTATUS>(sh::kNtInfoLengthMismatch);
@@ -265,6 +269,10 @@ std::vector<unsigned char> fetch_system_handle_snapshot(const NtApi& nt) {
         }
         if (status != 0)
             return {};
+        // The decoders read only what the call returned: a length past the buffer is a failure.
+        if (needed < sh::syshandle::kHeaderSize || needed > buf.size())
+            return {};
+        buf.resize(needed);
         return buf;
     }
     return {};
@@ -300,23 +308,6 @@ struct ProcessBinding {
         return {.created = filetime_bits(created), .exited = filetime_bits(exited)};
     }
 };
-
-/// The name of an ObjectNameInformation answer, copied into `out` within its reserved capacity.
-/// False when the string does not lie inside the answer.
-bool copy_object_name(const unsigned char (&info)[kNameInfoBytes], std::u16string& out) noexcept {
-    UNICODE_STRING name{};
-    std::memcpy(&name, info, sizeof name);
-    if (name.Length == 0)
-        return true; // an object with no name
-    const auto base = reinterpret_cast<std::uintptr_t>(info);
-    const auto text = reinterpret_cast<std::uintptr_t>(name.Buffer);
-    if (name.Length > kNameInfoBytes - sizeof name || text < base + sizeof name ||
-        text - base > kNameInfoBytes - name.Length)
-        return false;
-    out.resize(name.Length / sizeof(char16_t));
-    std::memcpy(out.data(), name.Buffer, out.size() * sizeof(char16_t));
-    return true;
-}
 
 /// The three queries on one duplicate, which the job owns. `run` makes Nt calls on fixed buffers
 /// and allocates nothing: the name goes into the capacity the reader reserved.
@@ -356,7 +347,11 @@ struct WinProbeJob {
         out.name_status = static_cast<std::uint32_t>(
             nt.object(duplicate.get(), kObjectNameInformation, info, sizeof info, &needed));
         out.name_win32 = win32_of(out.name_status);
-        if (out.name_status == 0 && !copy_object_name(info, out.name)) {
+        // Only the bytes the call returned are decoded: more than the buffer holds is a failure.
+        if (out.name_status == 0 &&
+            (needed > sizeof info ||
+             !sh::copy_object_name(std::span<const unsigned char>{info, needed},
+                                   reinterpret_cast<std::uintptr_t>(info), out.name))) {
             out.name_status = sh::kNtUnsuccessful;
             out.name_win32 = sh::kWinInvalidData;
         }
