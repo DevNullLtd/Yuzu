@@ -27,6 +27,7 @@
 #include "analytics_event_store.hpp"
 #include "execution_tracker.hpp"
 #include "forensics_error_detail.hpp"
+#include "forensics_read_audit.hpp"
 #include "live_model.hpp" // the live kind table: every plugin the live read can dispatch
 #include "notification_store.hpp"
 #include "pg/pg_exec.hpp"
@@ -177,10 +178,10 @@ TEST_CASE("live output bus: a Forensics-tier plugin's frames publish nothing to 
         CHECK(h.output_events().empty());
         CHECK(h.marker_count() == 0);
     }
-    SECTION("file_search (Forensics-tier through the stored-row flag, not the Forensics securable) "
+    SECTION("interaction (Forensics-tier through the stored-row flag, not the Forensics securable) "
             "publishes nothing") {
-        h.svc.process_gateway_response("agent-1", running_frame("file_search-0004", kMarker));
-        h.svc.process_gateway_response("agent-1", running_frame("FILE_SEARCH-0005", kMarker));
+        h.svc.process_gateway_response("agent-1", running_frame("interaction-0004", kMarker));
+        h.svc.process_gateway_response("agent-1", running_frame("INTERACTION-0005", kMarker));
         CHECK(h.output_events().empty());
         CHECK(h.marker_count() == 0);
     }
@@ -1126,9 +1127,9 @@ TEST_CASE("terminal failure text: every derived sink carries only a bounded toke
         ingest(failure_frame(id, kToken));
         check_sinks(h.observe(), id, agent, kToken);
     }
-    SECTION("free text from file_search (Forensics-tier through the stored-row flag) is reduced in "
+    SECTION("free text from interaction (Forensics-tier through the stored-row flag) is reduced in "
             "all four sinks") {
-        const std::string id = "file_search-0e5";
+        const std::string id = "interaction-0e5";
         ingest(failure_frame(id, kFreeText));
         const auto v = h.observe();
         check_sinks(v, id, agent, "forensics_error");
@@ -1287,7 +1288,8 @@ TEST_CASE("result-set producers: only a non-Forensics plugin may seed a set",
     const auto& set = test::forensics_plugin_set();
     CHECK_FALSE(plugin_may_seed_result_set(test::kForensicsPlugin, &set));
     CHECK_FALSE(plugin_may_seed_result_set("BROWSER_INVENTORY", &set)); // the fold is ASCII-case-blind
-    CHECK_FALSE(plugin_may_seed_result_set("file_search", &set)); // Forensics-tier by the stored-row flag
+    CHECK_FALSE(
+        plugin_may_seed_result_set("interaction", &set)); // Forensics-tier by the stored-row flag
     CHECK(plugin_may_seed_result_set(test::kOrdinaryPlugin, &set));
     CHECK(plugin_may_seed_result_set("echo", &set));
     // An unwired set (a test harness; the server will not boot without it) refuses nothing.
@@ -1477,26 +1479,47 @@ TEST_CASE("tracker error_detail: a message with an embedded NUL is recorded with
     }
 }
 
-// file_search is launched under FileRetrieval (fleet and group targeting stay possible) but its stored
-// rows are Forensics-tier through the catalogue flag (StoredRowTier::ForensicsRead). It is a member of
-// the one derived set, so every consumer of that set treats it as the Forensics plugins are treated; the
-// cases above that loop over the set or name browser_inventory prove the mechanism, and these name
-// file_search so that dropping the flag from its catalogue row fails here.
-TEST_CASE("file_search is in the Forensics plugin set through the stored-row flag",
+// `files` rows are ordinary stored rows: the plugin is not in the derived set, so a reader with no
+// Forensics:Read is served them, the fixed-plugin polls admit them and a result set may be built
+// from them.
+TEST_CASE("files stores ordinary rows: it is not in the Forensics plugin set",
           "[server][forensics_tier][security]") {
     const auto& set = test::forensics_plugin_set();
-    CHECK(set.contains("file_search"));
-    CHECK(set.contains("FILE_SEARCH")); // the fold is ASCII-case-blind
+    CHECK_FALSE(set.contains("files"));
+    CHECK_FALSE(set.contains("FILES")); // the fold is ASCII-case-blind
     const auto filter = ResponseTierFilter::exclude(set, authz::deny_all());
-    CHECK_FALSE(filter.admits("file_search"));
+    CHECK(filter.admits("files"));
     CHECK(filter.admits(test::kOrdinaryPlugin));
-    // A global Forensics:Read (nullopt) admits it, exactly like every other Forensics-tier plugin.
-    CHECK(ResponseTierFilter::exclude(set, std::nullopt).admits("file_search"));
-    // The fixed-plugin polls (the live snapshots, the DEX and Echo result polls) exclude it too.
-    CHECK_FALSE(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("file_search"));
+    CHECK(ResponseTierFilter::for_fixed_plugin_poll(&set).admits("files"));
+    CHECK(plugin_may_seed_result_set("files", &set));
 }
 
-TEST_CASE("tracker error_detail: a stored free-text error of a file_search execution is reduced on read",
+TEST_CASE("a stored files.search_dir reply is served to a reader with no Forensics:Read and "
+          "counted by no response.forensics.read row",
+          "[pg][server][forensics_tier][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, forensics_leaks_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResponseStore store{pool};
+    REQUIRE(store.is_open());
+    const auto& set = test::forensics_plugin_set();
+    for (const char* plugin : {"files", "browser_inventory"}) { // the plugin column decides
+        StoredResponse r;
+        r.instruction_id = "files-0a1b";
+        r.agent_id = "agent-1";
+        r.status = 1;
+        r.plugin = plugin;
+        r.output = "match|/var/log|directory";
+        store.store(r);
+    }
+    const auto rows = store.query("files-0a1b", ResponseTierFilter::exclude(set, authz::deny_all()));
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK(rows->front().plugin == "files");
+    CHECK_FALSE(summarize_forensics_served(*rows, &set).any());
+}
+
+TEST_CASE("tracker error_detail: a stored free-text error of an interaction execution is reduced "
+          "on read",
           "[pg][server][forensics_tier][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, forensics_leaks_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1505,7 +1528,7 @@ TEST_CASE("tracker error_detail: a stored free-text error of a file_search execu
 
     const auto make_failed = [&](const std::string& command_id, const std::string& text) {
         Execution e;
-        e.definition_id = "def-file-search";
+        e.definition_id = "def-interaction";
         e.dispatched_by = "tester";
         e.status = "running";
         e.agents_targeted = 1;
@@ -1521,7 +1544,7 @@ TEST_CASE("tracker error_detail: a stored free-text error of a file_search execu
         tracker.refresh_counts(*id);
         return *id;
     };
-    const auto search = make_failed("file_search-0f", kFreeText);
+    const auto search = make_failed("interaction-0f", kFreeText);
     const auto ordinary = make_failed(std::string{test::kOrdinaryPlugin} + "-0g", kFreeText);
 
     tracker.set_forensics_plugin_set(&test::forensics_plugin_set());

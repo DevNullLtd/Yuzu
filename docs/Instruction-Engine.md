@@ -570,15 +570,15 @@ This table replaces the previous per-OS tables (Sections 9, 10, 11 of the origin
 
 | Primitive | Backing Plugin | Win | Linux | macOS | Status | Notes |
 |---|---|:---:|:---:|:---:|---|---|
-| `file.list` | `filesystem` | Y | Y | Y | Verified | Directory listing |
-| `file.search` | `filesystem` | Y | Y | Y | Verified | Search by name pattern |
-| `file.read` | `filesystem` | Y | Y | Y | Verified | Read file contents |
-| `file.write` | `filesystem` (ext) | Y | Y | Y | Planned | Write/append text |
-| `file.hash` | `filesystem` | Y | Y | Y | Verified | SHA-256 hash computation |
-| `file.delete` | `filesystem` | Y | Y | Y | Verified | Delete file |
-| `file.exists` | `filesystem` | Y | Y | Y | Verified | Path existence check |
-| `file.permissions.inspect` | `filesystem` (ext) | Y | Y | Y | Planned | ACL/permission enumeration |
-| `file.signature.verify` | `filesystem` (ext) | Y | - | Y | Planned | Authenticode / codesign |
+| `file.list` | `files` | Y | Y | Y | Verified | Directory listing |
+| `file.search` | `files` | Y | Y | Y | Verified | Search by name pattern |
+| `file.read` | `files` | Y | Y | Y | Verified | Read file contents |
+| `file.write` | `files` (ext) | Y | Y | Y | Planned | Write/append text |
+| `file.hash` | `files` | Y | Y | Y | Verified | SHA-256 hash computation |
+| `file.delete` | `files` | Y | Y | Y | Verified | Delete file |
+| `file.exists` | `files` | Y | Y | Y | Verified | Path existence check |
+| `file.permissions.inspect` | `files` (ext) | Y | Y | Y | Planned | ACL/permission enumeration |
+| `file.signature.verify` | `files` (ext) | Y | - | Y | Planned | Authenticode / codesign |
 | `file.temp.create` | SDK (`yuzu_create_temp_file`) | Y | Y | Y | Verified | Secure temp file (0600/owner-only DACL) |
 | `content.download` | `http_client` | Y | Y | Y | Planned | HTTP GET with hash verify |
 | `content.upload` | `http_client` | Y | Y | Y | Planned | Upload file to server |
