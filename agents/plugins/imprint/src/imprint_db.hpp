@@ -15,6 +15,7 @@
 #pragma once
 
 #include "imprint_budget.hpp"
+#include "imprint_verdict.hpp"
 
 #include <sqlite_progress.hpp> // ScopedProgressHandler, the statement interrupt guard
 
@@ -133,46 +134,7 @@ struct OpenSeams {
     std::function<void()> between_merge_parts;
 };
 
-/// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
-enum class VolumeState { building, current, reconciling, capped, unsupported, detached };
-
-[[nodiscard]] constexpr const char* to_string(VolumeState s) noexcept {
-    switch (s) {
-    case VolumeState::building:
-        return "building";
-    case VolumeState::current:
-        return "current";
-    case VolumeState::reconciling:
-        return "reconciling";
-    case VolumeState::capped:
-        return "capped";
-    case VolumeState::unsupported:
-        return "unsupported";
-    case VolumeState::detached:
-        return "detached";
-    }
-    return "building";
-}
 [[nodiscard]] std::optional<VolumeState> parse_volume_state(std::string_view text) noexcept;
-
-/// A scope an answer cannot vouch for (ADR-3019 D13).
-enum class CoverageKind { excluded, evicted, unadmitted, gap, failed };
-
-[[nodiscard]] constexpr const char* to_string(CoverageKind k) noexcept {
-    switch (k) {
-    case CoverageKind::excluded:
-        return "excluded";
-    case CoverageKind::evicted:
-        return "evicted";
-    case CoverageKind::unadmitted:
-        return "unadmitted";
-    case CoverageKind::gap:
-        return "gap";
-    case CoverageKind::failed:
-        return "failed";
-    }
-    return "failed";
-}
 
 struct VolumeRecord {
     int64_t volume_id{0};
