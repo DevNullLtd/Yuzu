@@ -663,26 +663,15 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
     const auto emit_num = [&](std::string_view value_name, std::string_view k, auto&& words) {
         FileCtx where = f;
         where.path = f.path + "\\" + std::string(value_name);
-        const auto n = detail::reg_number(key, value_name);
-        switch (n.state) {
-        case detail::RegState::value:
-            return out.emit(make_setting(where, Role::server, Origin::explicit_, 0, "rdp-tcp", std::string(k), words(n.n)));
-        case detail::RegState::invalid:
-            return out.emit(make_setting(where, Role::server, Origin::unknown, 0, "rdp-tcp", std::string(k), "invalid_type"));
-        case detail::RegState::unreadable:
-            return detail::emit_unreadable(out, where, Role::server, "rdp-tcp", std::string(k), n.win_error);
-        case detail::RegState::absent:
-            break;
-        }
-        return out.emit(make_default(where, Role::server, "rdp-tcp", std::string(k), kOsDefault));
+        return detail::emit_reg_number(out, where, Role::server, "rdp-tcp", k, detail::reg_number(key, value_name), words,
+                                       kOsDefault);
     };
     const auto layer = [](std::uint64_t n) -> std::string {
         return n == 0 ? "rdp" : n == 1 ? "negotiate" : n == 2 ? "tls" : "unknown:" + std::to_string(n);
     };
     const auto number = [](std::uint64_t n) { return std::to_string(n); };
-    const auto nla = [](std::uint64_t n) -> std::string { return n == 0 ? "no" : "yes"; };
     if (!emit_num("SecurityLayer", "security_layer", layer) || !emit_num("MinEncryptionLevel", "min_encryption_level", number) ||
-        !emit_num("UserAuthentication", "user_authentication", nla))
+        !emit_num("UserAuthentication", "user_authentication", detail::yes_no_of))
         return false;
     const auto hash = detail::reg_sha1(key, "SSLCertificateSHA1Hash");
     if (hash.state == detail::RegState::unreadable) {
@@ -718,24 +707,8 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
     const std::string scope = "instance=" + std::string(instance);
     FileCtx where = f;
     where.path = f.path + "\\ForceEncryption";
-    const auto n = detail::reg_number(key, "ForceEncryption");
-    bool ok = false;
-    switch (n.state) {
-    case detail::RegState::value:
-        ok = out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "force_encryption",
-                                   n.n == 0 ? "no" : "yes"));
-        break;
-    case detail::RegState::invalid:
-        ok = out.emit(make_setting(where, Role::server, Origin::unknown, 0, scope, "force_encryption", "invalid_type"));
-        break;
-    case detail::RegState::unreadable:
-        ok = detail::emit_unreadable(out, where, Role::server, scope, "force_encryption", n.win_error);
-        break;
-    case detail::RegState::absent:
-        ok = out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault));
-        break;
-    }
-    if (!ok)
+    if (!detail::emit_reg_number(out, where, Role::server, scope, "force_encryption", detail::reg_number(key, "ForceEncryption"),
+                                 detail::yes_no_of, kImplementationDefault))
         return false;
     const auto hash = detail::reg_sha1(key, "Certificate");
     if (hash.state == detail::RegState::unreadable) {

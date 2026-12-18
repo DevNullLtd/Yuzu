@@ -130,6 +130,39 @@ struct RegSha1 {
     return {RegState::invalid, {}, 0};
 }
 
+/// A key whose value could not be read: origin unknown, value `unreadable`, and the source says so (it is never
+/// complete, and no default row stands in for what could not be read).
+[[nodiscard]] inline bool emit_unreadable(Emitter& out, const FileCtx& where, Role role, const std::string& scope,
+                                          std::string key, std::uint32_t win_error = 0) {
+    out.end().note(CoverageState::inaccessible, refusal_reason(win_error));
+    return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::move(key), "unreadable"));
+}
+
+/// A flag held as a number: zero is `no`, anything else `yes`.
+[[nodiscard]] inline const char* yes_no_of(std::uint64_t n) noexcept {
+    return n == 0 ? "no" : "yes";
+}
+
+/// One `key` row from one registry number: the value as `words` spells it, `invalid_type` for a value of another type,
+/// `unreadable` for a failed read (never a default), and `absent_value` as a default row for an absent value. False when
+/// the sink refuses the row.
+template <typename Words>
+[[nodiscard]] inline bool emit_reg_number(Emitter& out, const FileCtx& where, Role role, const std::string& scope,
+                                          std::string_view key, const RegNumber& n, Words&& words,
+                                          std::string_view absent_value) {
+    switch (n.state) {
+    case RegState::value:
+        return out.emit(make_setting(where, role, Origin::explicit_, 0, scope, std::string(key), words(n.n)));
+    case RegState::invalid:
+        return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::string(key), "invalid_type"));
+    case RegState::unreadable:
+        return emit_unreadable(out, where, role, scope, std::string(key), n.win_error);
+    case RegState::absent:
+        break;
+    }
+    return out.emit(make_default(where, role, scope, std::string(key), absent_value));
+}
+
 } // namespace detail
 
 } // namespace yuzu::certificates_protocols

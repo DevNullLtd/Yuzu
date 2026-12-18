@@ -43,14 +43,6 @@ enum class ChildState { read, gone, refused };
     return k.win_error == 0 ? ChildState::read : k.win_error == kErrorFileNotFound ? ChildState::gone : ChildState::refused;
 }
 
-/// A key whose value could not be read: origin unknown, value `unreadable`, and the source says so (it is never
-/// complete, and no default row stands in for what could not be read).
-[[nodiscard]] inline bool emit_unreadable(Emitter& out, const FileCtx& where, Role role, const std::string& scope,
-                                          std::string key, std::uint32_t win_error = 0) {
-    out.end().note(CoverageState::inaccessible, refusal_reason(win_error));
-    return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::move(key), "unreadable"));
-}
-
 /// The locator of one value of one child: the key path, the child and the value name.
 [[nodiscard]] inline FileCtx value_where(const FileCtx& f, const yuzu::agent::win::RegKeyValues& k, std::string_view value_name) {
     FileCtx where = f;
@@ -62,19 +54,8 @@ enum class ChildState { read, gone, refused };
 [[nodiscard]] inline bool emit_yes_no(Emitter& out, const FileCtx& f, Role role, const std::string& scope,
                                       const yuzu::agent::win::RegKeyValues& k, std::string_view value_name,
                                       std::string_view key) {
-    const auto n = reg_number(k, value_name);
-    const FileCtx where = value_where(f, k, value_name);
-    switch (n.state) {
-    case RegState::invalid:
-        return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::string(key), "invalid_type"));
-    case RegState::unreadable:
-        return emit_unreadable(out, where, role, scope, std::string(key), n.win_error);
-    case RegState::absent:
-        return out.emit(make_default(where, role, scope, std::string(key), kOsDefault));
-    case RegState::value:
-        break;
-    }
-    return out.emit(make_setting(where, role, Origin::explicit_, 0, scope, std::string(key), n.n == 0 ? "no" : "yes"));
+    return emit_reg_number(out, value_where(f, k, value_name), role, scope, key, reg_number(k, value_name), yes_no_of,
+                           kOsDefault);
 }
 
 [[nodiscard]] inline std::optional<Role> schannel_role(std::string_view child) {
