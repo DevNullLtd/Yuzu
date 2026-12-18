@@ -36,6 +36,7 @@
 #include <yuzu/agent/win_file_hash.hpp> // make_hash_cancel_flag: the cancel flag is agent-core's to make
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
+#include <utf8_path.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -236,7 +237,7 @@ public:
 private:
     /// Opens the store and starts the worker. May throw: init contains it.
     void start(yuzu::PluginContext& ctx) {
-        std::filesystem::path dir{std::string{ctx.get_config("agent.data_dir")}};
+        std::filesystem::path dir = yuzu::shared::path_from_utf8(ctx.get_config("agent.data_dir"));
         if (dir.empty()) {
 #ifdef _WIN32
             dir = "C:\\ProgramData\\yuzu\\agent";

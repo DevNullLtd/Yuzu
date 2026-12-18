@@ -26,6 +26,7 @@
 #include "local_dispatcher.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "utf8_path.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -529,6 +530,21 @@ TEST_CASE("imprint plugin: a store that cannot be opened leaves the plugin loade
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].rfind("error|store_unavailable: ", 0) == 0);
     CHECK(fs::is_directory(r.store()));
+}
+
+TEST_CASE("imprint plugin: init opens its store in a data directory named outside ASCII", "[imprint][actions]") {
+    ScratchDir parent{"yuzu_test_imprint_utf8_dir_"};
+    const fs::path data = parent.path / fs::path{u8"d\u00e9-\u4e2d"};
+    fs::create_directories(data);
+    auto plugin = load_plugin();
+    REQUIRE(plugin.has_value());
+    // the agent hands the directory over as UTF-8 text on every OS
+    yuzu::agent::StandalonePluginContext ctx{"imprint", {{"agent.data_dir", yuzu::shared::path_to_utf8(data)}}};
+    REQUIRE(plugin->descriptor()->init(ctx.get()) == 0);
+    yuzu::agent::LocalDispatcher dispatcher;
+    CHECK(dispatcher.run(plugin->descriptor(), "configure", {}).rc == 0);
+    plugin->descriptor()->shutdown(ctx.get());
+    CHECK(fs::exists(data / "imprint.db")); // under the directory's own name, not a mangled one
 }
 
 TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", "[imprint][actions]") {

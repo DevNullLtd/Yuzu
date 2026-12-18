@@ -60,6 +60,7 @@
 #include <string_view>
 
 #include "app_usage_parsers.hpp"
+#include <utf8_path.hpp>
 
 #ifdef _WIN32
 #include <win_echo_db_owner_probe.hpp> // the owner / hard-link test Echo applies before it opens
@@ -404,7 +405,7 @@ private:
     // so the platform fallback is reapplied on every call.
     fs::path resolve_db_path() const {
         const std::string dir = data_dir_.empty() ? platform_default_data_dir() : data_dir_;
-        return fs::path{dir} / "echo.db";
+        return yuzu::shared::path_from_utf8(dir) / "echo.db";
     }
 
     int do_summary(yuzu::CommandContext& ctx, yuzu::Params& params) {
