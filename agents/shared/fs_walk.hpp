@@ -115,8 +115,10 @@ struct FileView {
 // ---- the seam an OS leg fills for the on-demand file search ----
 // Pure vocabulary, so the driver and the leg share one spelling; a leg that cannot answer says `other`.
 
-/// What a root path turned out to be when the leg tried to reach it with no link followed.
-enum class RootState { ok, is_link, not_found, not_a_directory, other };
+/// What a root path turned out to be when the leg tried to reach it with no link followed. `network_mount` is a hop the
+/// opener refused because it leaves the root's filesystem for a network one, `permission_denied` a hop or open the OS
+/// refused to this process; an `other` is any failure that is neither.
+enum class RootState { ok, is_link, not_found, not_a_directory, network_mount, permission_denied, other };
 
 /// The facts of one matched regular file, taken from the descriptor of the opened leaf (never from the
 /// name), so they describe the object any extent read then sees. The file is opened and never read.

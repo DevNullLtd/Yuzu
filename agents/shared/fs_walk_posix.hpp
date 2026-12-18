@@ -781,6 +781,10 @@ public:
             return RootState::not_found;
         if (a.err == ENOTDIR)
             return RootState::not_a_directory;
+        if (a.err == EXDEV) // the hop opener refuses a hop onto a network mount
+            return RootState::network_mount;
+        if (a.err == EACCES)
+            return RootState::permission_denied;
         return RootState::other;
     }
 

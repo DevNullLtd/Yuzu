@@ -68,6 +68,8 @@ namespace fsw = ::yuzu::shared::fs_walk;
     case fsw::RootState::not_found: return ProfileRoot::absent;
     case fsw::RootState::is_link: return ProfileRoot::link;
     case fsw::RootState::not_a_directory:
+    case fsw::RootState::network_mount:
+    case fsw::RootState::permission_denied:
     case fsw::RootState::other: break;
     }
     return ProfileRoot::unknown;

@@ -844,7 +844,7 @@ TEST_CASE("fs_walk_posix leg: a pruned mount point is never passed to stat or op
     CHECK(leg.ops.list(mnt, 100).error);
     CHECK_FALSE(leg.facts(mnt, "z.jar").opened);
     CHECK_FALSE(leg.facts(t.root.string(), "mnt").opened);
-    CHECK(leg.root_state(mnt + "/anything") != RootState::ok);
+    CHECK(leg.root_state(mnt + "/anything") == RootState::network_mount);
     CHECK_FALSE(touched());
 
     // the leg never opens a file through FsOps
@@ -870,7 +870,7 @@ TEST_CASE("fs_walk_posix leg: a root whose ancestor is a mount point is acquired
     // the rule is real: put the ancestor in the prune set and the root cannot be reached at all
     const auto refused = search_leg({mnt});
     CHECK(refused.ops.list(inner, 100).error);
-    CHECK(refused.root_state(inner) != RootState::ok);
+    CHECK(refused.root_state(inner) == RootState::network_mount);
 }
 
 TEST_CASE("fs_walk_posix leg: every lookup runs inside around_lookup and nothing else does",
@@ -957,6 +957,25 @@ TEST_CASE("fs_walk_posix leg: root_state tells a link at any component, a missin
     CHECK(st((t.root / "d" / "f.txt").string()) == RootState::not_a_directory);
     CHECK(st((t.root / "d" / "f.txt" / "x").string()) == RootState::not_a_directory);
     CHECK(st("relative") == RootState::other);
+}
+
+TEST_CASE("fs_walk_posix leg: a root the account may not open is permission_denied, not other",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "locked" / "sub"));
+    REQUIRE(fs::create_directories(t.root / "open"));
+    const ModeGuard guard{t.root / "locked"};
+    REQUIRE(::chmod((t.root / "locked").c_str(), 0000) == 0);
+    const UnprivilegedAccount account;
+    if (!account.ok())
+        SKIP("the effective uid could not be dropped to an unprivileged account");
+    const auto leg = search_leg();
+    // The control: the account still reaches the tree, so the refusal below is the mode and nothing else.
+    if (leg.root_state((t.root / "open").string()) != RootState::ok)
+        SKIP("the temp tree cannot be reached by an unprivileged account");
+    CHECK(leg.root_state((t.root / "locked").string()) == RootState::permission_denied);
+    CHECK(leg.root_state((t.root / "locked" / "sub").string()) == RootState::permission_denied); // below the refused hop
+    CHECK(leg.root_state((t.root / "nope").string()) == RootState::not_found); // missing is not a refusal
 }
 
 TEST_CASE("fs_walk_posix leg: facts opens the leaf under the cached parent, follows no link, waits on no FIFO",

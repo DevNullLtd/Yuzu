@@ -342,6 +342,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                 out.root_error = RequestError::root_not_a_directory;
                 return out;
             case fsw::RootState::ok:
+            case fsw::RootState::network_mount:
+            case fsw::RootState::permission_denied:
             case fsw::RootState::other: // the walk's own root gap says the rest
                 break;
             }
