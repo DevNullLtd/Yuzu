@@ -135,7 +135,7 @@ WindowsFacts read_windows_facts() {
     // no volume and says why; the plan then walks no drive.
     const auto names = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
     if (const auto gap = cd::bounded_gap(names.status)) {
-        out.volumes_cause = gap->reason;
+        out.volumes_cause = std::string(gap->reason.view());
     } else if (names.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete) {
         out.volumes_cause = "read_failed";
     } else {
@@ -151,7 +151,7 @@ WindowsFacts read_windows_facts() {
     // did not answer is a failed list, and its coverage names the cause.
     const auto listing = yuzu::agent::win::read_profile_list(yuzu::agent::win::kProfileListDeadline);
     if (const auto gap = cd::bounded_gap(listing.status)) {
-        out.profiles.cause = gap->reason;
+        out.profiles.cause = std::string(gap->reason.view());
         return out;
     }
     out.profiles.root_rc = listing.root_rc;
