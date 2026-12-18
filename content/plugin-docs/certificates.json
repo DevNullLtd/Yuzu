@@ -2776,6 +2776,7 @@
       "tests/unit/test_certificates_linux_store.cpp",
       "tests/unit/test_certificates_macos.cpp",
       "tests/unit/test_certificates_macos_actions.cpp",
+      "tests/unit/test_certificates_pipeline_table.cpp",
       "tests/unit/test_certificates_profiles.cpp",
       "tests/unit/test_certificates_protocols_action.cpp",
       "tests/unit/test_certificates_protocols_legs.cpp",
