@@ -684,6 +684,10 @@ enum class RefusalAsk { None, SendPermission, CreatorAccount, KillSwitch };
     case Reason::SecretNotConfigured:
     case Reason::SecretUnavailable:
     case Reason::SecretNotUtf8:
+    // Four-eyes P1: a file search slice is a read-only row, which the four-eyes check never
+    // refuses; if a row were ever reclassified the job is held, never ended, on this answer.
+    case Reason::SecondPersonRequired:
+    case Reason::FourEyesStateUnknown:
         return RefusalAsk::None;
     }
     return RefusalAsk::None;

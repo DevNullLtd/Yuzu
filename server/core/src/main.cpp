@@ -29,6 +29,7 @@
 
 #include "oidc_egress_policy.hpp"
 #include "secret_file.hpp"        // --postgres-dsn-file / --oidc-client-secret-file (#5272)
+#include "server_four_eyes_options.hpp"
 #include "server_gateway_peer_options.hpp"
 #include "server_guardian_reconcile_options.hpp"
 #include "server_ota_options.hpp"
@@ -541,6 +542,11 @@ int main(int argc, char* argv[]) {
     // by test_server_gateway_peer_options.cpp. The cross-flag decision (which
     // combination may boot) is made in ServerImpl::run() after certificate bootstrap.
     register_gateway_peer_options(app, cfg);
+
+    // Four-eyes (two-person integrity) P1, ADR-1009: the preview flag and the acknowledge-disable
+    // option. Registered from server_four_eyes_options.hpp so names, env spellings and defaults
+    // are pinned by test_four_eyes_state.cpp. The boot decision is FourEyesState::boot.
+    register_four_eyes_options(app, cfg);
 
     // WP01: proof of identity when an already-enrolled agent id re-registers
     // (agent_reregistration_gate.hpp). Default `audit` for one release: decide and count, admit as

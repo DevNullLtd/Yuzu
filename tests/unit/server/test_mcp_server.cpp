@@ -26843,7 +26843,9 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
           "reason and the shared text, not no_agents_reached",
           "[mcp][integration][execute][dispatch_secrets]") {
     for (const auto reason : {yuzu::server::detail::DispatchDenialReason::SecretNotConfigured,
-                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable}) {
+                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable,
+                              yuzu::server::detail::DispatchDenialReason::SecondPersonRequired,
+                              yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown}) {
         McpTestServer ts; // a fresh server per reason: start_with_dispatch is once per server
         auto dispatch = [reason](const std::string&, const std::string&,
                                  const std::vector<std::string>&, const std::string&,
@@ -26870,7 +26872,8 @@ TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_
         const auto message = sc["message"].get<std::string>();
         CHECK(message.find("example.secret_check") != std::string::npos);
         CHECK(message.find("no agents") == std::string::npos);
-        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable)
+        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable ||
+            reason == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown)
             CHECK(sc["retry_after_ms"] == 5000);
         else
             CHECK(sc["retry_after_ms"].is_null());
@@ -28167,6 +28170,48 @@ TEST_CASE("MCP #3687: Forbidden denial is discriminated, dispatch_fn NOT invoked
     REQUIRE_FALSE(ts.audit_log.empty());
     CHECK(ts.audit_log.back() == "mcp.execute_instruction|denied");
     CHECK(ts.audit_details.back().find("reason=forbidden") != std::string::npos);
+}
+
+TEST_CASE("MCP four-eyes: the pre-dispatch dry run answers both four-eyes reasons by cause, the "
+          "unreadable-state one with retry_after_ms 5000 (C-1), dispatch_fn NOT invoked",
+          "[mcp][integration][execute][3687][four_eyes]") {
+    using R = yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {R::SecondPersonRequired, R::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        yuzu::MetricsRegistry reg;
+        McpTestServer ts;
+        ts.metrics_for_test = &reg;
+        ts.authorize_dispatch_fn_for_test = deny_with(reason, "Infrastructure",
+                                                      yuzu::server::authz::Operation::Write);
+        bool dispatched = false;
+        auto dispatch = [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                            const std::string&,
+                            const std::unordered_map<std::string, std::string>&,
+                            const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            dispatched = true;
+            return {.sent = 1, .command_id = "cmd"};
+        };
+        ts.start_with_dispatch(dispatch, "operator");
+
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"execute_instruction","arguments":{"plugin":"os_info","action":"version"}}})");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] ==
+              (reason == R::SecondPersonRequired ? yuzu::server::mcp::kPermissionDenied
+                                                 : yuzu::server::mcp::kInternalError));
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["reason"] == token);
+        if (reason == R::FourEyesStateUnknown)
+            CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+        else
+            CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+        CHECK_FALSE(dispatched);
+        CHECK(reg.counter("yuzu_server_dispatch_denied_total", {{"reason", token}}).value() == 1.0);
+    }
 }
 
 TEST_CASE("MCP #3687: ApprovalRequired denial is discriminated (NOT the kApprovalRequired "
@@ -62536,6 +62581,8 @@ struct WfMcpFx {
     int dispatches{0};
     int authorize_calls{0};
     std::optional<int> deny_gated_from; // 0-based authorizer call index; unset == admit everything
+    // The reason the denied pair answers with (default ApprovalRequired).
+    std::optional<yuzu::server::detail::DispatchDenialReason> deny_reason;
     // 1-based index of the dispatch whose send fan-out throws on its 3rd send (two sends were
     // accepted first); unset == never throws.
     std::optional<int> throw_on_dispatch;
@@ -62707,8 +62754,9 @@ struct WfMcpFx {
                 on_authorize(n);
             if (deny_gated_from && n >= *deny_gated_from && plugin == "filesystem")
                 return std::unexpected(yuzu::server::detail::DispatchDenial{
-                    yuzu::server::detail::DispatchDenialReason::ApprovalRequired, "FileRetrieval",
-                    yuzu::server::authz::Operation::Write});
+                    deny_reason.value_or(
+                        yuzu::server::detail::DispatchDenialReason::ApprovalRequired),
+                    "FileRetrieval", yuzu::server::authz::Operation::Write});
             static constexpr yuzu::server::CommandCapability kRow{
                 .plugin = "unused",
                 .action = "unused",
@@ -63623,6 +63671,43 @@ TEST_CASE("MCP execute_workflow: an untiered session is refused by the handler's
     CHECK(fx.dispatches == 2);
 }
 
+TEST_CASE("MCP execute_workflow: the precheck answers both four-eyes reasons by cause, the "
+          "unreadable-state one retryable with retry_after_ms 5000, and sends nothing (C-2)",
+          "[mcp][pg][workflow][twin][security][authorize][four_eyes]") {
+    using R = yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {R::SecondPersonRequired, R::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        YUZU_REQUIRE_PG_DB_TPL(instr_db, mcp_instr_tpl);
+        pg::PgPool instr_pool{{.conninfo = instr_db.dsn(), .size = 2}};
+        yuzu::server::InstructionStore store(instr_pool);
+        REQUIRE(store.is_open());
+        yuzu::test::ApprovalManagerPg appr_bundle;
+        yuzu::server::ApprovalManager& appr = *appr_bundle;
+        WfMcpFx fx;
+        fx.seed(store);
+        fx.deny_gated_from = 0;
+        fx.deny_reason = reason;
+        McpTestServer ts;
+        fx.wire(ts, store, appr);
+        ts.start_with_dispatch(fx.dispatch_fn());
+        auto refused = ts.call(wf_exec_call(R"({"workflow_id":"wf-1","agent_ids":["a1"]})", 1));
+        REQUIRE(refused);
+        INFO(refused->body);
+        const auto j = nlohmann::json::parse(refused->body);
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["data"].value("reason", "") == token); // never dispatch_denied
+        if (reason == R::SecondPersonRequired) {
+            CHECK(j["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+            CHECK(j["error"]["data"]["retry_after_ms"].is_null());
+        } else {
+            CHECK(j["error"]["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(j["error"]["data"]["retry_after_ms"] == 5000);
+        }
+        CHECK(fx.dispatches == 0);
+        CHECK(fx.run_calls == 0);
+    }
+}
 
 // ── idempotent execute (#2146) ────────────────────────────────────────────────────────────────
 

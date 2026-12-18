@@ -54,11 +54,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     (void)cert::decode_csr(in);
     (void)cert::decode_attr_cert(in);
     (void)cert::decode_cvc(in);
-    (void)cert::decode_ctl(in);
-    (void)cert::decode_timestamp_token(in);
-    if (const auto signed_data = cert::cms::read_signed_data(in))
+    auto budget = cert::production_budget({}, {});
+    (void)cert::decode_ctl(in, budget);
+    (void)cert::decode_timestamp_token(in, budget);
+    if (const auto signed_data = cert::cms::read_signed_data(in, budget))
         inside(signed_data->econtent, in);
-    const auto lists = cert::efi::parse_signature_lists(in);
+    const auto lists = cert::efi::parse_signature_lists(in, budget);
     for (const auto& entry : lists.x509)
         inside(entry.der, in);
     return 0;
