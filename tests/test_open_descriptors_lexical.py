@@ -47,8 +47,11 @@ WIN_TU = "agents/core/src/open_descriptor_read_win.cpp"
 PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
 WIN_CORE = "agents/shared/open_descriptors_win.hpp"
 LANE = "agents/core/src/open_descriptor_probe_lane.hpp"
+# open_descriptors.hpp is the umbrella over the model, Linux and macOS headers: every rule scans all four.
 SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp",
-          "agents/shared/proc_visibility.hpp", WIN_CORE, LANE)
+          "agents/shared/proc_visibility.hpp", WIN_CORE, LANE,
+          "agents/shared/open_descriptors_model.hpp", "agents/shared/open_descriptors_linux.hpp",
+          "agents/shared/open_descriptors_macos.hpp")
 AGENTS = "agents"
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".mm", ".m"}
@@ -374,7 +377,7 @@ def win_self_check(win: str) -> list[str]:
 
 # ── the pure headers, the probe lane, and the rest of agents/ ───────────────
 # The model and the Windows assembly are tested on every host: no Windows header or type.
-PORTABLE = (SHARED[0], WIN_CORE)
+PORTABLE = (SHARED[0], WIN_CORE, *SHARED[5:])
 WINDOWS_TEXT = re.compile(r"#\s*include\s*<(?:windows|winsock2|ws2tcpip|winternl|winioctl|iphlpapi)\.h>|"
                           r"\b(?:HANDLE|DWORD|NTSTATUS)\b")
 # The lane's thread is detached once and never joined, and it releases nothing by hand or log.
