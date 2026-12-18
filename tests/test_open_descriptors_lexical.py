@@ -503,9 +503,14 @@ LANE_DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
 # A job is made once, after the cap and the thread were checked: what a refused one would own is
 # released on the caller's thread.
 LANE_MAKE = re.compile(r"\bmake\s*\(\s*\)")
-LANE_ADMISSION = re.compile(r"parked\s*\(\s*\)\s*>=\s*max_parked_\s*\|\|\s*\(\s*!\s*state_\s*&&\s*!\s*start"
-                            r"\s*\(\s*\)\s*\)\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*ProbeMiss\s*::\s*"
-                            r"no_lane\s*\)\s*;.*?\bmake\s*\(\s*\)", re.S)
+LANE_ADMISSION = re.compile(r"\bconst\s+auto\s+admission\s*=\s*registry_\s*->\s*admit\s*\(\s*max_parked_\s*\)\s*;"
+                            r"\s*if\s*\(\s*!\s*admission\s*\|\|\s*\(\s*!\s*state_\s*&&\s*!\s*start\s*\(\s*\)\s*\)"
+                            r"\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*ProbeMiss\s*::\s*no_lane\s*\)\s*;"
+                            r".*?\bmake\s*\(\s*\)", re.S)
+# The cap is one reservation across every lane of a registry: the parked threads and the asks in
+# flight are counted together, so two lanes cannot each park up to it.
+LANE_RESERVATION = re.compile(r"\bif\s*\(\s*parked_\s*\+\s*asking_\s*>=\s*max\s*\)\s*return\s+std\s*::\s*nullopt\s*;"
+                              r"\s*\+\+\s*asking_\s*;")
 # A right to another process's handles, and a duplication whose source is not this process.
 FOREIGN_RIGHTS = ("PROCESS_DUP_HANDLE", "PROCESS_ALL_ACCESS", "NtDuplicateObject", "ZwDuplicateObject")
 FOREIGN_RIGHT = re.compile(rf"\b({'|'.join(FOREIGN_RIGHTS)})\b")
@@ -525,6 +530,8 @@ def scope_findings(shared: dict[str, str], others: dict[str, str]) -> list[str]:
         out.append(f"{LANE}: exactly one detach")
     if len(LANE_MAKE.findall(lane)) != 1 or not LANE_ADMISSION.search(lane):
         out.append(f"{LANE}: a job is made once, only after the lane admitted it")
+    if len(LANE_RESERVATION.findall(lane)) != 1:
+        out.append(f"{LANE}: the cap counts the parked threads and the asks in flight together")
     for path in INCLUDE.findall(lexh.lex(shared[LANE])):
         if "." in path or "/" in path:
             out.append(f"{LANE}: includes {path}: the lane is std only")
@@ -549,12 +556,20 @@ def scope_self_check(shared: dict[str, str]) -> list[str]:
         if not any(expected in f for f in scope_findings(mutated, {})):
             errs.append(f"self-check: did not flag the scope mutant: {name}")
     made = "std::optional<Job> made = make();"
-    for name, mutate in (
+    for name, mutate, expected in (
             ("a job made before admission",
-             lambda src: src.replace(made, "").replace("if (registry_->parked()", made + " if (registry_->parked()")),
-            ("an admission past the cap", lambda src: src.replace(">= max_parked_", "> max_parked_"))):
+             lambda src: src.replace(made, "").replace("const auto admission", made + " const auto admission"),
+             "only after the lane"),
+            ("an admission past the cap", lambda src: src.replace("admit(max_parked_)", "admit(max_parked_ + 1)"),
+             "only after the lane"),
+            ("an ask that is never admitted", lambda src: src.replace("!admission ||", ""), "only after the lane"),
+            ("a cap that counts the parked alone", lambda src: src.replace("parked_ + asking_ >= max", "parked_ >= max"),
+             "asks in flight"),
+            ("a cap one past", lambda src: src.replace("parked_ + asking_ >= max", "parked_ + asking_ > max"),
+             "asks in flight"),
+            ("an ask not counted", lambda src: src.replace("++asking_;", ""), "asks in flight")):
         mutated = dict(shared, **{LANE: mutate(shared[LANE])})
-        if mutated[LANE] == shared[LANE] or not any("only after the lane" in f for f in scope_findings(mutated, {})):
+        if mutated[LANE] == shared[LANE] or not any(expected in f for f in scope_findings(mutated, {})):
             errs.append(f"self-check: did not flag the lane mutant: {name}")
     other = "agents/core/src/x.cpp"
     for name, text, expected in (

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <future>
 #include <list>
@@ -744,4 +745,53 @@ TEST_CASE("probe lane: a move-only answer is delivered once and destroyed on the
     REQUIRE(registry->wait_idle(soon()) == 0);
     REQUIRE(dropped->read().size() == 2);
     CHECK(dropped->read()[1] != std::this_thread::get_id());
+}
+
+// ── one cap across the lanes of a registry ──────────────────────────────────
+
+TEST_CASE("probe lane: an ask in flight on one lane counts against the cap of another",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto trace = std::make_shared<Trace>();
+    std::promise<void> release_parked;
+    std::promise<void> release_asking;
+    std::promise<void> made_asking;
+    std::optional<std::expected<std::string, ProbeMiss>> asking_answer;
+    std::thread asking;
+    {
+        // One thread of the cap of two is parked, on its own lane.
+        ProbeLane<FakeJob> parked_lane{registry, 2};
+        REQUIRE_FALSE(parked_lane.ask({}, kStall,
+                                      make_job(trace, release_parked.get_future().share(), 1)));
+        CHECK(registry->parked() == 1);
+
+        // A second lane's ask is in flight on a job that waits: it may park too.
+        ProbeLane<FakeJob> asking_lane{registry, 2};
+        asking = std::thread([&] {
+            asking_answer = asking_lane.ask({}, kLong, [&]() noexcept -> std::optional<FakeJob> {
+                made_asking.set_value();
+                return FakeJob{trace, release_asking.get_future().share(), 1};
+            });
+        });
+        REQUIRE(made_asking.get_future().wait_for(kLong) == std::future_status::ready);
+
+        // So a third ask finds the cap reached: the parked thread and the one in flight make two.
+        ProbeLane<FakeJob> third_lane{registry, 2};
+        int made = 0;
+        const auto refused = third_lane.ask({}, kLong, make_job(trace, {}, 0, &made));
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error() == ProbeMiss::no_lane);
+        CHECK(made == 0);
+
+        // Once the ask in flight has answered its place is free again.
+        release_asking.set_value();
+        asking.join();
+        REQUIRE(asking_answer);
+        CHECK(*asking_answer);
+        CHECK(third_lane.ask({}, kLong, make_job(trace, {}, 0, &made)));
+        CHECK(made == 1);
+        release_parked.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK(registry->parked() == 0);
 }

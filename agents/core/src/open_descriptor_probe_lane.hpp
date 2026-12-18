@@ -85,10 +85,37 @@ struct HeldEntry {
 /// Each lane and each lane thread holds a reference, so it outlives a parked thread.
 class ProbeRegistry {
 public:
+    /// One ask's place among the parked threads, held until the ask ends: after a retire counted
+    /// its thread, so the place is never free while the thread is uncounted.
+    class Admission {
+    public:
+        explicit Admission(ProbeRegistry& registry) noexcept : registry_(registry) {}
+        Admission(const Admission&) = delete;
+        Admission& operator=(const Admission&) = delete;
+        ~Admission() {
+            const std::lock_guard lock{registry_.mutex_};
+            --registry_.asking_;
+        }
+
+    private:
+        ProbeRegistry& registry_;
+    };
+
     /// The retired threads whose job is not destroyed yet: what the cap counts.
     [[nodiscard]] std::size_t parked() const {
         const std::lock_guard lock{mutex_};
         return parked_;
+    }
+    /// One reservation across every lane of this registry: the parked threads and the asks in
+    /// flight, each of which may park, together stay under `max`. Empty at the cap.
+    [[nodiscard]] std::optional<Admission> admit(std::size_t max) {
+        {
+            const std::lock_guard lock{mutex_};
+            if (parked_ + asking_ >= max)
+                return std::nullopt;
+            ++asking_;
+        }
+        return std::optional<Admission>{std::in_place, *this};
     }
     /// Whether a listed probe is of the handle `key` names, or `key` is a handle some job holds
     /// (the same pid and value, until its close returned). A probe is unlisted before its job
@@ -185,6 +212,7 @@ private:
     std::list<ProbeKey> listed_;
     std::list<HeldEntry> held_;
     std::size_t parked_{0};
+    std::size_t asking_{0}; ///< the asks that hold an Admission
     std::size_t threads_{0};
     std::uint64_t last_ticket_{0};
 };
@@ -240,8 +268,8 @@ struct ProbeThreadCount {
 /// answers, `Job::held_ticket() const noexcept` is the ticket of the duplicate it holds (0: none),
 /// read once the factory has run; its destructor releases what the job owns. The thread starts at the
 /// first ask and ends when the lane is destroyed. `run` reads `retired` before its first query and
-/// between the others, and stops once it is set.
-/// The cap on parked threads is read before each ask, so it is exact while one lane asks at a time.
+/// between the others, and stops once it is set. An ask takes an Admission from the registry before
+/// any job is made, so the parked threads of every lane on it stay at or under the cap together.
 template <class Job> class ProbeLane {
 public:
     using Answer = std::invoke_result_t<decltype(&Job::run), Job&, const std::atomic<bool>&>;
@@ -274,7 +302,8 @@ public:
                                          Make&& make) {
         static_assert(std::is_nothrow_invocable_r_v<std::optional<Job>, Make&>,
                       "a throw would release a half-made job on this thread");
-        if (registry_->parked() >= max_parked_ || (!state_ && !start()))
+        const auto admission = registry_->admit(max_parked_); // held until this ask ends
+        if (!admission || (!state_ && !start()))
             return std::unexpected(ProbeMiss::no_lane);
         const std::shared_ptr<State> state = state_; // held past a retire
         std::unique_lock lock{state->mutex};         // before the job: nothing may fail after it
