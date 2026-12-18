@@ -610,6 +610,17 @@ public:
     /// The store-wide digest position. A missing or negative key is an error, never a default.
     [[nodiscard]] std::expected<DigestCursor, std::string> digest_cursor();
 
+    /// The facts that decide the volume's state (imprint_verdict.hpp), counted from the store in one read.
+    /// `capped` is the stored state reading capped.
+    [[nodiscard]] std::expected<VolumeFacts, std::string> volume_facts(int64_t volume_id);
+    /// Reads the volume's facts, writes the state and last clean pass they say wherever those differ from the stored
+    /// ones, in one transaction, and answers what it read. None when the fence is stale: nothing was written.
+    [[nodiscard]] std::expected<std::optional<VolumeFacts>, std::string>
+    settle_volume_state(const WriteFence& fence, int64_t volume_id, int64_t now);
+    /// What the whole device holds, for an answer's verdict (`verdict_of`): every volume by state, and the coverage
+    /// rows and file states of the volumes the index walks, each under its D13 reason.
+    [[nodiscard]] std::expected<DeviceFacts, std::string> device_facts();
+
     /// Records (or refreshes) one uncovered scope. One row per volume, scope, kind and reason. `pass` stamps the row
     /// (0 is a standing row, written by the policy or the plan, which a row of a pass never takes over); a count
     /// reason adds to a row of the same pass and replaces one of another.
@@ -695,6 +706,12 @@ private:
     StorageBytes storage_bytes_locked();
     std::expected<void, std::string> set_volume_state_locked(int64_t volume_id, VolumeState state,
                                                              int64_t now);
+    /// The facts of a volume; `cap_holds` overrides the stored state's reading of the cap.
+    std::expected<VolumeFacts, std::string> volume_facts_locked(int64_t volume_id,
+                                                                std::optional<bool> cap_holds = std::nullopt);
+    /// volume_state_after and coverage_generation_after applied, writing only what differs; answers the facts read.
+    std::expected<VolumeFacts, std::string> settle_volume_locked(int64_t volume_id, int64_t now,
+                                                                 std::optional<bool> cap_holds = std::nullopt);
     std::expected<int64_t, std::string> upsert_volume_locked(std::string_view volume_key,
                                                              std::string_view mount_path,
                                                              std::string_view fs_type, bool tag_capable,

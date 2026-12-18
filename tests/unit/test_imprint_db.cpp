@@ -1463,6 +1463,116 @@ TEST_CASE("imprint db: a pass that reaches its end retires the rows an earlier p
     CHECK(rows() == "/vol/a/d1 evicted p2 n2; /vol/a/own excluded p0 n0; /vol/a/skip excluded p0 n0");
 }
 
+TEST_CASE("imprint db: a volume's facts are counted from the store and settled into its state",
+          "[imprint][db][verdict]") {
+    Store s{"yuzu_test_imprint_settle_"};
+    fill(s, 2, 1, 20, 1000);
+    const auto fence = fence_now(*s.db);
+    const auto stale = fence_now(*s.db);
+    {
+        SettingsChange change;
+        change.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE(s.db->update_settings(change).has_value()); // the fence taken above is stale now
+    }
+    const auto live = fence_now(*s.db);
+    const auto at = [&](int64_t pass, BaselinePhase phase) {
+        auto p = position(live, "c");
+        p.phase = phase;
+        p.pass = pass;
+        return p;
+    };
+    // A volume added and not yet walked reads its baseline.
+    auto facts = *s.db->volume_facts(s.volume);
+    CHECK(facts.pass == 1);
+    CHECK(facts.walking);
+    CHECK(facts.state == VolumeState::building);
+    CHECK_FALSE(facts.capped);
+
+    // A second pass that ended with a gap, a failed scope, an evicted directory and a doomed one.
+    REQUIRE(*s.db->apply_enumeration(live, s.volume, {},
+                                     std::vector<CoverageNote>{{"/vol/a/g", CoverageKind::gap, "stalled", 0},
+                                                               {"/vol/a/f", CoverageKind::failed, "entry_unreadable", 2},
+                                                               {"/vol/a/x", CoverageKind::excluded, "operator_excluded", 1}},
+                                     at(2, BaselinePhase::enumerated), 10) == EnumerationStore::stored);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 11).has_value());
+    const auto doomed = std::vector<int64_t>{*s.db->ensure_dir(s.volume, s.root, "d1", 1, 1)};
+    REQUIRE(*s.db->doom_dirs(live, s.volume, doomed) == FencedWrite::stored);
+    facts = *s.db->volume_facts(s.volume);
+    CHECK(facts.pass == 2);
+    CHECK_FALSE(facts.walking);
+    CHECK(facts.gaps == 1);
+    CHECK(facts.failed == 1);
+    CHECK(facts.evicted == 1);
+    CHECK(facts.unadmitted == 0); // an excluded row is no fact about the pass
+    CHECK(facts.doomed_dirs == 1);
+
+    // A stale fence settles nothing; a live one writes the state the facts say, once.
+    CHECK_FALSE(s.db->settle_volume_state(stale, s.volume, 20)->has_value());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::building);
+    const auto settled = s.db->settle_volume_state(live, s.volume, 21);
+    REQUIRE(settled->has_value());
+    CHECK((*settled)->state == VolumeState::building); // what it read: the state before
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    CHECK(s.db->volume(s.volume)->state_changed_at == 21);
+    CHECK(s.db->volume(s.volume)->coverage_generation == 0);
+    REQUIRE(s.db->settle_volume_state(live, s.volume, 22)->has_value());
+    CHECK(s.db->volume(s.volume)->state_changed_at == 21); // nothing differed: nothing was written
+
+    // Once nothing is left out the pass reads current and its number is the last clean pass.
+    REQUIRE(*s.db->apply_enumeration(live, s.volume, {}, {}, at(3, BaselinePhase::enumerated), 30) ==
+            EnumerationStore::stored); // retires pass 2's rows
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM coverage WHERE kind IN ('gap', 'failed', 'evicted', 'unadmitted'); "
+                            "UPDATE dirs SET doomed = 0");
+    }
+    REQUIRE(s.db->settle_volume_state(live, s.volume, 31)->has_value());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+    CHECK(s.db->volume(s.volume)->coverage_generation == 3);
+    CHECK(s.db->volume(s.volume)->state_changed_at == 31);
+    // The cap holding reads capped, and the facts read it from the stored state.
+    REQUIRE(s.db->set_volume_state(s.volume, VolumeState::capped, 40).has_value());
+    CHECK(s.db->volume_facts(s.volume)->capped);
+    REQUIRE(s.db->settle_volume_state(live, s.volume, 41)->has_value());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+}
+
+TEST_CASE("imprint db: the device's facts count each row and file under its reason", "[imprint][db][verdict]") {
+    Store s{"yuzu_test_imprint_device_facts_"};
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ntfs", false, 2);
+    const auto gone = *s.db->upsert_volume("vol-c", "/vol/c", "ntfs", false, 3);
+    fill(s, 1, 6, 20, 1000);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'unreadable' WHERE file_row IN (1, 2); "
+                            "UPDATE files SET hash_state = 'unstable' WHERE file_row = 3; "
+                            "UPDATE files SET hash_state = 'skipped' WHERE file_row IN (4, 5)");
+    }
+    REQUIRE(s.db->set_volume_state(other, VolumeState::unsupported, 4).has_value());
+    REQUIRE(s.db->set_volume_state(gone, VolumeState::detached, 5).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/p", CoverageKind::excluded, "placeholder", 7, 6).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/o", CoverageKind::excluded, "operator_excluded", 1, 6).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/s", CoverageKind::gap, "walk_stalled", 0, 6).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/e", CoverageKind::evicted, "", 9, 6).has_value());
+    // A volume the index does not walk is counted by its state alone.
+    REQUIRE(s.db->record_coverage(other, "/vol/b", CoverageKind::excluded, "not_fixed", 1, 6).has_value());
+    const auto facts = s.db->device_facts();
+    REQUIRE(facts.has_value());
+    const auto verdict = verdict_of(*facts);
+    CHECK_FALSE(verdict.complete);
+    CHECK(verdict.count(Reason::placeholder) == 7);
+    CHECK(verdict.count(Reason::excluded) == 1);
+    CHECK(verdict.count(Reason::failed) == 1);
+    CHECK(verdict.count(Reason::evicted) == 9);
+    CHECK(verdict.count(Reason::pending) == 1);
+    CHECK(verdict.count(Reason::unreadable) == 2);
+    CHECK(verdict.count(Reason::unstable) == 1);
+    CHECK(verdict.count(Reason::skipped) == 2);
+    CHECK(verdict.count(Reason::unsupported) == 1);
+    CHECK(verdict.count(Reason::detached) == 1);
+    CHECK(verdict.count(Reason::reconciling) == 1); // the volume that is still building
+}
+
 TEST_CASE("imprint db: absent_in_range answers the stored names and directories a listing lacks",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_absent_"};
@@ -2171,6 +2281,12 @@ TEST_CASE("imprint db: the pending and child directory selections use no tempora
     CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND (size, file_row) > (1, 1) "
                      "ORDER BY size, file_row LIMIT 1")
               .find("files_pending_by_size") != std::string::npos);
+    // The verdict's counts of the files left out and of those pending read an index each, never the table.
+    CHECK(explain(s, "SELECT count(*) FROM files WHERE hash_state = 'pending'").find("files_pending_by_size") !=
+          std::string::npos);
+    CHECK(explain(s, "SELECT count(*) FROM files WHERE hash_state IN ('unreadable', 'unstable', 'skipped') GROUP BY "
+                     "hash_state")
+              .find("files_left_out") != std::string::npos);
 }
 
 TEST_CASE("imprint db: a directory's children are found by parent through an index, never a scan of every directory",

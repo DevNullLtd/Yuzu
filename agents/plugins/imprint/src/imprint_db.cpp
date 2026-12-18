@@ -259,6 +259,9 @@ constexpr const char* kCreateSchema = R"(
     );
     CREATE INDEX IF NOT EXISTS files_by_sha256 ON files(sha256) WHERE sha256 IS NOT NULL;
     CREATE INDEX IF NOT EXISTS files_pending_by_size ON files(size) WHERE hash_state = 'pending';
+    -- The files that stay partial with their reason: counted for an answer's verdict without reading the table.
+    CREATE INDEX IF NOT EXISTS files_left_out ON files(hash_state)
+        WHERE hash_state IN ('unreadable', 'unstable', 'skipped');
 
     -- One row per name of a file: a hard-linked file has several.
     CREATE TABLE IF NOT EXISTS paths (
@@ -1246,6 +1249,124 @@ std::expected<void, std::string> run_write(sqlite3* db, const char* sql, const A
 }
 
 } // namespace
+
+std::expected<VolumeFacts, std::string> ImprintDb::volume_facts_locked(int64_t volume_id,
+                                                                       std::optional<bool> cap_holds) {
+    const auto record = volume_locked(volume_id);
+    if (!record)
+        return std::unexpected(std::move(record.error()));
+    VolumeFacts f;
+    f.state = record->state;
+    f.coverage_generation = record->coverage_generation;
+    f.capped = cap_holds.value_or(record->state == VolumeState::capped);
+    // No progress row: the volume was added and its baseline has not begun.
+    const auto progress = select_pairs(
+        db_.get(), "SELECT pass, phase = 'enumerating' FROM baseline_progress WHERE volume_id = ?1", volume_id);
+    if (!progress)
+        return std::unexpected(std::move(progress.error()));
+    if (!progress->empty()) {
+        f.pass = progress->front().first;
+        f.walking = progress->front().second != 0;
+    }
+    const auto doomed = select_pairs(db_.get(), "SELECT count(*), 0 FROM dirs WHERE volume_id = ?1 AND doomed = 1",
+                                     volume_id);
+    if (!doomed)
+        return std::unexpected(std::move(doomed.error()));
+    f.doomed_dirs = doomed->front().first;
+    // A row is a scope the volume does not vouch for: of a pass before the current one it was retired when this one
+    // ended, so the rows left are the standing ones and this pass's.
+    const auto rows = select_pairs(
+        db_.get(),
+        "SELECT CASE kind WHEN 'gap' THEN 0 WHEN 'failed' THEN 1 WHEN 'evicted' THEN 2 ELSE 3 END, count(*) "
+        "FROM coverage WHERE volume_id = ?1 AND kind <> 'excluded' GROUP BY 1",
+        volume_id);
+    if (!rows)
+        return std::unexpected(std::move(rows.error()));
+    for (const auto& [kind, count] : *rows) {
+        (kind == 0 ? f.gaps : kind == 1 ? f.failed : kind == 2 ? f.evicted : f.unadmitted) = count;
+    }
+    return f;
+}
+
+std::expected<VolumeFacts, std::string> ImprintDb::settle_volume_locked(int64_t volume_id, int64_t now,
+                                                                        std::optional<bool> cap_holds) {
+    auto facts = volume_facts_locked(volume_id, cap_holds);
+    if (!facts)
+        return facts;
+    const VolumeState state = volume_state_after(*facts);
+    if (state != facts->state) {
+        if (auto r = set_volume_state_locked(volume_id, state, now); !r)
+            return std::unexpected(std::move(r.error()));
+    }
+    const int64_t generation = coverage_generation_after(*facts);
+    if (generation != facts->coverage_generation) {
+        if (auto r = run_write(db_.get(), "UPDATE volumes SET coverage_generation = ?2 WHERE volume_id = ?1",
+                               volume_id, generation);
+            !r)
+            return std::unexpected(std::move(r.error()));
+    }
+    return facts;
+}
+
+std::expected<VolumeFacts, std::string> ImprintDb::volume_facts(int64_t volume_id) {
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    return volume_facts_locked(volume_id);
+}
+
+std::expected<std::optional<VolumeFacts>, std::string>
+ImprintDb::settle_volume_state(const WriteFence& fence, int64_t volume_id, int64_t now) {
+    return in_write_txn([&]() -> std::expected<std::optional<VolumeFacts>, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return std::optional<VolumeFacts>{};
+        auto facts = settle_volume_locked(volume_id, now);
+        if (!facts)
+            return std::unexpected(std::move(facts.error()));
+        return std::optional<VolumeFacts>{*facts};
+    });
+}
+
+std::expected<DeviceFacts, std::string> ImprintDb::device_facts() {
+    DeviceFacts facts;
+    const auto stored = volumes();
+    if (!stored)
+        return std::unexpected(stored.error());
+    for (const VolumeRecord& v : *stored) {
+        facts.add_volume(v.state);
+        // A volume the index does not walk is the reason it reads so; its rows are not counted again.
+        if (v.state == VolumeState::unsupported || v.state == VolumeState::detached)
+            continue;
+        const auto rows = coverage(v.volume_id);
+        if (!rows)
+            return std::unexpected(rows.error());
+        for (const CoverageRow& row : *rows) {
+            for (const auto kind : {CoverageKind::excluded, CoverageKind::evicted, CoverageKind::unadmitted,
+                                    CoverageKind::gap, CoverageKind::failed}) {
+                if (row.kind == to_string(kind))
+                    facts.add(reason_of(kind, row.reason), std::max<int64_t>(row.entries, 1));
+            }
+        }
+    }
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    const auto pending = select_pairs(db_.get(), "SELECT count(*), 0 FROM files WHERE hash_state = 'pending'");
+    const auto left_out = select_pairs(db_.get(),
+                                       "SELECT (hash_state = 'unreadable') + 2 * (hash_state = 'unstable'), count(*) "
+                                       "FROM files WHERE hash_state IN ('unreadable', 'unstable', 'skipped') GROUP BY 1");
+    if (!pending)
+        return std::unexpected(pending.error());
+    if (!left_out)
+        return std::unexpected(left_out.error());
+    facts.add(Reason::pending, pending->front().first);
+    for (const auto& [code, count] : *left_out)
+        facts.add(code == 1 ? Reason::unreadable : code == 2 ? Reason::unstable : Reason::skipped, count);
+    return facts;
+}
 
 /// The statements one slice's entry writes use, prepared on first use and kept for the holder's life:
 /// a slice makes one and every entry of it reuses them. Keyed by the statement's text.
