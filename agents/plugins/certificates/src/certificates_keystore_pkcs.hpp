@@ -186,7 +186,7 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
             admitted.erase(paid);
         } else if (static_cast<std::size_t>(i) >= charged &&
                    !budget.admit_object(len > 0 ? static_cast<std::uint64_t>(len) : 0)) {
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
             continue; // an admitted certificate can follow
         }
         if (!encoded) {
@@ -209,7 +209,7 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
     cd::ParsedFile out;
     for (std::size_t at = text.find(kBegin); at != std::string_view::npos; at = text.find(kBegin, at + kBegin.size())) {
         if (!budget.step()) {
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
             break;
         }
         const std::size_t body = at + kBegin.size();
@@ -747,7 +747,7 @@ struct PbeInfo {
     bool refused = false;
     const auto note_refusal = [&] {
         refused = true;
-        gap(cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped())));
+        gap(cd::CoverageState::partial, cd::reason_of(budget.stopped()));
     };
     const bool has_mac = PKCS12_mac_present(p12.get()) == 1;
     std::optional<OpenedWith> password; // the candidate that opens the safes, once known

@@ -140,7 +140,7 @@ struct VariableResult {
         if (!lists.ok || lists.unknown_lists != 0)
             out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
         if (lists.capped) // the walk stopped with input unread: never taken for the whole variable
-            out.gaps.push_back({cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
+            out.gaps.push_back(cd::budget_gap(budget));
         const std::string name{variable_name(var)};
         const std::string store = "efi:" + name;
         std::map<std::string, std::size_t> met; // owner + object id (fixed widths) -> entries of this variable already met

@@ -174,7 +174,7 @@ namespace detail {
     if (parsed.unknown_type != 0)
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     if (parsed.capped) // the lines read are kept: a text of public keys has no secret to check for
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
     // a key file named for keys that holds prose: said, not skipped (bare keys are the only grammar with other text)
     if (by_name && out.objects.empty() && out.gaps.empty() && parsed.other_lines != 0)
         out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
@@ -187,7 +187,7 @@ namespace detail {
 [[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, yuzu::shared::SecretBytes& scratch,
                                                        sc::Budget& budget) {
     cd::ParsedFile out;
-    const auto cut = [&] { cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))}); };
+    const auto cut = [&] { cd::detail::push_unique(out.gaps, cd::budget_gap(budget)); };
     const bool binary = sc::openpgp_public_magic(bytes);
     std::vector<std::span<const unsigned char>> streams;
     if (binary) {
@@ -235,7 +235,7 @@ namespace detail {
         if (split.unsupported != 0)
             cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         if (split.capped) {
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
             break; // the budget is spent: no further stream is split
         }
     }
@@ -260,7 +260,7 @@ namespace detail {
     if (split.capped) // blobs past the blob cap are the only cap that is not the budget's
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, budget.stopped() == sc::BudgetStop::none
                                                           ? cd::Reason{"walk_budget"}
-                                                          : cd::reason_of(sc::budget_reason(budget.stopped()))});
+                                                          : cd::reason_of(budget.stopped())});
     return out;
 }
 

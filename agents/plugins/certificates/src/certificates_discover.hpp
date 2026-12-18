@@ -120,6 +120,16 @@ inline constexpr const auto& kCoverageReasons = sc::kReasons;
     return sc::reason_from(token).value_or(Reason{"read_failed"});
 }
 
+/// The coverage reason of a stopped read budget (a limit, the action's stop or an allocation failure): the one mapping.
+[[nodiscard]] inline Reason reason_of(sc::BudgetStop stop) noexcept {
+    return reason_of(sc::budget_reason(stop));
+}
+
+/// The gap a refusal of the read budget makes: the file or source is partial with the budget's reason.
+[[nodiscard]] inline SourceStatus budget_gap(const sc::Budget& budget) {
+    return {CoverageState::partial, reason_of(budget.stopped())};
+}
+
 /// Bytes one cursor position may take (not a count of certificates).
 inline constexpr std::size_t kMaxPositionBytes = 4096;
 inline constexpr std::size_t kMaxCursorBytes = 12 * 1024;
@@ -1719,7 +1729,7 @@ struct Located {
             out.objects.push_back(std::move(object));
         }
         if (parsed.cut)
-            detail::push_unique(out.gaps, {CoverageState::partial, reason_of(sc::budget_reason(budget.stopped()))});
+            detail::push_unique(out.gaps, budget_gap(budget));
         return out;
     }
     if (p11kit_only)
@@ -1756,7 +1766,7 @@ struct Located {
             out.objects.push_back(std::move(o));
         }
         if (scan.cut) // the budget refused: the blocks framed before it are delivered, the file is partial
-            detail::push_unique(out.gaps, {CoverageState::partial, reason_of(sc::budget_reason(budget.stopped()))});
+            detail::push_unique(out.gaps, budget_gap(budget));
         return out;
     }
     if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {
@@ -2134,7 +2144,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 return;
             }
             if (!decode_budget.ok()) { // another refusal of the budget: the object is unread, not malformed
-                run.tally.add(CoverageState::partial, reason_of(sc::budget_reason(decode_budget.stopped())));
+                run.tally.add(CoverageState::partial, reason_of(decode_budget.stopped()));
                 return;
             }
             if (!rec.walked_as_object) {

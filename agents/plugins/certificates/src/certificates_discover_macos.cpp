@@ -121,7 +121,7 @@ Source login_source(const PlatformCtx& ctx) {
         sc::Budget budget = sc::production_budget(stop); // the login keychain's own read: one budget for its framing
         const sc::PemScan scan = sc::scan_pem(lk.pem, budget);
         if (scan.cut)
-            chunk.gaps.push_back({CoverageState::partial, reason_of(sc::budget_reason(budget.stopped()))});
+            chunk.gaps.push_back(budget_gap(budget));
         std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
         std::vector<std::string> ids;
         for (const sc::PemBlock& block : scan.blocks) {

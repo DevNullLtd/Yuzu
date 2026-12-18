@@ -309,20 +309,22 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
 /// the file's read.
 inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
     if (!budget.ok())
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
 }
 
-/// The coverage reason of how a cert9 read ended, or null when the ending names none. A stop under a budget that is
-/// still ok is the reader's own time limit: a limit, so the file is delivered at once and never read again. A halted
-/// budget names itself (gap_of_budget).
-[[nodiscard]] constexpr const char* nss_end_reason(keystore::NssEnd end, bool budget_ok) noexcept {
+/// What a cert9 read that ended early is, as a coverage gap. A stop under a budget that is still ok is the reader's own
+/// time limit: a limit, so the file is delivered at once and never read again. A halted budget names itself
+/// (gap_of_budget).
+inline void gap_of_end(cd::ParsedFile& out, keystore::NssEnd end, bool budget_ok) {
     switch (end) {
-    case keystore::NssEnd::complete: return nullptr;
-    case keystore::NssEnd::unreadable: return "unreadable_file";
-    case keystore::NssEnd::stopped: return budget_ok ? "resource_exhausted" : nullptr;
-    case keystore::NssEnd::over_cap: return "resource_exhausted";
+    case keystore::NssEnd::complete: break;
+    case keystore::NssEnd::unreadable: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"}); break;
+    case keystore::NssEnd::stopped:
+        if (budget_ok)
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"});
+        break;
+    case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"}); break;
     }
-    return nullptr;
 }
 
 /// The kinds a DER file is tried as, in order, once it is no certificate, PKCS#7 bundle or PKCS#12 store: the first decoder
@@ -512,7 +514,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         return out;
     }
     if (file.stopped && !file.ok) {
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
         return out;
     }
     if (!file.ok) {
@@ -522,7 +524,7 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     if (file.dropped)
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     if (file.stopped) // the walk ended after the check for a private member: what was admitted is delivered
-        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
     std::size_t index = 0;
     for (const jwk::JwkKey& key : file.keys) {
         if (key.canonical.empty()) // an entry whose key was left out: only its certificates follow
@@ -593,7 +595,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         if (!signed_data) {
             // a read the budget refused is the budget's reason; a SignedData that does not read is format_unsupported
             cd::detail::push_unique(out.gaps, budget.ok() ? cd::SourceStatus{cd::CoverageState::partial, "format_unsupported"}
-                                                          : cd::SourceStatus{cd::CoverageState::partial, cd::reason_of(shc::budget_reason(budget.stopped()))});
+                                                          : cd::budget_gap(budget));
             return out;
         }
         unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
@@ -635,7 +637,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     }
     if (!profile.ok) // a bound or a payload that did not read, or the budget that ended the read
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, read_stop == shc::BudgetStop::none ? cd::Reason{"format_unsupported"}
-                                                                                          : cd::reason_of(shc::budget_reason(read_stop))});
+                                                                                          : cd::reason_of(read_stop)});
     return out;
 }
 
@@ -797,8 +799,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         detail::set_format(out, "cert9");
         if (nss->wal_mode) // pages still in the write-ahead log are not in the image
             cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
-        if (const char* reason = detail::nss_end_reason(nss->end, budget.ok()))
-            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, cd::reason_of(reason)});
+        detail::gap_of_end(out, nss->end, budget.ok());
         detail::gap_of_budget(out, budget);
         return out;
     }
