@@ -22,6 +22,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -522,4 +523,43 @@ TEST_CASE("pinned descriptor: a file swapped or written between the pin and the 
     Process short_read; // the file ended before its size
     short_read.left = 60;
     CHECK(short_read.hash().outcome == changed);
+}
+
+// ── the key of the cache ────────────────────────────────────────────────────
+
+TEST_CASE("descriptor identity key: any one value that a write or a swap moves is a new key",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    fs_read::FileStamp base{.dev = 3, .id = 9, .size = 100, .mtime_s = 50, .mtime_ns = 7,
+                            .ctime_s = 60, .ctime_ns = 8};
+    const auto key = descriptor_identity_key(base);
+    CHECK(descriptor_identity_key(base) == key);
+    for (const auto change : std::vector<std::function<void(fs_read::FileStamp&)>>{
+             [](auto& s) { s.dev = 4; }, [](auto& s) { s.id = 10; }, [](auto& s) { s.size = 101; },
+             [](auto& s) { s.mtime_s = 51; }, [](auto& s) { s.mtime_ns = 6; },
+             [](auto& s) { s.ctime_s = 61; }, [](auto& s) { s.ctime_ns = 9; }}) {
+        auto other = base;
+        change(other);
+        CHECK(descriptor_identity_key(other) != key);
+    }
+    // The three values that are only information are not part of it.
+    auto informed = base;
+    informed.birth_s = 5;
+    informed.owner = 501;
+    informed.links = 2;
+    CHECK(descriptor_identity_key(informed) == key);
+#ifndef _WIN32
+    // The same text as the key of the same file's stat, so one cache serves both.
+    struct stat st{};
+    st.st_dev = 3;
+    st.st_ino = 9;
+    st.st_size = 100;
+#if defined(__APPLE__)
+    st.st_mtimespec = {50, 7};
+    st.st_ctimespec = {60, 8};
+#else
+    st.st_mtim = {50, 7};
+    st.st_ctim = {60, 8};
+#endif
+    CHECK(image_identity_key(st) == key);
+#endif
 }

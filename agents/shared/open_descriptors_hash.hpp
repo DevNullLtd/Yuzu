@@ -12,6 +12,7 @@
 
 #include <bounded_file_hash.hpp>
 #include <fs_read.hpp>
+#include <image_hash_cache.hpp>
 
 #include <cerrno>
 #include <chrono>
@@ -305,6 +306,13 @@ stable_after(const PosixFileFacts& before, const PosixFileFacts& after, std::uin
     if (after.err == 0 && read_was_stable(same_file_state(before, after), bytes, before.size))
         return std::nullopt;
     return DescriptorHashOutcome::changed;
+}
+
+/// The cache key of an open file: its identity and the size and times a write moves, in the text
+/// form of image_identity_key (dev, id, size, mtime, ctime), never a descriptor number or a path.
+[[nodiscard]] inline std::string descriptor_identity_key(const fs_read::FileStamp& stamp) {
+    return identity_key_text(stamp.dev, stamp.id, stamp.size, stamp.mtime_s, stamp.mtime_ns,
+                             stamp.ctime_s, stamp.ctime_ns);
 }
 
 /// One hash of an open file. `hex` is set only with `ok`; `err` is the errno of a call that failed.
