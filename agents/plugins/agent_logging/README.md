@@ -154,6 +154,6 @@ file|/src/builddir/tools/plugin-capture/plugin-capture|75168|1788720500
 - Plugin: `agents/plugins/agent_logging/src/agent_logging_plugin.cpp`
 - Definitions: `content/definitions/agent_logging.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: none found by name
+- Tests: `tests/unit/test_agent_logging_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
 <!-- END GENERATED -->
