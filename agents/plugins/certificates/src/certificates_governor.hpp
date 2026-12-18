@@ -1,6 +1,6 @@
 // certificates_governor.hpp -- what the certificates actions share about running at all: whether a call is admitted,
 // before any plan is built and before any read is made. Pure: STL only; the slot's answer and the device-load check are
-// handed in, so no OS call, clock or file lives here (the heartbeat counters' one lock aside) and every OS runs the same
+// handed in, so no OS call, clock or file lives here (the heartbeat counters' locks aside) and every OS runs the same
 // cases.
 //
 // ONE ADMISSION RULE, for `discover`, `scan`, `walk` and `protocols` alike: the action's family slot first (agent-core's
@@ -36,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -295,7 +296,15 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
 /// deletes every key, so a key this process never counts is absent and not the last process's value; `count` publishes
 /// every total that differs from its last published value, so a write the host refused goes out with the next count;
 /// `unbind` (`shutdown`) ends publication. The publish (true: stored) and delete steps are handed in, so a test feeds a
-/// fake context and the plugin feeds the host's storage calls. Thread-safe: actions run on pool threads.
+/// fake context and the plugin feeds the host's storage calls.
+///
+/// Thread-safe: actions run on pool threads, and a call that holds a family slot counts its own answer. A count adds to
+/// its total under the lock and writes nothing under it: the thread that finds no publisher takes the role and writes the
+/// keys whose total differs from the published one, in key order (the order of `kHeartbeatKeys`), with no lock held; a
+/// count made meanwhile finds the role taken and returns, and the publisher reads the totals again before it gives the
+/// role up, so that count is written by the pass that is running. A host write that blocks therefore holds back the
+/// publishing thread alone, not the other counts. `bind` and `unbind` wait for a write in flight, so none reaches the
+/// host after `unbind` returns.
 class Heartbeat {
 public:
     using SetFn = std::function<bool(const char* key, const std::string& value)>;
@@ -303,7 +312,8 @@ public:
 
     void bind(SetFn set, const DeleteFn& remove) noexcept {
         try {
-            const std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            idle_.wait(lock, [this] { return !publishing_; });
             totals_.fill(0);
             published_.fill(0);
             set_ = std::move(set);
@@ -316,7 +326,8 @@ public:
 
     void unbind() noexcept {
         try {
-            const std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            idle_.wait(lock, [this] { return !publishing_; });
             set_ = nullptr;
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
@@ -324,11 +335,14 @@ public:
 
     void count(Outcome outcome) noexcept {
         try {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            ++totals_[static_cast<std::size_t>(outcome)];
-            for (std::size_t i = 0; set_ && i < kOutcomeCount; ++i)
-                if (totals_[i] != published_[i] && set_(kHeartbeatKeys[i], std::to_string(totals_[i])))
-                    published_[i] = totals_[i];
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                ++totals_[static_cast<std::size_t>(outcome)];
+                if (publishing_)
+                    return; // the publisher reads the totals again before it gives the role up
+                publishing_ = true;
+            }
+            publish();
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
@@ -345,7 +359,41 @@ public:
     }
 
 private:
+    /// Called by the thread that took the publisher role (`publishing_` is true). Gives the role up, and wakes `bind` and
+    /// `unbind`, whatever ends the loop.
+    void publish() noexcept {
+        const auto give_up = [this] {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            publishing_ = false;
+            idle_.notify_all();
+        };
+        try {
+            for (;;) {
+                std::array<std::uint64_t, kOutcomeCount> totals;
+                SetFn set;
+                {
+                    const std::lock_guard<std::mutex> lock(mutex_);
+                    totals = totals_;
+                    set = set_;
+                }
+                for (std::size_t i = 0; set && i < kOutcomeCount; ++i)
+                    if (totals[i] != published_[i] && set(kHeartbeatKeys[i], std::to_string(totals[i])))
+                        published_[i] = totals[i];
+                const std::lock_guard<std::mutex> lock(mutex_);
+                if (!set || totals_ == totals) { // nothing was counted while the keys were written
+                    publishing_ = false;
+                    idle_.notify_all();
+                    return;
+                }
+            }
+        } catch (...) { // NOLINT(bugprone-empty-catch): a counter that cannot be published goes out with the next count
+            give_up();
+        }
+    }
+
     mutable std::mutex mutex_;
+    std::condition_variable idle_; ///< `publishing_` turned false
+    bool publishing_{false};       ///< a thread holds the publisher role; `published_` is its alone
     std::array<std::uint64_t, kOutcomeCount> totals_{};
     std::array<std::uint64_t, kOutcomeCount> published_{};
     SetFn set_;

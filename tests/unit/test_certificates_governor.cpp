@@ -29,9 +29,11 @@
 #include <cstddef>
 #include <optional>
 #include <chrono>
+#include <future>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cg = yuzu::certificates_governor;
@@ -391,4 +393,46 @@ TEST_CASE("governor counters: a write the host refuses is made again with the ne
     beat.count(cg::Outcome::failed); // the refused total goes out with the next one
     CHECK(kv["heartbeat.ok"] == "1");
     CHECK(kv["heartbeat.failed"] == "1");
+}
+
+TEST_CASE("governor counters: a host write that blocks holds back its own thread only, and the keys go out in key order",
+          "[certificates_governor][counters]") {
+    std::vector<std::string> writes;
+    std::promise<void> in_write, release;
+    std::shared_future<void> released = release.get_future().share();
+    bool first = true;
+    cg::Heartbeat beat;
+    beat.bind(
+        [&](const char* key, const std::string& value) {
+            if (std::exchange(first, false)) {
+                in_write.set_value(); // the publisher is inside the host's write
+                released.wait();
+            }
+            writes.push_back(std::string(key) + "=" + value);
+            return true;
+        },
+        {});
+    std::future<void> publisher = std::async(std::launch::async, [&] { beat.count(cg::Outcome::busy_slot); });
+    in_write.get_future().wait();
+    // the publisher is blocked in the host: counts from other threads add to their totals and return, whatever they follow
+    std::future<void> others = std::async(std::launch::async, [&] {
+        beat.count(cg::Outcome::failed); // key 6, counted before key 0 ...
+        beat.count(cg::Outcome::ok);
+        beat.count(cg::Outcome::failed);
+    });
+    REQUIRE(others.wait_for(std::chrono::seconds(30)) == std::future_status::ready); // a hang guard, not a measured time
+    CHECK(beat.total(cg::Outcome::failed) == 2);
+    CHECK(beat.total(cg::Outcome::ok) == 1);
+    CHECK(writes.empty());
+    release.set_value();
+    publisher.get();
+    others.get();
+    // the running publisher wrote what was counted meanwhile, in the order of the keys: busy_slot first (its own pass),
+    // then ok before failed, each at its latest total
+    CHECK(writes == std::vector<std::string>{"heartbeat.busy_slot=1", "heartbeat.ok=1", "heartbeat.failed=2"});
+    // the control: the same counts made one after the other write one key each
+    writes.clear();
+    first = false;
+    beat.count(cg::Outcome::gapped);
+    CHECK(writes == std::vector<std::string>{"heartbeat.gapped=1"});
 }
