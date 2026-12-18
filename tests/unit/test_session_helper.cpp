@@ -5,6 +5,7 @@
 
 #include "local_dispatcher.hpp"
 #include "session_helper.hpp"
+#include "test_getenv.hpp"
 
 #include <session_bridge_wire.hpp>
 #include <yuzu/agent/kv_store.hpp>
@@ -46,7 +47,7 @@ constexpr const char* kPluginExt = ".so";
 
 fs::path fixture_path(std::string_view base_name) {
     fs::path directory;
-    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         directory = fs::path{build_root} / "tests";
     else
         directory = current_executable_path().parent_path();
@@ -224,13 +225,13 @@ const std::vector<wire::KeyValue> kPrefTwo{{"fixture_pref", "two"}};
 
 TEST_CASE("session helper: only the listed files are loaded, by hash", "[session_helper][load]") {
     // Checked first: nothing in this process may have mapped the unlisted fixture before.
-    REQUIRE(std::getenv("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
+    REQUIRE(yuzu::test::get_env("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
     {
         Run run;
         // The unlisted fixture sits beside the listed one and is never named.
         CHECK(run.hello({listed("session_fixture_plugin")}) ==
               std::vector<std::string>{"session_fixture"});
-        CHECK(std::getenv("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
+        CHECK(yuzu::test::get_env("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
         const auto refused = run.call(1, "ask", {}, {}, 30, "unlisted_fixture");
         CHECK(refused.rc == 1);
         CHECK(refused.output == "status|error|not a session action");
@@ -249,7 +250,7 @@ TEST_CASE("session helper: only the listed files are loaded, by hash", "[session
             std::vector<ListedPlugin>{{fixture_path("unlisted_fixture_plugin"),
                                        sha256_file(fixture_path("unlisted_fixture_plugin"))}});
         REQUIRE(result.errors.empty());
-        CHECK(std::getenv("YUZU_TEST_UNLISTED_FIXTURE_LOADED") != nullptr);
+        CHECK(yuzu::test::get_env("YUZU_TEST_UNLISTED_FIXTURE_LOADED") != nullptr);
     }
 }
 

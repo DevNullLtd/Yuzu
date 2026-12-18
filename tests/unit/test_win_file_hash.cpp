@@ -21,6 +21,7 @@
 #include "test_helpers.hpp"
 #include "win_bounded_run.hpp" // agents/core/src
 #include "win_junction_test_support.hpp" // empty off Windows
+#include "test_getenv.hpp"
 
 #include <fs_walk_win.hpp>
 #include <sha256.hpp>
@@ -1327,7 +1328,7 @@ TEST_CASE("a handle value that is not open in the process fails the duplicate: u
 // written with no cache, so its first pass is a cold read and its second a warm one; one line per size, mode and
 // pass says which. The deadline constants are set from the slowest healthy idle rate with at least 4x margin; a saturated disk is a recorded limit.
 TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][win_file_hash_measure]") {
-    const char* const root = std::getenv("YUZU_TEST_FILE_HASH_RATE_DIR");
+    const char* const root = yuzu::test::get_env("YUZU_TEST_FILE_HASH_RATE_DIR");
     const auto salted = yuzu::test::unique_temp_path("yuzu_test_file_hash_rate_");
     const auto dir = (root != nullptr && *root != '\0') ? std::filesystem::path{root} / salted.filename() : salted;
     std::filesystem::create_directories(dir);
