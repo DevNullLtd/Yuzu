@@ -49,8 +49,8 @@ struct SubmitRequest {
 struct Accepted {
     std::string request_id;
     RequestState state = RequestState::Pending;
-    bool existing = false;        ///< the same caller key and payload had been submitted before
-    bool audit_persisted = true;  ///< false when the outcome audit row could not be stored
+    bool existing = false;       ///< the same caller key and payload had been submitted before
+    bool audit_persisted = true; ///< false when the outcome audit row could not be stored
 };
 
 /// What one audit row says. The service fills it; `detail` holds ids, names and a digest prefix.

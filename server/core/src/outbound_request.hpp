@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -74,7 +75,8 @@ inline constexpr std::size_t kRequestStateCount = static_cast<std::size_t>(Reque
     return "unknown";
 }
 
-[[nodiscard]] constexpr std::optional<RequestState> state_from_name(std::string_view text) noexcept {
+[[nodiscard]] constexpr std::optional<RequestState>
+state_from_name(std::string_view text) noexcept {
     for (std::size_t i = 0; i < kRequestStateCount; ++i) {
         if (state_name(static_cast<RequestState>(i)) == text)
             return static_cast<RequestState>(i);
@@ -135,9 +137,9 @@ inline constexpr TransitionRow kTransitions[] = {
     {RequestState::RetryWait,
      detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |
          detail::bit(RequestState::Dead) | detail::bit(RequestState::Cancelled)},
-    {RequestState::NeedsResolution,
-     detail::bit(RequestState::Delivered) | detail::bit(RequestState::Pending) |
-         detail::bit(RequestState::Abandoned)},
+    {RequestState::NeedsResolution, detail::bit(RequestState::Delivered) |
+                                        detail::bit(RequestState::Pending) |
+                                        detail::bit(RequestState::Abandoned)},
     {RequestState::Delivered, 0},
     {RequestState::Dead, detail::bit(RequestState::Pending)},
     {RequestState::Cancelled, 0},
@@ -299,7 +301,8 @@ enum class RequestError : std::uint8_t {
 
 /// SHA-256 over the length-prefixed (u32 big-endian) fields of `fields`. nullopt when a field is
 /// over 4 GiB or the digest provider fails.
-[[nodiscard]] std::optional<Sha256Digest> digest_fields(const std::vector<std::string_view>& fields);
+[[nodiscard]] std::optional<Sha256Digest>
+digest_fields(const std::vector<std::string_view>& fields);
 
 /// The dedup namespace of a caller key: submitter, connection id (decimal) and definition id.
 /// Another submitter, connection or definition has another namespace, so keys never collide across

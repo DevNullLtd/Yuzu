@@ -69,7 +69,7 @@ public:
     [[nodiscard]] Result<RequestRecord> get(std::string_view id, bool with_variables = false) const;
     /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
-                                                                    std::size_t limit) const;
+                                                                   std::size_t limit) const;
     [[nodiscard]] Result<QueueCounts> count_queue() const;
 
     /// Moves up to `limit` pending or retry_wait requests whose `expires_at` has passed to

@@ -59,14 +59,22 @@ TEST_CASE("request state: transition_allowed over every pair", "[outbound_reques
     // The whole table, written out: 1.5 owns pending/retry_wait -> expired; the rest are listed
     // for the PRs that make them.
     const std::set<std::pair<S, S>> allowed = {
-        {S::Pending, S::Sending},          {S::Pending, S::Expired},
-        {S::Pending, S::Dead},             {S::Pending, S::Cancelled},
-        {S::RetryWait, S::Sending},        {S::RetryWait, S::Expired},
-        {S::RetryWait, S::Dead},           {S::RetryWait, S::Cancelled},
-        {S::Sending, S::Delivered},        {S::Sending, S::RetryWait},
-        {S::Sending, S::NeedsResolution},  {S::Sending, S::Dead},
-        {S::NeedsResolution, S::Delivered}, {S::NeedsResolution, S::Pending},
-        {S::NeedsResolution, S::Abandoned}, {S::Dead, S::Pending},
+        {S::Pending, S::Sending},
+        {S::Pending, S::Expired},
+        {S::Pending, S::Dead},
+        {S::Pending, S::Cancelled},
+        {S::RetryWait, S::Sending},
+        {S::RetryWait, S::Expired},
+        {S::RetryWait, S::Dead},
+        {S::RetryWait, S::Cancelled},
+        {S::Sending, S::Delivered},
+        {S::Sending, S::RetryWait},
+        {S::Sending, S::NeedsResolution},
+        {S::Sending, S::Dead},
+        {S::NeedsResolution, S::Delivered},
+        {S::NeedsResolution, S::Pending},
+        {S::NeedsResolution, S::Abandoned},
+        {S::Dead, S::Pending},
     };
     std::size_t counted = 0;
     for (std::size_t f = 0; f < kRequestStateCount; ++f) {
@@ -89,7 +97,8 @@ TEST_CASE("request state: transition_allowed over every pair", "[outbound_reques
     CHECK_FALSE(transition_allowed(S::Pending, S::kCount));
 }
 
-TEST_CASE("request errors: every code has a distinct name and a fixed message", "[outbound_request]") {
+TEST_CASE("request errors: every code has a distinct name and a fixed message",
+          "[outbound_request]") {
     std::set<std::string_view> names;
     std::set<std::string_view> messages;
     for (std::size_t i = 0; i < static_cast<std::size_t>(RequestError::kCount); ++i) {

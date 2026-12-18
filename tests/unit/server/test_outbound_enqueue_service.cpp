@@ -89,11 +89,11 @@ TEST_CASE("submit: a good request is stored once, bound to its pack and payload"
     CHECK(row.caller_key == "order-42");
     CHECK(row.namespace_key == *namespace_key("alice", 7, "create_record"));
     CHECK(row.ttl == kDefaultTtl);
-    CHECK(row.body_bytes == std::string{R"({"title":"secret-title-value"})"}.size());
+    CHECK(static_cast<std::size_t>(row.body_bytes) ==
+          std::string{R"({"title":"secret-title-value"})"}.size());
     // The stored variables are the exact bytes the digest covers.
-    CHECK(row.payload_digest ==
-          *payload_digest("example_api", 1, row.pack_digest, "create_record", 7,
-                          kOutboundRegistryVersion, row.variables));
+    CHECK(row.payload_digest == *payload_digest("example_api", 1, row.pack_digest, "create_record",
+                                                7, kOutboundRegistryVersion, row.variables));
     CHECK(row.variables.find("secret-title-value") != std::string::npos);
 }
 
@@ -142,7 +142,8 @@ TEST_CASE("submit: every refusal stores nothing and writes no audit row, in orde
         Err expect;
     };
     const std::vector<Case> cases = {
-        {"service not open", [](Rig& g, SubmitRequest&) { g.backend.is_open = false; }, Err::Unavailable},
+        {"service not open", [](Rig& g, SubmitRequest&) { g.backend.is_open = false; },
+         Err::Unavailable},
         {"empty submitter", [](Rig&, SubmitRequest& r) { r.submitter.clear(); }, Err::BadSubmitter},
         {"long submitter", [](Rig&, SubmitRequest& r) { r.submitter.assign(257, 'a'); },
          Err::BadSubmitter},
@@ -155,7 +156,9 @@ TEST_CASE("submit: every refusal stores nothing and writes no audit row, in orde
         {"unknown definition", [](Rig&, SubmitRequest& r) { r.definition_id = "nope"; },
          Err::UnknownDefinition},
         {"unknown connection",
-         [](Rig& g, SubmitRequest&) { g.backend.conn = std::unexpected(ConnectionError::NotFound); },
+         [](Rig& g, SubmitRequest&) {
+             g.backend.conn = std::unexpected(ConnectionError::NotFound);
+         },
          Err::UnknownConnection},
         {"connection store error is not 'not found'",
          [](Rig& g, SubmitRequest&) { g.backend.conn = std::unexpected(ConnectionError::DbError); },
@@ -305,7 +308,8 @@ TEST_CASE("submit: a request with no caller key is bound to no key", "[outbound_
     CHECK(rig.rows.at(1).detail.find("keyed=false") != std::string::npos);
 }
 
-TEST_CASE("submit: the same payload under two submitters has two namespaces", "[outbound_enqueue]") {
+TEST_CASE("submit: the same payload under two submitters has two namespaces",
+          "[outbound_enqueue]") {
     Rig rig;
     auto a = rig.request();
     auto b = rig.request();

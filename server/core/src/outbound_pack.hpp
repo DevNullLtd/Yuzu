@@ -133,9 +133,9 @@ public:
     [[nodiscard]] const std::optional<EvidenceNote>& receiver_dedup_evidence() const noexcept {
         return receiver_dedup_evidence_;
     }
-    /// SHA-256 of the pack document's bytes exactly as parse_pack was given them. A request binds to
-    /// it, so a pack edited without a version bump is not mistaken for the one a request was made
-    /// against.
+    /// SHA-256 of the pack document's bytes exactly as parse_pack was given them. A request binds
+    /// to it, so a pack edited without a version bump is not mistaken for the one a request was
+    /// made against.
     [[nodiscard]] const Sha256Digest& digest() const noexcept { return digest_; }
 
 private:

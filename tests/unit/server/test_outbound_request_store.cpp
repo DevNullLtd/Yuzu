@@ -118,7 +118,8 @@ NewRequest make(std::optional<std::string> key, const std::string& submitter = "
     r.submitter = submitter;
     r.namespace_key = *namespace_key(submitter, 7, "create_record");
     r.caller_key = std::move(key);
-    r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4, payload);
+    r.payload_digest =
+        *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4, payload);
     r.variables = std::string{"\0\0\0\1x", 5} + payload;
     r.body_bytes = body_bytes;
     return r;
@@ -134,10 +135,10 @@ std::string bulk_insert(std::int64_t n, const std::string& state, std::int64_t b
     return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
            "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
            "body_bytes, state, outcome_reason, attempt_token, claim_expires_at, expires_at) "
-           "SELECT 1, 'p', 1, decode(repeat('00', 32), 'hex'), 'd', '" + tag +
-           "', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), 'hex'), '\\x00', " +
-           std::to_string(body_bytes) + ", '" + state + "', " + reason + ", " + token + ", " + claim +
-           ", now() + interval '1 day' FROM generate_series(1, " + std::to_string(n) + ")";
+           "SELECT 1, 'p', 1, decode(repeat('00', 32), 'hex'), 'd', '" +
+           tag + "', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), 'hex'), '\\x00', " +
+           std::to_string(body_bytes) + ", '" + state + "', " + reason + ", " + token + ", " +
+           claim + ", now() + interval '1 day' FROM generate_series(1, " + std::to_string(n) + ")";
 }
 
 } // namespace
@@ -167,7 +168,8 @@ TEST_CASE("request store[pg]: a fresh database is migrated", "[pg][outbound_requ
                   "('request','attempt')") == "2");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND tablename = 'request' AND indexname IN ('request_claim_idx',"
-                  "'request_expiry_idx','request_connection_idx','request_audit_owed_idx')") == "4");
+                  "'request_expiry_idx','request_connection_idx','request_audit_owed_idx')") ==
+          "4");
     CHECK(f.count() == "0");
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "0");
     // No tombstone table: nothing writes one before retention.
@@ -269,7 +271,8 @@ TEST_CASE("request store[pg]: two submitters may use the same key", "[pg][outbou
     CHECK(f.count() == "2");
 }
 
-TEST_CASE("request store[pg]: requests with no caller key never collide", "[pg][outbound_request]") {
+TEST_CASE("request store[pg]: requests with no caller key never collide",
+          "[pg][outbound_request]") {
     Fixture f;
     const auto a = f.store->enqueue(make(std::nullopt));
     const auto b = f.store->enqueue(make(std::nullopt));
@@ -279,7 +282,8 @@ TEST_CASE("request store[pg]: requests with no caller key never collide", "[pg][
     CHECK(f.count() == "2");
 }
 
-TEST_CASE("request store[pg]: concurrent enqueues of one key make one row", "[pg][outbound_request]") {
+TEST_CASE("request store[pg]: concurrent enqueues of one key make one row",
+          "[pg][outbound_request]") {
     Fixture f(16);
     constexpr int kThreads = 12;
     std::atomic<int> fresh{0};
@@ -383,7 +387,8 @@ TEST_CASE("request store[pg]: an idempotent retry is answered even when the queu
     CHECK(f.store->enqueue(make("again", "alice", "different")).error() == Err::KeyConflict);
 }
 
-TEST_CASE("request store[pg]: expire_due expires only unsent due requests", "[pg][outbound_request]") {
+TEST_CASE("request store[pg]: expire_due expires only unsent due requests",
+          "[pg][outbound_request]") {
     Fixture f;
     std::vector<std::string> ids;
     for (int i = 0; i < 6; ++i)
@@ -391,12 +396,13 @@ TEST_CASE("request store[pg]: expire_due expires only unsent due requests", "[pg
     const auto set = [&](const std::string& id, const std::string& assign) {
         f.sql("UPDATE outbound_request_store.request SET " + assign + " WHERE id = '" + id + "'");
     };
-    const std::string past = "created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'";
-    set(ids[0], past);                                     // pending, due
-    set(ids[1], past + ", state = 'retry_wait'");           // retry_wait, due
+    const std::string past =
+        "created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'";
+    set(ids[0], past);                            // pending, due
+    set(ids[1], past + ", state = 'retry_wait'"); // retry_wait, due
     set(ids[2], past + ", state = 'sending', attempt_token = gen_random_uuid(), "
                        "claim_expires_at = now() + interval '1 minute'"); // claimed, due
-    set(ids[3], past + ", state = 'needs_resolution'");     // waiting for an operator
+    set(ids[3], past + ", state = 'needs_resolution'");                   // waiting for an operator
     set(ids[4], past + ", state = 'delivered', outcome_reason = 'delivered'");
     // ids[5] stays pending and not due.
     auto expired = f.store->expire_due(100);
@@ -417,7 +423,8 @@ TEST_CASE("request store[pg]: expire_due expires only unsent due requests", "[pg
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "0");
 }
 
-TEST_CASE("request store[pg]: expire_due honours its limit and runs again", "[pg][outbound_request]") {
+TEST_CASE("request store[pg]: expire_due honours its limit and runs again",
+          "[pg][outbound_request]") {
     Fixture f;
     f.sql(bulk_insert(5, "pending", 1));
     f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '2 hours', "
@@ -457,13 +464,17 @@ TEST_CASE("request store[pg]: metrics follow the queue", "[pg][outbound_request]
     Fixture f;
     REQUIRE(f.store->enqueue(make("m1", "alice", "p", 25)).has_value());
     REQUIRE(f.store->enqueue(make("m1", "alice", "p", 25)).has_value()); // existing: not counted
-    CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "pending"}}).value() == 1);
+    CHECK(
+        f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "pending"}}).value() ==
+        1);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "pending"}}).value() == 1);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 25);
     f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '2 hours', "
           "expires_at = now() - interval '1 hour'");
     REQUIRE(f.store->expire_due(10)->size() == 1);
-    CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "expired"}}).value() == 1);
+    CHECK(
+        f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "expired"}}).value() ==
+        1);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "pending"}}).value() == 0);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "expired"}}).value() == 1);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 0);
@@ -477,9 +488,12 @@ TEST_CASE("request store[pg]: the constraints refuse an impossible row", "[pg][o
     const auto insert = [&](const std::string& cols, const std::string& vals) {
         return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
                "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
-               "body_bytes, expires_at" + cols + ") VALUES (1, 'p', 1, decode(repeat('00', 32), "
+               "body_bytes, expires_at" +
+               cols +
+               ") VALUES (1, 'p', 1, decode(repeat('00', 32), "
                "'hex'), 'd', 's', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), "
-               "'hex'), '\\x00', 1, now() + interval '1 day'" + vals + ")";
+               "'hex'), '\\x00', 1, now() + interval '1 day'" +
+               vals + ")";
     };
     // The control: a plain pending row is accepted.
     CHECK_FALSE(sql_refused(f.dsn(), insert(", state", ", 'pending'")));
@@ -493,8 +507,8 @@ TEST_CASE("request store[pg]: the constraints refuse an impossible row", "[pg][o
     // A finished request says why.
     for (const char* s : {"delivered", "dead", "cancelled", "expired", "abandoned"}) {
         CHECK(sql_refused(f.dsn(), insert(", state", std::string{", '"} + s + "'")));
-        CHECK_FALSE(sql_refused(f.dsn(), insert(", state, outcome_reason",
-                                                std::string{", '"} + s + "', 'why'")));
+        CHECK_FALSE(sql_refused(
+            f.dsn(), insert(", state, outcome_reason", std::string{", '"} + s + "', 'why'")));
     }
     // An unknown state, a bad key, a short digest, an oversized variable block, a request that
     // expires before it was made.
@@ -514,7 +528,8 @@ TEST_CASE("request store[pg]: the constraints refuse an impossible row", "[pg][o
     CHECK(sql_refused(f.dsn(), insert(", caller_key", ", 'dup'")));
 }
 
-TEST_CASE("request store[pg]: the attempt table is evidence of one attempt", "[pg][outbound_request]") {
+TEST_CASE("request store[pg]: the attempt table is evidence of one attempt",
+          "[pg][outbound_request]") {
     Fixture f;
     const auto out = f.store->enqueue(make("a1"));
     REQUIRE(out.has_value());
@@ -524,11 +539,12 @@ TEST_CASE("request store[pg]: the attempt table is evidence of one attempt", "[p
                                "attempt_token, attempt_no) VALUES (gen_random_uuid(), "
                                "gen_random_uuid(), 1)"));
     f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, attempt_no) "
-          "VALUES ('" + id + "', '00000000-0000-0000-0000-000000000001', 1)");
+          "VALUES ('" +
+          id + "', '00000000-0000-0000-0000-000000000001', 1)");
     // One row per (request, token).
     CHECK(sql_refused(f.dsn(), "INSERT INTO outbound_request_store.attempt (request_id, "
-                               "attempt_token, attempt_no) VALUES ('" + id +
-                               "', '00000000-0000-0000-0000-000000000001', 2)"));
+                               "attempt_token, attempt_no) VALUES ('" +
+                                   id + "', '00000000-0000-0000-0000-000000000001', 2)"));
     // A result comes with its time, and only with it.
     CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.attempt SET result = 'x'"));
     CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.attempt SET settled_at = now()"));
@@ -573,13 +589,15 @@ TEST_CASE("request store[pg]: a damaged schema leaves the store closed", "[pg][o
     }
 }
 
-TEST_CASE("request store[pg]: enqueue gives up when the enqueue lock is held", "[pg][outbound_request]") {
+TEST_CASE("request store[pg]: enqueue gives up when the enqueue lock is held",
+          "[pg][outbound_request]") {
     Fixture f;
     // Another session holds the lock the way a slow enqueue would.
     PgConn holder{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
-    PgResult lock{PQexec(holder.get(),
-                         "SELECT pg_advisory_lock(hashtextextended('outbound_request_store:enqueue', 0))")};
+    PgResult lock{
+        PQexec(holder.get(),
+               "SELECT pg_advisory_lock(hashtextextended('outbound_request_store:enqueue', 0))")};
     REQUIRE(lock.ok());
     const auto begun = std::chrono::steady_clock::now();
     const auto out = f.store->enqueue(make("busy"));
@@ -589,13 +607,15 @@ TEST_CASE("request store[pg]: enqueue gives up when the enqueue lock is held", "
     CHECK(waited >= std::chrono::milliseconds{1500});
     CHECK(waited < std::chrono::seconds{4});
     CHECK(f.count() == "0");
-    PgResult unlock{PQexec(holder.get(),
-                           "SELECT pg_advisory_unlock(hashtextextended('outbound_request_store:enqueue', 0))")};
+    PgResult unlock{
+        PQexec(holder.get(),
+               "SELECT pg_advisory_unlock(hashtextextended('outbound_request_store:enqueue', 0))")};
     REQUIRE(unlock.ok());
     CHECK(f.store->enqueue(make("busy")).has_value());
     // The lock is a transaction lock of the enqueue only: reads and expiry never take it.
-    PgResult relock{PQexec(holder.get(),
-                           "SELECT pg_advisory_lock(hashtextextended('outbound_request_store:enqueue', 0))")};
+    PgResult relock{
+        PQexec(holder.get(),
+               "SELECT pg_advisory_lock(hashtextextended('outbound_request_store:enqueue', 0))")};
     REQUIRE(relock.ok());
     CHECK(f.store->count_queue().has_value());
     CHECK(f.store->expire_due(10).has_value());

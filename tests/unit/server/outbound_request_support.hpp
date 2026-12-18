@@ -32,7 +32,8 @@ inline const char* request_pack_json() {
 })json";
 }
 
-inline outbound::DefinitionCatalogue request_catalogue(const std::string& json = request_pack_json()) {
+inline outbound::DefinitionCatalogue
+request_catalogue(const std::string& json = request_pack_json()) {
     std::vector<outbound::Pack> packs;
     auto pack = outbound::parse_pack(json);
     if (!pack)
