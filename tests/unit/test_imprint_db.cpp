@@ -1418,6 +1418,51 @@ TEST_CASE("imprint db: a refused slice replayed adds its counts once, and a scop
           "/r/d2=7");
 }
 
+TEST_CASE("imprint db: a pass that reaches its end retires the rows an earlier pass wrote and this one did not",
+          "[imprint][db][coverage]") {
+    Store s{"yuzu_test_imprint_coverage_retire_"};
+    fill(s, 2, 2, 20, 1000);
+    const auto fence = fence_now(*s.db);
+    const auto rows = [&] {
+        return count_of(s, "SELECT group_concat(scope_path || ' ' || kind || ' p' || pass || ' n' || entries, '; ') "
+                           "FROM (SELECT * FROM coverage ORDER BY scope_path, kind)");
+    };
+    const auto walk = [&](int64_t pass, BaselinePhase phase, std::vector<CoverageNote> notes) {
+        auto at = position(fence, "c");
+        at.phase = phase;
+        at.pass = pass;
+        return *s.db->apply_enumeration(fence, s.volume, {}, notes, at, 100);
+    };
+    // Two standing rows, written by the policy, and pass 1's own: a gap, one evicted directory, and one
+    // directory evicted in part.
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/own", CoverageKind::excluded, "own_store", 0, 5).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 0, 5)
+                .has_value());
+    CHECK(walk(1, BaselinePhase::enumerating, {{"/vol/a/g", CoverageKind::gap, "stalled", 0}}) ==
+          EnumerationStore::stored);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 50)->scope == "/vol/a/d0");
+    REQUIRE(s.db->evict_coldest(s.volume, 1, 51)->scope == "/vol/a/d1");
+    CHECK(walk(1, BaselinePhase::enumerated, {}) == EnumerationStore::stored);
+    const std::string all =
+        "/vol/a/d0 evicted p1 n2; /vol/a/d1 evicted p1 n1; /vol/a/g gap p1 n0; /vol/a/own excluded p0 n0; "
+        "/vol/a/skip excluded p0 n0";
+    CHECK(rows() == all); // pass 1 retires nothing: no earlier pass wrote a row
+
+    // Pass 2 walks: nothing is retired while it runs, and the budget evicts the rest of d1 again.
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 60) == FencedWrite::stored);
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 61)->scope == "/vol/a/d1");
+    CHECK(walk(2, BaselinePhase::enumerating, {}) == EnumerationStore::stored);
+    CHECK(rows() == "/vol/a/d0 evicted p1 n2; /vol/a/d1 evicted p2 n2; /vol/a/g gap p1 n0; /vol/a/own excluded p0 n0; "
+                    "/vol/a/skip excluded p0 n0");
+
+    // Pass 2 reaches its end: the gap and d0's rows are not true of it, d1 was stamped again and the standing
+    // rows are the policy's to retire.
+    CHECK(walk(2, BaselinePhase::enumerated, {}) == EnumerationStore::stored);
+    CHECK(rows() == "/vol/a/d1 evicted p2 n2; /vol/a/own excluded p0 n0; /vol/a/skip excluded p0 n0");
+    CHECK(walk(2, BaselinePhase::enumerated, {}) == EnumerationStore::stored);
+    CHECK(rows() == "/vol/a/d1 evicted p2 n2; /vol/a/own excluded p0 n0; /vol/a/skip excluded p0 n0");
+}
+
 TEST_CASE("imprint db: absent_in_range answers the stored names and directories a listing lacks",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_absent_"};

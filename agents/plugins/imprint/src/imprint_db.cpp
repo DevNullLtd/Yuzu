@@ -1918,9 +1918,15 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
     if (auto r = write_progress_locked(volume_id, next, now); !r)
         return fail(std::move(r.error()));
     if (next.phase == BaselinePhase::enumerated) {
-        // The walk reached its end (or was ended with a gap): the pass ended now.
+        // The walk reached its end (or was ended with a gap): the pass ended now. A row an earlier pass
+        // wrote and this pass did not write again is not true of the tree any more; a standing row
+        // (pass 0) is left to the policy or plan change that disproves it.
         if (auto r = run_write(db_.get(), "UPDATE volumes SET last_reconcile_at = ?2 WHERE volume_id = ?1",
                                volume_id, now);
+            !r)
+            return fail(std::move(r.error()));
+        if (auto r = run_write(db_.get(), "DELETE FROM coverage WHERE volume_id = ?1 AND pass > 0 AND pass < ?2",
+                               volume_id, next.pass);
             !r)
             return fail(std::move(r.error()));
     }
