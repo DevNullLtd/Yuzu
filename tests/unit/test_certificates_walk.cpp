@@ -557,6 +557,30 @@ TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directorie
     CHECK_FALSE(cw::user_dir_pruned("/Applications", "Safari.app", v));
 }
 
+TEST_CASE("walk plan: on macOS a mount the system made under the Data volume is pruned as the walk of / meets it",
+          "[certificates_walk][plan]") {
+    // autofs's /home is listed as /System/Volumes/Data/home and reached from / through its firmlink as /home
+    const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2),
+                                 mount("/System/Volumes/Data/home", "autofs", 3), mount("/System/Volumes/Data/Volumes/x", "autofs", 4),
+                                 mount("/Volumes/Ext", "msdos", 5)},
+                                fsr::Os::macos);
+    REQUIRE(unit_paths(v) == std::vector<std::string>{"/"});
+    CHECK(v.units[0].prune == std::vector<std::string>{"/System/Volumes/Data", "/Volumes/Ext", "/Volumes/x", "/home"});
+    // the control: the same table on Linux keeps the spelling it lists, which is no Data spelling there
+    const auto linux_v = volumes_over({mount("/", "ext4", 1), mount("/System/Volumes/Data/home", "ext4", 2)}, fsr::Os::linux_os);
+    CHECK(linux_v.units[0].prune == std::vector<std::string>{"/System/Volumes/Data/home"});
+    // a walk that starts on the Data volume builds the Data spelling, which it keeps; so does a duplicate fold to one entry
+    fsr::Unit data;
+    data.walk_root = "/System/Volumes/Data";
+    data.prune = {"/System/Volumes/Data/Volumes/x", "/System/Volumes/Data/home"}; // byte order, as the plan leaves it
+    CHECK(cw::walked_prune(data, fsr::Os::macos) == data.prune);
+    fsr::Unit system;
+    system.walk_root = "/";
+    system.prune = {"/home", "/System/Volumes/Data", "/System/Volumes/Data/home", "/System/volumes/data/Volumes/x"};
+    CHECK(cw::walked_prune(system, fsr::Os::macos) ==
+          std::vector<std::string>{"/System/Volumes/Data", "/Volumes/x", "/home"});
+}
+
 TEST_CASE("walk plan: every tree of a macOS disk container is a disk source of its own, in the plan's order",
           "[certificates_walk][plan]") {
     // the system snapshot and a sibling volume of one container, an external disk, and a snapshot elsewhere

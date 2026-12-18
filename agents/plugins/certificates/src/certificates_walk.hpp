@@ -163,6 +163,24 @@ using scan::without_volume;
     return in_user_dir(fsw::walk_detail::join(dir, name), v);
 }
 
+/// The mount points a unit's walk never enters, in the spelling the walk builds. The system lists a mount it creates on
+/// macOS (autofs's `/home`) under the Data volume (`/System/Volumes/Data/home`), and a walk that starts outside the Data
+/// volume meets the same directory as `/home` through its firmlink, so such an entry is pruned as `/home`. The walk of the
+/// Data volume itself builds the Data spelling, and the volume's own mount point has no other spelling.
+[[nodiscard]] inline std::vector<std::string> walked_prune(const fsr::Unit& u, fsr::Os os) {
+    const bool fold = os == fsr::Os::macos && !yuzu::shared::on_macos_data_volume(u.walk_root);
+    std::vector<std::string> out;
+    out.reserve(u.prune.size());
+    for (const std::string& mount : u.prune) {
+        auto alias = fold ? yuzu::shared::macos_data_volume_alias(mount) : std::nullopt;
+        out.push_back(alias ? std::move(*alias) : mount);
+    }
+    std::ranges::sort(out);
+    const auto twice = std::ranges::unique(out);
+    out.erase(twice.begin(), twice.end());
+    return out;
+}
+
 /// The units and notes of a POSIX mount table, read through the shared plan. A unit whose root is in a user directory
 /// is no unit and a refused mount there gets no note (build_plan gives a local volume mounted at /Users/jsmith/Documents
 /// a unit of its own, and pruning entries cannot stop a root): the one `walk:user_directories` note covers both.
@@ -182,7 +200,7 @@ using scan::without_volume;
                 dropped = true;
                 continue;
             }
-            v.units.push_back({u.mount_point, u.walk_root, u.prune});
+            v.units.push_back({u.mount_point, u.walk_root, walked_prune(u, os)});
         }
         for (const fsr::Refused& r : plan->refused) {
             if (in_user_dir(r.mount_point, v))
