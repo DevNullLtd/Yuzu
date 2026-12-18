@@ -12,7 +12,7 @@
  *  - the whole-file test in split_keybox: "whole file", "K1", "truncation".
  *  - the secret flag and the secret packet of a keyblock: "secret".
  *  - a blob version other than 1 and an X.509 blob are counted in `unsupported` and skipped: "types and versions", "an
- *    X.509 blob".
+ *    X.509 blob"; a keyblock of a key version the decoder does not read is kept: "a keyblock of a key version".
  *  - the keybox magic (type 1 and version 1): "a header-only keybox is whole".
  */
 
@@ -440,6 +440,20 @@ TEST_CASE("cert_keybox: types and versions: an unknown type and a blob version o
     CHECK(s.refused == 0);
     REQUIRE(s.certs.size() == 1);
     CHECK(value(decode(s.certs[0].bytes), "openpgp.fingerprint") == fx::kBob.fingerprint);
+}
+
+TEST_CASE("cert_keybox: a keyblock of a key version the decoder does not read is a certificate with its bytes, not a gap", "[cert_keybox]") {
+    // CONSTRUCTED: Alice's keyblock with the version octet of its primary key packet changed to 5
+    Bytes v5 = kAliceKeyblock;
+    v5[cert::next_packet(sp(v5), 0)->header] = 5;
+    const auto s = split(cat({kbx_header(), kbx_blob(2, 1, 0, v5), kbx_blob(2, 1, 0, kBobKeyblock)}));
+    CHECK(s.unsupported == 0);
+    CHECK(s.refused == 0);
+    REQUIRE(s.certs.size() == 2);
+    CHECK(s.certs[0].bytes.size() == v5.size());
+    CHECK(s.certs[0].blob == 1);
+    CHECK(decode(s.certs[0].bytes).decode == cert::DecodeStatus::unsupported);
+    CHECK(decode(s.certs[1].bytes).decode == cert::DecodeStatus::ok);
 }
 
 TEST_CASE("cert_keybox: metadata: GnuPG's index, trust data and checksum never reach an object", "[cert_keybox]") {

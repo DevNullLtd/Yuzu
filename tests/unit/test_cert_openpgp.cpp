@@ -505,13 +505,15 @@ TEST_CASE("cert_openpgp: totality, framing: every truncation, an appended byte a
         CHECK(cert::split_openpgp_keyring(sp(indeterminate), 8).certs.empty());
         at += p->header + p->body;
     }
-    // a changed version octet of the primary key packet is unsupported
+    // a changed version octet of the primary key packet is a certificate the decoder does not read: it is kept, whole
     const auto first = *cert::next_packet(sp(alice), 0);
     Bytes v5 = alice;
     v5[first.header] = 5;
     const auto vs = cert::split_openpgp_keyring(sp(v5), 8);
-    CHECK(vs.certs.empty());
-    CHECK(vs.unsupported == 1);
+    REQUIRE(vs.certs.size() == 1);
+    CHECK(vs.certs[0].bytes.size() == v5.size());
+    CHECK(vs.unsupported == 0);
+    CHECK(vs.refused == 0);
     // a tag rewritten to 5 or 7 is a secret packet: no certificate
     for (const unsigned tag : {5u, 7u}) {
         Bytes t = alice;
@@ -570,7 +572,8 @@ TEST_CASE("cert_openpgp: totality, content: a changed byte still gives one objec
     CHECK(one(s, "openpgp.fingerprint") == one(original_rec, "openpgp.fingerprint"));
 }
 
-TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 signature are unsupported", "[cert_openpgp]") {
+TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 signature parse as unsupported, and the splitter keeps the certificate",
+          "[cert_openpgp]") {
     const KeyPkt k = make_key(6, kT0);
     const Bytes uid = user_id("Zed");
     const Bytes sig = self_cert(k, kT0 + 1, 0x03);
@@ -579,7 +582,10 @@ TEST_CASE("cert_openpgp: versions: a version 3, 5 or 6 key and a version 3 or 6 
         body[0] = static_cast<unsigned char>(version);
         const auto parsed = cert::parse_openpgp_certificate(sp(cat({bld::packet(6, body), uid, sig})));
         CHECK(parsed.status == cert::PgpParse::unsupported);
-        CHECK(cert::split_openpgp_keyring(sp(cat({bld::packet(6, body), uid, sig})), 8).unsupported == 1);
+        const auto split = cert::split_openpgp_keyring(sp(cat({bld::packet(6, body), uid, sig})), 8);
+        CHECK(split.certs.size() == 1);
+        CHECK(split.unsupported == 0);
+        CHECK(split.refused == 0);
     }
     for (const int version : {3, 6}) {
         Bytes body = bld::sig_body(0x13, cat({bld::sp_issuer_fpr(k.fingerprint), bld::sp_created(kT0)}), bld::sp_issuer_kid(k.key_id));
@@ -665,8 +671,8 @@ TEST_CASE("cert_openpgp: signature algorithms: a hash id outside the table and p
         CHECK(rec.decode == cert::DecodeStatus::unsupported);
         CHECK(rec.fields.empty());
         const auto split = cert::split_openpgp_keyring(sp(cert_bytes), 8);
-        CHECK(split.certs.empty());
-        CHECK(split.unsupported == 1);
+        CHECK(split.certs.size() == 1); // delivered with its bytes and no decoded field
+        CHECK(split.unsupported == 0);
         CHECK(split.refused == 0);
     }
 
@@ -1043,6 +1049,30 @@ TEST_CASE("cert_openpgp: caps: more certificates than max_certs, and more than 4
     for (std::size_t i = 0; i < cert::kMaxCertPackets - 1; ++i)
         fits = cat({fits, user_id("u")});
     CHECK(cert::split_openpgp_keyring(sp(fits), 8).certs.size() == 1);
+}
+
+TEST_CASE("cert_openpgp: a certificate of a version the decoder does not read stays in its place between two it reads",
+          "[cert_openpgp]") {
+    const Bytes alice = bytes_of(fx::kAlice.binary);
+    const Bytes bob = bytes_of(fx::kBob.binary);
+    Bytes v5 = alice;
+    v5[cert::next_packet(sp(v5), 0)->header] = 5;
+    const auto s = cert::split_openpgp_keyring(sp(cat({alice, v5, bob})), 8);
+    REQUIRE(s.certs.size() == 3);
+    CHECK(s.unsupported == 0);
+    CHECK(s.refused == 0);
+    CHECK(s.certs[1].offset == alice.size());
+    CHECK(s.certs[2].offset == alice.size() + v5.size());
+    // the certificate count and byte budgets apply to it like any other
+    CHECK(cert::split_openpgp_keyring(sp(cat({alice, v5, bob})), 2).capped);
+    // a stream whose only certificate is unreadable is still a certificate, not an empty answer
+    const auto only = cert::split_openpgp_keyring(sp(v5), 8);
+    CHECK(only.certs.size() == 1);
+    CHECK(only.unsupported == 0);
+    // a secret packet after it still gives no certificate at all
+    const auto with_secret = cert::split_openpgp_keyring(sp(cat({alice, v5, bld::packet(5, Bytes(20, 's'))})), 8);
+    CHECK(with_secret.secret_seen);
+    CHECK(with_secret.certs.empty());
 }
 
 TEST_CASE("cert_openpgp: a packet of another kind ends the walk as unsupported and what was emitted stays", "[cert_openpgp]") {

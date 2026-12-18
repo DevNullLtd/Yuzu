@@ -16,11 +16,13 @@
  * certificate is emitted: a header that does not frame (a partial or indeterminate length, a length past the end), a
  * trailing byte or an empty stream means no certificate from that stream. A tag 5 (secret key) or 7 (secret subkey)
  * packet anywhere in a framed stream means no certificate from it, so a stop at a cap or at an unsupported packet
- * cannot hide one. A certificate is emitted only after `parse_openpgp_certificate` accepted it: a key or signature
- * version other than 4, a public-key algorithm or a signature hash algorithm this table does not know, is `unsupported`;
- * a length that does not close exactly, and an MPI whose bit count is not the count its leading octet gives, are
- * `refused`. An armor block with any label other than the public key label is never decoded, and what it holds is
- * not examined.
+ * cannot hide one. A certificate is emitted unless `parse_openpgp_certificate` refuses it: a length that does not
+ * close exactly, and an MPI whose bit count is not the count its leading octet gives, are `refused`. A key or
+ * signature version other than 4, a public-key algorithm or a signature hash algorithm this table does not know
+ * parses as `unsupported`, and such a certificate is emitted all the same, to be delivered with its bytes and no decoded
+ * field. `OpenPgpSplit::unsupported` counts only what is no certificate at all: a lead that is not a public key, a
+ * packet of another kind and a stream of markers only. An armor block with any label other than the public key label is
+ * never decoded, and what it holds is not examined.
  *
  * THE BUDGET. Every pass spends the caller's Budget (cert_budget.hpp): one step per armor line, per packet header of
  * the framing and per packet of the split, and one admitted object per certificate, so the cap on certificates is the
@@ -715,7 +717,7 @@ struct PgpCertBytes {
 struct OpenPgpSplit {
     std::vector<PgpCertBytes> certs;
     std::size_t refused{0};     ///< a stream that does not frame, or a certificate that is malformed or has too many packets
-    std::size_t unsupported{0}; ///< a version or algorithm this decoder does not read, or a packet of another kind
+    std::size_t unsupported{0}; ///< a lead that is not a public key, a packet of another kind, or a stream of markers only
     bool secret_seen{false};    ///< a tag 5 or 7 packet: no certificate is delivered from the stream
     bool capped{false};         ///< the budget refused: the cap on certificates, or a stop (`budget.stopped()` says which)
 };
@@ -754,9 +756,7 @@ struct OpenPgpSplit {
         const auto parsed = parse_openpgp_certificate({reinterpret_cast<const unsigned char*>(cur.data()), cur.size()});
         if (parsed.status == PgpParse::malformed) {
             ++out.refused;
-        } else if (parsed.status == PgpParse::unsupported) {
-            ++out.unsupported;
-        } else {
+        } else { // a certificate this decoder does not read (a version or algorithm) is delivered with its bytes, undecoded
             if (!budget.admit_object(cur.size())) {
                 out.capped = true;
                 return false;

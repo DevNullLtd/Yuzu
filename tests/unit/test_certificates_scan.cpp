@@ -3217,7 +3217,7 @@ TEST_CASE("scan parser: a secret packet in any stream of an OpenPGP file gives n
     CHECK(has_gap(b, "partial", "format_unsupported"));
 }
 
-TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_unsupported and a padded MPI is unreadable_file",
+TEST_CASE("scan parser: an OpenPGP signature hash outside the table is delivered undecoded and a padded MPI is unreadable_file",
           "[certificates_scan][parser][openpgp]") {
     // CONSTRUCTED over filler key material
     namespace bld = sfx::builder;
@@ -3239,9 +3239,10 @@ TEST_CASE("scan parser: an OpenPGP signature hash outside the table is format_un
     CHECK_FALSE(has_gap(control, "partial", "format_unsupported"));
     CHECK_FALSE(has_gap(control, "partial", "unreadable_file"));
 
+    // a certificate this build does not decode is delivered as an item (the driver writes its rows and bytes) and is no gap
     const Walked unknown_hash = walk_one(stream_of(bld::rsa_key_body(kCreated), 255));
-    CHECK(unknown_hash.items.empty());
-    CHECK(has_gap(unknown_hash, "partial", "format_unsupported"));
+    CHECK(unknown_hash.items.size() == 1);
+    CHECK_FALSE(has_gap(unknown_hash, "partial", "format_unsupported"));
     CHECK_FALSE(has_gap(unknown_hash, "partial", "unreadable_file"));
 
     bld::Bytes padded = bld::rsa_key_body(kCreated);
