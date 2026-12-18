@@ -1415,6 +1415,24 @@ inline SourceSpec sqlserver() {
 /// shells defines it.
 [[nodiscard]] Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline);
 
+/// The boundaries of a POSIX shell: the file, directory and certificate reads over its mount table (`mounts`, the
+/// one thing a shell reads for itself) and the no-link walker leg `ops` it built from that table. Linux and macOS
+/// differ in nothing else.
+[[nodiscard]] inline Boundaries make_posix_boundaries(const RefusedMounts& mounts, yuzu::shared::fs_walk::FsOps ops,
+                                                      std::chrono::steady_clock::time_point deadline) {
+    const auto shared_ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(std::move(ops));
+    Boundaries b;
+    b.read_file = [mounts, deadline](const std::string& path) {
+        return read_config_file(path, mounts, deadline, read_chunk_call, steady_now);
+    };
+    b.list_dir = [shared_ops, mounts](const std::string& dir, std::size_t max) {
+        return list_config_dir(*shared_ops, dir, max, mounts, read_chunk_call);
+    };
+    b.read_cert_file = make_cert_file_reader(mounts, deadline);
+    b.out_of_time = [deadline] { return steady_now() >= deadline; };
+    return b;
+}
+
 /// Reads one source (and only that one), streaming its rows to the sink, and says how it ended.
 [[nodiscard]] inline SourceEnd collect_source(const SourceSpec& spec, const Boundaries& b, const RowSink& sink) {
     if (!spec.collect)
