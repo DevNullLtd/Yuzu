@@ -19,8 +19,17 @@
  * IFixPort::request_recheck call, because a recheck performs a blocking read. No
  * mutex here is held across a report, a recheck, a read or a write. One that never
  * returns holds its own key, which is not written again until it does. A write past
- * its deadline is counted in stalled_writes() and reported once through
- * IFixPort::report_stalled. A key whose
+ * its deadline is counted in stalled_writes() and reported through
+ * IFixPort::report_stalled. So is each rule refused a write behind a call that is past its
+ * deadline (an edited generation of the same rule, a sibling rule of the key): that rule
+ * is not fixed either, and nothing else says why. A call that is back but whose pass is not
+ * still holds the key,
+ * except that an event on another spelling of the same registry path or service name has its
+ * own thread and can still write it, after which new drifts of the key are no longer
+ * refused. While a rule is held, its report is made again after
+ * any later drift or result record, so "errored" stays the server's last word; a compliant verdict
+ * ends it. When the hold ends, a rule whose report was stored has its verdict sent again.
+ * Those reports are not counted in stalled_writes(), which counts writes. A key whose
  * thread has been busy 5 s is no longer given its events, and one already waiting
  * goes to the recheck thread. Past max_fixers keys share one overflow thread, which is
  * replaced if a write on it stalls while others wait, with at most 8 stalled
@@ -75,7 +84,8 @@ public:
         std::chrono::milliseconds fixer_stall{5000};
         std::size_t max_fixers{64}; ///< keys beyond it share one overflow thread
         std::chrono::milliseconds prune_interval{30000}; ///< how often withdrawn rules are dropped
-        std::size_t max_pending_records{256}; ///< refused records kept; oldest dropped beyond it
+        std::size_t max_pending_records{256}; ///< refused drift and result records kept, oldest
+                                              ///< dropped beyond it; stall reports not counted
     };
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
 

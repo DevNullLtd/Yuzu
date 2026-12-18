@@ -114,8 +114,9 @@ public:
     /// (returns true).
     [[nodiscard]] virtual bool report(const std::string& rule_id, std::uint64_t generation,
                                       const GuardDrift& record, std::int64_t detected_wall_ns) = 0;
-    /// The write for this rule is not finished past its deadline. False = not stored,
-    /// the caller retries. A stale generation returns true: nothing is stored.
+    /// The rule is not being fixed: its write is not finished past its deadline, or it was
+    /// refused a write behind a call that is. False = not stored, the caller retries. A
+    /// stale generation returns true: nothing is stored.
     [[nodiscard]] virtual bool report_stalled(const std::string& rule_id,
                                               std::uint64_t generation) = 0;
     /// Forget the verdict last sent for this rule, so its next pass sends one again.
