@@ -20071,6 +20071,7 @@ private:
                              .baseline_store = baseline_store_.get(),
                              .offload_target_store = offload_target_store_.get(),
                              .outbound_connection_store = outbound_connection_store_.get(),
+                             .outbound_request_store = outbound_request_store_.get(),
                              .webhook_store = webhook_store_.get(),
                              .ca_store = ca_store_.get(),
                              .update_registry = update_registry_.get(),

@@ -94,4 +94,8 @@ The server refuses to start if it cannot migrate the schema or if a table, colum
 unique anchor, the `id` default or the `audit_owed` index is missing. Metrics (no label names a
 connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-`yuzu_server_outbound_submit_refused_total{reason}`.
+`yuzu_server_outbound_submit_refused_total{reason}`. A read of the store that fails (`get`,
+`list_by_state`, `count_queue`) is counted in
+`yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
+or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
+`outbound_request_store`.

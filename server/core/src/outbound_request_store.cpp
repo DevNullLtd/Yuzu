@@ -43,6 +43,16 @@ constexpr const char* kEnqueueLockSql =
 constexpr const char* kRequestsMetric = "yuzu_server_outbound_requests_total";
 constexpr const char* kDepthMetric = "yuzu_server_outbound_queue_depth";
 constexpr const char* kBytesMetric = "yuzu_server_outbound_queue_bytes";
+constexpr const char* kDegradeMetric = "yuzu_server_outbound_request_read_degrade_total";
+constexpr const char* kReasonStoreNotOpen = "store_not_open";
+constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
+constexpr const char* kReasonQueryError = "query_error";
+
+/// Count one failed read (get, list_by_state, count_queue) under its reason.
+void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
+    if (metrics)
+        metrics->counter(kDegradeMetric, {{"reason", reason}}).increment();
+}
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
@@ -433,6 +443,10 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
     metrics_->describe(kDepthMetric, "Outbound requests held, by state", "gauge");
     metrics_->describe(kBytesMetric, "Rendered body bytes of the queued outbound requests",
                        "gauge");
+    metrics_->describe(kDegradeMetric, "Outbound request store reads that failed, by reason",
+                       "counter");
+    for (const char* reason : {kReasonStoreNotOpen, kReasonPoolTimeout, kReasonQueryError})
+        metrics_->counter(kDegradeMetric, {{"reason", reason}});
     for (std::size_t i = 0; i < kRequestStateCount; ++i) {
         const std::string state{state_name(static_cast<RequestState>(i))};
         metrics_->counter(kRequestsMetric, {{"state", state}});
@@ -469,6 +483,11 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
     bool ran = false;
     Error fault = Error::DbError;
 
+    // The transaction is a plain BEGIN: no isolation level is set, so it runs at the server's
+    // default, READ COMMITTED. That is enough because the advisory lock below is taken first and
+    // every later statement takes a fresh snapshot: a transaction that waited for the lock sees
+    // the rows the holder committed before it released the lock, so the key lookup, the cap
+    // count and the insert run one at a time.
     const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
         ran = true;
         if (!set_write_bounds(conn)) {
@@ -581,19 +600,24 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
 
 OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::string_view id,
                                                                       bool with_variables) const {
-    if (!open_)
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
+    }
     if (!is_uuid_text(id))
         return std::unexpected(Error::BadId);
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
+    }
     const std::string sql = "SELECT " + record_columns(with_variables) +
                             " FROM outbound_request_store.request WHERE id = $1::uuid";
     const pg::PgResult res =
         pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string{id}});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "read failed"));
+        count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
     if (PQntuples(res.get()) == 0)
@@ -601,6 +625,7 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
     auto record = parse_record(res, 0);
     if (!record) {
         spdlog::error("outbound_request_store: a request row is not what the schema promises");
+        count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
     return std::move(*record);
@@ -608,14 +633,18 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
 
 OutboundRequestStore::Result<std::vector<RequestRecord>>
 OutboundRequestStore::list_by_state(RequestState state, std::size_t limit) const {
-    if (!open_)
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
+    }
     if (state >= RequestState::kCount)
         return std::unexpected(Error::DbError);
     limit = std::min(limit, kMaxRequestPage);
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
+    }
     const std::string sql = "SELECT " + record_columns(false) +
                             " FROM outbound_request_store.request WHERE state = $1 "
                             "ORDER BY created_at, id LIMIT $2::bigint";
@@ -624,6 +653,7 @@ OutboundRequestStore::list_by_state(RequestState state, std::size_t limit) const
         std::vector<std::string>{std::string{state_name(state)}, std::to_string(limit)});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "list failed"));
+        count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
     std::vector<RequestRecord> out;
@@ -631,6 +661,7 @@ OutboundRequestStore::list_by_state(RequestState state, std::size_t limit) const
         auto record = parse_record(res, row);
         if (!record) {
             spdlog::error("outbound_request_store: a request row is not what the schema promises");
+            count_degrade(metrics_, kReasonQueryError);
             return std::unexpected(Error::DbError);
         }
         out.push_back(std::move(*record));
@@ -639,11 +670,15 @@ OutboundRequestStore::list_by_state(RequestState state, std::size_t limit) const
 }
 
 OutboundRequestStore::Result<QueueCounts> OutboundRequestStore::count_queue() const {
-    if (!open_)
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
+    }
     const pg::PgResult res =
         pg::exec_params(lease.get(),
                         "SELECT state, count(*), COALESCE(sum(body_bytes), 0) FROM "
@@ -651,6 +686,7 @@ OutboundRequestStore::Result<QueueCounts> OutboundRequestStore::count_queue() co
                         std::vector<std::string>{});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "count failed"));
+        count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
     QueueCounts counts;
@@ -660,6 +696,7 @@ OutboundRequestStore::Result<QueueCounts> OutboundRequestStore::count_queue() co
         const auto bytes = int_at(res, row, 2);
         if (!state || !n || !bytes) {
             spdlog::error("outbound_request_store: the count answered an unexpected row");
+            count_degrade(metrics_, kReasonQueryError);
             return std::unexpected(Error::DbError);
         }
         counts.by_state[static_cast<std::size_t>(*state)] = *n;

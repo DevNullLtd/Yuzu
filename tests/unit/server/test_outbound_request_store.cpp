@@ -107,6 +107,8 @@ struct Fixture {
     }
 };
 
+constexpr const char* kDegrade = "yuzu_server_outbound_request_read_degrade_total";
+
 /// A request with the digests filled in as the service does. `payload` stands for the variables.
 NewRequest make(std::optional<std::string> key, const std::string& submitter = "alice",
                 const std::string& payload = "payload-1", std::int32_t body_bytes = 10) {
@@ -160,6 +162,11 @@ TEST_CASE("request store: a store that did not open refuses everything", "[outbo
     for (std::size_t i = 0; i < kRequestStateCount; ++i)
         CHECK(text.find("yuzu_server_outbound_requests_total{state=\"" +
                         std::string{state_name(static_cast<S>(i))} + "\"} 0") != std::string::npos);
+    // The read-degrade series are pre-seeded at zero too; the three reads above each counted a
+    // closed store (enqueue and expire_due are writes and do not count).
+    for (const char* reason : {"pool_acquire_timeout", "query_error"})
+        CHECK(metrics.counter(kDegrade, {{"reason", reason}}).value() == 0);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 3);
 }
 
 TEST_CASE("request store[pg]: a fresh database is migrated", "[pg][outbound_request]") {
@@ -461,6 +468,27 @@ TEST_CASE("request store[pg]: reads", "[pg][outbound_request]") {
     CHECK(counts->queued_bytes == 120);
 }
 
+TEST_CASE("request store[pg]: a read that fails on a database error is counted",
+          "[pg][outbound_request]") {
+    Fixture f;
+    const auto a = f.store->enqueue(make("d1"));
+    REQUIRE(a.has_value());
+    const auto degrades = [&](const char* reason) {
+        return f.metrics.counter(kDegrade, {{"reason", reason}}).value();
+    };
+    CHECK(degrades("query_error") == 0);
+    f.sql("DROP TABLE outbound_request_store.attempt;"
+          "DROP TABLE outbound_request_store.request");
+    CHECK(error_of(f.store->get(a->id)) == Err::DbError);
+    CHECK(degrades("query_error") == 1);
+    CHECK(error_of(f.store->list_by_state(S::Pending, 10)) == Err::DbError);
+    CHECK(degrades("query_error") == 2);
+    CHECK(error_of(f.store->count_queue()) == Err::DbError);
+    CHECK(degrades("query_error") == 3);
+    CHECK(degrades("store_not_open") == 0);
+    CHECK(degrades("pool_acquire_timeout") == 0);
+}
+
 TEST_CASE("request store[pg]: metrics follow the queue", "[pg][outbound_request]") {
     Fixture f;
     REQUIRE(f.store->enqueue(make("m1", "alice", "p", 25)).has_value());
@@ -525,10 +553,12 @@ TEST_CASE("request store[pg]: the constraints refuse an impossible row", "[pg][o
     CHECK(sql_refused(f.dsn(), insert(", caller_key", ", '" + std::string(129, 'k') + "'")));
     CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET payload_digest = "
                                "decode('00', 'hex')"));
+    // Both updates reach rows: the control row above is in the table, so 262145 octets are
+    // refused by the CHECK and 262144 are accepted.
     CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET variables = "
                                "decode(repeat('00', 262145), 'hex')"));
     CHECK_FALSE(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET variables = "
-                                     "decode(repeat('00', 262144), 'hex') WHERE false"));
+                                     "decode(repeat('00', 262144), 'hex')"));
     CHECK(sql_refused(f.dsn(), insert(", created_at", ", now() + interval '2 days'")));
     // The unique anchor: one first request per namespace and key.
     CHECK_FALSE(sql_refused(f.dsn(), insert(", caller_key", ", 'dup'")));

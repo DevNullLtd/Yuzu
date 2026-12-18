@@ -66,5 +66,7 @@ schema change.
 
 - Nothing submits and nothing sends in this release; the service and `expire_due` have no
   production caller until the sender and the submit surface land.
-- The queue is not shown on `/health` or `/readyz` yet.
+- The queue is shown on `/health` and `/readyz` as `outbound_request_store` (boot state, as for
+  the connection store), and failed reads are counted in
+  `yuzu_server_outbound_request_read_degrade_total{reason}`.
 - Request payloads stay in Postgres until retention lands (documented as a known limit).

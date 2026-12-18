@@ -61,6 +61,14 @@ of waiting for another write, so it cannot hold that up), and a connection crede
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
+## Behaviour change: new `outbound_request_store` schema
+
+The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first
+start and refuses to start if the store cannot be opened. There is nothing to configure. `pg_dump`
+covers the new tables. Nothing submits a request and nothing sends one yet, so the tables stay empty
+in this release. `/health` and `/readyz` report the store as `outbound_request_store`. See
+[outbound requests](../outbound-requests.md).
+
 ## ⚠️ Breaking: `version_gte` / `version_lte` compare exact digit strings, and a version with a suffix matches neither (#10161)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version fleet.
