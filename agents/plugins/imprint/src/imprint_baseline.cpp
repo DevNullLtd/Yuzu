@@ -405,16 +405,26 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
         if (at->second.unit && policy.reason_for(path)) {
             verdict.reason = "excluded";
         } else if (at->second.unit) {
+            std::optional<Verdict> early;
             {
                 const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (!hold) {
                     spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
                     return BatchOutcome::yielded;
                 }
-                answer = at->second.fs->hash(
-                    path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent));
+                // The file is stamped first: what the stored row says must still hold before a byte is read.
+                const std::size_t cut = path.rfind('/');
+                fsw::DirEntry leaf;
+                leaf.name = cut == std::string::npos ? path : path.substr(cut + 1);
+                std::string dir = cut == std::string::npos ? std::string{} : path.substr(0, cut);
+                if (dir.empty() || dir.back() == ':')
+                    dir += '/'; // a file at a volume's root
+                early = judge_before_hash(file, at->second.fs->stamp(dir, leaf), at->second.dev);
+                if (!early)
+                    answer = at->second.fs->hash(
+                        path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent));
             }
-            verdict = classify(file, answer, at->second.dev);
+            verdict = early ? *early : classify(file, answer, at->second.dev);
         }
         if (verdict.kind == Verdict::Kind::interrupted)
             return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position

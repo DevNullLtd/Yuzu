@@ -1449,9 +1449,26 @@ TEST_CASE("imprint baseline: a file read from another device than the volume's r
     CHECK(r.batch() == BatchOutcome::pass_done);
     CHECK(file_state(r, "a") == "pending/volume_mismatch/1");
     CHECK(r.text("SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "0");
+    CHECK(r.hashed_paths.empty()); // the stamp told it: no byte was asked for
     r.stamps.at("/r/a").dev = 1; // read from the root's own device again
     CHECK(r.batch() == BatchOutcome::pass_done);
     CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.hashed_paths.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a path that now names another file is told by its stamp and never read",
+          "[imprint][baseline][digest]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.enumerate_all();
+    r.stamps.at("/r/a").id = 2; // another file took the name
+    CHECK(r.batch() == BatchOutcome::pass_done);
+    CHECK(file_state(r, "a") == "pending/identity_mismatch/1");
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.batch() == BatchOutcome::pass_done); // each pass finds the same answer without a read
+    CHECK(file_state(r, "a") == "pending/identity_mismatch/1");
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.text("SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "0");
 }
 
 TEST_CASE("imprint baseline: a digest pass that ends settles each volume from its facts", "[imprint][baseline][digest]") {
@@ -1539,9 +1556,10 @@ TEST_CASE("imprint baseline: a row whose metadata differs from the file is refre
     CHECK(r.text("SELECT size FROM files") == "11");
     CHECK(file_state(r, "a") == "pending//1");
     CHECK(r.db->digest_cursor()->after_size == 0); // the pass ended, but the file was not hashed
+    CHECK(r.hashed_paths.empty());                 // a row refreshed in this step is not read in it
     CHECK(r.batch() == BatchOutcome::pass_done);
     CHECK(file_state(r, "a") == "hashed//0");
-    CHECK(r.hashed_paths.size() == 2);
+    CHECK(r.hashed_paths.size() == 1);
 }
 
 TEST_CASE("imprint baseline: a refused, skipped or failed read is stored with its reason and no digest",

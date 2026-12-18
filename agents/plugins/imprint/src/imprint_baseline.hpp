@@ -11,6 +11,7 @@
 #pragma once
 
 #include "imprint_db.hpp"
+#include "imprint_evidence.hpp"
 #include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
 #include "imprint_verdict.hpp"
@@ -287,6 +288,43 @@ struct Verdict {
         seen.mtime_ns != row.mtime_ns)
         return {Kind::refresh, {}, answer.after};
     return {Kind::hashed, {}, {}};
+}
+
+/// What the stamp taken just before a hash says of a pending row (ADR-3019 D6): the verdict that ends the file's turn
+/// in this step, or nothing when its evidence equals what an earlier step stored and the file may be read. A row the
+/// stamp finds changed is refreshed and read at a later step; another object or another volume is told by its token and
+/// asks nothing of the disk. A stamp that did not answer as a regular file is left to the hash, which meets the same
+/// file and names it. `expected_dev` is as in `classify`.
+[[nodiscard]] inline std::optional<Verdict> judge_before_hash(const PendingFile& row, const StampAnswer& answer,
+                                                              std::uint64_t expected_dev) {
+    using Kind = Verdict::Kind;
+    if (answer.kind != StampAnswer::Kind::stamped)
+        return std::nullopt;
+    const FileInfo now = file_info_of(row.volume_id, answer.stamp);
+    Evidence seen;
+    seen.dev = answer.stamp.dev;
+    seen.file_id = now.file_id;
+    if (now.incarnation_known)
+        seen.incarnation = now.incarnation;
+    seen.continuity = continuity_of(answer.stamp);
+    Evidence stored;
+    stored.dev = expected_dev != 0 ? expected_dev : seen.dev;
+    stored.file_id = row.file_id;
+    if (row.incarnation_known)
+        stored.incarnation = row.incarnation;
+    stored.continuity = row.continuity;
+    switch (judge_unchanged(stored, seen).result) {
+    case Unchanged::same:
+        return std::nullopt;
+    case Unchanged::changed:
+        return Verdict{Kind::refresh, {}, answer.stamp};
+    case Unchanged::other_volume:
+        return Verdict{Kind::pending, "volume_mismatch", {}};
+    case Unchanged::other_object:
+    case Unchanged::no_evidence:
+        break;
+    }
+    return Verdict{Kind::pending, "identity_mismatch", {}};
 }
 
 /// A digest batch ends between files after this long, and holds at most this many files.
