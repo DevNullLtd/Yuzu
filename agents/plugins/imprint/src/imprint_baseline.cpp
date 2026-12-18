@@ -188,16 +188,22 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
     // is a deadline stall of this position, counted in `stalls`; at kMaxStalls the slice is kept, its gap with
     // it, so the walk moves past what does not answer. (A shutdown also ends a wait at TimedOut: no stall.) A
-    // slice that answered and moved nothing is counted apart, in `idle_slices`, against the same limit.
+    // slice that answered and moved nothing is counted apart, in `idle_slices`, against the same limit, as is one
+    // whose read never started; the third of those in a row is reported as a failed row on the volume.
     const Unanswered missed = unanswered();
     const bool stalled = missed == Unanswered::timed_out && !ctx.stop();
+    const bool never_started = missed == Unanswered::not_asked && !ctx.stop();
     if (missed != Unanswered::none) {
         if (!stalled || (*stored)->stalls + 1 < kMaxStalls) {
             spdlog::warn("Imprint: a read of a volume did not answer; the slice was not stored");
-            if (stalled) {
+            if (stalled || never_started) {
                 BaselineProgress held = **stored;
-                ++held.stalls;
-                const auto counted = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, held, ctx.now);
+                std::vector<CoverageNote> reported;
+                if (stalled)
+                    ++held.stalls;
+                else if (++held.idle_slices >= kMaxStalls)
+                    reported.push_back({unit.mount_path, CoverageKind::failed, "read_not_started", 0});
+                const auto counted = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, reported, held, ctx.now);
                 if (!counted) {
                     spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
                     return SliceOutcome::store_error;

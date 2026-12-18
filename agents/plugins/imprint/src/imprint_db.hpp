@@ -166,8 +166,8 @@ enum class BaselinePhase { enumerating, enumerated };
 
 /// One volume's stored walk position. `walk_cursor` is the walker's own resume token (empty before
 /// the first slice), `policy` the canonical excluded_dirs text the walk was planned under and
-/// `volume_identity` the identity the volume had when it began. `stalls` counts slices that moved
-/// nothing, `updated_at` is the store's own stamp: a value passed in is ignored.
+/// `volume_identity` the identity the volume had when it began. `stalls` counts slices whose read ran
+/// past its deadline, `updated_at` is the store's own stamp: a value passed in is ignored.
 struct BaselineProgress {
     BaselinePhase phase{BaselinePhase::enumerating};
     std::string walk_cursor;
@@ -176,7 +176,7 @@ struct BaselineProgress {
     int64_t stalls{0};
     int64_t updated_at{0};
     int64_t pass{1};        ///< 1 is the baseline, N the Nth reconcile pass
-    int64_t idle_slices{0}; ///< slices of this pass that moved nothing and were not a stall
+    int64_t idle_slices{0}; ///< slices of this pass that moved nothing without a deadline stall, or never started a read
     bool operator==(const BaselineProgress&) const = default;
 };
 

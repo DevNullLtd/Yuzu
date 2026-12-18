@@ -913,6 +913,26 @@ TEST_CASE("imprint baseline: a slice with a read that did not answer stores noth
     CHECK(*r.db->entry_count() == 1);
 }
 
+TEST_CASE("imprint baseline: a read that never starts is reported as a failed row after three slices",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.unanswered = Unanswered::not_asked;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        CHECK(r.slice() == SliceOutcome::unanswered);
+        CHECK(r.progress().idle_slices == attempt);
+        CHECK(r.coverage_of_volume().empty());
+    }
+    CHECK(r.slice() == SliceOutcome::unanswered);
+    CHECK(has(r.coverage_of_volume(), "failed read_not_started /r"));
+    CHECK(r.progress().stalls == 0);
+    CHECK(r.progress().phase == BaselinePhase::enumerating); // the walk is not ended: it never started
+    r.unanswered = Unanswered::none;
+    CHECK(r.slice() == SliceOutcome::finished);
+    CHECK(r.progress().idle_slices == 0);
+    CHECK(*r.db->entry_count() == 1);
+}
+
 TEST_CASE("imprint baseline: a volume whose read never starts is passed over, and the next volume is walked",
           "[imprint][baseline][volumes]") {
     Rig r;
