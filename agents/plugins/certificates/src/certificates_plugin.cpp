@@ -2632,9 +2632,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "bounded content read + ordered walker over the fixed trust roots, the machine's SSH directory and the "
          "system OpenPGP keyrings, libcrypto + the in-tree DER walk and the in-tree SSH and OpenPGP decoders, and the "
          "UEFI Secure Boot variables and the shim's MOK lists through agent core's bounded read of one variable",
-         "the TPM endorsement certificate is reported unsupported (not_supported_here), so an answer that reads the "
-         "firmware kind is coverage=partial; a firmware variable that cannot be read is named in its coverage row and "
-         "is never reported as empty"},
+         "the TPM endorsement certificate is reported unsupported (not_supported_here), which is not a gap, so an answer "
+         "that reads the firmware kind can say coverage=complete; a firmware variable that cannot be read is named in "
+         "its coverage row and is never reported as empty"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "

@@ -413,9 +413,9 @@ metadata:
     certificate is a source of the kind firmware that is unsupported on every OS, and macOS and Windows
     report the two variable sources unsupported, each with the reason not_supported_here; a variable that
     cannot be read says why in its coverage row (absent, permission_denied, deadline_exceeded and the other
-    closed reasons), and no answer reports an unread variable as empty. Because the TPM source is never
-    read, the coverage field of an answer that reads the firmware kind is partial on every OS; the
-    coverage rows say what was left out. Filters run on the device (source_kinds, where and sixteen convenience
+    closed reasons), and no answer reports an unread variable as empty. A source the OS does not have is
+    unsupported and is not a gap, so the coverage field of an answer that reads the firmware kind can
+    say complete; the coverage rows say what was read. Filters run on the device (source_kinds, where and sixteen convenience
     parameters, all of which must hold); a filter only narrows what is reported and never what is
     read. One call is one slice of the discovery: repeat the call with the token of the cursor row
     of the previous slice until a slice answers without one.
@@ -455,8 +455,8 @@ spec:
           Optional comma-separated list of the source kinds to read, from machine, user, service,
           policy, enterprise, trust and firmware (a kind the OS has no source for reads nothing and is
           not an error; the firmware sources of an OS that cannot read firmware variables are named in
-          coverage rows as unsupported, and so is the TPM source on every OS, so an answer that reads the
-          firmware kind is partial). Empty reads every source the OS has. A name outside the list is
+          coverage rows as unsupported, and so is the TPM source on every OS; an unsupported source is not a
+          gap). Empty reads every source the OS has. A name outside the list is
           refused with bad_source_kinds.
         validation:
           maxLength: 128
