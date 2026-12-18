@@ -9,12 +9,14 @@
 #include "outbound_request_store.hpp"
 
 #include "outbound_request_support.hpp"
+#include "outbound_sender.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <yuzu/metrics.hpp>
 
 #include <libpq-fe.h>
 
@@ -112,11 +114,11 @@ struct Fixture {
     void sql(const std::string& text) const { run_sql(dsn(), text); }
     [[nodiscard]] std::string value(const std::string& text) const { return query(dsn(), text); }
     [[nodiscard]] std::string column(const std::string& id, const std::string& col) const {
-        return value("SELECT " + col + "::text FROM outbound_request_store.request WHERE id = '" +
+        return value("SELECT (" + col + ")::text FROM outbound_request_store.request WHERE id = '" +
                      id + "'");
     }
     [[nodiscard]] std::string attempt(const std::string& id, const std::string& col) const {
-        return value("SELECT " + col + "::text FROM outbound_request_store.attempt WHERE "
+        return value("SELECT (" + col + ")::text FROM outbound_request_store.attempt WHERE "
                      "request_id = '" + id + "'");
     }
 
@@ -482,4 +484,265 @@ TEST_CASE("request store: a store that did not open refuses the sender's writes"
     CHECK(error_of(store.record_late_result(id, id, "x")) == Err::Unavailable);
     CHECK(error_of(store.reclaim_expired(1, fence())) == Err::Unavailable);
     CHECK(error_of(store.mark_audit_written(id, 1)) == Err::Unavailable);
+}
+
+// --- the sender over the real request store (fake transport, fake connection reads) ------------
+// Class D for the MVP: every ambiguous send waits for an operator. The cases below are the
+// recovery cases of the delivery contract: a clean send, a lost answer, a kill after the claim, a
+// kill after the intent, and a leader handover in the middle of a send. The network is not used.
+
+namespace {
+
+class HybridBackend final : public SenderBackend {
+public:
+    OutboundRequestStore& store;
+    Connection conn;
+    explicit HybridBackend(OutboundRequestStore& s) : store(s) {
+        conn.id = 7;
+        conn.revision = 1;
+        conn.spec.slug = "records";
+        conn.spec.host = "records.example.com";
+        conn.spec.path_prefix = "/a/b";
+        conn.spec.auth = AuthScheme::None;
+        conn.spec.allowed = {{"example_api", "create_record"}, {"example_api", "ping"}};
+    }
+    bool open() const override { return store.is_open(); }
+    RequestResult<std::vector<std::string>> expire_due(std::size_t n) override {
+        return store.expire_due(n);
+    }
+    RequestResult<ReclaimCounts> reclaim_expired(std::size_t n, const LeaderFence& f) override {
+        return store.reclaim_expired(n, f);
+    }
+    RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence& f,
+                                                           std::chrono::seconds ttl) override {
+        return store.claim_next(f, ttl);
+    }
+    RequestResult<bool> record_send_intent(std::string_view id, std::string_view t,
+                                           const LeaderFence& f) override {
+        return store.record_send_intent(id, t, f);
+    }
+    RequestResult<bool> settle(std::string_view id, std::string_view t, const SettleSpec& s,
+                               const LeaderFence& f) override {
+        if (before_settle)
+            before_settle();
+        return store.settle(id, t, s, f);
+    }
+    RequestResult<bool> release_unsent(std::string_view id, std::string_view t,
+                                       const ReleaseSpec& s, const LeaderFence& f) override {
+        return store.release_unsent(id, t, s, f);
+    }
+    RequestResult<bool> record_late_result(std::string_view id, std::string_view t,
+                                           std::string_view r) override {
+        return store.record_late_result(id, t, r);
+    }
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t n) override {
+        return store.mark_audit_written(id, n);
+    }
+    RequestResult<std::int64_t> count_audit_owed() const override { return store.count_audit_owed(); }
+    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+        return conn;
+    }
+    std::expected<OpenedCredential, ConnectionError> open_credential(const Connection&) const override {
+        return std::unexpected(ConnectionError::CredentialMissing);
+    }
+    std::function<void()> before_settle;
+};
+
+class ScriptedTransport final : public OutboundTransport {
+public:
+    SendResult result;
+    int sends = 0;
+    std::function<void()> during_send;
+    SendResult send(const PreparedRequest&, Deadline) override {
+        ++sends;
+        if (during_send)
+            during_send();
+        return result;
+    }
+};
+
+class AllowAll final : public SubmitterAuthority {
+public:
+    AuthorityVerdict check(std::string_view) const override { return AuthorityVerdict::Permitted; }
+};
+
+const char* kE2ePack = R"json({
+  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
+  "evidence": {"receiver_dedup": {"source": "vendor_documentation",
+      "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
+  "definitions": [
+   {"id": "create_record", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "records"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}},
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
+    "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
+                  "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
+   {"id": "ping", "effect": "read", "method": "get"}]
+})json";
+
+struct E2e {
+    Fixture f;
+    DefinitionCatalogue catalogue;
+    HybridBackend backend;
+    ScriptedTransport transport;
+    AllowAll authority;
+    std::int64_t epoch = kEpoch;
+    std::vector<std::string> audits;
+    OutboundSender sender;
+
+    static DefinitionCatalogue make_catalogue() {
+        std::vector<Pack> packs;
+        packs.push_back(std::move(*parse_pack(kE2ePack)));
+        return DefinitionCatalogue{std::move(packs)};
+    }
+    E2e()
+        : catalogue(make_catalogue()), backend(*f.store),
+          sender(SenderDeps{backend, catalogue, transport, authority,
+                            [this](const SubmitAuditRow& row) {
+                                audits.push_back(row.action);
+                                return true;
+                            },
+                            [this]() -> std::optional<LeaderFence> {
+                                return LeaderFence{kLock, epoch};
+                            },
+                            [] { return true; }, [] { return false; }, {}, {}, nullptr}) {
+        transport.result.core.outcome = SendOutcome::Definite;
+        transport.result.core.reason = OutcomeReason::Complete;
+        transport.result.core.status = 201;
+        transport.result.core.response_body = R"({"id":"r1"})";
+    }
+    /// A request the way the service queues it: the pack's digest and the canonical variables.
+    std::string enqueue(const std::string& key) {
+        const auto* def = catalogue.find("example_api", "create_record");
+        const auto* pack = catalogue.find_pack("example_api");
+        NewRequest r;
+        r.connection_id = 7;
+        r.pack = "example_api";
+        r.pack_version = 1;
+        r.pack_digest = pack->digest();
+        r.definition_id = "create_record";
+        r.submitter = "alice";
+        r.namespace_key = *namespace_key("alice", 7, "create_record");
+        r.caller_key = key;
+        r.variables = *canonical_variable_bytes(*def, {{"title", "t-" + key}});
+        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record", 7, 4,
+                                           r.variables);
+        r.body_bytes = 10;
+        const auto out = f.store->enqueue(r);
+        REQUIRE(out.has_value());
+        return out->id;
+    }
+};
+
+} // namespace
+
+TEST_CASE("sender over the store[pg]: a clean send ends delivered, audited once, nothing owed",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.transport.sends == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(id, "outcome_reason") == "delivered");
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(e.f.attempt(id, "result") == "delivered");
+    CHECK(e.audits == std::vector<std::string>{"outbound.request.send_intent",
+                                               "outbound.request.outcome"});
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 1); // a delivered request is never sent again
+}
+
+TEST_CASE("sender over the store[pg]: a lost answer waits for an operator and is never re-sent",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::Ambiguous;
+    e.transport.result.core.reason = OutcomeReason::DeadlineExceeded;
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.f.column(id, "outcome_reason") == "ambiguous_send");
+    for (int i = 0; i < 3; ++i)
+        CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 1);
+}
+
+TEST_CASE("sender over the store[pg]: nothing sent holds the request and it is tried again",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::NotSent;
+    e.transport.result.core.reason = OutcomeReason::DestinationRefused;
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "retry_wait");
+    CHECK(e.f.column(id, "outcome_reason") == "not_sent");
+    CHECK(e.sender.tick() == 0); // held for kRetryHold
+    e.f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() WHERE id = '" + id +
+            "'");
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::Definite;
+    e.transport.result.core.reason = OutcomeReason::Complete;
+    e.transport.result.core.status = 201;
+    e.transport.result.core.response_body = R"({"id":"r1"})";
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(id, "attempt_no") == "2");
+}
+
+TEST_CASE("sender over the store[pg]: a kill after the claim returns the request unsent",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    const auto rec = e.f.claim(); // the sender process died here
+    e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+            "second' WHERE id = '" + id + "'");
+    CHECK(e.sender.tick() == 1); // reclaimed, claimed again and sent once
+    CHECK(e.transport.sends == 1);
+    CHECK(e.f.column(id, "state") == "delivered");
+    CHECK(e.f.column(id, "attempt_no") == "2");
+    CHECK(e.f.attempts() == "1");
+    static_cast<void>(rec);
+}
+
+TEST_CASE("sender over the store[pg]: a kill after the intent is ambiguous and is never re-sent",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    const auto rec = e.f.claim();
+    REQUIRE(e.f.store->record_send_intent(id, *rec.attempt_token, fence()).value()); // died here
+    e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+            "second' WHERE id = '" + id + "'");
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 0);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.f.column(id, "outcome_reason") == "claim_lost_after_intent");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 0);
+}
+
+TEST_CASE("sender over the store[pg]: a leader handover mid-send changes nothing by the former "
+          "leader, counts the stale settle and keeps the late result",
+          "[pg][outbound_request][outbound_claim][outbound_sender]") {
+    E2e e;
+    const auto id = e.enqueue("k1");
+    // the new leader's epoch takes over while the former leader's send is in flight
+    e.transport.during_send = [&] {
+        e.f.sql("UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                std::to_string(kEpoch + 1));
+    };
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.transport.sends == 1);
+    CHECK(e.f.column(id, "state") == "sending");     // the former leader changed no request state
+    CHECK(e.f.attempt(id, "result") == "delivered"); // only the late evidence
+    CHECK(e.f.attempt(id, "late_result") == "true");
+    // the new leader recovers the claim as ambiguous, and nothing is sent twice
+    e.epoch = kEpoch + 1;
+    e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+            "second' WHERE id = '" + id + "'");
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.transport.sends == 1);
 }

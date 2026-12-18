@@ -10,12 +10,15 @@
 #include "outbound_render.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 #include <yuzu/metrics.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <functional>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -298,6 +301,7 @@ TEST_CASE("sender: a clean attempt runs in the fixed order and settles delivered
           "[outbound_sender]") {
     Rig rig;
     CHECK(rig.tick() == 1);
+    INFO("metrics at the end of the attempt:\n" << rig.metrics.serialize());
     const std::vector<std::string> expected{"expire",  "reclaim", "claim",  "open_credential",
                                             "audit:outbound.request.send_intent",
                                             "intent",  "send",    "settle",
@@ -755,4 +759,40 @@ TEST_CASE("sender: the function authority answers by its function, and Unknown w
     }};
     CHECK(by_name.check("alice") == AuthorityVerdict::Permitted);
     CHECK(by_name.check("bob") == AuthorityVerdict::Denied);
+}
+
+TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a log line or a "
+          "metric",
+          "[outbound_sender][security]") {
+    std::ostringstream log;
+    auto logger = std::make_shared<spdlog::logger>(
+        "outbound_sender_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+    logger->set_level(spdlog::level::trace);
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(logger);
+    Rig rig;
+    rig.backend.queue.push_back(rig.record());
+    rig.backend.queue.push_back(rig.record());
+    rig.backend.queue.push_back(rig.record());
+    rig.transport.result =
+        definite(503, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
+    rig.tick();                               // a non-2xx answer: an info line with the class
+    rig.backend.settle_result = false;        // a stale settle
+    rig.backend.queue.push_back(rig.record());
+    rig.tick();
+    rig.transport.throws = true;              // the transport throws after the intent
+    rig.backend.queue.push_back(rig.record());
+    rig.tick();
+    spdlog::set_default_logger(previous);
+    logger->flush();
+    const auto wire_key = derive_wire_key(kId, 1);
+    REQUIRE(wire_key.has_value());
+    const std::string text = log.str() + rig.metrics.serialize();
+    CHECK_FALSE(text.empty());
+    CHECK(text.find(kSecret) == std::string::npos);
+    CHECK(text.find(kTitle) == std::string::npos);
+    CHECK(text.find(kVendorText) == std::string::npos);
+    CHECK(text.find(*wire_key) == std::string::npos);
+    CHECK(text.find("alice") == std::string::npos);
+    CHECK(text.find("status class 5xx") != std::string::npos);
 }
