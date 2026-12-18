@@ -166,6 +166,8 @@ YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;
 YUZU_EXPORT void set_walk_file_read_hook_for_test(void (*hook)()) noexcept;
 /// Test seam: while set, the thread scope answers as when macOS refuses to switch dataless materialisation off.
 YUZU_EXPORT void set_walk_dataless_failure_for_test(bool fail) noexcept;
+/// Test seam: while set, every file a read judges on macOS reads as dataless (a host cannot make one).
+YUZU_EXPORT void set_walk_dataless_file_for_test(bool dataless) noexcept;
 } // namespace detail
 
 } // namespace yuzu::agent

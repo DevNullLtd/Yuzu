@@ -107,6 +107,7 @@ SingleFlightSlot& g_mounts_slot = win::detail::new_slot();
 std::atomic<void (*)()> g_test_hook{nullptr};
 std::atomic<void (*)()> g_test_file_read{nullptr};
 std::atomic<bool> g_test_dataless_failure{false};
+std::atomic<bool> g_test_dataless_file{false};
 
 /// One read on a worker that holds the walk's thread scope. `fn` owns everything it touches.
 template <typename Result, typename Fn>
@@ -134,7 +135,7 @@ Result bounded(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
 /// A file whose bytes live in the cloud: macOS marks it dataless, and reading it would download it.
 [[nodiscard]] bool is_dataless(const struct stat& st) noexcept {
 #if defined(__APPLE__)
-    return (st.st_flags & SF_DATALESS) != 0;
+    return (st.st_flags & SF_DATALESS) != 0 || g_test_dataless_file.load();
 #else
     (void)st;
     return false;
@@ -551,6 +552,7 @@ void set_walk_file_read_hook_for_test(void (*hook)()) noexcept {
 #endif
 }
 void set_walk_dataless_failure_for_test(bool fail) noexcept { g_test_dataless_failure.store(fail); }
+void set_walk_dataless_file_for_test(bool dataless) noexcept { g_test_dataless_file.store(dataless); }
 
 } // namespace detail
 
