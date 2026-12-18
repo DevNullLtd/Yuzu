@@ -9,6 +9,9 @@
  *  - the load check asked of a call the slot refused, or before the slot is judged, fails the slot-first case;
  *  - a device that reads busy but is not refused, or refused with the slot's reason, fails the device case;
  *  - a load check asked when none was supplied, or a call that is not admitted, fails the admitted case;
+ *  - a slot refusal that carries the name of a coverage reason (`call_in_progress`), or a read's cause counted as a slot
+ *    refusal, fails the counter cases; a device refusal that writes a second line beside the load line fails the
+ *    one-line case;
  *  - a token that is not plain lower-case words logged as given, a failure not logged as a warning, or a start line at
  *    information level fails the log cases;
  *  - a trailer counted under another outcome, a total published for a key that did not change, a key that is left from an
@@ -22,6 +25,7 @@
 
 #include <yuzu/agent/action_slot.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <chrono>
@@ -34,19 +38,19 @@ namespace cg = yuzu::certificates_governor;
 using yuzu::agent::ActionSlotId;
 using yuzu::agent::try_hold_action_slot;
 
-TEST_CASE("governor admit: a refused slot answers call_in_progress before any load reading", "[certificates_governor]") {
+TEST_CASE("governor admit: a refused slot answers action_in_progress before any load reading", "[certificates_governor]") {
     int load_readings = 0;
     const auto load = [&] {
         ++load_readings;
         return true;
     };
-    CHECK(cg::admit(false, load) == "call_in_progress");
+    CHECK(cg::admit(false, load) == "action_in_progress");
     CHECK(load_readings == 0);
     // the same through the production slot: the second hold of a family is the refused one
     const auto first = try_hold_action_slot(ActionSlotId::certificates_walk);
     REQUIRE(first);
     const auto second = try_hold_action_slot(ActionSlotId::certificates_walk);
-    CHECK(cg::admit(static_cast<bool>(second), load) == "call_in_progress");
+    CHECK(cg::admit(static_cast<bool>(second), load) == "action_in_progress");
     CHECK(load_readings == 0);
     CHECK(cg::admit(static_cast<bool>(first), load) == "device_busy"); // the holder is admitted, then the load decides
     CHECK(load_readings == 1);
@@ -84,11 +88,11 @@ template <class Fn> std::string logged_at(spdlog::level::level_enum level, Fn&& 
 } // namespace
 
 TEST_CASE("governor log: one fixed line per event, the action and the token only", "[certificates_governor][log]") {
-    const std::string line = logged_at(spdlog::level::info, [] { cg::log_event("scan", "busy|call_in_progress"); });
-    CHECK(line.find("certificates: scan busy|call_in_progress") != std::string::npos);
+    const std::string line = logged_at(spdlog::level::info, [] { cg::log_event("scan", "busy|action_in_progress"); });
+    CHECK(line.find("certificates: scan busy|action_in_progress") != std::string::npos);
     // a reason is joined to its status, and "-" or nothing is no reason
-    CHECK(logged_at(spdlog::level::info, [] { cg::log_answer("walk", "busy", "device_busy"); })
-              .find("certificates: walk busy|device_busy") != std::string::npos);
+    CHECK(logged_at(spdlog::level::info, [] { cg::log_answer("walk", "busy", "action_in_progress"); })
+              .find("certificates: walk busy|action_in_progress") != std::string::npos);
     // no reason follows the status: the next character ends the line (a line feed, or a carriage return on Windows)
     const std::string bare = logged_at(spdlog::level::info, [] { cg::log_answer("walk", "busy", "-"); });
     const std::string head = "certificates: walk busy";
@@ -120,11 +124,34 @@ TEST_CASE("governor log: a held slot's busy line carries held_ms as a number, an
     const auto line = [&](const char* status, const char* reason, std::optional<std::chrono::milliseconds> h) {
         return logged_at(spdlog::level::info, [&] { cg::log_answer("walk", status, reason, h); });
     };
-    CHECK(line("busy", "call_in_progress", held).find("certificates: walk busy|call_in_progress held_ms=61000") !=
+    CHECK(line("busy", "action_in_progress", held).find("certificates: walk busy|action_in_progress held_ms=61000") !=
           std::string::npos);
-    CHECK(line("busy", "call_in_progress", std::nullopt).find("held_ms") == std::string::npos);
-    CHECK(line("busy", "device_busy", held).find("held_ms") == std::string::npos);
+    CHECK(line("busy", "action_in_progress", std::nullopt).find("held_ms") == std::string::npos);
+    CHECK(line("busy", "call_in_progress", held).find("held_ms") == std::string::npos); // a read's cause, not the slot
     CHECK(line("invalid", "bad_cursor", held).find("held_ms") == std::string::npos);
+}
+
+TEST_CASE("governor log: a refusal is one line, whichever check refused", "[certificates_governor][log]") {
+    namespace fsr = yuzu::shared::file_search;
+    const auto lines = [](const std::string& text) {
+        return static_cast<int>(std::count(text.begin(), text.end(), '\n'));
+    };
+    // the slot refused: the answer line is the one line
+    CHECK(lines(logged_at(spdlog::level::trace,
+                          [] { cg::log_answer("scan", "busy", "action_in_progress", std::chrono::milliseconds(5)); })) == 1);
+    // the load check refused: the load line names the answer and the signals, and the answer writes none
+    fsr::LoadReport busy;
+    busy.refused = true;
+    busy.busy = fsr::kLoadCpu;
+    busy.last_busy = fsr::kLoadCpu;
+    busy.last_busy_reading.cpu_pct = 95.0;
+    const std::string both = logged_at(spdlog::level::trace, [&] {
+        cg::log_load("scan", busy, "busy");
+        cg::log_answer("scan", "busy", "device_busy");
+    });
+    CHECK(lines(both) == 1);
+    CHECK(both.find("device busy") != std::string::npos);
+    CHECK(both.find("busy|device_busy") == std::string::npos);
 }
 
 TEST_CASE("governor log: a path, a cursor, a row or an exception's text is never logged", "[certificates_governor][log]") {
@@ -150,9 +177,9 @@ TEST_CASE("governor log: a failure and an undelivered secret are warnings, a bus
     CHECK(at_warn([] { cg::log_answer("scan", "invalid", "secret_not_delivered"); }).find("invalid|secret_not_delivered") !=
           std::string::npos);
     CHECK(at_warn([] { cg::log_answer("scan", "invalid", "bad_cursor"); }).empty()); // the caller's own mistake
-    CHECK(at_warn([] { cg::log_answer("walk", "busy", "call_in_progress"); }).empty());
+    CHECK(at_warn([] { cg::log_answer("walk", "busy", "action_in_progress"); }).empty());
     const auto at_info = [](auto&& event) { return logged_at(spdlog::level::info, event); };
-    CHECK_FALSE(at_info([] { cg::log_answer("walk", "busy", "call_in_progress"); }).empty());
+    CHECK_FALSE(at_info([] { cg::log_answer("walk", "busy", "action_in_progress"); }).empty());
     CHECK(at_info([] { cg::log_event("walk", "start"); }).empty());
     CHECK(at_info([] { cg::log_answer("walk", "ok", ""); }).empty()); // a plain ok answer is a debug line
     CHECK_FALSE(logged_at(spdlog::level::debug, [] { cg::log_event("walk", "start"); }).empty());
@@ -176,13 +203,15 @@ TEST_CASE("governor counters: every trailer is counted under the one outcome it 
     using O = cg::Outcome;
     CHECK(cg::outcome_of("ok", "", true) == O::ok);
     CHECK(cg::outcome_of("ok", "", false) == O::gapped);
-    CHECK(cg::outcome_of("busy", "call_in_progress", false) == O::busy_slot);
+    CHECK(cg::outcome_of("busy", "action_in_progress", false) == O::busy_slot);
     CHECK(cg::outcome_of("busy", "device_busy", false) == O::busy_device);
     CHECK(cg::outcome_of("invalid", "bad_cursor", false) == O::invalid);
     CHECK(cg::outcome_of("invalid", "secret_not_delivered", false) == O::secret_refused);
     CHECK(cg::outcome_of("internal_error", "slice_failed", false) == O::failed);
     CHECK(cg::outcome_of("internal_error", "action_failed", false) == O::failed);
     CHECK_FALSE(cg::outcome_of("busy", "something_else", false).has_value());
+    for (const char* cause : {"call_in_progress", "deadline_exceeded", "abandoned_call_pending"})
+        CHECK_FALSE(cg::outcome_of("busy", cause, false).has_value()); // a read's cause is no admission
     CHECK_FALSE(cg::outcome_of("partial", "", false).has_value());
     CHECK_FALSE(cg::outcome_of("", "", true).has_value());
 }
@@ -218,7 +247,7 @@ TEST_CASE("governor counters: eight keys the host's bridge accepts, one total pe
     beat.count_answer("ok", "", true);
     beat.count_answer("ok", "", true);
     beat.count_answer("ok", "", false);
-    beat.count_answer("busy", "call_in_progress", false);
+    beat.count_answer("busy", "action_in_progress", false);
     beat.count_answer("busy", "device_busy", false);
     beat.count_answer("invalid", "bad_cursor", false);
     beat.count_answer("invalid", "secret_not_delivered", false);

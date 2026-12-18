@@ -167,7 +167,7 @@ TEST_CASE("certificates plugin: protocols is declared on all three legs and list
     }
 }
 
-TEST_CASE("certificates plugin: protocols answers busy|call_in_progress while its family slot is held, reading nothing",
+TEST_CASE("certificates plugin: protocols answers busy|action_in_progress while its family slot is held, reading nothing",
           "[protocols][dispatcher]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -185,7 +185,7 @@ TEST_CASE("certificates plugin: protocols answers busy|call_in_progress while it
         const auto rows = captured_rows(r.captured);
         REQUIRE(rows.size() == 1); // the trailer alone: no boundary was built, nothing was read
         INFO(rows[0]);
-        CHECK(rows[0].starts_with("protocols|busy|call_in_progress|seq=0|q="));
+        CHECK(rows[0].starts_with("protocols|busy|action_in_progress|seq=0|q="));
         CHECK(rows[0].contains("|coverage=partial|"));
     }
     plugin->descriptor->shutdown(ctx.get());

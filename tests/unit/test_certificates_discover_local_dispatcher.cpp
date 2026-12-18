@@ -494,7 +494,7 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     plugin->descriptor->shutdown(ctx.get());
 }
 
-TEST_CASE("certificates plugin: discover and scan answer busy|call_in_progress while their family slot is held, reading nothing",
+TEST_CASE("certificates plugin: discover and scan answer busy|action_in_progress while their family slot is held, reading nothing",
           "[certificates_discover][certificates_scan][plugin]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -524,7 +524,7 @@ TEST_CASE("certificates plugin: discover and scan answer busy|call_in_progress w
         const auto rows = captured_rows(r.captured);
         REQUIRE(rows.size() == 1);
         INFO(rows[0]);
-        CHECK(rows[0].starts_with("discover|busy|call_in_progress|seq=0|q="));
+        CHECK(rows[0].starts_with("discover|busy|action_in_progress|seq=0|q="));
         CHECK(rows[0].contains("|coverage=partial|"));
         CHECK(busy_count() == std::optional<std::string>{std::to_string(++busy)});
         // a forged cursor is refused first, as without a held slot

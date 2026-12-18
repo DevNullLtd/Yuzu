@@ -932,7 +932,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
             "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
-            "call_in_progress or device_busy",
+            "action_in_progress or device_busy",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
@@ -947,7 +947,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
         for token in sorted(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text))):
             if token in ("occ_id", "opened_with", "source_kinds"):  # a column, a property and a parameter, not reasons
                 continue
-            if token == "device_busy":  # the trailer's admission reason (certificates_governor.hpp), no coverage reason
+            if token in ("device_busy", "action_in_progress"):  # the trailer's admission reasons (certificates_governor.hpp)
                 continue
             if token in _constant_list(SCAN, "kTier1Names"):  # a file name the scan rule reads, not a reason
                 continue

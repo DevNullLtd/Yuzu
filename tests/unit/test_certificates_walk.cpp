@@ -2337,7 +2337,7 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
 
 // ---- one walk at a time, and the busy answers ----
 
-TEST_CASE("walk slot: a held walk slot answers call_in_progress with the cursor it was given, building no plan and reading no load",
+TEST_CASE("walk slot: a held walk slot answers action_in_progress with the cursor it was given, building no plan and reading no load",
           "[certificates_walk][slot]") {
     // the slot is the action slot of the walk family; a hold is released by its destructor, a throw included
     CHECK_THROWS_AS(([] {
@@ -2368,7 +2368,7 @@ TEST_CASE("walk slot: a held walk slot answers call_in_progress with the cursor 
             });
         };
         const Answer busy = run(env, resume);
-        CHECK(busy.trailer().starts_with("discover|busy|call_in_progress|"));
+        CHECK(busy.trailer().starts_with("discover|busy|action_in_progress|"));
         CHECK(busy.cursor() == token); // the cursor it was given, untouched
         CHECK(plans == 0);             // no plan was built
         CHECK(readings == 0);          // and no load was read
@@ -2397,7 +2397,7 @@ TEST_CASE("walk busy: a busy device answers device_busy once the slot admits, an
         cd::SliceEnv env = walk_env(req, stages());
         env.busy_reason = [&] { return cg::admit(slot_admitted, device); };
         const Answer a = run(env, req);
-        CHECK(a.trailer().starts_with(slot_admitted ? "discover|busy|device_busy|" : "discover|busy|call_in_progress|"));
+        CHECK(a.trailer().starts_with(slot_admitted ? "discover|busy|device_busy|" : "discover|busy|action_in_progress|"));
         CHECK(readings == (slot_admitted ? 1 : 0));
         CHECK(plans == 0); // the discover plan, the scan plan and read_volumes: none ran
     }

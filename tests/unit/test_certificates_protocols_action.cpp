@@ -1753,7 +1753,7 @@ TEST_CASE("protocols driver: the clock ends a slice with rows written, and a fre
     CHECK(resumed.cursor != begun.cursor); // no cursor is answered twice
 }
 
-TEST_CASE("protocols busy: a held family slot answers call_in_progress with no load reading, and no boundary is built",
+TEST_CASE("protocols busy: a held family slot answers action_in_progress with no load reading, and no boundary is built",
           "[protocols][action]") {
     World w;
     auto script = rows_script(40);
@@ -1767,7 +1767,7 @@ TEST_CASE("protocols busy: a held family slot answers call_in_progress with no l
     w.busy_reads = 0;
     const auto held = w.run(first.cursor);
     CHECK(held.cursor == first.cursor); // the cursor it was given
-    CHECK(held.trailer.starts_with("protocols|busy|call_in_progress|"));
+    CHECK(held.trailer.starts_with("protocols|busy|action_in_progress|"));
     CHECK(held.trailer.contains("|coverage=partial|"));
     CHECK(script->reads == reads);
     CHECK(w.busy_reads == 0);      // the slot answered first: no load was read

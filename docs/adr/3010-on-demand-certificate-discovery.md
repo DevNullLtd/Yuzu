@@ -977,7 +977,7 @@ walk it) walks no drive and says so in the note `walk:profiles`.
 (`certificates_governor::admit`), ahead of any plan, boundary or read. The action's own slot comes first: agent-core's
 `action_slot.hpp` keeps one slot per action for the process, held for the whole call by a guard whose destructor
 releases it, and the four slots are independent, so a held `scan` does not refuse a `discover`. A call that finds its
-slot held is answered `busy` with the reason `call_in_progress`, is never queued, and reads no load. The device-load
+slot held is answered `busy` with the reason `action_in_progress`, is never queued, and reads no load. The device-load
 check comes second, only for a call the slot admitted: a device it reads busy answers `busy` with the reason
 `device_busy`. The check is baselined, because a processor or disk rate needs two readings: a call that gets past the
 slot waits about one second (the precheck window) before it reads anything. Either answer carries the cursor the call

@@ -12,7 +12,9 @@
 // slowed or ended a slice. Every line is `certificates: <action> <token>` (or the load text below): the action is one of
 // the four action names and the token is the trailer's status and reason, both closed vocabularies. A path, a cursor, a
 // row, a certificate name or an exception's text is never an argument, and a token that is not plain lower-case words is
-// logged as `unlisted`, so a caller cannot put one in.
+// logged as `unlisted`, so a caller cannot put one in. A refusal is ONE line: a call the slot refused logs its
+// `busy|action_in_progress` answer (with the holder's age), and a call the load check refused logs the load line, which
+// names the answer and the signals, so its `busy|device_busy` answer writes no second line.
 //
 // EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the plugin was loaded, published into the plugin's
 // own KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a
@@ -20,7 +22,8 @@
 // A count is a number: no path, cursor, row text or reason string.
 // `ok` and `gapped` are judged per slice: by the gaps that slice's own rows name, not by the trailer's `coverage`, which
 // also carries the gaps of prior slices. A continuation answered `busy` with the cause of a plan read that did not
-// answer (certificates_discover.hpp, Source::unanswered) is counted only when that cause is `call_in_progress`.
+// answer (certificates_discover.hpp, Source::unanswered) names that read's cause (`deadline_exceeded`, `call_in_progress`
+// or `abandoned_call_pending`), which is a coverage reason and never an admission's: no counter holds it.
 #pragma once
 
 #include <file_search_load.hpp>
@@ -43,8 +46,9 @@
 namespace yuzu::certificates_governor {
 
 /// The `busy` reasons of an admission, a closed pair: another action of the family holds the slot, or the device reads busy.
+/// Neither is a coverage reason: `call_in_progress` (a bounded read was already running) names a read's cause.
 namespace busy {
-inline constexpr std::string_view kCallInProgress = "call_in_progress";
+inline constexpr std::string_view kActionInProgress = "action_in_progress";
 inline constexpr std::string_view kDevice = "device_busy";
 } // namespace busy
 
@@ -99,7 +103,7 @@ private:
 /// the load is never checked. Returns the `busy` reason, or empty when the call runs.
 [[nodiscard]] inline std::string_view admit(bool slot_admitted, const std::function<bool()>& device_busy) {
     if (!slot_admitted)
-        return busy::kCallInProgress;
+        return busy::kActionInProgress;
     if (device_busy && device_busy())
         return busy::kDevice;
     return {};
@@ -147,17 +151,20 @@ inline void log_event(std::string_view action, std::string_view token,
     }
 }
 
-/// The line for a call's answer: the trailer's status, then its reason when it has one. A `busy|call_in_progress` line
-/// carries `held`, the age of the holder's slot, when the call read one.
+/// The line for a call's answer: the trailer's status, then its reason when it has one. A `busy|action_in_progress` line
+/// carries `held`, the age of the holder's slot, when the call read one. A `busy|device_busy` answer writes nothing: its
+/// one line is the load line (log_load) the refusal wrote, which names the answer and the signals.
 inline void log_answer(std::string_view action, std::string_view status, std::string_view reason,
                        std::optional<std::chrono::milliseconds> held = std::nullopt) noexcept {
     try {
+        if (status == "busy" && reason == busy::kDevice)
+            return;
         std::string token(status);
         if (!reason.empty() && reason != "-") {
             token += '|';
             token += reason;
         }
-        const bool refused_by_slot = status == "busy" && reason == busy::kCallInProgress;
+        const bool refused_by_slot = status == "busy" && reason == busy::kActionInProgress;
         log_event(action, token, refused_by_slot ? held : std::nullopt);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
@@ -204,7 +211,7 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
     if (status == "ok")
         return complete ? Outcome::ok : Outcome::gapped;
     if (status == "busy") {
-        if (reason == busy::kCallInProgress)
+        if (reason == busy::kActionInProgress)
             return Outcome::busy_slot;
         if (reason == busy::kDevice)
             return Outcome::busy_device;
