@@ -107,7 +107,7 @@ const cw::WalkNote* note_named(const cw::WalkVolumes& v, const std::string& id) 
 // ---- Windows facts ----
 
 std::vector<cw::WinDrive> drives() {
-    return {{'C', cw::DriveClass::fixed}, {'D', cw::DriveClass::fixed}, {'E', cw::DriveClass::not_fixed},
+    return {{'C', cw::DriveClass::fixed, "vol-c"}, {'D', cw::DriveClass::fixed, "vol-d"}, {'E', cw::DriveClass::not_fixed},
             {'F', cw::DriveClass::unknown}};
 }
 
@@ -496,7 +496,7 @@ TEST_CASE("walk plan: every reason a plan refuses a mount is one note, its token
     CHECK(cd::known_reason("firmlinks_only"));
     // every mount reason is in the closed table
     for (const char* token : {"network_mount", "private_namespace", "fstype_not_allowed", "firmlinks_only",
-                              "behind_network_mount", "duplicate_mount", "reparse_point_not_read"})
+                              "behind_network_mount", "duplicate_mount", "reparse_point_not_read", "volume_unidentified"})
         CHECK(cd::known_reason(token));
 }
 
@@ -840,6 +840,77 @@ TEST_CASE("walk windows: an unanswered ProfileList read walks no drive, and the 
     auto failed = good_list();
     failed.root_rc = 5;
     CHECK(cw::windows_volumes(drives(), failed).unanswered.empty());
+}
+
+TEST_CASE("walk windows: a volume whose listing did not answer walks no drive and the disk stage carries the cause",
+          "[certificates_walk][volumes]") {
+    const auto v = cw::windows_volumes(drives(), good_list(), "deadline_exceeded");
+    CHECK(walks_no_drive(v));
+    CHECK(v.unanswered == "deadline_exceeded");
+    const auto* note = note_named(v, "walk:profiles");
+    REQUIRE(note != nullptr);
+    CHECK(note->status.state == cd::CoverageState::inaccessible);
+    CHECK(note->status.reason.view() == "deadline_exceeded");
+    // a listing that did not end whole is a failed read, with no bounded cause to resume on
+    const auto failed = cw::windows_volumes(drives(), good_list(), "read_failed");
+    CHECK(walks_no_drive(failed));
+    CHECK(note_named(failed, "walk:profiles")->status.reason.view() == "read_failed");
+    // the control: the same facts with the listing answered walk both drives
+    CHECK(unit_paths(cw::windows_volumes(drives(), good_list())) == std::vector<std::string>{"C:/", "D:/"});
+    // the profile list's own cause stays the one the disk stage carries
+    auto both = good_list();
+    both.cause = "call_in_progress";
+    CHECK(cw::windows_volumes(drives(), both, "deadline_exceeded").unanswered == "call_in_progress");
+}
+
+TEST_CASE("walk windows: a fixed drive no volume names is not walked, and its siblings are", "[certificates_walk][volumes]") {
+    std::vector<cw::WinDrive> unnamed = drives();
+    unnamed[1].volume.clear(); // D: no listed volume holds its root
+    cw::ProfileListFacts plain;
+    plain.records = {profile("S-1-5-21-1-1000", "C:\\Users\\alice")};
+    const auto v = cw::windows_volumes(unnamed, plain);
+    CHECK(unit_paths(v) == std::vector<std::string>{"C:/"});
+    const auto* note = note_named(v, "walk:D:/");
+    REQUIRE(note != nullptr);
+    CHECK(note->status.state == cd::CoverageState::not_attempted);
+    CHECK(note->status.reason.view() == "volume_unidentified");
+    CHECK(note_named(cw::windows_volumes(drives(), plain), "walk:D:/") == nullptr); // the control: named, walked
+    // a profile on that letter cannot be placed under any unit: the list is failed and no drive is walked
+    const auto elsewhere = cw::windows_volumes(unnamed, good_list());
+    CHECK(walks_no_drive(elsewhere));
+    const auto* profiles = note_named(elsewhere, "walk:profiles");
+    REQUIRE(profiles != nullptr);
+    CHECK(profiles->status.state == cd::CoverageState::inaccessible);
+}
+
+TEST_CASE("walk windows: a volume reached by two letters is one unit at its first letter, and a profile is pruned under it",
+          "[certificates_walk][volumes]") {
+    std::vector<cw::WinDrive> two = drives();
+    two[1].volume = "vol-c"; // D: is a second letter of the volume C: names
+    cw::ProfileListFacts list;
+    list.records = {profile("S-1-5-21-1-1000", "D:\\Profiles\\bob"), profile("S-1-5-21-1-1001", "c:\\Users\\alice")};
+    const auto v = cw::windows_volumes(two, list);
+    CHECK(unit_paths(v) == std::vector<std::string>{"C:/"}); // not walked twice
+    const auto* dup = note_named(v, "walk:D:/");
+    REQUIRE(dup != nullptr);
+    CHECK(dup->status.state == cd::CoverageState::not_attempted);
+    CHECK(dup->status.reason.view() == "duplicate_mount");
+    // the profile directory reached through the other letter is spelled onto the unit letter
+    CHECK(v.user_roots == std::vector<std::string>{"/C:/Profiles/bob", "/C:/Users/alice"});
+    CHECK(cw::in_user_dir("C:/Profiles/bob", v.os, v.user_roots));
+    CHECK(cw::in_user_dir("C:/Profiles/bob/Documents", v.os, v.user_roots));
+    CHECK_FALSE(cw::in_user_dir("C:/Profiles", v.os, v.user_roots));
+    // the control: two volumes, two units, and each profile stays on its own unit
+    const auto apart = cw::windows_volumes(drives(), list);
+    CHECK(unit_paths(apart) == std::vector<std::string>{"C:/", "D:/"});
+    CHECK(apart.user_roots == std::vector<std::string>{"/D:/Profiles/bob", "/C:/Users/alice"});
+    // three letters of one volume: one unit, at the first
+    std::vector<cw::WinDrive> three = {{'C', cw::DriveClass::fixed, "vol-x"}, {'D', cw::DriveClass::fixed, "vol-x"},
+                                       {'E', cw::DriveClass::fixed, "vol-x"}};
+    CHECK(unit_paths(cw::windows_volumes(three, cw::ProfileListFacts{})) == std::vector<std::string>{"C:/"});
+    CHECK(scan::unit_letter_of(three, three[2]) == 'C');
+    CHECK(scan::unit_letter_of(two, two[2]) == '\0'); // not a fixed drive
+    CHECK(scan::unit_letter_of(two, cw::WinDrive{'Z', cw::DriveClass::fixed, ""}) == '\0'); // no volume named
 }
 
 TEST_CASE("walk windows: a profile path that is not the walker's spelling (an empty, dot or dot-dot component) walks no drive",
@@ -2804,7 +2875,7 @@ TEST_CASE("walk user directories: the walk's test and the scan's classifier give
 
 TEST_CASE("walk profile list: the drive plan and the scan plan judge every ProfileListFacts row alike",
           "[certificates_walk][classifier][windows]") {
-    const std::vector<scan::WinDrive> drives = {{'C', scan::DriveClass::fixed}};
+    const std::vector<scan::WinDrive> drives = {{'C', scan::DriveClass::fixed, "vol-c"}};
     const auto whole = [] {
         scan::ProfileListFacts f;
         scan::ProfileFact system;

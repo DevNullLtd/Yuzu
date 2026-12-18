@@ -5117,7 +5117,7 @@ TEST_CASE("scan plan: the delivered password reaches a machine root of the plan 
     windows_in.program_files = "C:/Program Files";
     windows_in.program_files_x86 = "C:/Program Files (x86)";
     windows_in.system_drive = "C:";
-    windows_in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed}}, {}}; // a whole, empty ProfileList
+    windows_in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed, "vol-c"}}, {}}; // a whole, empty ProfileList
     for (const auto& [name, in, file] : {std::tuple<const char*, scan::ScanInputs, std::string>{"linux", linux_in, "/opt/app/k.p12"},
                                          {"macos", macos_in, "/opt/app/k.p12"},
                                          {"windows", windows_in, "C:/ProgramData/k.p12"}}) {
@@ -5851,7 +5851,7 @@ scan::ScanInputs windows_inputs(const scan::ProfileListFacts& facts) {
     in.program_files = "C:/Program Files";
     in.program_files_x86 = "C:/Program Files (x86)";
     in.system_drive = "C:";
-    in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed}}, facts};
+    in.windows = scan::WindowsFacts{{{'C', scan::DriveClass::fixed, "vol-c"}}, facts};
     return in;
 }
 

@@ -1637,6 +1637,17 @@ struct WinDrive {
     std::string volume{};
 };
 
+/// The letter of the unit that walks drive `d`: the first fixed letter of `d`'s volume (the walk's one unit per volume), or
+/// NUL when `d` is not a fixed drive or no listed volume names it.
+[[nodiscard]] inline char unit_letter_of(std::span<const WinDrive> drives, const WinDrive& d) {
+    if (d.cls != DriveClass::fixed || d.volume.empty())
+        return '\0';
+    for (const WinDrive& other : drives)
+        if (other.cls == DriveClass::fixed && other.volume == d.volume)
+            return other.letter;
+    return '\0';
+}
+
 /// One volume of the bounded volume-names listing: its name and its mount points, UTF-8 (`C:\`, `D:\data\`).
 struct VolumeMounts {
     std::string name;
@@ -1714,7 +1725,10 @@ struct ProfileListFacts {
 /// function that decides whether the profile directories are known. The list is judged BEFORE any record is dropped: a list
 /// that could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
 /// label does not name where it is, so another root would walk it), is not whole. The records on a drive that is not a fixed
-/// drive of `drives` are not part of the judgement (no root of the plan reaches them).
+/// drive of `drives` are not part of the judgement (no root of the plan reaches them). A profile directory is spelled onto
+/// the unit letter of its volume, whichever letter of the volume its path names, so one volume reached by two letters has one
+/// spelling of each directory. A profile on a fixed letter that no listed volume names, and a volume listing that did not
+/// answer (`volumes_cause`), make the list not whole: no unit can say which letter holds the directory.
 enum class ProfileListState { whole, failed, linked, cut };
 
 struct ProfileJudgement {
@@ -1736,15 +1750,16 @@ struct ProfileJudgement {
     }
 };
 
-[[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
-    bool failed = !facts.cause.empty() || facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
+[[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts,
+                                                         std::string_view volumes_cause = {}) {
+    bool failed = !facts.cause.empty() || !volumes_cause.empty() || facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
                   (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
                   (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
                   std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
     const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
     bool linked = false;
     ProfileJudgement out;
-    out.cause = facts.cause;
+    out.cause = facts.cause.empty() ? std::string(volumes_cause) : facts.cause;
     for (const ProfileFact& rec : facts.records) {
         if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
             continue; // a `.bak` entry is not dropped: its folder can hold a user's data
@@ -1754,11 +1769,19 @@ struct ProfileJudgement {
             continue;
         }
         const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>((*label)[1])));
-        if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
+        const auto drive = std::ranges::find_if(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; });
+        if (drive == drives.end())
             continue; // no root of this plan reaches it
+        const char unit = unit_letter_of(drives, *drive);
+        if (unit == '\0') { // a fixed letter no volume names: which unit walks this directory is unknown
+            failed = true;
+            continue;
+        }
+        std::string spelled = *label;
+        spelled[1] = unit;
         switch (rec.root) {
         case ProfileRoot::ok:
-        case ProfileRoot::absent: out.roots.push_back(*label); break; // an absent directory can appear before a walk reaches it
+        case ProfileRoot::absent: out.roots.push_back(std::move(spelled)); break; // an absent directory can appear before a walk reaches it
         case ProfileRoot::link: linked = true; break;
         case ProfileRoot::unknown: failed = true; break;
         }
@@ -1895,7 +1918,7 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     accounts->os = fsr::Os::windows;
     std::optional<cd::SourceStatus> refusal = cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}; // no facts: no root is walked
     if (in.windows && !in.windows->drives.empty()) { // no drive letter is a drive list that could not be read
-        ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles);
+        ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles, in.windows->volumes_cause);
         refusal = judged.status();
         accounts->profile_roots = std::move(judged.roots);
     }

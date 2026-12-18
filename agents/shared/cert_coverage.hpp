@@ -64,7 +64,7 @@ inline constexpr std::string_view kMoreReasons = "more_reasons";
 
 /// EVERY reason token a coverage row (or an `ok` trailer) can carry; the definition, the README and the tests are
 /// pinned to this table. A reason added to a source is added here in the same change.
-inline constexpr std::array<std::string_view, 72> kReasons = {
+inline constexpr std::array<std::string_view, 73> kReasons = {
     "absent", "permission_denied", "root_is_link", "network_mount", "profile_hive_not_loaded", "hku_list_incomplete",
     "user_stores_absent", "needs_user_session", "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "prop_over_bound",
     "deadline_exceeded", "resource_exhausted", "call_in_progress", "abandoned_call_pending", "open_failed", "not_readable",
@@ -72,6 +72,7 @@ inline constexpr std::array<std::string_view, 72> kReasons = {
     "no_progress", "refused_mount", "keystore_locked", "format_unsupported", "kdf_over_bound",
     "user_dir_unmeasured", "legacy_cipher_unavailable", "owner_or_link_refused", "reparse_point_not_read",
     "private_namespace", "fstype_not_allowed", "duplicate_mount", "behind_network_mount", "firmlinks_only", "snapshot",
+    "volume_unidentified",
     "unreadable", "mount_table_unreadable", "link_not_followed", "not_regular", "config_over_parse_bound",
     "value_over_bound", "include_depth", "include_files", "include_entries", "include_unsupported",
     "include_path_refused", "unsupported_layout", "named_file_absent", "unsupported_encoding", "registry_child_cap",

@@ -35,7 +35,7 @@ WalkVolumes read_walk_volumes() {
     // The drives and the ProfileList, read by the ONE shell function the scan shares (certificates_scan_win.cpp); the plan
     // judges them before it walks a drive.
     scan::WindowsFacts facts = scan::read_windows_facts();
-    WalkVolumes v = windows_volumes(facts.drives, facts.profiles);
+    WalkVolumes v = windows_volumes(facts.drives, facts.profiles, facts.volumes_cause);
     v.windows = std::move(facts);
     return v;
 }

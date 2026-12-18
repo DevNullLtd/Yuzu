@@ -227,14 +227,17 @@ using scan::profile_label;
 using scan::WinDrive;
 
 /// The units and notes of a Windows device. The profile list is judged WHOLE, before any record is dropped: a list that
-/// could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
-/// label does not name where it is, so another drive would walk it), walks no drive. Otherwise each fixed drive is a
-/// unit, and the profile directories are the user roots the walk leaves.
-[[nodiscard]] inline WalkVolumes windows_volumes(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
+/// could not be read in full, a volume listing that did not answer (`volumes_cause`), or a list whose profile directory is,
+/// or is reached through, a link or a mount point (its label does not name where it is, so another drive would walk it),
+/// walks no drive. Otherwise a volume is one unit, walked from the first fixed letter that names it (a later letter of the
+/// same volume is a `duplicate_mount` note, and a fixed letter no volume names is `volume_unidentified`), and the profile
+/// directories, spelled onto their unit's letter, are the user roots the walk leaves.
+[[nodiscard]] inline WalkVolumes windows_volumes(std::span<const WinDrive> drives, const ProfileListFacts& facts,
+                                                 std::string_view volumes_cause = {}) {
     WalkVolumes v;
     v.os = fsr::Os::windows;
-    scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
-    v.unanswered = facts.cause;
+    scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts, volumes_cause);
+    v.unanswered = facts.cause.empty() ? std::string(volumes_cause) : facts.cause;
     if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
         v.notes.push_back({"walk:disks", {cd::CoverageState::inaccessible, "read_failed"}});
     if (const auto status = judged.status()) {
@@ -244,7 +247,16 @@ using scan::WinDrive;
         for (const WinDrive& d : drives) {
             const std::string root = std::string(1, d.letter) + ":/";
             switch (d.cls) {
-            case DriveClass::fixed: v.units.push_back({root, root, {}}); break;
+            case DriveClass::fixed: {
+                const char unit = scan::unit_letter_of(drives, d);
+                if (unit == '\0')
+                    v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "volume_unidentified"}});
+                else if (unit != d.letter)
+                    v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "duplicate_mount"}});
+                else
+                    v.units.push_back({root, root, {}});
+                break;
+            }
             case DriveClass::not_fixed: v.notes.push_back({"walk:" + root, {cd::CoverageState::not_attempted, "fstype_not_allowed"}}); break;
             case DriveClass::unknown: v.notes.push_back({"walk:" + root, {cd::CoverageState::inaccessible, "read_failed"}}); break;
             }

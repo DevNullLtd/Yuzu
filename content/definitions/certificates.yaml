@@ -1348,7 +1348,9 @@ metadata:
     is not walked) are not walked and each has a row, not_attempted (partial for the data
     volume) with the reason network_mount, fstype_not_allowed, private_namespace, duplicate_mount,
     behind_network_mount, snapshot or firmlinks_only, so a walk from the root of a system is partial wherever
-    a mount is refused. A drive that is not fixed is not walked on Windows. The per-user profile directories of
+    a mount is refused. A drive that is not fixed is not walked on Windows. A volume reached by two drive
+    letters is walked once, from its first letter, and each later letter has a row with duplicate_mount; a
+    fixed drive letter that no volume names has a row with volume_unidentified and is not walked. The per-user profile directories of
     Windows and macOS are not read and are named in one coverage row, not_attempted with the reason
     user_dir_unmeasured; on macOS that is a path rule (/Users/<name> except /Users/Shared, /private/var/root
     and the same paths below a volume mounted at /Volumes/<name>), so a macOS home kept anywhere else is
