@@ -1385,23 +1385,53 @@ TEST_CASE("imprint baseline: every way a hash can end has its own verdict", "[im
     }
 }
 
+namespace {
+/// The pacing value of a hash at one duty and one busy pause.
+fsr::GovernorLimits paced_at(unsigned duty, std::chrono::milliseconds busy_pause) {
+    fsr::GovernorLimits limits;
+    limits.duty_percent = duty;
+    limits.load.busy_pause = busy_pause;
+    return limits;
+}
+} // namespace
+
 TEST_CASE("imprint baseline: a paced hash gets the unscaled deadline at full duty and a stretched one below it",
           "[imprint][baseline][classify]") {
     using std::chrono::milliseconds;
     namespace win = yuzu::agent::win;
     for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{64} << 20}) {
         INFO(size);
-        CHECK(paced_hash_deadline(size, 100) == win::handle_hash_deadline(size));
-        CHECK(paced_hash_deadline(size, 50) == win::handle_hash_deadline(size) * 2);
+        CHECK(paced_hash_deadline(size, paced_at(100, 0ms)) == win::handle_hash_deadline(size));
+        CHECK(paced_hash_deadline(size, paced_at(50, 0ms)) == win::handle_hash_deadline(size) * 2);
     }
-    CHECK(paced_hash_deadline(0, 100) == milliseconds{2000});
+    CHECK(paced_hash_deadline(0, paced_at(100, 0ms)) == milliseconds{2000});
     // a huge file is clamped to what one batch's governor can pace
     const auto cap = fsr::kMaxSlice - kDigestBatchWindow;
-    CHECK(paced_hash_deadline(~0ull, 50) == cap);
-    CHECK(paced_hash_deadline(~0ull, 100) <= cap);
-    CHECK(paced_hash_deadline(1ull << 40, 1) == cap);
+    CHECK(paced_hash_deadline(~0ull, paced_at(50, 0ms)) == cap);
+    CHECK(paced_hash_deadline(~0ull, paced_at(100, 0ms)) <= cap);
+    CHECK(paced_hash_deadline(1ull << 40, paced_at(1, 0ms)) == cap);
     // a duty of zero is read as the gentlest setting, never divided by
-    CHECK(paced_hash_deadline(1, 0) == paced_hash_deadline(1, 1));
+    CHECK(paced_hash_deadline(1, paced_at(0, 0ms)) == paced_hash_deadline(1, paced_at(1, 0ms)));
+}
+
+TEST_CASE("imprint baseline: a hash's deadline allows the busy pause the pacer adds before each read",
+          "[imprint][baseline][classify]") {
+    using std::chrono::milliseconds;
+    // one read for a file below the pace block, one more for each full block
+    CHECK(paced_hash_deadline(0, paced_at(100, 1000ms)) == milliseconds{2000 + 1000});
+    CHECK(paced_hash_deadline(kHashPaceBytes, paced_at(100, 1000ms)) ==
+          paced_hash_deadline(kHashPaceBytes, paced_at(100, 0ms)) + 2000ms);
+    // the pause stretches the duty-scaled budget, and a later pace setting reaches both
+    CHECK(paced_hash_deadline(0, paced_at(50, 500ms)) == milliseconds{4000 + 500});
+    // a zero or negative pause adds nothing
+    CHECK(paced_hash_deadline(5 * kHashPaceBytes, paced_at(100, 0ms)) ==
+          paced_hash_deadline(5 * kHashPaceBytes, paced_at(100, -3000ms)));
+    CHECK(paced_hash_deadline(0, paced_at(100, -1ms)) == milliseconds{2000});
+    // a pause the file's reads would multiply past the batch's room ends at the cap, never past it or wrapped
+    const auto cap = fsr::kMaxSlice - kDigestBatchWindow;
+    CHECK(paced_hash_deadline(1ull << 40, paced_at(100, 1000ms)) == cap);
+    CHECK(paced_hash_deadline(~0ull, paced_at(100, fsr::kMaxSlice)) == cap);
+    CHECK(paced_hash_deadline(64 * 1024 * 1024, paced_at(100, 1000ms)) <= cap);
 }
 
 // ---- digesting what was enumerated ----
@@ -1435,8 +1465,8 @@ TEST_CASE("imprint baseline: a batch hashes pending files smallest first and rec
     CHECK(*r.db->digest_cursor() == DigestCursor{0, 0, 1000, 1000});
     // a hash is paced by its own size, at the governor's duty, and runs under the scope guard
     REQUIRE(r.deadlines.size() == 3);
-    CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits.duty_percent));
-    CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits.duty_percent));
+    CHECK(r.deadlines[0] == paced_hash_deadline(5, r.limits));
+    CHECK(r.deadlines[2] == paced_hash_deadline(300, r.limits));
     CHECK(r.calls_outside_scope == 0);
 }
 
@@ -1747,9 +1777,9 @@ TEST_CASE("imprint baseline: a batch of fast files ends at the ten second window
     CHECK(r.batch() == BatchOutcome::more);
     CHECK(r.hashed_paths == std::vector<std::string>{"/r/f1", "/r/f2", "/r/f3"}); // 0 s, 4 s, 8 s; not 12 s
     CHECK(r.db->digest_cursor()->after_size == 3);
-    // at full duty the deadline of a hash is the unscaled rule
-    CHECK(r.deadlines.front() == paced_hash_deadline(1, 100));
-    CHECK(r.deadlines.front() == yuzu::agent::win::handle_hash_deadline(1));
+    // at full duty the deadline of a hash is the unscaled rule and one busy pause (one read)
+    CHECK(r.deadlines.front() == paced_hash_deadline(1, r.limits));
+    CHECK(r.deadlines.front() == yuzu::agent::win::handle_hash_deadline(1) + r.limits.load.busy_pause);
 }
 
 TEST_CASE("imprint baseline: the scope guard is released before the digest is stored", "[imprint][baseline][digest]") {

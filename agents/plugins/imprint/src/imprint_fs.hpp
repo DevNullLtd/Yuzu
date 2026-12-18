@@ -85,7 +85,7 @@ namespace yuzu::imprint {
     fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline) {
         HashAnswer answer; // read_failure until something better is known
         const ya::WalkHashRead r =
-            ya::hash_walk_file(*vol, path, yuzu::shared::file_search::GovernorLimits{}, cancel, deadline);
+            ya::hash_walk_file(*vol, path, pace_limits(), cancel, deadline);
         if (r.status != ya::BoundedStatus::Completed) {
             answer.kind = r.status == ya::BoundedStatus::TimedOut ? HashKind::timeout : HashKind::busy;
             return answer;

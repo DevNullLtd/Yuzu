@@ -333,13 +333,32 @@ inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
 inline constexpr int64_t kDigestBatchFiles = 32;
 static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
+/// The one pacing value of this plugin's reads: the listing governor, the hash worker's pacer and the stretch of a
+/// hash's deadline all read it, so they cannot disagree about the duty or the busy pause.
+[[nodiscard]] inline yuzu::shared::file_search::GovernorLimits pace_limits() { return {}; }
+
+/// The bytes agent core's hash reads between two paces: the pacer is asked once before each of them.
+inline constexpr std::uint64_t kHashPaceBytes = 64 * 1024;
+
 /// The deadline of one hash. `handle_hash_deadline`, agent core's rule for the file's size, stretched by
-/// 100/duty (the hash worker naps between its reads, and the nap must not eat the budget), and kept inside what
-/// the batch's governor can pace.
-[[nodiscard]] constexpr std::chrono::milliseconds paced_hash_deadline(uint64_t size, unsigned duty_percent) noexcept {
-    const auto base = yuzu::agent::win::handle_hash_deadline(size);
-    const auto scaled = base * 100 / std::max(duty_percent, 1u);
-    return std::min(scaled, yuzu::shared::file_search::kMaxSlice - kDigestBatchWindow);
+/// 100/duty (the hash worker naps between its reads, and the nap must not eat the budget), plus the busy pause the
+/// pacer adds before each read while the device is busy (a negative pause counts as none), and kept inside what the
+/// batch's governor can pace.
+[[nodiscard]] constexpr std::chrono::milliseconds
+paced_hash_deadline(uint64_t size, const yuzu::shared::file_search::GovernorLimits& limits) noexcept {
+    using std::chrono::milliseconds;
+    const milliseconds cap = yuzu::shared::file_search::kMaxSlice - kDigestBatchWindow;
+    const milliseconds scaled =
+        yuzu::agent::win::handle_hash_deadline(size) * 100 / std::max(limits.duty_percent, 1u);
+    if (scaled >= cap)
+        return cap;
+    const auto pause = std::max(limits.load.busy_pause.count(), milliseconds::rep{0});
+    const auto reads = static_cast<milliseconds::rep>(std::min<std::uint64_t>(size / kHashPaceBytes + 1,
+                                                                             static_cast<std::uint64_t>(cap.count())));
+    // reads is at most the cap in milliseconds and pause is checked against the room left, so the product cannot overflow
+    if (pause > 0 && reads > (cap - scaled).count() / pause)
+        return cap;
+    return scaled + milliseconds{pause * reads};
 }
 
 // ---- which volume this is ----

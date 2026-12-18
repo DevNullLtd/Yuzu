@@ -422,7 +422,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
                 early = judge_before_hash(file, at->second.fs->stamp(dir, leaf), at->second.dev);
                 if (!early)
                     answer = at->second.fs->hash(
-                        path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent));
+                        path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits));
             }
             verdict = early ? *early : classify(file, answer, at->second.dev);
         }
@@ -932,7 +932,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose
     // read does not answer is passed over for this step, so it holds back no other volume; with no answering
     // volume left to walk the step goes on to the digests, so it holds back not the digest pass either.
-    const fsr::GovernorLimits limits;
+    const fsr::GovernorLimits limits = pace_limits();
     for (const SyncedUnit* unit : walking) {
         if (ctx.stop())
             return TickOutcome::more;
@@ -995,7 +995,7 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     if (!settings->enabled)
         return TickOutcome::idle;
     // The device's load is the only pace: a busy device ends the step before anything is listed.
-    const fsr::GovernorLimits limits;
+    const fsr::GovernorLimits limits = pace_limits();
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
     if (!load.precheck(boundary.nap))
