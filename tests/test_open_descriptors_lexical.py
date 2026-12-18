@@ -243,10 +243,12 @@ WIN_RUN = re.compile(
     r"same_object\s*\)\s*\)\s*return\s*\{\s*\.stuck\s*=\s*true\s*\}\s*;\s*"
     r"return\s*\{\s*\.facts\s*=\s*query\s*\(\s*retired\s*\)\s*\}\s*;")
 WIN_COMPARISON = re.compile(r"\b(?:same_as_parked|compare|CompareObjectHandles)\b")
-# The retired flag is read between the queries.
+# The retired flag is read between the queries: after the device type, after the standard information
+# (where the helper that makes those two hands back to the name query), and the name is asked last.
 WIN_QUERY_ORDER = re.compile(
-    r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
-    r".*?nt\.file\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;.*?nt\.object\s*\(", re.S)
+    r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s*;"
+    r".*?nt\.file\s*\(.*?if\s*\(\s*out\.device_status\s*!=\s*0\s*\|\|\s*retired\s*\)\s*return\s+out\s*;"
+    r".*?nt\.object\s*\(", re.S)
 # Each query is asked of the job's own duplicate, with its one information class (a changed handle or
 # class is a different question of a different object).
 WIN_NT_CALLS = (
@@ -506,10 +508,9 @@ def win_self_check(win: str) -> list[str]:
              lambda src: re.sub(r"if \(retired\)(\s*return \{\};)", r"if (false)\1", src, count=1),
              "before any query"),
             ("no retired read before the second query",
-             lambda src: re.sub(r"if \(retired\)(\s*return out;)", r"if (false)\1", src, count=1),
+             lambda src: re.sub(r"if \(retired\)(\s*return;)", r"if (false)\1", src, count=1),
              "retired flag"),
-            ("no retired read before the third query", swap("if (retired)", "if (false)", last=True),
-             "retired flag"),
+            ("no retired read before the third query", swap("|| retired)", "|| false)"), "retired flag"),
             ("a second name query", add("nt.object(h, 1, b, n, &x);"), "one object query"),
             ("another snapshot class", swap("HandleInformation = 64", "HandleInformation = 51"),
              "class is 64"),

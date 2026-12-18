@@ -341,6 +341,34 @@ struct ProcessBinding {
     }
 };
 
+/// The Win32 code of an NT status, which the facts keep beside it.
+std::uint32_t win32_of(const NtApi& nt, std::uint32_t status) noexcept {
+    return static_cast<std::uint32_t>(nt.to_dos(static_cast<NTSTATUS>(status)));
+}
+
+/// The first two queries on a duplicate, made by the probe job: the device type, then the standard
+/// information, which is asked only when the first answered and `retired` is still clear.
+void query_device_and_standard(const NtApi& nt, const KernelHandle& duplicate,
+                               const std::atomic<bool>& retired, sh::WinFileFacts& out) noexcept {
+    IO_STATUS_BLOCK io{};
+    DeviceInfoMirror device{};
+    out.device_status = static_cast<std::uint32_t>(
+        nt.volume(duplicate.get(), &io, &device, sizeof device, kFileFsDeviceInformation));
+    out.device_win32 = win32_of(nt, out.device_status);
+    if (out.device_status != 0)
+        return; // no name query unless the device type answered
+    out.device_type = device.device_type;
+    if (retired)
+        return;
+    FILE_STANDARD_INFO standard{};
+    out.standard_status = static_cast<std::uint32_t>(
+        nt.file(duplicate.get(), &io, &standard, sizeof standard, kFileStandardInformation));
+    out.standard_win32 = win32_of(nt, out.standard_status);
+    out.directory = standard.Directory != 0;
+    out.delete_pending = standard.DeletePending != 0;
+    out.links = standard.NumberOfLinks;
+}
+
 /// What one probe answers: the facts of its duplicate, or that the duplicate is of an object a stuck
 /// probe still holds, which was then not asked about at all.
 struct ProbeAnswer {
@@ -375,33 +403,14 @@ struct WinProbeJob {
 
     sh::WinFileFacts query(const std::atomic<bool>& retired) noexcept {
         sh::WinFileFacts out = std::move(facts);
-        const auto win32_of = [this](std::uint32_t status) {
-            return static_cast<std::uint32_t>(nt.to_dos(static_cast<NTSTATUS>(status)));
-        };
-        IO_STATUS_BLOCK io{};
-        DeviceInfoMirror device{};
-        out.device_status = static_cast<std::uint32_t>(
-            nt.volume(duplicate.get(), &io, &device, sizeof device, kFileFsDeviceInformation));
-        out.device_win32 = win32_of(out.device_status);
-        if (out.device_status != 0)
-            return out; // no name query unless the device type answered
-        out.device_type = device.device_type;
-        if (retired)
-            return out;
-        FILE_STANDARD_INFO standard{};
-        out.standard_status = static_cast<std::uint32_t>(
-            nt.file(duplicate.get(), &io, &standard, sizeof standard, kFileStandardInformation));
-        out.standard_win32 = win32_of(out.standard_status);
-        out.directory = standard.Directory != 0;
-        out.delete_pending = standard.DeletePending != 0;
-        out.links = standard.NumberOfLinks;
-        if (retired)
+        query_device_and_standard(nt, duplicate, retired, out);
+        if (out.device_status != 0 || retired)
             return out;
         alignas(UNICODE_STRING) unsigned char info[kNameInfoBytes];
         ULONG needed = 0;
         out.name_status = static_cast<std::uint32_t>(
             nt.object(duplicate.get(), kObjectNameInformation, info, sizeof info, &needed));
-        out.name_win32 = win32_of(out.name_status);
+        out.name_win32 = win32_of(nt, out.name_status);
         // Only the bytes the call returned are decoded: more than the buffer holds is a failure.
         if (out.name_status == 0 &&
             (needed > sizeof info ||
