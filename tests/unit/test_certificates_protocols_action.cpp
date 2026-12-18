@@ -471,7 +471,10 @@ TEST_CASE("protocols resolver: a refused path makes no boundary call", "[protoco
         bool windows;
     };
     for (const auto& c : {Case{"/etc/ssl/../shadow", false}, Case{"/etc/ssl/private/site.pem", false},
-                          Case{"/etc/ssl/site.key", false}, Case{"C:\\certs\\site.pem:stream", true}}) {
+                          Case{"/etc/ssl/site.key", false}, Case{"C:\\certs\\site.pem:stream", true},
+                          Case{"\\\\fileserver\\certs\\site.pem", true}, Case{"//fileserver/certs/site.pem", true},
+                          Case{"\\\\?\\C:\\certs\\site.pem", true}, Case{"\\certs\\site.pem", true},
+                          Case{"/certs/site.pem", true}, Case{"C:certs\\site.pem", true}}) {
         Fake f;
         f.files[c.path] = pem("CERTIFICATE", kLeaf);
         auto bd = f.boundaries();

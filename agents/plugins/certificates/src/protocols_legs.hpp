@@ -209,11 +209,15 @@ struct SourceSpec {
 // ---------------------------------------------------------------------------
 
 /// `/etc`, `/var` and `/tmp` are links to `/private/...` on macOS and the reader follows no link, so
-/// a path a config names is read at its real spelling. Any other path is unchanged.
+/// a path a config names is read at its real spelling. The first component folds ASCII case (a case-insensitive volume
+/// resolves `/Etc` to the same link) and is written in its real, lower-case spelling. Any other path is unchanged.
 [[nodiscard]] inline std::string macos_private_alias(std::string_view path) {
-    for (const std::string_view root : {"/etc", "/var", "/tmp"})
-        if (path == root || (path.starts_with(root) && path.size() > root.size() && path[root.size()] == '/'))
-            return "/private" + std::string(path);
+    for (const std::string_view root : {"/etc", "/var", "/tmp"}) {
+        if (path.size() < root.size() || (path.size() > root.size() && path[root.size()] != '/'))
+            continue;
+        if (lower_ascii(path.substr(0, root.size())) == root)
+            return "/private" + std::string(root) + std::string(path.substr(root.size()));
+    }
     return std::string(path);
 }
 
@@ -326,11 +330,25 @@ struct SourceSpec {
     return p == pattern.size();
 }
 
+/// True when a Windows path is spelled in a form the reader turns away without opening anything and that is no file of a
+/// local drive: a UNC or device path (two separators first, `\\server\share`, `\\?\C:`), a rooted path with no drive
+/// (`\Windows\x`, `/x`) and a drive-relative path (`C:x`, `C:`). A path with no leading separator and no drive is relative to
+/// the directory the config sits in and is judged where it is joined.
+[[nodiscard]] inline bool names_windows_unrooted(std::string_view path) {
+    if (path.empty())
+        return false;
+    if (path[0] == '/' || path[0] == '\\')
+        return true;
+    const bool drive = path.size() >= 2 && path[1] == ':' && std::isalpha(static_cast<unsigned char>(path[0])) != 0;
+    return drive && (path.size() == 2 || (path[2] != '/' && path[2] != '\\'));
+}
+
 /// True when a path a config names is never handed to a reader: a `..` component, a secret-store spelling
-/// (names_secret) or, on Windows, a data stream (names_stream). The one refusal rule an include and a
-/// certificate reference share.
+/// (names_secret) or, on Windows, a data stream (names_stream) or a UNC, rooted or drive-relative spelling
+/// (names_windows_unrooted). The one refusal rule an include and a certificate reference share.
 [[nodiscard]] inline bool path_refused(std::string_view path, bool macos, bool windows) {
-    return has_dotdot_component(path) || names_secret(path, macos || windows) || (windows && names_stream(path));
+    return has_dotdot_component(path) || names_secret(path, macos || windows) ||
+           (windows && (names_stream(path) || names_windows_unrooted(path)));
 }
 
 namespace detail {

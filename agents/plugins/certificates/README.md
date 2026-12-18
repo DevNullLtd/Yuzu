@@ -493,7 +493,7 @@ Each source has one family and one implementation, so the `family` and `implemen
 | `include_files` | partial | a source reached its bound of 64 files |
 | `include_entries` | partial | a directory listing was cut at 256 names |
 | `include_unsupported` | partial | an include or wildcard form the report does not follow |
-| `include_path_refused` | partial | a path a configuration names is never opened: a `..` component, a secret-store spelling or a data stream |
+| `include_path_refused` | partial | a path a configuration names is never opened: a `..` component, a secret-store spelling or, on Windows, a data stream, a UNC or device path, a rooted path with no drive or a drive-relative path |
 | `unsupported_layout` | partial | a layout the parser does not read (for example an openssl section named before the line that names it) |
 | `named_file_absent` | partial | a file a configuration names, or a listing returned, is not there |
 | `unsupported_encoding` | partial | a file is UTF-16 or holds a NUL byte, so no line parser reads it |
@@ -533,7 +533,7 @@ Each source has one family and one implementation, so the `family` and `implemen
 | `not_a_certificate` | no | the file holds no certificate block, or any block that does not decode or that no reader reads as a certificate (`cert_id` is `-`, whichever the other blocks are) |
 | `multiple_certificates` | no | a trust-anchor reference names a file that holds several certificates, which is not one identity (`cert_id` is `-`) |
 | `link_not_followed` | no | the path is a link; no link is followed |
-| `refused_path` | no | the path is never opened: a `..` component, a secret-store spelling, a data stream, a refused mount or a spelling the reader refuses |
+| `refused_path` | no | the path is never opened: a `..` component, a secret-store spelling, on Windows a data stream, a UNC or device path, a rooted path with no drive or a drive-relative path, a refused mount or a spelling the reader refuses |
 | `over_object_bound` | no | the certificate file, or the certificate in the store, is over 4 MiB |
 
 - **Bounds.** A slice stops starting new work after 30 seconds (a source that cannot reach its cursor row inside one slice is closed with `source_work_budget`, never repeated; a read, find or listing already in flight is never interrupted) and writes at most 8 MiB of rows; a source offers at most 20000 rows; a setting value over 16 KiB is a dash with its length; a certificate file over 4 MiB is `over_object_bound`; a source reads at most four configuration files over 8 MiB and at most 64 files; a slice keeps the facts of at most 256 certificate references, and a reference named again reads once. A certificate file can hold a private key block: it is read into a buffer that is zeroed on every exit (its whole capacity), and only a certificate's identity reaches a row; every chunk the reader holds and every block a growing read gives up are zeroed as well. A call is admitted ahead of any boundary or source: the `protocols` slot first, then the one device-load check that `discover`, `scan` and `walk` make, so a `busy` answer reads nothing (see "Discover coverage and limits" for the answer, the counters and the log line).

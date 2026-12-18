@@ -1604,6 +1604,30 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
     }
 }
 
+TEST_CASE("protocols legs: a Windows path that is UNC, rooted with no drive or drive-relative is a refused path", "[protocols][legs]") {
+    for (const char* path : {"\\\\srv\\share\\x.conf", "//srv/share/x.conf", "\\\\?\\C:\\x.conf", "\\\\.\\C:\\x.conf", "\\ProgramData\\x.conf",
+                            "/x.conf", "C:x.conf", "c:", "Z:dir\\x.conf"}) {
+        INFO(path);
+        CHECK(names_windows_unrooted(path));
+        CHECK(path_refused(path, false, true));
+        CHECK_FALSE(path_refused(path, false, false)); // POSIX and macOS spellings are judged by their own rules
+    }
+    for (const char* path : {"C:\\ProgramData\\ssh\\x.conf", "d:/keys/x.conf", "C:/", "x.conf", "conf.d\\x.conf", "", "1:x"}) {
+        INFO(path);
+        CHECK_FALSE(names_windows_unrooted(path));
+    }
+    // through the leg: an include of each spelling ends the source as include_path_refused, with no read or listing
+    for (const char* inc : {"\\\\srv\\share\\x.conf", "//srv/share/*.conf", "/ProgramData/ssh/x.conf"}) { // (a drive-relative include is include_unsupported before it is a path)
+        Fake f;
+        f.files["C:\\ProgramData\\ssh\\sshd_config"] = std::string("Include ") + inc + "\n";
+        const auto g = collect(find(plan_windows(), "win.sshd"), f);
+        INFO(inc);
+        CHECK(f.calls == std::vector<std::string>{"read C:\\ProgramData\\ssh\\sshd_config"});
+        CHECK(g.end.state() == CoverageState::partial);
+        CHECK(g.end.reason() == reason::include_path_refused);
+    }
+}
+
 TEST_CASE("protocols legs: a Windows include may not name a data stream, and a name past the drive prefix is read as a file",
           "[protocols][legs]") {
     CHECK(names_stream("C:/ProgramData/ssh/x.conf:s"));
@@ -1792,6 +1816,14 @@ TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /
     CHECK(macos_private_alias("/etc2/x") == "/etc2/x");
     CHECK(macos_private_alias("/opt/homebrew/etc/x") == "/opt/homebrew/etc/x");
     CHECK(macos_private_alias("/private/etc/x") == "/private/etc/x");
+    // a case-insensitive volume resolves the link in any case: the first component is folded to its real spelling
+    CHECK(macos_private_alias("/Etc/ssl/extra.cnf") == "/private/etc/ssl/extra.cnf");
+    CHECK(macos_private_alias("/VAR/db/x") == "/private/var/db/x");
+    CHECK(macos_private_alias("/TMP") == "/private/tmp");
+    CHECK(macos_private_alias("/ETC2/x") == "/ETC2/x");
+    CHECK(macos_private_alias("/Opt/Etc/x") == "/Opt/Etc/x"); // only the first component
+    CHECK(macos_private_alias("/e") == "/e");
+    CHECK(macos_private_alias("").empty());
 
     Fake f;
     f.files["/private/etc/ssl/openssl.cnf"] =
