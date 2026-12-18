@@ -694,7 +694,7 @@ cmd_scenario() {
     case "$mgmt_gw" in
         "") note "cannot tell which gateway holds the management connection: the run cannot be classed by it";;
         *"${vc#gateway-}"*) note "management connection is ON the victim ($vc, HAProxy backend gw${vc#gateway-}): this run tests management-node = victim";;
-        *) note "management connection is on gw$mgmt_gw, not the victim ($vc)";;
+        *) note "management connection is on $mgmt_gw, not the victim ($vc)";;
     esac
 
     sampler_start "$run"
