@@ -36,6 +36,7 @@
 #include <certificates_discover.hpp>
 #include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
+#include <certificates_governor.hpp>
 
 #include "secret_wipe_probe.hpp"
 
@@ -79,7 +80,7 @@ cd::Request request_of(std::map<std::string, std::string> params = {}) {
 }
 
 /// A decoder over fake bytes: the id is the hash of the bytes, the subject the bytes as text.
-sc::ObjectRecord fake_decode(sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+sc::ObjectRecord fake_decode(sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
     sc::ObjectRecord rec;
     rec.id = sc::object_id(bytes);
     rec.decode = sc::DecodeStatus::ok;
@@ -549,7 +550,7 @@ TEST_CASE("discover slices: an object whose row group is several slices pages in
     std::vector<cd::Source> plan = {src};
     const auto req = request_of();
     auto env = env_for(req, &plan, 2u << 20, 512u << 10);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
@@ -635,7 +636,7 @@ TEST_CASE("discover slices: the object replaced between two slices starts at row
     std::vector<cd::Source> plan = {src};
     const auto req = request_of();
     auto env = env_for(req, &plan, 600u << 10, 300u << 10);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
@@ -831,6 +832,69 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
     REQUIRE(many.size() > 2);
     for (const auto& ans2 : many)
         CHECK(ans2.trailer().ends_with("|coverage=partial")); // the first slice's gap is carried by the cursor
+    // ... but the counter is per slice: only the slice whose own rows name a gap counts `gapped`
+    const auto outcome = [](const cd::SliceResult& r) {
+        return yuzu::certificates_governor::outcome_of(r.status, r.reason, !r.slice_gap);
+    };
+    CHECK(outcome(many.front().result) == yuzu::certificates_governor::Outcome::gapped);
+    for (std::size_t i = 1; i < many.size(); ++i)
+        CHECK(outcome(many[i].result) == yuzu::certificates_governor::Outcome::ok);
+}
+
+TEST_CASE("discover slices: a resumed stage whose plan an unanswered read changed answers busy with that cause, not bad_cursor",
+          "[certificates_discover]") {
+    FakeStore big, other;
+    for (int i = 0; i < 400; ++i)
+        big.certs.push_back("big-" + std::to_string(i));
+    other.certs.push_back("other-1");
+    // the settled plan, and the plan of a call whose plan read did not answer: the store it names is replaced by one
+    // status-only source that carries the cause, so the plan's ids differ
+    cd::Source missed;
+    missed.id = "scan:users";
+    missed.kind = "user";
+    missed.unanswered = "deadline_exceeded";
+    missed.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.ok = false;
+        c.failure = {"inaccessible", "deadline_exceeded"};
+        return c;
+    };
+    std::vector<cd::Source> settled = {keyed("win:BIG", "machine", big), keyed("win:OTHER", "machine", other)};
+    std::vector<cd::Source> degraded = {settled[0], missed};
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+
+    for (const std::map<std::string, std::string>& params :
+         {std::map<std::string, std::string>{}, std::map<std::string, std::string>{{"source_kinds", "machine"}}}) {
+        const auto first_req = request_of(params);
+        const Answer first = run(env(first_req, &settled), first_req);
+        REQUIRE_FALSE(first.cursor().empty());
+        auto next_params = params;
+        next_params["cursor"] = first.cursor();
+        const auto next_req = request_of(next_params);
+        // the read did not answer: the cursor that was sent comes back with busy and the read's cause, and no row is read
+        // (under `source_kinds`, which drops the status source itself, too)
+        const Answer refused = run(env(next_req, &degraded), next_req);
+        CHECK(refused.result.exit_code == 0);
+        REQUIRE(refused.rows.size() == 2);
+        CHECK(refused.cursor() == first.cursor());
+        CHECK(refused.trailer().starts_with("discover|busy|deadline_exceeded|seq=1|q="));
+        CHECK_FALSE(refused.result.slice_gap);
+        // asked again once it answers, the run goes on from where it was
+        const Answer after = run(env(next_req, &settled), next_req);
+        CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
+        CHECK(after.count("cert") > 0);
+    }
+
+    // unanswered on both calls: the plan is the same, so the run goes on
+    const auto req = request_of();
+    const Answer first = run(env(req, &degraded), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto next_req = request_of({{"cursor", first.cursor()}});
+    CHECK(run(env(next_req, &degraded), next_req).trailer().starts_with("discover|ok|-|seq=2|"));
+    // unanswered when the cursor was made and answered afterwards: the plan changed under a settled read
+    const Answer stale = run(env(next_req, &settled), next_req);
+    CHECK(stale.trailer().starts_with("discover|invalid|bad_cursor|"));
+    CHECK(stale.result.exit_code == 1);
 }
 
 TEST_CASE("discover slices: an empty store and a filter that matches nothing still return coverage and a trailer",
@@ -928,7 +992,7 @@ TEST_CASE("discover slices: a file whose stamp moved restarts, with generation +
     std::vector<cd::Source> plan = {src};
     const auto req = request_of();
     auto env = env_for(req, &plan, 400u << 10, 300u << 10);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>) {
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
@@ -1155,14 +1219,21 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     const std::string cursor = first.cursor();
     REQUIRE_FALSE(cursor.empty());
     a.page_calls = 0;
-    env.device_busy = [] { return true; };
+    int plans_built = 0;
+    env.make_plan = [&plans_built, &plan] {
+        ++plans_built;
+        return plan;
+    };
+    env.busy_reason = [] { return std::string_view("device_busy"); };
     const Answer busy = run(env, request_of({{"cursor", cursor}}));
     CHECK(busy.result.status == "busy");
     CHECK(busy.result.exit_code == 0);
     CHECK(busy.cursor() == cursor); // the same cursor: the caller retries it
     CHECK(busy.trailer().starts_with("discover|busy|device_busy|"));
+    CHECK(busy.result.reason == "device_busy"); // the trailer's reason is what the call's log line carries
     CHECK(busy.count("cert") == 0);
     CHECK(a.page_calls == 0); // nothing was read
+    CHECK(plans_built == 0);  // and no plan was built to find that out
     // a first slice that is busy has no cursor to return
     const Answer busy_first = run(env, req);
     CHECK(busy_first.cursor().empty());
@@ -1170,6 +1241,7 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
     CHECK(busy.trailer().ends_with("|coverage=partial"));
     CHECK(busy_first.trailer().ends_with("|coverage=partial"));
+    CHECK(plans_built == 0);
 }
 
 TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the slices after it go on",
@@ -1183,10 +1255,10 @@ TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the
     const auto req = request_of();
     // small slices, so the cursor passes the poisoned object: a replay must not meet it again
     auto env = env_for(req, &plan, 24u << 10, 8u << 10);
-    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
         if (std::string(bytes.begin(), bytes.end()) == "poison")
             throw std::runtime_error("a decoder fault on one object");
-        return fake_decode(sc::Kind::x509, bytes, as_of);
+        return fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
     };
     const auto answers = run_all(env, {}, 200);
     REQUIRE(answers.size() < 200); // finished: no slice repeated for ever
@@ -1209,6 +1281,75 @@ TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the
     CHECK(states["win:B"].count("partial/read_failed") == 1);
     CHECK(answers.back().trailer().ends_with("|coverage=partial"));
     CHECK(answers.back().trailer().starts_with("discover|ok|-|seq="));
+}
+
+TEST_CASE("discover slices: a stop that lands inside one object's decode leaves it with no row, and the next slice decodes it",
+          "[certificates_discover][budget]") {
+    FakeStore a;
+    for (int i = 0; i < 5; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    bool stop = false;
+    env.stop = [&] { return stop; };
+    int decodes = 0;
+    std::string cut_object; // the store lists by identity, so the third decode is whichever object that is
+    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        if (++decodes == 3) {
+            cut_object.assign(bytes.begin(), bytes.end());
+            stop = true;         // the action's stop lands while this object is decoded
+            (void)dbudget.step(); // and the decoder's first nested read sees it
+        }
+        return fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
+    };
+    const Answer one = run(env, req);
+    std::set<std::string> ids;
+    for (const auto& r : one.rows)
+        if (r.starts_with("cert|") && col(r)[1].size() == 64)
+            ids.insert(col(r)[1]);
+    CHECK(ids.size() == 2); // the objects before the cut object only
+    CHECK(ids.count(sc::object_id(bytes_of(cut_object))) == 0);
+    REQUIRE_FALSE(one.cursor().empty()); // the cut object is read again from the cursor
+    stop = false;
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    for (const auto& r : two.rows)
+        if (r.starts_with("cert|") && col(r)[1].size() == 64)
+            ids.insert(col(r)[1]);
+    CHECK(ids.size() == 5); // every object once, the cut one included
+    CHECK(ids.count(sc::object_id(bytes_of(cut_object))) == 1);
+    CHECK(two.cursor().empty());
+    CHECK(decodes == 3 + 3); // the third object decoded again with the two after it
+}
+
+TEST_CASE("discover slices: a decode the budget refuses for a cap is the source's partial with the budget's reason, not a malformed object",
+          "[certificates_discover][budget]") {
+    FakeStore a;
+    for (int i = 0; i < 4; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.decode = [&](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        if (std::string(bytes.begin(), bytes.end()) == "cert-1")
+            (void)dbudget.admit_object(~std::uint64_t{0}); // a byte cap: the one object is over it
+        return fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
+    };
+    const auto answers = run_all(env, {}, 50);
+    std::set<std::string> ids;
+    std::set<std::string> states;
+    for (const auto& ans : answers)
+        for (const auto& r : ans.rows) {
+            if (r.starts_with("cert|") && col(r)[1].size() == 64)
+                ids.insert(col(r)[1]);
+            if (r.starts_with("coverage|"))
+                states.insert(col(r)[3] + "/" + col(r)[4]);
+        }
+    CHECK(ids.size() == 3);
+    CHECK(ids.count(sc::object_id(bytes_of("cert-1"))) == 0);
+    CHECK(states.count("partial/resource_exhausted") == 1);
+    CHECK(states.count("partial/read_failed") == 0);
+    CHECK(answers.back().trailer().ends_with("|coverage=partial"));
 }
 
 TEST_CASE("discover slices: a property over its bound makes the source partial, whichever shell produced it",
@@ -1275,8 +1416,8 @@ TEST_CASE("discover slices: an object whose decode failed is delivered under a f
     std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
     const auto req = request_of({{"subject", "readable"}});
     auto env = env_for(req, &plan);
-    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
-        auto rec = fake_decode(sc::Kind::x509, bytes, as_of);
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        auto rec = fake_decode(sc::Kind::x509, bytes, as_of, dbudget);
         if (std::string(bytes.begin(), bytes.end()) == "unreadable") { // walks as a certificate, libcrypto rejects it
             rec.decode = sc::DecodeStatus::failed;
             rec.fields.clear();
@@ -1325,9 +1466,10 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
           "[certificates_discover]") {
     for (const auto r : {"absent", "permission_denied", "root_is_link", "profile_hive_not_loaded", "hku_list_incomplete", "needs_user_session",
                          "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "deadline_exceeded",
-                         "abandoned_call_pending", "call_in_progress", "slice_continues", "owner_or_link_refused", ""})
+                         "resource_exhausted", "abandoned_call_pending", "call_in_progress", "slice_continues", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
+    CHECK(cd::kCoverageReasons.size() == 39);
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 
@@ -1394,8 +1536,7 @@ cd::FileLeg one_file_leg(const std::string& text) {
         c.stamp.size = text.size();
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.fs.now = leg.now;
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     return leg;
 }
 
@@ -1403,7 +1544,7 @@ cd::FileLeg one_file_leg(const std::string& text) {
 /// that object owns in `der_block`.
 cd::FileRoot one_object_root(std::size_t der_size, std::optional<cd::SourceStatus> gap, const void*& der_block) {
     return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
-                        [der_size, gap, &der_block](const std::string&, std::string_view) {
+                        [der_size, gap, &der_block](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
                             cd::ParsedFile parsed;
                             cd::FileObject o;
                             const std::vector<unsigned char> der(der_size, 0x5a);
@@ -1760,14 +1901,14 @@ TEST_CASE("discover cursor: a token opens only under the shape that sealed it, a
     }
 }
 
-TEST_CASE("discover busy hook: asked after the cursor checks and before any plan; discover's own check still follows its plan",
+TEST_CASE("discover busy hook: asked after the cursor checks and before any plan; no other check follows the plan",
           "[certificates_discover][busy]") {
     const auto req = request_of();
     std::vector<cd::Source> unused;
     FakeStore a = store_of("a", 3);
     int built = 0;
     int asked = 0;
-    std::string_view reason = "walk_in_progress";
+    std::string_view reason = "call_in_progress";
     auto env = env_for(req, &unused);
     env.stages = {{[&] { ++built; return one_source("win:A", "machine", a); }, true}};
     env.busy_reason = [&] {
@@ -1776,7 +1917,7 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     };
 
     const Answer none = run(env, req);
-    CHECK(none.trailer().starts_with("discover|busy|walk_in_progress|"));
+    CHECK(none.trailer().starts_with("discover|busy|call_in_progress|"));
     CHECK(built == 0);
     CHECK(a.page_calls == 0);
     CHECK(none.cursor().empty());
@@ -1786,7 +1927,7 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     good.query = req.query_hash;
     const std::string token = cd::encode_cursor(good, test_key());
     const Answer held = run(env, request_of({{"cursor", token}}));
-    CHECK(held.trailer().starts_with("discover|busy|walk_in_progress|"));
+    CHECK(held.trailer().starts_with("discover|busy|call_in_progress|"));
     CHECK(held.cursor() == token);
     CHECK(built == 0);
 
@@ -1802,12 +1943,11 @@ TEST_CASE("discover busy hook: asked after the cursor checks and before any plan
     CHECK(ran.count("cert") == 3);
     CHECK(built == 1);
 
-    // discover's own device check is asked after its plan, and an empty busy_reason does not replace it
+    // an empty function is no check at all: the slice runs, and nothing asks the device after the plan is built
     env.busy_reason = {};
-    env.device_busy = [] { return true; };
     built = 0;
-    const Answer device = run(env, req);
-    CHECK(device.trailer().starts_with("discover|busy|device_busy|"));
+    const Answer unchecked = run(env, req);
+    CHECK(unchecked.count("cert") == 3);
     CHECK(built == 1);
 }
 
@@ -1949,9 +2089,9 @@ TEST_CASE("discover slices: the driver hands each object's kind to the decoder",
     const auto req = request_of();
     auto env = env_for(req, &plan);
     std::vector<sc::Kind> seen;
-    env.decode = [&seen](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+    env.decode = [&seen](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
         seen.push_back(kind);
-        auto rec = fake_decode(kind, bytes, as_of);
+        auto rec = fake_decode(kind, bytes, as_of, dbudget);
         rec.kind = kind;
         return rec;
     };
@@ -1971,9 +2111,9 @@ TEST_CASE("discover slices: an over-bound object keeps its kind on the cert row 
     const auto req = request_of();
     auto env = env_for(req, &plan);
     int decodes = 0;
-    env.decode = [&decodes](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+    env.decode = [&decodes](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
         ++decodes;
-        return fake_decode(kind, bytes, as_of);
+        return fake_decode(kind, bytes, as_of, dbudget);
     };
     const auto answers = run_all(env);
     REQUIRE(answers.size() == 1);
@@ -1988,8 +2128,8 @@ TEST_CASE("discover slices: an SSH blob its decoder refuses is not delivered and
     std::vector<cd::Source> plan = {kinds_source({sc::Kind::ssh_key, sc::Kind::ssh_cert})};
     const auto req = request_of();
     auto env = env_for(req, &plan);
-    env.decode = [](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
-        auto rec = fake_decode(kind, bytes, as_of);
+    env.decode = [](sc::Kind kind, std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of, sc::Budget& dbudget) {
+        auto rec = fake_decode(kind, bytes, as_of, dbudget);
         rec.kind = kind;
         if (kind == sc::Kind::ssh_key) { // the decoder refused it: failed, and not an object of its kind
             rec.decode = sc::DecodeStatus::failed;
@@ -2017,6 +2157,8 @@ struct DirRuleTree {
     std::map<std::string, std::uint64_t> links;
     std::map<std::string, std::uint64_t> dir_owner;
     std::set<std::string> opened;
+    std::map<std::string, std::string_view> unanswered; ///< path -> the cause its reads answer `unanswered` with
+    std::vector<std::string> read_log;                   ///< the path of every chunk call, in order
 
     [[nodiscard]] cd::FileLeg leg() {
         cd::FileLeg l;
@@ -2046,9 +2188,15 @@ struct DirRuleTree {
         l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
         l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
             cd::rd::Chunk c;
+            read_log.push_back(path);
             const auto it = files.find(path);
             if (it == files.end()) {
                 c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            if (const auto u = unanswered.find(path); u != unanswered.end()) {
+                c.status = cd::rd::ReadStatus::unanswered;
+                c.cause = u->second;
                 return c;
             }
             opened.insert(path);
@@ -2065,8 +2213,7 @@ struct DirRuleTree {
                 c.stamp.links = k->second;
             return c;
         };
-        l.now = [] { return std::chrono::steady_clock::now(); };
-        l.fs.now = l.now;
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
         return l;
     }
 };
@@ -2085,7 +2232,7 @@ cd::FileRoot one_object_root(const std::string& root) {
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string&, std::string_view) {
+    r.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         cd::ParsedFile parsed;
         parsed.objects.push_back(object_with_der({0x30, 0x00}));
         return parsed;
@@ -2141,6 +2288,133 @@ TEST_CASE("file source dir_rule: a skipped directory is neither opened nor repor
     CHECK(run_to_end(root, open).paths.size() == 4);
 }
 
+TEST_CASE("file source: a read the content reader did not answer is one row with its cause and the source ends there",
+          "[certificates_discover][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        DirRuleTree tree;
+        tree.files = {{"/r/a.pem", "a"}, {"/r/b.pem", "b"}, {"/r/c.pem", "c"}, {"/r/sub/d.pem", "d"}};
+        tree.unanswered["/r/b.pem"] = cause;
+        cd::FileRoot root = one_object_root("/r");
+        root.depth = 2;
+        const DirRuleRun run = run_to_end(root, tree);
+        CHECK(run.paths == std::vector<std::string>{"/r/a.pem"});
+        REQUIRE(run.gaps.size() == 1);
+        CHECK(run.gaps[0].state == "inaccessible");
+        CHECK(run.gaps[0].reason == cause);
+        CHECK(cd::known_reason(run.gaps[0].reason));
+        // the one call that went unanswered is the last: the files after it were never asked for
+        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem"});
+        // the control: every file answered, every file read
+        DirRuleTree answered;
+        answered.files = tree.files;
+        CHECK(run_to_end(root, answered).paths.size() == 4);
+    }
+}
+
+TEST_CASE("discover slice: the first content read the reader did not answer ends the file sweep of the call",
+          "[certificates_discover][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        DirRuleTree tree;
+        tree.files = {{"/a/x.pem", "x"}, {"/b/y.pem", "y"}, {"/c/z.pem", "z"}};
+        tree.unanswered["/a/x.pem"] = cause;
+        FakeStore store;
+        store.certs = {"store cert"};
+        const cd::FileLeg leg = tree.leg();
+        std::vector<cd::Source> plan;
+        for (const char* root : {"/a", "/b", "/c"}) {
+            cd::Source s;
+            s.id = std::string("file:") + root;
+            s.kind = "file";
+            s.read = cd::file_reader(one_object_root(root), leg);
+            REQUIRE(s.content_reader());
+            plan.push_back(std::move(s));
+        }
+        plan.push_back(keyed("store:one", "machine", store)); // a store reads through its own call: it is still read
+        REQUIRE_FALSE(plan.back().content_reader());
+        const auto req = request_of();
+        const auto env = env_for(req, &plan);
+        const auto answers = run_all(env);
+        REQUIRE(answers.size() == 1);
+        // one content call in total, however many file sources the plan holds
+        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem"});
+        std::map<std::string, std::vector<std::string>> rows; // source id -> its coverage row's columns
+        for (const auto& row : answers[0].rows)
+            if (row.starts_with("coverage|"))
+                rows[col(row)[1]] = col(row);
+        REQUIRE(rows.size() == 4);
+        for (const char* id : {"file:/a", "file:/b", "file:/c"}) { // one row each, the cause the first read gave
+            REQUIRE(rows.contains(id));
+            CHECK(rows[id][3] == "inaccessible");
+            CHECK(rows[id][4] == cause);
+        }
+        CHECK(rows["store:one"][3] == "complete");
+        CHECK(rows["store:one"][5] == "objects=1");
+        CHECK(store.page_calls >= 1);
+        CHECK(answers[0].trailer().find("|coverage=partial") != std::string::npos); // never a complete answer
+        // a new call starts clean: with the reader answering, every file source reads
+        tree.unanswered.clear();
+        tree.read_log.clear();
+        const auto next = run_all(env_for(req, &plan));
+        REQUIRE(next.size() == 1);
+        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem", "/b/y.pem", "/c/z.pem"});
+        CHECK(next[0].trailer().find("|coverage=complete") != std::string::npos);
+    }
+}
+
+TEST_CASE("file source: the reader of an image's ranges keeps the cause of a read that went unanswered",
+          "[certificates_discover][unanswered]") {
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        std::size_t calls = 0;
+        cd::FileLeg leg;
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+        leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
+            ++calls;
+            cd::rd::Chunk c;
+            c.status = cd::rd::ReadStatus::unanswered;
+            c.cause = cause;
+            return c;
+        };
+        const std::string path = "/r/image.exe";
+        cd::rd::FileStamp stamp;
+        stamp.size = 4096;
+        cd::detail::RangeReader ranges(leg, path, stamp, leg.fs.now() + std::chrono::seconds(60));
+        CHECK_FALSE(ranges.read(0, 16).has_value());
+        CHECK(ranges.stop() == cd::detail::RangeStop::failed);
+        CHECK(ranges.status() == cd::rd::ReadStatus::unanswered);
+        CHECK(ranges.cause() == cause);
+        const cd::SourceStatus gap = cd::detail::range_gap(ranges);
+        CHECK(gap.state == "inaccessible");
+        CHECK(gap.reason == cause);
+        CHECK_FALSE(ranges.read(16, 16).has_value()); // the first end is kept: no second call is made
+        CHECK(calls == 1);
+    }
+    // a failed read that gave no cause, or one outside the closed table, is the file's unreadable_file gap
+    for (const std::string_view cause : {std::string_view{}, std::string_view{"made_up"}}) {
+        const auto gap = cd::detail::read_gap(cd::rd::ReadStatus::unanswered, cause);
+        REQUIRE(gap.has_value());
+        CHECK(gap->state == "partial");
+        CHECK(gap->reason == "unreadable_file");
+    }
+}
+
+TEST_CASE("bounded_gap: a bounded call that did not answer is inaccessible with its own cause, and one that did is no gap",
+          "[certificates_discover][unanswered]") {
+    CHECK_FALSE(cd::bounded_gap(ya::BoundedStatus::Completed).has_value());
+    struct Row {
+        ya::BoundedStatus status;
+        const char* cause;
+    };
+    for (const Row& r : {Row{ya::BoundedStatus::TimedOut, "deadline_exceeded"}, Row{ya::BoundedStatus::Rejected, "deadline_exceeded"},
+                         Row{ya::BoundedStatus::Busy, "call_in_progress"},
+                         Row{ya::BoundedStatus::Abandoned, "abandoned_call_pending"}}) {
+        const auto gap = cd::bounded_gap(r.status);
+        REQUIRE(gap.has_value());
+        CHECK(gap->state == "inaccessible");
+        CHECK(gap->reason == r.cause);
+        CHECK(cd::known_reason(gap->reason)); // a reason the coverage table carries, never one the driver rewrites
+    }
+}
+
 TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace the root's for its directory only",
           "[certificates_discover][dir_rule]") {
     DirRuleTree tree;
@@ -2157,7 +2431,7 @@ TEST_CASE("file source dir_rule: the rule's names, parser and owner rule replace
     cd::DirRule rule;
     rule.dir_owner = true;
     rule.admit = [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; };
-    rule.parse = [&rule_parses](const std::string&, std::string_view) {
+    rule.parse = [&rule_parses](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         ++rule_parses;
         cd::ParsedFile parsed;
         parsed.objects.push_back(object_with_der({0x30, 0x00}));

@@ -15,9 +15,10 @@
 //     On macOS the rule is a path rule (/Users/<name>, /private/var/root and the same paths below /Volumes/<volume>):
 //     a macOS home kept anywhere else is read.
 //     The rule is applied to every entry of a listing, to every unit root and to every refused mount (in_user_dir);
-//   - one walk at a time per device (with_walk_slot), a busy device or walk answered before any plan is built
-//     (walk_busy), the slice governor's pace before every listing and read of every stage (cd::paced for a file leg,
-//     paced_sources for the discover and scan sources, whose store and keychain reads have no leg).
+//   - one walk at a time (the walk family's action slot) and a busy device, answered before any plan is built through
+//     the shared admission rule (certificates_governor.hpp), the slice governor's pace before every listing and read of
+//     every stage (cd::paced for a file leg, paced_sources for the discover and scan sources, whose store and keychain
+//     reads have no leg).
 //
 // WHAT IS WALKED IS BOUNDED: depth kWalkDiskDepth, pinned to the 64 KiB instruction-parameter limit the cursor must
 // fit; a directory over the walker's entry cap is read in pages, and only this root sets FileRoot::paged_dirs.
@@ -136,6 +137,9 @@ struct WalkVolumes {
     /// Windows: the drives and ProfileList these volumes were judged from, so a scan stage of the same slice judges the same
     /// facts (read_once) instead of reading the list again.
     std::optional<scan::WindowsFacts> windows;
+    /// Windows: the cause of a ProfileList read that did not answer (ProfileListFacts::cause), which leaves no unit; the
+    /// disk stage says so and carries it (cd::Source::unanswered). Empty: it answered.
+    std::string unanswered{};
 };
 
 using scan::without_volume;
@@ -229,6 +233,7 @@ using scan::WinDrive;
     WalkVolumes v;
     v.os = fsr::Os::windows;
     scan::ProfileJudgement judged = scan::judge_profile_list(drives, facts);
+    v.unanswered = facts.cause;
     if (drives.empty()) // a running Windows device has a system drive: no letter is a drive list that could not be read
         v.notes.push_back({"walk:disks", {"inaccessible", "read_failed"}});
     if (const auto status = judged.status()) {
@@ -291,13 +296,13 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     fr.kind = std::string(kDiskKind);
     fr.root = unit.walk_root;
     fr.store_id = unit.walk_root;
-    fr.parse = scan::scan_parser(leg.stop, nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
+    fr.parse = scan::scan_parser(nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
     fr.depth = kWalkDiskDepth;
     fr.admit = scan::candidate;
     // a `.ssh` or `.gnupg` directory on a disk, the unit's root included (a disk mounted in or below one), is read by
     // file name only, under the owner and one-link rule (ADR-3010 D4), the rule a `scan` root applies: no owner of its
     // own, so the owner is that of the file's own directory
-    fr.dir_rule = scan::scan_dir_rule({unit.walk_root, kWalkDiskDepth}, leg.stop, nullptr, nullptr);
+    fr.dir_rule = scan::scan_dir_rule({unit.walk_root, kWalkDiskDepth}, nullptr, nullptr);
     fr.sniff_hit = scan::sniff_hit;
     fr.parse_signature = scan::signature_parser(); // a signed image on a disk is read by range, as a `scan` root reads it
     fr.verify_multi_chunk = true;
@@ -317,16 +322,29 @@ struct WalkCtx {
 };
 
 /// `plan` with `pace` run before every read of every source. A store or a keychain has no leg to pace, and a file source
-/// also paces its own listings and reads (its shell builds its leg through `cd::paced`).
-[[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace) {
+/// also paces its own listings and reads (its shell builds its leg through `cd::paced`). A read the stop cuts after the pace
+/// is not made, and one whose pace threw is not made either: both answer an interrupted chunk at the position they were
+/// asked for, so the slice ends there and the next one reads it (#9682).
+[[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace,
+                                                           const std::function<bool()>& stop) {
     if (!pace)
         return plan;
     for (cd::Source& s : plan)
-        if (s.read)
-            s.read = [inner = std::move(s.read), pace](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
-                pace();
+        if (s.read) {
+            const bool content_reader = s.read.content_reader; // the wrapper is the same kind of read as what it wraps
+            s.read = [inner = std::move(s.read), pace, stop](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+                bool halted = false;
+                if (!cd::pace_allows(pace, stop, halted)) {
+                    cd::Chunk cut;
+                    cut.finished = false;
+                    cut.interrupted = true;
+                    cut.end_position = position;
+                    return cut;
+                }
                 return inner(position, max_items, max_bytes);
             };
+            s.read.content_reader = content_reader;
+        }
     return plan;
 }
 
@@ -356,8 +374,8 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
         return *cache;
     };
     std::vector<cd::Stage> stages;
-    const auto paced_plan = [pace = ctx.platform.pace](PlanFn plan) -> PlanFn {
-        return [pace, plan = std::move(plan)] { return paced_sources(plan(), pace); };
+    const auto paced_plan = [pace = ctx.platform.pace, stop = ctx.platform.stop](PlanFn plan) -> PlanFn {
+        return [pace, stop, plan = std::move(plan)] { return paced_sources(plan(), pace, stop); };
     };
     stages.push_back({paced_plan(std::move(discover_plan)), true});
     stages.push_back({paced_plan(std::move(scan_plan)), true});
@@ -377,6 +395,10 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                               return plan;
                           }
                           const auto all = volumes();
+                          if (!all->unanswered.empty()) { // no unit: the disks were not walked, and why is the read's cause
+                              plan.push_back(note_source({"walk:disks", {"inaccessible", all->unanswered}}));
+                              return plan;
+                          }
                           for (const WalkUnit& unit : all->units)
                               plan.push_back(disk_source(unit, cd::paced(pruned(leg_for(unit, ctx.platform.stop), all), ctx.platform.pace),
                                                          ctx.links_are_gaps));
@@ -384,26 +406,6 @@ using LegFn = std::function<cd::FileLeg(const WalkUnit&, const std::function<boo
                       },
                       true});
     return stages;
-}
-
-// ---- one walk at a time, and the busy answers ----
-
-/// Runs `fn(in_progress)` holding the one walk slot of the process when it is free. The slot is only tried, never
-/// waited on, and a guard releases it on every exit, a throw included.
-template <class Fn>
-[[nodiscard]] auto with_walk_slot(std::mutex& slot, Fn&& fn) {
-    std::unique_lock<std::mutex> lock(slot, std::try_to_lock);
-    return std::forward<Fn>(fn)(!lock.owns_lock());
-}
-
-/// The walk's busy answer, asked before any plan is built: another walk holds the slot (no load reading is taken), or
-/// the device says it is busy. Empty: the slice runs.
-[[nodiscard]] inline std::string_view walk_busy(bool in_progress, const std::function<bool()>& device_busy) {
-    if (in_progress)
-        return "walk_in_progress";
-    if (device_busy && device_busy())
-        return "device_busy";
-    return {};
 }
 
 // ---- the shells ----
