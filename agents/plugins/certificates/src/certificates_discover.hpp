@@ -1359,7 +1359,7 @@ struct Located {
                     note_unanswered(again.status, again.cause);
                     if (const auto gap = detail::read_gap(again.status, again.cause))
                         return emit_gap(path, *gap);
-                    return emit_gap(path, {CoverageState::partial, "store_changed_during_read"}); // gone or no longer a file: changed
+                    return emit_gap(path, {CoverageState::partial, "store_changed_during_read"}); // gone, or not a file: changed
                 }
                 if (again.stop == rd::ReadStop::stopped)
                     return cut(path);
