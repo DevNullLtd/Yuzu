@@ -33,6 +33,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -509,6 +511,73 @@ TEST_CASE("keychain page plan: identical certificates are one run, never split, 
     auto after = plan_page(c, "a", 3, 1u << 20);
     CHECK(after.selected.size() == 2); // b, c
     CHECK_FALSE(after.more);
+}
+
+TEST_CASE("keychain field bound: a text is judged by its length, and one over the bound is refused before it is built",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::detail::fits_field_bound;
+    CHECK(fits_field_bound(0));
+    CHECK(fits_field_bound(kMaxTrustConstraintBytes));
+    CHECK_FALSE(fits_field_bound(kMaxTrustConstraintBytes + 1));
+    CHECK_FALSE(fits_field_bound(std::numeric_limits<std::uint64_t>::max())); // a length no buffer could hold
+}
+
+TEST_CASE("keychain constraint text: a whole policy text is a pair, one over the bound marks the constraint cut and never reads as no policy",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::detail::add_constraint_text;
+    using yuzu::agent::detail::FieldText;
+    std::vector<std::pair<std::string, std::string>> kv;
+    CHECK_FALSE(add_constraint_text(kv, "policy", {})); // no string: nothing to add, nothing cut
+    CHECK(kv.empty());
+    CHECK_FALSE(add_constraint_text(kv, "policy_string", {FieldText::State::whole, "", 0})); // empty: no pair
+    CHECK(kv.empty());
+    CHECK_FALSE(add_constraint_text(kv, "policy", {FieldText::State::whole, "1.2.840.113635.100.1.3", 22}));
+    REQUIRE(kv.size() == 1);
+    CHECK(kv[0].first == "policy");
+    CHECK(kv[0].second == "1.2.840.113635.100.1.3");
+    CHECK(add_constraint_text(kv, "policy_string", {FieldText::State::over_bound, "", kMaxTrustConstraintBytes + 1}));
+    CHECK(kv.size() == 1); // the cut text is no pair: the flag is what says it was there
+}
+
+TEST_CASE("keychain list cut: a list asked for with a limit of cap + 1 uses at most cap entries and says it was cut",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::kMaxKeychainPageCerts;
+    using yuzu::agent::detail::cut_list;
+    constexpr std::size_t cap = kMaxKeychainPageCerts;
+    // under the cap and at it: every entry is used and the list is whole
+    for (const std::size_t found : {std::size_t{0}, std::size_t{1}, cap - 1, cap}) {
+        INFO("found " << found);
+        CHECK(cut_list(found, cap).used == found);
+        CHECK_FALSE(cut_list(found, cap).cut);
+    }
+    // the one entry past the cap, the only one the OS is asked for: cap are used and the cut is told
+    CHECK(cut_list(cap + 1, cap).used == cap);
+    CHECK(cut_list(cap + 1, cap).cut);
+    // a list the OS built longer than asked is still cut at the cap
+    CHECK(cut_list(cap * 3, cap).used == cap);
+    CHECK(cut_list(cap * 3, cap).cut);
+    CHECK(cut_list(1, 0).cut); // no room at all: nothing is used
+    CHECK(cut_list(1, 0).used == 0);
+}
+
+TEST_CASE("keychain key association: a hash the key list holds is present; one it lacks is none only on a whole list",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::KeychainKeyAssociation;
+    using yuzu::agent::detail::key_association_of;
+    using yuzu::agent::detail::KeyListAnswer;
+    for (const KeyListAnswer list : {KeyListAnswer::failed, KeyListAnswer::cut, KeyListAnswer::whole}) {
+        INFO("list " << static_cast<int>(list));
+        // a hash found in the keys read is present, whatever else the list did
+        CHECK(key_association_of(list, true, true) == KeychainKeyAssociation::present);
+        // a certificate with no public key hash cannot be matched against any list
+        CHECK(key_association_of(list, false, false) == KeychainKeyAssociation::unknown);
+    }
+    CHECK(key_association_of(KeyListAnswer::whole, true, false) == KeychainKeyAssociation::none);
+    // a cut list or one that could not be read says nothing about the keys it did not reach: never none
+    CHECK(key_association_of(KeyListAnswer::cut, true, false) == KeychainKeyAssociation::unknown);
+    CHECK(key_association_of(KeyListAnswer::failed, true, false) == KeychainKeyAssociation::unknown);
 }
 
 TEST_CASE("the discover reads return the injected answer", "[keychain][agent][cert_store]") {

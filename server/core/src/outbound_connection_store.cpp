@@ -34,6 +34,11 @@ constexpr std::chrono::milliseconds kReadTimeout{2000};
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
 /// Longest a write that holds the KEK operation lock may sit idle between statements.
 constexpr std::chrono::milliseconds kIdleInWriteTimeout{15000};
+/// Longest a write that holds the KEK operation lock may wait for a database lock (the create
+/// lock, or the row of the connection it changes).
+constexpr std::chrono::milliseconds kLockWaitInWriteTimeout{2000};
+/// SQLSTATE of a statement that gave up waiting for a lock (lock_timeout).
+constexpr std::string_view kLockNotAvailable = "55P03";
 
 constexpr const char* kDegradeMetric = "yuzu_server_outbound_connection_read_degrade_total";
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -100,6 +105,53 @@ bool flag_at(const pg::PgResult& res, int row, int column) {
 /// The first line of libpq's text for a failed statement: no DETAIL line, which can quote a row.
 std::string failure(const pg::PgResult& res, const char* step) {
     return pg::query_failure_detail(step, PQresultErrorMessage(res.get()));
+}
+
+/// True when the statement failed because it waited longer than lock_timeout for a lock.
+bool lock_wait_expired(const pg::PgResult& res) {
+    const char* state = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+    return state != nullptr && kLockNotAvailable == state;
+}
+
+/// A statement of a write transaction failed: log it, and set `fault` to StoreUnavailable when it
+/// gave up waiting for a lock (the pool's lock_timeout, or the shorter one a credential write
+/// sets), so every statement of a write answers that the same way, whichever one waited. Any other
+/// failure leaves `fault` as it is. Returns false.
+bool statement_failed(const pg::PgResult& res, const char* step, std::int64_t id, Error& fault) {
+    if (lock_wait_expired(res)) {
+        spdlog::warn("outbound_connection_store: connection {}: gave up waiting for a lock at {}",
+                     id, step);
+        fault = Error::StoreUnavailable;
+    } else {
+        spdlog::error("outbound_connection_store: {}", failure(res, step));
+    }
+    return false;
+}
+
+/// One LIMIT 0 SELECT of every column the runtime statements use, per table: the migration runner
+/// skips a version at or below the stored one, so a database stamped v1 that lost a table or a
+/// column would otherwise open and fail on its first request.
+bool schema_readable(PGconn* conn) {
+    struct Probe {
+        const char* table;
+        const char* columns;
+    };
+    static constexpr std::array<Probe, 2> kProbes{{
+        {"connection", "id, slug, host, port, path_prefix, auth_scheme, api_key_header, "
+                       "credential, paused, revision, created_at, updated_at"},
+        {"connection_definition", "connection_id, pack_name, definition_id"},
+    }};
+    for (const auto& probe : kProbes) {
+        const std::string sql = std::string{"SELECT "} + probe.columns +
+                                " FROM outbound_connection_store." + probe.table + " LIMIT 0";
+        const pg::PgResult res = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{});
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error("OutboundConnectionStore: the schema cannot be read: {}",
+                          failure(res, probe.table));
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string to_hex(Bytes bytes) {
@@ -173,7 +225,8 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
 }
 
 /// The one insert of an allowed list; an empty list inserts nothing.
-bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionRef>& allowed) {
+bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionRef>& allowed,
+                    Error& fault) {
     std::vector<std::string_view> packs;
     std::vector<std::string_view> ids;
     packs.reserve(allowed.size());
@@ -189,10 +242,8 @@ bool insert_allowed(PGconn* conn, std::int64_t id, const std::vector<DefinitionR
         "SELECT $1::bigint, t.p, t.d FROM unnest($2::text[], $3::text[]) AS t(p, d)",
         std::vector<std::string>{std::to_string(id), pg::to_text_array(packs),
                                  pg::to_text_array(ids)});
-    if (res.status() != PGRES_COMMAND_OK) {
-        spdlog::error("outbound_connection_store: {}", failure(res, "allowed list insert failed"));
-        return false;
-    }
+    if (res.status() != PGRES_COMMAND_OK)
+        return statement_failed(res, "allowed list insert failed", id, fault);
     return true;
 }
 
@@ -262,18 +313,22 @@ std::expected<std::string, Error> seal_under_kek_lock(PGconn* conn, pg::SecretCo
                                                       std::int64_t id, const ConnectionSpec& spec,
                                                       const CredentialInput& credential) {
     // A writer whose process is gone or frozen mid-transaction would keep the lock, and so refuse
-    // every KEK operation, until the database noticed. Bound its idle time, keeping a stricter
-    // setting of the connection (the shape of management_group_store.cpp).
-    const pg::PgResult bound =
-        pg::exec_params(conn,
-                        "SELECT set_config('idle_in_transaction_session_timeout', "
-                        "(CASE WHEN cur.v > 0 AND cur.v < $1::bigint THEN cur.v ELSE $1::bigint "
-                        "END)::text || 'ms', "
-                        "true) FROM (SELECT setting::bigint AS v FROM pg_settings "
-                        "WHERE name = 'idle_in_transaction_session_timeout') cur",
-                        std::vector<std::string>{std::to_string(kIdleInWriteTimeout.count())});
-    if (bound.status() != PGRES_TUPLES_OK) {
-        spdlog::warn("outbound_connection_store: {}", failure(bound, "idle bound not set"));
+    // every KEK operation, until the database noticed. Bound its idle time, and the time it may
+    // wait for the create lock or a row while it holds the KEK lock, keeping a stricter setting of
+    // the connection for each (the shape of management_group_store.cpp). A bound that is a plain
+    // wait would keep a KEK rotation or re-wrap answered 409 for as long as the other writer holds
+    // what this one waits for. A try-lock would refuse two creates that merely take turns, so the
+    // wait is bounded instead.
+    const pg::PgResult bound = pg::exec_params(
+        conn,
+        "SELECT set_config(s.name, (CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap "
+        "END)::text || 'ms', true) FROM (SELECT p.name, p.setting::bigint AS cur, v.cap "
+        "FROM pg_settings p JOIN (VALUES ('idle_in_transaction_session_timeout', $1::bigint), "
+        "('lock_timeout', $2::bigint)) AS v(name, cap) ON v.name = p.name) s",
+        std::vector<std::string>{std::to_string(kIdleInWriteTimeout.count()),
+                                 std::to_string(kLockWaitInWriteTimeout.count())});
+    if (bound.status() != PGRES_TUPLES_OK || PQntuples(bound.get()) != 2) {
+        spdlog::warn("outbound_connection_store: {}", failure(bound, "write bounds not set"));
         return std::unexpected(Error::StoreUnavailable);
     }
     const std::string lock_sql = ::yuzu::server::detail::kek_op_try_shared_xact_lock_sql();
@@ -367,6 +422,8 @@ OutboundConnectionStore::OutboundConnectionStore(pg::PgPool& pool, pg::SecretCod
             spdlog::error("OutboundConnectionStore: schema migration failed");
             return;
         }
+        if (!schema_readable(lease.get()))
+            return;
     } // the lease goes back before the codec is touched
     if (!codec_.register_secret_column({kStoreName, kTable, kSecretColumn, "id"})) {
         spdlog::error("OutboundConnectionStore: could not register the secret column");
@@ -431,8 +488,8 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             pg::exec_params(conn, "SELECT count(*) FROM outbound_connection_store.connection",
                             std::vector<std::string>{});
         if (lock.status() != PGRES_TUPLES_OK || count.status() != PGRES_TUPLES_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(count, "count failed"));
-            return false;
+            return statement_failed(lock.status() != PGRES_TUPLES_OK ? lock : count,
+                                    "create lock or count failed", id, fault);
         }
         if (static_cast<std::size_t>(int_at(count, 0, 0)) >= kMaxConnections) {
             fault = Error::TooManyConnections;
@@ -448,15 +505,13 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             std::vector<std::optional<std::string>>{
                 std::to_string(id), spec.slug, spec.host, std::to_string(spec.port),
                 spec.path_prefix, std::string{name(spec.auth)}, spec.api_key_header, blob});
-        if (row.status() != PGRES_TUPLES_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(row, "insert failed"));
-            return false;
-        }
+        if (row.status() != PGRES_TUPLES_OK)
+            return statement_failed(row, "insert failed", id, fault);
         if (PQntuples(row.get()) == 0) {
             fault = Error::SlugTaken;
             return false;
         }
-        return insert_allowed(conn, id, spec.allowed);
+        return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (!done)
         return std::unexpected(done.error());
@@ -508,10 +563,8 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
             "credential IS NOT NULL, revision FROM outbound_connection_store.connection "
             "WHERE id = $1::bigint FOR UPDATE",
             std::vector<std::string>{std::to_string(id)});
-        if (old.status() != PGRES_TUPLES_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(old, "row lock failed"));
-            return false;
-        }
+        if (old.status() != PGRES_TUPLES_OK)
+            return statement_failed(old, "row lock failed", id, fault);
         if (PQntuples(old.get()) == 0) {
             fault = Error::NotFound;
             return false;
@@ -547,11 +600,11 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
                             "DELETE FROM outbound_connection_store.connection_definition "
                             "WHERE connection_id = $1::bigint",
                             std::vector<std::string>{std::to_string(id)});
-        if (changed.status() != PGRES_COMMAND_OK || cleared.status() != PGRES_COMMAND_OK) {
-            spdlog::error("outbound_connection_store: {}", failure(changed, "update failed"));
-            return false;
-        }
-        return insert_allowed(conn, id, spec.allowed);
+        if (changed.status() != PGRES_COMMAND_OK)
+            return statement_failed(changed, "update failed", id, fault);
+        if (cleared.status() != PGRES_COMMAND_OK)
+            return statement_failed(cleared, "allowed list delete failed", id, fault);
+        return insert_allowed(conn, id, spec.allowed, fault);
     });
     if (done)
         spdlog::info("outbound_connection_store: connection {} ({}) updated", id, spec.slug);

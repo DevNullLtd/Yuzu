@@ -31,8 +31,13 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+
 namespace cert = yuzu::shared::cert;
-namespace x509 = yuzu::certificates_x509;
+namespace x509 = yuzu::cert_x509;
 namespace corpus = yuzu::test::certcorpus;
 
 namespace {
@@ -439,3 +444,58 @@ TEST_CASE("cert_x509 decode: every named-curve size of cert_der.hpp equals libcr
     }
     CHECK(checked >= 9); // not vacuous: the nine curves every build of libcrypto has were found
 }
+
+#ifndef _WIN32
+
+namespace {
+
+/// Standard input replaced by a pipe that holds one byte nobody has read. A PEM read that prompts for a passphrase
+/// takes that byte (or waits for more); a read that refuses leaves it.
+class UnreadStdin {
+public:
+    UnreadStdin() {
+        if (::pipe(fds_) != 0)
+            return;
+        saved_ = ::dup(STDIN_FILENO);
+        if (saved_ < 0 || ::dup2(fds_[0], STDIN_FILENO) < 0)
+            return;
+        const char sentinel = 'x';
+        armed_ = ::write(fds_[1], &sentinel, 1) == 1;
+    }
+    ~UnreadStdin() {
+        if (saved_ >= 0) {
+            ::dup2(saved_, STDIN_FILENO);
+            ::close(saved_);
+        }
+        ::close(fds_[0]);
+        ::close(fds_[1]);
+    }
+    UnreadStdin(const UnreadStdin&) = delete;
+    UnreadStdin& operator=(const UnreadStdin&) = delete;
+    /// The pipe was set up and its byte is still there.
+    [[nodiscard]] bool untouched() const {
+        int waiting = 0;
+        return armed_ && ::ioctl(fds_[0], FIONREAD, &waiting) == 0 && waiting == 1;
+    }
+
+private:
+    int fds_[2] = {-1, -1};
+    int saved_ = -1;
+    bool armed_ = false;
+};
+
+} // namespace
+
+TEST_CASE("cert_x509 decode: a PEM block with an encryption header fails to read and never asks for a passphrase",
+          "[cert_x509_decode]") {
+    // OpenSSL asks the terminal or standard input for a passphrase when a block carries these headers and the read
+    // names no callback; the read here refuses, so the block is no certificate and standard input is left alone
+    const std::string encrypted =
+        "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n-----END CERTIFICATE-----\n";
+    const UnreadStdin stdin_probe;
+    REQUIRE(stdin_probe.untouched()); // the control: the pipe is in place with its byte unread
+    CHECK(x509::parse_pem_certs(encrypted).empty());
+    CHECK(stdin_probe.untouched());
+}
+#endif

@@ -6148,12 +6148,14 @@ bool GuardianSparkRuntime::report_fix_stalled(const std::string& rule_id,
         if (it == rules_.end() || !it->second->active || it->second->generation != generation)
             return true;
         const std::string agent_id = agent_id_fn_ ? agent_id_fn_() : std::string{};
-        const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch())
-                                    .count();
+        // Nanoseconds, as a drift is stamped: without a boot epoch the server orders the two
+        // by this stamp, and a truncated one sorts before a drift of the same millisecond.
+        const auto wall = std::chrono::system_clock::now().time_since_epoch();
+        const std::int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(wall).count();
+        const std::int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(wall).count();
         std::vector<OutboxEntry> entries;
         entries.push_back(OutboxEntry::health(
-            rule_id, generation, make_event_id(rule_id, ms, agent_id), ms * 1'000'000,
+            rule_id, generation, make_event_id(rule_id, ms, agent_id), ns,
             /*healthy=*/false,
             "fix write has not finished; its registry key or service is not written again "
             "until it does",
