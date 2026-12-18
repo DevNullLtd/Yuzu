@@ -185,6 +185,10 @@ WIN_BAN_NAMES = (
     (r"GetTickCount\w*", "GetTickCount64"), (r"QueryPerformance\w+", "QueryPerformanceCounter"),
     ("thread", "thread"), ("jthread", "jthread"), ("this_thread", "this_thread"), ("async", "async"),
     (r"DUPLICATE_\w+", "DUPLICATE_SAME_ACCESS"), ("CloseHandle", "CloseHandle"),
+    # The reopen asks attribute rights only: no data right, no seek, no mapping, no lock.
+    (r"SetFilePointer\w*", "SetFilePointerEx"), (r"MapViewOfFile\w*", "MapViewOfFileEx"),
+    (r"CreateFileMapping\w*", "CreateFileMappingW"), (r"LockFile\w*", "LockFileEx"),
+    ("FILE_READ_DATA", "FILE_READ_DATA"), ("GENERIC_READ", "GENERIC_READ"),
 )
 WIN_BANS = re.compile(rf"\b({alternatives(WIN_BAN_NAMES)})\b")
 # A hand-written release, and an Nt call that does not go through the resolved entry points.
@@ -288,6 +292,31 @@ WIN_CAP = re.compile(r"\bProbeLane\s*<\s*WinProbeJob\s*>\s*lane\s*\{\s*g_probe_r
 WIN_CAP_VALUE = re.compile(r"\bkMaxParkedDescriptorProbes\s*=\s*32\s*;")
 # The stall wait of the ADR (D5).
 WIN_STALL_VALUE = re.compile(r"\bkDescriptorProbeStall\s*\{\s*250\s*\}\s*;")
+# The reopen of one handle (ADR-3008 D6, ADR-3012 D8): its own lane on the shared registry with the one parked
+# cap, a stall under the base deadline of a hash, the one reopen with the two attribute rights, and a job that
+# compares its duplicate with the parked ones on the lane thread before any query.
+WIN_REOPEN_CAP = re.compile(r"\bProbeLane\s*<\s*WinReopenJob\s*>\s*reopen_lane\s*\{\s*g_probe_registry\s*,\s*"
+                            r"kMaxParkedDescriptorProbes\s*\}")
+WIN_REOPEN_STALL_VALUE = re.compile(r"\bkDescriptorReopenStall\s*\{\s*1000\s*\}\s*;")
+WIN_REOPEN_STALL_BELOW = re.compile(r"\bstatic_assert\s*\(\s*kDescriptorReopenStall\s*<\s*kDescriptorHashBaseDeadline\s*,")
+WIN_REOPEN_FACTORY = re.compile(
+    r"\breopen_lane\s*\.\s*ask\s*\(\s*key\s*,\s*\(\s*std\s*::\s*min\s*\)\s*\(\s*kDescriptorReopenStall\s*,\s*left\s*\)"
+    r"\s*,\s*\[\s*&\s*\]\s*\(\s*\)\s*noexcept\s*->\s*std\s*::\s*optional\s*<\s*WinReopenJob\s*>\s*\{"
+    r"\s*KernelHandle\s+duplicate\s*=\s*duplicate_for_probe\s*\(\s*binding\s*\.\s*process\s*\.\s*get\s*\(\s*\)\s*,"
+    r"\s*handle_value\s*,\s*duplicate_err\s*\)\s*;\s*if\s*\(\s*!\s*duplicate\s*\)\s*return\s+std\s*::\s*nullopt\s*;")
+WIN_REOPEN_STUCK = re.compile(r"\bif\s*\(\s*reopen_lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s+refused\s*\(\s*"
+                              r"Outcome\s*::\s*stalled\s*\)\s*;")
+WIN_REOPEN_CALL = re.compile(
+    r"\bKernelHandle\s+reopened\s*\{\s*::\s*ReOpenFile\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*"
+    r"FILE_READ_ATTRIBUTES\s*\|\s*SYNCHRONIZE\s*,\s*FILE_SHARE_READ\s*\|\s*FILE_SHARE_WRITE\s*\|\s*FILE_SHARE_DELETE\s*,"
+    r"\s*FILE_FLAG_OPEN_REPARSE_POINT\s*\)\s*\}\s*;")
+WIN_REOPEN_RUN = re.compile(
+    r"\bReopenedFile\s+run\s*\(\s*const\s+std\s*::\s*atomic\s*<\s*bool\s*>\s*&\s*retired\s*\)\s*noexcept"
+    r"\s*\{\s*if\s*\(\s*retired\s*\)\s*return\s*\{\s*\}\s*;\s*const\s+auto\s+same_object\s*=\s*\[\s*this\s*\]\s*\(\s*void\s*\*\s*a"
+    r"\s*,\s*void\s*\*\s*b\s*\)\s*noexcept\s*\{\s*return\s+nt\s*\.\s*compare\s*\(\s*a\s*,\s*b\s*\)\s*!=\s*FALSE\s*;\s*\}\s*;\s*"
+    r"if\s*\(\s*held\s*&&\s*held\s*->\s*same_as_parked\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*same_object\s*\)\s*\)\s*"
+    r"return\s*\{\s*\.outcome\s*=\s*sh\s*::\s*DescriptorHashOutcome\s*::\s*stalled\s*\}\s*;\s*"
+    r"sh\s*::\s*WinFileFacts\s+facts\s*;\s*query_device_and_standard\s*\(")
 # A running process leaves its exit time unwritten.
 WIN_ZEROED = re.compile(r"\bFILETIME\s+created\s*\{\s*\}\s*,\s*exited\s*\{\s*\}")
 # The exit code decides whether a process ran at the sample, and the exit time is read, once, only
@@ -325,6 +354,12 @@ def braced(ident: str, start: int) -> tuple[int, int]:
 def factory_body(ident: str) -> str:
     """The text of the lambda the lane calls to make the duplicate (empty when it is not found)."""
     m = WIN_FACTORY.search(ident)
+    return ident[slice(*braced(ident, m.start()))] if m else ""
+
+
+def reopen_factory_body(ident: str) -> str:
+    """The text of the lambda the reopen lane calls to make its duplicate (empty when it is not found)."""
+    m = WIN_REOPEN_FACTORY.search(ident)
     return ident[slice(*braced(ident, m.start()))] if m else ""
 
 
@@ -411,6 +446,22 @@ def win_findings(win: str) -> list[str]:
     once(WIN_CAP, "the listing's one lane takes the parked cap")
     once(WIN_CAP_VALUE, "the parked cap is 32")
     once(WIN_STALL_VALUE, "the stall wait is 250 ms")
+    once(r"\bProbeLane\s*<\s*\w+\s*>\s*\w+\s*\{", "a probe lane is made", jobs=2)
+    once(WIN_REOPEN_CAP, "the reopen's one lane takes the parked cap")
+    once(WIN_REOPEN_STALL_VALUE, "the reopen stall wait is 1000 ms")
+    once(WIN_REOPEN_STALL_BELOW, "the reopen stall stays under the base deadline of a hash")
+    once(WIN_REOPEN_FACTORY, "the reopen's duplicate is made first by the factory its lane calls, "
+                             "within the stall or the time left")
+    once(WIN_REOPEN_STUCK, "a stuck handle reads stalled before the reopen")
+    once(WIN_REOPEN_RUN, "the reopen job compares its duplicate with the parked ones before any query")
+    if len(re.findall(r"\bduplicate_for_probe\s*\(", ident)) != 3:  # its definition and the two factories' calls
+        out.append(f"{WIN_TU}: duplicate_for_probe is called by the two factories only")
+    if WIN_COMPARISON.search(reopen_factory_body(ident)):
+        out.append(f"{WIN_TU}: the reopen factory names a comparison")
+    once(r"\bReOpenFile\b", "one ReOpenFile")
+    once(WIN_REOPEN_CALL, "the reopen asks the two attribute rights, shares everything and follows no link")
+    if re.findall(r"\bFILE_(?:READ|WRITE)_\w+|\bSYNCHRONIZE\b", ident) != ["FILE_READ_ATTRIBUTES", "SYNCHRONIZE"]:
+        out.append(f"{WIN_TU}: names an access right beyond the reopen's two attribute rights")
     once(WIN_ZEROED, "the exit time is zeroed before an identity sample")
     once(r"\bGetExitCodeProcess\b", "one GetExitCodeProcess")
     once(WIN_EXIT_CODE, "the exit code is asked, and its failure ends the sample")
@@ -585,7 +636,77 @@ def win_self_check(win: str) -> list[str]:
             ("another entry point", add('x = "NtReadVirtualMemory";'), "allow-list"),
             ("NUL opened for reading", swap('L"NUL", 0,', 'L"NUL", GENERIC_READ,'), "NUL with no access"),
             ("another file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "one file open"),
-            ("a direct Nt call", add("NtClose(h);"), "names NtClose(")):
+            ("a direct Nt call", add("NtClose(h);"), "names NtClose("),
+            # the reopen of a handle (attribute rights only, its own lane, its own stall, its own comparison)
+            ("a data right on the reopen",
+             swap("FILE_READ_ATTRIBUTES | SYNCHRONIZE,", "FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,"),
+             "names FILE_READ_DATA"),
+            ("a generic read on the reopen", swap("FILE_READ_ATTRIBUTES | SYNCHRONIZE,", "GENERIC_READ | SYNCHRONIZE,"),
+             "names GENERIC_READ"),
+            ("another attribute right on the reopen",
+             swap("FILE_READ_ATTRIBUTES | SYNCHRONIZE,", "FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE,"),
+             "beyond the reopen's two"),
+            ("a write right on the reopen",
+             swap("FILE_READ_ATTRIBUTES | SYNCHRONIZE,", "FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,"),
+             "beyond the reopen's two"),
+            ("a reopen without SYNCHRONIZE", swap("FILE_READ_ATTRIBUTES | SYNCHRONIZE,", "FILE_READ_ATTRIBUTES,"),
+             "beyond the reopen's two"),
+            ("a second ReOpenFile", add("::ReOpenFile(h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 7, 0);"), "one ReOpenFile"),
+            ("a reopen that follows a link", swap("FILE_FLAG_OPEN_REPARSE_POINT)}", "0)}"), "follows no link"),
+            ("a reopen that shares less",
+             swap("FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,", "FILE_SHARE_READ,", last=True),
+             "shares everything"),
+            ("a reopen of another handle", swap("::ReOpenFile(duplicate.get()", "::ReOpenFile(other.get()"),
+             "shares everything"),
+            ("a seek on the reopened handle", add("SetFilePointerEx(h, o, &n, FILE_CURRENT);"),
+             "names SetFilePointerEx"),
+            ("a lock on the reopened handle", add("LockFileEx(h, 0, 0, 1, 0, &o);"), "names LockFileEx"),
+            ("a reopen lane without the cap",
+             swap("reopen_lane{g_probe_registry, kMaxParkedDescriptorProbes}", "reopen_lane{g_probe_registry, 4096}"),
+             "reopen's one lane takes the parked cap"),
+            ("a third lane", add("ProbeLane<WinProbeJob> third{g_probe_registry, 32};"), "a probe lane is made"),
+            ("another reopen stall", swap("kDescriptorReopenStall{1000}", "kDescriptorReopenStall{5000}"),
+             "reopen stall wait is 1000"),
+            ("a reopen stall past the base deadline",
+             swap("static_assert(kDescriptorReopenStall < kDescriptorHashBaseDeadline,", "static_assert(true,"),
+             "under the base deadline"),
+            ("a reopen asked with no time bound", swap("(std::min)(kDescriptorReopenStall, left)", "left"),
+             "made first by the factory its lane calls"),
+            ("a statement before the reopen duplicate",
+             swap("KernelHandle duplicate = duplicate_for_probe(binding.process.get(),",
+                  "wait(); KernelHandle duplicate = duplicate_for_probe(binding.process.get(),"),
+             "made first by the factory its lane calls"),
+            ("a reopen duplicate of another process",
+             swap("duplicate_for_probe(binding.process.get(), handle_value, duplicate_err)",
+                  "duplicate_for_probe(other, handle_value, duplicate_err)"),
+             "made first by the factory its lane calls"),
+            ("a third duplicate asker", add("duplicate_for_probe(binding.process.get(), 1, e);"),
+             "called by the two factories only"),
+            ("no stuck check before the reopen", swap("reopen_lane.stuck(key)", "false"),
+             "stalled before the reopen"),
+            ("a stuck reopen read as refused",
+             swap("if (reopen_lane.stuck(key))\n        return refused(Outcome::stalled);",
+                  "if (reopen_lane.stuck(key))\n        return refused(Outcome::failed);"),
+             "stalled before the reopen"),
+            ("the reopen comparison made by its factory",
+             swap("held->hold(::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(duplicate.get()));\n"
+                  "            return WinReopenJob",
+                  "(void)held->same_as_parked(duplicate.get(), same);\n            return WinReopenJob"),
+             "the reopen factory names a comparison"),
+            ("the reopen comparison after its first query",
+             lambda src: re.sub(
+                 r"(if \(held && held->same_as_parked\(duplicate\.get\(\), same_object\)\)\s*"
+                 r"return \{\.outcome = sh::DescriptorHashOutcome::stalled\};)(\s*)(sh::WinFileFacts facts;)(\s*)"
+                 r"(query_device_and_standard\(nt, duplicate, retired, facts\);)", r"\3\4\5\2\1", src),
+             "reopen job compares"),
+            ("no comparison in the reopen job",
+             lambda src: re.sub(r"if \(held && held->same_as_parked\(duplicate\.get\(\), same_object\)\)"
+                                r"(\s*return \{\.outcome)", r"if (false)\1", src),
+             "reopen job compares"),
+            ("a reopen job with no retired read first",
+             lambda src: re.sub(r"(ReopenedFile run\(const std::atomic<bool>& retired\) noexcept \{\s*)if \(retired\)",
+                                r"\1if (false)", src),
+             "reopen job compares")):
         if not any(expected in f for f in win_findings(mutate(win))):
             errs.append(f"self-check: did not flag the Windows mutant: {name}")
     for _, sample in WIN_BAN_NAMES:  # one mutant per alternative of the ban list (#10230)
