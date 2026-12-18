@@ -866,6 +866,54 @@ TEST_CASE("discover slices: a source that met several reasons reports each of th
     CHECK(cov[4] == "read_failed*2,permission_denied");
 }
 
+namespace {
+cd::Source gapped_source(std::size_t gaps) {
+    cd::Source src;
+    src.id = "file:/r";
+    src.kind = "file";
+    src.read = [gaps](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (std::size_t i = 0; i < gaps; ++i)
+            c.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/r/f" + std::to_string(i) + ".pem"});
+        c.gaps.push_back({cd::CoverageState::partial, "walk_budget", ""}); // no place: counted, never a gap row
+        return c;
+    };
+    return src;
+}
+} // namespace
+
+TEST_CASE("discover slices: a gap that names a place is a gap row, at most 32 a source, and the counts stay whole",
+          "[certificates_discover]") {
+    std::vector<cd::Source> plan = {gapped_source(40)};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan));
+    REQUIRE(answers.size() == 1);
+    const auto& ans = answers[0];
+    std::vector<std::string> gap_rows, cov;
+    for (const auto& r : ans.rows) {
+        if (r.starts_with("gap|"))
+            gap_rows.push_back(r);
+        if (r.starts_with("coverage|"))
+            cov = col(r);
+    }
+    REQUIRE(gap_rows.size() == sc::kMaxGapRowsPerSource);
+    CHECK(gap_rows.front() == "gap|file:/r|unreadable_file|/r/f0.pem");
+    CHECK(gap_rows.back() == "gap|file:/r|unreadable_file|/r/f31.pem");
+    REQUIRE(cov.size() == 6);
+    CHECK(cov[4] == "unreadable_file*40,walk_budget"); // every event counted, whatever was named
+}
+
+TEST_CASE("discover slices: a full slice leaves a gap row out and the coverage row stays", "[certificates_discover]") {
+    std::vector<cd::Source> plan = {gapped_source(3)};
+    const auto req = request_of();
+    // room for the source's coverage reservation and nothing else
+    auto env = env_for(req, &plan, sc::kCoverageRowBytes + 4096, 4096);
+    const auto answers = run_all(env);
+    REQUIRE(answers.size() == 1);
+    CHECK(answers[0].count("gap") == 0);
+    CHECK(answers[0].count("coverage") == 1);
+}
+
 TEST_CASE("discover slices: a resumed stage whose plan an unanswered read changed answers busy with that cause, not bad_cursor",
           "[certificates_discover]") {
     FakeStore big, other;

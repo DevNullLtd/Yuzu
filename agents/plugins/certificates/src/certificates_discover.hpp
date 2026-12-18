@@ -1817,6 +1817,7 @@ struct SourceRun {
     sc::CoverageTally tally; ///< every status the source met, in first-met order; its state and reasons are the row's
     std::uint64_t objects = 0;
     bool continues = false;
+    std::size_t gap_rows = 0; ///< the gap rows written for it in this slice
 };
 
 /// The answer in flight: the writer, the trailer's query tag and the result the caller gets back.
@@ -1906,6 +1907,19 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
         }
     }
     return std::nullopt;
+}
+
+/// Writes the gap row of a status that names a place, when the source has not written its share and the slice has room
+/// for it: a row that does not fit is left out (the coverage row's counts are the authority), and no gap row is logged.
+inline void write_gap_row(SliceRun& s, SourceRun& run, const SourceStatus& g) {
+    if (g.at.empty() || run.gap_rows >= sc::kMaxGapRowsPerSource)
+        return;
+    const std::string row = sc::gap_row(run.id, g.reason.view(), g.at);
+    if (!s.budget.fits(row.size() + 1))
+        return;
+    s.budget.add(row.size() + 1);
+    s.write(row);
+    ++run.gap_rows;
 }
 
 /// Decodes, filters and writes one object of a read. Ends the slice (`s.ended`) when the stop cuts the decode or a full
@@ -2028,6 +2042,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             run.tally.add(g.state, g.reason);
             if (sc::is_gap(g.state))
                 ++s.gaps;
+            write_gap_row(s, run, g);
         }
         for (std::size_t ii = 0; ii < chunk.items.size() && !s.ended; ++ii) {
             Item& item = chunk.items[ii];
