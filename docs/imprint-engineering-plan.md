@@ -154,3 +154,19 @@ Constraints the split keeps: the one `fs::permissions(` call stays in `imprint_d
 `tests/test_imprint_source_tripwire.py`; every new file is added to the plugin's `meson.build` and to the
 tripwire's source list in the same commit; the move touches no SQL text, so the pinned statement constants and
 query-plan tests stand as they are. The helper header goes first because every unit includes it.
+
+## 7. Decisions not built
+
+Clauses of ADR-3019 that no code in this build carries. Each is marked *Proposed* here so the plan does not
+read as describing them, and each names the Imprint pull request that is to build it. Nothing in the agent, the
+catalogue or the user guide ([imprint.md](imprint.md)) relies on any of them.
+
+| Marker | What is not built | Where it is to be built |
+|---|---|---|
+| Proposed (ADR-3019 D10, not built) | Tag write and trust: writing the NTFS extended-attribute tag after a hash, reading and verifying it on a rebuild, and treating a valid tag without a continuity record as a lead only. This build never reads or writes a tag. | The Windows tag pull request (PR10); the macOS tag pull request (PR11) |
+| Proposed (ADR-3019 D14, not built) | The tag switch, on by default, and the rule that existing tags are inert while it is off. | The Windows tag pull request (PR10) |
+| Proposed (ADR-3019 D14, not built) | The purge action: its own permission, targeting, confirmation and audit. This build has no operator action that deletes retained entries; they leave the store only through the settings, exclusions and the byte budget. | The controls pull request (PR14) |
+| Proposed (ADR-3019 D3, not built) | The label "historical" on the retained entries of a detached volume. A volume the plan does not name, while the plan lists every volume of the device, reads `detached` and keeps its entries (an answer that covers it stays partial), but no entry carries a label of its own. | The controls pull request (PR14) |
+| Proposed (ADR-3019 D3, not built) | Fixed Windows drives the baseline leaves out: non-NTFS fixed volumes (ReFS) and volumes mounted only on a folder. A non-NTFS volume has its own `unsupported` row and a folder mount is one `excluded` coverage row on the volume that holds it, so neither is indexed and both are reported. | The fixed-drives pull request (PR14b) |
+| Proposed (ADR-3019 D6, not built) | Per-volume state reported to the server. The state exists in the agent's store; nothing carries it to the server, and no server store holds it. | The find-action pull request (PR5), which answers `imprint.status` in place when asked |
+| Proposed (ADR-3019 D13, not built) | Named (alternate data) streams. Only the default data stream of a file is read, under every name of a hard link; the store has a stream-name column and no code in this build fills it. | No pull request is assigned: the first release's scope is the default stream and every hard-link name (owner ruling) |
