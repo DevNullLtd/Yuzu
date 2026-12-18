@@ -223,8 +223,12 @@ constexpr const char* kCreateSchema = R"(
         name             TEXT NOT NULL,
         depth            INTEGER NOT NULL,
         newest_change_at INTEGER NOT NULL DEFAULT 0,
+        -- 1: a removal of this directory's subtree is in progress and must be finished before the
+        -- volume is walked again (one mark on the top row, however large the subtree).
+        doomed           INTEGER NOT NULL DEFAULT 0 CHECK (doomed IN (0, 1)),
         UNIQUE (volume_id, parent_dir_row, name)
     );
+    CREATE INDEX IF NOT EXISTS dirs_doomed ON dirs(volume_id, dir_row) WHERE doomed = 1;
     CREATE INDEX IF NOT EXISTS dirs_coldest ON dirs(volume_id, newest_change_at, dir_row);
     -- A directory's children by parent alone: the cascade that removes a directory row, and the
     -- coalescer's subtree walk, find them here. The unique key above leads with volume_id, so without
@@ -275,7 +279,9 @@ constexpr const char* kCreateSchema = R"(
         reason       TEXT NOT NULL DEFAULT '',
         entries      INTEGER NOT NULL DEFAULT 0,
         recorded_at  INTEGER NOT NULL,
-        UNIQUE (volume_id, scope_path, kind)
+        -- 0: a standing row written by the policy or the plan; N: written in reconcile pass N.
+        pass         INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (volume_id, scope_path, kind, reason)
     );
 
     -- Where one volume's baseline walk stands (ADR-3019 D8 item 5): a walk that stopped resumes
@@ -288,6 +294,9 @@ constexpr const char* kCreateSchema = R"(
         policy          TEXT NOT NULL,
         volume_identity TEXT NOT NULL DEFAULT '',
         stalls          INTEGER NOT NULL DEFAULT 0,
+        -- The pass this position belongs to: 1 is the baseline, N is the Nth reconcile pass.
+        pass            INTEGER NOT NULL DEFAULT 1,
+        idle_slices     INTEGER NOT NULL DEFAULT 0,
         updated_at      INTEGER NOT NULL
     );
 )";
@@ -970,7 +979,7 @@ std::expected<std::optional<BaselineProgress>, std::string> ImprintDb::progress(
     if (!call)
         return std::unexpected(call.refusal());
     auto stmt = prepare(db_.get(), "SELECT phase, walk_cursor, policy, volume_identity, stalls, "
-                                   "updated_at FROM baseline_progress WHERE volume_id = ?1");
+                                   "updated_at, pass, idle_slices FROM baseline_progress WHERE volume_id = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_id))
@@ -993,6 +1002,8 @@ std::expected<std::optional<BaselineProgress>, std::string> ImprintDb::progress(
     out.volume_identity = column_text(stmt->get(), 3).value_or("");
     out.stalls = sqlite3_column_int64(stmt->get(), 4);
     out.updated_at = sqlite3_column_int64(stmt->get(), 5);
+    out.pass = sqlite3_column_int64(stmt->get(), 6);
+    out.idle_slices = sqlite3_column_int64(stmt->get(), 7);
     return std::optional<BaselineProgress>{std::move(out)};
 }
 
@@ -1094,8 +1105,8 @@ ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path
         "INSERT INTO coverage(volume_id, scope_path, kind, reason, entries, recorded_at) "
         "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
         // The two per-directory counts add up over the slices of one walk; every other row is replaced.
-        "ON CONFLICT(volume_id, scope_path, kind) DO UPDATE SET reason = excluded.reason, "
-        "entries = CASE WHEN excluded.reason IN ('placeholder', 'entry_unreadable') AND reason = excluded.reason "
+        "ON CONFLICT(volume_id, scope_path, kind, reason) DO UPDATE SET "
+        "entries = CASE WHEN excluded.reason IN ('placeholder', 'entry_unreadable') "
         "THEN entries + excluded.entries ELSE excluded.entries END, recorded_at = excluded.recorded_at");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -1111,8 +1122,8 @@ std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage(int64_t
     const StoreCall call{*this};
     if (!call)
         return std::unexpected(call.refusal());
-    auto stmt = prepare(db_.get(), "SELECT scope_path, kind, reason, entries, recorded_at FROM "
-                                   "coverage WHERE volume_id = ?1 ORDER BY scope_path, kind");
+    auto stmt = prepare(db_.get(), "SELECT scope_path, kind, reason, entries, recorded_at, pass FROM "
+                                   "coverage WHERE volume_id = ?1 ORDER BY scope_path, kind, reason");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
     if (!bind_all(stmt->get(), volume_id))
@@ -1126,6 +1137,7 @@ std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage(int64_t
         r.reason = column_text(stmt->get(), 2).value_or("");
         r.entries = sqlite3_column_int64(stmt->get(), 3);
         r.recorded_at = sqlite3_column_int64(stmt->get(), 4);
+        r.pass = sqlite3_column_int64(stmt->get(), 5);
         rows.push_back(std::move(r));
     }
     if (rc != SQLITE_DONE)
@@ -1381,16 +1393,19 @@ std::expected<void, std::string> ImprintDb::write_progress_locked(int64_t volume
                                                                  int64_t now) {
     return run_write(db_.get(),
                      "INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, "
-                     "volume_identity, stalls, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+                     "volume_identity, stalls, pass, idle_slices, updated_at) "
+                     "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) "
                      "ON CONFLICT(volume_id) DO UPDATE SET phase = excluded.phase, "
                      "walk_cursor = excluded.walk_cursor, policy = excluded.policy, "
                      "volume_identity = excluded.volume_identity, stalls = excluded.stalls, "
+                     "pass = excluded.pass, idle_slices = excluded.idle_slices, "
                      "updated_at = excluded.updated_at",
                      volume_id,
                      std::string_view{progress.phase == BaselinePhase::enumerated ? "enumerated"
                                                                                     : "enumerating"},
                      std::string_view{progress.walk_cursor}, std::string_view{progress.policy},
-                     std::string_view{progress.volume_identity}, progress.stalls, now);
+                     std::string_view{progress.volume_identity}, progress.stalls, progress.pass,
+                     progress.idle_slices, now);
 }
 
 std::expected<FencedWrite, std::string>
@@ -1729,9 +1744,9 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
         const auto exists = [&](const CoverageNote& n) {
             return select_pairs(db_.get(),
                                 "SELECT 1, 0 FROM coverage WHERE volume_id = ?1 AND scope_path = ?2 "
-                                "AND kind = ?3",
+                                "AND kind = ?3 AND reason = ?4",
                                 volume_id, std::string_view{n.scope_path},
-                                std::string_view{to_string(n.kind)});
+                                std::string_view{to_string(n.kind)}, std::string_view{n.reason});
         };
         auto present = exists(use);
         if (!present)
@@ -2063,7 +2078,7 @@ std::expected<void, std::string> ImprintDb::add_evicted_locked(int64_t volume_id
     auto cov = prepare(
         db_.get(),
         "INSERT INTO coverage(volume_id, scope_path, kind, entries, recorded_at) "
-        "VALUES (?1, ?2, 'evicted', ?3, ?4) ON CONFLICT(volume_id, scope_path, kind) DO UPDATE SET "
+        "VALUES (?1, ?2, 'evicted', ?3, ?4) ON CONFLICT(volume_id, scope_path, kind, reason) DO UPDATE SET "
         "entries = entries + excluded.entries, recorded_at = excluded.recorded_at");
     if (!cov)
         return std::unexpected(std::move(cov.error()));

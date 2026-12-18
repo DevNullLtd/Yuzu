@@ -42,7 +42,7 @@ namespace yuzu::imprint {
 
 /// The store's schema version, in the config table. The store is derived state with one build per
 /// deployment: a file carrying another version is refused, not migrated.
-inline constexpr int kSchemaVersion = 1;
+inline constexpr int kSchemaVersion = 2;
 /// How long a statement waits for another connection to release the file.
 inline constexpr int kBusyTimeoutMs = 2000;
 /// Quarantined copies kept beside the store: the newest three.
@@ -196,6 +196,7 @@ struct CoverageRow {
     std::string reason;
     int64_t entries{0};
     int64_t recorded_at{0};
+    int64_t pass{0}; ///< 0 a standing row (policy or plan); N written in reconcile pass N
 };
 
 /// How far one volume's baseline walk has got: walking, or walked to the end.
@@ -212,6 +213,8 @@ struct BaselineProgress {
     std::string volume_identity;
     int64_t stalls{0};
     int64_t updated_at{0};
+    int64_t pass{1};        ///< 1 is the baseline, N the Nth reconcile pass
+    int64_t idle_slices{0}; ///< slices of this pass that moved nothing and were not a stall
     bool operator==(const BaselineProgress&) const = default;
 };
 

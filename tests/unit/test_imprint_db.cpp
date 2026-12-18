@@ -127,7 +127,7 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
-TEST_CASE("imprint db: a fresh open creates schema v1 with the ruled defaults, owner-only",
+TEST_CASE("imprint db: a fresh open creates schema v2 with the ruled defaults, owner-only",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_open_"};
     const auto path = dir.path / "imprint.db";
@@ -143,7 +143,7 @@ TEST_CASE("imprint db: a fresh open creates schema v1 with the ruled defaults, o
         CHECK(s->free_disk_floor_bytes == 1073741824LL);
     }
     auto d = raw_open(path);
-    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "1");
+    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "2");
 #ifndef _WIN32
     // POSIX mode 0600: the owner reads and writes, nobody else does.
     struct stat st {};
@@ -339,11 +339,11 @@ TEST_CASE("imprint db: a file carrying another schema version is refused and lef
     { REQUIRE(ImprintDb::open(path).has_value()); }
     {
         auto d = raw_open(path);
-        raw_exec(d.get(), "UPDATE config SET value='2' WHERE key='schema_version'");
+        raw_exec(d.get(), "UPDATE config SET value='1' WHERE key='schema_version'");
     }
     auto refused = ImprintDb::open(path);
     REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().find("schema version 2") != std::string::npos);
+    CHECK(refused.error().find("schema version 1") != std::string::npos);
     CHECK(quarantined_copies(path).empty());
 }
 
@@ -884,10 +884,10 @@ TEST_CASE("imprint db: a store without the progress table gains it on open and k
     CHECK(kept.budget_bytes == 321 * kMiB); // a stored setting is not put back to its default
     CHECK_FALSE(kept.enabled);
     auto raw = raw_open(path);
-    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "1");
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "2");
 }
 
-TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[imprint][db][schema]") {
+TEST_CASE("imprint db: coverage rows are one per volume, scope, kind and reason", "[imprint][db][schema]") {
     ScratchDir dir{"yuzu_test_imprint_coverage_"};
     auto db = ImprintDb::open(dir.path / "imprint.db");
     REQUIRE(db.has_value());
@@ -904,7 +904,36 @@ TEST_CASE("imprint db: coverage rows are one per volume, scope and kind", "[impr
     CHECK((*rows)[0].recorded_at == 12);
     CHECK((*rows)[1].kind == "excluded");
     CHECK((*rows)[1].reason == "operator");
+    CHECK((*rows)[1].pass == 0); // a row nothing stamped is a standing row
     CHECK((*db)->coverage(777)->empty());
+
+    // Another reason on the same scope and kind is another row; neither replaces the other.
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/y", CoverageKind::failed, "root_unreadable", 0, 13).has_value());
+    REQUIRE((*db)->record_coverage(*id, "/vol/a/y", CoverageKind::failed, "entry_unreadable", 2, 14).has_value());
+    const auto both = (*db)->coverage(*id);
+    REQUIRE(both.has_value());
+    CHECK(std::ranges::count_if(*both, [](const CoverageRow& r) { return r.scope_path == "/vol/a/y"; }) == 2);
+}
+
+TEST_CASE("imprint db: a volume's walk position starts at the baseline pass with no idle slices",
+          "[imprint][db][schema]") {
+    ScratchDir dir{"yuzu_test_imprint_pass_"};
+    auto db = ImprintDb::open(dir.path / "imprint.db");
+    REQUIRE(db.has_value());
+    const auto id = (*db)->upsert_volume("vol-a", "/vol/a", "ext4", false, 1);
+    REQUIRE(id.has_value());
+    BaselineProgress fresh;
+    REQUIRE(fresh.pass == 1);
+    REQUIRE(fresh.idle_slices == 0);
+    auto raw = raw_open(dir.path / "imprint.db");
+    raw_exec(raw.get(), ("INSERT INTO baseline_progress(volume_id, phase, walk_cursor, policy, updated_at) VALUES (" +
+                         std::to_string(*id) + ", 'enumerating', '', '', 1)").c_str());
+    const auto stored = (*db)->progress(*id);
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->has_value());
+    CHECK((*stored)->pass == 1);
+    CHECK((*stored)->idle_slices == 0);
+    CHECK(raw_text(raw.get(), "SELECT count(*) FROM dirs WHERE doomed <> 0") == "0");
 }
 
 namespace {
