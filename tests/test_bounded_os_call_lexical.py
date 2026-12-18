@@ -108,8 +108,8 @@ not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
 (k) sees the two public names only;
-(o) sees the one public name.
-(k) sees the two public names only; (q) sees the three public names in the plugin's own files, not a helper that
+(o) sees the one public name;
+(q) sees the three public names in the plugin's own files, not a helper that
 calls them from another plugin's header.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
