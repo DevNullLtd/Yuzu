@@ -2002,6 +2002,43 @@ TEST_CASE("imprint db: admission reading active again settles every volume the c
     CHECK(s.db->volume(other)->state == VolumeState::reconciling); // its evicted directory is still out of the index
 }
 
+TEST_CASE("imprint db: a volume that lost rows to the cap leaves current at once and returns only after a later pass",
+          "[imprint][db][budget][verdict]") {
+    Store s{"yuzu_test_imprint_evict_state_"};
+    const auto other = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 2);
+    REQUIRE(s.db->update_settings(SettingsChange{}).has_value());
+    const auto fence = fence_now(*s.db);
+    fill(s, 1, 3, 20, 1000);
+    const auto pass_ends = [&](int64_t id, int64_t pass, int64_t now) {
+        auto done = position(fence, "c");
+        done.phase = BaselinePhase::enumerated;
+        done.pass = pass;
+        REQUIRE(*s.db->apply_enumeration(fence, id, {}, {}, done, now) == EnumerationStore::stored);
+    };
+    pass_ends(s.volume, 2, 10);
+    pass_ends(other, 2, 10);
+    REQUIRE(s.db->volume(s.volume)->state == VolumeState::current);
+    REQUIRE(s.db->volume(other)->state == VolumeState::current);
+
+    // The budget evicts a directory of one volume while the other is the one that asked.
+    REQUIRE(s.db->evict_coldest(s.volume, 100, 20)->evicted);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::capped);
+    CHECK(s.db->volume(other)->state == VolumeState::current);
+    CHECK(s.db->coverage(s.volume)->front().pass == 2); // stamped with the pass that was the volume's current one
+
+    // The cap lifts: the evicted scope still keeps the volume out of current, and the other is untouched.
+    CHECK(*s.db->admit(fence, other, 100 * kGiB, 30) == IndexingState::active);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    CHECK(s.db->volume(other)->state == VolumeState::current);
+
+    // A later pass walks it again, and it ends clean with the evicted row retired.
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 40) == FencedWrite::stored);
+    CHECK(s.db->volume(s.volume)->state == VolumeState::reconciling);
+    pass_ends(s.volume, 3, 41);
+    CHECK(s.db->coverage(s.volume)->empty());
+    CHECK(s.db->volume(s.volume)->state == VolumeState::current);
+}
+
 TEST_CASE("imprint db: the free-disk floor pauses admission and sets no volume state",
           "[imprint][db][budget]") {
     Store s{"yuzu_test_imprint_floor_"};

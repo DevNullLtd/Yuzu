@@ -2582,6 +2582,9 @@ ImprintDb::evict_coldest_locked(const VolumeRecord& volume_record, int64_t batch
     result.entries = *removed;
     if (auto r = add_evicted_locked(volume_id, *scope, result.entries, now); !r)
         return std::unexpected(std::move(r.error()));
+    // The cap holds the volume that lost rows, whichever volume asked: it leaves `current` with the row it just got.
+    if (auto r = settle_volume_locked(volume_id, now, true); !r)
+        return std::unexpected(std::move(r.error()));
     result.evicted = true;
     result.scope = std::move(*scope);
     return result;
