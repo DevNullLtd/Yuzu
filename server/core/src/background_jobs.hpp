@@ -255,6 +255,13 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "side-effecting wire dispatch of pending command-outbox occurrences (WS-3 3.3); "
      "effectively-once holds via the stable command_id + agent dedup, but the leader gate keeps a "
      "second replica from redundantly re-driving"},
+    // ---- outbound_sender_thread_ (1 s idle tick; a send can hold it for the whole deadline) ----
+    {"outbound_request.deliver", "outbound_sender_thread_", BackgroundJobClass::FencedLeaderOnly,
+     "side-effecting outbound HTTP send of queued requests (PR 1.6, ADR-0079): a claim, a send "
+     "intent, a settle and a reclaim are each one write fenced on the leader epoch "
+     "(OutboundRequestStore embeds LeaderElector::epoch_fence_sql), so a stale ex-leader claims, "
+     "records and settles nothing; it has its own thread because a send holds the worker for the "
+     "whole send deadline and schedule_tick_thread_ would stall the schedules behind it"},
     {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
      "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
      "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "

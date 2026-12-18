@@ -368,6 +368,7 @@
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_store.hpp"
+#include "outbound_sender.hpp" // PR 1.6: the sender (reaches the transport through outbound_prepare.hpp)
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
 #include "patch_manager.hpp"
@@ -9531,14 +9532,40 @@ public:
                         startup_failed_ = true;
                     } else {
                         outbound_connection_store_->set_metrics(&metrics_);
+                        // A credential sealed for another destination than the row's is the
+                        // sign of an edited row. The row carries the connection id only, and at
+                        // most one is written per connection every 5 minutes (the counter is not
+                        // throttled).
+                        outbound_connection_store_->set_binding_mismatch_sink(
+                            [this](std::int64_t id) {
+                                if (!audit_store_ || !audit_store_->is_open())
+                                    return;
+                                if (!outbound_credential_audit_throttle_.admit(
+                                        "mismatch:" + std::to_string(id)))
+                                    return;
+                                (void)audit_store_->log(
+                                    {.timestamp = std::time(nullptr),
+                                     .principal = "system:outbound-connection",
+                                     .principal_role = "system",
+                                     .action = "outbound_connection.credential.binding_mismatch",
+                                     .target_type = "outbound_connection",
+                                     .target_id = std::to_string(id),
+                                     .detail = "credential not sealed for the stored destination",
+                                     .result = "denied"});
+                            });
                         // ADR-0010 §Decision 3: audit every decrypt failure, as the offload
                         // hook above. The lambda reads `audit_store_` at call time; stop()
-                        // clears the hook before destroying the codec.
+                        // clears the hook before destroying the codec. A queue behind one
+                        // broken credential would otherwise write a row per request, so a
+                        // failure row repeats at most once per distinct detail every 5 minutes.
                         outbound_secret_codec_->set_audit_hook(
                             [this](std::string_view verb, const std::string& detail_json) {
                                 if (!audit_store_ || !audit_store_->is_open())
                                     return;
                                 const bool failure = (verb == "secret.decrypt_failure");
+                                if (failure && !outbound_credential_audit_throttle_.admit(
+                                                   "decrypt:" + detail_json))
+                                    return;
                                 (void)audit_store_->log(
                                     {.timestamp = std::time(nullptr),
                                      .principal = "system:secret-codec",
@@ -9585,6 +9612,63 @@ public:
                              .result = row.result});
                     });
                 outbound_enqueue_service_->set_metrics(&metrics_);
+
+                // The sender (ADR-0079). Built here, started with the other leader-gated
+                // threads once the elector exists; nothing submits a request yet, so a running
+                // server sends nothing. The lambdas read the elector, the audit store and the
+                // stop flag at call time.
+                outbound_transport_ = std::make_unique<outbound::HttplibOutboundTransport>(
+                    outbound::TransportConfig{}, net::LookupFn{},
+                    std::shared_ptr<net::ResolverPool>{}, &metrics_);
+                outbound_sender_backend_ = std::make_unique<outbound::StoreSenderBackend>(
+                    *outbound_request_store_, *outbound_connection_store_);
+                outbound_submitter_authority_ = std::make_unique<outbound::FunctionSubmitterAuthority>(
+                    // The first release is administrator-only: the principal must still hold the
+                    // Administrator role. A grant that cannot be read is Unknown (a hold), and the
+                    // securable of the submit surface (PR 1.8) replaces this.
+                    [this](std::string_view submitter) {
+                        const auto held = auth_mgr_.holds_administrator_grant(std::string{submitter});
+                        if (!held)
+                            return outbound::AuthorityVerdict::Unknown;
+                        return *held ? outbound::AuthorityVerdict::Permitted
+                                     : outbound::AuthorityVerdict::Denied;
+                    });
+                outbound::SenderDeps sender_deps{
+                    *outbound_sender_backend_,
+                    *outbound_catalogue_,
+                    *outbound_transport_,
+                    *outbound_submitter_authority_,
+                    [this](const outbound::SubmitAuditRow& row) {
+                        if (!audit_store_ || !audit_store_->is_open())
+                            return false;
+                        return audit_store_->log(
+                            {.timestamp = std::time(nullptr),
+                             .principal = row.principal,
+                             .principal_role = "system",
+                             .action = row.action,
+                             .target_type = "OutboundRequest",
+                             .target_id = row.target_id,
+                             .detail = row.detail + " correlation_id=" + row.correlation_id,
+                             .result = row.result});
+                    },
+                    [this]() -> std::optional<outbound::LeaderFence> {
+                        if (!leader_elector_)
+                            return std::nullopt;
+                        const auto epoch = leader_elector_->epoch();
+                        if (!epoch)
+                            return std::nullopt;
+                        return outbound::LeaderFence{kServerBackgroundLeaderLock, *epoch};
+                    },
+                    [this] {
+                        return leader_gate_permits<background_job_class("outbound_request.deliver")>(
+                            leader_elector_.get());
+                    },
+                    [this] { return stop_requested_.load(std::memory_order_acquire); },
+                    {},
+                    {},
+                    &metrics_};
+                outbound_sender_ = std::make_unique<outbound::OutboundSender>(std::move(sender_deps));
+                outbound_sender_->seed_metrics();
             }
         }
 
@@ -13126,6 +13210,17 @@ public:
         // leader_elector_ — drop it here so it can't be ticked again before those
         // are torn down.
         command_outbox_delivery_.reset();
+
+        // The outbound sender (ADR-0079) borrows both outbound stores, the audit store, the
+        // elector and the transport, and a send in flight cannot be cancelled: the join waits for
+        // it (at most the 30 s send deadline plus the transport's 500 ms drain wait). Joined here,
+        // after the flag is set and before the sender, the stores and the elector go.
+        if (outbound_sender_thread_.joinable())
+            outbound_sender_thread_.join();
+        outbound_sender_.reset();
+        outbound_transport_.reset();
+        outbound_submitter_authority_.reset();
+        outbound_sender_backend_.reset();
 
         // WS-3 (ADR-2002 §3): stop the election loop and resign leadership. Joined
         // here, AFTER every FencedLeaderOnly worker thread that reads is_leader()
@@ -21957,6 +22052,33 @@ private:
             spdlog::info("Schedule runner thread stopped");
         });
 
+        // The outbound sender (PR 1.6, ADR-0079): FencedLeaderOnly, on its OWN thread because a
+        // send holds the worker for the whole send deadline. It idles one second when nothing is
+        // due and loops at once after a pass that attempted something.
+        if (outbound_sender_) {
+            outbound_sender_thread_ = std::thread([this]() {
+                spdlog::info("Outbound sender thread started");
+                while (!stop_requested_.load(std::memory_order_acquire)) {
+                    std::size_t attempted = 0;
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver"); // WS-10 FencedLeaderOnly
+                        if (leader_gate_permits<background_job_class("outbound_request.deliver")>(
+                                leader_elector_.get()))
+                            attempted = outbound_sender_->tick();
+                    } catch (const std::exception& e) {
+                        spdlog::error("outbound_sender: tick threw ({}) - continuing", e.what());
+                    } catch (...) {
+                        spdlog::error("outbound_sender: tick threw an unknown exception - continuing");
+                    }
+                    if (attempted > 0)
+                        continue;
+                    for (int i = 0; i < 10 && !stop_requested_.load(std::memory_order_acquire); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                }
+                spdlog::info("Outbound sender thread stopped");
+            });
+        }
+
         // Result-set maintenance thread (capability §30) — materialises pending
         // result sets once their producing execution reaches a terminal state,
         // runs the GC sweep on a ~5-minute cadence, and refreshes the alive
@@ -29073,6 +29195,16 @@ private:
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
     std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
     std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    // The outbound sender (ADR-0079): borrows the two stores, the transport and the authority, so
+    // they are declared before it. Its thread is joined in stop() before any of them is reset.
+    std::unique_ptr<outbound::StoreSenderBackend> outbound_sender_backend_;
+    std::unique_ptr<outbound::SubmitterAuthority> outbound_submitter_authority_;
+    std::unique_ptr<outbound::HttplibOutboundTransport> outbound_transport_;
+    std::unique_ptr<outbound::OutboundSender> outbound_sender_;
+    std::thread outbound_sender_thread_; // joined before the sender and the stores are reset
+    /// One audit row per connection and failure per 5 minutes for credential-open trouble; the
+    /// counters beside the rows are never throttled.
+    outbound::AuditThrottle outbound_credential_audit_throttle_{std::chrono::minutes{5}};
 
     // Phase 7: Inventory Store (Issue 7.17)
     std::unique_ptr<InventoryStore> inventory_store_;

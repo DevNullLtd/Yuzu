@@ -138,6 +138,7 @@ public:
         marked.push_back(attempt_no);
         return true;
     }
+    RequestResult<std::int64_t> count_audit_owed() const override { return 0; }
     std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
         ++const_cast<FakeBackend*>(this)->connection_reads;
         return conn;
@@ -387,9 +388,11 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
             CHECK(release.delay == kHeldCheckDelay);
         CHECK(rig.counter(kRefused, "reason", std::string{refusal_name(row.refusal)}.c_str()) ==
               1.0);
-        // a denial is audited as revoked and then cleared; a hold writes no revoked row
-        const bool audited = rig.logged("audit:outbound.request.authorization_revoked");
-        CHECK(audited == !row.hold);
+        // a denial is audited as denied and then cleared; a hold writes a (throttled) held row and
+        // clears nothing
+        REQUIRE(rig.rows.size() == 1);
+        CHECK(rig.rows[0].action == "outbound.request.authorization_revoked");
+        CHECK(rig.rows[0].result == (row.hold ? "held" : "denied"));
         CHECK(rig.backend.marked.size() == (row.hold ? 0U : 1U));
     }
 }
@@ -499,14 +502,15 @@ TEST_CASE("sender: the pre-send recheck refuses a send and leaves the claim to e
     }
     SECTION("the local deadline: not enough of the claim is left to finish a send") {
         Rig rig;
-        rig.backend.on_intent = [&] { rig.clock += 80s; }; // 120 - 5 - 30.5 s is the latest start
+        // the latest start is 120 s - 5 s margin - 30 s deadline - 0.5 s drain = 84.5 s
+        rig.backend.on_intent = [&] { rig.clock += 85s; };
         rig.tick();
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.settles.empty());
     }
     SECTION("just inside the window still sends") {
         Rig rig;
-        rig.backend.on_intent = [&] { rig.clock += 80s - 1s; };
+        rig.backend.on_intent = [&] { rig.clock += 84s; };
         rig.tick();
         CHECK(rig.transport.sends == 1);
     }
@@ -740,4 +744,15 @@ TEST_CASE("audit throttle: one row per key per window, a bounded key set", "[out
         (void)throttle.admit("k" + std::to_string(i), t0 + 5min);
     CHECK_FALSE(throttle.admit("brand-new", t0 + 5min)); // full of live keys: refused, not unbounded
     CHECK(throttle.admit("brand-new", t0 + 11min));      // they aged out
+}
+
+TEST_CASE("sender: the function authority answers by its function, and Unknown without one",
+          "[outbound_sender]") {
+    const FunctionSubmitterAuthority empty{{}};
+    CHECK(empty.check("alice") == AuthorityVerdict::Unknown);
+    const FunctionSubmitterAuthority by_name{[](std::string_view who) {
+        return who == "alice" ? AuthorityVerdict::Permitted : AuthorityVerdict::Denied;
+    }};
+    CHECK(by_name.check("alice") == AuthorityVerdict::Permitted);
+    CHECK(by_name.check("bob") == AuthorityVerdict::Denied);
 }

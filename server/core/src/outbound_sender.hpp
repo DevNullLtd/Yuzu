@@ -153,6 +153,21 @@ public:
     [[nodiscard]] virtual AuthorityVerdict check(std::string_view submitter) const = 0;
 };
 
+/// A SubmitterAuthority that asks a function: how server.cpp wires the administrator check, and how
+/// a test supplies its own.
+class FunctionSubmitterAuthority final : public SubmitterAuthority {
+public:
+    explicit FunctionSubmitterAuthority(std::function<AuthorityVerdict(std::string_view)> fn)
+        : fn_(std::move(fn)) {}
+    [[nodiscard]] AuthorityVerdict check(std::string_view submitter) const override {
+        // No function means the authority cannot tell: a hold, never a send.
+        return fn_ ? fn_(submitter) : AuthorityVerdict::Unknown;
+    }
+
+private:
+    std::function<AuthorityVerdict(std::string_view)> fn_;
+};
+
 /// The store seam of the sender, so it can be tested without a database. The production
 /// implementation (StoreSenderBackend) forwards to the two Postgres stores.
 class SenderBackend {
@@ -177,6 +192,8 @@ public:
     record_late_result(std::string_view id, std::string_view token, std::string_view result) = 0;
     [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
                                                                  std::int32_t attempt_no) = 0;
+    /// Requests whose outcome audit row is still owed (the gauge's source).
+    [[nodiscard]] virtual RequestResult<std::int64_t> count_audit_owed() const = 0;
     [[nodiscard]] virtual std::expected<Connection, ConnectionError>
     connection(std::int64_t id) const = 0;
     [[nodiscard]] virtual std::expected<OpenedCredential, ConnectionError>
@@ -207,6 +224,7 @@ public:
                                                          std::string_view result) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
                                                          std::int32_t attempt_no) override;
+    [[nodiscard]] RequestResult<std::int64_t> count_audit_owed() const override;
     [[nodiscard]] std::expected<Connection, ConnectionError>
     connection(std::int64_t id) const override;
     [[nodiscard]] std::expected<OpenedCredential, ConnectionError>
@@ -275,11 +293,11 @@ public:
     std::size_t tick();
 
 private:
-    struct Attempt; // the state of one attempt (outbound_sender.cpp)
     void attempt_one(const RequestRecord& record, std::chrono::steady_clock::time_point claimed);
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
 
     SenderDeps deps_;
+    AuditThrottle hold_throttle_; ///< rows for held requests: one per connection and reason
 };
 
 /// What a classified result does to the request in this PR (the conservative table, one for every
