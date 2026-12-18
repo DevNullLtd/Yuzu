@@ -247,7 +247,7 @@ private:
         auto opened = imprint::ImprintDb::open(dir / "imprint.db");
         std::lock_guard lock(mu_);
         steps_->latch();
-        steps_ = std::make_shared<imprint::StepFlags>(); // the steps of this load are not the latched ones
+        steps_ = make_steps(); // the steps of this load are not the latched ones
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -351,13 +351,18 @@ private:
             if (worker_)
                 worker_->wake();
         }
-        report(ctx, *db, *settings);
+        report(ctx, *db, *settings, steps->shutdown_flag());
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
         return 0;
     }
 
-    static void report(yuzu::CommandContext& ctx, imprint::ImprintDb& db,
-                       const imprint::Settings& s) {
+    /// The cancel flags are agent core's to make: a hash worker can outlive this plugin.
+    static std::shared_ptr<imprint::StepFlags> make_steps() {
+        return std::make_shared<imprint::StepFlags>(yuzu::agent::win::make_hash_cancel_flag());
+    }
+
+    static void report(yuzu::CommandContext& ctx, imprint::ImprintDb& db, const imprint::Settings& s,
+                       const imprint::CancelFlag& shutdown) {
         ctx.write_output(std::format("setting|enabled|{}", s.enabled ? "true" : "false"));
         ctx.write_output(std::format("setting|tags_enabled|{}", s.tags_enabled ? "true" : "false"));
         ctx.write_output(std::format("setting|budget_bytes|{}", s.budget_bytes));
@@ -366,7 +371,7 @@ private:
             std::format("setting|excluded_dirs|{}", imprint::wire_text(s.excluded_dirs)));
         ctx.write_output(std::format(
             "indexing|state|{}",
-            imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path(), nullptr)))));
+            imprint::to_string(db.indexing_state_now(s, free_disk_bytes(db.path(), shutdown)))));
         const auto bytes = db.storage_bytes();
         if (bytes.ok) {
             ctx.write_output(std::format("store|data_bytes|{}", bytes.data_bytes()));
@@ -384,7 +389,7 @@ private:
 
     std::mutex mu_; // guards db_, worker_, steps_ and open_error_ against shutdown racing an action
     std::shared_ptr<imprint::ImprintDb> db_;
-    std::shared_ptr<imprint::StepFlags> steps_{std::make_shared<imprint::StepFlags>()}; // the steps' cancel flags
+    std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };

@@ -95,16 +95,21 @@ using CancelFlag = std::shared_ptr<std::atomic<bool>>;
 /// step that started it, and reads nothing more once it is set.
 class StepFlags {
 public:
+    /// `shutdown` (made by agent core) is the flag `latch` sets, for the calls that belong to no step.
+    explicit StepFlags(CancelFlag shutdown) : shutdown_{std::move(shutdown)} {}
     /// Publishes `fresh` as the flag of the step that is about to begin and answers it. It is born set once `latch` ran.
     [[nodiscard]] CancelFlag begin(CancelFlag fresh);
     /// A committed settings change: ends the step in flight. A later step reads the new settings.
     void interrupt() noexcept;
     /// Shutdown: ends the step in flight, and every step after it begins ended.
     void latch() noexcept;
+    /// The flag shutdown sets, for a bounded call made outside any step (the free-space probe of a configure).
+    [[nodiscard]] const CancelFlag& shutdown_flag() const noexcept { return shutdown_; }
 
 private:
     std::mutex mu_;
     CancelFlag current_;
+    CancelFlag shutdown_;
     bool latched_{false};
 };
 

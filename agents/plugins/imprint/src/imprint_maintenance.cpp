@@ -47,6 +47,7 @@ void StepFlags::interrupt() noexcept {
 void StepFlags::latch() noexcept {
     std::lock_guard lock(mu_);
     latched_ = true;
+    shutdown_->store(true);
     if (current_)
         current_->store(true);
 }

@@ -36,6 +36,8 @@ home file, named below; a call anywhere else is a finding.
       it reads; the plugin's own store is made owner-only by ONE `fs::permissions` call, whose only home is
       imprint_db.cpp (a read of a mode, `.permissions()`, is not a write).
 
+  (h2) no bounded call is made without the flag a shutdown sets: the free-space probe is never called with a
+      null flag, so a configure's probe ends with the plugin;
   (h) no cancel flag is ever cleared: a step's flag is set by a committed configure or by shutdown, and a hash
       worker that outlives its caller keeps that flag, so a `store(false` or `exchange(false` on an atomic in
       plugin text is a finding;
@@ -82,6 +84,7 @@ META_WRITE = re.compile(
 PERMISSIONS_WRITE = re.compile(r"(?<![.>\w])permissions\s*\(")
 PERMISSIONS_HOME = "imprint_db.cpp"
 # A cancel flag is set and never cleared (ADR-3008: a worker that outlives its caller keeps the flag it was started under).
+NULL_FLAG_PROBE = re.compile(r"\bfree_disk_bytes\s*\([^;]*\b(?:nullptr|NULL|0)\s*\)")
 FLAG_CLEARED = re.compile(r"(?:\.|->)\s*(?:store|exchange)\s*\(\s*(?:false|0)\b")
 # Names with one home file each. A name is a site wherever it is spelled in code, other than its home.
 HOMES = (
@@ -159,6 +162,8 @@ def problems(srcs):
         for m in META_WRITE.finditer(code):
             found.append(f"{name}: calls {m[1]}: Imprint changes no mode, owner, flag, security descriptor, "
                          "attribute or time of any file")
+        for m in NULL_FLAG_PROBE.finditer(code):
+            found.append(f"{name}: probes free space with no cancel flag: a shutdown could not end it")
         for m in FLAG_CLEARED.finditer(code):
             found.append(f"{name}: clears an atomic flag: a cancel flag is set and never cleared (ADR-3008)")
         if name != PERMISSIONS_HOME and PERMISSIONS_WRITE.search(code):
@@ -263,6 +268,7 @@ class ImprintSourceTripwire(unittest.TestCase):
             ("imprint_fs_win.cpp", "void f(){ fs::permissions(p, fs::perms::none); }", "calls permissions("),
             ("imprint_fs_posix.cpp", "void f(){ std::filesystem::permissions(p, m, ec); }", "calls permissions("),
             ("imprint_baseline.cpp", "void f(){ permissions(p, m); }", "calls permissions("),
+            ("imprint_plugin.cpp", "void f(){ auto b = free_disk_bytes(db.path(), nullptr); }", "no cancel flag"),
             ("imprint_plugin.cpp", "void f(){ cancel_->store(false); }", "clears an atomic flag"),
             ("imprint_maintenance.cpp", "void f(){ flag.exchange(false); }", "clears an atomic flag"),
             ("imprint_maintenance.cpp", "void f(){ flag->store( 0 ); }", "clears an atomic flag"),

@@ -731,7 +731,7 @@ CancelFlag fresh_flag() { return std::make_shared<std::atomic<bool>>(false); }
 } // namespace
 
 TEST_CASE("imprint steps: each step holds a flag of its own and no flag is ever cleared", "[imprint][steps]") {
-    StepFlags steps;
+    StepFlags steps{fresh_flag()};
     steps.interrupt(); // a change before any step has nothing to end
     const CancelFlag first = steps.begin(fresh_flag());
     CHECK_FALSE(first->load());
@@ -744,13 +744,18 @@ TEST_CASE("imprint steps: each step holds a flag of its own and no flag is ever 
     steps.interrupt();
     CHECK(second->load());
     CHECK(first->load());
+    CHECK_FALSE(steps.shutdown_flag()->load()); // a settings change is not a shutdown
 }
 
 TEST_CASE("imprint steps: after shutdown every step is born set", "[imprint][steps]") {
-    StepFlags steps;
+    StepFlags steps{fresh_flag()};
     const CancelFlag running = steps.begin(fresh_flag());
+    const CancelFlag outside = steps.shutdown_flag();
+    CHECK_FALSE(outside->load());
     steps.latch();
     CHECK(running->load());
+    CHECK(outside->load()); // a call that belongs to no step ends too
+    CHECK(steps.shutdown_flag() == outside);
     const CancelFlag later = steps.begin(fresh_flag());
     CHECK(later->load());
     CHECK(running->load());
