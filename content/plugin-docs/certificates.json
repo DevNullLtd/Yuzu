@@ -2762,6 +2762,7 @@
     "tests": [
       "tests/test_certificates_definition.py",
       "tests/test_certificates_no_key_material.py",
+      "tests/test_certificates_one_pipeline_lexical.py",
       "tests/unit/test_certificates_carried.cpp",
       "tests/unit/test_certificates_container_layers.cpp",
       "tests/unit/test_certificates_discover.cpp",

@@ -6908,6 +6908,16 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
+# The four certificate actions run through one pipeline: the removed protocols slice, cursor and trailer
+# spellings are gone, and is_gap, trailer_row and status_source each have one definition in the certificate
+# sources. The self-test plants each forbidden spelling and each second definition and requires it be named.
+test('certificates one pipeline lexical gate',
+  _python3_test,
+  args: [files('test_certificates_one_pipeline_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs or creates
 # a file (the pinned spellings are listed in the script's docstring: the FIEMAP sync flag, the write,
 # create, truncate and append open flags, write, sync, stdio, stream, vectored, receive, pread and mmap
