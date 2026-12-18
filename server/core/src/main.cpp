@@ -28,6 +28,7 @@
 #include <CLI/CLI.hpp>
 
 #include "oidc_egress_policy.hpp"
+#include "response_rows_floor.hpp" // --response-max-rows-per-agent below one certificate slice (#9407)
 #include "secret_file.hpp"        // --postgres-dsn-file / --oidc-client-secret-file (#5272)
 #include "server_four_eyes_options.hpp"
 #include "server_gateway_peer_options.hpp"
@@ -1264,6 +1265,11 @@ int main(int argc, char* argv[]) {
                      "an explicit default port (`h:443` — write `https://h` or `http://h`).",
                      supplied - accepted, supplied);
     }
+
+    if (const std::string rows_floor_warning =
+            yuzu::server::response_rows_floor_warning(cfg.response_max_rows_per_agent);
+        !rows_floor_warning.empty())
+        spdlog::warn("{}", rows_floor_warning);
 
     // ── MFA enforcement mode advisory ──
     // Surface the active enforcement mode once at startup so an auditor
