@@ -505,6 +505,9 @@ struct DescriptorHashSource {
     struct Data {
         int err{0};
         PosixFileFacts facts;
+        /// What the open itself decided when its errno does not say it (the checked opener's refusals): it
+        /// wins over `err`, which is kept beside it.
+        std::optional<DescriptorHashOutcome> refused;
     };
     std::function<Token()> start_token;                  ///< the process's start stamp, now
     std::function<Pin(std::uint64_t descriptor)> pin;
@@ -512,6 +515,12 @@ struct DescriptorHashSource {
     std::function<Data()> open_data;                     ///< a new open file description on the pin
     std::function<std::ptrdiff_t(std::span<unsigned char>)> read;
     std::function<PosixFileFacts()> restat;              ///< the data descriptor's stat, again
+    /// A pin that carries only an identity (macOS: the device, inode and type of the vnode record). The flow
+    /// then judges the pin's type and inode only, compares the data open with it by device and inode only, and
+    /// takes the file's state, and its filesystem (`data_fs_trusted`), from the data open: the size, stamp and
+    /// trust refusals follow the open and still come before the first read.
+    bool pin_is_identity_only{false};
+    std::function<bool()> data_fs_trusted; ///< the data descriptor's filesystem keeps a stamp every write moves
 };
 
 /// A digest cache keyed on the identity of the OPENED file (descriptor_identity_key of its data stat), never on
@@ -527,7 +536,7 @@ struct DescriptorHashCache {
 /// its name is not anonymous memory (`/memfd:`), it is not a fork of a file, it is a regular file,
 /// it is the object the listing saw (`expected_object_id` is an inode, 0 for not checked), and
 /// stable_before allows it. Only then is the data opened, and the data's stat must equal the pin's:
-/// a swap between the two is `changed`. A `cache` (may be null) is asked then, with the data stat, and a hit is
+/// a swap between the two is `changed` (a pin that is only an identity: see DescriptorHashSource). A `cache` (may be null) is asked then, with the data stat, and a hit is
 /// `ok` with no read. Every outcome but `ok` has no digest, and `ok` always has.
 [[nodiscard]] inline StableHash
 hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_token,
@@ -558,15 +567,25 @@ hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_t
         return refuse(DescriptorHashOutcome::not_regular);
     if (expected_object_id != 0 && pinned.facts.ino != expected_object_id)
         return refuse(DescriptorHashOutcome::descriptor_reused);
-    if (const auto refused = stable_before(pinned.facts, pinned.fs_trusted, max_bytes,
-                                           source.wall_seconds()))
-        return refuse(*refused);
+    if (!source.pin_is_identity_only) {
+        if (const auto refused = stable_before(pinned.facts, pinned.fs_trusted, max_bytes,
+                                               source.wall_seconds()))
+            return refuse(*refused);
+    }
 
     const auto data = source.open_data();
-    if (data.err != 0)
-        return refuse(posix_hash_outcome(HashStage::open, data.err), data.err);
-    if (!same_file_state(pinned.facts, data.facts))
+    if (data.refused || data.err != 0)
+        return refuse(data.refused.value_or(posix_hash_outcome(HashStage::open, data.err)), data.err);
+    if (source.pin_is_identity_only) {
+        if (pinned.facts.dev != data.facts.dev || pinned.facts.ino != data.facts.ino)
+            return refuse(DescriptorHashOutcome::changed);
+        out.facts = data.facts;
+        if (const auto refused = stable_before(data.facts, source.data_fs_trusted && source.data_fs_trusted(),
+                                               max_bytes, source.wall_seconds()))
+            return refuse(*refused);
+    } else if (!same_file_state(pinned.facts, data.facts)) {
         return refuse(DescriptorHashOutcome::changed);
+    }
     if (cache && cache->lookup) {
         if (auto hit = cache->lookup(data.facts)) {
             out.outcome = DescriptorHashOutcome::ok;

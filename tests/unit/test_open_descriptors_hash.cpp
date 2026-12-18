@@ -363,6 +363,8 @@ struct Process {
     DescriptorHashSource::Pin pin{.facts = file(100), .name = "/data/file", .fs_trusted = true};
     DescriptorHashSource::Data data{.facts = file(100)};
     PosixFileFacts after = file(100);
+    bool identity_only{false};
+    bool data_trusted{true};
     std::int64_t wall{kNow};
     std::uint64_t left{100};
     int pins{0}, opens{0}, reads{0}, stats{0}, clocks{0};
@@ -396,7 +398,9 @@ struct Process {
                     [this] {
                         ++stats;
                         return after;
-                    }};
+                    },
+                .pin_is_identity_only = identity_only,
+                .data_fs_trusted = [this] { return data_trusted; }};
     }
     StableHash hash(std::uint64_t start = kStart, std::uint64_t inode = kInode,
                     std::uint64_t max_bytes = 1 << 20) {
@@ -524,6 +528,93 @@ TEST_CASE("pinned descriptor: a file swapped or written between the pin and the 
     Process short_read; // the file ended before its size
     short_read.left = 60;
     CHECK(short_read.hash().outcome == changed);
+}
+
+TEST_CASE("pinned descriptor: a pin that is only an identity takes the file's state from the data open",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    const auto identity_pin = [](Process& p) {
+        p.identity_only = true;
+        p.pin.fs_trusted = false; // not consulted: the data open's filesystem is
+        p.pin.facts = PosixFileFacts{.mode = kRegular, .dev = 3, .ino = 9}; // no size, no times
+    };
+    Process p;
+    identity_pin(p);
+    const auto hashed = p.hash();
+    CHECK(hashed.outcome == ok);
+    CHECK(hashed.hex == zeros_digest(100));
+    CHECK(hashed.facts.size == 100); // the data open's facts, not the pin's
+    CHECK(hashed.facts.ctime_ns == 5);
+
+    Process other_inode; // the data open found another file than the pin held
+    identity_pin(other_inode);
+    other_inode.data.facts.ino = kInode + 1;
+    CHECK(other_inode.hash().outcome == changed);
+    CHECK(other_inode.reads == 0);
+    Process other_device;
+    identity_pin(other_device);
+    other_device.data.facts.dev += 1;
+    CHECK(other_device.hash().outcome == changed);
+
+    // The size, stamp and trust refusals come after the open and still before the first read.
+    Process big;
+    identity_pin(big);
+    CHECK(big.hash(kStart, kInode, 99).outcome == too_large);
+    CHECK(big.opens == 1);
+    CHECK(big.reads == 0);
+    Process untrusted;
+    identity_pin(untrusted);
+    untrusted.data_trusted = false;
+    CHECK(untrusted.hash().outcome == unverifiable_filesystem);
+    CHECK(untrusted.reads == 0);
+    Process fresh;
+    identity_pin(fresh);
+    fresh.data.facts = file(100, kNow, 0, 0); // whole seconds, changed this second
+    CHECK(fresh.hash().outcome == changed);
+    CHECK(fresh.reads == 0);
+    Process swapped_for_a_directory;
+    identity_pin(swapped_for_a_directory);
+    swapped_for_a_directory.data.facts.mode = 0040755;
+    CHECK(swapped_for_a_directory.hash().outcome == not_regular);
+
+    // A source with no trust hook never trusts the data open.
+    Process no_hook;
+    identity_pin(no_hook);
+    auto source = no_hook.source();
+    source.data_fs_trusted = nullptr;
+    CHECK(hash_pinned_descriptor(source, kStart, kDescriptor, kInode, 1 << 20, HashClock::now() + kFar).outcome ==
+          unverifiable_filesystem);
+
+    // The identity checks that come before the open still come before it.
+    Process memfd;
+    identity_pin(memfd);
+    memfd.pin.name = "/memfd:x";
+    CHECK(memfd.hash().outcome == DescriptorHashOutcome::memfd);
+    CHECK(memfd.opens == 0);
+    Process reused;
+    identity_pin(reused);
+    CHECK(reused.hash(kStart, kInode + 1).outcome == descriptor_reused);
+    CHECK(reused.opens == 0);
+}
+
+TEST_CASE("pinned descriptor: a refusal the open decided wins over its errno and is kept beside it",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process p;
+    p.data.refused = placeholder;
+    p.data.err = EDEADLK;
+    const auto refused = p.hash();
+    CHECK(refused.outcome == placeholder);
+    CHECK(refused.err == EDEADLK);
+    CHECK(refused.hex.empty());
+    CHECK(p.reads == 0);
+
+    Process no_errno; // a refusal that has no errno (the checked opener's mount refusal)
+    no_errno.data.refused = unverifiable_filesystem;
+    CHECK(no_errno.hash().outcome == unverifiable_filesystem);
+    CHECK(no_errno.opens == 1);
+
+    Process errno_only; // no decision: the stage's errno map answers
+    errno_only.data.err = EACCES;
+    CHECK(errno_only.hash().outcome == permission_denied);
 }
 
 // ── the cache the flow asks ─────────────────────────────────────────────────
