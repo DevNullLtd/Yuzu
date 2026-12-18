@@ -528,7 +528,7 @@ the gate answers. It is on by default; the plugin-config kill switch turns it of
 
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
 `/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
-read from `/etc/passwd` through the bounded content read: size-capped, whole or not at all, under one deadline; a read that did not answer is `inaccessible` with the cause it gave, any other failure `read_failed`) the NSS, Firefox, snap Firefox and Thunderbird profile
+read from `/etc/passwd` through the bounded content read: size-capped, whole or not at all, under one deadline and the action's stop (a cut read is one that did not answer, `deadline_exceeded`); a read that did not answer is `inaccessible` with the cause it gave, any other failure `read_failed`) the NSS, Firefox, snap Firefox and Thunderbird profile
 directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file name only: `authorized_keys`,
 `authorized_keys2`, `known_hosts` and `*.pub` in `~/.ssh`, `pubring.gpg`, `trustedkeys.gpg`, `pubring.kbx` and
 `trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and not opened by name; names compare in ASCII lower case). A file of
