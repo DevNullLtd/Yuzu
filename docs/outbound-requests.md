@@ -20,10 +20,12 @@ are later releases. This page describes what a queued request is and the rules t
 | `delivered`, `dead`, `cancelled`, `abandoned` | finished (later release) |
 | `expired` | finished unsent: it was not sent before its expiry |
 
-This release makes two moves: a new request is `pending`, and a `pending` or `retry_wait` request
-whose expiry has passed becomes `expired` with the reason `expired_unsent`. A request that is
-`sending` never expires: its attempt finishes first. The full table of allowed moves is in
-`outbound_request.hpp` and is checked by a test over every pair of states.
+The store provides two moves in this release: a new request is `pending`, and `expire_due` turns a
+`pending` or `retry_wait` request whose expiry has passed into `expired` with the reason
+`expired_unsent`. Nothing calls `expire_due` yet (the sender, a later release, will), so no request
+expires on its own until then. A request that is `sending` never expires: its attempt finishes
+first. The full table of allowed moves is in `outbound_request.hpp` and is checked by a test over
+every pair of states.
 
 ## What a submit checks
 
@@ -50,8 +52,11 @@ submitters can use the same key, and one cannot learn that another used it. A re
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
 the connection, the registry version and the canonical variable bytes.
 
-- The same key and the same payload returns the first request, with `existing`, whatever its state,
-  and even when the queue is full.
+- The submit checks above run first. If they pass, the same key and the same payload returns the
+  first request, with `existing`, whatever its state, and even when the queue is full. A replay is
+  therefore refused, like any new submit, when its connection has been paused or deleted, or when
+  its definition has been removed from the connection's list or from the build, since the request
+  was accepted.
 - The same key and another payload is refused as `key_conflict`.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
