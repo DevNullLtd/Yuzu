@@ -5158,7 +5158,7 @@ TEST_CASE("EchoDatabase: a corrupt echo.db held exclusively is refused as busy, 
 // #7470. A file the agent's account cannot read at all (mode 000) is neither corrupt nor busy: when
 // nothing re-modes it the open refuses (SQLite cannot open it) and quarantines nothing. The first
 // owner-only pass does re-mode it, since the account owns it, and the next open reads it.
-TEST_CASE("EchoDatabase: an echo.db with mode 000 is refused unquarantined when nothing re-modes it, "
+TEST_CASE("EchoDatabase: an echo.db with mode 000 is refused and left in place when nothing re-modes it, "
           "and opens once the first pass makes it owner-only (#7470)",
           "[echo][store][lifecycle][corruption]") {
     if (::geteuid() == 0)
