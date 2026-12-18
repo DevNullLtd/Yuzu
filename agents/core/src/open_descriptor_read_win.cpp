@@ -11,8 +11,8 @@
  *     duplicates or queries a duplicate a probe holds;
  *   - the three queries on a duplicate (device type, standard information, name) are made only by
  *     the probe job, on a probe lane, and stop once that thread is retired;
- *   - a handle snapshot holds kernel object addresses: they are in-memory keys and reach no row,
- *     log or error;
+ *   - a handle snapshot holds kernel object addresses: nothing here reads one, so none reaches a
+ *     probe key, row, log or error;
  *   - nothing here closes a handle by name: every close is an owner's destructor.
  */
 
@@ -343,6 +343,9 @@ struct WinProbeJob {
     NtApi nt;
     sh::WinFileFacts facts;
 
+    /// The registry ticket of the duplicate this job holds, which a retire marks parked.
+    std::uint64_t held_ticket() const noexcept { return held ? held->ticket() : 0; }
+
     sh::WinFileFacts run(const std::atomic<bool>& retired) noexcept {
         sh::WinFileFacts out = std::move(facts);
         const auto win32_of = [this](std::uint32_t status) {
@@ -389,7 +392,7 @@ struct WinProbeJob {
 /// thread closes it: a close can block for as long as the query could.
 sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, const NtApi& nt,
                                 const sh::WinHandleEntry& entry, std::uint64_t created) {
-    const ProbeKey key{entry.object, entry.pid, created, entry.value};
+    const ProbeKey key{entry.pid, created, entry.value};
     if (lane.stuck(key))
         return {.stalled = true};
     std::u16string name;

@@ -203,9 +203,10 @@ WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeSt
                          r"\s*\(\s*\)\s*noexcept\s*->\s*std\s*::\s*optional\s*<\s*WinProbeJob\s*>\s*\{"
                          r"\s*HANDLE\s+raw\s*=\s*nullptr\s*;\s*const\s+BOOL\s+copied\s*=\s*::\s*"
                          r"DuplicateHandle\b")
-# A kernel object address is not one to report: it only builds the probe key.
+# A kernel object address is read nowhere in this TU: the probe key is the handle's own identity,
+# and a second handle of one object is found by comparing duplicates.
 WIN_OBJECT_READ = re.compile(r"\b(?:entry|key)\s*\.\s*object\b")
-WIN_OBJECT_KEY = re.compile(r"\bProbeKey\s+key\s*\{\s*entry\s*\.\s*object\s*,")
+WIN_OBJECT_KEY = re.compile(r"\bProbeKey\s+key\s*\{\s*entry\s*\.\s*pid\s*,\s*created\s*,\s*entry\s*\.\s*value\s*\}")
 WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
 # The job names its duplicate as it takes it, and the name is the member after the duplicate, so it is
 # destroyed before the close.
@@ -289,8 +290,9 @@ def win_findings(win: str) -> list[str]:
     once(WIN_HELD_MADE, "the duplicate's name is in the probe registry")
     once(WIN_HELD_NAMED, "the duplicate is named before the job takes it")
     once(WIN_HELD_ORDER, "the duplicate's name is destroyed before its close")
-    once(WIN_OBJECT_READ, "the object address is read once")
-    once(WIN_OBJECT_KEY, "the object address builds the probe key")
+    if WIN_OBJECT_READ.search(ident):
+        out.append(f"{WIN_TU}: reads a kernel object address")
+    once(WIN_OBJECT_KEY, "the probe key is the pid, creation stamp and value of the handle")
     if not WIN_STUCK_FIRST.search(ident):
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
     once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
@@ -366,10 +368,12 @@ def win_self_check(win: str) -> list[str]:
             ("a name that outlives the close",
              lambda s: swap(held, "KernelHandle duplicate;", last=True)(swap("KernelHandle duplicate;", held)(s)),
              "destroyed before its close"),
-            ("an object address in a log", add("log(entry.object);"), "read once"),
-            ("a key's address in a log", add("log(key.object);"), "read once"),
-            ("a key without the address", swap("ProbeKey key{entry.object,", "ProbeKey key{0,"),
-             "builds the probe key"),
+            ("an object address in a log", add("log(entry.object);"), "reads a kernel object address"),
+            ("a key's address in a log", add("log(key.object);"), "reads a kernel object address"),
+            ("a key with the address", swap("ProbeKey key{entry.pid,", "ProbeKey key{entry.object, entry.pid,"),
+             "probe key is the pid"),
+            ("a key without the creation stamp", swap("entry.pid, created, entry.value}", "entry.pid, 0, entry.value}"),
+             "probe key is the pid"),
             ("a duplicate made outside the factory",
              swap("std::optional<WinProbeJob> {", "std::optional<WinProbeJob> { return {}; }, [&] {"),
              "made by the factory"),

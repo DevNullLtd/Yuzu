@@ -11,8 +11,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <future>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -71,6 +74,9 @@ struct FakeJob {
     std::string answer{"answer"};
     std::shared_ptr<Hold> hold{}; ///< keeps the destructor from returning
     std::unique_ptr<HeldProbeHandle> held{};
+
+    /// The registry ticket of the duplicate the job holds, 0 for none.
+    std::uint64_t held_ticket() const noexcept { return held ? held->ticket() : 0; }
 
     explicit FakeJob(std::shared_ptr<Trace> t, std::shared_future<void> g = {}, int at = 0)
         : trace(std::move(t)), gate(std::move(g)), block_at(at) {}
@@ -277,7 +283,7 @@ TEST_CASE("probe lane: a retired thread counts against the cap until its job is 
     auto trace = std::make_shared<Trace>();
     auto hold = std::make_shared<Hold>();
     std::promise<void> release;
-    const ProbeKey key{.object = 0, .pid = 10, .created = 100, .value = 4};
+    const ProbeKey key{.pid = 10, .created = 100, .value = 4};
     {
         ProbeLane<FakeJob> lane{registry, 1};
         REQUIRE_FALSE(lane.ask(
@@ -303,7 +309,7 @@ TEST_CASE("probe lane: a retire while a job is being destroyed posts no answer",
           "[open_descriptors][bounded_os_call][agent]") {
     // The job answers at once and then holds its destructor, so the stall retires the thread there.
     // A thread slow to start can be retired earlier; the stall then grows until it is not.
-    const ProbeKey key{.object = 0, .pid = 10, .created = 100, .value = 4};
+    const ProbeKey key{.pid = 10, .created = 100, .value = 4};
     bool in_destructor = false;
     for (auto stall = kStall; !in_destructor && stall <= kStall * 1000; stall *= 10) {
         auto registry = std::make_shared<ProbeRegistry>();
@@ -347,7 +353,7 @@ TEST_CASE("probe lane: a parked thread outlives its lane and the caller's regist
     CHECK(trace->read() == std::vector<std::string>{"use1", "close"});
 }
 
-TEST_CASE("probe lane: a stuck object is skipped by its address, else by its exact handle",
+TEST_CASE("probe lane: a stuck handle is skipped by its pid, creation stamp and value",
           "[open_descriptors][bounded_os_call][agent]") {
     auto registry = std::make_shared<ProbeRegistry>();
     auto trace = std::make_shared<Trace>();
@@ -358,43 +364,37 @@ TEST_CASE("probe lane: a stuck object is skipped by its address, else by its exa
                                 ++started;
                                 std::thread(std::move(body)).detach();
                             }};
-    constexpr std::uint64_t kObject = 0xFFFF'A801'0000'1000;
-    const ProbeKey addressed{.object = kObject, .pid = 10, .created = 100, .value = 4};
-    const ProbeKey unaddressed{.object = 0, .pid = 10, .created = 100, .value = 8};
-    REQUIRE_FALSE(lane.ask(addressed, kStall, make_job(trace, gate, 1)));
-    REQUIRE_FALSE(lane.ask(unaddressed, kStall, make_job(trace, gate, 1)));
+    const ProbeKey first{.pid = 10, .created = 100, .value = 4};
+    const ProbeKey second{.pid = 10, .created = 100, .value = 8};
+    REQUIRE_FALSE(lane.ask(first, kStall, make_job(trace, gate, 1)));
+    REQUIRE_FALSE(lane.ask(second, kStall, make_job(trace, gate, 1)));
 
-    CHECK(lane.stuck(addressed));
-    CHECK(lane.stuck({kObject, 99, 5, 12})); // the same object, whoever holds it
-    CHECK_FALSE(lane.stuck({kObject + 8, 10, 100, 4}));
-    CHECK(lane.stuck({0, 10, 100, 4})); // no address to compare: the same handle
-    CHECK(lane.stuck(unaddressed));
-    CHECK(lane.stuck({kObject + 8, 10, 100, 8}));
-    CHECK_FALSE(lane.stuck({0, 10, 101, 8})); // the pid was reused
-    CHECK_FALSE(lane.stuck({0, 10, 100, 12}));
-    CHECK_FALSE(lane.stuck({0, 11, 100, 8}));
+    CHECK(lane.stuck(first));
+    CHECK(lane.stuck(second));
+    CHECK_FALSE(lane.stuck({10, 101, 8})); // the pid was reused
+    CHECK_FALSE(lane.stuck({10, 100, 12}));
+    CHECK_FALSE(lane.stuck({11, 100, 8}));
     CHECK(started == 2); // asking whether it is stuck starts nothing
 
     release.set_value();
     REQUIRE(registry->wait_idle(soon()) == 0);
-    CHECK_FALSE(lane.stuck(addressed)); // the object is probed again
-    CHECK_FALSE(lane.stuck(unaddressed));
-    CHECK(lane.ask(addressed, kLong, make_job(trace)));
+    CHECK_FALSE(lane.stuck(first)); // the handle is probed again
+    CHECK_FALSE(lane.stuck(second));
+    CHECK(lane.ask(first, kLong, make_job(trace)));
 }
 
 TEST_CASE("probe lane: a handle some probe holds is stuck until its name is destroyed",
           "[open_descriptors][bounded_os_call][agent]") {
     auto registry = std::make_shared<ProbeRegistry>();
     const ProbeLane<FakeJob> other{registry, 4}; // another listing's lane
-    const ProbeKey own{.object = 0, .pid = 5, .created = 100, .value = 8};
+    const ProbeKey own{.pid = 5, .created = 100, .value = 8};
     {
         HeldProbeHandle held{registry};
         CHECK_FALSE(other.stuck(own));
         held.hold(5, 8);
         CHECK(other.stuck(own));
-        CHECK(other.stuck({0xFFFF'A801'0000'1000, 5, 100, 8})); // with an address too
-        CHECK_FALSE(other.stuck({0, 5, 100, 12}));
-        CHECK_FALSE(other.stuck({0, 6, 100, 8}));
+        CHECK_FALSE(other.stuck({5, 100, 12}));
+        CHECK_FALSE(other.stuck({6, 100, 8}));
     }
     CHECK_FALSE(other.stuck(own)); // a reuse of the value is asked about
 }
@@ -404,8 +404,8 @@ TEST_CASE("probe lane: a parked job's own duplicate is stuck although no address
     auto registry = std::make_shared<ProbeRegistry>();
     std::promise<void> release;
     // The probe asks about a handle of process 10; its duplicate is handle 8 of process 5.
-    const ProbeKey target{.object = 0, .pid = 10, .created = 100, .value = 4};
-    const ProbeKey duplicate{.object = 0, .pid = 5, .created = 200, .value = 8};
+    const ProbeKey target{.pid = 10, .created = 100, .value = 4};
+    const ProbeKey duplicate{.pid = 5, .created = 200, .value = 8};
     {
         ProbeLane<FakeJob> lane{registry, 4};
         const std::shared_future<void> gate = release.get_future().share();
@@ -421,4 +421,96 @@ TEST_CASE("probe lane: a parked job's own duplicate is stuck although no address
     }
     REQUIRE(registry->wait_idle(soon()) == 0);
     CHECK_FALSE(registry->stuck(duplicate));
+}
+
+// ── a new duplicate against the parked ones ─────────────────────────────────
+
+namespace {
+
+/// Handle values stand for kernel handles: this table says which object each one names, and the
+/// count says how often the comparison was made.
+std::map<std::uintptr_t, int>& object_of() {
+    static std::map<std::uintptr_t, int> table;
+    return table;
+}
+std::atomic<int> g_compared{0};
+
+bool same_object(void* a, void* b) noexcept {
+    ++g_compared;
+    const auto& table = object_of();
+    const auto x = table.find(reinterpret_cast<std::uintptr_t>(a));
+    const auto y = table.find(reinterpret_cast<std::uintptr_t>(b));
+    return x != table.end() && y != table.end() && x->second == y->second;
+}
+
+void* handle(std::uintptr_t value) {
+    return reinterpret_cast<void*>(value);
+}
+
+} // namespace
+
+TEST_CASE("probe lane: a new duplicate matches a parked one by its object, whatever its value",
+          "[open_descriptors][bounded_os_call][agent]") {
+    object_of() = {{8, 1}, {12, 1}, {16, 2}};
+    auto registry = std::make_shared<ProbeRegistry>();
+    std::promise<void> release;
+    const ProbeKey target{.pid = 10, .created = 100, .value = 4};
+    {
+        ProbeLane<FakeJob> lane{registry, 4};
+        const std::shared_future<void> gate = release.get_future().share();
+        auto held = std::make_unique<HeldProbeHandle>(registry);
+        // The probe of handle 4 of process 10 holds duplicate 8 of this process, object 1, and stalls.
+        REQUIRE_FALSE(lane.ask(target, kStall, [&]() noexcept -> std::optional<FakeJob> {
+            held->hold(5, 8);
+            FakeJob job{std::make_shared<Trace>(), gate, 1};
+            job.held = std::move(held);
+            return job;
+        }));
+        // The same object under another value (the target's handle churned) is the parked one.
+        CHECK(registry->same_as_parked(handle(12), 12, same_object));
+        CHECK_FALSE(registry->same_as_parked(handle(16), 16, same_object)); // another object
+        // A duplicate is never compared with itself.
+        g_compared = 0;
+        CHECK_FALSE(registry->same_as_parked(handle(8), 8, same_object));
+        CHECK(g_compared == 0);
+        release.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    // The duplicate is closed and its entry gone with it: nothing is compared with a closed handle.
+    g_compared = 0;
+    CHECK_FALSE(registry->same_as_parked(handle(12), 12, same_object));
+    CHECK(g_compared == 0);
+}
+
+TEST_CASE("probe lane: a job still running is never a match, nor is a duplicate with no mark",
+          "[open_descriptors][bounded_os_call][agent]") {
+    object_of() = {{8, 1}, {12, 1}};
+    g_compared = 0;
+    auto registry = std::make_shared<ProbeRegistry>();
+    HeldProbeHandle running{registry}; // a job of another lane, not retired
+    running.hold(5, 8);
+    CHECK_FALSE(registry->same_as_parked(handle(12), 12, same_object));
+    CHECK(g_compared == 0);
+}
+
+TEST_CASE("probe lane: a mark made for a duplicate that is gone lands on no other",
+          "[open_descriptors][bounded_os_call][agent]") {
+    object_of() = {{8, 1}, {12, 1}};
+    auto registry = std::make_shared<ProbeRegistry>();
+    std::uint64_t gone = 0;
+    {
+        HeldProbeHandle first{registry};
+        first.hold(5, 8);
+        gone = first.ticket();
+        CHECK(gone != 0);
+    }
+    HeldProbeHandle reused{registry}; // the OS gave the same value to the next duplicate
+    reused.hold(5, 8);
+    CHECK(reused.ticket() != gone);
+    std::list<ProbeKey> node(1);
+    const auto listed = registry->park(node, gone); // the late retire of the first job
+    CHECK_FALSE(registry->same_as_parked(handle(12), 12, same_object));
+    registry->unlist(listed);
+    registry->unpark();
+    CHECK(registry->parked() == 0);
 }
