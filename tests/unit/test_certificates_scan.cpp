@@ -2207,7 +2207,7 @@ std::vector<std::string> split_columns(const std::string& row) {
     return out;
 }
 
-/// Every coverage row of a slice as {state, reason}, each reason checked against the closed table (a typo in a gap
+/// Every coverage row of a slice as {state, reason} (one pair per reason the row names), each reason checked against the closed table (a typo in a gap
 /// token fails here, not in production).
 std::vector<std::pair<std::string, std::string>> coverage_of(const Slice& s) {
     std::vector<std::pair<std::string, std::string>> out;
@@ -2216,9 +2216,17 @@ std::vector<std::pair<std::string, std::string>> coverage_of(const Slice& s) {
         if (c[0] != "coverage")
             continue;
         REQUIRE(c.size() == 6);
-        const std::string reason = c[4] == "-" ? std::string{} : c[4];
-        CHECK(cd::known_reason(reason));
-        out.emplace_back(c[3], reason);
+        if (c[4] == "-") { // no reason
+            out.emplace_back(c[3], std::string{});
+            continue;
+        }
+        for (std::size_t from = 0; from <= c[4].size();) { // `token`, `token*count`, joined by commas
+            const std::size_t to = (std::min)(c[4].find(',', from), c[4].size());
+            const std::string reason = c[4].substr(from, c[4].find('*', from) < to ? c[4].find('*', from) - from : to - from);
+            CHECK((cd::known_reason(reason) || reason == "more_reasons"));
+            out.emplace_back(c[3], reason);
+            from = to + 1;
+        }
     }
     return out;
 }
@@ -2613,7 +2621,7 @@ TEST_CASE("scan names: a path of 4,096 bytes is read whole and one of 4,097 is p
     CHECK(long_one.gaps[0].reason.view() == "name_too_long");
 }
 
-TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are three gaps on one row with one reason",
+TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are three gaps on one row naming all three reasons",
           "[certificates_scan][gaps]") {
     StallRig rig;
     rig.mem.add_link("/r/l");
@@ -2634,7 +2642,10 @@ TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are 
     std::ranges::sort(reasons);
     CHECK(reasons == std::vector<std::string>{"no_progress", "permission_denied", "reparse_point_not_read"});
 
-    // through the driver: one coverage row, partial, carrying the first reason only
+    // through the driver: one coverage row, partial, naming every reason in the order the walk met them
+    std::string met;
+    for (const auto& g : walked.gaps)
+        met += (met.empty() ? "" : ",") + std::string(g.reason.view());
     std::vector<cd::Source> plan(1);
     plan[0].id = "walk:/r";
     plan[0].kind = "file";
@@ -2645,7 +2656,7 @@ TEST_CASE("scan gaps: a link, a stall skip and a permission gap in one unit are 
     for (const auto& row : slice.rows)
         if (row.starts_with("coverage|")) {
             ++coverage_rows;
-            CHECK(row.starts_with("coverage|walk:/r|file|partial|"));
+            CHECK(row.starts_with("coverage|walk:/r|file|partial|" + met + "|"));
         }
     CHECK(coverage_rows == 1);
     CHECK(slice.trailer.find("coverage=partial") != std::string::npos);

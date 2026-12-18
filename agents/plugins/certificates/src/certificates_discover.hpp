@@ -1814,7 +1814,7 @@ namespace detail {
 /// What this slice did for one source: the coverage row it will end with.
 struct SourceRun {
     std::string id, kind;
-    SourceStatus status;
+    sc::CoverageTally tally; ///< every status the source met, in first-met order; its state and reasons are the row's
     std::uint64_t objects = 0;
     bool continues = false;
 };
@@ -1917,8 +1917,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
             // a property over its bound is a prop row with no value: the source is partial
             // whichever shell produced it (before any predicate, so a filter never hides it)
-            if (run.status.state == CoverageState::complete)
-                run.status = {CoverageState::partial, "prop_over_bound"};
+            run.tally.add(CoverageState::partial, "prop_over_bound");
             ++s.gaps;
         }
         sc::ObjectRecord rec;
@@ -1927,8 +1926,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             rec.kind = item.kind;
             rec.decode = sc::DecodeStatus::skipped;
             rec.notes.push_back("over_object_bound");
-            if (run.status.state == CoverageState::complete)
-                run.status = {CoverageState::partial, "over_object_bound"};
+            run.tally.add(CoverageState::partial, "over_object_bound");
             ++s.gaps;
         } else {
             // the object's own budget: the action's stop, the production limits, and nothing else
@@ -1939,8 +1937,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 return;
             }
             if (!decode_budget.ok()) { // another refusal of the budget: the object is unread, not malformed
-                if (run.status.state == CoverageState::complete)
-                    run.status = {CoverageState::partial, reason_of(sc::budget_reason(decode_budget.stopped()))};
+                run.tally.add(CoverageState::partial, reason_of(sc::budget_reason(decode_budget.stopped())));
                 ++s.gaps;
                 return;
             }
@@ -1949,8 +1946,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none
                 // of its bytes leave the device, and the buffer is wiped. The source reports the
                 // gap; the position moves on. A malformed certificate is not here: it is kept.
-                if (run.status.state == CoverageState::complete)
-                    run.status = {CoverageState::partial, "unreadable_file"};
+                run.tally.add(CoverageState::partial, "unreadable_file");
                 ++s.gaps;
                 return;
             }
@@ -1983,8 +1979,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         s.seen_ids.insert(rec.id);
         ++run.objects;
     } catch (...) {
-        if (run.status.state == CoverageState::complete)
-            run.status = {CoverageState::partial, "read_failed"};
+        run.tally.add(CoverageState::partial, "read_failed");
         ++s.gaps; // the source reports it, the position moves past it, and the slice goes on
     }
 }
@@ -2017,21 +2012,20 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         if (s.unanswered.empty() && !chunk.unanswered.empty())
             s.unanswered = chunk.unanswered;
         if (!chunk.ok) {
-            run.status = chunk.failure;
-            if (sc::is_gap(run.status.state))
+            run.tally.add(chunk.failure.state, chunk.failure.reason);
+            if (sc::is_gap(chunk.failure.state))
                 ++s.gaps;
             break;
         }
-        if (!chunk.complete_reason.empty() && run.status.state == CoverageState::complete)
-            run.status.reason = chunk.complete_reason;
+        if (!chunk.complete_reason.empty() && run.tally.state() == CoverageState::complete)
+            run.tally.add(CoverageState::complete, chunk.complete_reason);
         if (chunk.restarted) {
             ++s.next.generation;
             at.pending = {};
             at.pending_row = 0;
         }
         for (const SourceStatus& g : chunk.gaps) {
-            if (run.status.state == CoverageState::complete)
-                run.status = g;
+            run.tally.add(g.state, g.reason);
             if (sc::is_gap(g.state))
                 ++s.gaps;
         }
@@ -2049,24 +2043,24 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         } else if (chunk.interrupted) { // the action's stop cut this read: the next slice starts where it says
             end_in_source(s, run, si, chunk.end_position, at);
         } else if (chunk.items.empty() && chunk.end_position == at.position) {
-            run.status = {CoverageState::partial, "no_progress"}; // a read that gives nothing and moves nowhere
+            run.tally.add(CoverageState::partial, "no_progress"); // a read that gives nothing and moves nowhere
             ++s.gaps;
             source_done = true;
         } else {
             at.position = chunk.end_position;
         }
     }
-    if (!s.ended && run.status.state != CoverageState::complete && run.status.reason.empty())
-        run.status.reason = "read_failed";
-    if (run.continues && run.status.state == CoverageState::complete)
-        run.status = {CoverageState::continuing, {}};
+    if (!s.ended && run.tally.state() != CoverageState::complete && run.tally.entries().empty())
+        run.tally.add(CoverageState::complete, "read_failed");
+    if (run.continues && run.tally.state() == CoverageState::complete)
+        run.tally.add(CoverageState::continuing, {});
 }
 
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
     ans.result.slice_gap = s.gaps != cur.prior_gaps;
     for (const SourceRun& run : s.runs)
-        s.write(sc::coverage_row(run.id, run.kind, sc::token(run.status.state), run.status.reason.view(), run.objects));
+        s.write(sc::coverage_row(run.id, run.kind, sc::token(run.tally.state()), run.tally.reasons(), run.objects));
     if (s.failed) {
         if (!ans.req.cursor.empty())
             s.write(sc::cursor_row(ans.req.cursor));
@@ -2179,7 +2173,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
                     // the content reader did not answer an earlier read of this call: this file source is a gap with the
                     // same cause, counted like any failed source, and the reader is not asked again. A store, a keychain
                     // and a firmware source read through their own calls and are still read.
-                    run.status = {CoverageState::inaccessible, reason_of(s.unanswered)};
+                    run.tally.add(CoverageState::inaccessible, reason_of(s.unanswered));
                     ++s.gaps;
                 } else {
                     detail::read_source(s, src, si, resumed ? &cur : nullptr, run);

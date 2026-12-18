@@ -674,7 +674,7 @@ TEST_CASE("discover slices: 500 empty sources each deliver a coverage row and no
         plan.push_back(std::move(s));
     }
     const auto req = request_of();
-    // a small slice: 128 KiB of coverage reservation is 128 sources, so several slices
+    // a small slice: 128 KiB of coverage reservation is 64 sources (each reserves kCoverageRowBytes), so several slices
     const auto env = env_for(req, &plan, 400u << 10, 272u << 10);
     const auto answers = run_all(env);
     REQUIRE(answers.size() > 3);
@@ -690,11 +690,11 @@ TEST_CASE("discover slices: 500 empty sources each deliver a coverage row and no
             }
         }
         CHECK(bytes <= 400u << 10);
-        CHECK(coverage <= 128); // the reservation bounds what a slice can enter
+        CHECK(coverage <= (128u << 10) / sc::kCoverageRowBytes); // the reservation bounds what a slice can enter
     }
     CHECK(covered.size() == 500);
-    // the default budgets take all 500 in one slice
-    const auto whole = run_all(env_for(req, &plan));
+    // a slice with room for all 500 reservations takes them in one slice
+    const auto whole = run_all(env_for(req, &plan, 2u << 20));
     REQUIRE(whole.size() == 1);
     CHECK(whole[0].count("coverage") == 500);
     CHECK(whole[0].cursor().empty());
@@ -839,6 +839,31 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
     CHECK(outcome(many.front().result) == yuzu::certificates_governor::Outcome::gapped);
     for (std::size_t i = 1; i < many.size(); ++i)
         CHECK(outcome(many[i].result) == yuzu::certificates_governor::Outcome::ok);
+}
+
+TEST_CASE("discover slices: a source that met several reasons reports each of them, counted, in the order it met them",
+          "[certificates_discover]") {
+    cd::Source src;
+    src.id = "win:MANY";
+    src.kind = "machine";
+    src.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.gaps = {{cd::CoverageState::partial, "read_failed"},
+                  {cd::CoverageState::inaccessible, "permission_denied"},
+                  {cd::CoverageState::partial, "read_failed"}};
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan));
+    REQUIRE(answers.size() == 1);
+    std::vector<std::string> cov;
+    for (const auto& r : answers[0].rows)
+        if (r.starts_with("coverage|"))
+            cov = col(r);
+    REQUIRE(cov.size() == 6);
+    CHECK(cov[3] == "partial"); // the first gap's state
+    CHECK(cov[4] == "read_failed*2,permission_denied");
 }
 
 TEST_CASE("discover slices: a resumed stage whose plan an unanswered read changed answers busy with that cause, not bad_cursor",
