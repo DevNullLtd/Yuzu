@@ -1629,13 +1629,25 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
     CHECK(r.rc == 0);
     REQUIRE(child.exec_done(exe)); // still running when the dispatch finished: its row is not a zombie's
     const std::string sha1 = procfetch_sha1_of(r.captured, child.pid());
-    CHECK(is_lower_hex(sha1, 40));
-    // The VALUE, not the shape: the SHA-1 of that very executable, computed independently.
-    CHECK(sha1 == file_sha1(exe.c_str()));
+    const bool trusted = image_stamp_trusted(exe);
+    WARN("procfetch child image " << exe << ": its filesystem is "
+                                  << (trusted ? "trusted, so the digest is asserted"
+                                              : "not trusted, so hash_unavailable:unverifiable_filesystem is asserted"));
+    if (trusted) {
+        CHECK(is_lower_hex(sha1, 40));
+        // The VALUE, not the shape: the SHA-1 of that very executable, computed independently. A count of the
+        // bytes fed that did not equal the size would read every image as changed.
+        CHECK(sha1 == file_sha1(exe.c_str()));
+    } else {
+        CHECK(sha1 == "hash_unavailable:unverifiable_filesystem");
+    }
     if (!big_running)
         SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
     REQUIRE(big_child->exec_done(big.string()));
-    CHECK(procfetch_sha1_of(r.captured, big_child->pid()) == "hash_unavailable:too_large");
+    // The cap is judged after the filesystem: a sparse image on an untrusted one reads the filesystem's marker.
+    CHECK(procfetch_sha1_of(r.captured, big_child->pid()) ==
+          (image_stamp_trusted(big.string()) ? "hash_unavailable:too_large"
+                                             : "hash_unavailable:unverifiable_filesystem"));
 }
 
 TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image through the exe link, and one over the 512 MiB cap reads hash_unavailable:too_large",
