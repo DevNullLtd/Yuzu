@@ -80,6 +80,10 @@ load_state() {
     if [ -n "$p" ]; then SPIKE_SERVER_URL="https://127.0.0.1:$p"; else SPIKE_SERVER_URL=""; fi
 }
 need_rest() { [ -n "${SPIKE_SERVER_URL:-}" ] || die "the server's REST port is not published right now (is the rig up?); refusing to send a login anywhere"; }
+rest_login() { # rest_login : refresh the admin session cookie (it lapses after about 8 h; a stale one makes every probe a 401)
+    need_rest
+    curl -ksf -c "$STATE/cookies" "$SPIKE_SERVER_URL/login" -d "username=admin&password=$SPIKE_ADMIN_PASS" -o /dev/null || die "admin login failed"
+}
 compose() { docker compose -p "$SPIKE_PROJECT" --env-file "$STATE/env" -f "$COMPOSE_FILE" "$@"; }
 cname()   { printf '%s-%s-1' "$SPIKE_PROJECT" "$1"; }
 setenv()  { # setenv KEY VALUE : upsert into the state env file (atomic; any failure aborts, nothing is truncated)
@@ -321,6 +325,7 @@ bad = [x.get("error_detail", "")[:40] for x in r if x.get("error_detail")]
 st = ",".join(str(x.get("status")) for x in r) or "none"
 print("delivered=%d status=%s error=%s" % (len(ok), st, bad[0] if bad else "none"))')"
     echo "$(ms),$label,$aid,http=$status,cmd=${cmd:-none},$n" >> "$run/dispatch.csv"
+    [ "$status" = 200 ] || { fail "dispatch probe '$label' got http $status: the probes of this run are VOID"; echo "dispatch probe http $status" > "$run/INVALID"; }
 }
 
 # settle_fleet : undo faults and re-spread the agents so every scenario starts from the
@@ -648,6 +653,7 @@ cmd_scenario() {
     local run="$STATE/run-$id-$mode-$(date +%H%M%S)"; mkdir -p "$run"
     local total; total="$(compose ps -q agent | wc -l)"
     say "scenario $id mode=$mode agents=$total window=${window}s -> $run"
+    rest_login   # a cookie from an earlier command can have lapsed; a stale one voids every dispatch probe
     agent_map "$run" || die "agent_map failed; refusing to measure on a partial agent map"
     local victim; victim="$(node_counts | sort -t, -k2 -nr | head -1 | cut -d, -f1)"
     if [ -n "$force_victim" ]; then
@@ -657,6 +663,8 @@ cmd_scenario() {
     [ -n "$victim" ] && [ "$victim" != "-" ] || { fail "no victim node found"; return 1; }
     local vnode="${victim%%.*}"; vnode="${vnode#*@}"
     note "per node before: $(node_counts | tr '\n' ' ') ; victim node name=$victim"
+    # the agents on the victim at fault time: the re-attached probe below targets only these
+    psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE gateway_node='$victim' AND session_id IS NOT NULL ORDER BY agent_id" > "$run/victim_agents.txt"
     # the compose container for the victim: match by the node's address (gateway_node is address-only)
     local vc=""
     for n in gateway-1 gateway-2 gateway-3; do
@@ -675,6 +683,19 @@ cmd_scenario() {
         fail "agents run with --server=${observed:-unknown}, not the requested $addr: this run is INVALID"
         echo "addressing mode mismatch (observed ${observed:-unknown}, requested $addr)" > "$run/INVALID"
     fi
+
+    # Which gateway holds the server's management connection (HAProxy's own count of live gw_mgmt
+    # sessions per backend). A leastconn VIP leaves it on one node for days, so a run whose victim is
+    # that node tests "management node = victim" whatever --mgmt says; record it, never assume it.
+    local hp_ip mgmt_gw
+    hp_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "'"$SPIKE_PROJECT"'_spike").IPAddress}}' "$(cname haproxy)" 2>/dev/null)"
+    mgmt_gw="$(curl -s --max-time 5 "http://$hp_ip:8404/stats;csv" 2>/dev/null | awk -F, '$1=="gw_mgmt" && $2!="BACKEND" && $2!="FRONTEND" && $5+0>0 {printf "%s ", $2}' | sed 's/ $//')"
+    echo "mgmt_holder=${mgmt_gw:-unknown}" >> "$run/meta.txt"
+    case "$mgmt_gw" in
+        "") note "cannot tell which gateway holds the management connection: the run cannot be classed by it";;
+        *"${vc#gateway-}"*) note "management connection is ON the victim ($vc, HAProxy backend gw${vc#gateway-}): this run tests management-node = victim";;
+        *) note "management connection is on gw$mgmt_gw, not the victim ($vc)";;
+    esac
 
     sampler_start "$run"
     # packet capture on up to three agents attached to the victim (FIN/RST vs silence)
@@ -718,6 +739,16 @@ cmd_scenario() {
         [ -n "$aid" ] && dispatch_probe "$run" "+${at}s victim-attached" "$aid"
         aid="$(psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE gateway_node<>'$victim' AND session_id IS NOT NULL LIMIT 1")"
         [ -n "$aid" ] && dispatch_probe "$run" "+${at}s other-node" "$aid"
+        if [ "$at" -ge 120 ]; then   # up to two agents that WERE on the victim and now hold a session elsewhere (13.0 finding 10)
+            local k=0 inlist
+            inlist="$(sed "s/.*/'&'/" "$run/victim_agents.txt" | paste -sd, -)"
+            if [ -n "$inlist" ]; then
+                for aid in $(psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE agent_id IN ($inlist) AND gateway_node<>'$victim' AND session_id IS NOT NULL ORDER BY agent_id LIMIT 2"); do
+                    dispatch_probe "$run" "+${at}s re-attached" "$aid"; k=$((k + 1))
+                done
+            fi
+            [ "$k" -gt 0 ] || note "+${at}s: no agent from the victim had re-attached yet; no re-attached probe sent"
+        fi
         probed=$((probed + 1))
     done
     local now_rel=$(( ($(ms) - t0) / 1000 )); [ "$now_rel" -lt "$window" ] && sleep $(( window - now_rel ))
