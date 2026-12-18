@@ -1985,6 +1985,9 @@ jobs:
           YUZU_TEST_SLOT_TIMEOUT_MIN: "30"
           # Kill switch (repository variable): exactly "1" runs the halves back to back.
           YUZU_CI_SEQUENTIAL_HALVES: ${{ vars.YUZU_CI_SEQUENTIAL_HALVES }}
+          # An oversize-image case (a sparse executable over the 512 MiB cap) that cannot make or run its
+          # fixture FAILs instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
         run: |
           LOGS="$BUILDDIR/meson-logs"
           mkdir -p "$LOGS"
@@ -3465,6 +3468,10 @@ jobs:
         # the Linux/Windows Test steps above. $GITHUB_WORKSPACE is set by the runner
         # agent itself on self-hosted BigMags too, so this absolute path resolves the
         # same way as on the GHA-hosted legs.
+        env:
+          # An oversize-image case (a sparse file over the 512 MiB cap) that cannot make its fixture FAILs
+          # instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
         run: |
           export YUZU_TEST_PROGRESS=1
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-macos/meson-logs/progress.log"

@@ -1642,7 +1642,8 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
         CHECK(sha1 == "hash_unavailable:unverifiable_filesystem");
     }
     if (!big_running)
-        SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(
+            "cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
     REQUIRE(big_child->exec_done(big.string()));
     // The cap is judged after the filesystem: a sparse image on an untrusted one reads the filesystem's marker.
     CHECK(procfetch_sha1_of(r.captured, big_child->pid()) ==
@@ -1692,7 +1693,8 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
         CHECK(t[4] == "hash_unavailable:unverifiable_filesystem");
     }
     if (!big_running)
-        SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(
+            "cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
     REQUIRE(big_child->exec_done(big.string()));
     // The cap is judged after the filesystem: a sparse image on an untrusted one reads the filesystem's marker.
     const char* const over = image_stamp_trusted(big.string()) ? "hash_unavailable:too_large"
