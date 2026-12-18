@@ -11,6 +11,8 @@
  *  - stamp: reading the id from anything but the opened handle, or opening a file whose listing carries a
  *    recall bit, fails the hard-link and the placeholder cases (the placeholder's name does not exist, so
  *    an open would answer unreadable); judging the handle's attributes again fails the junction case.
+ *  - device: a stamp that spells the device differently from the listing (a 32-bit volume serial against the 64-bit one)
+ *    fails the listing-device case: the row would read volume_mismatch and no file would be hashed.
  *  - scope: not ending background mode on release fails the scope case (a second BEGIN is refused while
  *    the first is in force).
  */
@@ -261,6 +263,31 @@ TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps ar
     const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("abc"));
     REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
     CHECK(a.before.id == enumerated.stamp.id);
+}
+
+TEST_CASE("imprint fs win: a file the listing names and the boundary stamps and hashes is on the listing's device",
+          "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("abc", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const fsw::ListResult listing = fs.ops.list(WinTree::walk(t.root), 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.dev != 0);
+    const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("abc"));
+    REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
+    REQUIRE(a.kind == HashKind::ok);
+    const FileInfo stored = file_info_of(0, enumerated.stamp);
+    PendingFile row;
+    row.file_id = stored.file_id;
+    row.incarnation = stored.incarnation;
+    row.incarnation_known = stored.incarnation_known;
+    row.continuity = stored.continuity;
+    // the baseline judges every stamp and every digest against the device the volume's listing named
+    CHECK_FALSE(judge_before_hash(row, enumerated, listing.dev).has_value());
+    const Verdict v = classify(row, a, listing.dev);
+    CHECK(v.reason != "volume_mismatch");
+    CHECK(v.kind == Verdict::Kind::hashed);
 }
 
 TEST_CASE("imprint fs win: a file another handle holds with no sharing is a sharing violation and stays pending",
