@@ -5,8 +5,9 @@
  * one file's SHA-256 (ADR-3008). The open, the listing and the read block on a stalled disk, so each runs on
  * an agent-core worker behind the single-flight driver, and the caller gets its thread back within the
  * deadline it passes. A page, a stamp and a hash have one slot per volume (WalkVolume::walk_root), so a read
- * that never returns holds up its own volume only; the mount table and free-space reads have one slot each. `cancel`, the caller's stop flag from
- * make_hash_cancel_flag() (may be null), also ends the wait: a worker still blocked in the OS
+ * that never returns holds up its own volume only (on Windows the handle hash inside a hash call has a second
+ * slot of its own per volume); the mount table and free-space reads have one slot each. `cancel`, the caller's
+ * stop flag from make_hash_cancel_flag() (may be null), also ends the wait: a worker still blocked in the OS
  * yuzu::shared::kGiveUpGrace after the flag is set is left behind and the call reads TimedOut.
  *
  * Every call opens what it needs through the walker's legs (fs_walk_posix.hpp, fs_walk_win.hpp) and closes it
@@ -27,7 +28,6 @@
 #if !defined(_WIN32)
 #include <mount_table_read.hpp> // MountTable
 #endif
-#include <optional>
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -161,7 +162,7 @@ struct WalkHashRead {
 namespace detail {
 /// Test seam: run on the worker of every walk read before it opens anything (null: nothing).
 YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;
-/// Test seam: run on the worker before every read of a file's bytes (Linux and macOS; null: nothing).
+/// Test seam: run on the worker before every read of a file's bytes (null: nothing).
 YUZU_EXPORT void set_walk_file_read_hook_for_test(void (*hook)()) noexcept;
 /// Test seam: while set, the thread scope answers as when macOS refuses to switch dataless materialisation off.
 YUZU_EXPORT void set_walk_dataless_failure_for_test(bool fail) noexcept;

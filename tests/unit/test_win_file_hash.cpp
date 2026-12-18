@@ -282,7 +282,7 @@ TEST_CASE("the cancel flag is made by agent-core, starts false and is its own fo
 #ifndef _WIN32
 TEST_CASE("a build with no handle to hash answers unsupported, with no digest and no worker",
           "[win_file_hash][bounded_os_call][agent]") {
-    const auto r = hash_file_handle_bounded(nullptr, kMiB, 5s, nullptr, HashIoMode::normal, kUnpaced);
+    const auto r = hash_file_handle_bounded(fresh_slot(), nullptr, kMiB, 5s, nullptr, HashIoMode::normal, kUnpaced);
     CHECK(r.status == BoundedStatus::Completed);
     CHECK(r.outcome == HandleHashOutcome::unsupported);
     CHECK(r.hex.empty());
@@ -462,6 +462,90 @@ TEST_CASE("a never-returning query times out, then Abandoned, then recovers",
     REQUIRE(slot_recovered(slot));
     // The worker released from the stalled query found its own stop point passed: no data-right open.
     CHECK(calls->reopen == 0);
+}
+
+TEST_CASE("a hash that never returns holds its own slot and leaves another slot hashing",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto& stuck = fresh_slot();
+    auto& other = fresh_slot();
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        slot_recovered(stuck);
+    }};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto calls = std::make_shared<Calls>();
+    const auto opened = gate.get_future().share();
+
+    HandleHashResult first;
+    yuzu::test::must_return_within(10s, "handle hash, never returns", [&] {
+        first = hash_file_handle_for_test(stuck, stalled_ops(calls, opened, entered), 100, 200ms, nullptr, kUnpaced);
+    });
+    CHECK(first.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    auto other_calls = std::make_shared<Calls>();
+    const auto healthy =
+        hash_file_handle_for_test(other, counted_ops(other_calls, regular_file(0)), 100, kNeverHit, nullptr, kUnpaced);
+    CHECK(healthy.status == BoundedStatus::Completed);
+    CHECK(healthy.outcome == HandleHashOutcome::ok);
+    auto again_calls = std::make_shared<Calls>();
+    CHECK(hash_file_handle_for_test(stuck, counted_ops(again_calls, regular_file(0)), 100, kNeverHit, nullptr, kUnpaced)
+              .status == BoundedStatus::Abandoned);
+    release();
+    CHECK(slot_recovered(stuck));
+}
+
+TEST_CASE("a worker blocked in a read whose caller gave up makes no further read once it is released",
+          "[win_file_hash][bounded_os_call][agent]") {
+    auto& slot = fresh_slot();
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        slot_recovered(slot);
+    }};
+    auto calls = std::make_shared<Calls>();
+    const auto opened = gate.get_future().share();
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto ops = counted_ops(calls, regular_file(300000));
+    ops->read = [calls, opened, entered](std::uint64_t, char* buf, std::size_t len,
+                                         std::uint32_t&) -> std::optional<std::size_t> {
+        if (++calls->read == 1) {
+            entered->set_value();
+            opened.wait();
+        }
+        std::memset(buf, 'x', len);
+        return len;
+    };
+    HandleHashResult first;
+    yuzu::test::must_return_within(10s, "handle hash stalled in a read", [&] {
+        first = hash_file_handle_for_test(slot, std::move(ops), 300000, 200ms, nullptr, kUnpaced);
+    });
+    CHECK(first.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+    auto later = std::make_shared<Calls>();
+    CHECK(hash_file_handle_for_test(slot, counted_ops(later, regular_file(0)), 100, kNeverHit, nullptr, kUnpaced).status ==
+          BoundedStatus::Abandoned);
+    release();
+    REQUIRE(slot_recovered(slot));
+    // the released worker found its deadline passed between two chunks and read no more
+    CHECK(calls->read == 1);
 }
 
 TEST_CASE("a 1 ms budget is a bounded TimedOut, never an unbounded wait",
@@ -1050,7 +1134,7 @@ std::filesystem::path make_file(const yuzu::test::TempDir& dir, const std::strin
 
 /// The call under test, over the handle the test holds.
 HandleHashResult hash_of(HANDLE h, HashIoMode mode = HashIoMode::normal) {
-    return hash_file_handle_bounded(h, 1024 * kMiB, 30s, nullptr, mode, kUnpaced);
+    return hash_file_handle_bounded(fresh_slot(), h, 1024 * kMiB, 30s, nullptr, mode, kUnpaced);
 }
 
 /// Writes `mib` MiB to a new file at `path` with no cache (unbuffered, written through), so the file's first
@@ -1132,7 +1216,7 @@ TEST_CASE("when the call returns, every handle it opened is closed: a share-none
             const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
                                               FILE_ATTRIBUTE_NORMAL, nullptr)};
             REQUIRE(file.ok());
-            const auto r = hash_file_handle_bounded(file.h, cap, 30s, nullptr, HashIoMode::normal, kUnpaced);
+            const auto r = hash_file_handle_bounded(fresh_slot(), file.h, cap, 30s, nullptr, HashIoMode::normal, kUnpaced);
             CHECK(r.outcome == (cap == 1 ? HandleHashOutcome::oversize : HandleHashOutcome::ok));
         } // the test's own handle is closed: nothing else may still hold the file
         const TestHandle exclusive{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -1205,7 +1289,7 @@ TEST_CASE("a file another handle holds against readers answers sharing_violation
 TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never a digest",
           "[win_file_hash][bounded_os_call][agent]") {
     for (void* handle : {static_cast<void*>(nullptr), static_cast<void*>(INVALID_HANDLE_VALUE)}) {
-        const auto r = hash_file_handle_bounded(handle, kMiB, 5s, nullptr, HashIoMode::normal, kUnpaced);
+        const auto r = hash_file_handle_bounded(fresh_slot(), handle, kMiB, 5s, nullptr, HashIoMode::normal, kUnpaced);
         check_ended(r, HandleHashOutcome::unknown);
         CHECK(r.os_error == ERROR_INVALID_HANDLE);
     }
@@ -1262,7 +1346,7 @@ TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][win_file_hash_
             REQUIRE(file.ok());
             for (const auto& [pass, cache] : {std::pair{"first", "cold"}, std::pair{"second", "warm"}}) {
                 const auto start = std::chrono::steady_clock::now();
-                const auto r = hash_file_handle_bounded(file.h, 8192 * kMiB, kHandleHashDeadlineCeiling, nullptr, mode, kUnpaced);
+                const auto r = hash_file_handle_bounded(fresh_slot(), file.h, 8192 * kMiB, kHandleHashDeadlineCeiling, nullptr, mode, kUnpaced);
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 std::printf("file_hash_rate size_mib=%llu mode=%s pass=%s cache=%s status=%d outcome=%d seconds=%.3f mib_per_s=%.1f\n",
                             static_cast<unsigned long long>(mib), mode_name, pass, cache, static_cast<int>(r.status),

@@ -174,8 +174,10 @@ inline constexpr std::chrono::milliseconds kHandleHashDeadlineCeiling{30 * 60 * 
 /// worker, unless a call in flight answers `Busy` or `Abandoned` first). No default argument and no
 /// std::function: see ADR-3008 D5. The worker is paced by `pace` before each read: a SliceGovernor over the
 /// device's load (the duty nap and the busy pause), inside `deadline`. Out-of-line (agent-core only).
+/// `slot` is the one in-flight hash of the caller's own scope: a hash that never returns holds that slot and
+/// no other, and a slot another call holds is never passed in (the call would find it held and answer `Busy`).
 [[nodiscard]] YUZU_EXPORT HandleHashResult hash_file_handle_bounded(
-    void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
+    SingleFlightSlot& slot, void* file_handle, std::uint64_t max_bytes, std::chrono::milliseconds deadline,
     std::shared_ptr<const std::atomic<bool>> cancel, HashIoMode io_mode,
     const yuzu::shared::file_search::GovernorLimits& pace);
 
@@ -215,6 +217,9 @@ YUZU_EXPORT HandleHashResult hash_file_handle_unexposed_for_test(SingleFlightSlo
                                                                 std::chrono::milliseconds deadline,
                                                                 std::shared_ptr<const std::atomic<bool>> cancel,
                                                                 const yuzu::shared::file_search::GovernorLimits& pace);
+
+/// Test seam: runs before every read the production worker makes (null: none). For test binaries only.
+YUZU_EXPORT void set_handle_hash_read_hook_for_test(void (*hook)()) noexcept;
 
 /// Test seam for the setup: the same call as hash_file_handle_for_test, but the ops come from `setup`, run on
 /// the calling thread. A setup that throws, or returns no ops, is `Rejected` and no worker runs.

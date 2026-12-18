@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -27,6 +28,8 @@ namespace {
 
 namespace fr = yuzu::shared::fs_read;
 using Outcome = HandleHashOutcome;
+
+std::atomic<void (*)()> g_read_hook{nullptr}; // the test seam: runs before each read of the production worker
 
 // The OS errors every open and read can answer that keep a value of their own (static_asserted against
 // the SDK in the Windows section).
@@ -178,9 +181,6 @@ static_assert(kErrorLockViolation == ERROR_LOCK_VIOLATION);
 
 namespace fsw = yuzu::shared::fs_walk;
 
-// Process-wide: one hash in flight.
-SingleFlightSlot& g_hash_slot = detail::new_slot();
-
 /// The two handles of one call. The ops hold the only references to it, so the handles close when the
 /// ops end: on the worker, inside its body (so before the slot is freed, however late the OS returns), or
 /// on the calling thread when the worker never ran.
@@ -212,6 +212,8 @@ std::unique_ptr<HandleHashOps> os_ops(yuzu::win::NoReparseHandle held_in) {
     ops->data_facts = [os](std::uint32_t& os_error) { return detail::facts_of(os->data.get(), os_error); };
     ops->read = [os](std::uint64_t at, char* buf, std::size_t len,
                     std::uint32_t& os_error) -> std::optional<std::size_t> {
+        if (void (*hook)() = g_read_hook.load(); hook != nullptr)
+            hook();
         const auto got = fsw::read_file_once(os->data.get())(at, buf, len);
         if (!got)
             os_error = GetLastError();
@@ -317,7 +319,8 @@ HandleHashResult run_setup(SingleFlightSlot& slot, Make&& make, std::uint64_t ma
 
 std::shared_ptr<std::atomic<bool>> make_hash_cancel_flag() { return std::make_shared<std::atomic<bool>>(false); }
 
-HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
+HandleHashResult hash_file_handle_bounded([[maybe_unused]] SingleFlightSlot& slot,
+                                          [[maybe_unused]] void* file_handle,
                                           [[maybe_unused]] std::uint64_t max_bytes,
                                           [[maybe_unused]] std::chrono::milliseconds deadline,
                                           [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
@@ -336,7 +339,7 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
     }
     yuzu::win::NoReparseHandle held = std::move(*duplicate);
     return run_setup(
-        g_hash_slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode,
+        slot, [&held] { return os_ops(std::move(held)); }, max_bytes, deadline, std::move(cancel), io_mode,
         pace, expose_placeholder_view);
 #else
     // This build has no handle to hash: answered before any worker starts.
@@ -344,6 +347,8 @@ HandleHashResult hash_file_handle_bounded([[maybe_unused]] void* file_handle,
     return out;
 #endif
 }
+
+void set_handle_hash_read_hook_for_test(void (*hook)()) noexcept { g_read_hook.store(hook); }
 
 HandleHashResult hash_file_handle_for_test(SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops,
                                            std::uint64_t max_bytes,

@@ -75,9 +75,11 @@ namespace fsw = yuzu::shared::fs_walk;
 namespace fsr = yuzu::shared::fs_read;
 
 // One page, stamp and hash in flight PER VOLUME, so a read that never returns holds its own volume's slot
-// and no other's. The slots are never destroyed. Past kMaxVolumeSlots distinct (kind, root) pairs the later
-// roots share one slot per kind.
-enum class Kind { page, stamp, hash };
+// and no other's. `hash` is held by hash_walk_file around the whole call; `handle_hash` is the slot of the
+// handle hash the call makes inside it (Windows), a second slot of its own, because the inner call would find
+// the outer one held by its own caller. The slots are never destroyed. Past kMaxVolumeSlots distinct
+// (kind, root) pairs the later roots share one slot per kind.
+enum class Kind { page, stamp, hash, handle_hash };
 constexpr std::size_t kMaxVolumeSlots = 384;
 
 /// nullptr when the slot could not be made (the caller's read is then Rejected).
@@ -466,7 +468,7 @@ WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
 namespace {
 
 /// The file at `path`, whose directory is a directory of the volume's drive.
-WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
+WalkHashRead hash_os(const WalkVolume& volume, const std::string& path, SingleFlightSlot& handle_slot,
                      const yuzu::shared::file_search::GovernorLimits& pace,
                      const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) {
     WalkHashRead out; // read_failure until something better is known
@@ -514,7 +516,8 @@ WalkHashRead hash_os(const WalkVolume& volume, const std::string& path,
         return out;
     }
     const win::HandleHashResult hashed = win::hash_file_handle_bounded(
-        opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel, win::HashIoMode::background, pace);
+        handle_slot, opened.h.get(), (std::numeric_limits<std::uint64_t>::max)(), deadline, cancel,
+        win::HashIoMode::background, pace);
     out.kind = walk_hash_kind_of(hashed);
     if (out.kind != WalkHashKind::ok)
         return out;
@@ -541,7 +544,12 @@ std::shared_ptr<void> walk_thread_scope() {
 namespace detail {
 
 void set_walk_read_hook_for_test(void (*hook)()) noexcept { g_test_hook.store(hook); }
-void set_walk_file_read_hook_for_test(void (*hook)()) noexcept { g_test_file_read.store(hook); }
+void set_walk_file_read_hook_for_test(void (*hook)()) noexcept {
+    g_test_file_read.store(hook);
+#if defined(_WIN32)
+    win::set_handle_hash_read_hook_for_test(hook); // the Windows hash reads through the handle hash
+#endif
+}
 void set_walk_dataless_failure_for_test(bool fail) noexcept { g_test_dataless_failure.store(fail); }
 
 } // namespace detail
@@ -597,14 +605,20 @@ WalkHashRead hash_walk_file(const WalkVolume& volume, const std::string& path,
     SingleFlightSlot* const slot = volume_slot(Kind::hash, volume.walk_root);
     if (slot == nullptr)
         return {};
+#if defined(_WIN32)
+    SingleFlightSlot* const handle_slot = volume_slot(Kind::handle_hash, volume.walk_root);
+    if (handle_slot == nullptr)
+        return {};
+    return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
+                                 [volume = volume, path = path, pace = pace, cancel = cancel, deadline, handle_slot] {
+                                     return hash_os(volume, path, *handle_slot, pace, cancel, deadline);
+                                 });
+#else
     return bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline, cancel,
                                  [volume = volume, path = path, pace = pace, cancel = cancel, deadline] {
-#if defined(_WIN32)
-                                     return hash_os(volume, path, pace, cancel, deadline);
-#else
                                      return hash_os(volume, path, pace, cancel.get(), deadline);
-#endif
                                  });
+#endif
 }
 
 } // namespace yuzu::agent
