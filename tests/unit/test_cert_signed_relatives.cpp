@@ -327,7 +327,7 @@ bool accepted(const cert::ObjectRecord& r) {
 
 /// True when the decode is refused: failed, no certificate walked, no field.
 bool refused(const cert::ObjectRecord& r) {
-    return r.decode == cert::DecodeStatus::failed && !r.walked_as_certificate && r.fields.empty();
+    return r.decode == cert::DecodeStatus::failed && !r.walked_as_object && r.fields.empty();
 }
 
 } // namespace
@@ -338,7 +338,7 @@ TEST_CASE("decode_ctl: a trust list decodes with every field", "[cert][cms][ctl]
     const Bytes der = fx::ctl_token(3);
     const auto rec = cert::decode_ctl(span_of(der));
     REQUIRE(accepted(rec));
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.kind == cert::Kind::x509); // the caller sets the kind
     CHECK(rec.id == cert::object_id(span_of(der)));
     CHECK(field(rec, "ctl.usage") == "1.3.6.1.5.5.7.3.3,1.3.6.1.5.5.7.3.8");
@@ -377,7 +377,7 @@ TEST_CASE("decode_timestamp_token: a timestamp token decodes with every field", 
     const Bytes der = fx::tst_token();
     const auto rec = cert::decode_timestamp_token(span_of(der));
     REQUIRE(accepted(rec));
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.kind == cert::Kind::x509);
     CHECK(rec.id == cert::object_id(span_of(der)));
     CHECK(field(rec, "tst.policy") == "1.2.3.4.1");

@@ -9,7 +9,7 @@
 // (Windows) or by a path in a configuration file. The resolver answers `cert_id`, the same 64-hex SHA-256 that
 // discover reports as the `id` of that certificate's cert row, so the two actions join on it. It computes it
 // with discover's own parse_cert_file (the same block labels, the same cut of the trust record from a
-// TRUSTED CERTIFICATE block, objects in block order) and then discover's own decoder, whose walked_as_certificate
+// TRUSTED CERTIFICATE block, objects in block order) and then discover's own decoder, whose walked_as_object
 // is the one recognition rule: an object counts only when it walked as a certificate, so a body a label framed
 // but no reader reads as one (a PKCS#8 key under CERTIFICATE) is handed to the decoder and rejected: never counted,
 // its digest discarded, nothing of it delivered.
@@ -335,7 +335,7 @@ namespace detail {
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
                 // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and
                 // nothing of it in a row, and discover never lists what is not counted here
-                if (yuzu::cert_x509::decode_x509(object.der.view(), std::nullopt).walked_as_certificate) {
+                if (yuzu::cert_x509::decode_x509(object.der.view(), std::nullopt).walked_as_object) {
                     if (facts.certificates++ == 0)
                         facts.first_id = yuzu::shared::cert::object_id(object.der.view());
                 } else {

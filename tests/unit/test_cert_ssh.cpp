@@ -153,7 +153,7 @@ TEST_CASE("cert_ssh: parity with ssh-keygen -lf for every key fixture", "[cert_s
         const auto rec = cert::decode_ssh(as_span(blob));
         CHECK(rec.decode == cert::DecodeStatus::ok);
         CHECK(rec.kind == cert::Kind::ssh_key);
-        CHECK(rec.walked_as_certificate);
+        CHECK(rec.walked_as_object);
         CHECK(one(rec, "ssh.fingerprint") == k.fingerprint);
         CHECK(one(rec, "ssh.key.bits") == std::to_string(k.bits));
         CHECK(one(rec, "ssh.key.type") == k.type);

@@ -308,7 +308,7 @@ TEST_CASE("jwk: decode_jwk", "[cert][jwk]") {
         const auto rec = jwk::decode_jwk(bytes_of(kRsaCanonical));
         CHECK(rec.decode == DecodeStatus::ok);
         CHECK(rec.id == kRsaId);
-        CHECK(rec.walked_as_certificate);
+        CHECK(rec.walked_as_object);
         CHECK(rec.kind == Kind::x509); // the caller sets the kind
         CHECK(rec.key_alg == "rsaEncryption");
         REQUIRE(rec.key_bits.has_value());
@@ -336,7 +336,7 @@ TEST_CASE("jwk: decode_jwk", "[cert][jwk]") {
         for (const std::string* bad : {&spaced, &with_private, &truncated, &not_json}) {
             const auto rec = jwk::decode_jwk(bytes_of(*bad));
             CHECK(rec.decode == DecodeStatus::failed);
-            CHECK_FALSE(rec.walked_as_certificate);
+            CHECK_FALSE(rec.walked_as_object);
             CHECK(rec.id == yuzu::shared::cert::object_id(bytes_of(*bad)));
             CHECK(rec.fields.empty());
         }

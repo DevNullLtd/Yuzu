@@ -2085,7 +2085,7 @@ struct SourceRun {
                                     ++gaps;
                                     continue;
                                 }
-                                if (!rec.walked_as_certificate) {
+                                if (!rec.walked_as_object) {
                                     // framed as a certificate by a label or a store, but neither reader reads it as one
                                     // through its validity period (a PKCS#8 body, a foreign DER): no row of it and none
                                     // of its bytes leave the device, and the buffer is wiped. The source reports the

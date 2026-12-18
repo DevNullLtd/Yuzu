@@ -904,7 +904,7 @@ template <class Pred>
         rec.decode = DecodeStatus::unsupported;
         return rec;
     }
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     const PgpCertFacts& c = parsed.cert;
     std::string fingerprint;
     const auto primary_fp = detail::pgp_fingerprint(bytes, c.primary, sha1, fingerprint);

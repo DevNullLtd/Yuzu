@@ -451,7 +451,7 @@ struct KeyFacts {
         if (!facts || facts->canonical != text)
             return rec;
         rec.decode = DecodeStatus::ok;
-        rec.walked_as_certificate = true;
+        rec.walked_as_object = true;
         rec.key_alg = facts->kty == "RSA" ? "rsaEncryption" : facts->kty == "EC" ? "ecPublicKey" : facts->crv;
         rec.key_bits = facts->bits;
         rec.fields.push_back(Field{"jwk.kty", FieldType::text, facts->kty, std::nullopt});

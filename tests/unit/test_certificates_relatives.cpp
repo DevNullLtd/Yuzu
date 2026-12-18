@@ -163,7 +163,7 @@ TEST_CASE("decode_object reads each relative with its own decoder and names its 
         const sc::ObjectRecord rec = decode(f.kind, f.bytes);
         CHECK(rec.kind == f.kind);
         CHECK(rec.decode == sc::DecodeStatus::ok);
-        CHECK(rec.walked_as_certificate);
+        CHECK(rec.walked_as_object);
         CHECK(rec.id == sc::object_id(span_of(f.bytes)));
     }
 }
@@ -178,7 +178,7 @@ TEST_CASE("every relative is accepted by exactly one kind and an X.509 certifica
             const auto kind = static_cast<sc::Kind>(k);
             INFO(f.name << " read as " << sc::kind_name(kind));
             const sc::ObjectRecord rec = decode(kind, f.bytes);
-            CHECK(rec.walked_as_certificate == (kind == f.kind));
+            CHECK(rec.walked_as_object == (kind == f.kind));
         }
     }
 }
@@ -187,7 +187,7 @@ TEST_CASE("a certificate request is written without bytes rows", "[cert_relative
     const Bytes der = req::from_hex(req::kRealCsrHex);
     REQUIRE(text_of(der).find(req::kChallengeSentinel) != std::string_view::npos); // the bytes do hold the password
     const sc::ObjectRecord rec = decode(sc::Kind::csr, der);
-    REQUIRE(rec.walked_as_certificate);
+    REQUIRE(rec.walked_as_object);
     REQUIRE(rec.kind == sc::Kind::csr);
     const std::vector<std::string> rows = rows_of(rec, der);
 
@@ -232,7 +232,7 @@ TEST_CASE("a request value over the inline bound is value_unlocated", "[cert_rel
         INFO(c.what);
         const Bytes der = req::csr(c.parts);
         const sc::ObjectRecord rec = decode(sc::Kind::csr, der);
-        REQUIRE(rec.walked_as_certificate);
+        REQUIRE(rec.walked_as_object);
         const std::vector<std::string> rows = rows_of(rec, der);
         const auto value_row = first_row(rows, c.row_kind);
         REQUIRE(value_row.has_value());

@@ -330,14 +330,14 @@ inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
 inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,           shc::Kind::csr, shc::Kind::attr_cert,
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
-/// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_certificate` is the acceptance), or none.
+/// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_object` is the acceptance), or none.
 /// The decoders read under the file's `budget`: a refusal of it ends the search, and the caller names it.
 [[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds,
                                                               shc::Budget& budget) {
     for (const shc::Kind kind : kinds) {
         if (!budget.ok())
             break;
-        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt, budget).walked_as_certificate)
+        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt, budget).walked_as_object)
             return kind;
     }
     return std::nullopt;
@@ -355,7 +355,7 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
     for (const shc::PemBlock& block : scan.blocks) {
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
         if (!block.der ||
-            !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_certificate) {
+            !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_object) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }

@@ -556,7 +556,7 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
     // the decoders of the relatives: every record is an accepted object, and its keys are the table's
     for (const auto& rec : relative_records()) {
         INFO("relative " << rec.id);
-        REQUIRE(rec.walked_as_certificate);
+        REQUIRE(rec.walked_as_object);
         for (const auto& f : rec.fields)
             emitted.insert(f.key);
     }

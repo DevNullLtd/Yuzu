@@ -960,7 +960,7 @@ TEST_CASE("cert_openpgp: SHA-1 injected: a function that returns nothing is a fa
     const Bytes obj(s.certs.at(0).bytes.begin(), s.certs.at(0).bytes.end());
     const auto rec = cert::decode_openpgp(sp(obj), [](std::span<const unsigned char>) { return std::optional<std::string>{}; });
     CHECK(rec.decode == cert::DecodeStatus::failed);
-    CHECK(rec.walked_as_certificate);
+    CHECK(rec.walked_as_object);
     CHECK(rec.notes == std::vector<std::string>{"sha1_unavailable"});
     CHECK(rec.fields.empty());
     // a function that answers something that is not 40 hex digits is the same

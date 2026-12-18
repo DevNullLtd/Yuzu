@@ -84,7 +84,7 @@ sc::ObjectRecord fake_decode(sc::Kind, std::span<const unsigned char> bytes, std
     sc::ObjectRecord rec;
     rec.id = sc::object_id(bytes);
     rec.decode = sc::DecodeStatus::ok;
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     rec.subject = "CN=" + std::string(bytes.begin(), bytes.end());
     rec.issuer = "CN=fake";
     rec.fields.push_back({"x509.subject_name", sc::FieldType::text, rec.subject, sc::Span{0, bytes.size()}});
@@ -554,7 +554,7 @@ TEST_CASE("discover slices: an object whose row group is several slices pages in
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
-        rec.walked_as_certificate = true;
+        rec.walked_as_object = true;
         rec.subject = "CN=huge";
         rec.sans.reserve(kSans);
         for (std::size_t i = 0; i < kSans; ++i)
@@ -640,7 +640,7 @@ TEST_CASE("discover slices: the object replaced between two slices starts at row
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
-        rec.walked_as_certificate = true;
+        rec.walked_as_object = true;
         rec.subject = "CN=" + std::string(bytes.begin(), bytes.end());
         for (std::size_t i = 0; i < 6000; ++i)
             rec.sans.push_back({"subject", i, "dns", std::string(60, 'h') + std::to_string(i), sc::Span{0, 1}});
@@ -996,7 +996,7 @@ TEST_CASE("discover slices: a file whose stamp moved restarts, with generation +
         sc::ObjectRecord rec;
         rec.id = sc::object_id(bytes);
         rec.decode = sc::DecodeStatus::ok;
-        rec.walked_as_certificate = true;
+        rec.walked_as_object = true;
         for (std::size_t i = 0; i < 3000; ++i)
             rec.sans.push_back({"subject", i, "dns", std::string(60, 'h') + std::to_string(i), sc::Span{0, 1}});
         return rec;
@@ -2133,7 +2133,7 @@ TEST_CASE("discover slices: an SSH blob its decoder refuses is not delivered and
         rec.kind = kind;
         if (kind == sc::Kind::ssh_key) { // the decoder refused it: failed, and not an object of its kind
             rec.decode = sc::DecodeStatus::failed;
-            rec.walked_as_certificate = false;
+            rec.walked_as_object = false;
         }
         return rec;
     };
