@@ -90,8 +90,9 @@ namespace cd = ::yuzu::certificates_discover;
 // parser of a FileRoot. The file's text is read by the decoders' own grammars (cert_ssh.hpp, cert_openpgp.hpp,
 // cert_keybox.hpp); this adapter only maps what they return onto file objects and coverage gaps:
 //  - an object is a refused item NEVER: a line or packet the decoder refuses is counted, never delivered, and makes
-//    the file `partial` (`unreadable_file` for a malformed one, `format_unsupported` for a key type, key version or
-//    algorithm this build does not read);
+//    the file `partial` (`unreadable_file` for a malformed one, `format_unsupported` for a key type this build does
+//    not read). An OpenPGP certificate of a version or algorithm the decoder does not read is not refused: it is
+//    delivered with decode `unsupported`, and it is no gap;
 //  - a tag 5 or 7 packet in any stream of an OpenPGP file, and a secret blob of a keybox, means NO object from the
 //    file (`partial` with `format_unsupported`);
 //  - an OpenPGP or keybox object is marked `needs_whole_file`: it is delivered only from a read that covered the file
@@ -134,9 +135,9 @@ namespace detail {
 }
 
 /// What a split of a key text, a keyring or a keybox leaves in the file's gaps, in one mapping: a key or block the
-/// format refuses (or whose size is out of bound) is `unreadable_file`; one of a kind or version this build does not
-/// decode is `format_unsupported`; a cap is the budget's reason, or `walk_budget` when the cap is not the budget's (a
-/// keybox's blob cap).
+/// format refuses (or whose size is out of bound) is `unreadable_file`; a block that is no certificate this build reads
+/// (an X.509 blob, a lead that is not a public key, a packet of another kind) is `format_unsupported`; a cap is the
+/// budget's reason, or `walk_budget` when the cap is not the budget's (a keybox's blob cap).
 inline void note_split(cd::ParsedFile& out, bool refused, bool unsupported, bool capped, const sc::Budget& budget) {
     if (refused)
         cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
