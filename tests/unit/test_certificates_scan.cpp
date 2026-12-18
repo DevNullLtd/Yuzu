@@ -696,6 +696,14 @@ TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file
     REQUIRE(over.gaps.size() == 1);
     CHECK(over.gaps[0].state == cd::CoverageState::partial);
     CHECK(over.gaps[0].reason.view() == "kdf_over_bound");
+    CHECK(over.gaps[0].at == "/r/over.p12"); // the gap names the keystore the derivation was refused for
+    // a safe that needs the legacy provider is named the same way
+    FakeTree legacy;
+    legacy.files["/r/legacy.p12"] = fx::kP12Rc2Key;
+    const Walked old_safe = walk_all(scan::scan_source({"/r", 2}, legacy.leg(), nullptr).read);
+    REQUIRE(old_safe.gaps.size() == 1);
+    CHECK(old_safe.gaps[0].reason.view() == "legacy_cipher_unavailable");
+    CHECK(old_safe.gaps[0].at == "/r/legacy.p12");
     // the control: the same file at the bound's edge opens and delivers its certificate with no gap
     FakeTree edge;
     edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(sc::kKdfMaxIterations));
@@ -2594,6 +2602,28 @@ TEST_CASE("scan links: with links_are_gaps a skipped link is partial|reparse_poi
     CHECK(cd::known_reason("reparse_point_not_read"));
 }
 
+TEST_CASE("scan root: a root that is a file is refused as partial|unreadable_directory and nothing in it is read (#9562)",
+          "[certificates_scan][gaps][root]") {
+    FakeTree tree;
+    tree.files["/r/k.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    cd::FileLeg leg = tree.leg();
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::not_a_directory; };
+    const cd::Chunk chunk = scan::scan_source({"/r/k.pem", 2}, leg, nullptr).read("", 256, 1u << 20);
+    CHECK_FALSE(chunk.ok);
+    CHECK(chunk.failure.state == cd::CoverageState::partial);
+    CHECK(chunk.failure.reason.view() == "unreadable_directory");
+    CHECK(chunk.items.empty());
+    CHECK(tree.reads.empty()); // the file was not opened as a root
+    CHECK(tree.listed.empty());
+
+    // through the driver the row says so too
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/r/k.pem", 2}, leg, nullptr));
+    const Slice slice = run_slice_rows(std::move(plan), request_with({}, cd::kScanSourceKinds));
+    CHECK(any_row_has(slice, "coverage|scan:/r/k.pem|"));
+    CHECK(any_row_has(slice, "partial|unreadable_directory"));
+}
+
 TEST_CASE("scan names: a path of 4,096 bytes is read whole and one of 4,097 is partial|name_too_long with no row",
           "[certificates_scan][gaps]") {
     // "/r" and 19 directories of 200 bytes put the file's directory at 3,821 bytes
@@ -3112,6 +3142,8 @@ TEST_CASE("scan parser: a refused line makes the root partial and the good lines
     const Walked d = scan_walk(dss);
     CHECK(d.items.empty());
     CHECK(has_gap(d, "partial", "format_unsupported"));
+    REQUIRE(d.gaps.size() == 1);
+    CHECK(d.gaps[0].at == "/r/x.pub"); // the unsupported file is named
     // the same line in a file reached by the sniff: the sniff hits on the text of the line and the parser then says why
     FakeTree sniffed;
     sniffed.files["/r/keys.txt"] = "# old keys\n" + dss_line() + "\n";
@@ -3820,6 +3852,7 @@ TEST_CASE("scan passwords: a home below a machine root is read without the deliv
     const Slice svc = scan_srv("/srv/svc/k.p12", accounts);
     CHECK_FALSE(any_row_has(svc, "operator_password"));
     CHECK(has_coverage(coverage_of(svc), "partial", "keystore_locked"));
+    CHECK(any_row_has(svc, "gap|scan:/srv|keystore_locked|/srv/svc/k.p12")); // the locked file is named
     // the control: an account table that is not whole opens nothing with the password
     const auto unread = std::make_shared<const scan::Accounts>(scan::linux_accounts(std::nullopt, {}));
     CHECK_FALSE(any_row_has(scan_srv("/srv/app/k.p12", unread), "operator_password"));
