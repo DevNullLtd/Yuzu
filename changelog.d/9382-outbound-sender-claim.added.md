@@ -1,0 +1,1 @@
+- **Outbound sender, part 1 (#9382).** The server can claim a queued outbound request on the leader, record a durable send intent, send it once through the outbound transport and settle the result, and recovers claims left by a crash without ever sending twice. Nothing can submit a request yet. See `docs/outbound-sender.md`.

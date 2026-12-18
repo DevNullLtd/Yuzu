@@ -122,6 +122,8 @@ public:
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
     /// was not set or is another attempt's. Not fenced: it only lowers a flag.
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
+    /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
+    [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
 
 private:
     void refresh_gauges() const;

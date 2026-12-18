@@ -6,15 +6,17 @@ shipped pack, [`outbound-pack-format.md`](outbound-pack-format.md)) to send, to 
 Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-store.md)) and
 queues them through one door, the enqueue service.
 
-Nothing sends a request yet and there is no way to submit one. The sender and the submit surface
-are later releases. This page describes what a queued request is and the rules the queue keeps.
+There is no way to submit a request yet: the submit surface is a later release. The sender takes a
+queued request, repeats the checks below and sends it ([outbound sender](outbound-sender.md)), but
+with nothing to submit, a running server sends nothing. This page describes what a queued request is
+and the rules the queue keeps.
 
 ## States
 
 | State | Meaning |
 |---|---|
 | `pending` | queued, not yet claimed |
-| `sending` | claimed by a sender (later release) |
+| `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
 | `retry_wait` | not sent or not delivered; waits to be tried again (later release) |
 | `needs_resolution` | the outcome is unknown; waits for an operator (later release) |
 | `delivered`, `dead`, `cancelled`, `abandoned` | finished (later release) |
@@ -41,7 +43,8 @@ The enqueue service refuses a submit, and stores nothing, when:
 6. the audit store cannot store the `attempted` row. No row, no queued request.
 
 Every one of these checks is advisory. A connection can be paused, changed or deleted after the
-check, so the sender (a later release) must repeat each of them on the claimed request. Nothing here opens a credential.
+check, so the sender repeats each of them on the claimed request ([outbound
+sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a credential.
 
 ## Caller key and deduplication
 
@@ -77,9 +80,11 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   retention release adds a delete. Variables can hold `Personal`-class values, and they are not
   encrypted at rest. A credential is never in them: it is injected at send time.
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
-  between the two stores). The sender will end each as `dead` with the reason `connection_removed`.
+  between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
-- **Nothing sends and nothing submits yet.**
+- **Nothing submits yet**, so nothing is sent ([outbound sender](outbound-sender.md)).
+- **A `dead` or `expired` request keeps its caller key.** To try the same payload again after one, the
+  submitter uses a new caller key: a repeat of the old key returns the first request.
 
 ## Audit
 
