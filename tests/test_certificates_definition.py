@@ -429,8 +429,9 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
                       _text(REPO_ROOT / "server" / "core" / "src" / "sensitive_instruction_params.hpp"))
         for name in params:
             self.assertNotIn("default", params[name], "no parameter has a default")
-        for token in ("bad_family", "unknown_implementation", "bad_cursor", "no_source_here"):
+        for token in ("bad_family", "unknown_implementation", "no_source_here"):
             self.assertIn(token, _text(PROTOCOLS_ACTION) + _text(PROTOCOLS_MODEL))
+        self.assertIn("bad_cursor", _text(DISCOVER))  # the cursor check is the driver's
 
     def test_the_reason_and_resolve_tables_are_the_headers(self):
         columns = {c["name"]: c for c in _protocols()["spec"]["result"]["columns"]}

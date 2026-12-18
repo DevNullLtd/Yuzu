@@ -623,7 +623,6 @@ TEST_CASE("protocols legs: SourceEnd::rows counts the rows the sink accepted, no
     CHECK(offered == 2);    // the second row was offered and refused
     CHECK(end.rows == 1);   // only the first was accepted
     CHECK(end.interrupted);
-    CHECK(source_outcome(end) == SourceOutcome::continuing);
 }
 
 TEST_CASE("protocols legs: 64 oversize includes cause at most kMaxOversizeReads oversize reads", "[protocols][legs]") {
@@ -651,23 +650,6 @@ TEST_CASE("protocols legs: 64 oversize includes cause at most kMaxOversizeReads 
     (void)collect(find(plan_linux(), "linux.nginx"), small);
     CHECK(std::count_if(small.calls.begin(), small.calls.end(),
                         [](const std::string& c) { return c.starts_with("read /etc/nginx/big"); }) == 63); // kMaxSourceFiles less the main read
-}
-
-TEST_CASE("protocols legs: source_outcome reads an interrupted complete source as continuing, never as complete",
-          "[protocols][legs]") {
-    SourceEnd e;
-    CHECK(source_outcome(e) == SourceOutcome::complete);
-    e.interrupted = true;
-    CHECK(source_outcome(e) == SourceOutcome::continuing); // state is still `complete`: it is not final
-    for (const auto state : {CoverageState::partial, CoverageState::inaccessible, CoverageState::unsupported,
-                             CoverageState::not_attempted}) {
-        e.interrupted = false;
-        e.tally = ended_in(state, {}).tally;
-        CHECK(source_outcome(e) != SourceOutcome::complete);
-        CHECK(source_outcome(e) != SourceOutcome::continuing);
-        e.interrupted = true;
-        CHECK(source_outcome(e) == SourceOutcome::continuing);
-    }
 }
 
 TEST_CASE("protocols legs: plan ids are unique within each OS plan", "[protocols][legs]") {

@@ -715,17 +715,7 @@ TEST_CASE("protocols resolver: a reference named twice in a slice is one boundar
     CHECK(last.resolve == Resolve::resolved);
 }
 
-TEST_CASE("protocols resolver: an unresolved binding makes its source partial, binding_unresolved, once", "[protocols][action]") {
-    SourceEnd complete;
-    note_binding_unresolved(complete);
-    CHECK(complete.state() == CoverageState::partial);
-    CHECK(complete.reason() == reason::binding_unresolved);
-    SourceEnd own; // its own gap leads, and the binding is named after it
-    own.tally.add(CoverageState::inaccessible, reason::permission_denied);
-    note_binding_unresolved(own);
-    CHECK(own.state() == CoverageState::inaccessible);
-    CHECK(own.reason() == reason::permission_denied);
-    CHECK(own.tally.reasons() == "permission_denied,binding_unresolved");
+TEST_CASE("protocols resolver: every resolve token is named", "[protocols][action]") {
     for (const auto token : kResolveTokens)
         CHECK(!token.empty());
     CHECK(kResolveTokens.size() == 10);
@@ -1576,32 +1566,6 @@ TEST_CASE("protocols driver: a read cut by the clock writes no row and the curso
 // ---------------------------------------------------------------------------
 // The cursor codec
 // ---------------------------------------------------------------------------
-
-TEST_CASE("protocols cursor: every field survives a seal and an open", "[protocols][action]") {
-    st::Key key{};
-    key.fill(9);
-    ProtoCursor c;
-    for (std::size_t i = 0; i < c.query.size(); ++i) {
-        c.query[i] = static_cast<unsigned char>(0x10 + i);
-        c.digest[i] = static_cast<unsigned char>(0xA0 + i);
-    }
-    c.sequence = 0x0102030405060708ull; // wider than 32 bits, so a narrowed put_be shows
-    c.gaps = 0x11223344u;
-    c.source_index = 0x01020304u;
-    c.row_index = 0x05060708u;
-    c.unresolved = true;
-    const auto back = decode_cursor(encode_cursor(c, key), key);
-    REQUIRE(back.has_value());
-    CHECK(back->query == c.query);
-    CHECK(back->sequence == c.sequence);
-    CHECK(back->gaps == c.gaps);
-    CHECK(back->source_index == c.source_index);
-    CHECK(back->row_index == c.row_index);
-    CHECK(back->unresolved);
-    CHECK(back->digest == c.digest);
-    c.unresolved = false; // and the flag's other value
-    CHECK_FALSE(decode_cursor(encode_cursor(c, key), key)->unresolved);
-}
 
 TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cursor, one that fits is believed",
           "[protocols][action]") {

@@ -185,26 +185,6 @@ struct SourceEnd {
 
 using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
 
-/// What a finished collection means to its caller. `continuing`: the collection was interrupted (the sink
-/// refused a row or the clock ran out), so its state is not final and the source is read again from where it
-/// stopped; it is NEVER read as complete. Every other value is the source's final coverage state. This is the one
-/// place `state` and `interrupted` are read together.
-enum class SourceOutcome { complete, partial, inaccessible, unsupported, not_attempted, continuing };
-
-[[nodiscard]] constexpr SourceOutcome source_outcome(const SourceEnd& e) noexcept {
-    if (e.interrupted)
-        return SourceOutcome::continuing;
-    switch (e.state()) {
-    case CoverageState::complete: return SourceOutcome::complete;
-    case CoverageState::partial: return SourceOutcome::partial;
-    case CoverageState::inaccessible: return SourceOutcome::inaccessible;
-    case CoverageState::unsupported: return SourceOutcome::unsupported;
-    case CoverageState::not_attempted: return SourceOutcome::not_attempted;
-    case CoverageState::continuing: return SourceOutcome::continuing;
-    }
-    return SourceOutcome::partial;
-}
-
 /// How a file's bytes become text. `text`: a UTF-8 byte-order mark is stripped, and a file that starts with a
 /// UTF-16 mark or holds a NUL byte is not parsed (a line walker cannot read it: `unsupported_encoding`).
 /// `xml`: the bytes go to libxml2 as they are, which decodes its own encodings.
