@@ -666,3 +666,82 @@ TEST_CASE("probe lane: a duplicate stays named through its close and is not comp
     CHECK(registry->parked() == 0);
     CHECK_FALSE(registry->stuck(duplicate)); // forgotten once the release returned
 }
+
+// ── a move-only answer ──────────────────────────────────────────────────────
+
+namespace {
+
+/// The threads the payloads of one case were destroyed on.
+struct Dropped {
+    std::mutex mutex;
+    std::vector<std::thread::id> on;
+
+    void add() {
+        const std::lock_guard lock{mutex};
+        on.push_back(std::this_thread::get_id());
+    }
+    std::vector<std::thread::id> read() {
+        const std::lock_guard lock{mutex};
+        return on;
+    }
+};
+
+struct Payload {
+    std::shared_ptr<Dropped> dropped;
+    explicit Payload(std::shared_ptr<Dropped> d) : dropped(std::move(d)) {}
+    ~Payload() { dropped->add(); }
+};
+
+/// Answers one payload that cannot be copied; its destructor can be held, so the stall retires it.
+struct PayloadJob {
+    std::shared_ptr<Dropped> dropped;
+    std::shared_ptr<Hold> hold;
+
+    std::uint64_t held_ticket() const noexcept { return 0; }
+
+    PayloadJob(std::shared_ptr<Dropped> d, std::shared_ptr<Hold> h)
+        : dropped(std::move(d)), hold(std::move(h)) {}
+    PayloadJob(PayloadJob&&) noexcept = default;
+    ~PayloadJob() {
+        if (hold) {
+            hold->entered.set_value();
+            hold->released.wait();
+        }
+    }
+
+    std::unique_ptr<Payload> run(const std::atomic<bool>&) noexcept {
+        return std::make_unique<Payload>(dropped);
+    }
+};
+
+} // namespace
+
+TEST_CASE("probe lane: a move-only answer is delivered once and destroyed on the lane thread when dropped",
+          "[open_descriptors][bounded_os_call][agent]") {
+    auto dropped = std::make_shared<Dropped>();
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto hold = std::make_shared<Hold>();
+    const ProbeKey key{.pid = 10, .created = 100, .value = 4};
+    {
+        ProbeLane<PayloadJob> lane{registry, 4};
+        auto got = lane.ask(key, kLong, [&]() noexcept {
+            return std::optional<PayloadJob>{PayloadJob{dropped, nullptr}};
+        });
+        REQUIRE(got);
+        REQUIRE(*got);
+        CHECK(dropped->read().empty()); // the caller has it, whole
+        got->reset();
+        REQUIRE(dropped->read().size() == 1);
+        CHECK(dropped->read()[0] == std::this_thread::get_id());
+        // A job whose release blocks past the stall: its answer is dropped by the lane thread.
+        const auto late = lane.ask(key, kStall, [&]() noexcept {
+            return std::optional<PayloadJob>{PayloadJob{dropped, hold}};
+        });
+        REQUIRE_FALSE(late);
+        REQUIRE(hold->entered.get_future().wait_for(kLong) == std::future_status::ready);
+        hold->release.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    REQUIRE(dropped->read().size() == 2);
+    CHECK(dropped->read()[1] != std::this_thread::get_id());
+}
