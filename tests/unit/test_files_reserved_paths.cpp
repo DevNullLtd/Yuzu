@@ -1312,3 +1312,14 @@ TEST_CASE("files plugin: find_by_hash does not report a hard link to a reserved 
 }
 
 #endif // !_WIN32 (#8731 cases)
+
+// The skip test of the #8731 walk cases: a tree on tmpfs is not searched (the plugin answers `not_searched`), a
+// tree on ext4 is, and a tmpfs mount over part of an ext4 root decides only the trees under it.
+TEST_CASE("file_search_test::plan_searches: a tree is searched on ext4 and not on tmpfs",
+          "[agent][filesystem_plugin][reserved][walk_cache]") {
+    namespace fst = yuzu::file_search_test;
+    const auto table = fst::Mounts{}.add("/", "ext4", "8:1").add("/tmp", "tmpfs", "0:40", "/", "tmpfs").table();
+    CHECK(fst::plan_searches(table, "/home/ci/build/yuzu_test_x"));
+    CHECK_FALSE(fst::plan_searches(table, "/tmp/yuzu_test_x"));
+    CHECK_FALSE(fst::plan_searches(fst::Mounts{}.add("/", "tmpfs", "0:41", "/", "tmpfs").table(), "/work/yuzu_test_x"));
+}

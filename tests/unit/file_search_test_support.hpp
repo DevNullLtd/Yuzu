@@ -1,7 +1,8 @@
 /**
  * file_search_test_support.hpp -- helpers shared by the file_search unit TUs (driver, volumes, local
  * dispatcher, POSIX shell): a mountinfo table built a line at a time, the row splitter and prefix test, a
- * yuzu_test_ directory under the canonical build root, and a guard that pins agent core's device load reading.
+ * yuzu_test_ directory under the canonical build root, a test of whether the files plugin searches a tree on
+ * this host, and a guard that pins agent core's device load reading.
  * Header-only and inline.
  */
 #pragma once
@@ -9,10 +10,15 @@
 #include "device_load_read.hpp"
 #include "test_helpers.hpp"
 
+#include <file_search_volume_plan.hpp>
 #include <network_fstype.hpp>
+#if defined(__linux__)
+#include <mount_table_read.hpp>
+#endif
 
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -48,6 +54,30 @@ inline bool starts(const std::string& s, const std::string& p) {
     return s.rfind(p, 0) == 0;
 }
 
+/// Whether the files plugin's volume plan over `table` searches `root`, as Linux plans it: some unit holds it. A
+/// root on a filesystem off the allow-list (tmpfs, say) has none, and the plugin answers `not_searched` for it.
+inline bool plan_searches(const yuzu::shared::MountTable& table, const std::string& root) {
+    namespace fsr = yuzu::shared::file_search;
+    return !fsr::build_plan(table, root, fsr::Os::linux_os).units.empty();
+}
+
+/// plan_searches over this host's real mount table, read with the plugin's own keep rule. A case that runs the
+/// loaded plugin over a Fixture and needs the walk's rows skips where this is false: which filesystem holds the
+/// build root or the temp directory is a fact of the host, not of the code under test. Only Linux can be
+/// without a searched tree (a tmpfs workspace); elsewhere the Fixture is on the system disk and this is true.
+inline bool host_searches(const std::filesystem::path& root) {
+#if defined(__linux__)
+    namespace fsr = yuzu::shared::file_search;
+    const std::string r = root.string();
+    const auto table = yuzu::shared::fs_walk::read_mount_table(
+        [&r](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, r, fsr::Os::linux_os); });
+    return table && plan_searches(*table, r);
+#else
+    (void)root;
+    return true;
+#endif
+}
+
 /// Pins agent core's device load reading to a quiet device while it lives, so a case that runs a real slice does
 /// not depend on the host's load; the real reader is restored on destruction. A case that wants another reading
 /// installs its own function after this guard.
@@ -61,17 +91,21 @@ struct QuietDeviceLoad {
     }
 };
 
-/// A directory under the canonical build root (or, with no MESON_BUILD_ROOT, the canonical temp directory),
-/// named `prefix` plus the helpers' process salt, removed afterwards. `prefix` starts with "yuzu_test_".
+/// The canonical build root (MESON_BUILD_ROOT) or, with none, the canonical temp directory.
+inline std::filesystem::path default_fixture_base() {
+    namespace fs = std::filesystem;
+    if (const char* b = std::getenv("MESON_BUILD_ROOT"); b != nullptr && *b != '\0')
+        return fs::canonical(fs::path{b});
+    return fs::canonical(fs::temp_directory_path());
+}
+
+/// A directory under `base` (default: default_fixture_base()), named `prefix` plus the helpers' process salt, removed
+/// afterwards. `prefix` starts with "yuzu_test_".
 struct Fixture {
     std::filesystem::path root;
-    explicit Fixture(const char* prefix) {
+    explicit Fixture(const char* prefix) : Fixture(prefix, default_fixture_base()) {}
+    Fixture(const char* prefix, const std::filesystem::path& base) {
         namespace fs = std::filesystem;
-        fs::path base;
-        if (const char* b = std::getenv("MESON_BUILD_ROOT"); b != nullptr && *b != '\0')
-            base = fs::canonical(fs::path{b});
-        else
-            base = fs::canonical(fs::temp_directory_path());
         root = base / yuzu::test::unique_temp_path(prefix).filename();
         fs::create_directories(root);
         root = fs::canonical(root);
@@ -83,5 +117,23 @@ struct Fixture {
     Fixture(const Fixture&) = delete;
     Fixture& operator=(const Fixture&) = delete;
 };
+
+/// A canonical directory the files plugin searches on this host, for a case that needs the loaded plugin's walk
+/// rows: the build root, else the temp directory, else /var/tmp, the first whose filesystem the plan admits. A
+/// runner may keep its workspace and /tmp on tmpfs, which the plan refuses (`not_searched`, fstype_not_allowed).
+/// nullopt when none is searched: the case then skips, naming the host.
+inline std::optional<std::filesystem::path> searched_fixture_base() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates{default_fixture_base()};
+    std::error_code ec;
+    if (const auto t = fs::canonical(fs::temp_directory_path(), ec); !ec)
+        candidates.push_back(t);
+    if (const auto v = fs::canonical("/var/tmp", ec); !ec)
+        candidates.push_back(v);
+    for (const auto& c : candidates)
+        if (host_searches(c))
+            return c;
+    return std::nullopt;
+}
 
 } // namespace yuzu::file_search_test
