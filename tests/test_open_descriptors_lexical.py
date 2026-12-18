@@ -222,9 +222,21 @@ WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicate
 WIN_STUCK_ANSWER = re.compile(r"\bif\s*\(\s*lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s*\{\s*\.stalled"
                               r"\s*=\s*true\s*\}\s*;")
 WIN_LANE_ANSWER = re.compile(
-    r"\bif\s*\(\s*answered\s*\)\s*return\s*\{\s*\.facts\s*=\s*std\s*::\s*move\s*\(\s*\*\s*answered\s*\)\s*\}"
-    r"\s*;\s*if\s*\(\s*answered\s*\.\s*error\s*\(\s*\)\s*==\s*ProbeMiss\s*::\s*no_job\s*\)\s*return\s*\{\s*"
+    r"\bif\s*\(\s*answered\s*\)\s*return\s+answered\s*->\s*stuck\s*\?\s*sh\s*::\s*WinDescribe\s*\{\s*"
+    r"\.stalled\s*=\s*true\s*\}\s*:\s*sh\s*::\s*WinDescribe\s*\{\s*\.facts\s*=\s*std\s*::\s*move\s*\(\s*"
+    r"answered\s*->\s*facts\s*\)\s*\}\s*;\s*if\s*\(\s*answered\s*\.\s*error\s*\(\s*\)\s*==\s*ProbeMiss\s*::\s*no_job\s*\)\s*return\s*\{\s*"
     r"\.duplicate_err\s*=\s*refused\s*\}\s*;\s*return\s*\{\s*\.stalled\s*=\s*true\s*\}\s*;")
+# A duplicate of the object a stuck probe holds is answered stuck on the lane thread, before the
+# first query (ADR-3008 D3): the one comparison is made in `run`, ahead of `query`, which holds every
+# Nt call, and the factory that makes the duplicate never names it.
+WIN_RUN = re.compile(
+    r"\bProbeAnswer\s+run\s*\(\s*const\s+std\s*::\s*atomic\s*<\s*bool\s*>\s*&\s*retired\s*\)\s*noexcept"
+    r"\s*\{\s*const\s+auto\s+same_object\s*=\s*\[\s*this\s*\]\s*\(\s*void\s*\*\s*a\s*,\s*void\s*\*\s*b\s*\)"
+    r"\s*noexcept\s*\{\s*return\s+nt\s*\.\s*compare\s*\(\s*a\s*,\s*b\s*\)\s*!=\s*FALSE\s*;\s*\}\s*;\s*"
+    r"if\s*\(\s*held\s*&&\s*held\s*->\s*same_as_parked\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*"
+    r"same_object\s*\)\s*\)\s*return\s*\{\s*\.stuck\s*=\s*true\s*\}\s*;\s*"
+    r"return\s*\{\s*\.facts\s*=\s*query\s*\(\s*retired\s*\)\s*\}\s*;")
+WIN_COMPARISON = re.compile(r"\b(?:same_as_parked|compare|CompareObjectHandles)\b")
 # The retired flag is read between the queries.
 WIN_QUERY_ORDER = re.compile(
     r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
@@ -262,8 +274,23 @@ WIN_EXIT_ORDER = re.compile(
 # Both are read after the process snapshot, before any process is opened.
 WIN_ORDER = re.compile(r"\bfetch_system_process_snapshot\s*\(\s*\).*?\bread_endpoint_tables\s*\(\s*\)"
                        r".*?\bfetch_system_handle_snapshot\s*\(\s*\*\s*nt\s*\)", re.S)
-WIN_LITERALS = {"ntdll.dll", "NUL", "NtQuerySystemInformation", "NtQueryVolumeInformationFile",
-                "NtQueryInformationFile", "NtQueryObject", "RtlNtStatusToDosError"}
+WIN_LITERALS = {"ntdll.dll", "kernelbase.dll", "NUL", "NtQuerySystemInformation",
+                "NtQueryVolumeInformationFile", "NtQueryInformationFile", "NtQueryObject",
+                "RtlNtStatusToDosError", "CompareObjectHandles"}
+
+
+def factory_body(ident: str) -> str:
+    """The text of the lambda the lane calls to make the duplicate (empty when it is not found)."""
+    m = WIN_FACTORY.search(ident)
+    if not m:
+        return ""
+    start = ident.index("{", m.start())
+    depth = 0
+    for at in range(start, len(ident)):
+        depth += {"{": 1, "}": -1}.get(ident[at], 0)
+        if depth == 0:
+            return ident[start:at + 1]
+    return ""
 
 
 def win_findings(win: str) -> list[str]:
@@ -299,6 +326,12 @@ def win_findings(win: str) -> list[str]:
     once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
     for member in ("query_system", "volume", "file", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
+    once(r"\bnt\s*\.\s*compare\s*\(", "one handle comparison")
+    once(r'"CompareObjectHandles"', "the comparison is resolved by name", code)
+    once(r"\bsame_as_parked\s*\(", "one same_as_parked")
+    once(WIN_RUN, "the lane thread compares the duplicate with the parked ones before any query")
+    if WIN_COMPARISON.search(factory_body(ident)):
+        out.append(f"{WIN_TU}: the factory names a comparison")
     if not WIN_QUERY_ORDER.search(ident):
         out.append(f"{WIN_TU}: the retired flag is read before the second and the third query")
     once(WIN_SNAPSHOT, "the handle snapshot class is 64")
@@ -385,6 +418,21 @@ def win_self_check(win: str) -> list[str]:
             ("a failed duplication read as stalled",
              swap("return {.duplicate_err = refused};", "return {.stalled = true};"),
              "did not answer reads stalled"),
+            ("the comparison made by the factory",
+             swap("held->hold(::GetCurrentProcessId(),",
+                  "(void)held->same_as_parked(duplicate.get(), same); held->hold(::GetCurrentProcessId(),"),
+             "the factory names a comparison"),
+            ("the comparison after the first query",
+             lambda src: re.sub(
+                 r"(if \(held && held->same_as_parked\(duplicate\.get\(\), same_object\)\)\s*"
+                 r"return \{\.stuck = true\};)(\s*)(return \{\.facts = query\(retired\)\};)",
+                 r"auto first = query(retired);\2\1\2return {.facts = std::move(first)};", src),
+             "before any query"),
+            ("a second comparison", add("nt.compare(x, y);"), "one handle comparison"),
+            ("a second comparison by name", add('p = "CompareObjectHandles";'), "resolved by name"),
+            ("a second same_as_parked", add("held->same_as_parked(p, q);"), "one same_as_parked"),
+            ("no comparison", swap("held->same_as_parked(duplicate.get(), same_object)", "false"),
+             "before any query"),
             ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
             ("no retired read before the second query", swap("if (retired)", "if (false)"),
              "retired flag"),

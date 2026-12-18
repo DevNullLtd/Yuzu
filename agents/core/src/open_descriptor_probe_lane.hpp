@@ -100,11 +100,15 @@ public:
                });
     }
     /// Whether the open duplicate `duplicate` is of the same object as one a retired job still
-    /// holds open: `same_object` is asked of it and each such duplicate, under the registry lock,
-    /// which a close waits for (HeldProbeHandle), so only an open one is compared. A running job's
-    /// duplicate is never compared, and neither is the one with `own_value`.
+    /// holds open: `same_object` (nothrow, `bool(void*, void*)`) is asked of it and each such
+    /// duplicate, under the registry lock, which a close waits for (HeldProbeHandle), so only an
+    /// open one is compared. A running job's duplicate is never compared, and neither is the one
+    /// with `own_value`.
+    template <class Same>
     [[nodiscard]] bool same_as_parked(void* duplicate, std::uint64_t own_value,
-                                      bool (*same_object)(void*, void*) noexcept) const {
+                                      Same&& same_object) const {
+        static_assert(std::is_nothrow_invocable_r_v<bool, Same&, void*, void*>,
+                      "a throw under the registry lock would leave it taken");
         const std::lock_guard lock{mutex_};
         return std::ranges::any_of(held_, [&](const HeldEntry& entry) {
             return entry.parked && entry.value != own_value &&
@@ -191,6 +195,13 @@ public:
     }
     /// The entry's ticket, 0 before `hold`. Fixed when the entry is made, so it is read unlocked.
     [[nodiscard]] std::uint64_t ticket() const noexcept { return entry_ ? (*entry_)->ticket : 0; }
+    /// ProbeRegistry::same_as_parked for `duplicate`, the duplicate this holds the name of: the
+    /// value is fixed when the entry is made, so it is read unlocked.
+    template <class Same>
+    [[nodiscard]] bool same_as_parked(void* duplicate, Same&& same_object) const {
+        return registry_->same_as_parked(duplicate, entry_ ? (*entry_)->value : 0,
+                                         std::forward<Same>(same_object));
+    }
 
 private:
     const std::shared_ptr<ProbeRegistry> registry_;

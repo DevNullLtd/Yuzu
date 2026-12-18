@@ -146,18 +146,22 @@ using NtQuerySystemFn = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 using NtQueryFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
 using NtQueryObjectFn = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 using NtStatusToDosFn = ULONG(NTAPI*)(NTSTATUS);
+/// CompareObjectHandles (kernelbase): whether two handles name one kernel object.
+using CompareHandlesFn = BOOL(WINAPI*)(HANDLE, HANDLE);
 
-/// ntdll's entry points, held by value: what a probe thread calls touches no static storage.
+/// The resolved entry points (ntdll's, and the one handle comparison), held by value: what a probe
+/// thread calls touches no static storage.
 struct NtApi {
     NtQuerySystemFn query_system{};
     NtQueryFileFn volume{};
     NtQueryFileFn file{};
     NtQueryObjectFn object{};
     NtStatusToDosFn to_dos{};
+    CompareHandlesFn compare{};
 };
 
-template <class Fn> Fn nt_symbol(HMODULE ntdll, const char* name) {
-    return reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(ntdll, name)));
+template <class Fn> Fn nt_symbol(HMODULE module, const char* name) {
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(module, name)));
 }
 
 /// Resolved once; null when the module or a symbol is missing.
@@ -171,10 +175,13 @@ const NtApi* nt_api() {
             api.object = nt_symbol<NtQueryObjectFn>(ntdll, "NtQueryObject");
             api.to_dos = nt_symbol<NtStatusToDosFn>(ntdll, "RtlNtStatusToDosError");
         }
+        if (const HMODULE kernelbase = ::GetModuleHandleW(L"kernelbase.dll"))
+            api.compare = nt_symbol<CompareHandlesFn>(kernelbase, "CompareObjectHandles");
         return api;
     }();
     const bool complete =
-        resolved.query_system && resolved.volume && resolved.file && resolved.object && resolved.to_dos;
+        resolved.query_system && resolved.volume && resolved.file && resolved.object &&
+        resolved.to_dos && resolved.compare;
     return complete ? &resolved : nullptr;
 }
 
@@ -334,6 +341,13 @@ struct ProcessBinding {
     }
 };
 
+/// What one probe answers: the facts of its duplicate, or that the duplicate is of an object a stuck
+/// probe still holds, which was then not asked about at all.
+struct ProbeAnswer {
+    sh::WinFileFacts facts;
+    bool stuck{false};
+};
+
 /// The three queries on one duplicate, which the job owns. `run` makes Nt calls on fixed buffers
 /// and allocates nothing: the name goes into the capacity the reader reserved.
 struct WinProbeJob {
@@ -346,7 +360,16 @@ struct WinProbeJob {
     /// The registry ticket of the duplicate this job holds, which a retire marks parked.
     std::uint64_t held_ticket() const noexcept { return held ? held->ticket() : 0; }
 
-    sh::WinFileFacts run(const std::atomic<bool>& retired) noexcept {
+    /// On the lane thread, before any query: a duplicate of the object a stuck probe holds would
+    /// block as that probe does, so it is answered stuck and closed with the job.
+    ProbeAnswer run(const std::atomic<bool>& retired) noexcept {
+        const auto same_object = [this](void* a, void* b) noexcept { return nt.compare(a, b) != FALSE; };
+        if (held && held->same_as_parked(duplicate.get(), same_object))
+            return {.stuck = true};
+        return {.facts = query(retired)};
+    }
+
+    sh::WinFileFacts query(const std::atomic<bool>& retired) noexcept {
         sh::WinFileFacts out = std::move(facts);
         const auto win32_of = [this](std::uint32_t status) {
             return static_cast<std::uint32_t>(nt.to_dos(static_cast<NTSTATUS>(status)));
@@ -388,8 +411,9 @@ struct WinProbeJob {
 };
 
 /// One handle: skipped when it matches a stuck probe or is a duplicate a probe holds, else asked
-/// about on the lane, which has the duplicate made only once a probe thread can take it. Only that
-/// thread closes it: a close can block for as long as the query could.
+/// about on the lane, which has the duplicate made only once a probe thread can take it; that
+/// thread skips it too when it is of the object a stuck probe holds. Only that thread closes it: a
+/// close can block for as long as the query could.
 sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, const NtApi& nt,
                                 const sh::WinHandleEntry& entry, std::uint64_t created) {
     const ProbeKey key{entry.pid, created, entry.value};
@@ -415,7 +439,8 @@ sh::WinDescribe describe_handle(ProbeLane<WinProbeJob>& lane, HANDLE process, co
                 std::move(duplicate), std::move(held), nt, {.name = std::move(name)}};
         });
     if (answered)
-        return {.facts = std::move(*answered)};
+        return answered->stuck ? sh::WinDescribe{.stalled = true}
+                               : sh::WinDescribe{.facts = std::move(answered->facts)};
     if (answered.error() == ProbeMiss::no_job)
         return {.duplicate_err = refused};
     return {.stalled = true}; // no probe thread could take a job, or no answer inside the stall

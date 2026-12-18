@@ -9,6 +9,7 @@
 
 #include "open_descriptor_probe_lane.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -513,4 +514,90 @@ TEST_CASE("probe lane: a mark made for a duplicate that is gone lands on no othe
     registry->unlist(listed);
     registry->unpark();
     CHECK(registry->parked() == 0);
+}
+
+// ── a job that answers stuck ────────────────────────────────────────────────
+
+namespace {
+
+struct MatchAnswer {
+    bool stuck{false};
+};
+
+/// What the Windows probe job does first, over the table above: it asks whether its own duplicate
+/// is of the object a parked probe holds, and answers `stuck` with no query when it is. A job that
+/// goes on queries once, and waits on `gate` there. Its destructor is the one of FakeJob.
+struct MatchJob {
+    std::shared_ptr<Trace> trace;
+    std::unique_ptr<HeldProbeHandle> held;
+    std::uintptr_t value{0}; ///< its duplicate's handle value
+    std::shared_future<void> gate;
+    std::shared_ptr<Hold> hold; ///< keeps the destructor from returning
+
+    std::uint64_t held_ticket() const noexcept { return held ? held->ticket() : 0; }
+
+    MatchJob(std::shared_ptr<Trace> t, std::unique_ptr<HeldProbeHandle> h, std::uintptr_t v,
+             std::shared_future<void> g, std::shared_ptr<Hold> d)
+        : trace(std::move(t)), held(std::move(h)), value(v), gate(std::move(g)), hold(std::move(d)) {}
+    MatchJob(MatchJob&&) noexcept = default;
+    ~MatchJob() {
+        if (!trace)
+            return;
+        if (hold) {
+            hold->entered.set_value();
+            hold->released.wait();
+        }
+        trace->add("close");
+    }
+
+    MatchAnswer run(const std::atomic<bool>&) noexcept {
+        if (held->same_as_parked(handle(value), same_object))
+            return {.stuck = true};
+        trace->add("query");
+        if (gate.valid())
+            gate.wait();
+        return {};
+    }
+};
+
+} // namespace
+
+TEST_CASE("probe lane: a job that answers stuck makes no query and is released on the lane thread",
+          "[open_descriptors][bounded_os_call][agent]") {
+    object_of() = {{8, 1}, {12, 1}};
+    auto registry = std::make_shared<ProbeRegistry>();
+    auto trace = std::make_shared<Trace>();
+    auto hold = std::make_shared<Hold>();
+    std::promise<void> release;
+    const auto make = [&](std::uintptr_t value, std::shared_future<void> gate,
+                          std::shared_ptr<Hold> destructor) {
+        return [=, &registry]() noexcept -> std::optional<MatchJob> {
+            auto held = std::make_unique<HeldProbeHandle>(registry);
+            held->hold(5, value);
+            return MatchJob{trace, std::move(held), value, gate, destructor};
+        };
+    };
+    {
+        ProbeLane<MatchJob> lane{registry, 4};
+        // The first probe's query blocks: it is retired and parked, its duplicate (8) still open.
+        REQUIRE_FALSE(lane.ask({.pid = 10, .created = 100, .value = 4}, kStall,
+                               make(8, release.get_future().share(), nullptr)));
+        CHECK(registry->parked() == 1);
+        // The next handle of that object (duplicate 12) is answered stuck at once; its release then
+        // blocks, so the stall wait ends first and the thread stays counted.
+        const auto second =
+            lane.ask({.pid = 10, .created = 100, .value = 6}, kStall, make(12, {}, hold));
+        REQUIRE_FALSE(second);
+        CHECK(second.error() == ProbeMiss::stalled);
+        REQUIRE(hold->entered.get_future().wait_for(kLong) == std::future_status::ready);
+        CHECK(registry->parked() == 2);
+        CHECK(std::ranges::count(trace->read(), "query") == 1); // the first probe's alone
+        hold->release.set_value();
+        release.set_value();
+    }
+    REQUIRE(registry->wait_idle(soon()) == 0);
+    CHECK(registry->parked() == 0);
+    REQUIRE(trace->closed_on.size() == 2);
+    for (const auto& id : trace->closed_on)
+        CHECK(id != std::this_thread::get_id());
 }
