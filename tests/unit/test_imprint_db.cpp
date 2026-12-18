@@ -2984,7 +2984,7 @@ TEST_CASE("imprint db: a doomed volume root is emptied and kept, and a stale fen
     REQUIRE(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stored);
 
     SettingsChange change;
-    change.excluded_dirs = std::vector<std::string>{"/elsewhere"};
+    change.excluded_dirs = std::vector<std::string>{host_dir("/elsewhere")};
     REQUIRE(s.db->update_settings(change).has_value()); // the settings moved: `fence` is stale
     CHECK(s.db->purge_doomed(fence, s.volume, 10, 1)->stale);
     CHECK(*s.db->doom_dirs(fence, s.volume, top, 1) == FencedWrite::stale);
