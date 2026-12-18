@@ -38,6 +38,13 @@ std::shared_future<void>& stall() {
     return gate;
 }
 
+/// Set by a test hook when its first call is inside the stalled read: the one signal a test waits on before it
+/// lets the caller give up, so the call that stalls is the one the test means and no other.
+std::promise<void>& inside_read() {
+    static std::promise<void> inside;
+    return inside;
+}
+
 std::atomic<int> g_load_reads{0};
 
 yuzu::shared::DeviceLoadReading counted_busy_reading(yuzu::agent::DeviceLoadBaseline&) {
@@ -161,20 +168,42 @@ TEST_CASE("walk read: a read that never returns holds its own volume's slot and 
     stall() = release.get_future().share();
     static std::atomic<int> entered;
     entered = 0;
+    inside_read() = std::promise<void>{};
+    auto inside = inside_read().get_future();
     yuzu::agent::detail::set_walk_read_hook_for_test(+[] {
-        if (entered.fetch_add(1) == 0)
+        if (entered.fetch_add(1) == 0) {
+            inside_read().set_value();
             stall().wait();
+        }
     });
-    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_read_hook_for_test(nullptr); }};
-    const auto stop = std::make_shared<std::atomic<bool>>(true);
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
     const yuzu::agent::WalkVolume hung{"/yuzu_test_hung", {}, {}};
     const yuzu::agent::WalkVolume healthy{"/yuzu_test_healthy", {}, {}};
+    auto first = std::async(std::launch::async, [&] {
+        return yuzu::agent::read_walk_stamp(hung, "/", "x", stop, 10min);
+    });
+    // Declared after `first`: a failing REQUIRE ends the stalled call before the future waits for it.
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    const yuzu::test::ScopeExit cleanup{[&] {
+        *stop = true;
+        open_gate();
+        yuzu::agent::detail::set_walk_read_hook_for_test(nullptr);
+    }};
+    // The caller gives up only once its worker is inside the read, so the call that stalls is this one.
+    REQUIRE(inside.wait_for(60s) == std::future_status::ready);
+    *stop = true;
     yuzu::test::must_return_within(60s, "a stamp stalled on its worker", [&] {
-        CHECK(yuzu::agent::read_walk_stamp(hung, "/", "x", stop, 10min).status == yuzu::agent::BoundedStatus::TimedOut);
+        CHECK(first.get().status == yuzu::agent::BoundedStatus::TimedOut);
     });
     CHECK(yuzu::agent::read_walk_stamp(healthy, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed);
     CHECK(yuzu::agent::read_walk_stamp(hung, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Abandoned);
-    release.set_value();
+    open_gate();
     REQUIRE(yuzu::test::spin_until([&] {
         return yuzu::agent::read_walk_stamp(hung, "/", "x", nullptr, 10s).status == yuzu::agent::BoundedStatus::Completed;
     }));
@@ -271,18 +300,38 @@ TEST_CASE("walk read: a handle hash that never returns holds its own volume's sl
     stall() = release.get_future().share();
     static std::atomic<int> reads;
     reads = 0;
+    inside_read() = std::promise<void>{};
+    auto inside = inside_read().get_future();
     yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] {
-        if (reads.fetch_add(1) == 0)
+        if (reads.fetch_add(1) == 0) {
+            inside_read().set_value();
             stall().wait();
+        }
     });
-    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr); }};
-    const auto stop = std::make_shared<std::atomic<bool>>(true);
+    const auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto first = std::async(std::launch::async, [&] { return yuzu::agent::hash_walk_file(hung, path, {}, stop, 10min); });
+    // Declared after `first`: a failing REQUIRE ends the stalled call before the future waits for it.
+    bool released = false;
+    const auto open_gate = [&] {
+        if (!released) {
+            released = true;
+            release.set_value();
+        }
+    };
+    const yuzu::test::ScopeExit cleanup{[&] {
+        *stop = true;
+        open_gate();
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    }};
+    // The caller gives up only once its worker is inside the read, so the call that stalls is the hung volume's.
+    REQUIRE(inside.wait_for(60s) == std::future_status::ready);
+    *stop = true;
     yuzu::test::must_return_within(60s, "a handle hash stalled on its worker", [&] {
-        CHECK(yuzu::agent::hash_walk_file(hung, path, {}, stop, 10min).kind != yuzu::agent::WalkHashKind::ok);
+        CHECK(first.get().kind != yuzu::agent::WalkHashKind::ok);
     });
     CHECK(yuzu::agent::hash_walk_file(healthy, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok);
     CHECK(yuzu::agent::hash_walk_file(hung, path, {}, nullptr, 30s).kind != yuzu::agent::WalkHashKind::ok);
-    release.set_value();
+    open_gate();
     REQUIRE(yuzu::test::spin_until([&] {
         return yuzu::agent::hash_walk_file(hung, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok;
     }));
