@@ -2847,6 +2847,49 @@ TEST_CASE("imprint db: an exclusion change replaces the operator's rows and rest
     CHECK(s.db->coverage(s.volume)->size() == 3);
 }
 
+TEST_CASE("imprint db: a walk that starts again drops the rows of the earlier walk and its last clean pass",
+          "[imprint][db][volumes]") {
+    Store s{"yuzu_test_imprint_restart_walk_"};
+    const auto fence = fence_now(*s.db);
+    // A standing failed row, two rows pass 3 wrote, and pass 3 as the volume's last clean pass.
+    const auto earlier_walk = [&] {
+        REQUIRE(s.db->record_coverage(s.volume, "/slow", CoverageKind::failed, "dir_unreadable", 1, 2, 0).has_value());
+        REQUIRE(s.db->record_coverage(s.volume, "/g", CoverageKind::gap, "walk_stalled", 0, 2, 3).has_value());
+        REQUIRE(s.db->record_coverage(s.volume, "/f", CoverageKind::failed, "entry_unreadable", 2, 2, 3).has_value());
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE volumes SET coverage_generation = 3");
+    };
+    const auto rows = [&] {
+        std::string out;
+        for (const auto& c : *s.db->coverage(s.volume))
+            out += (out.empty() ? "" : "; ") + c.scope_path + " " + c.reason;
+        return out;
+    };
+    BaselineProgress fresh;
+    fresh.policy = fence.policy;
+    fresh.volume_identity = "id";
+
+    earlier_walk();
+    REQUIRE(*s.db->apply_exclusion_change(fence, s.volume, fresh, {}, {}, 9) == FencedWrite::stored);
+    CHECK(rows() == "/slow dir_unreadable");
+    CHECK(s.db->volume(s.volume)->coverage_generation == 0);
+    const auto facts = *s.db->volume_facts(s.volume);
+    CHECK(facts.gaps == 0);
+    CHECK(facts.failed == 1); // the standing row still counts
+
+    earlier_walk();
+    VolumeSync replaced;
+    replaced.volume_key = "vol-a";
+    replaced.mount_path = "/vol/a";
+    replaced.fs_type = "ext4";
+    replaced.recount = true;
+    replaced.progress = fresh;
+    replaced.notes.push_back({"/vol/a", CoverageKind::gap, "volume_replaced", 0, true});
+    REQUIRE_FALSE(s.db->apply_volume_sync(fence, replaced, 10)->stale);
+    CHECK(rows() == "/slow dir_unreadable; /vol/a volume_replaced"); // the new walk's note is written after the drop
+    CHECK(s.db->volume(s.volume)->coverage_generation == 0);
+}
+
 TEST_CASE("imprint db: a stored directory is purged by row in bounded batches", "[imprint][db][purge]") {
     Store s{"yuzu_test_imprint_purge_"};
     const auto fence = fence_now(*s.db);

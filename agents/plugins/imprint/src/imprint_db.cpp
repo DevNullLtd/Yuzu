@@ -740,10 +740,6 @@ constexpr bool is_count_reason(std::string_view reason) {
     return reason == YUZU_IMPRINT_COUNT_REASON_PLACEHOLDER ||
            reason == YUZU_IMPRINT_COUNT_REASON_UNREADABLE;
 }
-/// The rows that count what a walk could not take, dropped when the walk starts again.
-constexpr const char* kDropCountRowsSql =
-    "DELETE FROM coverage WHERE volume_id = ?1 AND reason IN " YUZU_IMPRINT_COUNT_REASONS;
-
 } // namespace
 
 std::expected<FencedSettings, std::string> ImprintDb::fenced_settings() {
@@ -1299,6 +1295,15 @@ std::expected<void, std::string> run_write(sqlite3* db, const char* sql, const A
     return step_write(db, stmt->get(), sql, args...);
 }
 
+/// A walk that starts again from the root throws the earlier walk away: every row a pass wrote (the counts among
+/// them) and the last clean pass that walk earned go, and nothing of it stands for the tree it will list. Standing
+/// rows (pass 0), written by the policy or the plan, stay.
+std::expected<void, std::string> drop_walk_state(sqlite3* db, int64_t volume_id) {
+    if (auto r = run_write(db, "DELETE FROM coverage WHERE volume_id = ?1 AND pass > 0", volume_id); !r)
+        return r;
+    return run_write(db, "UPDATE volumes SET coverage_generation = 0 WHERE volume_id = ?1", volume_id);
+}
+
 } // namespace
 
 std::expected<VolumeFacts, std::string> ImprintDb::volume_facts_locked(int64_t volume_id,
@@ -1324,8 +1329,9 @@ std::expected<VolumeFacts, std::string> ImprintDb::volume_facts_locked(int64_t v
     if (!doomed)
         return std::unexpected(std::move(doomed.error()));
     f.doomed_dirs = doomed->front().first;
-    // A row is a scope the volume does not vouch for: of a pass before the current one it was retired when this one
-    // ended, so the rows left are the standing ones and this pass's.
+    // A row is a scope the volume does not vouch for. A row of an earlier pass is retired when the current pass ends
+    // (and a walk that starts again drops every pass's rows at once: `drop_walk_state`), so the rows counted are
+    // the standing ones, this walk's and, until this pass ends, the previous pass's.
     const auto rows = select_pairs(
         db_.get(),
         "SELECT CASE kind WHEN 'gap' THEN 0 WHEN 'failed' THEN 1 WHEN 'evicted' THEN 2 ELSE 3 END, count(*) "
@@ -1812,6 +1818,10 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
         }
         if (auto r = doom_dirs_locked(id, sync.doomed); !r)
             return std::unexpected(std::move(r.error()));
+        if (sync.recount) { // the walk starts again: the notes below are the new walk's
+            if (auto r = drop_walk_state(db_.get(), id); !r)
+                return std::unexpected(std::move(r.error()));
+        }
         for (const auto& note : sync.notes) {
             if (auto r = record_coverage_locked(id, note.scope_path, note.kind, note.reason, note.entries, now,
                                                 note.in_pass ? 1 : 0);
@@ -1823,10 +1833,6 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
                                    "DELETE FROM coverage WHERE volume_id = ?1 AND kind = 'failed' AND reason = 'root_unreadable'",
                                    id);
                 !r)
-                return std::unexpected(std::move(r.error()));
-        }
-        if (sync.recount) {
-            if (auto r = run_write(db_.get(), kDropCountRowsSql, id); !r)
                 return std::unexpected(std::move(r.error()));
         }
         if (sync.retract_plan_partial) {
@@ -1862,7 +1868,7 @@ ImprintDb::apply_exclusion_change(const WriteFence& fence, int64_t volume_id, co
                                volume_id);
             !r)
             return std::unexpected(std::move(r.error()));
-        if (auto r = run_write(db_.get(), kDropCountRowsSql, volume_id); !r) // the walk starts again
+        if (auto r = drop_walk_state(db_.get(), volume_id); !r) // the walk starts again
             return std::unexpected(std::move(r.error()));
         for (const auto& note : excluded) {
             if (auto r = record_coverage_locked(volume_id, note.scope_path, note.kind, note.reason, note.entries, now, 0);
