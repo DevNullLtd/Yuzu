@@ -34,7 +34,7 @@ REMOVED = [
 ]
 
 # the names that have one definition each
-ONE_DEFINITION = ["is_gap", "trailer_row", "status_source"]
+ONE_DEFINITION = ["is_gap", "trailer_row", "status_source", "run_action_contained"]
 
 
 def _paths(roots: list[pathlib.Path], prefix: str = "") -> list[pathlib.Path]:
