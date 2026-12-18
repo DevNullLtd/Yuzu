@@ -889,7 +889,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     CHECK(last.gaps[0].reason.view() == "deadline_exceeded");
 }
 
-TEST_CASE("scan unanswered: a read the content reader did not answer reports its cause and ends the source",
+TEST_CASE("scan unanswered: a read the content reader did not answer ends the chunk with its cause and no gap",
           "[certificates_scan][unanswered]") {
     const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
     // the three causes of a bounded call that did not complete, at each read of a file: the sniff, the whole read and the
@@ -901,15 +901,31 @@ TEST_CASE("scan unanswered: a read the content reader did not answer reports its
             tree.files["/r/b.pem"] = leaf;
             tree.files["/r/c.pem"] = leaf;
             tree.unanswered["/r/b.pem"] = cause;
-            const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
-            REQUIRE(walked.items.size() == 1);
-            CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
-            REQUIRE(walked.gaps.size() == 1); // one row, never one per file left
-            CHECK(walked.gaps[0].state == cd::CoverageState::inaccessible);
-            CHECK(walked.gaps[0].reason.view() == cause);
-            CHECK(cd::known_reason(walked.gaps[0].reason.view()));
+            const cd::ReadFn read = cd::file_reader(root_over("/r"), tree.leg());
+            std::vector<cd::Item> before; // what the calls read before the miss
+            cd::Chunk first;
+            std::string position;
+            for (int guard = 0; guard < 100 && first.unanswered.empty(); ++guard) {
+                first = read(position, 256, 1u << 24);
+                REQUIRE(first.ok);
+                for (auto& item : first.items)
+                    before.push_back(std::move(item));
+                position = first.end_position;
+            }
+            REQUIRE(before.size() == 1); // what it read before the miss is delivered
+            CHECK(before[0].occ.store_or_path == "/r/a.pem");
+            CHECK(first.unanswered == cause);
+            CHECK_FALSE(first.finished);
+            CHECK(first.gaps.empty()); // a miss is not a gap: the same call is asked again
             CHECK(tree.unanswered_calls == 1);
             CHECK_FALSE(tree.reads.contains("/r/c.pem")); // no later file is read
+            // asked again at the end position, the file answers and the rest follows
+            tree.unanswered.clear();
+            const Walked rest = walk_all_from(read, first.end_position);
+            REQUIRE(rest.items.size() == 2);
+            CHECK(rest.items[0].occ.store_or_path == "/r/b.pem");
+            CHECK(rest.items[1].occ.store_or_path == "/r/c.pem");
+            CHECK(rest.gaps.empty());
         }
         SECTION("the sniff, cause " + std::string(cause)) {
             FakeTree tree;
@@ -918,11 +934,12 @@ TEST_CASE("scan unanswered: a read the content reader did not answer reports its
             tree.files["/r/c.conf"] = leaf;
             tree.unanswered["/r/a.conf"] = cause;
             cd::FileRoot root = scan_root("/r");
-            const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
-            CHECK(walked.items.empty());
-            REQUIRE(walked.gaps.size() == 1);
-            CHECK(walked.gaps[0].state == cd::CoverageState::inaccessible);
-            CHECK(walked.gaps[0].reason.view() == cause);
+            const cd::Chunk first = cd::file_reader(root, tree.leg())("", 256, 1u << 24);
+            REQUIRE(first.ok);
+            CHECK(first.items.empty());
+            CHECK(first.unanswered == cause);
+            CHECK_FALSE(first.finished);
+            CHECK(first.gaps.empty());
             CHECK(tree.unanswered_calls == 1);
             CHECK(tree.reads.empty()); // the files after it are not sniffed
         }
@@ -936,11 +953,12 @@ TEST_CASE("scan unanswered: a read the content reader did not answer reports its
             };
             cd::FileRoot root = root_over("/r");
             root.verify_multi_chunk = true;
-            const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
-            CHECK(walked.items.empty()); // nothing of a file that was not verified
-            REQUIRE(walked.gaps.size() == 1);
-            CHECK(walked.gaps[0].state == cd::CoverageState::inaccessible);
-            CHECK(walked.gaps[0].reason.view() == cause);
+            const cd::Chunk first = cd::file_reader(root, tree.leg())("", 256, 1u << 24);
+            REQUIRE(first.ok);
+            CHECK(first.items.empty()); // nothing of a file that was not verified
+            CHECK(first.unanswered == cause);
+            CHECK_FALSE(first.finished);
+            CHECK(first.gaps.empty());
             CHECK_FALSE(tree.reads.contains("/r/z.pem"));
         }
     }
@@ -2018,44 +2036,52 @@ bool any_row_has(const Slice& s, std::string_view text) {
 
 } // namespace
 
-TEST_CASE("scan unanswered: the real file source gives the cause and the call reads no other root",
+TEST_CASE("scan unanswered: the real file source ends the slice at its root, and a second miss moves the scan one root on",
           "[certificates_scan][unanswered]") {
     const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    const auto cursor_of = [](const Slice& s) {
+        for (const auto& row : s.rows)
+            if (row.starts_with("cursor|"))
+                return row.substr(7);
+        return std::string{};
+    };
+    const auto plan_of = [](FakeTree& tree) {
+        std::vector<cd::Source> plan;
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            plan.push_back(scan::scan_source({root, 2}, tree.leg(), nullptr));
+        return plan;
+    };
     for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
-        // the source alone: it names the cause on its chunk and is marked as a content reader
-        FakeTree one;
-        one.files["/r1/a.pem"] = leaf;
-        one.unanswered["/r1/a.pem"] = cause;
-        const cd::Source first = scan::scan_source({"/r1", 2}, one.leg(), nullptr);
-        CHECK(first.content_reader());
-        const cd::Chunk chunk = first.read("", 256, 1u << 24);
-        CHECK(chunk.unanswered == cause);
-        CHECK(chunk.finished);
-        CHECK(chunk.items.empty());
-        // two roots after it in one call: one content call in total, and a row for each root
         FakeTree tree;
         for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
             tree.files[path] = leaf;
         tree.unanswered["/r1/a.pem"] = cause;
-        std::vector<cd::Source> plan;
-        for (const char* root : {"/r1", "/r2", "/r3"})
-            plan.push_back(scan::scan_source({root, 2}, tree.leg(), nullptr));
-        const cd::Request req = request_with({}, cd::kScanSourceKinds);
-        const Slice slice = run_slice_rows(std::move(plan), req);
-        REQUIRE(slice.exit_code == 0);
+        // slice 1: the first root's read did not answer: the slice ends there, the root is `continuing` and nothing is a gap
+        const Slice first = run_slice_rows(plan_of(tree), req);
+        REQUIRE(first.exit_code == 0);
         CHECK(tree.unanswered_calls == 1);
         CHECK(tree.reads.empty()); // no file of the other two roots was read
-        for (const char* root : {"/r1", "/r2", "/r3"})
-            CHECK(any_row_has(slice, std::string("coverage|scan:") + root + "|file|inaccessible|" + std::string(cause) + "|"));
-        CHECK(slice.trailer.contains("|coverage=partial|"));
-        // the control: the reader answering, every root is read
+        CHECK(any_row_has(first, "coverage|scan:/r1|file|continuing|"));
+        CHECK_FALSE(any_row_has(first, "|inaccessible|"));
+        CHECK(first.trailer.ends_with("|coverage=partial|gaps=0|not_attempted=0"));
+        const std::string cursor = cursor_of(first);
+        REQUIRE_FALSE(cursor.empty());
+        // slice 2: the same read did not answer again: the root is `inaccessible` with the cause and the scan reads on
+        const cd::Request again = request_with({{"cursor", cursor}}, cd::kScanSourceKinds);
+        const Slice second = run_slice_rows(plan_of(tree), again);
+        REQUIRE(second.exit_code == 0);
+        CHECK(tree.unanswered_calls == 2);
+        CHECK(any_row_has(second, std::string("coverage|scan:/r1|file|inaccessible|") + std::string(cause) + "|"));
+        CHECK(any_row_has(second, "coverage|scan:/r2|file|complete|"));
+        CHECK(any_row_has(second, "coverage|scan:/r3|file|complete|"));
+        CHECK(tree.reads.size() == 2);
+        CHECK(second.trailer.ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+        // the control: the reader answering, every root is read in one slice
         FakeTree answered;
         for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
             answered.files[path] = leaf;
-        std::vector<cd::Source> whole;
-        for (const char* root : {"/r1", "/r2", "/r3"})
-            whole.push_back(scan::scan_source({root, 2}, answered.leg(), nullptr));
-        const Slice read = run_slice_rows(std::move(whole), req);
+        const Slice read = run_slice_rows(plan_of(answered), req);
         CHECK(answered.reads.size() == 3);
         CHECK(read.trailer.ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     }

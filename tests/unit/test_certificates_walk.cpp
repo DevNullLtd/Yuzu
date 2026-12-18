@@ -3133,7 +3133,7 @@ TEST_CASE("walk stages: a certificate under a discover root, a scan root and a d
     CHECK(std::ranges::count_if(a.rows, [&](const auto& r) { return r.starts_with("bytes|" + id + "|"); }) >= 1);
 }
 
-TEST_CASE("walk pace: a paced source is the same kind of read as the one it wraps", "[certificates_walk][unanswered]") {
+TEST_CASE("walk pace: a paced source keeps the read it wraps and paces each call", "[certificates_walk][unanswered]") {
     cd::FileRoot root;
     root.id = "walk:/r";
     root.kind = "disk";
@@ -3148,13 +3148,9 @@ TEST_CASE("walk pace: a paced source is the same kind of read as the one it wrap
     store.id = "store";
     store.kind = "machine";
     store.read = [](const std::string&, std::size_t, std::size_t) { return cd::Chunk{}; };
-    REQUIRE(file.content_reader());
-    REQUIRE_FALSE(store.content_reader());
     int paces = 0;
     const std::vector<cd::Source> paced = cw::paced_sources({file, store}, [&] { ++paces; }, {});
     REQUIRE(paced.size() == 2);
-    CHECK(paced[0].content_reader());
-    CHECK_FALSE(paced[1].content_reader());
     (void)paced[1].read("", 1, 1);
     CHECK(paces == 1); // the wrapper still paces
 }

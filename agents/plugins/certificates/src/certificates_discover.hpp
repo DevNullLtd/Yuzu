@@ -197,20 +197,16 @@ struct Chunk {
     /// The action's stop cut this read: the items it holds are written (a text item is written whatever the stop says),
     /// then the slice ends and `end_position` is where the next slice starts. A source with nothing to deliver returns none.
     bool interrupted = false;
-    /// Set only by a file source: the cause (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) of a
-    /// content read the content reader did not answer, which ended the source. Empty: every read of it was answered.
+    /// The cause (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) of a call this read made and the
+    /// bounded call did not answer (a file's content read, a listing, a registry read). `items` are what was read before
+    /// it, `finished` is false and `end_position` is where the read asks again. The driver ends the slice at the source;
+    /// the source's first read of the next slice that does not answer either makes the source `inaccessible` with the
+    /// cause, and the cursor moves one source on. Empty: every call of this read was answered.
     std::string unanswered;
 };
 
-/// The read of one source. `content_reader` marks one that reads file content through the leg's content reader (what
-/// file_reader returns): once such a read went unanswered, the slice driver asks no other content reader for the rest
-/// of the call. A read built from a callable has no mark; copying and moving carry it, and wrapping one is the
-/// wrapper's to carry (paced_sources does).
-struct ReadFn : std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)> {
-    using Base = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
-    using Base::Base;
-    bool content_reader = false;
-};
+/// The read of one source: the chunk that starts at `position`, at most `max_items` items and `max_bytes` of them.
+using ReadFn = std::function<Chunk(const std::string& position, std::size_t max_items, std::size_t max_bytes)>;
 
 struct Source {
     std::string id;
@@ -222,7 +218,6 @@ struct Source {
     /// What its coverage row counts: `objects` (the certificates written from it) or, for a source that delivers text
     /// items, the unit of its rows (a closed token, written through the row sanitiser).
     std::string unit = "objects";
-    [[nodiscard]] bool content_reader() const noexcept { return read.content_reader; }
 };
 
 /// A source that only answers with a coverage status: a root, a store or a step the shell could not take. It reads
@@ -1251,8 +1246,7 @@ struct Located {
         std::optional<Found> found;
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
-        bool ended = false; // a read the content reader did not answer: the file's gap is the source's one row and no later file is read
-        std::string unanswered_cause; // that read's cause, when it is one of the closed reasons
+        std::string unanswered_cause; // the cause of a read the content reader did not answer, when it is one of the closed reasons
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
         limits.paged_dirs = root.paged_dirs;
@@ -1279,11 +1273,10 @@ struct Located {
         // count raised, and the third cut consumes the file as a gap. True: the walk stops at this file.
         const auto tries_remain = [&] { return resume->tries + 1 < kMaxReadTries; };
         // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
-        // abandoned) ends the source: its gap row names the cause, and a call made after it would meet the same answer.
+        // abandoned) is no verdict on the file: the chunk reports its cause and the driver asks this read again (below).
         const auto note_unanswered = [&](rd::ReadStatus status, std::string_view cause) {
             if (status != rd::ReadStatus::unanswered)
                 return;
-            ended = true;
             if (const auto gap = detail::read_gap(status, cause); gap && gap->state == CoverageState::inaccessible)
                 unanswered_cause = gap->reason.str();
         };
@@ -1579,6 +1572,12 @@ struct Located {
             res.stop = fsw::Stop::budget_time;
             res.position = resume->pos;
         }
+        if (found && !unanswered_cause.empty()) { // nothing from this walk is kept: the same read is asked again, at the same position
+            chunk.finished = false;
+            chunk.unanswered = std::move(unanswered_cause);
+            chunk.end_position = detail::encode_file_pos({resume->pos, resume->skip, resume->stamp, resume->count, resume->tries});
+            return chunk;
+        }
         if (retry) { // nothing from this walk is kept: the next slice walks to the same file from the same position
             chunk.interrupted = true;
             chunk.finished = false;
@@ -1641,8 +1640,7 @@ struct Located {
             chunk.interrupted = !chunk.finished && stop_seen;
             return chunk;
         }
-        chunk.finished = ended; // the next read finds what follows, or nothing; an unanswered read ends the source
-        chunk.unanswered = std::move(unanswered_cause);
+        chunk.finished = false; // the next read finds what follows, or nothing
         for (auto& g : found->parsed.gaps) { // each gap of a file names the file
             if (g.at.empty())
                 g.at = found->path;
@@ -1691,7 +1689,6 @@ struct Located {
         }
         return chunk;
     };
-    reader.content_reader = true;
     return reader;
 }
 
@@ -1791,6 +1788,9 @@ struct CursorState {
     /// The source the cursor stands in has already been counted as a gap, so a later slice that finds another gap in it
     /// does not count it again.
     bool source_counted = false;
+    /// The slice ended in this source on a read that did not answer (Chunk::unanswered): the source's first read of the
+    /// next slice that does not answer either makes it `inaccessible`, and the cursor moves one source on.
+    bool missed = false;
     std::uint32_t source_index = 0;
     std::string position;
     std::array<unsigned char, 16> pending_occ{}; ///< the occ_id (raw) of the occurrence being written; zero for none
@@ -1836,7 +1836,7 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     body += static_cast<char>(kCursorVersion);
     body += static_cast<char>(c.stage);
     body += static_cast<char>(c.plan_set ? 1 : 0);
-    body += static_cast<char>(c.source_counted ? 1 : 0);
+    body += static_cast<char>((c.source_counted ? 1 : 0) | (c.missed ? 2 : 0));
     body.append(reinterpret_cast<const char*>(c.query.data()), c.query.size());
     body.append(reinterpret_cast<const char*>(c.plan.data()), c.plan.size());
     detail::put_be(body, c.sequence, 8);
@@ -1868,11 +1868,12 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     const auto stage = detail::get_be(*body, at, 1);
     const auto plan_set = detail::get_be(*body, at, 1);
     const auto counted = detail::get_be(*body, at, 1);
-    if (!stage || !plan_set || *plan_set > 1 || !counted || *counted > 1)
+    if (!stage || !plan_set || *plan_set > 1 || !counted || *counted > 3)
         return std::nullopt;
     c.stage = static_cast<std::uint8_t>(*stage);
     c.plan_set = *plan_set == 1;
-    c.source_counted = *counted == 1;
+    c.source_counted = (*counted & 1) != 0;
+    c.missed = (*counted & 2) != 0;
     if (body->size() - at < c.query.size() + c.plan.size())
         return std::nullopt;
     std::copy_n(body->data() + at, c.query.size(), c.query.begin());
@@ -1900,7 +1901,7 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     if (!row || at != body->size())
         return std::nullopt;
     c.pending_row = static_cast<std::uint32_t>(*row);
-    if (!c.plan_set && (c.source_counted || !detail::all_zero(c.pending_occ) || c.pending_row != 0 || c.source_index != 0 ||
+    if (!c.plan_set && (c.source_counted || c.missed || !detail::all_zero(c.pending_occ) || c.pending_row != 0 || c.source_index != 0 ||
                         !c.position.empty() || std::ranges::any_of(c.plan, [](unsigned char b) { return b != 0; })))
         return std::nullopt; // a stage whose plan was not built has no hash, index, position or pending row
     return c;
@@ -1959,6 +1960,13 @@ struct SliceResult {
     /// A coverage row this slice wrote is a gap, whether or not an earlier slice already counted that source in the
     /// trailer's `gaps`.
     bool slice_gap = false;
+    /// The cause of the first read this slice made that did not answer (Chunk::unanswered), empty when every read did.
+    std::string unanswered;
+
+    /// What the governor counts the slice as: `ok` when no coverage row of it named a gap and every read answered,
+    /// `gapped` otherwise. A read that did not answer is no gap yet (the next slice asks it again) but the slice did not
+    /// read what it was given, and a content slot a reader holds shows in the count and in the log.
+    [[nodiscard]] bool whole() const noexcept { return !slice_gap && unanswered.empty(); }
 };
 
 namespace detail {
@@ -2012,8 +2020,7 @@ struct SliceRun {
     std::uint32_t not_attempted = 0; ///< sources not attempted, over the whole call so far
     bool slice_gap = false;          ///< a coverage row this slice wrote is a gap
     std::size_t plan_sources = 0;    ///< sources in the plans of the stages this slice built, after the kind filter
-    // The cause of the first content read of this call the content reader did not answer, across every source and stage
-    // of the call; empty: none. A later call starts with none, so the reader is asked again.
+    // The cause of the first read of this slice that did not answer, across every source and stage; empty: none.
     std::string unanswered;
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
@@ -2180,6 +2187,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         at.pending_row = resume->pending_row;
     }
     bool source_done = false;
+    bool first_read = true; // this slice's first read of the source: the one a missed read of the last slice is asked again by
     while (!source_done && !s.ended) {
         if (env.stop && env.stop()) { // between two reads: a deadline ends the slice
             end_in_source(s, run, si, at.position, at);
@@ -2224,7 +2232,18 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         }
         if (s.ended)
             break;
-        if (chunk.finished) {
+        if (!chunk.unanswered.empty()) {
+            // A call this read made did not answer: the rows before it are written and the read is asked again at the
+            // next slice. When that slice's first read of the source made no progress and did not answer either, the
+            // source is `inaccessible` with the cause and the cursor moves one source on.
+            if (first_read && resume && resume->missed && chunk.items.empty()) {
+                run.tally.add(CoverageState::inaccessible, reason_of(chunk.unanswered));
+                source_done = true;
+            } else {
+                end_in_source(s, run, si, chunk.end_position, at);
+                s.next.missed = true;
+            }
+        } else if (chunk.finished) {
             source_done = true;
         } else if (chunk.interrupted) { // the action's stop cut this read: the next slice starts where it says
             end_in_source(s, run, si, chunk.end_position, at);
@@ -2234,6 +2253,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         } else {
             at.position = chunk.end_position;
         }
+        first_read = false;
     }
     if (!s.ended && run.tally.state() != CoverageState::complete && run.tally.entries().empty())
         run.tally.add(CoverageState::complete, "read_failed");
@@ -2260,6 +2280,7 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
     ans.result.slice_gap = s.slice_gap;
+    ans.result.unanswered = s.unanswered;
     for (const SourceRun& run : s.runs)
         s.write(sc::coverage_row(run.id, run.kind, sc::token(run.tally.state()), run.tally.reasons(), run.objects, run.unit));
     if (s.failed) {
@@ -2380,14 +2401,7 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
                 run.kind = src.kind;
                 run.unit = src.unit;
                 run.counted_before = resumed && cur.source_counted;
-                if (src.content_reader() && !s.unanswered.empty()) {
-                    // the content reader did not answer an earlier read of this call: this file source is a gap with the
-                    // same cause, counted like any failed source, and the reader is not asked again. A store, a keychain
-                    // and a firmware source read through their own calls and are still read.
-                    run.tally.add(CoverageState::inaccessible, reason_of(s.unanswered));
-                } else {
-                    detail::read_source(s, src, si, resumed ? &cur : nullptr, run);
-                }
+                detail::read_source(s, src, si, resumed ? &cur : nullptr, run);
                 detail::count_source(s, run, si);
                 s.runs.push_back(std::move(run));
             }

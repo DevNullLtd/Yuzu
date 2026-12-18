@@ -379,7 +379,6 @@ struct WalkCtx {
         return plan;
     for (cd::Source& s : plan)
         if (s.read) {
-            const bool content_reader = s.read.content_reader; // the wrapper is the same kind of read as what it wraps
             s.read = [inner = std::move(s.read), pace, stop](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
                 bool halted = false;
                 if (!cd::pace_allows(pace, stop, halted)) {
@@ -391,7 +390,6 @@ struct WalkCtx {
                 }
                 return inner(position, max_items, max_bytes);
             };
-            s.read.content_reader = content_reader;
         }
     return plan;
 }

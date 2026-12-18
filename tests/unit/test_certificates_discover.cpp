@@ -1156,7 +1156,7 @@ TEST_CASE("discover slices: one source failing leaves the others' rows and posit
         CHECK(ans2.trailer().contains("|coverage=partial|")); // the first slice's gap is carried by the cursor
     // ... but the counter is per slice: only the slice whose own rows name a gap counts `gapped`
     const auto outcome = [](const cd::SliceResult& r) {
-        return yuzu::certificates_governor::outcome_of(r.status, r.reason, !r.slice_gap);
+        return yuzu::certificates_governor::outcome_of(r.status, r.reason, r.whole());
     };
     CHECK(outcome(many.front().result) == yuzu::certificates_governor::Outcome::gapped);
     for (std::size_t i = 1; i < many.size(); ++i)
@@ -2828,7 +2828,7 @@ TEST_CASE("file source dir_rule: a skipped directory is neither opened nor repor
     CHECK(run_to_end(root, open).paths.size() == 4);
 }
 
-TEST_CASE("file source: a read the content reader did not answer is one row with its cause and the source ends there",
+TEST_CASE("file source: a read the content reader did not answer ends its chunk at the file with the cause, and what came before stands",
           "[certificates_discover][unanswered]") {
     for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
         DirRuleTree tree;
@@ -2836,22 +2836,40 @@ TEST_CASE("file source: a read the content reader did not answer is one row with
         tree.unanswered["/r/b.pem"] = cause;
         cd::FileRoot root = one_object_root("/r");
         root.depth = 2;
-        const DirRuleRun run = run_to_end(root, tree);
-        CHECK(run.paths == std::vector<std::string>{"/r/a.pem"});
-        REQUIRE(run.gaps.size() == 1);
-        CHECK(run.gaps[0].state == cd::CoverageState::inaccessible);
-        CHECK(run.gaps[0].reason.view() == cause);
-        CHECK(cd::known_reason(run.gaps[0].reason.view()));
-        // the one call that went unanswered is the last: the files after it were never asked for
-        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem"});
-        // the control: every file answered, every file read
-        DirRuleTree answered;
-        answered.files = tree.files;
-        CHECK(run_to_end(root, answered).paths.size() == 4);
+        const cd::ReadFn read = cd::file_reader(root, tree.leg());
+        const cd::Chunk first = read("", 256, 1u << 24);
+        REQUIRE(first.ok);
+        CHECK(first.items.size() == 1); // /r/a.pem
+        CHECK(first.unanswered.empty());
+        const cd::Chunk miss = read(first.end_position, 256, 1u << 24);
+        REQUIRE(miss.ok);
+        CHECK(miss.unanswered == cause);
+        CHECK(cd::known_reason(miss.unanswered));
+        CHECK(miss.items.empty());
+        CHECK(miss.gaps.empty()); // no verdict on the file: the read is asked again, never a gap
+        CHECK_FALSE(miss.finished);
+        CHECK(miss.end_position == first.end_position); // the same position, so the same file is read next
+        // asked again at that position it answers the same, and no file after it is asked for
+        CHECK(read(miss.end_position, 256, 1u << 24).unanswered == cause);
+        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem", "/r/b.pem"});
+        // the reader answers: the walk goes past the file, and every file after it is read
+        tree.unanswered.clear();
+        std::size_t objects = 0;
+        std::string position = miss.end_position;
+        for (int guard = 0; guard < 20; ++guard) {
+            const cd::Chunk c = read(position, 256, 1u << 24);
+            REQUIRE(c.ok);
+            CHECK(c.unanswered.empty());
+            objects += c.items.size();
+            if (c.finished)
+                break;
+            position = c.end_position;
+        }
+        CHECK(objects == 3); // b, c and sub/d
     }
 }
 
-TEST_CASE("discover slice: the first content read the reader did not answer ends the file sweep of the call",
+TEST_CASE("discover slice: a read that did not answer ends the slice at its source, and a second miss moves the cursor one source on",
           "[certificates_discover][unanswered]") {
     for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
         DirRuleTree tree;
@@ -2866,39 +2884,95 @@ TEST_CASE("discover slice: the first content read the reader did not answer ends
             s.id = std::string("file:") + root;
             s.kind = "file";
             s.read = cd::file_reader(one_object_root(root), leg);
-            REQUIRE(s.content_reader());
             plan.push_back(std::move(s));
         }
-        plan.push_back(keyed("store:one", "machine", store)); // a store reads through its own call: it is still read
-        REQUIRE_FALSE(plan.back().content_reader());
+        plan.push_back(keyed("store:one", "machine", store));
         const auto req = request_of();
         const auto env = env_for(req, &plan);
+        const auto coverage_of = [](const Answer& a) {
+            std::map<std::string, std::vector<std::string>> rows; // source id -> its coverage row's columns
+            for (const auto& row : a.rows)
+                if (row.starts_with("coverage|"))
+                    rows[col(row)[1]] = col(row);
+            return rows;
+        };
         const auto answers = run_all(env);
-        REQUIRE(answers.size() == 1);
-        // one content call in total, however many file sources the plan holds
-        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem"});
-        std::map<std::string, std::vector<std::string>> rows; // source id -> its coverage row's columns
-        for (const auto& row : answers[0].rows)
-            if (row.starts_with("coverage|"))
-                rows[col(row)[1]] = col(row);
+        REQUIRE(answers.size() == 2);
+        // slice 1: the first read of /a did not answer: nothing after it is read, the source is `continuing`, no gap
+        auto rows = coverage_of(answers[0]);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows["file:/a"][3] == "continuing");
+        CHECK(rows["file:/a"][4] == "-");
+        CHECK(answers[0].trailer().ends_with("|coverage=partial|gaps=0|not_attempted=0"));
+        CHECK_FALSE(answers[0].result.slice_gap);
+        CHECK(answers[0].result.unanswered == cause);
+        // the counter: no gap yet, but the slice did not read what it was given, so it is `gapped`
+        CHECK_FALSE(answers[0].result.whole());
+        CHECK(yuzu::certificates_governor::outcome_of(answers[0].result.status, answers[0].result.reason, answers[0].result.whole()) ==
+              yuzu::certificates_governor::Outcome::gapped);
+        CHECK_FALSE(answers[0].cursor().empty());
+        // slice 2: the same first read did not answer again: /a is `inaccessible` with the cause, and the rest is read
+        rows = coverage_of(answers[1]);
         REQUIRE(rows.size() == 4);
-        for (const char* id : {"file:/a", "file:/b", "file:/c"}) { // one row each, the cause the first read gave
-            REQUIRE(rows.contains(id));
-            CHECK(rows[id][3] == "inaccessible");
-            CHECK(rows[id][4] == cause);
-        }
-        CHECK(rows["store:one"][3] == "complete");
-        CHECK(rows["store:one"][5] == "objects=1");
+        CHECK(rows["file:/a"][3] == "inaccessible");
+        CHECK(rows["file:/a"][4] == cause);
+        for (const char* id : {"file:/b", "file:/c", "store:one"})
+            CHECK(rows[id][3] == "complete");
+        CHECK(answers[1].trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+        CHECK(answers[1].result.slice_gap);
+        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem", "/a/x.pem", "/b/y.pem", "/c/z.pem"}); // one retry, no blanket mark
         CHECK(store.page_calls >= 1);
-        CHECK(answers[0].trailer().find("|coverage=partial") != std::string::npos); // never a complete answer
-        // a new call starts clean: with the reader answering, every file source reads
-        tree.unanswered.clear();
-        tree.read_log.clear();
-        const auto next = run_all(env_for(req, &plan));
-        REQUIRE(next.size() == 1);
-        CHECK(tree.read_log == std::vector<std::string>{"/a/x.pem", "/b/y.pem", "/c/z.pem"});
-        CHECK(next[0].trailer().find("|coverage=complete") != std::string::npos);
     }
+}
+
+TEST_CASE("discover slice: a read that did not answer and answers at the next slice leaves a complete source and no gap",
+          "[certificates_discover][unanswered]") {
+    DirRuleTree tree;
+    tree.files = {{"/a/x.pem", "x"}, {"/b/y.pem", "y"}};
+    tree.unanswered["/a/x.pem"] = "abandoned_call_pending";
+    std::vector<cd::Source> plan;
+    for (const char* root : {"/a", "/b"}) {
+        cd::Source s;
+        s.id = std::string("file:") + root;
+        s.kind = "file";
+        s.read = cd::file_reader(one_object_root(root), tree.leg());
+        plan.push_back(std::move(s));
+    }
+    const auto req = request_of();
+    const auto env = env_for(req, &plan);
+    const Answer first = run(env, req);
+    REQUIRE_FALSE(first.cursor().empty());
+    tree.unanswered.clear(); // the reader recovered
+    const Answer next = run(env, request_of({{"cursor", first.cursor()}}));
+    CHECK(next.cursor().empty());
+    CHECK(next.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+    CHECK_FALSE(next.result.slice_gap);
+    CHECK(next.result.unanswered.empty());
+    CHECK(next.result.whole());
+    CHECK_FALSE(first.result.whole()); // the slice that missed is the one counted `gapped`
+    for (const auto& row : next.rows)
+        if (row.starts_with("coverage|"))
+            CHECK(col(row)[3] == "complete");
+}
+
+TEST_CASE("discover slice: a cursor that stands on a missed read is sealed with it, and no other cursor holds it",
+          "[certificates_discover][unanswered]") {
+    cd::CursorState c;
+    c.source_counted = true;
+    c.missed = true;
+    const auto round = cd::decode_cursor(cd::encode_cursor(c, test_key()), test_key());
+    REQUIRE(round.has_value());
+    CHECK(round->missed);
+    CHECK(round->source_counted);
+    c.source_counted = false;
+    const auto only = cd::decode_cursor(cd::encode_cursor(c, test_key()), test_key());
+    REQUIRE(only.has_value());
+    CHECK(only->missed);
+    CHECK_FALSE(only->source_counted);
+    cd::CursorState between; // a cursor between two stages names no source, so none can have missed
+    between.plan_set = false;
+    between.missed = true;
+    CHECK_FALSE(cd::decode_cursor(cd::encode_cursor(between, test_key()), test_key()).has_value());
 }
 
 TEST_CASE("file source: the reader of an image's ranges keeps the cause of a read that went unanswered",
