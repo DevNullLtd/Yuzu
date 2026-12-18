@@ -31,8 +31,8 @@ step 8 leaves no `attempt` row.
 | 8 | **Send intent**: the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
 | 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send. |
 | 10 | **Send** with a 30 second deadline. |
-| 11 | **Classify** the result and map it to a state (below). |
-| 12 | **Wipe** the injected header value. The next attempt rebuilds and injects again from scratch. |
+| 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
+| 12 | **Classify** the result and map it to a state (below). |
 | 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A stale settle writes only the late result to the `attempt` row. |
 | 14 | **Outcome audit** row `outbound.request.outcome`, then the `audit_owed` flag is cleared. |
 
@@ -101,7 +101,7 @@ nothing else.
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`, at most one row per connection and reason every 5 minutes) |
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |
 
-The principal is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
+The principal of the first three rows is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
 number and fixed reason names. They never hold a variable value, a caller key, a credential, the
 wire key or any text the vendor sent. If the outcome audit row cannot be stored after a settle, the
 request is not touched and never sent again: `audit_owed` stays set.
@@ -116,7 +116,7 @@ request is not touched and never sent again: `audit_owed` stays set.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
   key.
 - Request variables are kept in plain text in the queue until retention arrives.
-- One request at a time, one thread; a dead connection's queue is worked through in order.
+- One request at a time on one thread, so a send in flight delays every request behind it.
 
 ## For the operator
 
