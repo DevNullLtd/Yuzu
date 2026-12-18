@@ -1,23 +1,63 @@
 #pragma once
 
 /**
- * win_held_file.hpp -- the two steps every bounded call on a file the caller holds open starts with
- * (the handle hash and the tag attribute calls): a duplicate of the caller's handle, and what a handle says
- * about its file. Internal to agent-core; Windows only (no OS call is made off Windows).
+ * win_held_file.hpp -- what every bounded call on a file the caller holds open shares (the handle hash and
+ * the tag attribute calls): a duplicate of the caller's handle, what a handle says about its file, and, for the
+ * hash, the digest cache one caller may hand to the flow. Internal to agent-core. The cache hook is portable (a
+ * test on any OS feeds it); the calls that make an OS call exist on Windows only.
  */
 
-#ifdef _WIN32
-
 #include <yuzu/agent/win_file_hash.hpp> // HandleHashFacts
+
+#include <fs_read.hpp> // fs_read::FileStamp
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace yuzu::agent::win::detail {
+
+/// The digests a caller of the handle hash keeps for the files it has hashed, as two closures over a stamp. The
+/// flow asks `lookup` at ONE point: after the held handle's refusals and size limit, the one data-right open,
+/// the data handle's refusals, the same-file check and its size limit, and before the first read. A hit
+/// answers `ok` with that digest and no bytes read, so a hit is only ever given for a file this request could
+/// have read. `store` runs once, for an `ok` hash only, with the stamp the digest was taken at. The closures own
+/// what they touch: they run on a worker.
+struct HeldHashCache {
+    std::function<std::optional<std::string>(const yuzu::shared::fs_read::FileStamp& stamp)> lookup;
+    std::function<void(const yuzu::shared::fs_read::FileStamp& stamp, const std::string& hex)> store;
+};
+
+/// Test seam: hash_file_handle_for_test over the same flow, with `cache` handed to it (copied to the worker).
+/// For test binaries only. No default arguments.
+YUZU_EXPORT HandleHashResult hash_file_handle_with_cache_for_test(
+    SingleFlightSlot& slot, std::unique_ptr<HandleHashOps> ops, const HeldHashCache& cache, std::uint64_t max_bytes,
+    std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
+    const yuzu::shared::file_search::GovernorLimits& pace);
+
+} // namespace yuzu::agent::win::detail
+
+#ifdef _WIN32
 
 #include <fs_walk_win.hpp>
 #include <win_no_reparse_open.hpp> // NoReparseHandle: the owner of the duplicate
 
-#include <cstdint>
 #include <expected>
-#include <optional>
 
 namespace yuzu::agent::win::detail {
+
+/// The whole hash of the file behind `held`, on the calling thread, which is a worker of agent-core: `held` is a
+/// handle the caller keeps open for the call and owns (it is queried, never read, and never closed here); the
+/// one data-right open is a new file object of the call's own, closed before this returns. Every refusal, the
+/// one reopen, the same-file check and the stamps before and after are those of hash_file_handle_bounded;
+/// `cache` is null for no cache. No privilege is enabled and nothing is logged.
+[[nodiscard]] HandleHashResult hash_held_file_on_worker(HANDLE held, std::uint64_t max_bytes,
+                                                        std::chrono::steady_clock::time_point stop_at,
+                                                        const std::atomic<bool>* cancel, const HeldHashCache* cache);
 
 /// A duplicate of the caller's handle, made on the calling thread (the only thread on which the caller's handle
 /// is known to be open): null or INVALID_HANDLE_VALUE is ERROR_INVALID_HANDLE, a failed DuplicateHandle is its

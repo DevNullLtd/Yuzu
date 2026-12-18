@@ -258,7 +258,7 @@ PROFILE_HELPERS = re.compile(r"\b(enumerate_profile_list|enumerate_profile_recor
 # calling thread after the worker is done.
 HANDLE_HASH_OPS_OWNER = re.compile(
     r"os_ops\(yuzu::win::NoReparseHandle\s+(\w+)\)[^{]*\{\s*const\s+auto\s+os\s*=\s*std::make_shared<OsFile>\(\)\s*;"
-    r"\s*os->held\s*=\s*std::move\(\1\)\s*;")
+    r"\s*os->duplicate\s*=\s*std::move\(\1\)\s*;\s*os->held\s*=\s*os->duplicate\.get\(\)\s*;")
 HANDLE_HASH_OPS_CALL = re.compile(r"\bos_ops\(\s*std::move\(\s*\w+\s*\)\s*\)")
 HANDLE_HASH_UNIT = ("include/yuzu/agent/win_file_hash.hpp", "src/win_file_hash.cpp", "src/win_held_file.hpp")
 HANDLE_HASH_FORBIDDEN = re.compile(
@@ -800,7 +800,8 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         source_text = self.core[source]
-        for old, new in (("os->held = std::move(held_in);", "os->held = held_in;"),
+        for old, new in (("os->duplicate = std::move(held_in);", "os->duplicate = held_in;"),
+                         ("os->held = os->duplicate.get();", "os->held = INVALID_HANDLE_VALUE;"),
                          ("os_ops(std::move(held))", "os_ops(held)"),
                          ("yuzu::win::NoReparseHandle held_in", "std::shared_ptr<OsFile> held_in")):
             weakened = source_text.replace(old, new)
