@@ -192,6 +192,8 @@ struct Chunk {
     bool changed = false;   ///< a keyed store changed between its two passes
     bool restarted = false; ///< a file's stamp moved: this read restarted from the file's start
     std::vector<SourceStatus> gaps; ///< gaps met while reading: each makes the source partial
+    /// A source that keeps its own tally (protocols) hands it over whole, counts included: folded in after the gaps.
+    sc::CoverageTally tally;
     /// The action's stop cut this read: the items it holds are written (a text item is written whatever the stop says),
     /// then the slice ends and `end_position` is where the next slice starts. A source with nothing to deliver returns none.
     bool interrupted = false;
@@ -2110,6 +2112,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
             run.tally.add(g.state, g.reason);
             write_gap_row(s, run, g);
         }
+        run.tally.merge(chunk.tally);
         for (std::size_t ii = 0; ii < chunk.items.size() && !s.ended; ++ii) {
             Item& item = chunk.items[ii];
             if (!item.row.empty())

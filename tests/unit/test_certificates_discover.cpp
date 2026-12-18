@@ -581,6 +581,26 @@ TEST_CASE("discover text items: the rows of a read the stop cut are written befo
     CHECK(two.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
 
+TEST_CASE("discover chunk: a source's own tally is folded into its coverage row with its counts",
+          "[certificates_discover][tally]") {
+    cd::Source s;
+    s.id = "t";
+    s.kind = "machine";
+    s.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.tally.add(cd::CoverageState::partial, cd::reason_of("value_over_bound"));
+        c.tally.add(cd::CoverageState::partial, cd::reason_of("value_over_bound"));
+        c.tally.add(cd::CoverageState::complete, cd::reason_of("absent"));
+        return c;
+    };
+    std::vector<cd::Source> plan;
+    plan.push_back(std::move(s));
+    const auto req = request_of();
+    const Answer a = run(env_for(req, &plan), req);
+    CHECK(coverage_by_source(a).at("t") == std::vector<std::string>{"machine", "partial", "value_over_bound*2,absent", "objects=0"});
+    CHECK(a.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
 TEST_CASE("discover plan: a call whose plan holds no source answers ok with no_source_here and reads complete",
           "[certificates_discover][empty]") {
     const auto req = request_of();
