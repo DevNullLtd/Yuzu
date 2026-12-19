@@ -58,9 +58,10 @@ schema change.
 10. **No foreign key across stores.** A deleted connection leaves its requests; the sender ends them
     `dead` with the reason `connection_removed`.
 11. **`audit_owed`** is in the schema from v1 and written `false` here. The design is that the sender
-    sets it in the same statement that settles a request and clears it once the outcome audit row is
-    stored, so an audit failure after a send cannot cause a second send; that is the sender's
-    release, not this one.
+    sets it in the statement that settles a request (a denial release and a reclaim to
+    `needs_resolution` also set it) and clears it once that attempt's outcome audit row is stored,
+    so a failed audit write after an effect never causes a second send of that request. A request
+    that settles to `retry_wait` is sent again by design. That is the sender's release, not this one.
 
 ## Consequences
 

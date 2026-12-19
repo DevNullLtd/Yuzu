@@ -6,26 +6,28 @@ shipped pack, [`outbound-pack-format.md`](outbound-pack-format.md)) to send, to 
 Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-store.md)) and
 queues them through one door, the enqueue service.
 
-Nothing sends a request yet and there is no way to submit one. The sender and the submit surface
-are later releases. This page describes what a queued request is and the rules the queue keeps.
+There is no way to submit a request yet: the submit surface is a later release. The sender takes a
+queued request, repeats the checks below and sends it ([outbound sender](outbound-sender.md)), but
+with nothing to submit, a running server sends nothing. This page describes what a queued request is
+and the rules the queue keeps.
 
 ## States
 
 | State | Meaning |
 |---|---|
 | `pending` | queued, not yet claimed |
-| `sending` | claimed by a sender (later release) |
-| `retry_wait` | not sent or not delivered; waits to be tried again (later release) |
-| `needs_resolution` | the outcome is unknown; waits for an operator (later release) |
-| `delivered`, `dead`, `cancelled`, `abandoned` | finished (later release) |
+| `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
+| `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
+| `needs_resolution` | the outcome is unknown; the sender puts a request here, and no operator action to resolve it ships before a later release |
+| `delivered`, `dead` | finished (the sender settles a request into one of these) |
+| `cancelled`, `abandoned` | finished (later release: nothing moves a request here yet) |
 | `expired` | finished unsent: it was not sent before its expiry |
 
-The store provides two moves in this release: a new request is `pending`, and `expire_due` turns a
-`pending` or `retry_wait` request whose expiry has passed into `expired` with the reason
-`expired_unsent`. Nothing calls `expire_due` yet (the sender, a later release, will), so no request
-expires on its own until then. A request that is `sending` never expires: its attempt finishes
-first. The full table of allowed moves is in `outbound_request.hpp` and is checked by a test over
-every pair of states.
+A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
+expiry has passed into `expired` with the reason `expired_unsent`; the sender's tick calls it. A request that is `sending` never expires: its attempt
+finishes first. The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
+request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
+`outbound_request.hpp` and is checked by a test over every pair of states.
 
 ## What a submit checks
 
@@ -43,7 +45,8 @@ The enqueue service refuses a submit, and stores nothing, when:
 6. the audit store cannot store the `attempted` row. No row, no queued request.
 
 Every one of these checks is advisory. A connection can be paused, changed or deleted after the
-check, so the sender (a later release) must repeat each of them on the claimed request. Nothing here opens a credential.
+check, so the sender repeats each of them on the claimed request ([outbound
+sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a credential.
 
 ## Caller key and deduplication
 
@@ -82,9 +85,11 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   retention release adds a delete. Variables can hold `Personal`-class values, and they are not
   encrypted at rest. A credential is never in them: it is injected at send time.
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
-  between the two stores). The sender will end each as `dead` with the reason `connection_removed`.
+  between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
-- **Nothing sends and nothing submits yet.**
+- **Nothing submits yet**, so nothing is sent ([outbound sender](outbound-sender.md)).
+- **A `dead` or `expired` request keeps its caller key.** To try the same payload again after one, the
+  submitter uses a new caller key: a repeat of the old key returns the first request.
 
 ## Audit
 

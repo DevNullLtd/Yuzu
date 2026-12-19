@@ -1,9 +1,9 @@
 # Outbound requests
 
 The server can hold queued outbound requests: calls to a configured
-[outbound connection](outbound-connections.md) that a later release will send. In this release
-there is no way to submit a request, no REST or MCP surface and no dashboard page, and nothing
-sends. What exists is the store and the rules of the queue, described for developers in
+[outbound connection](outbound-connections.md) that the server's sender sends. In this release
+there is no way to submit a request, no REST or MCP surface and no dashboard page, so nothing
+can be sent. What exists is the store and the rules of the queue, described for developers in
 [`docs/outbound-requests.md`](../outbound-requests.md).
 
 ## What you will see

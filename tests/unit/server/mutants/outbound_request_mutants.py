@@ -72,7 +72,7 @@ MUTANTS = [
     ("09-paused-check-removed", "outbound_enqueue_service.cpp", [
         ("if (connection->paused)", "if (false && connection->paused)")]),
     ("10-allowed-check-removed", "outbound_enqueue_service.cpp", [
-        ("if (!allows(*connection, request.pack, request.definition_id))", "if (false)")]),
+        ("if (!connection->allows(request.pack, request.definition_id))", "if (false)")]),
     ("11-schema-probe-removed", "outbound_request_store.cpp", [
         ("if (!schema_sound(lease.get()))", "if (false && !schema_sound(lease.get()))")]),
     ("12-pack-digest-not-bound", "outbound_enqueue_service.cpp", [
@@ -107,8 +107,8 @@ MUTANTS = [
 ]
 WIRING_MUTANTS = [
     ("21-request-store-not-reset-before-connection-store",
-     "        outbound_request_store_.reset();\n        outbound_connection_store_.reset();", 
-     "        outbound_connection_store_.reset();"),
+     "        outbound_request_store_.reset();\n        // The mismatch sink captures this and the audit throttle: cleared with the store still\n        // alive, as the codec hook is below.\n        if (outbound_connection_store_)\n            outbound_connection_store_->set_binding_mismatch_sink({});\n        outbound_connection_store_.reset();",
+     "        // The mismatch sink captures this and the audit throttle: cleared with the store still\n        // alive, as the codec hook is below.\n        if (outbound_connection_store_)\n            outbound_connection_store_->set_binding_mismatch_sink({});\n        outbound_connection_store_.reset();\n        outbound_request_store_.reset();"),
     ("22-service-reset-after-request-store",
      "        outbound_enqueue_service_.reset();\n        outbound_submit_backend_.reset();\n        outbound_request_store_.reset();",
      "        outbound_request_store_.reset();\n        outbound_enqueue_service_.reset();\n        outbound_submit_backend_.reset();"),
