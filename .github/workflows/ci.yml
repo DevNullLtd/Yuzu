@@ -2984,6 +2984,9 @@ jobs:
           # bam\State\UserSettings, CI run 43294719354, #7637), which SKIPs even with "1"; a refusal to open bam\State
           # for reading has not been measured and still FAILs.
           YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS: "1"
+          # A case whose fixture needs a volume this runner may not give (a stamp the descriptor hash trusts, alternate
+          # data streams) FAILs instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
           # The fixtures' key-name scope (YUZU_TEST_REGISTRY_SCOPE) is the job-level env above.
         run: |
           if [[ "${{ matrix.build_type }}" == "debug" ]]; then

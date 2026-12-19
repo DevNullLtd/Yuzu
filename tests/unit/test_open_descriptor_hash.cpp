@@ -1078,7 +1078,7 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
         const WinHandle holder = open_for_read(first.file.path, kShareAll);
         REQUIRE(holder);
         if (!volume_trusted(holder))
-            SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+            YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
         value = value_of(holder);
         first_index = listed_file_index(holder);
         REQUIRE(first_index != 0);
@@ -1116,7 +1116,7 @@ TEST_CASE("a limit under a cached file's size is too_large, and a request that f
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
     const auto token = fresh_token();
     const auto first = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
     REQUIRE(first.outcome == DescriptorHashOutcome::ok);
@@ -1142,7 +1142,7 @@ TEST_CASE("after a cache hit, a holder that shares nothing makes the next call s
         const WinHandle holder = open_for_read(file.file.path, kShareAll);
         REQUIRE(holder);
         if (!volume_trusted(holder))
-            SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+            YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
         REQUIRE(yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s).outcome ==
                 DescriptorHashOutcome::ok);
         CHECK(yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s).from_cache);
@@ -1174,11 +1174,11 @@ TEST_CASE("an alternate stream of a file is named_stream and stores nothing; the
     const WinHandle held_a = open_stream(L":yuzu_test_a", stream_a);
     const WinHandle held_b = open_stream(L":yuzu_test_b", stream_b);
     if (!held_a || !held_b)
-        SKIP("the temp volume holds no alternate data streams");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume holds no alternate data streams");
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
 
     const auto token = fresh_token();
     const auto on_a = yuzu::agent::hash_open_descriptor(handle_request(held_a, token), 20s);
@@ -1203,7 +1203,7 @@ TEST_CASE("a delete by the file's owner while the hash holds its data handle suc
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        SKIP("the temp volume's stamp is not trusted: no digest is given on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
     bool deleted = false;
     const yuzu::agent::win::detail::HeldHashCache cache{
         .lookup = [&deleted, path = file.file.path](const sh::fs_read::FileStamp&) -> std::optional<std::string> {
