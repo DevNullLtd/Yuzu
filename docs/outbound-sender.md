@@ -189,10 +189,12 @@ row through the same path, so its row reads `outbound.request.outcome` with the 
 
 The flag is one boolean per request. If an attempt settles to `retry_wait` and its audit write
 fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a reconciler
-pass runs. The reconciler then writes one row, from the stored columns of the row's current state
-and reason, and that row describes the held claim; the earlier attempt gets no row. Delivered, dead
-and needs-resolution rows are never claimed again, so their rows are exact, and no send and no
-state change follows from the reconciler. The `attempt` rows keep every attempt's result.
+pass runs. A give-back to `retry_wait` keeps the stored reason while the flag is set, so the
+reconciler writes one row, from the stored columns, with the earlier attempt's reason; the attempt
+number on it is the later claim's, and the earlier attempt gets no row of its own. A later claim
+that ends `dead` or `needs_resolution` writes its own reason, and the row describes that outcome.
+Delivered, dead and needs-resolution rows are never claimed again, so their rows are exact, and no
+send and no state change follows from the reconciler. The `attempt` rows keep every attempt's result.
 
 ## Recovery
 
@@ -233,6 +235,10 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   the probes that class B and C need are not built, because the one pack in this release is class D.
   Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
   of that later work. No operator action to resolve a `needs_resolution` request ships before PR 1.9.
+- **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
+  `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
+  so a wrong or rotated credential delays every request queued behind it until an operator fixes it
+  or the hold ends; see "Spacing".
 - **Spacing and holds are memory only.** After a restart or a handover a queued request can get one
   more throttle answer; see "Spacing".
 - **The reconciler can write a second row** (at least once), and a request holds one flag, not one
@@ -278,7 +284,7 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 ## Lifetimes
 
 What the sender and its wiring borrow, and what is cleared or joined before the owner goes
-(`server.cpp`, `stop()`; the seam gate checks 15 and 16 cover the order of the joins and resets).
+(`server.cpp`, `stop()`; the seam gate checks 15 to 17 cover the order of the joins and resets).
 
 | Borrower | Borrows | Ended by |
 |---|---|---|

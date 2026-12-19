@@ -973,8 +973,12 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // A request with an attempt row is never released: it may have been sent, so only a
         // settle or the reclaim ends it.
+        // When the audit flag is already set, a give-back to retry_wait keeps the stored reason
+        // (it belongs to the earlier attempt's outcome, which the reconciler still owes a row
+        // for); a release to dead always writes its own reason.
         const std::string sql =
-            "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = $4, "
+            "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = CASE WHEN "
+            "r.audit_owed AND $3 = 'retry_wait' THEN r.outcome_reason ELSE $4 END, "
             "next_attempt_at = CASE WHEN $3 = 'retry_wait' THEN now() + make_interval(secs => "
             "$5::double precision) ELSE r.next_attempt_at END, audit_owed = r.audit_owed OR "
             "$6::boolean, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "

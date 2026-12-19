@@ -404,7 +404,6 @@ inline constexpr std::string_view kRejectedByVendor = "rejected_by_vendor";
 inline constexpr std::string_view kNotSent = "not_sent";
 inline constexpr std::string_view kNoEffect = "no_effect";
 inline constexpr std::string_view kAmbiguousSend = "ambiguous_send";
-inline constexpr std::string_view kEffectAssumed = "effect_assumed";
 inline constexpr std::string_view kSenderException = "sender_exception";
 inline constexpr std::string_view kAuthFailed = "auth_failed";
 inline constexpr std::string_view kThrottled = "throttled";

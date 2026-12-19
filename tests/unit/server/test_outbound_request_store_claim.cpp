@@ -462,6 +462,43 @@ TEST_CASE("request store[pg]: release_unsent returns an unsent claim, or ends it
     CHECK(f.column(other.id, "state") == "sending");
 }
 
+TEST_CASE("request store[pg]: a give-back keeps the reason of an owed audit row, else replaces it",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("owed");
+    f.enqueue("plain");
+    f.enqueue("owed_dead");
+    const auto owed = f.claim();
+    const auto plain = f.claim();
+    const auto owed_dead = f.claim();
+    // A flag left by an earlier attempt that ended retry_wait with a reason of its own.
+    for (const auto* id : {&owed.id, &owed_dead.id})
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, outcome_reason = "
+              "'earlier_reason' WHERE id = '" +
+              *id + "'");
+
+    ReleaseSpec paced;
+    paced.to = S::RetryWait;
+    paced.reason = "paced";
+    paced.delay = std::chrono::seconds{1};
+    CHECK(f.store->release_unsent(owed.id, *owed.attempt_token, paced, fence()).value());
+    CHECK(f.column(owed.id, "state") == "retry_wait");
+    CHECK(f.column(owed.id, "outcome_reason") == "earlier_reason"); // kept: the flag is set
+    CHECK(f.column(owed.id, "audit_owed") == "true");
+
+    CHECK(f.store->release_unsent(plain.id, *plain.attempt_token, paced, fence()).value());
+    CHECK(f.column(plain.id, "outcome_reason") == "paced"); // replaced: no flag set
+    CHECK(f.column(plain.id, "audit_owed") == "false");
+
+    ReleaseSpec to_dead;
+    to_dead.to = S::Dead;
+    to_dead.reason = "connection_removed";
+    CHECK(f.store->release_unsent(owed_dead.id, *owed_dead.attempt_token, to_dead, fence()).value());
+    CHECK(f.column(owed_dead.id, "state") == "dead");
+    CHECK(f.column(owed_dead.id, "outcome_reason") == "connection_removed"); // dead keeps its own
+    CHECK(f.column(owed_dead.id, "audit_owed") == "true");
+}
+
 TEST_CASE("request store[pg]: the table refuses an impossible sending row",
           "[pg][outbound_request][outbound_claim]") {
     Fixture f;
