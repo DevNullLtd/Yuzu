@@ -378,7 +378,11 @@ constexpr std::string_view kRevocationSources[] = {
     "list_revocation_sources", "get_revocation_source", "register_revocation_source",
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
-constexpr std::array<ToolFamily, 43> kFamilies{{
+// Outbound connections: the reads only. MCP has no tool that changes one.
+constexpr std::string_view kOutboundConnections[] = {"list_outbound_connections",
+                                                     "get_outbound_connection"};
+
+constexpr std::array<ToolFamily, 44> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
     {"Instructions & schedules", "instruction definitions (read, create, edit, delete, import, "
@@ -505,6 +509,9 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
                            "the server may fetch for them (registration only; nothing is fetched "
                            "or judged yet)",
      kRevocationSources},
+    {"Outbound connections", "read the configured outbound HTTPS destinations and what each "
+                             "may be used for (creating and changing them is REST only)",
+     kOutboundConnections},
 }};
 
 }  // namespace
