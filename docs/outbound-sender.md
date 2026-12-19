@@ -161,7 +161,7 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
   key.
 - Request variables are kept in plain text in the queue until retention arrives. The `attempt`
-  rows (one per send, including each retry of a not-sent answer) are kept too: they have no
+  rows (one per send intent, including each retry of a not-sent answer) are kept too: they have no
   retention until PR 1.10.
 - One request at a time on one thread, so a send in flight delays every request behind it.
 - **Real-socket cases are not tested here.** A 503, a reset before the first byte and an oversized
