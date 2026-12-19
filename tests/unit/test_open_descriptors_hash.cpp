@@ -296,6 +296,10 @@ TEST_CASE("stable read: a stream that is not done by the deadline is a timeout",
     CHECK(slow.reads == 0); // the deadline is read before the first chunk
 }
 
+// The number ADR-3008 states for the whole-second rule. A change to it is a change to that document, and it
+// fails here until the code and the document agree.
+static_assert(kWholeSecondSettle == 2);
+
 TEST_CASE("stable read: a stamp in whole seconds is believed only once it is old enough",
           "[open_descriptors][open_descriptors_hash][agent]") {
     const auto whole = [](std::int64_t change_age) {
