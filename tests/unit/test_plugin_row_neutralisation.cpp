@@ -17,6 +17,8 @@
 #include <update_source_trust_parsers.hpp>
 #include <wmi_rows.hpp>
 
+#include "sync_source_device_ci.hpp"
+
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -298,6 +300,38 @@ TEST_CASE("network_config arp, cache_entry and dns_stats rows keep their field c
     CHECK(nc::format_cache_line_row("x\\") == "cache_entry|x/");
     CHECK(nc::format_arp_row("eth0", "10.0.0.1", "aa:bb:cc:dd:ee:ff", "static") ==
           "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|static");
+}
+
+TEST_CASE("network_config adapter and arp rows decode to the same cells in the server and device_ci readers",
+          "[plugin][row][8152]") {
+    namespace nc = yuzu::network_config;
+    // name written -> name read: a pipe, a backslash before a pipe, a trailing backslash (written
+    // as `/`), an empty name and a lone pipe.
+    const struct {
+        std::string name;
+        std::string read;
+    } names[] = {{"a|b", "a|b"}, {"a\\|b", "a\\|b"}, {"a\\", "a/"}, {"a\\|", "a\\|"},
+                 {"", ""},       {"|", "|"}};
+    const std::string mac = "aa:bb:cc:dd:ee:01";
+    for (const auto& n : names) {
+        CAPTURE(n.name);
+        const auto adapter = nc::format_adapter_row(n.name, mac, "1000", "up", nc::AdapterKind::tunnel);
+        const auto cells = server_split(adapter);
+        REQUIRE(cells.size() == 6);
+        CHECK(cells[1] == n.read);
+        CHECK(cells[2] == mac);
+
+        yuzu::agent::CiPluginOutputs out;
+        out.adapters = adapter;
+        const auto record = yuzu::agent::build_device_ci_record(out);
+        CHECK(record.nic_count == "1");
+        CHECK(record.primary_mac == mac);
+
+        const auto arp = server_split(nc::format_arp_row(n.name, "10.0.0.1", mac, "dynamic"));
+        REQUIRE(arp.size() == 5);
+        CHECK(arp[1] == n.read);
+        CHECK(arp[3] == mac);
+    }
 }
 
 TEST_CASE("installed_apps user_app row covers the system and brew tags", "[plugin][row][wp11]") {
