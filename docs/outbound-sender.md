@@ -28,7 +28,7 @@ step 8 leaves no `attempt` row.
 | 5 | **Open the credential** on that snapshot. A scheme `none` connection has none. |
 | 6 | **Render** from the request's stored variables, the connection's path prefix and a wire key derived from the request id and generation. A render fault is terminal. |
 | 7 | **Prepare and inject**: the transport request is built and the credential header added. The transport still vets every resolved address. |
-| 8 | **Claim room, then send intent**: first the claim must have room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends); if not, the request is held (`claim_too_short`) with no audit row and no `attempt` row, and the claim is released to `retry_wait`. Then the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
+| 8 | **Claim room, then send intent**: first the claim must have room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends); if not, the request is held (`claim_too_short`): the claim is released to `retry_wait` and the throttled held row (`outbound.request.authorization_revoked`, result `held`) is written, but no `send_intent` audit row and no `attempt` row. Then the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
 | 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send, by the same arithmetic as the check before step 8 (the clock moves between the two). This is stricter than the spec, which only needs the claim to be live: a request that starts late is held, not sent. The narrow case where the room runs out only after the intent was written is not a hold: the `attempt` row exists, so the claim expires and the request ends `needs_resolution`. |
 | 10 | **Send** with a 30 second deadline. |
 | 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
@@ -102,7 +102,7 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 
 | Action | When |
 |---|---|
-| `outbound.request.send_intent` | before the intent insert, always |
+| `outbound.request.send_intent` | before the intent insert, once per send that gets that far (not for a `claim_too_short` hold) |
 | `outbound.request.outcome` | after a settle |
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled) |
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |

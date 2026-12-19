@@ -335,8 +335,8 @@ private:
             spdlog::warn("outbound_sender: request {}: leadership lost before the intent", rec_.id);
             return BeforeSend::Stop;
         }
-        // A send that cannot finish inside its claim is held before anything is written: no
-        // intent audit row, no attempt row. The same check runs again after the intent.
+        // A send that cannot finish inside its claim is held before the intent: the claim is
+        // released and the held audit row is written, but no intent audit row and no attempt row. The same check runs again after the intent.
         if (!claim_has_room())
             return refuse(SendRefusal::ClaimTooShort);
         if (!audit(kIntentAction, "attempted", base_detail()))
