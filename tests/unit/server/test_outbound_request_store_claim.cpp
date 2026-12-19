@@ -844,11 +844,18 @@ TEST_CASE("request store[pg]: a retry_wait request waits for its turn like any o
           "[pg][outbound_request][outbound_claim]") {
     Fixture f;
     const auto a1 = f.enqueue("a1", 7);
-    f.enqueue("a2", 7);
+    const auto a2 = f.enqueue("a2", 7);
     const auto rec = f.claim();
     REQUIRE(rec.id == a1);
-    finish(f, rec, S::RetryWait); // back to retry_wait, due in 0 s (no delay given)
-    // a1 is the oldest due request again and nothing of connection 7 is sending
+    finish(f, rec, S::RetryWait); // back to retry_wait, due again at once (no delay given)
+    // a2 has waited longer than the retried a1, so it goes next; a1 then waits behind it.
+    const auto next = f.claim();
+    CHECK(next.id == a2);
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.column(a1, "state") == "retry_wait");
+    finish(f, next);
     CHECK(f.claim().id == a1);
 }
 

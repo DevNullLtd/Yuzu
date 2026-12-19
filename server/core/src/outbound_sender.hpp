@@ -8,7 +8,8 @@
 /// started. Up to kSenderWorkers workers run at once, but the store hands a connection to one
 /// worker at a time (at most one request `sending` per connection).
 ///
-/// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; reauthorise on one
+/// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; the spacing check (a
+/// connection that is still waiting gets the claim back unsent); reauthorise on one
 /// snapshot of the connection; re-validate the row; open the credential; render; prepare and
 /// inject; the intent audit row; the intent insert; the pre-send recheck; the send; wipe; classify;
 /// settle; the outcome audit row. Nothing before the intent insert writes a byte to the network,

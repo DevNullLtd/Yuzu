@@ -20,6 +20,7 @@
 #include <thread>
 #include <functional>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -240,7 +241,8 @@ struct Rig {
 
     /// `interval`: the pacer's minimum interval (zero keeps the old cases free of spacing);
     /// `workers`: what run() starts. The jitter always answers the ceiling, so a delay is exact.
-    explicit Rig(std::chrono::milliseconds interval = 0ms, std::size_t workers = 1) {
+    explicit Rig(std::chrono::milliseconds interval = 0ms, std::size_t workers = 1,
+                 bool process_jitter = false) {
         backend.log = &log;
         transport.log = &log;
         transport.result = definite(201);
@@ -285,7 +287,9 @@ struct Rig {
                             }
                         },
                         &metrics,
-                        [](std::int64_t ceiling) { return ceiling; },
+                        process_jitter ? JitterFn{} : JitterFn{[](std::int64_t ceiling) {
+                            return ceiling;
+                        }},
                         interval,
                         workers};
         sender = std::make_unique<OutboundSender>(std::move(deps));
@@ -971,6 +975,25 @@ TEST_CASE("sender: a paced claim whose release fails is left to expire, and is n
     CHECK(rig.transport.sends == 1);
     CHECK(rig.backend.settles.size() == 1);
     CHECK(rig.backend.releases.size() == 1);
+}
+
+TEST_CASE("sender: with no injected random source the delay is jittered within its bounds",
+          "[outbound_sender]") {
+    // The production source: every delay is a whole number of seconds from 1 to the ceiling, and
+    // over many draws it is not always the ceiling.
+    std::set<std::int64_t> seen;
+    for (int i = 0; i < 60; ++i) {
+        Rig rig{0ms, 1, true};
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::DestinationRefused;
+        rig.tick();
+        const auto delay = rig.backend.settles.at(0).delay;
+        CHECK(delay >= 1s);
+        CHECK(delay <= kBackoffBase);
+        seen.insert(delay.count());
+    }
+    CHECK(seen.size() >= 2);
 }
 
 TEST_CASE("sender: the in-flight gauge returns to zero after an attempt", "[outbound_sender]") {
