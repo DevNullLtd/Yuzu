@@ -34,6 +34,11 @@ Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
      `Proxy-` prefix), so a definition cannot set a header the transport refuses.
+Live from PR 1.6:
+ 16. the sender's wiring in `server.cpp`: made after the request store, its members declared after
+     the enqueue service, its thread under the job's assertion and leader gate, and the thread joined
+     before the sender and the stores are reset. A source scan; it does not prove behaviour. Check 14
+     also requires the connection store's destination-mismatch sink to be wired.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -154,6 +159,11 @@ ONE_ONE_FILES = (
     "server/core/src/outbound_connection.cpp",
     "tests/unit/server/outbound_connection_support.hpp",
     "tests/unit/server/test_outbound_connection.cpp",
+    "server/core/src/outbound_sha256.hpp",
+    "server/core/src/outbound_request.hpp",
+    "server/core/src/outbound_request.cpp",
+    "tests/unit/server/outbound_request_support.hpp",
+    "tests/unit/server/test_outbound_request.cpp",
 )
 
 # The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).
@@ -387,12 +397,15 @@ _CODEC = "outbound_secret_codec_"
 def check14(server_text):
     """Problems with the connection store's wiring in server.cpp: its codec not enrolled in
     kek_enrolled_codecs(), `init` not called after the store is made, the codec not reset before
-    `auth_key_provider_.reset()`. A source scan: it says nothing about what runs."""
+    `auth_key_provider_.reset()`, or the destination-mismatch sink not set. A source scan: it says
+    nothing about what runs."""
     code = _strip_comments(server_text)
     problems = []
     enrolled = _ENROL_RE.search(code)
     if enrolled is None or f"out.push_back({_CODEC}.get())" not in enrolled.group(1):
         problems.append(_CODEC + " is not in kek_enrolled_codecs()")
+    if not re.search(r"\boutbound_connection_store_->set_binding_mismatch_sink\s*\(\s*\[", code):
+        problems.append("the destination-mismatch sink is not wired")
     made = re.search(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
     init = re.search(r"\b" + _CODEC + r"->init\s*\(", code)
     if made is None or init is None or init.start() < made.start():
@@ -401,6 +414,103 @@ def check14(server_text):
     provider = re.search(r"\bauth_key_provider_\.reset\s*\(\s*\)", code)
     if reset is None or provider is None or provider.start() < reset.start():
         problems.append(_CODEC + " is not reset before auth_key_provider_")
+    return problems
+
+
+# --- the request store's wiring and teardown order (check 15) --------------------------------
+def check15(server_text):
+    """Problems with the request store and enqueue service in server.cpp: the service not made
+    after the request store, the members not declared after the connection store, or the
+    teardown not in the order service, backend, request store, connection store. A source scan:
+    it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    made_store = first(r"make_unique\s*<\s*outbound::OutboundRequestStore\s*>")
+    made_service = first(r"make_unique\s*<\s*outbound::OutboundEnqueueService\s*>")
+    if made_store is None or made_service is None or made_service < made_store:
+        problems.append("the enqueue service is not made after the request store")
+    declared = [
+        first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+        for name, member in (
+            ("OutboundConnectionStore", "outbound_connection_store_"),
+            ("OutboundRequestStore", "outbound_request_store_"),
+            ("StoreSubmitBackend", "outbound_submit_backend_"),
+            ("OutboundEnqueueService", "outbound_enqueue_service_"),
+        )
+    ]
+    if None in declared or declared != sorted(declared):
+        problems.append("the request members are not declared after the connection store")
+    resets = [first(r"\b" + m + r"\.reset\s*\(\s*\)") for m in (
+        "outbound_enqueue_service_", "outbound_submit_backend_", "outbound_request_store_",
+        "outbound_connection_store_")]
+    if None in resets or resets != sorted(resets):
+        problems.append("the request stores are not reset before the connection store")
+    return problems
+
+
+# --- the sender's wiring and the join-before-store order (check 16) --------------------------
+def check16(server_text):
+    """Problems with the outbound sender in server.cpp: the sender not made after the request
+    store, its members not declared after the enqueue service, its thread not started under the
+    job's gate and assertion, or the teardown not in the order thread join, sender reset, request
+    store reset, connection store reset (the sender borrows both stores, so its thread is joined
+    before either goes). A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    made_store = first(r"make_unique\s*<\s*outbound::OutboundRequestStore\s*>")
+    made_sender = first(r"make_unique\s*<\s*outbound::OutboundSender\s*>")
+    if made_store is None or made_sender is None or made_sender < made_store:
+        problems.append("the sender is not made after the request store")
+    declared = [
+        first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+        for name, member in (
+            ("OutboundEnqueueService", "outbound_enqueue_service_"),
+            ("HttplibOutboundTransport", "outbound_transport_"),
+            ("OutboundSender", "outbound_sender_"),
+        )
+    ]
+    if None in declared or declared != sorted(declared):
+        problems.append("the sender members are not declared after the enqueue service")
+    if first(r"\bstd::thread\s+outbound_sender_thread_\s*;") is None:
+        problems.append("outbound_sender_thread_ is not declared")
+    if first(r'YUZU_ASSERT_BACKGROUND_JOB\s*\(\s*"outbound_request\.deliver"\s*\)') is None:
+        problems.append("the sender thread does not assert its background job")
+    if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*"outbound_request\.deliver"'
+             r'\s*\)\s*>') is None:
+        problems.append("the sender thread is not behind the leader gate")
+    # The start holds lifecycle_mu_, reads the sender pointer under it (stop() resets it under
+    # that mutex) and rechecks teardown_complete_/stop_requested_ right before it, as the
+    # hardened late threads in run() do (a SIGTERM during boot must not leave a joinable thread
+    # that stop() never joins).
+    if first(r"std::lock_guard\s*<\s*std::mutex\s*>\s*\w+\s*\(\s*lifecycle_mu_\s*\)\s*;"
+             r"\s*if\s*\(\s*outbound_sender_\s*&&\s*!\s*teardown_complete_\s*&&\s*!\s*stop_requested_"
+             r"\s*\.\s*load"
+             r"\s*\([^)]*\)\s*\)\s*\{\s*outbound_sender_thread_\s*=\s*std::thread") is None:
+        problems.append("the sender thread is not started under lifecycle_mu_ with the "
+                        "teardown_complete_/stop_requested_ recheck")
+    cleared = first(r"\boutbound_connection_store_\s*->\s*set_binding_mismatch_sink\s*\(\s*\{\s*\}"
+                    r"\s*\)")
+    if cleared is None or cleared > (first(r"\boutbound_connection_store_\.reset\s*\(\s*\)") or 0):
+        problems.append("stop() does not clear the binding-mismatch sink before the store is reset")
+    order = [
+        first(r"\boutbound_sender_thread_\.join\s*\(\s*\)"),
+        first(r"\boutbound_sender_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_enqueue_service_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_request_store_\.reset\s*\(\s*\)"),
+        first(r"\boutbound_connection_store_\.reset\s*\(\s*\)"),
+    ]
+    if None in order or order != sorted(order):
+        problems.append("the sender thread is not joined before the sender and the stores are reset")
     return problems
 
 
@@ -482,18 +592,120 @@ class Check14Mutants(unittest.TestCase):
     [[nodiscard]] std::vector<pg::SecretCodec*> kek_enrolled_codecs() const {
         out.push_back(outbound_secret_codec_.get());
     }
+    outbound_connection_store_->set_binding_mismatch_sink([&](int) {});
 """
 
     def test_check14(self):
         self.assertEqual([], check14(self.GOOD))
         for old, new in (
                 ("out.push_back(outbound_secret_codec_.get());", ""),
+                ("outbound_connection_store_->set_binding_mismatch_sink([&](int) {});", ""),
                 ("auto r = outbound_secret_codec_->init(lease.get());", ""),
                 ("outbound_secret_codec_.reset();\n", ""),
                 ("    outbound_secret_codec_.reset();\n    auth_key_provider_.reset();",
                  "    auth_key_provider_.reset();\n    outbound_secret_codec_.reset();")):
             self.assertIn(old, self.GOOD)
             self.assertTrue(check14(self.GOOD.replace(old, new)), old)
+
+
+class Check15(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
+    std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
+    std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    a = std::make_unique<outbound::OutboundRequestStore>(*p);
+    b = std::make_unique<outbound::OutboundEnqueueService>(*x);
+    outbound_enqueue_service_.reset();
+    outbound_submit_backend_.reset();
+    outbound_request_store_.reset();
+    outbound_connection_store_.reset();
+"""
+
+    def test_the_request_wiring_is_in_order_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check15(text))
+
+    def test_check15_mutants(self):
+        self.assertEqual([], check15(self.GOOD))
+        swap = lambda a, b: self.GOOD.replace(a, "@@").replace(b, a).replace("@@", b)
+        service_before_store = self.GOOD.replace(
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);\n    "
+            "b = std::make_unique<outbound::OutboundEnqueueService>(*x);",
+            "b = std::make_unique<outbound::OutboundEnqueueService>(*x);\n    "
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);")
+        self.assertTrue(check15(service_before_store))
+        self.assertTrue(check15(swap("outbound_request_store_.reset();",
+                                     "outbound_connection_store_.reset();")))
+        self.assertTrue(check15(swap("outbound_enqueue_service_.reset();",
+                                     "outbound_submit_backend_.reset();")))
+        self.assertTrue(check15(self.GOOD.replace("    outbound_request_store_.reset();\n", "")))
+        self.assertTrue(check15(swap(
+            "std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;",
+            "std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;")))
+        self.assertTrue(check15(""))
+
+
+class Check16(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    std::unique_ptr<outbound::HttplibOutboundTransport> outbound_transport_;
+    std::unique_ptr<outbound::OutboundSender> outbound_sender_;
+    std::thread outbound_sender_thread_;
+    a = std::make_unique<outbound::OutboundRequestStore>(*p);
+    b = std::make_unique<outbound::OutboundSender>(deps);
+    std::lock_guard<std::mutex> life(lifecycle_mu_);
+    if (outbound_sender_ && !teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+        outbound_sender_thread_ = std::thread([this]() {});
+    }
+    YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");
+    if (leader_gate_permits<background_job_class("outbound_request.deliver")>(e)) {}
+    outbound_sender_thread_.join();
+    outbound_sender_.reset();
+    outbound_enqueue_service_.reset();
+    outbound_request_store_.reset();
+    outbound_connection_store_->set_binding_mismatch_sink({});
+    outbound_connection_store_.reset();
+"""
+
+    def test_the_sender_wiring_is_in_order_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check16(text))
+
+    def test_check16_mutants(self):
+        self.assertEqual([], check16(self.GOOD))
+        swap = lambda a, b: self.GOOD.replace(a, "@@").replace(b, a).replace("@@", b)
+        sender_before_store = self.GOOD.replace(
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);\n    "
+            "b = std::make_unique<outbound::OutboundSender>(deps);",
+            "b = std::make_unique<outbound::OutboundSender>(deps);\n    "
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);")
+        self.assertTrue(check16(sender_before_store))
+        # the join after the sender reset, and after the store reset
+        self.assertTrue(check16(swap("outbound_sender_thread_.join();",
+                                     "outbound_sender_.reset();")))
+        self.assertTrue(check16(swap("outbound_sender_thread_.join();",
+                                     "outbound_request_store_.reset();")))
+        self.assertTrue(check16(self.GOOD.replace("    outbound_sender_thread_.join();\n", "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");', "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            'leader_gate_permits<background_job_class("outbound_request.deliver")>(e)', "true")))
+        self.assertTrue(check16(swap(
+            "std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;",
+            "std::unique_ptr<outbound::OutboundSender> outbound_sender_;")))
+        # the start without the lock, and without the recheck
+        self.assertTrue(check16(self.GOOD.replace(
+            "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n", "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)", "true")))
+        # the sender pointer tested before the lock instead of under it
+        self.assertTrue(check16(self.GOOD.replace(
+            "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (outbound_sender_ && ",
+            "    if (outbound_sender_) {}\n    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "    outbound_connection_store_->set_binding_mismatch_sink({});\n", "")))
+        self.assertTrue(check16(""))
 
 
 class Check6RealTree(unittest.TestCase):
