@@ -4588,3 +4588,40 @@ TEST_CASE("policy evaluator (four-eyes P2): the check phases and collect_ready a
     make_non_compliant(h, ev, f.pid); // the read-only check is dispatched and scored as before
     CHECK(pair_was_dispatched(h, "echo.status"));
 }
+
+TEST_CASE("policy remediate (four-eyes P2): a fix the dispatch seam refuses keeps its own reason "
+          "while four-eyes is enforcing",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    // power_health.set_power_plan: Destructive and gated, so G01 refuses it whatever four-eyes
+    // says.
+    const auto f =
+        author_fix_flow(h, "power_health", "set_power_plan", "power_health", "set_power_plan");
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    int asked = 0;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [&](const std::string& p, const std::string& a) {
+        ++asked;
+        return yuzu::server::four_eyes_automation_refusal(full_registry(), p, a, mode);
+    };
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    CHECK(asked == 0);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "gated");
+    CHECK_FALSE(pair_was_dispatched(h, "power_health.set_power_plan"));
+    CHECK(row_json(h, f.pid, "agentA")["reason"] == "gated");
+}

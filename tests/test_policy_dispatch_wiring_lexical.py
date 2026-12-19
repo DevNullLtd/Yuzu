@@ -22,9 +22,11 @@ Required statements (each is one requirement id below):
                         so one refusal covers the check, the fix and the verify;
   * seam-first          `authorize_policy_dispatch(*d_.capability_registry, ...)` is called before
                         that dispatch, and the refusal returns before it;
-  * approval-mode       both `authorize_policy_dispatch` calls (the dispatch and the advisory
-                        authoring check) pass the definition's `approval_mode`, so a definition that
-                        needs approval is refused by both;
+  * approval-mode       the three `authorize_policy_dispatch` calls (the dispatch, the advisory
+                        authoring check, and the four-eyes P2 precedence check in
+                        `refuse_fix_for_four_eyes`, which leaves a fix the seam refuses to the
+                        dispatch path) pass the definition's `approval_mode`, so a definition that
+                        needs approval is refused by all three;
   * unwired-closed      an evaluator with no registry is refused (`Unwired`), never allowed;
   * denial-recorded     the check, fix and verify callers each record a refused dispatch.
   * denial-audit-emitted the fix caller writes its audit row (emit_denial_audit) after the release.
@@ -161,10 +163,11 @@ def problems(sources: dict[str, str]) -> list[str]:
     if not seam_calls or any("approval_mode" not in c for c in seam_calls):
         out.append("approval-mode: every authorize_policy_dispatch(*d_.capability_registry, ...) call "
                    "in policy_evaluator.cpp must pass the definition's approval_mode (the dispatch "
-                   "site and the advisory authoring check)")
-    if len(seam_calls) != 2:
-        out.append(f"approval-mode: expected exactly 2 authorize_policy_dispatch calls in "
-                   f"policy_evaluator.cpp (dispatch and authoring check), found {len(seam_calls)}")
+                   "site, the advisory authoring check and the four-eyes precedence check)")
+    if len(seam_calls) != 3:
+        out.append(f"approval-mode: expected exactly 3 authorize_policy_dispatch calls in "
+                   f"policy_evaluator.cpp (dispatch, authoring check, four-eyes precedence check), "
+                   f"found {len(seam_calls)}")
 
     if "if(!d_.capability_registry){denial=PolicyDispatchDenial{PolicyDispatchDenialReason::Unwired}" \
             not in evaluator:

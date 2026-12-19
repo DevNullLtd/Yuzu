@@ -123,6 +123,8 @@ struct Fx {
     std::set<std::string> killed;
     // When set, the chokepoint dry run refuses every pair with this denial (the four-eyes cases).
     std::optional<detail::DispatchDenial> force_denial;
+    /// The four-eyes mode the real chokepoint dry run is asked under (four-eyes P2 cases).
+    FourEyesMode four_eyes{FourEyesMode::NotEnforcing};
     std::vector<std::string> authorize_calls; // "plugin.action", in call order
     std::vector<DispatchCaller> dispatched_callers;
     std::vector<std::vector<std::string>> dispatched_ids;
@@ -515,7 +517,8 @@ struct Fx {
                     caps, c, plugin, action,
                     [this](std::string_view, std::string_view securable, authz::Operation) {
                         return !rbac_denied.contains(std::string(securable));
-                    });
+                    },
+                    /*parameters=*/nullptr, four_eyes);
                 if (!decision)
                     return decision;
                 const detail::KillSwitchFn allowed =
@@ -5899,4 +5902,36 @@ TEST_CASE("kEmittedEvents names workflow.executed once, so its failure counter h
     // The instruction-definition authoring twins (#2146 batch C) each have their own series too.
     for (const char* name : {"instruction.created", "instruction.updated", "instruction.deleted"})
         CHECK(std::count(kEmittedEvents.begin(), kEmittedEvents.end(), name) == 1);
+}
+
+// Four-eyes P2 (owner ruling D2 A): the REST v1 and MCP twins refuse the whole run in the
+// precheck when ANY step is in scope, so a three-step workflow whose third step changes a device
+// sends nothing for steps one and two. Asked through the REAL chokepoint with the mode, not a
+// forced denial, so it is the read-only steps that are admitted and the third that refuses.
+TEST_CASE("workflow execute (four-eyes P2): a third step in scope refuses the run before step one; "
+          "not enforcing the same run sends all three",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    for (const auto mode : {FourEyesMode::Enforcing, FourEyesMode::NotEnforcing}) {
+        const bool enforcing = mode == FourEyesMode::Enforcing;
+        INFO((enforcing ? "enforcing" : "not enforcing"));
+        Fx f;
+        f.four_eyes = mode;
+        f.step_ids = {"i-ro", "i-ro2", "i-change"};
+        f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+        f.defs["i-change"] = def("i-change", "tags", "set"); // Mutating, no execute gate
+        const auto o = f.run();
+        if (enforcing) {
+            REQUIRE(o.status == WorkflowExecuteStatus::kDispatchDenied);
+            CHECK(o.reason == "second_person_required");
+            CHECK_FALSE(o.retryable);
+            CHECK(o.message.find("step-i-change") != std::string::npos);
+            CHECK(f.authorize_calls == std::vector<std::string>{"os_info.os_version", "tags.set"});
+            CHECK_FALSE(f.engine_called);
+            CHECK_FALSE(f.dispatched_anything());
+        } else {
+            REQUIRE(o.status == WorkflowExecuteStatus::kOk);
+            CHECK(f.engine_called);
+            CHECK(f.dispatched_ids.size() == 3);
+        }
+    }
 }

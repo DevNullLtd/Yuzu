@@ -1382,6 +1382,13 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     if (!def_result || !*def_result)
         return std::nullopt;
     const auto& def = **def_result;
+    // The G01 dispatch seam first: a fix it refuses (gated, destructive, reserved, an approval
+    // mode other than auto, ...) is refused by the dispatch path under that reason, exactly as
+    // before P2. Four-eyes would not lift it, so reporting it as fix_blocked_four_eyes would say
+    // it returns once four-eyes allows it, which is false. An unwired registry is that path's too.
+    if (!d_.capability_registry || !authorize_policy_dispatch(*d_.capability_registry, def.plugin,
+                                                              def.action, def.approval_mode))
+        return std::nullopt;
     const auto four_eyes = d_.four_eyes_refusal(def.plugin, def.action);
     if (!four_eyes)
         return std::nullopt;

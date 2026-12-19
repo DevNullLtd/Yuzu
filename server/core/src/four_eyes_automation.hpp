@@ -60,8 +60,8 @@ using FourEyesRefusalFn = std::function<std::optional<detail::DispatchDenialReas
 
 /// The counter every background automation adds one to when it stops on a four-eyes refusal, by
 /// `automation` (`schedule`, `schedule_delivery`, `policy_remediation`, `deployment`) and
-/// `reason` (the refusal's token). An operator-started run (a bundle, a workflow, a remediation
-/// asked for on REST) is answered to its caller directly and is not counted here.
+/// `reason` (the refusal's token). A manual remediation is counted too, although it also answers
+/// its caller. A bundle or workflow run is answered to its caller directly and is not counted here.
 inline constexpr const char* kFourEyesAutomationRefusedMetric =
     "yuzu_four_eyes_automation_refused_total";
 
