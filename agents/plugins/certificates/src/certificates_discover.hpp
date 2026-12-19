@@ -1802,8 +1802,8 @@ struct CursorState {
     /// each counted once: the trailer's `gaps` and `not_attempted` are these plus this slice's.
     std::uint32_t prior_gaps = 0;
     std::uint32_t prior_not_attempted = 0;
-    /// The source the cursor stands in has already been counted as a gap, so a later slice that finds another gap in it
-    /// does not count it again.
+    /// The source the cursor stands in has already been counted, as a gap or as not attempted, so a later slice that finds
+    /// another gap in it does not count it again.
     bool source_counted = false;
     /// The slice ended in this source on a read that did not answer (Chunk::unanswered): the source's first read of the
     /// next slice that does not answer either makes it `inaccessible`, and the cursor moves one source on.
@@ -1994,7 +1994,7 @@ struct SourceRun {
     sc::CoverageTally tally; ///< every status the source met, in first-met order; its state and reasons are the row's
     std::uint64_t objects = 0;
     bool continues = false;
-    bool counted_before = false; ///< the cursor says an earlier slice already counted this source as a gap
+    bool counted_before = false; ///< the cursor says an earlier slice already counted this source, as a gap or as not attempted
     std::size_t gap_rows = 0; ///< the gap rows written for it in this slice
 };
 
@@ -2279,17 +2279,15 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         run.tally.add(CoverageState::continuing, {});
 }
 
-/// Counts a source the slice is done with (it finished, or the slice ended inside it): once as a gap when its state is
-/// partial or inaccessible and no earlier slice counted it, and once as not attempted. A slice that ends inside the
-/// source tells the cursor whether it has been counted.
+/// Counts a source the slice is done with (it finished, or the slice ended inside it): when its state is a gap and no
+/// earlier slice counted it, once as not attempted or once as a gap. A slice that ends inside the source tells the cursor
+/// whether it has been counted.
 inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
     const CoverageState state = run.tally.state();
-    const bool gap = state == CoverageState::partial || state == CoverageState::inaccessible;
+    const bool gap = sc::is_gap(state);
     if (gap && !run.counted_before)
-        ++s.gaps;
-    if (state == CoverageState::not_attempted)
-        ++s.not_attempted;
-    if (sc::is_gap(state))
+        ++(state == CoverageState::not_attempted ? s.not_attempted : s.gaps);
+    if (gap)
         s.slice_gap = true;
     if (s.ended && s.next.source_index == si)
         s.next.source_counted = run.counted_before || gap;
@@ -2299,10 +2297,8 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
 /// follow the merged row, so the counts and the rows name the same sources.
 inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t si) {
     const CoverageState before = into.tally.state();
-    if ((before == CoverageState::partial || before == CoverageState::inaccessible) && !into.counted_before)
-        --s.gaps;
-    if (before == CoverageState::not_attempted)
-        --s.not_attempted;
+    if (sc::is_gap(before) && !into.counted_before)
+        --(before == CoverageState::not_attempted ? s.not_attempted : s.gaps);
     into.tally.merge(from.tally);
     into.objects += from.objects;
     into.continues = from.continues;

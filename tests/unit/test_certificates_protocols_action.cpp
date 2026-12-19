@@ -806,6 +806,7 @@ SourceSpec scripted(std::string id, Family family, std::string impl, std::shared
             }
             if (i == script->miss_after && !script->miss.empty()) { // the call at this point does not answer
                 e.unanswered = script->miss;
+                e.tally.add(script->state, script->why); // what the source met before the call stands
                 return e;
             }
             if (i == script->throw_at)
@@ -818,6 +819,7 @@ SourceSpec scripted(std::string id, Family family, std::string impl, std::shared
         }
         if (!script->miss.empty() && script->miss_after >= script->rows.size()) { // the call after the last row
             e.unanswered = script->miss;
+            e.tally.add(script->state, script->why);
             return e;
         }
         e.tally.add(script->state, script->why);
@@ -1668,6 +1670,36 @@ TEST_CASE("protocols driver: a call that does not answer at two slices is inacce
         CHECK(second.cursor.empty());
         CHECK(script->reads == 2); // asked once more, never a third time
     }
+}
+
+TEST_CASE("protocols driver: a source whose tally says not attempted is counted once however many slices a call cuts it across",
+          "[protocols][action][unanswered]") {
+    const auto make = [](std::string_view miss) {
+        auto script = rows_script(3);
+        script->state = CoverageState::not_attempted;
+        script->why = reason::path_unresolved;
+        script->miss = miss;
+        script->miss_after = 2;
+        return script;
+    };
+    // the unpaged run of the same plan: one source, one not-attempted count
+    World whole;
+    whole.plan = {scripted("t.a", Family::tls, "a", make({}))};
+    const Answer unpaged = whole.run();
+    CHECK(unpaged.trailer.ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+    // the same source, a call that did not answer after two rows: the slice counts it, the next one does not count it again
+    World w;
+    auto script = make("deadline_exceeded");
+    w.plan = {scripted("t.a", Family::tls, "a", script)};
+    const Answer first = w.run();
+    CHECK(first.first("coverage|").find("|t.a|file|not_attempted|path_unresolved|") != std::string::npos);
+    CHECK(first.trailer.ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+    REQUIRE_FALSE(first.cursor.empty());
+    script->miss = {}; // the call answers now
+    const Answer second = w.run(first.cursor);
+    CHECK(second.first("coverage|").find("|t.a|file|not_attempted|path_unresolved|") != std::string::npos);
+    CHECK(second.trailer.ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+    CHECK(second.cursor.empty());
 }
 
 TEST_CASE("protocols driver: a binding refused by the byte budget does not carry its gap, a row written does",

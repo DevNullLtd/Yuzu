@@ -510,6 +510,61 @@ TEST_CASE("discover trailer: a source is counted once however many slices it spa
 
 namespace {
 
+/// A source read in two chunks, each carrying `note` in its tally as a source that keeps its own tally does (protocols).
+cd::Source two_tallies(const std::string& id, const cd::SourceStatus& note) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    s.read = [note](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.tally.add(note.state, note.reason);
+        if (position.empty()) {
+            c.end_position = "p2";
+            c.finished = false;
+        }
+        return c;
+    };
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("discover trailer: a source counted as not attempted is counted once however many slices it spans",
+          "[certificates_discover][trailer][paged]") {
+    const cd::SourceStatus note{cd::CoverageState::not_attempted, "user_dir_unmeasured"};
+    const auto req = request_of();
+    std::vector<cd::Source> whole_plan = {two_tallies("s", note)};
+    const Answer whole = run(env_for(req, &whole_plan), req);
+    CHECK(whole.trailer().ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+    // the stop falls between the two reads: the first slice counts the source, the second does not count it again
+    std::vector<cd::Source> plan = {two_tallies("s", note)};
+    bool first_read_done = false;
+    auto inner = plan[0].read;
+    plan[0].read = [&first_read_done, inner](const std::string& position, std::size_t items, std::size_t bytes) {
+        cd::Chunk c = inner(position, items, bytes);
+        first_read_done = position.empty();
+        return c;
+    };
+    cd::SliceEnv env = env_for(req, &plan);
+    env.stop = [&first_read_done] { return first_read_done; };
+    const Answer one = run(env, req);
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(one.trailer().ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+    CHECK(one.result.slice_gap);
+    first_read_done = false;
+    env.stop = {};
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    CHECK(two.cursor().empty());
+    CHECK(verdict_of(two.trailer()) == verdict_of(whole.trailer()));
+    CHECK(two.result.slice_gap);
+    // a source id met twice in a slice is one row and one count, whichever gap each run met first
+    std::vector<cd::Source> twice = {answering("d", cd::SourceStatus{cd::CoverageState::not_attempted, "volume_unidentified"}),
+                                     answering("d", cd::SourceStatus{cd::CoverageState::not_attempted, "duplicate_mount"})};
+    CHECK(run(env_for(req, &twice), req).trailer().ends_with("|coverage=partial|gaps=0|not_attempted=1"));
+}
+
+namespace {
+
 /// A source of text items `text|<n>|xxx`, `rows` of them, read from the index its position names; `unit` rows.
 cd::Source text_source(const std::string& id, std::size_t rows, std::size_t row_bytes, std::size_t gap_at = ~std::size_t{0}) {
     cd::Source s;
