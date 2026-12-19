@@ -57,12 +57,10 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     const bool table_ok = network_mounts.has_value();
     const FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
-    // The trust and p11-kit roots read each other's files, so a link from one into another is read there
-    auto read_roots = std::make_shared<std::vector<std::string>>();
-    for (const auto root : kLinuxTrustRoots)
-        read_roots->emplace_back(root);
-    for (const auto root : kLinuxP11KitRoots)
-        read_roots->emplace_back(root);
+    // Every root of the plan that reads, in one list: a link is left unreported only when a root of its own kind reads the
+    // file it names. Each root registers itself as it is built, before its reader is made, so the list is whole by the time
+    // any source reads.
+    auto read_roots = std::make_shared<std::vector<ReadRoot>>();
 
     const auto add = [&](std::string_view root, bool p11kit_only) {
         std::string id = std::string("linux:") + (p11kit_only ? "p11kit:" : "") + std::string(root);
@@ -77,7 +75,10 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
                     [p11kit_only](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
                         return parse_cert_file(name, bytes, budget, p11kit_only);
                     }};
+        if (p11kit_only) // the parser takes only these, so only these are read; the rest of the directory is never opened
+            fr.admit = [](const std::string& name) { return name.ends_with(".p11-kit") ? Admit::read : Admit::skip; };
         fr.read_roots = read_roots;
+        read_roots->push_back(read_root_of(fr));
         s.read = file_reader(std::move(fr), leg);
         plan.push_back(std::move(s));
     };
@@ -89,13 +90,9 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     // The machine's SSH directory and the system OpenPGP keyrings, after the trust roots, on the same mounts and leg. A
     // mount table that could not be read leaves no leg, which refuses them as it refuses the trust roots (key_source).
     namespace ko = ::yuzu::certificates_ssh_openpgp;
-    auto key_roots = std::make_shared<std::vector<std::string>>(); // the key directories read each other's files too
-    key_roots->emplace_back(ko::kLinuxSshRoot);
-    for (const auto root : ko::kLinuxKeyringRoots)
-        key_roots->emplace_back(root);
     const auto add_keys = [&](std::string id, std::string kind, std::string_view root, auto admit, bool ssh) {
         plan.push_back(ko::key_source(std::move(id), std::move(kind), std::string(root), ko::kKeyDirDepth, admit, ssh,
-                                      table_ok ? std::optional<FileLeg>(leg) : std::nullopt, key_roots));
+                                      table_ok ? std::optional<FileLeg>(leg) : std::nullopt, read_roots));
     };
     // source ids: linux:ssh:<root> (kind machine) and linux:openpgp:<root> (kind trust), built like the p11-kit ids above
     add_keys(std::string("linux:") + "ssh:" + std::string(ko::kLinuxSshRoot), "machine", ko::kLinuxSshRoot, ko::ssh_machine_dir_admit, true);

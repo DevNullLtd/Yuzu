@@ -819,6 +819,15 @@ struct DirRule {
     bool dir_owner = false;
 };
 
+/// One file root of a plan as another root's link judgement sees it: where it walks, the kind of source that walks it, and
+/// whether it reads the file at an absolute path (read_root_of). It holds copies of the rules, never the root, so a root
+/// that lists the plan's ReadRoots forms no cycle.
+struct ReadRoot {
+    std::string path; ///< absolute, no `..`
+    std::string kind;
+    std::function<bool(std::string_view file_path)> reads{};
+};
+
 struct FileRoot {
     std::string id;
     std::string kind;
@@ -858,16 +867,63 @@ struct FileRoot {
     /// OPTIONAL: the rule of the directory of a file, asked with the directory's absolute path (as the walker spells it)
     /// before `admit` judges a file's name. A null answer is the root's own rule; the pointer is valid while this root is.
     std::function<const DirRule*(std::string_view dir)> dir_rule{};
-    /// Every file root of the plan this root belongs to, itself included (absolute, no `..`). Set (and the leg answers link
-    /// text): each link the walk skips is judged by link_gap, and one whose text does not resolve inside one of these roots
-    /// is a `link_not_followed` gap naming the link, because nothing in the plan reads what it points at. Unset or empty: a
-    /// skipped link is not looked at (a Windows root reports links through `links_are_gaps`).
-    std::shared_ptr<const std::vector<std::string>> read_roots{};
+    /// Every file root of the plan this root belongs to, itself included. Set (and the leg answers link text): each link the
+    /// walk skips is judged by link_gap, and one is left unreported only when a root of this root's own kind in the list
+    /// reads the file its text names. Any other link is a `link_not_followed` gap naming the link, because nothing in the
+    /// plan reads what it points at. Unset or empty: a skipped link is not looked at (a Windows root reports links through
+    /// `links_are_gaps`).
+    std::shared_ptr<const std::vector<ReadRoot>> read_roots{};
     /// A dedicated key root, whose `admit` names key files and nothing else: a link or a special file whose name `admit`
     /// accepts is judged like a link of a read root (link_gap, against `read_roots`, none when unset) whether or not the
     /// leg answers link text, so a key file the scan cannot open is never mistaken for no key. Other names are left alone.
     bool judge_key_names = false;
 };
+
+namespace detail {
+
+/// What the rule of a directory makes of a file name: the rule's own `admit` when it has one, else the root's, else read.
+/// The ONE decision both the walk's visit and a ReadRoot make.
+[[nodiscard]] inline Admit admit_by(const DirRule* rule, const std::function<Admit(const std::string&)>& root_admit,
+                                    const std::string& name) {
+    const auto& admit_name = rule != nullptr && rule->admit ? rule->admit : root_admit;
+    return admit_name ? admit_name(name) : Admit::read;
+}
+
+/// Whether `path` is `root` or lies under it, on a component boundary (a root spelled with a trailing slash is the same root).
+[[nodiscard]] inline bool inside_root(std::string_view path, std::string_view root) {
+    while (root.size() > 1 && root.back() == '/')
+        root.remove_suffix(1);
+    return root == "/" || path == root || (path.size() > root.size() && path.starts_with(root) && path[root.size()] == '/');
+}
+
+} // namespace detail
+
+/// The ReadRoot of `root`, taken before the root is handed to its reader: the file-level decision of the walk's visit for a
+/// path below the root, by the same rules. The file is within the directory depth the walk enters (the walker's own cap
+/// included), its directory's rule does not skip it, and the rule's admit (else the root's) does not skip its name. A name
+/// the rule marks unsupported is reported there by a gap, so it counts as read. Decided on the text of the path, like
+/// link_target: no file is looked at, so a link or a mount on the way is not known.
+[[nodiscard]] inline ReadRoot read_root_of(const FileRoot& root) {
+    std::string base = root.root;
+    while (base.size() > 1 && base.back() == '/')
+        base.pop_back();
+    return {root.root, root.kind,
+            [base = std::move(base), depth = (std::min)(root.depth, fsr::kMaxPositionDepth), admit = root.admit,
+             dir_rule = root.dir_rule](std::string_view file) {
+                if (file.size() <= base.size() || !detail::inside_root(file, base))
+                    return false;
+                const std::size_t slash = file.rfind('/'); // present: the file lies below a root that starts with one
+                const std::string_view name = file.substr(slash + 1);
+                const std::string_view below = file.substr(base == "/" ? 1 : base.size() + 1); // the path under the root
+                if (name.empty() || std::ranges::count(below, '/') > static_cast<std::ptrdiff_t>(depth))
+                    return false;
+                const std::string dir(file.substr(0, slash == 0 ? 1 : slash));
+                const DirRule* rule = dir_rule ? dir_rule(dir) : nullptr;
+                if (rule != nullptr && rule->skip)
+                    return false;
+                return detail::admit_by(rule, admit, std::string(name)) != Admit::skip;
+            }};
+}
 
 namespace detail {
 
@@ -908,23 +964,16 @@ namespace detail {
     return out.empty() ? std::string("/") : out;
 }
 
-/// Whether `path` is one of `roots` or lies under one, on a component boundary.
-[[nodiscard]] inline bool inside_roots(std::string_view path, const std::vector<std::string>& roots) {
-    return std::ranges::any_of(roots, [path](const std::string& r) {
-        std::string_view root = r;
-        while (root.size() > 1 && root.back() == '/')
-            root.remove_suffix(1);
-        return root == "/" || path == root || (path.size() > root.size() && path.starts_with(root) && path[root.size()] == '/');
-    });
-}
-
-/// The gap a skipped link makes: none when its text resolves inside a read root (that root reads what it points at); a
-/// `link_not_followed` gap naming the LINK (never its target) when it resolves outside every root, climbs above `/`, its
-/// text was not read or is over the bound, or it is a special entry (no text).
-[[nodiscard]] inline std::optional<SourceStatus> link_gap(const fsw::SkippedLink& link, const std::vector<std::string>& roots) {
+/// The gap a skipped link makes, for a link of a root of source kind `kind`: none when its text names a file that a root of
+/// that kind reads (some source of the plan reads what it points at); a `link_not_followed` gap naming the LINK (never its
+/// target) when it names a file no such root reads (a root of another kind, a name the root skips, a place below the
+/// depth it walks), climbs above `/`, its text was not read or is over the bound, or it is a special entry (no text).
+[[nodiscard]] inline std::optional<SourceStatus> link_gap(const fsw::SkippedLink& link, std::string_view kind,
+                                                          const std::vector<ReadRoot>& roots) {
     if (link.text)
-        if (const auto target = link_target(link.path, *link.text); target && inside_roots(*target, roots))
-            return std::nullopt;
+        if (const auto target = link_target(link.path, *link.text))
+            if (std::ranges::any_of(roots, [&](const ReadRoot& r) { return r.kind == kind && r.reads && r.reads(*target); }))
+                return std::nullopt;
     return SourceStatus{CoverageState::partial, "link_not_followed", link.path};
 }
 
@@ -1544,8 +1593,7 @@ struct Located {
             return true;
         };
         const auto admit_in = [&root](const DirRule* rule, const std::string& name) { // what the rule of a directory makes of a name
-            const auto& admit_name = rule != nullptr && rule->admit ? rule->admit : root.admit;
-            return admit_name ? admit_name(name) : Admit::read;
+            return detail::admit_by(rule, root.admit, name);
         };
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
@@ -1637,7 +1685,7 @@ struct Located {
         if (root.links_are_gaps && res.stats.links_skipped != 0)
             detail::push_unique(chunk.gaps, {CoverageState::partial, "reparse_point_not_read"});
         if (judge_links) { // a link no root of the plan reads past is a gap naming the link; more links than the walk keeps are one more
-            static const std::vector<std::string> no_roots;
+            static const std::vector<ReadRoot> no_roots;
             for (const fsw::SkippedLink& link : res.links) {
                 if (root.judge_key_names) { // only the names this root admits as key files
                     const auto slash = link.path.rfind('/');
@@ -1646,7 +1694,7 @@ struct Located {
                     if ((rule != nullptr && rule->skip) || admit_in(rule, link.path.substr(slash + 1)) == Admit::skip)
                         continue;
                 }
-                if (auto gap = detail::link_gap(link, root.read_roots ? *root.read_roots : no_roots))
+                if (auto gap = detail::link_gap(link, root.kind, root.read_roots ? *root.read_roots : no_roots))
                     chunk.gaps.push_back(std::move(*gap));
             }
             if (res.links_dropped != 0)

@@ -3374,6 +3374,89 @@ TEST_CASE("linux store plan: a table that was read gives every source the leg bu
     CHECK(std::ranges::count(run.ids, "linux:openpgp:/usr/share/keyrings") == 1);
 }
 
+namespace {
+
+/// Directories of links for the Linux store plan: each directory lists its entries as links, and each link answers its text.
+struct LinkedDirs {
+    std::map<std::string, std::vector<std::string>> dirs; ///< directory -> the names of the links in it
+    std::map<std::string, std::string> text;              ///< link path -> its text
+
+    [[nodiscard]] cd::FileLeg leg() const {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string& dir, std::size_t) {
+            cd::fsw::ListResult r;
+            if (const auto it = dirs.find(dir); it != dirs.end())
+                for (const std::string& name : it->second) {
+                    cd::fsw::DirEntry e;
+                    e.name = name;
+                    e.type = cd::fsw::DirEntry::Type::link;
+                    r.entries.push_back(std::move(e));
+                }
+            return r;
+        };
+        l.fs.read_link = [this](const std::string& dir, const std::string& name) -> std::optional<std::string> {
+            const auto it = text.find(dir + "/" + name);
+            return it == text.end() ? std::nullopt : std::optional<std::string>(it->second);
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
+        return l;
+    }
+};
+
+/// The links the Linux store plan names as gaps, by the id of the source that named them.
+std::map<std::string, std::set<std::string>> store_plan_link_gaps(const LinkedDirs& tree) {
+    std::map<std::string, std::set<std::string>> out;
+    for (const cd::Source& s : cd::linux_store_plan(std::vector<std::string>{}, [&](std::vector<std::string>) { return tree.leg(); })) {
+        const cd::Chunk c = s.read("", 256, 1u << 20);
+        REQUIRE(c.ok);
+        CHECK(c.finished);
+        for (const cd::SourceStatus& g : c.gaps) {
+            CHECK(g.state == cd::CoverageState::partial);
+            CHECK(g.reason.view() == "link_not_followed");
+            out[s.id].insert(g.at);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("linux store plan: a link is read only by a root of its own kind that reads the file it names",
+          "[certificates_discover][linux_plan][links]") {
+    using Gaps = std::map<std::string, std::set<std::string>>;
+    // an SSH public key linked into the keyring directory, or into a trust directory that reads every name: those roots are
+    // another kind of source, so nothing of the machine kind reads what the link names
+    LinkedDirs ssh;
+    ssh.dirs["/etc/ssh"] = {"ssh_host_ed25519_key.pub", "ssh_host_rsa_key.pub"};
+    ssh.text["/etc/ssh/ssh_host_ed25519_key.pub"] = "/usr/share/keyrings/ssh_host_ed25519_key.pub";
+    ssh.text["/etc/ssh/ssh_host_rsa_key.pub"] = "/etc/ssl/certs/ssh_host_rsa_key.pub";
+    CHECK(store_plan_link_gaps(ssh) ==
+          Gaps{{"linux:ssh:/etc/ssh", {"/etc/ssh/ssh_host_ed25519_key.pub", "/etc/ssh/ssh_host_rsa_key.pub"}}});
+    // the control: a link to a key file the SSH directory itself reads is read there
+    ssh.text["/etc/ssh/ssh_host_ed25519_key.pub"] = "ssh_host_rsa_key.pub";
+    ssh.text["/etc/ssh/ssh_host_rsa_key.pub"] = "ssh_host_ed25519_key.pub";
+    CHECK(store_plan_link_gaps(ssh).empty());
+
+    // a keyring link is read in another keyring directory only for a name that directory admits, and only within its depth
+    LinkedDirs keyrings;
+    keyrings.dirs["/etc/apt"] = {"a.gpg", "b.gpg", "c.gpg", "d.gpg"};
+    keyrings.text["/etc/apt/a.gpg"] = "/usr/share/keyrings/a.gpg";           // admitted: read there
+    keyrings.text["/etc/apt/b.gpg"] = "/usr/share/keyrings/b.txt";           // a name that root skips
+    keyrings.text["/etc/apt/c.gpg"] = "/usr/share/keyrings/sub/c.gpg";       // one level below the root: walked
+    keyrings.text["/etc/apt/d.gpg"] = "/usr/share/keyrings/sub/deeper/d.gpg"; // one level past the depth the root walks
+    CHECK(store_plan_link_gaps(keyrings) ==
+          Gaps{{"linux:openpgp:/etc/apt", {"/etc/apt/b.gpg", "/etc/apt/d.gpg"}}});
+
+    // a trust link into a p11-kit directory is read there only as a `.p11-kit` file; into a trust root, whatever its name
+    LinkedDirs trust;
+    trust.dirs["/etc/ssl/certs"] = {"legacy.pem", "mozilla.pem", "source.pem"};
+    trust.text["/etc/ssl/certs/legacy.pem"] = "/usr/share/pki/ca-trust-source/legacy.pem";      // no trust root contains it
+    trust.text["/etc/ssl/certs/mozilla.pem"] = "/usr/share/ca-certificates/mozilla/a.crt";      // a trust root reads it
+    trust.text["/etc/ssl/certs/source.pem"] = "/usr/share/pki/ca-trust-source/legacy.p11-kit"; // the p11-kit root reads it
+    CHECK(store_plan_link_gaps(trust) == Gaps{{"linux:/etc/ssl/certs", {"/etc/ssl/certs/legacy.pem"}}});
+}
+
 #if !defined(_WIN32)
 TEST_CASE("linux store plan: a table served through the strict reader, a row that does not parse refuses every source and "
           "the rest of it hands the leg its network mounts",

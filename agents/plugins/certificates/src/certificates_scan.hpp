@@ -1290,7 +1290,7 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
 /// key files by name. The root's path must be valid (valid_root): the callers check it.
 [[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
                                                  std::shared_ptr<const Accounts> accounts = nullptr,
-                                                 std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
+                                                 std::shared_ptr<const std::vector<cd::ReadRoot>> read_roots = nullptr) {
     cd::FileRoot fr;
     fr.id = "scan:" + root.path;
     fr.kind = std::string(cd::kScanSourceKinds[0]);
@@ -1316,7 +1316,7 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
 /// path) opens nothing: it is a failed source, never a walk of wherever it resolves.
 [[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
                                             std::shared_ptr<const Accounts> accounts = nullptr,
-                                            std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
+                                            std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     const std::string id = "scan:" + root.path;
     if (!valid_root(root.path))
         return cd::failed_source(id, kScanKind);
@@ -1333,7 +1333,9 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                     e.type = cd::fsw::DirEntry::Type::other;
         });
     }
-    cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts), std::move(read_roots));
+    cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts), read_roots);
+    if (read_roots) // a root that is walked is a root a link of the plan may be read in
+        read_roots->push_back(cd::read_root_of(fr));
     cd::Source s;
     s.id = id;
     s.kind = fr.kind;
@@ -1845,10 +1847,7 @@ struct ScanInputs {
 inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots,
                               const std::optional<cd::SourceStatus>& refusal, const cd::FileLeg& leg, const char* operator_password,
                               const std::shared_ptr<const Accounts>& accounts) {
-    auto read_roots = std::make_shared<std::vector<std::string>>(); // the plan's roots: a link between them is read in the one it reaches
-    for (const ScanRoot& root : roots)
-        if (valid_root(root.path))
-            read_roots->push_back(root.path);
+    auto read_roots = std::make_shared<std::vector<cd::ReadRoot>>(); // each walked root adds itself: a link is read in a root of its kind that reads its target
     for (const ScanRoot& root : roots)
         plan.push_back(refusal ? cd::status_source("scan:" + root.path, kScanKind, *refusal)
                                : scan_source(root, leg, operator_password, accounts, read_roots));

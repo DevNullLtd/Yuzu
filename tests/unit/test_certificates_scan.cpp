@@ -4949,7 +4949,7 @@ TEST_CASE("key directories: a key file that is a link or a special file is a gap
                                                      {"sshd_config", "/nix/store/h-sshd_config"}};
     leg.fs.read_link = [&text](const std::string&, const std::string& name) { return text.at(name); };
 
-    const auto roots = std::make_shared<const std::vector<std::string>>(std::vector<std::string>{"/etc/ssh"});
+    const auto roots = std::make_shared<std::vector<cd::ReadRoot>>(); // the key directory adds itself when it is built
     const auto gaps_of = [&](const cd::Source& source) {
         const Walked w = walk_all(source.read);
         CHECK(w.items.size() == 1); // only the plain key file is read: a gap is never a row
@@ -4980,6 +4980,35 @@ TEST_CASE("key directories: a key file that is a link or a special file is a gap
     CHECK(scan::scan_file_root(dedicated, leg, nullptr, nullptr, roots).judge_key_names);
     CHECK(scan::scan_file_root(dedicated, leg, nullptr, nullptr, roots).read_roots == roots);
     CHECK_FALSE(scan::scan_file_root(scan::ScanRoot{"/etc/ssl/certs", 1}, leg, nullptr, nullptr, roots).judge_key_names);
+}
+
+TEST_CASE("scan links: a link out of a general root is read only where a root reads the file it names",
+          "[certificates_scan][roots]") {
+    FakeTree tree;
+    for (const char* name : {"to_key.pem", "to_notes.pem", "to_sibling.pem", "to_deep.pem"}) {
+        tree.files[std::string("/home/alice/docs/") + name] = "x";
+        tree.links.insert(std::string("/home/alice/docs/") + name);
+    }
+    const std::map<std::string, std::string> text = {
+        {"to_key.pem", "/home/alice/.ssh/id_ed25519.pub"},   // a name the dedicated key root reads
+        {"to_notes.pem", "/home/alice/.ssh/notes.txt"},      // a name that root skips
+        {"to_sibling.pem", "/home/alice/more/a.pem"},        // a file a sibling root reads
+        {"to_deep.pem", "/home/alice/more/x/y/a.pem"}};      // one level past the depth that sibling walks
+    cd::FileLeg leg = tree.leg();
+    leg.fs.read_link = [&text](const std::string&, const std::string& name) { return text.at(name); };
+    const auto roots = std::make_shared<std::vector<cd::ReadRoot>>();
+    // every root is built before any is read: the list is whole by then
+    const cd::Source key = scan::scan_source(kSshRoot, leg, nullptr, kAliceAccounts, roots);
+    const cd::Source more = scan::scan_source({"/home/alice/more", 1}, leg, nullptr, kAliceAccounts, roots);
+    const cd::Source docs = scan::scan_source({"/home/alice/docs", 2}, leg, nullptr, kAliceAccounts, roots);
+    CHECK(roots->size() == 3);
+    std::set<std::string> at;
+    for (const cd::SourceStatus& g : walk_all(docs.read).gaps) {
+        CHECK(g.state == cd::CoverageState::partial);
+        CHECK(g.reason.view() == "link_not_followed");
+        at.insert(g.at);
+    }
+    CHECK(at == std::set<std::string>{"/home/alice/docs/to_deep.pem", "/home/alice/docs/to_notes.pem"});
 }
 
 TEST_CASE("scan key directories: the owner and link rule is applied before a sniff reads its hit and before a whole read",

@@ -352,11 +352,12 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 
 /// The source of one machine key directory: a walk over the shared file source, read by name, with no owner rule (a
 /// machine root) and the presence answer for an SSH directory's `.pub` files. A key file that is a link or a special file
-/// is a `link_not_followed` gap, unless its text resolves inside one of `read_roots` (the key directories of the plan).
+/// is a `link_not_followed` gap, unless a root of its kind in `read_roots` (the reading roots of the plan) reads the file its
+/// text names. The source adds its own root to `read_roots`, so a root that walks is always on the list its links are judged by.
 [[nodiscard]] inline cd::Source key_dir_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                                std::function<cd::Admit(const std::string&)> admit, bool ssh,
                                                const cd::FileLeg& leg,
-                                               std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
+                                               std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     cd::FileRoot fr;
     fr.id = id;
     fr.kind = kind;
@@ -367,9 +368,12 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     fr.admit = std::move(admit);
     fr.verify_multi_chunk = true;
     fr.judge_key_names = true;
-    fr.read_roots = std::move(read_roots);
     if (ssh)
         fr.key_sibling = ssh_key_sibling;
+    if (read_roots) {
+        read_roots->push_back(cd::read_root_of(fr));
+        fr.read_roots = std::move(read_roots);
+    }
     cd::Source s;
     s.id = std::move(id);
     s.kind = std::move(kind);
@@ -384,7 +388,7 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 [[nodiscard]] inline cd::Source key_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                            std::function<cd::Admit(const std::string&)> admit, bool ssh,
                                            const std::optional<cd::FileLeg>& leg,
-                                           std::shared_ptr<const std::vector<std::string>> read_roots = nullptr) {
+                                           std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     if (leg)
         return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg,
                               std::move(read_roots));
