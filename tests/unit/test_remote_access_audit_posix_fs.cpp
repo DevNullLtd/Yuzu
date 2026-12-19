@@ -599,8 +599,9 @@ TEST_CASE("remote_access_audit posix fs: network mount points come from the shar
           yuzu::shared::fs_walk::kMaxKeptMounts);
     CHECK_FALSE(mounts_read_from(yuzu::test::network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts + 1)).has_value());
 
-    // A row the parser cannot take is an unreadable table (the guard then reports keys:mounts_unreadable and guards
-    // nothing), never the mounts of the rows that did parse: a network mount on that row would be invisible.
+    // A row the parser cannot take is an unreadable table (the listing then reports keys:mounts_unreadable and opens
+    // neither the config nor a home), never the mounts of the rows that did parse: a network mount on that row would be
+    // invisible.
     CHECK_FALSE(mounts_read_from(table + "garbage line\n").has_value());
     CHECK_FALSE(mounts_read_from("garbage line\n" + table).has_value());
     // The reader's own bounds hold here: a failed read is unreadable, never a truncated list.
