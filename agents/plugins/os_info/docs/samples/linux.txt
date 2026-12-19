@@ -1,22 +1,38 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 45e627d9dfa2
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 · leg-hash dcc94fce5269
 == action=os_name
-os_name|Debian GNU/Linux 13 (trixie)
+os_name|Ubuntu 26.04.1 LTS
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_version
-os_version|7.0.12-linuxkit
+os_version|6.18.58.1-microsoft-standard-WSL2
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_build
-os_build|7.0.12-linuxkit
+os_build|6.18.58.1-microsoft-standard-WSL2
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_arch
-os_arch|aarch64
+os_arch|x86_64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|184116
-uptime_display|2d 3h 8m
+uptime_seconds|747181
+uptime_display|8d 15h 33m
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=os_display_version
+os_display_version|26.04
+[result_status] OK / FULL / 
+
+== action=timezone
+timezone|Europe/London
+[result_status] OK / FULL / 
+
+== action=last_boot
+last_boot_epoch|1796954483
+[result_status] OK / FULL / 
+
+== action=install_date
+install_date_epoch|1795710141
+[result_status] OK / FULL / 
 
