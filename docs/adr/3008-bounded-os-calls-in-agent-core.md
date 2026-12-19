@@ -426,7 +426,8 @@ opener (`PosixFs::open_checked_detail`: no link followed at any hop, the opened 
 and the same reads and stats, with dataless materialisation switched off for the worker's thread from before the first
 libproc call to after the last read (a switch that fails is `failed` before anything is asked); on Windows, the system
 handle snapshot, the process binding, the one duplicate and the one attribute-only reopen on a probe thread (D2 update),
-the checks of the agent's own handle (the volume is NTFS, the name is the file's default data stream), then the held-file
+the checks of the agent's own handle (the volume is NTFS, the name is the file's default data stream and, when the
+request carries an object id, the file's index is that id), then the held-file
 hash body, which makes its own data reopen from that handle (`FILE_READ_DATA`, full sharing), takes the stamp, asks the
 cache, reads in 64 KiB chunks and takes the stamp again.
 
@@ -439,8 +440,8 @@ start stamp is checked first, and nothing else is asked), a descriptor that is n
 memory (`memfd`), a named stream or a named fork of a file (`named_stream`: on Windows the agent's own handle's name
 carries a `:stream` part, and on macOS the path carries a named-fork component), anything that is not a regular file
 (`not_regular`: a directory, pipe, socket or device is never opened for its data), a descriptor that names another object
-than the listing saw (`descriptor_reused`, from the listing's inode; Windows handle values name no inode, so the listing's
-`expected_object_id` is not checked there), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file
+than the listing saw (`descriptor_reused`, from the listing's `object_id`: an inode, or on Windows the file index of a disk
+file; a request that carries 0 is not checked), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file
 over the request's limit (`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
 cloud placeholder is `placeholder` and is never read, and on Windows a file another holder opened without read sharing is
 `sharing_violation`, refused at the data reopen with `ERROR_SHARING_VIOLATION` and no digest. The data open's stat must equal

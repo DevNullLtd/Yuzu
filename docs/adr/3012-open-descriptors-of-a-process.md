@@ -68,7 +68,7 @@ listings never overlap, so a parked probe belongs to an earlier listing's lane.
 
 A row holds the descriptor's `number`, its `kind` (`file`, `directory`, `pipe`, `socket`, `device`,
 `other`), its `name`, an `object_id` (inode on Linux, vnode inode on macOS, pipe handle or socket id
-where the OS gives one), a `link_state` (`linked`, `unlinked`, `unknown`), and for a socket an
+where the OS gives one, and on Windows the file index of a disk file), a `link_state` (`linked`, `unlinked`, `unknown`), and for a socket an
 `endpoint_state` (`joined`, `not_ip`, `not_in_tables`, `unavailable`, `pid_only`) with, when
 `joined`, an index into the list's `endpoints`. On Windows `number` is the handle value, a socket row
 reads `pid_only` when its process has endpoints (listed in the process's `pid_endpoints`; which is
@@ -85,7 +85,9 @@ client whose server has closed reads empty too, because the name query answers b
 duplicate with no access cannot tell them apart. A name the OS did not give is a cause (`oversized`,
 `unreadable`, on Windows also `permission_denied`), not an empty string. On Linux and macOS two
 descriptors of one socket, in one process or in two, point at one endpoint; Windows gives no socket
-identity.
+identity. On Windows the file index is asked of the duplicate with `NtQueryInformationFile`
+(`FileInternalInformation`, eight bytes) right after the name, and only for a File handle that names a disk
+file: a handle of another kind, and an answer that is not exactly eight bytes, leave `object_id` 0.
 
 ### D3. The identity invariant
 
@@ -325,7 +327,7 @@ that is not a list makes the listing `failed`.
 |---|---|---|---|
 | Answer | listing | listing | listing of File handles |
 | Names | the link text; a deleted file's text ends in ` (deleted)`; a pipe is `pipe:[N]`, a socket `socket:[N]` | the vnode path; a pipe or socket has an empty name; kinds without a vnode (kqueue, shared memory and the like) are `other` and named by a closed label | the NT object name (`\Device\...`); an anonymous pipe, and a pipe client whose server closed, have an empty name |
-| `object_id` | inode | vnode inode, pipe handle, socket id | none (0): the kernel object address is never reported |
+| `object_id` | inode | vnode inode, pipe handle, socket id | the file index of a disk file; 0 for every other kind: the kernel object address is never reported |
 | `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | a file or directory: `unlinked` when delete-pending or with no link, else `linked`; other kinds `unknown` |
 | Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`, for the processes whose rows are returned; a row is `pid_only`, `not_in_tables` or `unavailable` |
 | UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | a socket row in no owner-pid table: `pid_only` when its process has other endpoints, else `not_in_tables` |
@@ -349,7 +351,8 @@ No grant is added on any OS.
   for the agent's account is `refused`.
 - **Windows:** `OpenProcess` with `PROCESS_DUP_HANDLE` and `PROCESS_QUERY_LIMITED_INFORMATION` only,
   not inheritable, and no privilege is enabled. `DuplicateHandle` with no access and not inheritable;
-  the queries are `NtQueryVolumeInformationFile`, `NtQueryInformationFile` and `NtQueryObject`. The
+  the queries are `NtQueryVolumeInformationFile`, `NtQueryInformationFile` (the name and, for a disk file, the
+  file index) and `NtQueryObject`. The
   duplicate right is strong (its holder can duplicate the target's own process handle and so gain full
   access to the process), so one translation unit takes it and the source gate holds it there. A
   process the account may not open is `refused`: on the measured host, 15 to 19 processes for the
@@ -370,8 +373,11 @@ The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another pr
   `PROCESS_DUP_HANDLE` makes one duplicate (no access, not inheritable) and one `ReOpenFile` of it asking
   `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` with full sharing, closes the duplicate on its probe thread, and asks no
   data right: that handle can neither read nor delay another holder of the file. The data right,
-  `FILE_READ_DATA` and `SYNCHRONIZE` with full sharing, is asked by a second `ReOpenFile` made from the agent's own
-  attribute handle, in agent-core's held-file hash body, and the hash is made from that handle only. Nothing is
+  `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` with full sharing, is asked by a second `ReOpenFile` made from the agent's own
+  attribute handle, in agent-core's held-file hash body, and the hash is made from that handle only. A request
+  that carries the file index the listing gave is compared with the file index of the agent's own attribute
+  handle (`GetFileInformationByHandle`) before the data reopen: another file is `descriptor_reused`, and 0 is not
+  checked. Nothing is
   opened by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
   the owner opened with `FILE_SHARE_NONE` refuses the data reopen with `ERROR_SHARING_VIOLATION`, and the answer is
   `sharing_violation`. Measured 2026-12-18 on one Windows host (OS build 26300, NTFS, an elevated administrator
