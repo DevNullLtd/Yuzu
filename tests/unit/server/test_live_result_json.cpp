@@ -505,6 +505,18 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
         CHECK(re.count == 0);
         CHECK(je["notes"] == json::array({"dns_cache|empty"}));
     }
+    SECTION("dns_cache: a Windows read that could not run is a 200 count 0 that says unavailable") {
+        for (const char* reason : {"dnsapi.dll not found", "DnsGetCacheDataTable not found",
+                                   "query failed"}) {
+            const std::string row = std::string("dns_cache|not_available|") + reason;
+            const auto [r, j] = render("dns_cache", row + "\n", live::LiveResultStatus::kUnavailable);
+            CAPTURE(reason);
+            CHECK_FALSE(r.empty);
+            CHECK(r.count == 0);
+            CHECK(j["result_status"] == "unavailable");
+            CHECK(j["notes"] == json::array({row}));
+        }
+    }
     SECTION("dns_cache on Linux and macOS is never a device_error and says what it can") {
         // Linux: `resolvectl cache` is not a verb on the one host observed (systemd 259) and
         // `systemd-resolve` is gone, so the leg ends in the UNAVAILABLE sentinel

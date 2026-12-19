@@ -502,6 +502,42 @@ inline WindowsRows windows_dns_rows(const yuzu::agent::win::AdapterList& list) {
     return out;
 }
 
+// ── Windows dns_cache failures ───────────────────────────────────────────
+
+/// Why the Windows resolver-cache read could not run.
+enum class WindowsDnsCacheFailure { dnsapi_missing, export_missing, query_failed };
+
+/// The sentinel row and the provenance token of one failure.
+struct WindowsDnsCacheFailureRow {
+    std::string_view row;
+    std::string_view provenance;
+};
+
+[[nodiscard]] inline WindowsDnsCacheFailureRow windows_dns_cache_failure(WindowsDnsCacheFailure c) {
+    switch (c) {
+    case WindowsDnsCacheFailure::dnsapi_missing:
+        return {"dns_cache|not_available|dnsapi.dll not found",
+                "network_config:dns_cache:dnsapi_missing"};
+    case WindowsDnsCacheFailure::export_missing:
+        return {"dns_cache|not_available|DnsGetCacheDataTable not found",
+                "network_config:dns_cache:export_missing"};
+    case WindowsDnsCacheFailure::query_failed:
+        break;
+    }
+    return {"dns_cache|not_available|query failed", "network_config:dns_cache:query_failed"};
+}
+
+/// Writes the sentinel row of a failure and declares it UNAVAILABLE/PARTIAL with its provenance,
+/// the pairing the Linux leg writes for an absent resolver cache. Templated over the context so a
+/// test can pass a recording fake; every Windows failure path calls this and no other writer.
+template <typename Ctx>
+inline void emit_windows_dns_cache_failure(Ctx& ctx, WindowsDnsCacheFailure cause) {
+    const auto f = windows_dns_cache_failure(cause);
+    ctx.write_output(f.row);
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          f.provenance);
+}
+
 // ── /proc/net/arp (Linux arp leg) ────────────────────────────────────────
 
 /// One resolved row of /proc/net/arp — `arp|iface|ip|mac|type` is the

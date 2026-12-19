@@ -13,6 +13,9 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
   * network_config_plugin.cpp and network_config_parsers.hpp: every adapter, ip, dns, arp,
     cache_entry and dns_stats row is built by its formatter (call counts below), and the only
     `std::format("<row>|` left is the formatter bodies in the header (#8152);
+  * network_config_plugin.cpp: emit_windows_dns_cache_failure at the three Windows dns_cache failure
+    sites and emit_adapter_list_failure once, with the Linux leg's `dns_cache|not_available` the only
+    sentinel literal left in the file (#9156, #8881);
   * installed_apps_plugin.cpp: format_query_row once and format_user_app_row at the three
     list_per_user legs (Windows, Linux, macOS system; the macOS brew leg is removed, WP13/F19), no raw `"user_app|` format;
   * network_config_plugin.cpp: TWO format_proxy_address_row sites (the credential chokepoint:
@@ -93,6 +96,18 @@ def check(files: dict) -> list:
             errs.append(f'network_config_plugin.cpp: raw std::format("{row}|...") row')
         if len(re.findall(raw, ncp)) != bodies:
             errs.append(f'network_config_parsers.hpp: expected {bodies} x std::format("{row}|...") (the formatter bodies)')
+    # the Windows dns_cache failures (#9156) and the adapter-list failure (#8881): one writer each, so
+    # a branch cannot write its sentinel without declaring the status
+    got = nc.count("yuzu::network_config::emit_windows_dns_cache_failure(")
+    if got != 3:
+        errs.append(f"network_config_plugin.cpp: expected 3 x emit_windows_dns_cache_failure, got {got}")
+    got = nc.count("yuzu::network_config::emit_adapter_list_failure(")
+    if got != 1:
+        errs.append(f"network_config_plugin.cpp: expected 1 x emit_adapter_list_failure, got {got}")
+    got = nc.count("dns_cache|not_available")
+    if got != 1:
+        errs.append(f"network_config_plugin.cpp: expected exactly one dns_cache|not_available literal "
+                    f"(the Linux leg's), got {got}")
     pf = files["procfetch"]
     if pf.count("yuzu::procfetch::format_row(") != 3:
         errs.append(f"procfetch_plugin.cpp: expected 3 x format_row, got {pf.count('yuzu::procfetch::format_row(')}")
@@ -149,6 +164,12 @@ def main() -> int:
     bad = dict(files)
     bad["network_config_parsers"] = re.sub(r"out\.rows\.push_back\(\s*format_ip_row\(", "out.rows.push_back(std::format(\"ip|{}\", ", files["network_config_parsers"], count=1)
     assert check(bad), "self-check: reverted windows ip row site not caught"
+    bad = dict(files)
+    bad["network_config"] = files["network_config"].replace("yuzu::network_config::emit_windows_dns_cache_failure(", "ctx.write_output(\"dns_cache|not_available|x\"); (", 1)
+    assert check(bad), "self-check: an inline Windows dns_cache sentinel write not caught"
+    bad = dict(files)
+    bad["network_config"] = files["network_config"].replace("yuzu::network_config::emit_adapter_list_failure(", "(", 1)
+    assert check(bad), "self-check: a dropped adapter-list failure writer not caught"
     bad = dict(files)
     bad["installed_apps"] = files["installed_apps"].replace("parsers::format_user_app_row(", "std::format(\"user_app|{}\", ", 1)
     assert check(bad), "self-check: reverted user_app leg not caught"

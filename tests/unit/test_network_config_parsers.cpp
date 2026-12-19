@@ -1528,6 +1528,38 @@ TEST_CASE("emit_adapter_list_failure sets one UNAVAILABLE/PARTIAL status for a r
     CHECK(timed_out.status_calls == 0);
 }
 
+TEST_CASE("windows_dns_cache_failure gives each cause its sentinel row and provenance token",
+          "[network_config][windows]") {
+    using F = WindowsDnsCacheFailure;
+    CHECK(windows_dns_cache_failure(F::dnsapi_missing).row ==
+          "dns_cache|not_available|dnsapi.dll not found");
+    CHECK(windows_dns_cache_failure(F::dnsapi_missing).provenance ==
+          "network_config:dns_cache:dnsapi_missing");
+    CHECK(windows_dns_cache_failure(F::export_missing).row ==
+          "dns_cache|not_available|DnsGetCacheDataTable not found");
+    CHECK(windows_dns_cache_failure(F::export_missing).provenance ==
+          "network_config:dns_cache:export_missing");
+    CHECK(windows_dns_cache_failure(F::query_failed).row == "dns_cache|not_available|query failed");
+    CHECK(windows_dns_cache_failure(F::query_failed).provenance ==
+          "network_config:dns_cache:query_failed");
+}
+
+TEST_CASE("emit_windows_dns_cache_failure writes one sentinel row and one UNAVAILABLE/PARTIAL status",
+          "[network_config][windows]") {
+    using F = WindowsDnsCacheFailure;
+    for (const auto cause : {F::dnsapi_missing, F::export_missing, F::query_failed}) {
+        RecordingCtx ctx;
+        emit_windows_dns_cache_failure(ctx, cause);
+        const auto f = windows_dns_cache_failure(cause);
+        REQUIRE(ctx.rows.size() == 1);
+        CHECK(ctx.rows[0] == f.row);
+        CHECK(ctx.status_calls == 1);
+        CHECK(ctx.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(ctx.provenance == f.provenance);
+    }
+}
+
 TEST_CASE("windows row builders on an empty table and on a failed read",
           "[network_config][windows][bounded_os_call]") {
     using yuzu::agent::BoundedStatus;

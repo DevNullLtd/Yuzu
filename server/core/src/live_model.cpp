@@ -139,10 +139,14 @@ const std::vector<KindEntry>& kind_table() {
         arp.rest_v1 = true;
         add("arp", std::move(arp));
         // network_config/dns_cache: Windows `cache_entry|name|type|0|` (the literal 0 and the empty
-        // fourth cell are placeholders; parse_generic_rows trims them to the two columns), always at
-        // least one line (`dns_cache|empty` or `dns_cache|not_available|...` are sentinels outside the
-        // `cache_entry` prefix, so they surface as raw rows and notes with count 0). A Linux line is
-        // `cache_entry|<raw resolvectl line>` (one cell, the name column; record_type is then empty).
+        // fourth cell are placeholders; parse_generic_rows trims them to the two columns; the name is
+        // written through row_field, so a pipe in it stays in its cell), always at least one line
+        // (`dns_cache|empty` or `dns_cache|not_available|...` are sentinels outside the `cache_entry`
+        // prefix, so they surface as raw rows and notes with count 0). A Windows read that could not run
+        // (dnsapi.dll or its export missing, the query failing) writes `dns_cache|not_available|<reason>`
+        // AND declares `result_status` unavailable, as the Linux leg does when no resolver cache tool
+        // exists: a 200 count 0 whose status says "could not read". A Linux line is
+        // `cache_entry|<resolvectl line>` (one cell, the name column; record_type is then empty).
         // KNOWN AGENT-SIDE DEFECTS, not fixed here (ledger residuals): (1) on the one host observed (systemd 259) the
         // Linux leg runs `resolvectl cache`, which is not a verb ("Unknown command verb"), and the
         // fallback `systemd-resolve --statistics` no longer exists, so the leg ends in the UNAVAILABLE

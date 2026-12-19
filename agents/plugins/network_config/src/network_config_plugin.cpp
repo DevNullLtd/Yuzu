@@ -24,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits> // std::remove_pointer_t (Windows module owner)
 
 #include "network_config_parsers.hpp"
 #include "network_config_routes_legs.hpp" // `routes` per-OS legs (own TUs)
@@ -387,6 +388,12 @@ struct WNetEnumCloser {
     void operator()(HANDLE h) const noexcept { WNetCloseEnum(h); }
 };
 using WNetEnumHandle = std::unique_ptr<void, WNetEnumCloser>;
+
+// Owner of a module loaded with LoadLibraryExW (dnsapi.dll for dns_cache).
+struct FreeLibraryDeleter {
+    void operator()(HMODULE m) const noexcept { FreeLibrary(m); }
+};
+using ModuleHandle = std::unique_ptr<std::remove_pointer_t<HMODULE>, FreeLibraryDeleter>;
 
 static_assert(yuzu::network_config::kIfTypeEthernetCsmacd == IF_TYPE_ETHERNET_CSMACD);
 static_assert(yuzu::network_config::kIfTypePpp == IF_TYPE_PPP);
@@ -1805,25 +1812,27 @@ private:
         // Dynamically load DnsGetCacheDataTable from dnsapi.dll
         using DnsGetCacheDataTableFn = BOOL(WINAPI*)(yuzu::shared::DnsCacheNode**);
 
-        auto hDnsApi = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!hDnsApi) {
-            ctx.write_output("dns_cache|not_available|dnsapi.dll not found");
+        // The module owner is declared straight after the load, in the outer scope, so the table
+        // owner below is destroyed first and the module is still loaded when it frees the list.
+        ModuleHandle dnsapi(LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+        if (!dnsapi) {
+            yuzu::network_config::emit_windows_dns_cache_failure(
+                ctx, yuzu::network_config::WindowsDnsCacheFailure::dnsapi_missing);
             return 0;
         }
 
         auto pFunc = reinterpret_cast<DnsGetCacheDataTableFn>(
-            reinterpret_cast<void*>(GetProcAddress(hDnsApi, "DnsGetCacheDataTable")));
+            reinterpret_cast<void*>(GetProcAddress(dnsapi.get(), "DnsGetCacheDataTable")));
         if (!pFunc) {
-            FreeLibrary(hDnsApi);
-            ctx.write_output("dns_cache|not_available|DnsGetCacheDataTable not found");
+            yuzu::network_config::emit_windows_dns_cache_failure(
+                ctx, yuzu::network_config::WindowsDnsCacheFailure::export_missing);
             return 0;
         }
 
         {
             // The list is caller-owned (F64): the owner frees every node + name on scope exit,
-            // including when write_output/from_wide throws. It must be destroyed BEFORE
-            // FreeLibrary below, which it is (inner scope).
-            yuzu::shared::DnsCacheTableOwner table(hDnsApi);
+            // including when write_output/from_wide throws.
+            yuzu::shared::DnsCacheTableOwner table(dnsapi.get());
             if (pFunc(table.out())) {
                 int count = 0;
                 std::size_t nodes = 0;
@@ -1863,10 +1872,10 @@ private:
                     ctx.write_output("dns_cache|empty");
                 }
             } else {
-                ctx.write_output("dns_cache|not_available|query failed");
+                yuzu::network_config::emit_windows_dns_cache_failure(
+                    ctx, yuzu::network_config::WindowsDnsCacheFailure::query_failed);
             }
         }
-        FreeLibrary(hDnsApi);
 
 #elif defined(__linux__)
         // Direct argv via the bounded runner (ADR-3002 rung 2) — no `/bin/sh
