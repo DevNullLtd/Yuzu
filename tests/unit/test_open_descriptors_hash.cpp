@@ -11,6 +11,7 @@
 #include <sha256.hpp>
 
 #include "test_helpers.hpp"
+#include "trusted_scratch_dir.hpp"
 
 #include <cerrno>
 #include <algorithm>
@@ -345,6 +346,48 @@ TEST_CASE("stable read: a failed read is its own cause, with the errno",
 }
 
 #ifndef _WIN32
+namespace {
+
+/// The chosen directory as text (a path is not printed by Catch2), or "<none>".
+std::string chosen(const std::vector<std::string>& candidates, const std::vector<std::string>& trusted,
+                   std::vector<std::string>* asked = nullptr) {
+    std::vector<std::filesystem::path> dirs(candidates.begin(), candidates.end());
+    const auto pick = yuzu::test::choose_trusted_dir(dirs, [&](const std::filesystem::path& dir) {
+        if (asked != nullptr)
+            asked->push_back(dir.string());
+        return std::find(trusted.begin(), trusted.end(), dir.string()) != trusted.end();
+    });
+    return pick ? pick->string() : "<none>";
+}
+
+} // namespace
+
+TEST_CASE("scratch directory: the first trusted candidate is chosen, in the order given",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    const std::vector<std::string> candidates{"/a", "/b", "/c"};
+    std::vector<std::string> asked;
+    CHECK(chosen(candidates, {"/a", "/b", "/c"}, &asked) == "/a");
+    CHECK(asked == std::vector<std::string>{"/a"}); // nothing after the first trusted one is asked
+    asked.clear();
+    CHECK(chosen(candidates, {"/b", "/c"}, &asked) == "/b"); // past an untrusted one
+    CHECK(asked == std::vector<std::string>{"/a", "/b"});
+    CHECK(chosen(candidates, {"/c"}) == "/c");
+}
+
+TEST_CASE("scratch directory: no trusted candidate is no choice, so the fixture keeps the temp directory",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    CHECK(chosen({"/a", "/b"}, {}) == "<none>");
+    CHECK(chosen({}, {"/a"}) == "<none>");
+}
+
+TEST_CASE("scratch directory: the candidates start with the temp directory, then /var/tmp",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    const auto candidates = yuzu::test::scratch_candidates();
+    REQUIRE(candidates.size() >= 2);
+    CHECK(candidates[0].string() == std::filesystem::temp_directory_path().string());
+    CHECK(candidates[1].string() == "/var/tmp");
+}
+
 TEST_CASE("stable read: the POSIX binding never gives a digest with another outcome",
           "[open_descriptors][open_descriptors_hash][agent]") {
     int ends[2];
