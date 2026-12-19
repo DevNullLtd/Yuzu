@@ -154,6 +154,9 @@ MUTANTS = [
     ("36-reconciler-writes-the-reference", "outbound_audit_reconciler.cpp", [
         ('(r.external_ref ? " has_ref=true" : " has_ref=false")',
          '(r.external_ref ? " has_ref=true ref=" + *r.external_ref : std::string{" has_ref=false"})')]),
+    ("42-release-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
+        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
+         'outcome_reason = $4, "')]),
 ]
 # name, file, old, new, check (16 or 17 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
