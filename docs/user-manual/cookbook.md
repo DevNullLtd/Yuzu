@@ -94,7 +94,7 @@ CEL expressions are used in PolicyFragment compliance checks to evaluate instruc
 
 ### 1.1 OS Information (`os_info`)
 
-Query operating system name, version, build, architecture, and uptime. The simplest plugin — no parameters, read-only, all platforms.
+Query operating system name, version, build, architecture, uptime, display version, time zone, last boot and install date. The simplest plugin — no parameters, read-only, all platforms.
 
 #### Actions
 
@@ -105,6 +105,10 @@ Query operating system name, version, build, architecture, and uptime. The simpl
 | `os_build` | `device.os_info.os_build` | Build identifier (e.g., "22631.4890") |
 | `os_arch` | `device.os_info.os_arch` | CPU architecture (x86_64, aarch64) |
 | `uptime` | `device.os_info.uptime` | System uptime in seconds + display string |
+| `os_display_version` | `device.os_info.os_display_version` | Release name the vendor shows (e.g., "24.04", "23H2") |
+| `timezone` | `device.os_info.timezone` | The operating system's own time zone name (e.g., "Europe/London", "GMT Standard Time") |
+| `last_boot` | `device.os_info.last_boot` | Last boot as unix seconds |
+| `install_date` | `device.os_info.install_date` | Install date as unix seconds (the Linux and macOS values are not installer records) |
 
 #### YAML Definition
 
@@ -926,6 +930,10 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.os_info.os_build` | os_build | Q | WLM | *(none)* | os_build:string |
 | `device.os_info.os_arch` | os_arch | Q | WLM | *(none)* | os_arch:string |
 | `device.os_info.uptime` | uptime | Q | WLM | *(none)* | uptime_seconds:int64, uptime_display:string |
+| `device.os_info.os_display_version` | os_display_version | Q | WLM | *(none)* | os_display_version:string |
+| `device.os_info.timezone` | timezone | Q | WLM | *(none)* | timezone:string |
+| `device.os_info.last_boot` | last_boot | Q | WLM | *(none)* | last_boot_epoch:int64 |
+| `device.os_info.install_date` | install_date | Q | WLM | *(none)* | install_date_epoch:int64 |
 | `device.hardware.manufacturer` | manufacturer | Q | WLM | *(none)* | manufacturer:string |
 | `device.hardware.model` | model | Q | WLM | *(none)* | model:string |
 | `device.hardware.bios` | bios | Q | WLM | *(none)* | vendor:string, version:string, date:string |
