@@ -151,6 +151,7 @@ static_assert(offsetof(UNICODE_STRING, Buffer) == sh::unicode_string::kBuffer);
 
 constexpr ULONG kFileFsDeviceInformation = 4; // FS_INFORMATION_CLASS
 constexpr ULONG kFileStandardInformation = 5; // FILE_INFORMATION_CLASS
+constexpr ULONG kFileInternalInformation = 6; // FILE_INFORMATION_CLASS
 constexpr ULONG kObjectNameInformation = 1;   // OBJECT_INFORMATION_CLASS
 
 using NtQuerySystemFn = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
@@ -389,8 +390,9 @@ struct ProbeAnswer {
     bool stuck{false};
 };
 
-/// The three queries on one duplicate, which the job owns. `run` makes Nt calls on fixed buffers
-/// and allocates nothing: the name goes into the capacity the reader reserved.
+/// The queries on one duplicate, which the job owns: the device type, the standard information, the name and,
+/// for a regular disk file alone, its file index. `run` makes Nt calls on fixed buffers and allocates nothing:
+/// the name goes into the capacity the reader reserved.
 struct WinProbeJob {
     /// Declared before `duplicate`, so destroyed after its close: the value stays named while the
     /// close runs, which can block, and the lane has ended its parked mark before the close starts.
@@ -431,6 +433,15 @@ struct WinProbeJob {
                                    reinterpret_cast<std::uintptr_t>(info), out.name))) {
             out.name_status = sh::kNtUnsuccessful;
             out.name_win32 = sh::kWinInvalidData;
+        }
+        // A regular disk file's index, from the same duplicate, after the name: it is the row's object id, which
+        // the hash compares with the file its own handle names. Only the bytes the call returned are decoded.
+        if (!retired && sh::win_kind_of(out) == sh::DescriptorKind::file) {
+            alignas(8) unsigned char index[sh::file_internal_information::kSize];
+            IO_STATUS_BLOCK io{};
+            const NTSTATUS status = nt.file(duplicate.get(), &io, index, sizeof index, kFileInternalInformation);
+            if (status == 0 && io.Information <= sizeof index)
+                out.file_id = sh::decode_file_index(std::span<const unsigned char>{index, io.Information});
         }
         return out;
     }

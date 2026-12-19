@@ -13,7 +13,8 @@ source text:
     names no process, handle or file call;
   * Windows handle calls live in one TU of their own: two process rights, one duplicate with no
     access, made by the factory the probe lane calls and owned by its probe job, no hand close,
-    three queries with the retired flag read between them, and a closed list of entry points. No
+    three queries with the retired flag read between them, one more for a regular disk file's index (after the
+    name, decoded by the returned length), and a closed list of entry points. No
     other source under agents/ takes a right to another process's handles; the pure headers name no
     Windows type; the probe lane makes a job only after it admits it, detaches and never joins;
   * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
@@ -275,9 +276,24 @@ WIN_NT_CALLS = (
                r"sizeof\s+device\s*,\s*kFileFsDeviceInformation\s*\)", "kFileFsDeviceInformation", 4),
     ("file", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*&standard\s*,\s*"
              r"sizeof\s+standard\s*,\s*kFileStandardInformation\s*\)", "kFileStandardInformation", 5),
+    ("file index", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*index\s*,\s*"
+                   r"sizeof\s+index\s*,\s*kFileInternalInformation\s*\)", "kFileInternalInformation", 6),
     ("object", r"\bnt\s*\.\s*object\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*kObjectNameInformation\s*,\s*"
                r"info\s*,\s*sizeof\s+info\s*,\s*&needed\s*\)", "kObjectNameInformation", 1),
 )
+# A regular disk file's index (ADR-3012 D4, G1): asked once, on the probe thread, of the job's own duplicate, after
+# the name, while the job is not retired and only for the kind the facts name `file`, and decoded from the bytes the
+# call returned (the status block's length, never the buffer's size).
+WIN_FILE_ID = re.compile(
+    r"\bif\s*\(\s*!\s*retired\s*&&\s*sh\s*::\s*win_kind_of\s*\(\s*out\s*\)\s*==\s*sh\s*::\s*DescriptorKind\s*::\s*file\s*\)\s*\{"
+    r"\s*alignas\s*\(\s*8\s*\)\s*unsigned\s+char\s+index\s*\[\s*sh\s*::\s*file_internal_information\s*::\s*kSize\s*\]\s*;"
+    r"\s*IO_STATUS_BLOCK\s+io\s*\{\s*\}\s*;"
+    r"\s*const\s+NTSTATUS\s+status\s*=\s*nt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*index\s*,"
+    r"\s*sizeof\s+index\s*,\s*kFileInternalInformation\s*\)\s*;"
+    r"\s*if\s*\(\s*status\s*==\s*0\s*&&\s*io\s*\.\s*Information\s*<=\s*sizeof\s+index\s*\)"
+    r"\s*out\s*\.\s*file_id\s*=\s*sh\s*::\s*decode_file_index\s*\(\s*std\s*::\s*span\s*<\s*const\s+unsigned\s+char\s*>"
+    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;\s*\}")
+WIN_NT_CALLS_RE = {member: re.compile(shape) for member, shape, _, _ in WIN_NT_CALLS}
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
 WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
 # The snapshot's ceiling (ADR-3012 D6): the buffer grows only to what snapshot_capacity_for allows.
@@ -469,8 +485,15 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
     once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
     once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
-    for member in ("query_system", "volume", "file", "object"):
+    for member in ("query_system", "volume", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
+    if len(re.findall(r"(?:\.|->)\s*file\s*\(", ident)) != 2:
+        out.append(f"{WIN_TU}: two file queries, the standard information and the file index, written once each")
+    once(WIN_FILE_ID, "a regular disk file's index is asked of the job's duplicate after the name, decoded by "
+                      "the returned length")
+    asked = [m.start() for m in (WIN_NT_CALLS_RE["object"].search(ident), WIN_FILE_ID.search(ident)) if m]
+    if len(asked) == 2 and asked != sorted(asked):
+        out.append(f"{WIN_TU}: the file index is asked after the name")
     once(r"\bnt\s*\.\s*compare\s*\(", "one handle comparison", jobs=2)
     for member, shape, const, value in WIN_NT_CALLS:
         once(shape, f"the {member} query is asked of the job's duplicate with {const}")
@@ -545,6 +568,15 @@ def win_self_check(win: str) -> list[str]:
 
     dup = "&raw, 0, FALSE, 0)"
     held = "std::unique_ptr<HeldProbeHandle> held;"
+
+    def file_id_before_name(src: str) -> str:
+        """The file index block moved ahead of the name query: the order the gate refuses."""
+        block = WIN_FILE_ID.search(src)
+        if not block:
+            raise AssertionError("self-check anchor: the file index block not found")
+        moved = src[:block.start()] + src[block.end():]
+        name = moved.index("alignas(UNICODE_STRING) unsigned char info[kNameInfoBytes];")
+        return moved[:name] + block.group(0) + "\n        " + moved[name:]
 
     def snapshot_before_process(src: str) -> str:
         """The reopen's snapshot block moved ahead of its process open: the order the gate refuses."""
@@ -767,6 +799,28 @@ def win_self_check(win: str) -> list[str]:
              lambda src: re.sub(r"(ReopenedFile run\(const std::atomic<bool>& retired\) noexcept \{\s*)if \(retired\)",
                                 r"\1if (false)", src),
              "reopen job compares"),
+            ("a file index asked of every kind",
+             swap("if (!retired && sh::win_kind_of(out) == sh::DescriptorKind::file)", "if (!retired)"),
+             "a regular disk file's index is asked"),
+            ("a file index asked of a directory",
+             swap("sh::win_kind_of(out) == sh::DescriptorKind::file", "sh::win_kind_of(out) == sh::DescriptorKind::directory"),
+             "a regular disk file's index is asked"),
+            ("a file index asked of a retired probe",
+             swap("if (!retired && sh::win_kind_of(out) == sh::DescriptorKind::file)",
+                  "if (sh::win_kind_of(out) == sh::DescriptorKind::file)"),
+             "a regular disk file's index is asked"),
+            ("a file index decoded from the buffer's size",
+             swap("std::span<const unsigned char>{index, io.Information}", "std::span<const unsigned char>{index, sizeof index}"),
+             "a regular disk file's index is asked"),
+            ("a file index with no returned-length bound",
+             swap("if (status == 0 && io.Information <= sizeof index)", "if (status == 0)"),
+             "a regular disk file's index is asked"),
+            ("a file index of another class",
+             swap("sizeof index, kFileInternalInformation)", "sizeof index, kFileStandardInformation)"),
+             "kFileInternalInformation"),
+            ("a second file index query", add("nt.file(duplicate.get(), &io, index, sizeof index, kFileInternalInformation);"),
+             "two file queries"),
+            ("a file index asked before the name", file_id_before_name, "file index is asked after the name"),
             ("the handle snapshot read before the process is opened", snapshot_before_process,
              "settles pid_reused and exited before it reads the handle snapshot"),
             ("a replaced process not answered as pid_reused",
