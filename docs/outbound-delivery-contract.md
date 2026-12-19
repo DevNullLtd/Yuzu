@@ -3,9 +3,9 @@
 Routed doc for the **outbound REST engine** row in `.claude/routed-concerns-security-posture.md`
 (PR 1.1). Loaded by `security-guardian` + `architect` on the files that row names. This is the
 stub that PR 1.1a creates; PR 1.1b (registry and definitions) and PR 1.1c (the renderer and
-Retry-After in 1.1c-1; response evaluation and the rest in 1.1c-2) extend it. Every bound the
-engine enforces is listed here so the pack parser (PR 1.2) uses the same numbers and never
-restates them.
+Retry-After in 1.1c-1; response evaluation and the rest in 1.1c-2) extend it, and PR 1.2 adds the
+pack format ([`outbound-pack-format.md`](outbound-pack-format.md)). The bounds the engine
+enforces are listed here and there; the pack parser uses the registry's constants.
 
 ## The rule
 
@@ -49,7 +49,7 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 - Header value: every control byte including HTAB, every byte of 0x80 or above, and leading or
   trailing space are refused.
 - Header name: `is_token`, an RFC 9110 token (tchar), 1 to 256 bytes. A request header name
-  (a definition's header or the wire key header) may not contain `_`.
+  (a definition's header or the wire key header) holds only ASCII letters, digits and `-`.
 - Path join and prefix check: no decode rounds. Refused: empty segment (so a trailing `/`), raw
   or encoded dot segment, raw non-unreserved byte, malformed triplet, encoded `/` or `\`,
   encoded control byte, any `%25HH`, lowercase hex, a needlessly encoded unreserved byte. The
@@ -57,7 +57,7 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 3 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 4 (`kOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text. Adding an enumerator
 raises the version and gives it an implementation (and a contract row where the enum has a
@@ -79,6 +79,7 @@ raises the version and gives it an implementation (and a contract row where the 
 | `EncoderPosition` | `path_segment`, `query_value`, `header_value`, `json_value` |
 | `VariableType` | `string`, `integer`, `boolean` |
 | `DataClass` | `operational`, `personal` |
+| `EvidenceSource` | `vendor_documentation`, `recorded_test` |
 
 Since PR 1.1c-1 the renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth
 header name for `AuthScheme`, and the Retry-After reader acts on `ThrottleSource`. Since PR
@@ -88,7 +89,9 @@ header name for `AuthScheme`, and the Retry-After reader acts on `ThrottleSource
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 `kMaxRequestBodyBytes` bounds, from the serialised body template to the rendered body as well.
 Registry version 3 (PR 1.1c-2) added two bounds (below): the response body the evaluator parses
-and one extracted value.
+and one extracted value. Registry version 4 (PR 1.2) added the pack bounds, `EvidenceSource`,
+more reserved headers and the stricter definition rules below. A change to the list of statuses
+that may be read as "the vendor did not act" (`kNoEffectStatuses`) raises the version too.
 
 Left out of the registry on purpose, because nothing in the first release calls them: a lookup
 or probe read role, an equality filter dialect, a response-cardinality check, and the two
@@ -102,7 +105,10 @@ uncertain send waits for an operator).
 Owner: `server/core/src/outbound_request_definition.{hpp,cpp}` (`validate_definition`,
 `validate_definitions`). A definition that fails is refused whole; the fault names a place such
 as `rules[3]`, and that place never holds a value from the pack. The fault also carries the
-definition's id, but only when it is a valid identifier, and for a duplicate id that id.
+definition's id, but only when it is a valid identifier, and for a duplicate id that id. The
+pack parser is the production caller of `validate_definitions`, which refuses a set of more than
+64 definitions before looking at any, and gives the index of the member at fault. Only the first
+fault is reported.
 
 - Id, variable names and extraction names: `[a-z][a-z0-9_]{0,63}`.
 - Reads use GET or HEAD, carry no body, no guarantee and are not `repeat_safe`. Mutations use
@@ -117,27 +123,33 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   variable declared `operational` holds no personal data.
 - A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
   value, the body or a rule's string literal, ASCII only in a header value. A path constant is
-  unreserved bytes only, non-empty, and neither `.` nor `..`, so it needs no encoding. A
+  unreserved bytes only, non-empty, not `.` and not holding `..`, so it needs no encoding. A
   constant is pack text and is not scanned for a secret; a definition has no credential field,
   and `Authorization` and `Cookie` are reserved.
 - Query names: non-empty, unreserved bytes, at most 256 bytes, and no two names that are equal
   after ASCII case folding and after reading `.`, `-` and space as `_` (the refusal is
   `DuplicateQueryName`; a receiver may merge such names into one parameter). A space is already
   refused as a bad name, so in practice only `.`, `-` and `_` differ.
-- Headers: a token name without `_`, at most 256 bytes (a receiver may read `_` as `-`, so
-  `X_Api_Key` is refused as `BadHeaderName`; the same holds for the wire key carrier header, and
-  the renderer applies the rule to the connection's `ApiKeyHeader` name too, refusing `_` there
-  as `BadAuthHeader`);
+- Headers: a name of letters, digits and `-`, at most 256 bytes (a receiver may read another
+  byte as `-`, so `X_Api_Key` and `X.Api.Key` are refused as `BadHeaderName`; the same holds for
+  the wire key carrier header, and the renderer applies the rule to the connection's
+  `ApiKeyHeader` name too, refusing them there as `BadAuthHeader`);
   not on the reserved list (below); no repeat, ignoring case; no wire key. A header value's
   worst-case length, counting a String variable at
   its `max_len`, an Integer at 20 bytes and a Boolean at 5, is at most 4096 bytes, and a
   constant may not start or end the value with a space. Validation cannot see the connection's
   auth header name; the renderer refuses a definition header that equals it, ignoring case
-  (`AuthHeaderClash`).
+  (`AuthHeaderClash`). A header value has at most 16 parts (`TooManyEntries`).
+- Every declared variable is used by a path segment, a query value, a header value part or a body
+  placeholder (`UnusedVariable`). No extraction shares a name with a variable
+  (`ExtractionFault`).
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite
   number; at most 256 KiB when serialised. A key beginning `$` is allowed only as a placeholder
-  object with exactly that one key.
+  object with exactly that one key. The walk keeps a lower bound of the serialised size and
+  stops as soon as it passes the bound; the exact size is then checked for the rest.
+- JSON pointer text must be well-formed UTF-8 without control bytes, NUL included
+  (`BadPointer`).
 - JSON pointer text (a rule's, an extraction's or the wire key's) is at most 256 bytes. A response
   header name in an extraction spec is a token of 1 to 256 bytes (it may contain `_`); a wire
   key header is a request header name, so it may not.
@@ -148,11 +160,15 @@ definition's id, but only when it is a valid identifier, and for a duplicate id 
   held at 366 days (`kMaxRetryAfterSaturation`); a Retry-After horizon of at most 72 hours
   (`kRetryAfterHorizonCap`). Added in registry version 3 (used by the evaluator, below): a
   response body of at most 1 MiB (`kMaxResponseBodyBytes`) and an extracted value of at most 1 KiB
-  (`kMaxExtractedBytes`).
-- Reserved headers (any letter case, plus every name starting `Proxy-`): Host, Content-Length,
-  Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization, Cookie, Content-Type,
-  TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override, Content-Encoding, Via, Forwarded,
-  X-Api-Key.
+  (`kMaxExtractedBytes`). Added in registry version 4: the pack bounds and the 16 parts of one
+  header value ([`outbound-pack-format.md`](outbound-pack-format.md)).
+- Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
+  Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
+  Cookie, Content-Type, TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override,
+  Content-Encoding, Via, Forwarded, X-Api-Key, X-HTTP-Method, X-Method-Override,
+  X-Original-URL, X-Rewrite-URL, X-Original-Host, X-Real-IP, Proxy.
+  One exception, for a connection only: its API-key header may be `X-Api-Key`
+  (`connection_header_allowed`). A definition's headers and key carrier header may not.
 
 ### Outcome rules
 
@@ -172,23 +188,25 @@ validator does not detect a rule that an earlier rule shadows.
 | any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
 
 On a mutation, the only statuses in 100-199 and 400-599 that a rule may map to an outcome other
-than `ambiguous`, and the only ones the "not processed" list may hold, are 400, 401, 403, 404,
-405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status in those ranges
+than `ambiguous` are 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429
+and 431; the "not processed" list may hold the same ones except 401 and 429, which the status
+table already reads as `auth_failed` and `throttled`, and lists each once. Every other status in those ranges
 is ambiguous-only: an interim (1xx) status, a request timeout (408), a conflict (409), 425, 499 (a
 status an intermediary may emit after the vendor has acted), any unlisted 4xx and any server error
 (5xx). A redirect (3xx) is read as ambiguous or an assumed effect only. So `400-499 -> rejected`
 is refused on a mutation, because the range holds 402, 407, 408, 409 and others; list the allowed
 codes one by one (adjacent ones may share a range, such as `400-401` or `410-415`). A "not
 processed" list (statuses that mean the vendor did not act) is for mutations only, holds only the
-allow-listed statuses, and has at most 16 entries.
+allow-listed statuses other than 401 and 429, with no repeat, and has at most 16 entries.
 
 ### Wire key placement
 
 The wire key is the key a `receiver_dedup` mutation sends so the vendor can recognise a repeat.
 It may appear only in a `receiver_dedup` mutation, and where it appears depends on the declared
 carrier. With carrier `body_pointer` it may be a whole path segment and must appear once in the
-body at exactly the declared pointer (placeholder `{"$wire_key":true}`). With carrier `header` the
-renderer adds the header (the name must be a token without `_`, not reserved, and not among the
+body at exactly the declared pointer (placeholder `{"$wire_key":true}`); at most one path segment
+may hold it. With carrier `header` the
+renderer adds the header (the name must be letters, digits and `-`, not reserved, and not among the
 definition's headers) and the wire key may not appear anywhere in the definition, path included.
 Refusing a wire key in the path of a header-carrier mutation is a deliberate fail-closed rule,
 kept until a pack needs it. The refusal code is `WireKeyWithoutClass`.
@@ -227,10 +245,9 @@ it is total on one that was never validated, and a definition it cannot render a
   control byte, no byte of 0x80 or above, no leading or trailing space) and is at most 4096
   bytes (`HeaderValue`). An empty value is allowed. `Content-Type` is never a definition header:
   the renderer sets `content_type` for a body. A header name, and the carrier header's name, must
-  be a token without `_` and not reserved (the validator's rule, `is_request_header_name` and
-  `header_reserved`: the exact reserved names in any letter case, and the `Proxy-` prefix), else
-  `BadDefinition`. A name that differs from a reserved one by a separator other than `_` is not
-  refused.
+  hold only letters, digits and `-` and not be reserved (the validator's rule,
+  `is_request_header_name` and `header_reserved`: the exact reserved names in any letter case,
+  and the `Proxy-` and `X-Forwarded-` prefixes), else `BadDefinition`.
 - Body: present exactly when the definition has a body template; `{"$var":"<name>"}` is a JSON
   string, number or boolean by the variable's type, `{"$wire_key":true}` is the wire key as a
   string, every other part is copied, except that a number is written in the canonical form of the
@@ -245,8 +262,8 @@ it is total on one that was never validated, and a definition it cannot render a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
   `BadDefinition`.
 - Auth check: `None`, `Basic` and `BearerStatic` take no header name here (`BadAuthHeader` if one
-  is given). `ApiKeyHeader` takes a token without `_` that is not reserved (`BadAuthHeader`: the
-  header name rule of definition headers, `is_request_header_name` and `header_reserved`) and is
+  is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved, or
+  `X-Api-Key` (`connection_header_allowed`; otherwise `BadAuthHeader`) and is
   not a header of the request or the carrier header, ignoring case (`AuthHeaderClash`). The
   check never applies a credential: `RenderedRequest` holds the scheme and the header name and
   no secret.
@@ -387,6 +404,8 @@ Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the
 - The value of the spec marked as the reference goes to `reference`; the others go to `values`,
   in definition order. A spec that could not be read goes to `faults` as its name and a code,
   never a value.
+- A kept value, the reference included, is vendor text: the checks above leave quotes, `<`, `&`
+  and bidirectional controls in place. Any consumer that shows a value must escape it.
 - A reference that could not be read turns `delivered` into `effect_assumed` (a success whose
   record cannot be named); `by_rule` and `rule_index` stay as they were. Any other spec that could
   not be read is a fault and the outcome stays `delivered`.
@@ -421,14 +440,15 @@ Owner: `server/core/src/outbound_credential_injection.hpp` (header only). The re
 secret; this is the one place a credential is put into a request.
 
 - The header is `Authorization` for `basic` and `bearer_static`, and the connection's header name
-  for `api_key_header`, which must be a request header name (a token without `_`) that is not
-  reserved (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
+  for `api_key_header`, which must pass `connection_header_allowed`: a request header name
+  (letters, digits and `-`) that is not reserved, or `X-Api-Key` (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
   in any letter case, is `HeaderPresent`; an existing header is never edited.
 - `basic`: `Basic ` and the base64 of the user, `:` and the secret (RFC 7617). The user may be
   empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
   (`BadCredentialBytes`). `bearer_static`: `Bearer ` and the secret. `api_key_header`: the secret.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
-  (`BadCredentialBytes`).
+  (`BadCredentialBytes`). A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
+  `BadCredentialBytes` too; the connection rules refuse such a credential when it is written.
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
   credential byte. The two strings made from the credential (the `user:secret` text for `basic`,
   and the header value) are each reserved to their final size and filled by pointer and size
@@ -440,7 +460,9 @@ secret; this is the one place a credential is put into a request.
   (see "Known limits"). After success the request holds the secret in its header; the caller wipes
   it after the send returns, and the copies the HTTP library makes are not reachable from here.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
-  as to an `https` one.
+  as to an `https` one. A connection has no scheme field and is `https` by rule
+  (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
+  that yet, since there is no sender.
 
 ## Known limits
 
@@ -454,9 +476,12 @@ secret; this is the one place a credential is put into a request.
   example while parsing a large body, can escape). After the request was sent, a caller that maps
   an exception to "failed" and retries could send a mutation twice: it records `ambiguous`
   instead (see "Response evaluation").
-- Validation does not cap the number of parts in a header template (only the value's worst-case
-  length), does not refuse a repeated status in the not-processed list, and does not refuse a
-  variable that is declared and never used. The evaluator reads the parsed half of a rule's or
+- A definition can pass validation and still be refused when it is rendered: the path and query
+  bound (8192 bytes) and the rendered body bound (256 KiB) depend on the values. A sender treats
+  that fault as final.
+- Constants are not scanned for a secret. A path constant holds unreserved bytes only, so a path
+  such as `/jobs:cancel` or `$metadata` cannot be written.
+- The evaluator reads the parsed half of a rule's or
   an extraction's pointer, never its text; a hand-built pair whose two halves disagree is refused
   by validation, and `evaluate_response` runs validation, so such a definition is undecidable
   there. `extract_one`, which is handed one spec, does not validate and reads the parsed half.

@@ -159,7 +159,7 @@ run_post_read_stage(const httplib::Request& req, httplib::Response& res,
 ///      read). The address is not a key; the end-of-request clears, the label match and the
 ///      identity match are what protect against a stale pass or one earned by another principal
 ///      (see `StepUpPassStash`). A pass for a different principal is refused and spent, and
-///      step 2/3 evaluate `session` afresh. The request's principal binding outlives the pass.
+///      step 2/3 evaluate `session` afresh. The request credential pin outlives the pass.
 ///      A consumed pass also hands back what it admitted (`admitted`, see `StepUpAdmission`).
 ///   2. No auth store: fail closed with the 503 (`refuse_step_up_store_unwired`) for EVERY caller
 ///      class, before any decision is made.

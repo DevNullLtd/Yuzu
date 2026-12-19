@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent-core)
 related: ["3008-bounded-os-calls-in-agent-core", "3009-cap-sys-ptrace-on-the-packaged-linux-agent"]
-context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp"]
+context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp"]
 ---
 
 # ADR-3012: the open descriptors of a process
@@ -25,8 +25,7 @@ context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agent
 Agent-core counts a process's descriptors (`read_process_details`, ADR-3008) and describes none of
 them. A later action that answers "which process holds this file" or "which process listens on this
 port" needs each descriptor's number, kind, name and, for a socket, its endpoints, for one process or
-for every process, in one bounded call. This decision is that primitive for Linux and macOS. Windows
-answers `unsupported`: its handle leg is a separate change with its own rights and its own limits.
+for every process, in one bounded call. This decision is that primitive for Linux, macOS and Windows.
 
 No plugin action calls the reader and no instruction row exists for it. Which securable guards a
 listing of file names and socket endpoints belongs to the change that adds the action.
@@ -38,30 +37,40 @@ listing of file names and socket endpoints belongs to the change that adds the a
 `yuzu::agent::read_open_descriptors(pid, deadline)` (`open_descriptor_read.hpp`) runs on its own
 single-flight slot, `g_open_descriptor_slot`, under ADR-3008 D1 to D4: one exported function, the
 worker owns every OS resource and the caller receives copied rows. `pid` names one process; without
-it every process is read, up to `kMaxProcessDetailRows` (16,384).
+it every process is read, up to `kMaxProcessDetailRows` (16,384). On Windows the queries on a
+duplicated handle also run on a probe thread, under the dated update to ADR-3008 D2.
 
 The reader describes a descriptor and never opens, reads from, receives from, maps or sends a control
 request to what it names. A pipe keeps its bytes and a file keeps its offset. Linux asks `readlinkat`
 for the text of the link and `statx` for the type, inode and link count; macOS asks libproc for the
-record of the descriptor's type. `tests/test_open_descriptors_lexical.py` pins the calls in source
-text, and a unit case lists this process while it holds a pipe with unread bytes and a file at a
-non-zero offset and checks both afterwards.
+record of the descriptor's type; Windows duplicates a File handle with no access rights and asks the
+duplicate for its device type, standard information and name. `tests/test_open_descriptors_lexical.py`
+pins the calls in source text, and a unit case lists this process while it holds a pipe with unread bytes and a file at a
+non-zero offset and checks both afterwards (on Windows it also holds a second pipe with a read pending, which a byte
+written after the listing reaches).
 
 ### D2. A row
 
 A row holds the descriptor's `number`, its `kind` (`file`, `directory`, `pipe`, `socket`, `device`,
 `other`), its `name`, an `object_id` (inode on Linux, vnode inode on macOS, pipe handle or socket id
 where the OS gives one), a `link_state` (`linked`, `unlinked`, `unknown`), and for a socket an
-`endpoint_state` (`joined`, `not_ip`, `not_in_tables`, `unavailable`) with an index into the list's
-`endpoints`. `not_ip` is the OS's own word that the socket is not an IPv4 or IPv6 TCP or UDP one
+`endpoint_state` (`joined`, `not_ip`, `not_in_tables`, `unavailable`, `pid_only`) with, when
+`joined`, an index into the list's `endpoints`. On Windows `number` is the handle value, a socket row
+reads `pid_only` when its process has endpoints (listed in the process's `pid_endpoints`; which is
+this socket's is not known) and `not_in_tables` when it has none, and a process entry counts in
+`stalled` the handles that were not described. `not_ip` is the OS's own word that the socket is not an IPv4 or IPv6 TCP or UDP one
 (macOS). `not_in_tables` is Linux's answer for a socket that is in none of the four tables it reads
 (D4); it is not proof that the socket is not an IP socket. `unavailable` means the answer could not
 be read.
 
-The name is the OS's text for the target, byte for byte: nothing is trimmed, decoded or escaped. An
-empty name is a value (a pipe on macOS has none). A name the OS did not give is a cause (`oversized`,
-`unreadable`), not an empty string. Two descriptors of one socket, in one process or in two, point at
-one endpoint.
+The name is the OS's text for the target, byte for byte: nothing is trimmed, decoded or escaped. On
+Windows that text is UTF-16, so the name is the same text as UTF-8, an unpaired surrogate replaced. An
+empty name is a value: a pipe on macOS has none, and on Windows an anonymous pipe has none and a pipe
+client whose server has closed reads empty too, because the name query answers both alike and a
+duplicate with no access cannot tell them apart. A name the OS did not give is a cause (`oversized`,
+`unreadable`, on Windows also `permission_denied`), not an empty string. On Linux and macOS two
+descriptors of one socket, in one process or in two, point at one endpoint; Windows gives no socket
+identity.
 
 ### D3. The identity invariant
 
@@ -77,8 +86,16 @@ shows the same live process.
   exit stamp is what tells an exited process its parent has not reaped from a live one: rusage still
   answers for it.
 
-Nothing is re-resolved from a path after the pid directory is open, so a recycled pid or a planted
-link cannot redirect a read.
+- **Windows.** The identity is the process creation time: the process snapshot gives it, and
+  `GetProcessTimes` on the opened process is read before the first handle and after the last. Rows are
+  returned only when all three show the same creation time and neither sample carries an exit time,
+  which the reader zeroes before each call because a running process leaves it undefined. No handle is
+  duplicated before the first sample agrees. The handle list and the endpoint tables are read after the
+  process snapshot and before the first sample, so an entry under a pid whose creation time holds is
+  that process's; the handles are described between the two samples.
+
+On Linux nothing is re-resolved from a path after the pid directory is open, so a recycled pid or a
+planted link cannot redirect a read.
 
 | Event | Linux | macOS |
 |---|---|---|
@@ -90,6 +107,21 @@ link cannot redirect a read.
 | No descriptor at all while the process holds memory | `changed_during_read` (the read of an exec by another thread) | not applicable |
 | The OS refused | `refused` | `refused` |
 | Any other failed read | `unreadable`, the errno recorded | `unreadable`, the errno recorded |
+
+| Windows event | Answer |
+|---|---|
+| W1: the pid is gone before it is opened | `exited` |
+| W2: the creation time is not the process snapshot's | `exited`, nothing duplicated |
+| W3: the first sample carries an exit time | `exited`, nothing duplicated |
+| W4: the open is refused | `refused`, counted |
+| W5: a handle closes before it is duplicated | no row, counted in `vanished` |
+| W6: its value is reused for an object that is not a File | no row, counted in `vanished` |
+| W7: its value is reused for another File | a row for what the value names when it is described, all from one duplicate |
+| W8: the duplicate is refused or fails | no row, the code recorded (a refusal counted in `refused`), `partial_enumeration_error` |
+| W9: a query does not answer in its stall wait | a row of kind `other`, counted in `stalled`, `partial_enumeration_error` |
+| W10: the process exits or changes before the closing sample | `changed_during_read`, no rows |
+| W11: a handle opens after the handle snapshot | not listed |
+| W12: the pid is not in the process snapshot | `exited` |
 
 ### D4. What the snapshot does not prove
 
@@ -130,6 +162,48 @@ between.
   stays abandoned until the OS answers, and every call made meanwhile answers `Abandoned`
   (ADR-3008 D4).
 - **The process list is a snapshot.** A process that starts after the enumeration is not in it.
+- **Windows: File handles only.** The handles come from one snapshot of the system handle table, and
+  only those of the File object type are listed (the type index of the reader's own handle on `NUL`).
+  Keys, events, sections, processes and threads are not listed.
+- **Windows: a query that does not answer.** A query on a file opened for synchronous I/O waits for as
+  long as another thread's operation on it does. A query that misses the stall wait (D5) leaves its
+  thread parked until the OS answers, holding its duplicate, which has no access rights but keeps the
+  object open, so the object's last close can then happen in the agent. While a probe is stuck a
+  handle of the same object is not queried: the same object address where the OS shows it, else the
+  same pid, creation time and handle value (a token that reads object addresses as zero matches only
+  the same handle). The address is the handle snapshot's: a value reused before it is duplicated (W7)
+  lists the probe under the earlier object's address, so another object there can read `stalled` until
+  the probe ends, and the stuck one can cost one more thread inside the cap.
+- **Windows: the reader's own duplicates.** A duplicate is a handle of the agent process, so a
+  listing that reads that process meets it. The probe job names its duplicate, by the agent's pid and
+  the handle value, from when it is made until just before it is closed. An entry that names one,
+  parked or still running, in this listing's lane or another's, is not duplicated or queried: it reads
+  `stalled`, so the agent process's outcome is then `partial_enumeration_error`. This holds with or
+  without object addresses. A snapshot entry of the agent's own process whose handle value a duplicate
+  has taken since the snapshot reads `stalled`, in that listing only, if the duplicate is still named
+  when the entry is checked.
+- **Windows: closing a duplicate can block** for as long as the query on it could (measured: a pipe or
+  socket with a read pending after its owner closed, and a share-0 file with a lock waited for, until
+  the owner process ended). So a handle is duplicated only once a probe thread can take it, every
+  duplicate is closed on a probe thread, and a parked thread counts against the cap until its duplicate
+  is closed. At the cap, or when no thread starts, a handle is not duplicated. Each such handle reads
+  `stalled`.
+- **Windows: the parked cap is shared.** Once 32 probes are parked, every further handle of every
+  process reads `stalled`, in that listing and later ones, until one ends; any local process can keep
+  it there. The list still reads `listed`.
+- **Windows: what a held duplicate changes for its owner** (measured on one Windows 11 x64 host,
+  with child processes the probe owned, the peer watched for 1 to 2 s). While the agent holds its
+  duplicate of another program's pipe or socket handle, that program's own close can behave
+  differently. With a pipe read or a synchronous socket receive pending, the owner's close call
+  returns at once where it would otherwise wait; the peer is disconnected at the same point as without
+  the duplicate. With an overlapped socket, the owner's close does not cancel a pending receive or
+  accept, sends no reset for the receive and leaves a listening port open until the duplicate is
+  released. The duplicate is released after its queries answer. A query on the duplicate parked in the
+  synchronous pipe and socket cases, so there the duplicate is held, and the owner's close returns at
+  once, until the other program's operation ends. No query on an overlapped socket parked, so the
+  overlapped effects last only while its queries run.
+- **Windows: endpoints are per process.** The four owner-pid tables are read once, after the process
+  snapshot. They name a pid, not a handle. An AF_UNIX socket is a socket row and is in none of them.
 
 ### D5. The outcomes
 
@@ -150,6 +224,16 @@ empty for the other five.
 | `leader_exited` | the thread-group leader exited while other threads still run (Linux), so the leader's entry cannot stand for the process |
 | `unreadable` | any other failure, the errno recorded in `error` |
 
+On Windows `partial_enumeration_error` also covers a handle that could not be duplicated or that reads
+`stalled`, `partial_name_cap` a name over 4,096 bytes of UTF-8 or one that overflowed the query's
+buffer, and a `refused` or `unreadable` entry records a Win32 code. The stall wait
+`kDescriptorProbeStall` is 250 ms and the parked cap `kMaxParkedDescriptorProbes` is 32. Both come
+from one measured host (2026-12-16, Windows 11 x64, about 101,000 handles of which 4,500 to 4,700 were
+File handles, an administrator token with the debug privilege, a program making the same calls):
+answered queries took up to 136 ms, so a wait under about 150 ms would call healthy handles stalled,
+and 22 distinct objects did not answer, the same number as LocalSystem. A healthy query slower than the
+wait reads `stalled`.
+
 A process cut more than one way reports the first cut the read met; a name cut is reported only when
 nothing else cut it. A cut is never reported as `complete`.
 
@@ -157,7 +241,8 @@ The list has its own outcome: `listed`; `cut_process_cap` (more than 16,384 proc
 listed); `cut_list_cap` and `cut_time_budget` (the list stopped, `not_read` counts the processes not
 reached and the entries read are kept; a limit of the whole list ends the list at the process that
 reached it, whichever cut that process reports for itself); `failed` (the process enumeration did not finish or held no
-process, `list_error` set, no entries); `unsupported`. A listing that is not `listed` is never
+process, or on Windows the handle snapshot could not be read or is malformed; `list_error` set, no
+entries); `unsupported`. A listing that is not `listed` is never
 reported as one, and a call that did not complete (`TimedOut`, `Busy`, `Abandoned`, `Rejected`)
 returns an empty list with outcome `failed` and `list_error` 0.
 
@@ -177,16 +262,29 @@ slot is inside it. The worker takes no new process or descriptor after three qua
 before each process and before every 64th descriptor, so a cut listing returns inside the caller's
 wait with the rows it has.
 
+On Windows the stall waits come out of the same budget: the reader checks before every handle and
+counts one stall wait as already spent, so it takes no further handle once less than a stall wait
+remains before the three-quarters point.
+`kWinEndpointTableCap` is 8 MiB for one owner-pid table; a table that could not be read makes every
+socket row `unavailable`. The process and handle snapshots are each capped at 64 MiB; a handle snapshot
+that is not a list makes the listing `failed`.
+
 ### D7. Support by OS
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| Answer | listing | listing | `unsupported`, `Completed`, no worker |
-| Names | the link text; a deleted file's text ends in ` (deleted)`; a pipe is `pipe:[N]`, a socket `socket:[N]` | the vnode path; a pipe or socket has an empty name; kinds without a vnode (kqueue, shared memory and the like) are `other` and named by a closed label | none |
-| `object_id` | inode | vnode inode, pipe handle, socket id | none |
-| `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | none |
-| Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | none |
-| UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | none |
+| Answer | listing | listing | listing of File handles |
+| Names | the link text; a deleted file's text ends in ` (deleted)`; a pipe is `pipe:[N]`, a socket `socket:[N]` | the vnode path; a pipe or socket has an empty name; kinds without a vnode (kqueue, shared memory and the like) are `other` and named by a closed label | the NT object name (`\Device\...`); an anonymous pipe, and a pipe client whose server closed, have an empty name |
+| `object_id` | inode | vnode inode, pipe handle, socket id | none (0): the kernel object address is never reported |
+| `link_state` | from the link count when the answer carries it, else `unknown` | from the vnode's link count; `unknown` for a pipe or socket | a file or directory: `unlinked` when delete-pending or with no link, else `linked`; other kinds `unknown` |
+| Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`, for the processes whose rows are returned; a row is `pid_only`, `not_in_tables` or `unavailable` |
+| UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | a socket row in no owner-pid table: `pid_only` when its process has other endpoints, else `not_in_tables` |
+
+The Windows kind comes from the device type and the standard information, never from the name: a socket
+is the named-pipe device type whose standard query answers "not implemented", and a disk object that
+refuses that query is a volume or raw disk (`device`). What the two cannot separate is `other`. The
+socket rule is not a proof: any named-pipe-device object answering "not implemented" reads `socket`
+(on the measured host all 179 such handles were `\Device\Afd`).
 
 ### D8. Rights used
 
@@ -199,12 +297,21 @@ No grant is added on any OS.
 - **macOS:** `proc_listallpids`, `proc_pid_rusage` (V2), `proc_pidinfo` (descriptor list) and
   `proc_pidfdinfo` (vnode, pipe and socket records). No task port is taken. What the OS refuses
   for the agent's account is `refused`.
-- **Windows:** none.
+- **Windows:** `OpenProcess` with `PROCESS_DUP_HANDLE` and `PROCESS_QUERY_LIMITED_INFORMATION` only,
+  not inheritable, and no privilege is enabled. `DuplicateHandle` with no access and not inheritable;
+  the queries are `NtQueryVolumeInformationFile`, `NtQueryInformationFile` and `NtQueryObject`. The
+  duplicate right is strong (its holder can duplicate the target's own process handle and so gain full
+  access to the process), so one translation unit takes it and the source gate holds it there. A
+  process the account may not open is `refused`: on the measured host, 15 to 19 processes for the
+  administrator token with the debug privilege, 152 to 159 for a restricted, medium-integrity token of
+  the same account, and 17 for LocalSystem (7 more had exited). LocalSystem holds the debug privilege,
+  so a process's access list does not limit the open; those refusals are the remaining limit.
 
 ## Consequences
 
 - A consumer treats a row set as meaningful only for the outcomes that keep rows, and reads
   `not_read`, `refused` and `endpoint_tables_complete` before it says anything about what is absent
   from a listing.
-- The Windows handle leg, the ceiling on its handle snapshot and its privilege-model row are a
-  separate change.
+- On Windows the first listing of a host with stuck objects waits one stall for each (measured: 5.7 s
+  for the whole host as administrator and 5.9 s as LocalSystem, then 104 to 439 ms for later listings
+  by the administrator's process while those probes stayed parked). A parked probe thread and its duplicate stay until the OS answers or the agent exits.

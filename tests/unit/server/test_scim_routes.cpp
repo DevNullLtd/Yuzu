@@ -81,6 +81,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using namespace yuzu::server;
 using json = nlohmann::json;
 
@@ -1475,7 +1477,7 @@ TEST_CASE("revoke_deprovision_credentials: revokes a SAML-linked user's SAML ses
 
     auto saml_session = f.auth_mgr.create_saml_session(name_id, entity_id);
     REQUIRE_FALSE(saml_session.empty());
-    REQUIRE(f.auth_mgr.validate_session(saml_session).has_value());
+    REQUIRE(f.auth_mgr.validate_session(saml_session, SessionTouch::kSlide).has_value());
 
     auto principals =
         resolve_deprovision_principals(*f.scim_store, resource->scim_id, "saml-yolanda");
@@ -1494,7 +1496,7 @@ TEST_CASE("revoke_deprovision_credentials: revokes a SAML-linked user's SAML ses
     // "yolanda@example.com") — confirming this test actually catches the
     // exact ADR-2001 silent-under-revocation failure mode ("reported
     // success, revoked nothing") for the SAML re-key specifically.
-    CHECK_FALSE(f.auth_mgr.validate_session(saml_session).has_value());
+    CHECK_FALSE(f.auth_mgr.validate_session(saml_session, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("revoke_deprovision_credentials: revokes tokens and sessions for EVERY principal in "
@@ -1523,8 +1525,8 @@ TEST_CASE("revoke_deprovision_credentials: revokes tokens and sessions for EVERY
                                                         "https://idp.example.com/");
     REQUIRE_FALSE(slug_session.empty());
     REQUIRE_FALSE(oidc_session.empty());
-    REQUIRE(f.auth_mgr.validate_session(slug_session).has_value());
-    REQUIRE(f.auth_mgr.validate_session(oidc_session).has_value());
+    REQUIRE(f.auth_mgr.validate_session(slug_session, SessionTouch::kSlide).has_value());
+    REQUIRE(f.auth_mgr.validate_session(oidc_session, SessionTouch::kSlide).has_value());
 
     auto result = revoke_deprovision_credentials(*f.token_store, f.auth_mgr,
                                                   {"yolanda", oidc_principal});
@@ -1534,8 +1536,8 @@ TEST_CASE("revoke_deprovision_credentials: revokes tokens and sessions for EVERY
 
     CHECK_FALSE(f.token_store->validate_token(*slug_token).has_value());
     CHECK_FALSE(f.token_store->validate_token(*oidc_token).has_value());
-    CHECK_FALSE(f.auth_mgr.validate_session(slug_session).has_value());
-    CHECK_FALSE(f.auth_mgr.validate_session(oidc_session).has_value());
+    CHECK_FALSE(f.auth_mgr.validate_session(slug_session, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(f.auth_mgr.validate_session(oidc_session, SessionTouch::kSlide).has_value());
 }
 
 // #4772: `sessions_persisted` carries `invalidate_user_sessions(...).db_persisted` out of the
@@ -1650,8 +1652,8 @@ TEST_CASE("ScimRoutes: PATCH active=false revokes API tokens AND sessions for BO
     auto slug_session = f.auth_mgr.create_local_session_for_test("trent", auth::Role::user, true);
     auto oidc_session =
         f.auth_mgr.create_oidc_session("Trent", "trent@example.com", sub, iss);
-    REQUIRE(f.auth_mgr.validate_session(slug_session).has_value());
-    REQUIRE(f.auth_mgr.validate_session(oidc_session).has_value());
+    REQUIRE(f.auth_mgr.validate_session(slug_session, SessionTouch::kSlide).has_value());
+    REQUIRE(f.auth_mgr.validate_session(oidc_session, SessionTouch::kSlide).has_value());
 
     json patch_body{{"Operations", json::array({{{"op", "replace"},
                                                  {"value", {{"active", false}}}}})}};
@@ -1666,8 +1668,8 @@ TEST_CASE("ScimRoutes: PATCH active=false revokes API tokens AND sessions for BO
     // property pinned at the resolver layer directly).
     CHECK_FALSE(f.token_store->validate_token(*slug_token).has_value());
     CHECK_FALSE(f.token_store->validate_token(*oidc_token).has_value());
-    CHECK_FALSE(f.auth_mgr.validate_session(slug_session).has_value());
-    CHECK_FALSE(f.auth_mgr.validate_session(oidc_session).has_value());
+    CHECK_FALSE(f.auth_mgr.validate_session(slug_session, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(f.auth_mgr.validate_session(oidc_session, SessionTouch::kSlide).has_value());
 
     AuditQuery q;
     q.action = "scim.user.deactivated";
@@ -5889,7 +5891,7 @@ TEST_CASE("Groups integration: PATCH rename OFF the admin group demotes every cu
     auto session_token =
         ts.auth_mgr.create_local_session_for_test("mia", auth::Role::admin, /*mfa_verified=*/true);
     REQUIRE_FALSE(session_token.empty());
-    REQUIRE(ts.auth_mgr.validate_session(session_token).has_value());
+    REQUIRE(ts.auth_mgr.validate_session(session_token, SessionTouch::kSlide).has_value());
 
     // A PATCH that ONLY renames the group — no member add/remove op at all.
     json rename_body{{"Operations",
@@ -5907,7 +5909,7 @@ TEST_CASE("Groups integration: PATCH rename OFF the admin group demotes every cu
     // ...and the pre-existing session was invalidated by that role change —
     // the reviewer's ordering concern (stale valid sessions surviving an
     // effective demotion) is directly falsified here, not just inferred.
-    CHECK_FALSE(ts.auth_mgr.validate_session(session_token).has_value());
+    CHECK_FALSE(ts.auth_mgr.validate_session(session_token, SessionTouch::kSlide).has_value());
 
     AuditQuery q;
     q.action = "scim.user.role_changed";
@@ -6215,7 +6217,7 @@ TEST_CASE("Groups integration: PATCH rejected by the member cap must not commit 
     // No stale demotion-skip: the rename was rejected, so the member stays
     // admin and the pre-existing session stays valid.
     CHECK(ts.auth_mgr.get_user_role("admin_member").value() == auth::Role::admin);
-    CHECK(ts.auth_mgr.validate_session(session_token).has_value());
+    CHECK(ts.auth_mgr.validate_session(session_token, SessionTouch::kSlide).has_value());
 }
 
 // (Minor #3, optional per the review) — a group member value that maps to a
@@ -6524,7 +6526,7 @@ TEST_CASE("Groups integration: PATCH persist failure leaves displayName, members
     CHECK(members[0] == member_id);
 
     CHECK(ts.auth_mgr.get_user_role("faultowen").value() == auth::Role::admin);
-    CHECK(ts.auth_mgr.validate_session(session_token).has_value());
+    CHECK(ts.auth_mgr.validate_session(session_token, SessionTouch::kSlide).has_value());
 
     AuditQuery q;
     q.action = "scim.group.updated";
@@ -6604,7 +6606,7 @@ TEST_CASE("Groups integration: PUT persist failure leaves displayName, membershi
     CHECK(members[0] == member_id);
 
     CHECK(ts.auth_mgr.get_user_role("faultpia").value() == auth::Role::admin);
-    CHECK(ts.auth_mgr.validate_session(session_token).has_value());
+    CHECK(ts.auth_mgr.validate_session(session_token, SessionTouch::kSlide).has_value());
 
     AuditQuery q;
     q.action = "scim.group.updated";

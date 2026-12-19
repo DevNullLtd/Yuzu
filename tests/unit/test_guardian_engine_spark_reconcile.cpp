@@ -8922,8 +8922,9 @@ TEST_CASE("#4045 E5: the overwrite guard holds on the Spark path (a refusal is c
     REQUIRE(rt != nullptr);
     REQUIRE(yuzu::test::spin_until([&] { return persister->persist_failures() >= 1; }));
     // Parked for good: a late worker cycle must not run the guard between the table coming
-    // back and the direct write below (it could otherwise see the transient stale-schema read
-    // error and degrade to write-anyway, overwriting the record this test sets up).
+    // back and the direct write below: it could read the recreated empty table as Absent and
+    // write and consume the staged capture, or read the record set below and refuse it. (A failed
+    // read, Failed since #9077, writes and consumes nothing, so it would not race.)
     f.engine->drain_worker_for_test()->stop();
 
     // The table returns holding a DIFFERENT well-formed baseline for the same target (as if

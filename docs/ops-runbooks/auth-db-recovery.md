@@ -1236,8 +1236,9 @@ read, and the usual recovery is closed:
 registered secret column for blob headers that name a version absent from
 `kek_meta`: `auth.users.mfa_totp_secret`, `webhook_store.webhooks.secret`,
 `plugin_config_store.secrets.sealed_value`,
-`offload_target_store.offload_targets.auth_credential` and
-`runtime_config_store.runtime_config_secrets.sealed_value`
+`offload_target_store.offload_targets.auth_credential`,
+`runtime_config_store.runtime_config_secrets.sealed_value` and
+`outbound_connection_store.connection.credential`
 (`scan_orphaned_versions` in `pg/secret_codec.cpp`, run for every registered
 column). The refusal line names the version number or numbers (`v<N>`), not the
 table or the account. Each store has its own codec and its own scan, and the

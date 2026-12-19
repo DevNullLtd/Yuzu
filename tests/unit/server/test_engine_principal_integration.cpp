@@ -15,6 +15,7 @@
  */
 
 #include "auth_routes.hpp"
+#include "mcp_stream.hpp"
 #include "engine_principal_store.hpp"
 
 #include "api_token_store.hpp"
@@ -360,6 +361,18 @@ TEST_CASE("Engine stream re-validation end-to-end: first tick authoritative, nex
     // rather than a hand-written verdict lambda.
     for (int i = 0; i < 4; ++i)
         CHECK(ar.revalidate_stream(req, expected, auth::CredentialReadMode::kCached) == R::kValidStale);
+
+    SECTION("a recheck bound to the attach credential accepts the engine token") {
+        const auto admitted = ar.resolve_session(req);
+        REQUIRE(admitted.has_value());
+        CHECK_FALSE(admitted->api_token_id.empty());
+        const yuzu::server::mcp::StreamRevalidateFn recheck = [&ar](const httplib::Request& r,
+                                                                    const std::string& principal) {
+            return ar.revalidate_stream(r, principal, auth::CredentialReadMode::kAuthoritative);
+        };
+        CHECK(yuzu::server::mcp::revalidate_attached(recheck, *admitted, req, expected) ==
+              R::kValid);
+    }
 
     SECTION("a revoke cuts the stream on the next tick, cache notwithstanding") {
         auto revoked = engine_store->revoke("engine:reval");

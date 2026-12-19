@@ -1,0 +1,829 @@
+#include "imprint_baseline.hpp"
+
+#include <file_search_cursor.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <expected>
+#include <map>
+#include <optional>
+#include <unordered_set>
+#include <utility>
+
+namespace yuzu::imprint {
+
+namespace fsw = yuzu::shared::fs_walk;
+namespace fsr = yuzu::shared::file_search;
+
+namespace {
+
+/// `dir` (the walker's path of a directory) below the volume's mount, '/'-separated, "" for the root.
+std::string relative_dir(const std::string& dir, const std::string& mount) {
+    if (dir.size() <= mount.size())
+        return {};
+    return dir.substr(mount.size() + (mount.back() == '/' ? 0 : 1));
+}
+
+} // namespace
+
+SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t volume_id,
+                             const ImprintUnit& unit, const ExclusionPolicy& policy,
+                             const Boundary& boundary, fsr::SliceGovernor& governor,
+                             const std::function<bool()>& stop, int64_t now) {
+    if (stop())
+        return SliceOutcome::more;
+    const auto stored = db.progress(volume_id);
+    if (!stored || !*stored) {
+        spdlog::warn("Imprint: the volume's walk position could not be read: {}",
+                     stored ? "none stored" : stored.error());
+        return SliceOutcome::store_error;
+    }
+    BaselineProgress next = **stored;
+    if (next.policy != fence.policy)
+        return SliceOutcome::stale; // the exclusion change has not been applied to this volume yet
+
+    // The position to resume from. A token that does not decode restarts the volume from its root.
+    fsr::Cursor previous;
+    bool position_lost = false;
+    if (!next.walk_cursor.empty()) {
+        if (auto decoded = fsr::decode_cursor(next.walk_cursor, fsr::QueryHash{}))
+            previous = std::move(*decoded);
+        else
+            position_lost = true;
+    }
+
+    std::vector<CoverageNote> notes;
+    std::map<std::pair<std::string, int>, std::size_t> noted; // (scope, kind) -> index in notes
+    const auto note = [&](std::string scope, CoverageKind kind, std::string reason, int64_t entries) {
+        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind)}, notes.size());
+        if (added)
+            notes.push_back({std::move(scope), kind, std::move(reason), entries});
+    };
+    if (position_lost)
+        note(unit.mount_path, CoverageKind::gap, "position_lost", 0);
+
+    const UnitFs fs = boundary.open_unit(unit);
+    bool judge = previous.position.dirs.empty() && previous.position.after.empty();
+    const fsw::FsOps ops = paced(
+        excluding(fs.ops, policy,
+                  [&](std::string_view scope, std::string_view reason) {
+                      note(std::string{scope}, CoverageKind::excluded, std::string{reason}, 1);
+                  }),
+        governor, boundary.now, judge);
+
+    std::vector<EnumeratedFile> entries;
+    std::map<std::string, int64_t> unreadable;   // per directory
+    std::map<std::string, int64_t> placeholders; // cloud files per directory
+    std::unordered_set<std::string> seen_dirs;
+    int64_t cost = 0;
+    const auto charge = [&](const std::string& rel_dir, const std::string& name) {
+        cost += 512 + 2 * static_cast<int64_t>(name.size());
+        for (std::size_t at = 0; at < rel_dir.size();) {
+            const std::size_t cut = std::min(rel_dir.find('/', at), rel_dir.size());
+            if (seen_dirs.insert(rel_dir.substr(0, cut)).second)
+                cost += 256 + 2 * static_cast<int64_t>(cut - at);
+            at = cut + 1;
+        }
+    };
+    const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
+        governor.pace();
+        judge = true;
+        if (e.type != fsw::DirEntry::Type::file)
+            return false;
+        const StampAnswer answer = fs.stamp(dir, e);
+        const std::string rel = relative_dir(dir, unit.mount_path);
+        EnumeratedFile file{rel, e.name, {}, {}};
+        if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
+            file.file = file_info_of(volume_id, answer.stamp);
+        } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
+            file.file.volume_id = volume_id;
+            file.file.file_id = file_id_of(e.file_id);
+            file.skipped_reason = "placeholder";
+            ++placeholders[dir];
+        } else {
+            ++unreadable[dir];
+            return false;
+        }
+        charge(rel, e.name);
+        entries.push_back(std::move(file));
+        return true;
+    };
+    const auto unanswered = [&fs] { return fs.unanswered ? fs.unanswered() : Unanswered::none; };
+    const std::function<bool()> rows_full = [&] {
+        return stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes;
+    };
+
+    fsw::WalkLimits limits;
+    limits.paged_dirs = true;
+    limits.max_depth = fsr::kMaxPositionDepth;
+    limits.max_rows = kSliceEntries;
+    fsw::OrderedResult walked;
+    {
+        const ScopeGuard hold = boundary.fs_scope();
+        if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
+            spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
+            return SliceOutcome::store_error;
+        }
+        walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
+                                   fsw::kMaxOrderedRetainedBytes, rows_full);
+    }
+    // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
+    // is a stall of this position; at kMaxStalls the slice is kept, its gap with it, so the walk moves past what
+    // does not answer. (A shutdown also ends a wait at TimedOut: no stall.)
+    if (const Unanswered missed = unanswered(); missed != Unanswered::none) {
+        const bool stalled = missed == Unanswered::timed_out && !stop();
+        if (!stalled || (*stored)->stalls + 1 < kMaxStalls) {
+            spdlog::warn("Imprint: a read of a volume did not answer; the slice was not stored");
+            if (stalled) {
+                BaselineProgress held = **stored;
+                ++held.stalls;
+                if (const auto counted = db.apply_enumeration(fence, volume_id, {}, {}, held, now); !counted)
+                    spdlog::warn("Imprint: a stalled slice could not be counted: {}", counted.error());
+            }
+            return SliceOutcome::unanswered;
+        }
+    }
+
+    for (const auto& gap : walked.gaps) {
+        const GapCoverage c = coverage_of(gap.cause);
+        note(gap.path, c.kind, c.reason, 1);
+    }
+    if (walked.gaps_dropped > 0)
+        note(unit.mount_path, CoverageKind::gap, "gaps_dropped", static_cast<int64_t>(walked.gaps_dropped));
+    if (walked.restarted)
+        note(unit.mount_path, CoverageKind::gap, "directory_replaced", 0);
+    for (const auto& [dir, count] : unreadable)
+        note(dir, CoverageKind::failed, "entry_unreadable", count);
+    for (const auto& [dir, count] : placeholders)
+        note(dir, CoverageKind::excluded, "placeholder", count);
+
+    const bool ended_by_us = stop() || governor.yield_due();
+    SliceOutcome outcome = SliceOutcome::more;
+    if (walked.stop == fsw::Stop::complete) {
+        next.phase = BaselinePhase::enumerated;
+        next.walk_cursor.clear();
+        next.stalls = 0;
+        outcome = SliceOutcome::finished;
+    } else if (!walked.advanced && !walked.restarted && !position_lost) {
+        if (!ended_by_us && ++next.stalls >= kMaxStalls) {
+            note(unit.mount_path, CoverageKind::gap, "walk_stalled", 0);
+            next.phase = BaselinePhase::enumerated;
+            outcome = SliceOutcome::stalled;
+        }
+    } else {
+        const fsr::Cursor moved = fsr::next_cursor(previous, walked.position, walked.restarted || position_lost,
+                                                   walked.gaps.size());
+        next.walk_cursor = fsr::encode_cursor(moved);
+        if (next.walk_cursor.empty()) {
+            spdlog::warn("Imprint: a walk position could not be encoded; the slice was not stored");
+            return SliceOutcome::store_error;
+        }
+        next.stalls = 0;
+    }
+    if (outcome == SliceOutcome::more && governor.yield_due())
+        outcome = SliceOutcome::yielded;
+
+    const auto result = db.apply_enumeration(fence, volume_id, entries, notes, next, now);
+    if (!result) {
+        spdlog::warn("Imprint: a baseline slice could not be stored: {}", result.error());
+        return SliceOutcome::store_error;
+    }
+    switch (*result) {
+    case EnumerationStore::stored:
+        return outcome;
+    case EnumerationStore::stale:
+        return SliceOutcome::stale;
+    case EnumerationStore::no_space:
+        break;
+    }
+    // The page ceiling: nothing of the slice was kept and the position stands. A full store is not a walk that
+    // cannot move, so it is no stall: the volume stays `enumerating` and the slice is tried again once room is
+    // made, or at the next tick.
+    spdlog::warn("Imprint: the store is full; the slice was not stored");
+    return SliceOutcome::no_space;
+}
+
+BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vector<SyncedUnit>& synced,
+                          const ExclusionPolicy& policy, const Boundary& boundary,
+                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load,
+                          const std::function<bool()>& stop, int64_t now) {
+    if (stop())
+        return BatchOutcome::more;
+    const auto cursor = db.digest_cursor();
+    if (!cursor) {
+        spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
+        return BatchOutcome::store_error;
+    }
+    // A pass begins at the smallest pending file; its start is stamped once, however many batches it takes.
+    if (cursor->after_size == 0 && cursor->after_row == 0 && cursor->pass_started_at <= cursor->pass_completed_at) {
+        const auto began = db.mark_digest_pass(fence, DigestPass::started, now);
+        if (!began) {
+            spdlog::warn("Imprint: a digest pass could not be stamped: {}", began.error());
+            return BatchOutcome::store_error;
+        }
+        if (*began == FencedWrite::stale)
+            return BatchOutcome::stale;
+    }
+    const auto pending = db.pending_batch(cursor->after_size, cursor->after_row, kDigestBatchFiles);
+    if (!pending) {
+        spdlog::warn("Imprint: the pending files could not be read: {}", pending.error());
+        return BatchOutcome::store_error;
+    }
+    const auto finish_pass = [&] {
+        const auto done = db.mark_digest_pass(fence, DigestPass::completed, now);
+        if (!done) {
+            spdlog::warn("Imprint: a digest pass could not be ended: {}", done.error());
+            return BatchOutcome::store_error;
+        }
+        return *done == FencedWrite::stale ? BatchOutcome::stale : BatchOutcome::pass_done;
+    };
+    if (pending->empty())
+        return finish_pass();
+
+    fsr::GovernorLimits paced_limits = limits;
+    paced_limits.slice = fsr::kMaxSlice; // a batch can outlast a listing slice, and pace() does nothing past its deadline
+    fsr::SliceGovernor governor(paced_limits, {boundary.now, boundary.nap}, load);
+    const auto begun = boundary.now();
+
+    struct Volume {
+        const ImprintUnit* unit{nullptr};
+        std::optional<UnitFs> fs;
+    };
+    std::map<int64_t, Volume> volumes;
+    for (const PendingFile& file : *pending) {
+        governor.pace();
+        if (stop())
+            return BatchOutcome::more;
+        if (governor.yield_due())
+            return BatchOutcome::yielded;
+        if (boundary.now() - begun >= kDigestBatchWindow)
+            return BatchOutcome::more;
+
+        auto at = volumes.find(file.volume_id);
+        if (at == volumes.end()) {
+            Volume found;
+            // A volume this step did not confirm (its root could not be read) is not hashed: the stored
+            // identity was not compared with the volume now at that path.
+            const auto unit = std::ranges::find(synced, file.volume_id, &SyncedUnit::volume_id);
+            if (unit != synced.end()) {
+                found.unit = unit->unit;
+                found.fs = boundary.open_unit(*unit->unit);
+            }
+            at = volumes.emplace(file.volume_id, std::move(found)).first;
+        }
+        const DigestPosition next{file.size, file.file_row};
+        const std::string& path = file.path; // in the walk's own spelling: the volume's mount and the names under it
+
+        HashAnswer answer;
+        Verdict verdict{Verdict::Kind::pending, "volume_not_walked", {}};
+        if (at->second.unit && policy.reason_for(path)) {
+            verdict.reason = "excluded";
+        } else if (at->second.unit) {
+            {
+                const ScopeGuard hold = boundary.fs_scope();
+                if (!hold) {
+                    spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
+                    return BatchOutcome::yielded;
+                }
+                answer = at->second.fs->hash(
+                    path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits.duty_percent));
+            }
+            verdict = classify(file, answer);
+        }
+        if (verdict.kind == Verdict::Kind::interrupted)
+            return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
+
+        // One fenced transaction: the result and the position. `true` is a stale fence.
+        const auto stored = [&]() -> std::expected<bool, std::string> {
+            const auto stale_of = [](const auto& r) -> std::expected<bool, std::string> {
+                if (!r)
+                    return std::unexpected(r.error());
+                return *r == FencedWrite::stale;
+            };
+            switch (verdict.kind) {
+            case Verdict::Kind::hashed: {
+                const auto r = db.record_digest(fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
+                                                continuity_of(answer.before), next, now);
+                if (!r)
+                    return std::unexpected(r.error());
+                return *r == DigestRecord::stale;
+            }
+            case Verdict::Kind::refresh:
+                return stale_of(db.refresh_file(fence, file_info_of(file.volume_id, verdict.stamp), next));
+            case Verdict::Kind::pending:
+                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::pending, verdict.reason, next));
+            case Verdict::Kind::skipped:
+                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::skipped, verdict.reason, next));
+            case Verdict::Kind::unreadable:
+                return stale_of(db.set_hash_state(fence, file.file_row, DigestState::unreadable, verdict.reason, next));
+            case Verdict::Kind::interrupted:
+                break;
+            }
+            return false;
+        }();
+        if (!stored) {
+            spdlog::warn("Imprint: a digest result could not be stored: {}", stored.error());
+            return BatchOutcome::store_error;
+        }
+        if (*stored)
+            return BatchOutcome::stale;
+    }
+    // Fewer files than the batch holds: the pass has run off the end of the pending files.
+    if (static_cast<int64_t>(pending->size()) < kDigestBatchFiles)
+        return finish_pass();
+    return BatchOutcome::more;
+}
+
+SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                        const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                        const Boundary& boundary, const std::function<bool()>& stop, int64_t now) {
+    SyncResult out;
+    if (!plan.ok) {
+        spdlog::warn("Imprint: the device's volumes could not be read; no volume was changed");
+        return out;
+    }
+    const auto stored = db.volumes();
+    if (!stored) {
+        spdlog::warn("Imprint: the stored volumes could not be read: {}", stored.error());
+        out.outcome = SyncOutcome::store_error;
+        return out;
+    }
+    const auto failed = [&](const std::string& what) {
+        spdlog::warn("Imprint: a volume could not be synced: {}", what);
+        out.outcome = SyncOutcome::store_error;
+        return out;
+    };
+
+    // Coverage rows the plan itself names, by the unit that holds them.
+    std::map<std::string, std::vector<CoverageNote>> plan_notes;
+    for (const auto& refusal : plan.refusals) {
+        const auto parts = detail::components_of(refusal.scope);
+        const ImprintUnit* holder = nullptr;
+        std::size_t depth = 0;
+        for (const auto& unit : plan.units) {
+            const auto root = detail::components_of(unit.walk_root);
+            if (detail::starts_with_components(parts, root, fold) && (holder == nullptr || root.size() >= depth)) {
+                holder = &unit;
+                depth = root.size();
+            }
+        }
+        if (holder != nullptr)
+            plan_notes[holder->volume_key].push_back({refusal.scope, CoverageKind::excluded, refusal.reason, 1});
+    }
+    if (plan.partial && !plan.units.empty())
+        plan_notes[plan.units.front().volume_key].push_back(
+            {plan.units.front().mount_path, CoverageKind::gap, "plan_partial", 0});
+
+    for (const ImprintUnit& unit : plan.units) {
+        if (stop()) {
+            out.outcome = SyncOutcome::more;
+            return out;
+        }
+        const auto known = std::ranges::find(*stored, unit.volume_key, &VolumeRecord::volume_key);
+        std::optional<BaselineProgress> held;
+        if (known != stored->end()) {
+            auto progress = db.progress(known->volume_id);
+            if (!progress)
+                return failed(progress.error());
+            held = std::move(*progress);
+        }
+        // A unit the operator's list holds whole is decided from the plan alone: nothing of it is opened or
+        // listed, so its identity is the one already stored.
+        const bool whole = std::ranges::any_of(excluded_dirs, [&](const std::string& dir) {
+            return scope_on(dir, unit.walk_root, unit.prune, fold).kind == ExclusionScope::Kind::whole_volume;
+        });
+        Continuity continuity = Continuity::same;
+        std::string identity = held ? held->volume_identity : std::string{};
+        if (!whole) {
+            fsw::ListResult root;
+            {
+                const UnitFs fs = boundary.open_unit(unit);
+                const ScopeGuard hold = boundary.fs_scope();
+                if (hold)
+                    root = fs.ops.list(unit.walk_root, 1);
+                // A read that never started says nothing about the disk: nothing is written for the volume.
+                if (!hold || (fs.unanswered && fs.unanswered() == Unanswered::not_asked))
+                    continue;
+            }
+            continuity = volume_continuity(identity, root);
+            if (continuity == Continuity::unknown) {
+                spdlog::info("Imprint: the root of a volume could not be read; the volume was not walked");
+                // The volume says so in its coverage, stored now if it was not stored yet. No walk position is
+                // written, so the walk begins when the root answers; a stored position and its rows stand.
+                VolumeSync unread;
+                unread.volume_key = unit.volume_key;
+                unread.mount_path = unit.mount_path;
+                unread.fs_type = unit.fs_type;
+                unread.notes.push_back({unit.mount_path, CoverageKind::failed, "root_unreadable", 0});
+                const auto noted = db.apply_volume_sync(fence, unread, now);
+                if (!noted)
+                    return failed(noted.error());
+                if (noted->stale) {
+                    out.outcome = SyncOutcome::stale;
+                    return out;
+                }
+                continue;
+            }
+            identity = volume_identity_of(root);
+        }
+
+        VolumeSync sync;
+        sync.volume_key = unit.volume_key;
+        sync.mount_path = unit.mount_path;
+        sync.fs_type = unit.fs_type;
+        sync.retract_plan_partial = !plan.partial;
+        sync.retract_root_unreadable = !whole; // an unread root has left the loop above
+        if (const auto noted = plan_notes.find(unit.volume_key); noted != plan_notes.end())
+            sync.notes = noted->second;
+
+        if (whole)
+            sync.notes.push_back({unit.mount_path, CoverageKind::excluded, std::string{kReasonOperator}, 1});
+
+        bool restart = !held;
+        if (continuity == Continuity::replaced) {
+            // Another volume answers to this key: what the store holds of the old one is emptied by row.
+            if (known != stored->end()) {
+                const auto root_row = db.root_dir(known->volume_id);
+                if (!root_row)
+                    return failed(root_row.error());
+                for (bool done = !root_row->has_value(); !done;) {
+                    if (stop()) {
+                        out.outcome = SyncOutcome::more;
+                        return out;
+                    }
+                    const auto step = db.purge_dir(fence, known->volume_id, **root_row, true, kPurgeBatchRows);
+                    if (!step)
+                        return failed(step.error());
+                    if (step->stale) {
+                        out.outcome = SyncOutcome::stale;
+                        return out;
+                    }
+                    done = step->done;
+                }
+            }
+            sync.notes.push_back({unit.mount_path, CoverageKind::gap, "volume_replaced", 0});
+            restart = true;
+        }
+        if (restart) {
+            sync.recount = true;
+            BaselineProgress fresh;
+            fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
+            fresh.policy = fence.policy;
+            fresh.volume_identity = identity;
+            sync.progress = std::move(fresh);
+        } else if (whole && held && held->policy == fence.policy && held->phase != BaselinePhase::enumerated) {
+            BaselineProgress covered = *held;
+            covered.phase = BaselinePhase::enumerated;
+            covered.walk_cursor.clear();
+            sync.progress = std::move(covered);
+        } else if (!whole && held && held->volume_identity.empty()) {
+            // Held while the list covered it whole, so its identity was never read: the position stands.
+            BaselineProgress learned = *held;
+            learned.volume_identity = identity;
+            sync.progress = std::move(learned);
+        }
+        const auto synced = db.apply_volume_sync(fence, sync, now);
+        if (!synced)
+            return failed(synced.error());
+        if (synced->stale) {
+            out.outcome = SyncOutcome::stale;
+            return out;
+        }
+        out.units.push_back({&unit, synced->volume_id});
+    }
+
+    for (const auto& entry : plan.unsupported) {
+        VolumeSync sync;
+        sync.role = VolumeRole::unsupported;
+        sync.volume_key = entry.volume_key;
+        sync.mount_path = entry.mount_path;
+        sync.fs_type = entry.fs_type;
+        sync.notes.push_back({entry.mount_path,
+                              entry.reason == kReasonNotFixed ? CoverageKind::excluded : CoverageKind::gap,
+                              entry.reason, 1});
+        const auto synced = db.apply_volume_sync(fence, sync, now);
+        if (!synced)
+            return failed(synced.error());
+        if (synced->stale) {
+            out.outcome = SyncOutcome::stale;
+            return out;
+        }
+    }
+
+    // A volume the plan does not name has gone only when the plan says it listed everything.
+    if (plan.inventory_complete) {
+        for (const VolumeRecord& volume : *stored) {
+            const auto named = [&](const auto& list) { return std::ranges::any_of(list, [&](const auto& e) { return e.volume_key == volume.volume_key; }); };
+            if (volume.state == VolumeState::detached || named(plan.units) || named(plan.unsupported))
+                continue;
+            VolumeSync sync;
+            sync.role = VolumeRole::detached;
+            sync.volume_key = volume.volume_key;
+            const auto synced = db.apply_volume_sync(fence, sync, now);
+            if (!synced)
+                return failed(synced.error());
+            if (synced->stale) {
+                out.outcome = SyncOutcome::stale;
+                return out;
+            }
+        }
+    }
+    out.outcome = SyncOutcome::synced;
+    return out;
+}
+
+PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const SyncedUnit& volume,
+                                 const BaselineProgress& held, const std::vector<std::string>& excluded_dirs,
+                                 const FoldFn& fold, const std::function<bool()>& stop, int64_t now) {
+    const ImprintUnit& unit = *volume.unit;
+    const auto failed = [](const std::string& what) {
+        spdlog::warn("Imprint: an exclusion change could not be applied: {}", what);
+        return PolicyChange::store_error;
+    };
+    const auto root_row = db.root_dir(volume.volume_id);
+    if (!root_row)
+        return failed(root_row.error());
+
+    // What each list entry covers on this volume. The purge is decided without the unit's prune list: rows
+    // stored before a mount was nested below the walk root sit under that mount's path, and they go with the
+    // entry. The coverage row follows the live plan, so a directory under a nested mount is reported by that
+    // mount's own unit.
+    bool whole = false;
+    std::vector<std::vector<std::string>> below;
+    std::vector<CoverageNote> notes;
+    for (const std::string& dir : excluded_dirs) {
+        const ExclusionScope held_rows = scope_on(dir, unit.walk_root, {}, fold);
+        if (held_rows.kind == ExclusionScope::Kind::whole_volume)
+            whole = true;
+        else if (held_rows.kind == ExclusionScope::Kind::below)
+            below.push_back(held_rows.components);
+        if (scope_on(dir, unit.walk_root, unit.prune, fold).kind != ExclusionScope::Kind::none)
+            notes.push_back({dir, CoverageKind::excluded, std::string{kReasonOperator}, 1});
+    }
+
+    // The stored directories to empty. An empty store resolves nothing.
+    std::vector<int64_t> targets;
+    if (*root_row && !whole) {
+        for (const auto& components : below) {
+            std::vector<int64_t> frontier{**root_row};
+            for (const std::string& component : components) {
+                std::vector<int64_t> next;
+                for (const int64_t parent : frontier) {
+                    std::string after;
+                    for (;;) {
+                        if (stop())
+                            return PolicyChange::more;
+                        const auto page = db.child_dirs_page(volume.volume_id, parent, after, kChildPage);
+                        if (!page)
+                            return failed(page.error());
+                        for (const ChildDir& child : *page)
+                            if (fold(child.name) == fold(component))
+                                next.push_back(child.dir_row);
+                        if (static_cast<int64_t>(page->size()) < kChildPage)
+                            break;
+                        after = page->back().name;
+                    }
+                }
+                frontier = std::move(next);
+            }
+            targets.insert(targets.end(), frontier.begin(), frontier.end());
+        }
+    }
+    if (*root_row && whole)
+        targets.push_back(**root_row);
+    for (const int64_t row : targets) {
+        for (bool done = false; !done;) {
+            if (stop())
+                return PolicyChange::more;
+            const auto step = db.purge_dir(fence, volume.volume_id, row, whole, kPurgeBatchRows);
+            if (!step)
+                return failed(step.error());
+            if (step->stale)
+                return PolicyChange::stale;
+            done = step->done;
+        }
+    }
+
+    BaselineProgress fresh;
+    fresh.phase = whole ? BaselinePhase::enumerated : BaselinePhase::enumerating;
+    fresh.policy = fence.policy;
+    fresh.volume_identity = held.volume_identity;
+    const auto written = db.apply_exclusion_change(fence, volume.volume_id, fresh, notes, now);
+    if (!written)
+        return failed(written.error());
+    return *written == FencedWrite::stale ? PolicyChange::stale : PolicyChange::applied;
+}
+
+PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                                  const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                  const std::function<bool()>& stop, int64_t now) {
+    const auto stored = db.volumes();
+    if (!stored) {
+        spdlog::warn("Imprint: the stored volumes could not be read for an exclusion change: {}", stored.error());
+        return PolicyChange::store_error;
+    }
+    for (const VolumeRecord& volume : *stored) {
+        const auto held = db.progress(volume.volume_id);
+        if (!held) {
+            spdlog::warn("Imprint: a walk position could not be read for an exclusion change: {}", held.error());
+            return PolicyChange::store_error;
+        }
+        if (!*held || (*held)->policy == fence.policy)
+            continue;
+        // The plan's unit supplies the mounts nested below it, which decide where a coverage row is reported;
+        // the purge reaches everything below the walk root. A stored volume the plan does not name is taken
+        // to span everything below its mount.
+        const auto planned = std::ranges::find(plan.units, volume.volume_key, &ImprintUnit::volume_key);
+        const ImprintUnit recorded{volume.volume_key, volume.mount_path, volume.fs_type, volume.mount_path, {}};
+        const SyncedUnit target{planned != plan.units.end() ? &*planned : &recorded, volume.volume_id};
+        if (const PolicyChange done = apply_policy_change(db, fence, target, **held, excluded_dirs, fold, stop, now);
+            done != PolicyChange::applied)
+            return done;
+    }
+    return PolicyChange::applied;
+}
+
+namespace {
+
+/// What make_room_for did: an outcome when the step must end, and whether any batch was evicted.
+struct RoomMade {
+    std::optional<TickOutcome> ended;
+    bool evicted{false};
+};
+
+/// Makes room while the store reads capped: up to kMaxBatchesPerTick batches, a stop read between them.
+RoomMade make_room_for(ImprintDb& db, const WriteFence& fence, const Boundary& boundary,
+                       const std::function<bool()>& stop, int64_t now) {
+    RoomMade made;
+    for (int batch = 0; batch < kMaxBatchesPerTick; ++batch) {
+        if (stop()) {
+            made.ended = TickOutcome::more;
+            return made;
+        }
+        const auto room = db.make_room(fence, boundary.free_disk(), kBatchRows, now);
+        if (!room) {
+            spdlog::warn("Imprint: room could not be made: {}", room.error());
+            made.ended = TickOutcome::store_error;
+            return made;
+        }
+        if (*room == MakeRoom::stale) {
+            made.ended = TickOutcome::more;
+            return made;
+        }
+        if (*room != MakeRoom::evicted)
+            break;
+        made.evicted = true;
+    }
+    return made;
+}
+
+} // namespace
+
+namespace {
+
+TickOutcome step_with_load(ImprintDb& db, const Boundary& boundary, StepState& state, fsr::LoadTracker& load,
+                           const Settings& settings, const WriteFence& fence, const std::function<bool()>& stop,
+                           int64_t now) {
+    const FoldFn fold = fold_for(kHostOs);
+    const ExclusionPolicy policy{settings.excluded_dirs, boundary.store_dirs, fold};
+
+    const ImprintPlan plan = boundary.plan();
+    // Nothing is walked until what the list covers is removed, from every stored volume: one the device no
+    // longer shows, or whose root cannot be read this step, is brought to the list by row like any other.
+    switch (apply_policy_changes(db, fence, plan, settings.excluded_dirs, fold, stop, now)) {
+    case PolicyChange::applied:
+        break;
+    case PolicyChange::more:
+    case PolicyChange::stale:
+        return TickOutcome::more;
+    case PolicyChange::store_error:
+        return TickOutcome::store_error;
+    }
+    const SyncResult synced = sync_volumes(db, fence, plan, settings.excluded_dirs, fold, boundary, stop, now);
+    switch (synced.outcome) {
+    case SyncOutcome::idle:
+        return TickOutcome::idle;
+    case SyncOutcome::more:
+    case SyncOutcome::stale:
+        return TickOutcome::more;
+    case SyncOutcome::store_error:
+        return TickOutcome::store_error;
+    case SyncOutcome::synced:
+        break;
+    }
+
+    // The volumes still being walked, the first first; with none, the digest pass.
+    std::vector<const SyncedUnit*> walking;
+    for (const SyncedUnit& unit : synced.units) {
+        const auto progress = db.progress(unit.volume_id);
+        if (!progress) {
+            spdlog::warn("Imprint: a walk position could not be read: {}", progress.error());
+            return TickOutcome::store_error;
+        }
+        if (*progress && (*progress)->phase == BaselinePhase::enumerating)
+            walking.push_back(&unit);
+    }
+    if (synced.units.empty())
+        return TickOutcome::idle;
+    // With nothing left to walk, a digest pass runs when a slice stored entries since the last one or the retry
+    // interval has passed.
+    const bool digest_due = state.entries_since_pass || !state.pass_ended_at ||
+                            boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
+    if (walking.empty() && !digest_due)
+        return TickOutcome::idle;
+    const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
+
+    // Only an active store takes more. A capped one is given room first; every other state waits.
+    // Admission is decided on the settings stored now, behind the fence: none means a switch or a list changed
+    // since this step read them, which ends it like a stale slice.
+    const auto decide = [&] { return db.admit(fence, asking, boundary.free_disk(), now); };
+    auto decision = decide();
+    if (decision && *decision == IndexingState::capped) {
+        if (const auto made = make_room_for(db, fence, boundary, stop, now); made.ended)
+            return *made.ended;
+        decision = decide();
+    }
+    if (!decision) {
+        spdlog::warn("Imprint: admission could not be decided: {}", decision.error());
+        return TickOutcome::store_error;
+    }
+    if (!*decision)
+        return TickOutcome::more;
+    if (**decision != IndexingState::active)
+        return TickOutcome::idle;
+
+    // A volume whose read does not answer is passed over for this step, so it holds back no other volume and
+    // not the digest pass.
+    const fsr::GovernorLimits limits;
+    for (const SyncedUnit* unit : walking) {
+        if (stop())
+            return TickOutcome::more;
+        fsr::SliceGovernor governor(limits, {boundary.now, boundary.nap}, &load);
+        switch (enumerate_slice(db, fence, unit->volume_id, *unit->unit, policy, boundary, governor, stop, now)) {
+        case SliceOutcome::more:
+        case SliceOutcome::finished:
+        case SliceOutcome::stalled:
+            state.entries_since_pass = true;
+            return TickOutcome::more;
+        case SliceOutcome::stale:
+            return TickOutcome::more;
+        case SliceOutcome::yielded:
+            return TickOutcome::idle;
+        case SliceOutcome::no_space: {
+            // The slice was refused by a full store. It is tried again at once only when room was made for it;
+            // otherwise the store has nothing to give back and the next tick waits for its interval.
+            const auto made = make_room_for(db, fence, boundary, stop, now);
+            if (made.ended)
+                return *made.ended;
+            return made.evicted ? TickOutcome::more : TickOutcome::idle;
+        }
+        case SliceOutcome::store_error:
+            return TickOutcome::store_error;
+        case SliceOutcome::unanswered:
+            break; // the next volume
+        }
+    }
+    if (!digest_due)
+        return TickOutcome::idle;
+    switch (digest_batch(db, fence, synced.units, policy, boundary, limits, &load, stop, now)) {
+    case BatchOutcome::more:
+    case BatchOutcome::stale:
+        return TickOutcome::more;
+    case BatchOutcome::pass_done:
+        state.entries_since_pass = false;
+        state.pass_ended_at = boundary.now();
+        return TickOutcome::idle;
+    case BatchOutcome::yielded:
+        return TickOutcome::idle;
+    case BatchOutcome::store_error:
+        return TickOutcome::store_error;
+    }
+    return TickOutcome::store_error;
+}
+
+} // namespace
+
+TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& state,
+                          const std::function<bool()>& stop, int64_t now) {
+    if (stop())
+        return TickOutcome::idle;
+    const auto read = db.fenced_settings();
+    if (!read) {
+        spdlog::warn("Imprint: the settings could not be read: {}", read.error());
+        return TickOutcome::store_error;
+    }
+    const auto* settings = &read->settings;
+    if (!settings->enabled)
+        return TickOutcome::idle;
+    // The device's load is the only pace: a busy device ends the step before anything is listed.
+    const fsr::GovernorLimits limits;
+    fsr::LoadTracker load(limits.load, boundary.load, state.latched);
+    TickOutcome outcome = TickOutcome::idle;
+    if (!load.precheck(boundary.nap))
+        outcome = step_with_load(db, boundary, state, load, *settings, read->fence, stop, now);
+    state.latched = load.report().latched;
+    return outcome;
+}
+
+} // namespace yuzu::imprint

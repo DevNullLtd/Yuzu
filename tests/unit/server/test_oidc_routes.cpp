@@ -57,6 +57,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 namespace fs = std::filesystem;
 using namespace yuzu::server;
 
@@ -307,7 +309,7 @@ TEST_CASE("OIDC — a trailing space in --oidc-admin-group still matches after t
     auto token = mgr.create_oidc_session("Trimmed Admin", "trimmed_admin@example.test",
                                          "oidc-sub-1", "https://idp.example", {"Admins"},
                                          oidc_admin_group, {});
-    auto session = mgr.validate_session(token);
+    auto session = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == auth::Role::admin);
 }
@@ -326,7 +328,7 @@ TEST_CASE("OIDC — an untrimmed --oidc-admin-group would NOT match (regression 
     auto token = mgr.create_oidc_session("Untrimmed Admin", "untrimmed_admin@example.test",
                                          "oidc-sub-2", "https://idp.example", {"Admins"},
                                          untrimmed_admin_group, {});
-    auto session = mgr.validate_session(token);
+    auto session = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
     CHECK(session->role == auth::Role::user);
 }
@@ -1014,7 +1016,7 @@ struct FactRig {
 
     /// The session a callback response minted, as the manager validates it.
     std::optional<auth::Session> minted_session(const httplib::Response& r) {
-        return rig.fix.auth_mgr.validate_session(session_token(r));
+        return rig.fix.auth_mgr.validate_session(session_token(r), SessionTouch::kSlide);
     }
 };
 
@@ -1099,7 +1101,7 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
         REQUIRE(f.group_of(p) == "grp-admin");
         control_token = FactRig::session_token(*ok);
         REQUIRE_FALSE(control_token.empty());
-        REQUIRE(f.rig.fix.auth_mgr.validate_session(control_token).has_value());
+        REQUIRE(f.rig.fix.auth_mgr.validate_session(control_token, SessionTouch::kSlide).has_value());
     }
     const std::string asserted_before = f.asserted_of(p);
     REQUIRE(asserted_before != "<null>");
@@ -1118,7 +1120,7 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
     // its own token), and the control's own session was not ended.
     CHECK(f.session_rows() == 1);
     CHECK(f.session_rows_of(p) == 1);
-    CHECK(f.rig.fix.auth_mgr.validate_session(control_token).has_value());
+    CHECK(f.rig.fix.auth_mgr.validate_session(control_token, SessionTouch::kSlide).has_value());
     // The earlier administrator record is exactly as it was: the refused sign-in cleared nothing.
     CHECK(f.group_of(p) == "grp-admin");
     CHECK(f.asserted_of(p) == asserted_before);

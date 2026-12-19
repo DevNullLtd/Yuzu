@@ -1,0 +1,491 @@
+/**
+ * imprint_baseline.hpp -- the first complete index of a device (ADR-3019 D7 to D9): how a walk's
+ * answers become rows in the store, and the steps that walk, hash and keep the position durable.
+ *
+ * The top of this header is the pure half: the mappings from what a walk or a stamp reports to what the
+ * store keeps, and the Boundary the steps ask for the operating system and the clock. The steps themselves
+ * (enumerate_slice, digest_batch, sync_volumes, apply_policy_change, baseline_step) are declared below it
+ * and defined in imprint_baseline.cpp: they read and write the store, and reach a file or a clock only
+ * through the Boundary.
+ */
+#pragma once
+
+#include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
+#include "imprint_maintenance.hpp"
+#include "imprint_volumes.hpp"
+
+#include <yuzu/agent/walk_read.hpp>     // WalkHashKind
+#include <yuzu/agent/win_file_hash.hpp> // handle_hash_deadline: the one deadline rule for a hash
+
+#include <file_search_governor.hpp>
+#include <file_search_load.hpp>
+#include <file_search_position.hpp>
+#include <fs_read.hpp>
+#include <fs_walk.hpp>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace yuzu::imprint {
+
+// ---- what a walk gap means for coverage ----
+
+/// A walk gap as a coverage row: its kind and its reason token.
+struct GapCoverage {
+    CoverageKind kind;
+    const char* reason;
+};
+
+/// The coverage row of a walk gap. A mount the walk is told not to enter and a cloud placeholder are
+/// excluded (a policy, not a fault); every other cause is a failure to read what the walk wanted.
+/// No default: a cause added to the walker fails to compile here until it is mapped.
+[[nodiscard]] constexpr GapCoverage coverage_of(yuzu::shared::file_search::GapCause cause) noexcept {
+    using yuzu::shared::file_search::GapCause;
+    using yuzu::shared::file_search::to_token;
+    switch (cause) {
+    case GapCause::network_mount:
+    case GapCause::private_namespace:
+        return {CoverageKind::excluded, to_token(cause)};
+    case GapCause::dataless:
+        return {CoverageKind::excluded, "placeholder"};
+    case GapCause::depth:
+    case GapCause::dir_unreadable:
+    case GapCause::dir_truncated:
+    case GapCause::other_device:
+    case GapCause::memory_cap:
+    case GapCause::permission_denied:
+    case GapCause::name_too_long:
+    case GapCause::match_cap:
+    case GapCause::reparse_unknown:
+    case GapCause::version_unreadable:
+        return {CoverageKind::failed, to_token(cause)};
+    }
+    return {CoverageKind::failed, "unknown"};
+}
+
+// ---- what a stamp means for a row ----
+
+namespace detail {
+
+constexpr int64_t kNsPerSecond = 1'000'000'000;
+
+/// seconds * 1e9 + ns, saturating at the int64 range (year 2262): a clock that far out is not a time
+/// worth keeping exact, but it must not wrap into the past.
+[[nodiscard]] constexpr int64_t saturating_ns(int64_t seconds, int64_t ns) noexcept {
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    if (seconds > kMax / kNsPerSecond - 1)
+        return kMax;
+    if (seconds < kMin / kNsPerSecond + 1)
+        return kMin;
+    return seconds * kNsPerSecond + ns;
+}
+
+constexpr void put_le(std::vector<uint8_t>& out, uint64_t value) {
+    for (int i = 0; i < 8; ++i)
+        out.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+
+} // namespace detail
+
+/// The 16-byte file id a filesystem's 64-bit id is stored under: little-endian in the first eight bytes.
+[[nodiscard]] constexpr FileId file_id_of(uint64_t id) noexcept {
+    FileId out{};
+    for (int i = 0; i < 8; ++i)
+        out[static_cast<std::size_t>(i)] = static_cast<uint8_t>(id >> (8 * i));
+    return out;
+}
+
+/// The row a stamped file is stored as. The incarnation is the birth time in seconds when the filesystem
+/// reports one, and unknown otherwise (never a stand-in such as the modification time).
+[[nodiscard]] inline FileInfo file_info_of(int64_t volume_id, const yuzu::shared::fs_read::FileStamp& stamp) {
+    FileInfo info;
+    info.volume_id = volume_id;
+    info.file_id = file_id_of(stamp.id);
+    if (stamp.birth_s) {
+        info.incarnation = *stamp.birth_s;
+        info.incarnation_known = true;
+    }
+    info.size = static_cast<int64_t>(std::min<uint64_t>(stamp.size, std::numeric_limits<int64_t>::max()));
+    info.mtime_ns = detail::saturating_ns(stamp.mtime_s, stamp.mtime_ns);
+    info.changed_at = stamp.ctime_s;
+    return info;
+}
+
+/// What a digest is recorded against: the size, the modification time and the change time the hash
+/// started under. A version byte leads, so a later layout is told from this one.
+inline constexpr uint8_t kContinuityVersion = 1;
+
+[[nodiscard]] inline std::vector<uint8_t> continuity_of(const yuzu::shared::fs_read::FileStamp& stamp) {
+    std::vector<uint8_t> out;
+    out.reserve(41);
+    out.push_back(kContinuityVersion);
+    detail::put_le(out, stamp.size);
+    detail::put_le(out, static_cast<uint64_t>(stamp.mtime_s));
+    detail::put_le(out, static_cast<uint64_t>(stamp.mtime_ns));
+    detail::put_le(out, static_cast<uint64_t>(stamp.ctime_s));
+    detail::put_le(out, static_cast<uint64_t>(stamp.ctime_ns));
+    return out;
+}
+
+// ---- pacing ----
+
+/// `inner` with the governor in front of every directory listing. Each listing, a page included, first
+/// asks the governor to pace (it naps once a work quantum has passed and reads the device load); the
+/// time the listing took is handed to the governor's back-off while `judge` is set. The walker itself
+/// never sleeps. The stop hook of a paged listing and an interrupted page pass through unchanged, and an
+/// interrupted page is not a latency worth judging. `gov` and `judge` must outlive the result.
+[[nodiscard]] inline yuzu::shared::fs_walk::FsOps paced(yuzu::shared::fs_walk::FsOps inner,
+                                                        yuzu::shared::file_search::SliceGovernor& gov,
+                                                        std::function<yuzu::shared::file_search::Clock::time_point()> now,
+                                                        const bool& judge) {
+    namespace fsw = yuzu::shared::fs_walk;
+    const auto timed = [&gov, now, &judge](auto&& listing) {
+        gov.pace();
+        const auto before = now();
+        fsw::ListResult r = listing();
+        const auto took = now() - before;
+        if (judge && !(r.error && r.cause == fsw::ListError::interrupted))
+            gov.note_listing(took);
+        return r;
+    };
+    fsw::FsOps out = inner;
+    out.list = [list = std::move(inner.list), timed](const std::string& dir, std::size_t cap) {
+        return timed([&] { return list(dir, cap); });
+    };
+    if (inner.list_page)
+        out.list_page = [page = std::move(inner.list_page), timed](const std::string& dir, const fsw::ListFloor& floor,
+                                                                   std::size_t cap, const std::function<bool()>& stop) {
+            return timed([&] { return page(dir, floor, cap, stop); });
+        };
+    out.now = std::move(now);
+    return out;
+}
+
+// ---- the boundary: everything the baseline asks of the operating system ----
+
+/// What the shell answers about one directory entry it was asked to stamp: the identity and times of a
+/// regular file read from the object the leg opened, a cloud placeholder (decided from the listing's
+/// attributes or the held handle, with no data read), or an entry that could not be stamped.
+struct StampAnswer {
+    using Kind = yuzu::agent::WalkStampKind;
+    Kind kind{Kind::unreadable};
+    yuzu::shared::fs_read::FileStamp stamp;
+};
+
+/// How a hash ended: agent core's answer (walk_read.hpp).
+using HashKind = yuzu::agent::WalkHashKind;
+
+/// A hash answer: the digest and the stamps taken before and after the read (meaningful for `ok` and
+/// for the kinds that carry a stamp), so the caller proves the file did not change under it.
+struct HashAnswer {
+    HashKind kind{HashKind::read_failure};
+    Sha256Digest sha256{};
+    yuzu::shared::fs_read::FileStamp before;
+    yuzu::shared::fs_read::FileStamp after;
+};
+
+/// A listing or stamp that did not complete: never started (another call held the slot), or past its deadline.
+enum class Unanswered { none, not_asked, timed_out };
+
+/// The filesystem one unit is read through, for the length of one slice or batch. Nothing here is held
+/// between ticks.
+struct UnitFs {
+    yuzu::shared::fs_walk::FsOps ops;
+    std::function<StampAnswer(const std::string& dir, const yuzu::shared::fs_walk::DirEntry&)> stamp;
+    /// Hashes the file at `path`; the shell's worker paces its own reads, and the plugin's cancel flag ends it as
+    /// `interrupted`.
+    std::function<HashAnswer(const std::string& path, std::chrono::milliseconds deadline)> hash;
+    /// What the first listing or stamp of this unit that did not complete was: what the walk saw is then no
+    /// statement about the disk. Null: every read answers.
+    std::function<Unanswered()> unanswered;
+};
+
+/// A guard whose destruction restores what the shell set for filesystem work (I/O priority, the
+/// cloud-placeholder view). It is held around a walk or a hash only, never across a store write.
+using ScopeGuard = std::shared_ptr<void>;
+
+struct Boundary {
+    std::function<ImprintPlan()> plan;
+    std::function<UnitFs(const ImprintUnit&)> open_unit;
+    yuzu::shared::file_search::LoadReader load;
+    std::function<yuzu::shared::file_search::Clock::time_point()> now;
+    std::function<void(std::chrono::milliseconds)> nap;
+    std::function<std::optional<int64_t>()> free_disk;
+    std::function<ScopeGuard()> fs_scope;
+    /// The directory holding imprint.db in every spelling the store is reached by, in the walk's spelling:
+    /// the baseline never indexes the store's own directory.
+    std::vector<std::string> store_dirs;
+};
+
+// ---- what a hash answer means ----
+
+/// What one hash answer means for the file's row. `refresh` carries the stamp the file holds at the end of the read: the row
+/// describes other bytes than the ones hashed, so the file is stamped again (which re-arms it) and
+/// hashed on a later pass. `interrupted` stores nothing at all.
+struct Verdict {
+    enum class Kind { hashed, pending, skipped, unreadable, refresh, interrupted };
+    Kind kind{Kind::interrupted};
+    std::string reason; // pending, skipped and unreadable: the token the row keeps
+    yuzu::shared::fs_read::FileStamp stamp; // refresh
+};
+
+[[nodiscard]] inline Verdict classify(const PendingFile& row, const HashAnswer& answer) {
+    using Kind = Verdict::Kind;
+    switch (answer.kind) {
+    case HashKind::interrupted:
+        return {Kind::interrupted, {}, {}};
+    case HashKind::changed:
+        return {Kind::pending, "changed", {}};
+    case HashKind::timeout:
+        return {Kind::pending, "timeout", {}};
+    case HashKind::busy:
+        return {Kind::pending, "busy", {}};
+    case HashKind::sharing_violation:
+        return {Kind::pending, "sharing_violation", {}};
+    case HashKind::placeholder:
+        return {Kind::skipped, "placeholder", {}};
+    case HashKind::link:
+        return {Kind::skipped, "link", {}};
+    case HashKind::not_regular:
+        return {Kind::skipped, "not_regular", {}};
+    case HashKind::mount_refused:
+        return {Kind::skipped, "mount_refused", {}};
+    case HashKind::access_denied:
+        return {Kind::unreadable, "access_denied", {}};
+    case HashKind::read_failure:
+        return {Kind::unreadable, "read_failure", {}};
+    case HashKind::ok:
+        break;
+    }
+    // A digest counts only when the file was the same object, with the same bytes' metadata, before and
+    // after the read, and is the row the digest is for.
+    if (!(answer.before == answer.after))
+        return {Kind::pending, "changed", {}};
+    const FileInfo seen = file_info_of(row.volume_id, answer.after);
+    if (seen.file_id != row.file_id ||
+        (row.incarnation_known && seen.incarnation_known && row.incarnation != seen.incarnation))
+        return {Kind::pending, "identity_mismatch", {}};
+    if ((!row.incarnation_known && seen.incarnation_known) || seen.size != row.size ||
+        seen.mtime_ns != row.mtime_ns)
+        return {Kind::refresh, {}, answer.after};
+    return {Kind::hashed, {}, {}};
+}
+
+/// A digest batch ends between files after this long, and holds at most this many files.
+inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
+inline constexpr int64_t kDigestBatchFiles = 32;
+static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
+
+/// The deadline of one hash. `handle_hash_deadline`, agent core's rule for the file's size, stretched by
+/// 100/duty (the hash worker naps between its reads, and the nap must not eat the budget), and kept inside what
+/// the batch's governor can pace.
+[[nodiscard]] constexpr std::chrono::milliseconds paced_hash_deadline(uint64_t size, unsigned duty_percent) noexcept {
+    const auto base = yuzu::agent::win::handle_hash_deadline(size);
+    const auto scaled = base * 100 / std::max(duty_percent, 1u);
+    return std::min(scaled, yuzu::shared::file_search::kMaxSlice - kDigestBatchWindow);
+}
+
+// ---- which volume this is ----
+
+/// Whether the volume a stored index was built from is the one the device shows now.
+enum class Continuity { same, replaced, unknown };
+
+/// The identity a volume is stored under: its root directory's file id and creation time (microseconds, 0
+/// when the volume records none). The device number is left out: it changes from one boot to the next.
+[[nodiscard]] inline std::string volume_identity_of(const yuzu::shared::fs_walk::ListResult& root) {
+    return std::format("{}:{}", root.file_id, root.birth);
+}
+
+/// Compares the stored identity with what a listing of the volume's root shows. A listing that failed, or
+/// that names no id, says nothing (`unknown`). A different id is another volume, and so are two creation
+/// times that are both known and differ; an unknown creation time on either side is no evidence of change.
+/// An empty stored identity is a volume seen for the first time. Text that does not parse as an identity
+/// is treated as another volume.
+[[nodiscard]] inline Continuity volume_continuity(std::string_view stored,
+                                                  const yuzu::shared::fs_walk::ListResult& root) {
+    if (root.error || root.file_id == 0)
+        return Continuity::unknown;
+    if (stored.empty())
+        return Continuity::same;
+    const std::size_t colon = stored.find(':');
+    std::uint64_t id = 0;
+    std::uint64_t birth = 0;
+    if (colon == std::string_view::npos)
+        return Continuity::replaced;
+    const auto parsed_id = std::from_chars(stored.data(), stored.data() + colon, id);
+    const auto parsed_birth = std::from_chars(stored.data() + colon + 1, stored.data() + stored.size(), birth);
+    if (parsed_id.ec != std::errc{} || parsed_id.ptr != stored.data() + colon || parsed_birth.ec != std::errc{} ||
+        parsed_birth.ptr != stored.data() + stored.size())
+        return Continuity::replaced;
+    if (id != root.file_id)
+        return Continuity::replaced;
+    if (birth != 0 && root.birth != 0 && birth != root.birth)
+        return Continuity::replaced;
+    return Continuity::same;
+}
+
+// ---- enumerating one volume ----
+
+/// One slice walks at most this many rows or this many estimated store bytes, whichever comes first.
+/// A slice's own buffer plus the transaction it makes must stay inside the maintenance headroom. A slice is
+/// one transaction, so the row bound also bounds its write-ahead log, which must fit the log allowance, or an
+/// admitted slice could take the database and its log past the byte budget. kLogBytesPerEntry is what one
+/// entry with a 765-byte name wrote at most on a store of 4 million files.
+inline constexpr std::size_t kSliceEntries = 400;
+inline constexpr int64_t kSliceBytes = kMiB / 2;
+inline constexpr int64_t kLogBytesPerEntry = 34 * 1024;
+static_assert(4 * kSliceBytes <= kMaintenanceHeadroomBytes);
+static_assert(static_cast<int64_t>(kSliceEntries) * kLogBytesPerEntry <= kWalAllowanceBytes);
+/// Consecutive slices that move the position no further before the volume's walk is ended with a gap row.
+inline constexpr int64_t kMaxStalls = 3;
+
+enum class SliceOutcome {
+    more,        // the position moved; more of the volume remains
+    finished,    // the walk reached its end: the volume is enumerated
+    yielded,     // the device is busy: the position is committed and the step ends
+    stalled,     // the position would not move: the walk was ended with a gap row
+    stale,       // the settings changed under the slice: nothing was stored
+    no_space,    // the store's page ceiling: nothing was stored, the position stands
+    store_error, // the store failed: nothing was stored, the position stands
+    unanswered,  // a read of the volume did not answer: nothing but its stall count was stored
+};
+
+/// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows
+/// and next position in ONE transaction after the filesystem work is done (the scope guard is released
+/// first, so no store write runs at throttled priority).
+[[nodiscard]] SliceOutcome enumerate_slice(ImprintDb& db, const WriteFence& fence, int64_t volume_id,
+                                           const ImprintUnit& unit, const ExclusionPolicy& policy,
+                                           const Boundary& boundary,
+                                           yuzu::shared::file_search::SliceGovernor& governor,
+                                           const std::function<bool()>& stop, int64_t now);
+
+// ---- keeping the volumes ----
+
+/// Names removed from an emptied volume per call, so a stop is read between batches.
+inline constexpr int64_t kPurgeBatchRows = 500;
+/// Child directories read per page when a list entry is matched against the stored directories.
+inline constexpr int64_t kChildPage = 256;
+
+enum class SyncOutcome {
+    synced,      // every volume the plan names is stored
+    more,        // a stop arrived: what was stored stands and the next sync carries on
+    idle,        // the device's volumes could not be read: nothing was changed
+    stale,       // the settings changed under the sync: the last write stored nothing
+    store_error, // the store failed
+};
+
+/// A unit the sync stored and left walkable this step.
+struct SyncedUnit {
+    const ImprintUnit* unit{nullptr};
+    int64_t volume_id{0};
+};
+
+struct SyncResult {
+    SyncOutcome outcome{SyncOutcome::idle};
+    std::vector<SyncedUnit> units;
+};
+
+/// Brings the store's volumes to the plan's: each unit is added or refreshed, with the walk position
+/// and coverage rows its situation calls for (a volume seen again under another root is emptied by row
+/// and restarted; one the operator's list covers whole reads enumerated with nothing listed); an
+/// unsupported volume gets its own row; a mount the plan refuses becomes an excluded row on the unit that
+/// holds it; a partial plan is a gap row on the first unit. A unit whose root cannot be read is stored,
+/// with a failed `root_unreadable` row and no walk position of its own; a stored one keeps its position and
+/// rows. A stored volume the plan does not name is detached only when the plan's inventory is
+/// complete. A plan that is not ok changes nothing.
+[[nodiscard]] SyncResult sync_volumes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                                      const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                      const Boundary& boundary, const std::function<bool()>& stop, int64_t now);
+
+
+// ---- hashing what was enumerated ----
+
+enum class BatchOutcome {
+    more,        // pending files remain, or a stop arrived: nothing was lost
+    pass_done,   // the pass ran off the end of the pending files and the position went back to the start
+    yielded,     // the device is busy: what was recorded stands and the step ends
+    stale,       // the settings changed under the batch: the last write stored nothing
+    store_error, // the store failed: the position stands
+};
+
+/// Hashes the next pending files, smallest first, from the position the store holds: up to
+/// kDigestBatchFiles of them, for at most kDigestBatchWindow. ONE governor paces the batch and is asked before
+/// each file, so a busy device ends the batch after the file in hand; inside a hash the shell's worker paces
+/// its own reads. A file the policy excludes, or whose volume is not in `synced`
+/// (the units this step confirmed against their stored identity), is passed over and stays pending. Every
+/// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
+/// a stop interrupted stores nothing. `load` may be null.
+[[nodiscard]] BatchOutcome digest_batch(ImprintDb& db, const WriteFence& fence, const std::vector<SyncedUnit>& synced,
+                                        const ExclusionPolicy& policy, const Boundary& boundary,
+                                        const yuzu::shared::file_search::GovernorLimits& limits,
+                                        yuzu::shared::file_search::LoadTracker* load,
+                                        const std::function<bool()>& stop, int64_t now);
+
+// ---- an exclusion change ----
+
+enum class PolicyChange {
+    applied,     // what the new list covers is removed and the walk starts again under it
+    more,        // a stop arrived: the volume still holds the old list's text, so the next step carries on
+    stale,       // the settings changed under the purge: nothing more was stored
+    store_error, // the store failed
+};
+
+/// Applies a changed exclusion list to one volume whose walk position holds the old list's text: what the
+/// new list covers is removed by row (the volume's root emptied for a list entry that holds the whole
+/// volume; for one below it, every stored directory its components name, a case-folding volume's several
+/// spellings included), in bounded batches with a stop read between them. Only when every purge has ended
+/// does one fenced write replace the volume's operator-exclusion rows with the new list's, one per entry in
+/// the operator's spelling, and start the walk again under the new text. A directory the list drops keeps no
+/// row of its own. A volume holding nothing needs no purge.
+[[nodiscard]] PolicyChange apply_policy_change(ImprintDb& db, const WriteFence& fence, const SyncedUnit& volume,
+                                               const BaselineProgress& held,
+                                               const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                               const std::function<bool()>& stop, int64_t now);
+
+/// Brings every stored volume whose walk position holds an older list's text to the fence's list, by row:
+/// nothing is opened or listed, so a volume the plan does not name (detached) and one whose root cannot be
+/// read are brought up like the rest. A unit the plan names reports its coverage rows with its nested
+/// mounts and purges everything stored below its walk root; any other stored volume is taken to span
+/// everything below its mount. `applied` when none is left; a stop, a settings change or a store error ends
+/// it with the volumes done so far brought up.
+[[nodiscard]] PolicyChange apply_policy_changes(ImprintDb& db, const WriteFence& fence, const ImprintPlan& plan,
+                                                const std::vector<std::string>& excluded_dirs, const FoldFn& fold,
+                                                const std::function<bool()>& stop, int64_t now);
+
+// ---- one step of the baseline ----
+
+/// A digest pass that ended with files still pending is not begun again for this long, unless a slice
+/// has stored new entries since.
+inline constexpr std::chrono::hours kDigestRetryInterval{1};
+
+/// What the baseline keeps between steps, in memory only: the device-load hysteresis, and when a digest
+/// pass last ended. A restart begins with a pass due.
+struct StepState {
+    yuzu::shared::file_search::LoadSignals latched{0};
+    bool entries_since_pass{true};
+    std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
+};
+
+/// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing
+/// at all), asks whether the device is busy (a busy device ends the step with nothing listed), syncs the
+/// volumes to the device's plan, brings a volume to a changed exclusion list, asks the store whether it
+/// may take more, makes room while it is capped, and then runs ONE slice of the first volume still being
+/// walked, or else ONE batch of digests. There is no pace setting: the device's load is the only pace.
+/// `more` when work remains or the step was cut short by a stop or a settings change (the next step reads
+/// the new settings); `idle` when there is nothing to do, the device is busy, or a digest pass is not yet due.
+[[nodiscard]] TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& state,
+                                        const std::function<bool()>& stop, int64_t now);
+
+} // namespace yuzu::imprint

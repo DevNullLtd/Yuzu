@@ -560,7 +560,9 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 188 -> 189 (execution target list route, ADR-1005 2026-12-13 entry): GET /api/v1/executions/{param}/targets
 # is one more v1-keyed `exception:#5963 revisit:2027-01-31` row. #5963 is the standing tracker for REST routes
 # that have no MCP tool; the row is retired, and this baseline lowered, when the tool lands.
-BASELINE_UNTWINNED = 189
+# 189 -> 188 (execution target list MCP twin): get_execution_targets twins
+# GET /api/v1/executions/{param}/targets, so its exception row and pin are removed.
+BASELINE_UNTWINNED = 188
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -682,8 +684,6 @@ STRICT_EXCEPTION_PINS = {
     "get.api-v1-inventory-software-export": (7955, "2027-05-31"),
     # #4334: policy fragment re-approve is a legacy route only; its twins follow the policy-family twin work (ADR-1005 2026-12-02 entry).
     "post.api-policy-fragments-param-reapprove": (4334, "2027-03-31"),
-    # #5963: the standing tracker for REST routes with no MCP tool; the execution target list route has no MCP twin yet; ADR-1005 2026-12-13 entry.
-    "get.api-v1-executions-param-targets": (5963, "2027-01-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

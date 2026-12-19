@@ -1099,8 +1099,10 @@ void CaRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm_
             // command_routes.cpp precedent for a post-perm_fn auth_fn re-read.
             std::string issued_by = "operator:unknown";
             if (auth_fn) {
-                if (auto session = auth_fn(req, res))
-                    issued_by = "operator:" + session->username;
+                auto session = auth_fn(req, res);
+                if (!session)
+                    return; // 401 written: the gate's credential is gone, so nothing is issued
+                issued_by = "operator:" + session->username;
             }
             auto issued = issue_code_signing_fn(csr_pem, label, validity_days, issued_by);
             if (!issued) {

@@ -1206,15 +1206,17 @@ TEST_CASE("instruction_routes: POST import stores the AUTHENTICATED caller as cr
     CHECK(r3->status == 200);
     CHECK(created_by("test.route.import.creator.odd") == "alice");
 
-    // No resolvable session: the claim is still not trusted (stored empty, as the POST create
-    // route does).
+    // No resolvable session after the gate: nothing is stored (as the POST create route does),
+    // so neither the claim nor a blank creator reaches the store.
     h.resolve_session_username.clear();
     json anon = doc("test.route.import.creator.anon");
     anon["created_by"] = "someone-else";
     auto r4 = h.sink.Post("/api/instructions/import", anon.dump());
     REQUIRE(r4);
-    CHECK(r4->status == 200);
-    CHECK(created_by("test.route.import.creator.anon").empty());
+    CHECK(r4->status == 503);
+    const auto anon_row = w.store.get_definition("test.route.import.creator.anon");
+    REQUIRE(anon_row.has_value());
+    CHECK_FALSE(anon_row->has_value());
     h.resolve_session_username = "alice";
 
     // A malformed body is refused exactly as before: 400, one denied row, nothing stored.
@@ -2383,4 +2385,27 @@ TEST_CASE("instruction_routes: editor render template edge cases",
     // Value containing a token is not rescanned.
     d.name = "{{DEF_VERSION}}";
     CHECK(render_instruction_editor("{{DEF_NAME}}", &d) == "{{DEF_VERSION}}");
+}
+
+// #7815: the legacy create stamps `created_by` from a second look-up of the caller.
+TEST_CASE("instruction_routes: POST /api/instructions creates nothing when the caller no longer "
+          "resolves",
+          "[pg][server][routes][instruction_routes][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, route_instr_tpl);
+    PgWired w{db.dsn()};
+    Harness h;
+    h.store = &w.store;
+    h.wire();
+    h.resolve_session_username.clear();
+
+    auto res = h.sink.Post("/api/instructions", json{{"name", "Get Hostname"},
+                                                     {"plugin", "system_info"},
+                                                     {"action", "query"},
+                                                     {"type", "question"}}
+                                                    .dump());
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto stored = w.store.query_definitions();
+    REQUIRE(stored.has_value());
+    CHECK(stored->empty());
 }

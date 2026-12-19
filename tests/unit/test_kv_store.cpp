@@ -2968,10 +2968,11 @@ TEST_CASE("KvStore (Windows): the agent's own store that only withholds the righ
         const auto secured = yuzu::win::secure_db_files(d.db, dacl, "kv_store.db");
         CHECK_FALSE(secured.refusal.has_value());
         CHECK_FALSE(secured.main_access_denied);
+        CHECK(secured.hardening_incomplete); // the file kept its ACL; a caller may refuse on it
     }
     {
         auto opened = KvStore::open(d.db);
-        REQUIRE(opened.has_value());
+        REQUIRE(opened.has_value()); // KvStore does not read the flag: its outcome is unchanged
         CHECK_FALSE(opened->moved_aside_at_open());
         CHECK(opened->get("p", "k").value_or("") == "v");
     }

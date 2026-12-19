@@ -44,6 +44,7 @@
 #include "test_principal_lock_gate.hpp" // SqlFault: a REAL table moved aside in the throwaway DB
 #include "test_instruction_store_faults.hpp" // WriteFault: every write to one table fails
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "workflow_api_local.hpp" // ADR-0031 WS-A4 (eighth family): make_local_workflow_api
 #include "workflow_engine.hpp"
@@ -517,7 +518,11 @@ struct ExecHarness {
                 res.status = 403;
                 return {false, yuzu::server::authz::deny_all()};
             }
-            return {true, fleet_read_scope};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            s.token_scope_service = mock_token_scope_service;
+            return {true, fleet_read_scope, s};
         };
         if (fleet_read_override)
             fleet_read_fn = std::move(fleet_read_override);
@@ -647,6 +652,9 @@ struct ExecHarness {
         // nullptr but is still registered, which is the qe-S1 path.
         wf_deps.execution_event_bus = event_bus.get();
         wf_deps.stream_budget = stream_budget; // ADR-0034 admission (nullptr = unmetered)
+        // #7815: a null seam answers 503 at attach; an inert one never rechecks inside a test.
+        // The unwired case is pinned in test_stream_executions_sse.cpp.
+        wf_deps.stream_authority_api = yuzu::test::inert_stream_authority_api();
         wf_deps.draining = [this] { return draining && draining(); };
         wf_deps.workflow_run_budget = workflow_run_budget_arg;
         wf_deps.metrics = &metrics;            // #2500 targeting-refusal counter

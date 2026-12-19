@@ -139,9 +139,11 @@
  * bound while the KV write keeps failing, and one tuple that fails every time keeps the worker
  * at its 60 s backoff cap (see BOUNDED PASSES).
  *
- * FAILURE POSTURE: a failed write (kv->set false or a throw) is DELIBERATE fail-OPEN: the rule
+ * FAILURE POSTURE: a Failed outcome (a failed write: kv->set false or a throw; or, since #9077, a
+ * failed re-check read, which writes nothing) is DELIBERATE fail-OPEN: the rule
  * keeps running on its in-memory baseline, but never silent: the tuple stays staged for the
- * next pass, persist_failures() counts the failed pass, the error is logged, and the heartbeat
+ * next pass, persist_failures() counts the failed pass, it is logged (error for a write, warning
+ * for a re-check read), and the heartbeat
  * carries it. A refusal by the #4021 overwrite guard is not a failure (first capture wins): it
  * is erased from staging, counted separately in persist_refusals() (NOT in failure_signals()),
  * and the guard's own warning is logged. Other channels counted in failure_signals(): each
@@ -175,7 +177,7 @@ class GuardianSparkRuntime;
 /// as any limit is reached; the rest stays staged.
 struct GuardianBaselinePassBudget {
     std::size_t max_tuples;             ///< writes attempted (Written, Refused or Failed)
-    std::size_t max_failures;           ///< failed writes before the pass gives up
+    std::size_t max_failures;           ///< Failed outcomes (write or re-check read) before the pass gives up
     std::chrono::milliseconds max_wall; ///< wall clock, checked BETWEEN tuples
 };
 

@@ -547,13 +547,21 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         auto scope_filter = extract_json_string(req.body, "scope");
         bool failed_only = (scope_filter == "failed_only");
 
+        // The gates admitted a credential a moment ago; if it no longer resolves, nothing is
+        // changed. Never attribute a mutation to a placeholder or to another credential.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : "unknown";
-        const std::string username = session ? session->username : std::string{};
+        if (!session) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "unable to resolve caller identity",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            return;
+        }
+        const std::string user = session->username;
+        const std::string username = session->username;
         // #5557: admission compares the OWNERSHIP key, never `username` (the real principal, kept
         // for the guard, `user` and the audit rows).
-        const ExecutionOwnerKey owner_key =
-            session ? execution_owner_key(*session) : ExecutionOwnerKey{};
+        const ExecutionOwnerKey owner_key = execution_owner_key(*session);
 
         if (gate.scope) {
             // #3789: an empty username under an engaged scope means
@@ -650,13 +658,21 @@ void register_execution_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         auto id = req.matches[1].str();
+        // The gates admitted a credential a moment ago; if it no longer resolves, nothing is
+        // changed. Never attribute a mutation to a placeholder or to another credential.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : "unknown";
-        const std::string username = session ? session->username : std::string{};
+        if (!session) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "unable to resolve caller identity",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            return;
+        }
+        const std::string user = session->username;
+        const std::string username = session->username;
         // #5557: admission compares the OWNERSHIP key, never `username` (the real principal, kept
         // for the guard, `user` and the audit rows).
-        const ExecutionOwnerKey owner_key =
-            session ? execution_owner_key(*session) : ExecutionOwnerKey{};
+        const ExecutionOwnerKey owner_key = execution_owner_key(*session);
 
         auto exec_r = deps.execution_tracker->get_execution_checked(id);
         if (!exec_r) {

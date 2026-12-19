@@ -3,12 +3,14 @@
 
 #include "file_search_job_api.hpp"
 #include "file_search_job_routes.hpp"
+#include "request_credential_pin.hpp"
 #include "forensics_read_audit.hpp"
 #include "instruction_execute.hpp"
 #include "service_scope_policy.hpp"
 #include "test_route_sink.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
@@ -422,6 +424,10 @@ struct Rig {
     // ---- the gate ----
     auth::Session session = token_session("alice");
     std::optional<auth::Session> second; ///< the second resolution; unset = the same session
+    /// The fake resolver holds the request to one credential, as `resolve_session` does.
+    bool pinned{false};
+    /// With `pinned`, the permission gate meets the other account first.
+    bool gate_resolves_other{false};
     bool authenticated = true;
     bool perm_admits = true;
     int auth_calls = 0;
@@ -484,11 +490,21 @@ struct Rig {
                 res.status = 401;
                 return std::nullopt;
             }
-            return ++auth_calls == 1 || !second ? session : *second;
+            auto answer = ++auth_calls == 1 || !second ? session : *second;
+            if (pinned && !yuzu::server::request_pin::admits(answer)) {
+                res.status = 401;
+                return std::nullopt;
+            }
+            return answer;
         };
         d.perm_fn = [this](const httplib::Request&, httplib::Response& res, const std::string& type,
                            const std::string& op) {
             perm_asked.push_back(type + ":" + op);
+            if (pinned && gate_resolves_other &&
+                !yuzu::server::request_pin::admits(token_session("mallory"))) {
+                res.status = 401;
+                return false;
+            }
             if (!perm_admits)
                 res.status = 403;
             return perm_admits;
@@ -1657,4 +1673,30 @@ TEST_CASE("file search job store: get_job_view reads its row and its counts in o
          at = body.find("pg::exec_params(", at + 1))
         ++statements;
     CHECK(statements == 1);
+}
+
+// #7815: with one credential per request the second account is refused inside the resolver or the
+// gate, before the route's own comparison. The routes still answer and record it the same way.
+TEST_CASE("file search job routes: a second account refused by the request pin is 401 "
+          "principal_changed with its row",
+          "[file_search_job][routes][7815]") {
+    const bool at_gate = GENERATE(false, true);
+    for (const auto& route : all_routes()) {
+        Rig rig;
+        rig.pinned = true;
+        if (at_gate)
+            rig.gate_resolves_other = true;
+        else
+            rig.second = token_session("mallory");
+        INFO(route.name << ", refused at the gate: " << at_gate);
+        const auto res = route.call(rig);
+        CHECK(res->status == 401);
+        CHECK(reason_of(*res) == "principal_changed");
+        CHECK(rig.calls.empty());
+        REQUIRE(rig.audit.size() == 1);
+        CHECK(rig.audit.front().action == route.verb);
+        CHECK(rig.audit.front().result == "denied");
+        CHECK(rig.audit.front().detail == "reason=principal_changed now=mallory");
+        CHECK(rig.audit.front().session == "alice");
+    }
 }

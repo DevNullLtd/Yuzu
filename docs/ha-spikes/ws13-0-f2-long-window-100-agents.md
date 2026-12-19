@@ -143,7 +143,7 @@ single-replica rig, not an answer to #7082's two-replica question, and it does n
   figures and are not a decided gate criterion.**
 - Run 1's recovery was not recorded (no `recovery.txt`). Run 2's probes are invalid and are excluded.
 - The remaining #7051 items (the dropped-upstream fault with inventory, DEX and Spark and registration
-  churn, the refusal positive control (done once since, `ws13-0-refusal-positive-control.md`), the two-replica run, the H7 control and lost-command repeat, the
+  churn, the refusal positive control (done once since, `ws13-0-refusal-positive-control.md`), the two-replica run, the H7 control (done once since, `ws13-0-h7-control.md`) and lost-command repeat, the
   early-harness runs on the corrected clock, and the off-host archive of the CSV inputs) are **not**
   covered here.
 

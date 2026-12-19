@@ -214,11 +214,15 @@ inline DWORD delete_planted_file(const std::filesystem::path& file) {
 /// What `secure_db_files` found. `refusal` stops the open. `main_not_ours` (set with `refusal`) is
 /// the bare reason the main file is foreign-owned or hard-linked. `main_access_denied` is true when
 /// both opens of the main file answered ERROR_ACCESS_DENIED (see the banner); it is never a
-/// refusal, and the pass then does nothing beside the main file. `notes` are for the caller to log.
+/// refusal, and the pass then does nothing beside the main file. `hardening_incomplete` is true when
+/// a file was left with the ACL it already had, or its owner could not be read, so the pass cannot
+/// vouch that every file is owner-only; the callers that favour availability only log `notes`, and a
+/// caller that fails closed refuses on it. `notes` are for the caller to log.
 struct SecuredDbFiles {
     std::optional<std::string> refusal;
     std::optional<std::string> main_not_ours;
     bool main_access_denied = false;
+    bool hardening_incomplete = false;
     std::vector<std::string> notes;
 };
 
@@ -297,6 +301,7 @@ struct SecuredDbFiles {
             // the agent's own. An entry that cannot be removed fails the open with a refusal that
             // names it. Only beside a main file that is established as the agent's own.
             if (is_main || !main_ours || look_err != ERROR_ACCESS_DENIED) {
+                result.hardening_incomplete = true;
                 result.notes.push_back(std::format(
                     "could not open {} to secure it (error {}); it keeps its current ACL", name,
                     open_err));
@@ -333,6 +338,7 @@ struct SecuredDbFiles {
                                      name);
             }
             if (owner_rc != ERROR_SUCCESS) {
+                result.hardening_incomplete = true;
                 result.notes.push_back(std::format("could not read the owner of {} (error {}); the "
                                                    "owner test is skipped for it",
                                                    name, owner_rc));
@@ -388,6 +394,7 @@ struct SecuredDbFiles {
         }
         if (!can_secure) {
             // Ours by owner and link count, but its DACL withholds WRITE_DAC: nothing to apply.
+            result.hardening_incomplete = true;
             result.notes.push_back(std::format(
                 "could not open {} to secure it (error {}); it keeps its current ACL", name,
                 open_err));
@@ -397,6 +404,7 @@ struct SecuredDbFiles {
         // is ours: re-secure in place. Best-effort -- availability of a diagnostics DB over
         // confidentiality.
         if (const DWORD rc = dacl.apply(h.get()); rc != ERROR_SUCCESS) {
+            result.hardening_incomplete = true;
             result.notes.push_back(std::format("could not apply the owner-only DACL to {} (error "
                                                "{}); it keeps its current ACL",
                                                name, rc));

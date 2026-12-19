@@ -53,6 +53,8 @@
 #include <utility>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using namespace yuzu::server;
 namespace pg = yuzu::server::pg;
 using yuzu::server::pg::PgPool;
@@ -898,13 +900,13 @@ TEST_CASE("AuthManager lifecycle guard: remove_user_checked outcomes (Removed, N
     CHECK(f.mgr.remove_user_checked("ou_admin") == RemoveUserOutcome::LastAdministratorRefused);
     CHECK_FALSE(f.mgr.remove_user("ou_admin"));
     CHECK(account_active(f.db.pool(), "ou_admin"));
-    CHECK(f.mgr.validate_session(admin_session).has_value());
+    CHECK(f.mgr.validate_session(admin_session, SessionTouch::kSlide).has_value());
     CHECK(f.durable_sessions_of("ou_admin") == 1);
 
     // Removed: committed first, then caches and BOTH session copies are gone.
     CHECK(f.mgr.remove_user_checked("ou_user") == RemoveUserOutcome::Removed);
     CHECK_FALSE(account_active(f.db.pool(), "ou_user"));
-    CHECK_FALSE(f.mgr.validate_session(user_session).has_value());
+    CHECK_FALSE(f.mgr.validate_session(user_session, SessionTouch::kSlide).has_value());
     CHECK(f.durable_sessions_of("ou_user") == 0);
 
     // Idempotent: the row is already inactive, and an unknown name is the same answer.
@@ -937,7 +939,7 @@ TEST_CASE("AuthManager lifecycle guard: RemovedSessionWipeFailed says the row IS
     // Converges: the wipe now succeeds on the already-inactive row, and the durable row is gone.
     CHECK(f.mgr.remove_user_checked("wf_user") == RemoveUserOutcome::NotFound);
     CHECK(f.durable_sessions_of("wf_user") == 0);
-    CHECK_FALSE(f.mgr.validate_session(token).has_value());
+    CHECK_FALSE(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("AuthManager lifecycle guard: a store failure inside the guard is StoreFailure, and "
@@ -998,7 +1000,7 @@ TEST_CASE("AuthManager lifecycle guard: update_role_checked outcomes",
     // A real change wipes the user's sessions so they pick up the new role.
     CHECK(f.mgr.update_role_checked("ur_user", Role::admin) == UpdateRoleOutcome::Updated);
     CHECK(role_column(f.db.pool(), "ur_user") == "admin");
-    CHECK_FALSE(f.mgr.validate_session(token).has_value());
+    CHECK_FALSE(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
     // With two admins the first can now be demoted; the bool wrapper agrees.
     CHECK(f.mgr.update_role("ur_admin", Role::user));
     CHECK(active_column_admins(f.db.pool()) == std::vector<std::string>{"ur_user"});
@@ -1022,7 +1024,7 @@ TEST_CASE("AuthManager lifecycle guard: UpdatedSessionWipeFailed says the role I
     // The retry finds the role already set (Unchanged inside), still wipes, and succeeds.
     CHECK(f.mgr.update_role_checked("uw_user", Role::admin) == UpdateRoleOutcome::Updated);
     CHECK(f.durable_sessions_of("uw_user") == 0);
-    CHECK_FALSE(f.mgr.validate_session(token).has_value());
+    CHECK_FALSE(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("lifecycle guard: a name is_valid_username rejects is NotFound / not a member, before "
@@ -1094,9 +1096,9 @@ TEST_CASE("AuthManager lifecycle guard: a StoreFailure from the guarded removal 
     CHECK(account_active(f.db.pool(), "ev_a")); // nothing committed
     // The target's possibly-committed removal is not served stale: its session is gone in memory
     // AND durably; a bystander's is untouched.
-    CHECK_FALSE(f.mgr.validate_session(target).has_value());
+    CHECK_FALSE(f.mgr.validate_session(target, SessionTouch::kSlide).has_value());
     CHECK(f.durable_sessions_of("ev_a") == 0);
-    CHECK(f.mgr.validate_session(bystander).has_value());
+    CHECK(f.mgr.validate_session(bystander, SessionTouch::kSlide).has_value());
     CHECK(f.durable_sessions_of("ev_bystander") == 1);
 }
 
@@ -1119,7 +1121,7 @@ TEST_CASE("AuthManager lifecycle guard: a StoreFailure from the guarded role wri
     CHECK(out == UpdateRoleOutcome::StoreFailure);
     CHECK(f.store_failures("set_role") == 1.0);
     CHECK(role_column(f.db.pool(), "er_b") == "admin"); // nothing committed
-    CHECK_FALSE(f.mgr.validate_session(target).has_value());
+    CHECK_FALSE(f.mgr.validate_session(target, SessionTouch::kSlide).has_value());
     CHECK(f.durable_sessions_of("er_b") == 0);
 }
 
@@ -1135,7 +1137,7 @@ TEST_CASE("AuthManager lifecycle guard: the unwired fail-closed arm counts a sto
     CHECK(f.mgr.update_role_checked("uw2_user", Role::admin) == UpdateRoleOutcome::StoreFailure);
     CHECK(f.store_failures("deactivate") == 1.0);
     CHECK(f.store_failures("set_role") == 1.0);
-    CHECK(f.mgr.validate_session(token).has_value()); // the session survives: no write was tried
+    CHECK(f.mgr.validate_session(token, SessionTouch::kSlide).has_value()); // the session survives: no write was tried
 }
 
 TEST_CASE("AuthManager lifecycle guard: the advisory read and the grant read count their own "

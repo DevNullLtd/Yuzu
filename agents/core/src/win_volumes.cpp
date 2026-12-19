@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,8 +32,10 @@ namespace yuzu::agent::win {
 
 namespace {
 
-// Process-wide: one walk in flight.
+// Process-wide: one walk in flight, and one names-only listing in flight (its own slot: a hung volume read of
+// the walk must not stop a listing, and the listing opens no volume).
 SingleFlightSlot& g_volumes_slot = detail::new_slot();
+SingleFlightSlot& g_names_slot = detail::new_slot();
 
 #ifdef _WIN32
 
@@ -87,21 +90,10 @@ Volumes list_volumes_raw() {
     return out;
 }
 
-/// Phase 2 for one volume: mount points, filesystem and backing drives. Every call's failure is
-/// recorded as data, never swallowed. Runs on the bounded worker and owns the handle it opens.
-VolumeFacts read_volume_raw(const std::string& name) {
-    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
-    VolumeFacts f;
-    f.name = name;
-    const std::wstring vol = yuzu::win::to_wide(name);
-    if (vol.empty()) {
-        f.unread = true; // a name that does not convert is not a volume this read can ask about
-        return f;
-    }
-
-    // Mount points. A successful sizing call on a volume with no mount point reports needed == 1
-    // (the list terminator); GetLastError is not set on success, so the sizing error is keyed off
-    // the return value.
+/// The mount points of one volume (drive letters and folders), or the error that stopped the read, into `f`.
+/// A successful sizing call on a volume with no mount point reports needed == 1 (the list terminator);
+/// GetLastError is not set on success, so the sizing error is keyed off the return value.
+void read_mount_points(const std::wstring& vol, VolumeFacts& f) {
     DWORD needed = 0;
     ::SetLastError(ERROR_SUCCESS);
     const BOOL sized = ::GetVolumePathNamesForVolumeNameW(vol.c_str(), nullptr, 0, &needed);
@@ -120,6 +112,21 @@ VolumeFacts read_volume_raw(const std::string& name) {
     } else if (!sized && size_err != ERROR_MORE_DATA) {
         f.mounts_error = size_err; // a FAILED sizing call, not an empty mount list
     }
+}
+
+/// Phase 2 for one volume: mount points, filesystem and backing drives. Every call's failure is
+/// recorded as data, never swallowed. Runs on the bounded worker and owns the handle it opens.
+VolumeFacts read_volume_raw(const std::string& name) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    VolumeFacts f;
+    f.name = name;
+    const std::wstring vol = yuzu::win::to_wide(name);
+    if (vol.empty()) {
+        f.unread = true; // a name that does not convert is not a volume this read can ask about
+        return f;
+    }
+
+    read_mount_points(vol, f);
 
     // Filesystem type.
     {
@@ -171,6 +178,20 @@ VolumeFacts read_volume_raw(const std::string& name) {
     return f;
 }
 
+/// The names-only reader of one volume: its mount points and nothing else. No volume is opened.
+VolumeFacts read_volume_names_raw(const std::string& name) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    VolumeFacts f;
+    f.name = name;
+    const std::wstring vol = yuzu::win::to_wide(name);
+    if (vol.empty()) {
+        f.unread = true;
+        return f;
+    }
+    read_mount_points(vol, f);
+    return f;
+}
+
 #else
 
 Volumes list_volumes_raw() {
@@ -181,6 +202,10 @@ VolumeFacts read_volume_raw(const std::string& name) {
     VolumeFacts f;
     f.name = name;
     return f;
+}
+
+VolumeFacts read_volume_names_raw(const std::string& name) {
+    return read_volume_raw(name);
 }
 
 #endif
@@ -218,11 +243,11 @@ Volumes read_each(const std::function<Volumes()>& list,
 }
 
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
-Volumes run(std::chrono::milliseconds deadline, std::function<Volumes()> list,
-            std::function<VolumeFacts(const std::string&)> read) {
+Volumes run(SingleFlightSlot& slot, std::string_view what, std::chrono::milliseconds deadline,
+            std::function<Volumes()> list, std::function<VolumeFacts(const std::string&)> read) {
     // The worker owns its own copies: it can outlive this call.
     auto out = detail::run_bounded_read<Volumes>(
-        g_volumes_slot, deadline, "volumes",
+        slot, deadline, what,
         [list = std::move(list), read = std::move(read)] { return read_each(list, read); });
     if (out.status != BoundedStatus::Completed)
         out.volumes.clear(); // none kept
@@ -232,13 +257,23 @@ Volumes run(std::chrono::milliseconds deadline, std::function<Volumes()> list,
 } // namespace
 
 Volumes read_volumes(std::chrono::milliseconds deadline) {
-    return run(deadline, list_volumes_raw, read_volume_raw);
+    return run(g_volumes_slot, "volumes", deadline, list_volumes_raw, read_volume_raw);
 }
 
 Volumes read_volumes_for_test(std::chrono::milliseconds deadline,
                               const std::function<Volumes()>& list,
                               const std::function<VolumeFacts(const std::string&)>& read) {
-    return run(deadline, list, read);
+    return run(g_volumes_slot, "volumes", deadline, list, read);
+}
+
+Volumes read_volume_names(std::chrono::milliseconds deadline) {
+    return run(g_names_slot, "volume names", deadline, list_volumes_raw, read_volume_names_raw);
+}
+
+Volumes read_volume_names_for_test(std::chrono::milliseconds deadline,
+                                   const std::function<Volumes()>& list,
+                                   const std::function<VolumeFacts(const std::string&)>& read) {
+    return run(g_names_slot, "volume names", deadline, list, read);
 }
 
 } // namespace yuzu::agent::win

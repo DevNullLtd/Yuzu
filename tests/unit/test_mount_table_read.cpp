@@ -127,6 +127,28 @@ TEST_CASE("keep_mounts: a mount point listed twice counts once, and the later en
     CHECK_FALSE(keep_mounts(kept, std::move(third), {}, 2)); // a third distinct point is the refusal
 }
 
+TEST_CASE("keep_mounts: a refused entry mounted over a kept one removes the entry it covers",
+          "[mount_table_read]") {
+    KeptMounts kept;
+    const MountKeep only_fuse = [](const MountEntry& e) { return e.fstype == "fuse.sshfs"; };
+    MountTable t;
+    t.entries = {mount("/a", "fuse.sshfs"), mount("/b", "fuse.sshfs"), mount("/a", "ext4"), mount("/c", "fuse.sshfs")};
+    REQUIRE(keep_mounts(kept, std::move(t), only_fuse, 8));
+    REQUIRE(kept.table.entries.size() == 2); // /a is covered by a local mount
+    CHECK(kept.table.entries[0].mount_point == "/b");
+    CHECK(kept.table.entries[1].mount_point == "/c");
+    CHECK(kept.at.at("/b") == 0);
+    CHECK(kept.at.at("/c") == 1);
+    CHECK(kept.at.count("/a") == 0);
+
+    MountTable later; // across batches too: the covered point is gone, and a new one at it is kept again
+    later.entries = {mount("/b", "ext4"), mount("/a", "fuse.sshfs")};
+    REQUIRE(keep_mounts(kept, std::move(later), only_fuse, 8));
+    REQUIRE(kept.table.entries.size() == 2);
+    CHECK(kept.table.entries[0].mount_point == "/c");
+    CHECK(kept.table.entries[1].mount_point == "/a");
+}
+
 TEST_CASE("keep_mounts: an entry the predicate refuses is never counted, and malformed lines add up",
           "[mount_table_read]") {
     KeptMounts kept;
@@ -145,21 +167,43 @@ TEST_CASE("keep_mounts: an entry the predicate refuses is never counted, and mal
     CHECK(kept.table.malformed == 5);
 }
 
-TEST_CASE("keep_mounts: a kept entry holds no super-options, whether it is new or replaces an earlier one",
+TEST_CASE("keep_mounts: a kept entry holds no super-options but an overlay's, new or replacing an earlier one",
           "[mount_table_read]") {
     KeptMounts kept;
     MountTable first;
-    first.entries = {mount("/a", "overlay")};
-    first.entries[0].super_options = std::string(100'000, 'x');
+    first.entries = {mount("/a", "overlay"), mount("/", "overlay"), mount("/b", "ext4")};
+    for (auto& e : first.entries)
+        e.super_options = std::string(100'000, 'x');
     REQUIRE(keep_mounts(kept, std::move(first), {}, 4));
-    CHECK(kept.table.entries[0].super_options.empty());
-    CHECK(kept.table.entries[0].super_options.capacity() < 100'000); // released, not just emptied
+    REQUIRE(kept.table.entries.size() == 3);
+    CHECK(kept.table.entries[0].super_options.size() == 100'000); // an overlay the root's layers may rest on
+    CHECK(kept.table.entries[1].super_options.size() == 100'000);     // the root overlay's, whole
+    CHECK(kept.table.entries[2].super_options.empty());               // another type at another point
 
+    // a later entry replaces its mount point and follows the same rule
     MountTable again;
-    again.entries = {mount("/a", "overlay")};
+    again.entries = {mount("/a", "overlay"), mount("/", "ext4")};
     again.entries[0].super_options = "rw,lowerdir=/x";
+    again.entries[1].super_options = "rw,lowerdir=/x";
     REQUIRE(keep_mounts(kept, std::move(again), {}, 4));
-    CHECK(kept.table.entries[0].super_options.empty());
+    CHECK(kept.table.entries[0].super_options == "rw,lowerdir=/x");
+    CHECK(kept.table.entries[1].super_options.empty()); // `/` is not an overlay: its options are dropped
+    CHECK(kept.table.entries.size() == 3);               // and the bound counts the same mount points
+}
+
+TEST_CASE("keep_mounts: overlay options past the table's byte budget are dropped, the root overlay's never",
+          "[mount_table_read]") {
+    KeptMounts kept;
+    MountTable batch;
+    batch.entries = {mount("/a", "overlay"), mount("/b", "overlay"), mount("/", "overlay")};
+    batch.entries[0].super_options = std::string(kMaxOverlayOptionBytes, 'x');
+    batch.entries[1].super_options = std::string(100'000, 'x');
+    batch.entries[2].super_options = std::string(100'000, 'x');
+    REQUIRE(keep_mounts(kept, std::move(batch), {}, 4));
+    CHECK(kept.table.entries[0].super_options.size() == kMaxOverlayOptionBytes);
+    CHECK(kept.table.entries[1].super_options.empty());
+    CHECK(kept.table.entries[1].super_options.capacity() < 100'000); // released, not just emptied
+    CHECK(kept.table.entries[2].super_options.size() == 100'000);
 }
 
 // ---- the strict stream reader ----
@@ -331,7 +375,8 @@ TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lis
     REQUIRE(all.has_value());
     CHECK(std::any_of(all->entries.begin(), all->entries.end(), [](const MountEntry& e) { return e.mount_point == "/"; }));
     for (const auto& e : all->entries)
-        CHECK(e.super_options.empty());
+        if (e.fstype != "overlay") // an overlay keeps its options
+            CHECK(e.super_options.empty());
 
     const auto none = read_mount_table([](const MountEntry&) { return false; });
     REQUIRE(none.has_value());

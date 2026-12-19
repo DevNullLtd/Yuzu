@@ -156,11 +156,21 @@ struct Harness {
         store = std::make_unique<CaStore>(*pool_holder);
     }
 
+    // The handler's own lookup after the permission gate; true = the credential stopped
+    // resolving in between.
+    bool session_gone{false};
+
     void wire(bool null_store = false) {
         CaRoutes routes;
-        CaRoutes::AuthFn auth = [](const httplib::Request&,
-                                   httplib::Response&) -> std::optional<auth::Session> {
-            return std::nullopt;
+        CaRoutes::AuthFn auth = [this](const httplib::Request&,
+                                       httplib::Response& res) -> std::optional<auth::Session> {
+            if (session_gone) {
+                res.status = 401;
+                return std::nullopt;
+            }
+            auth::Session s;
+            s.username = "tester";
+            return s;
         };
         CaRoutes::PermFn perm = [this](const httplib::Request& req, httplib::Response& res,
                                        const std::string& type, const std::string& op) {
@@ -1068,6 +1078,23 @@ TEST_CASE("ca_routes: dashboard fragment renders empty-CA + no-root states witho
 
 // ── gap-matrix #10: code-signing leaf issuance ──────────────────────────────
 
+TEST_CASE("ca_routes: POST /ca/issue-code-signing issues nothing when the caller no longer "
+          "resolves after the gate",
+          "[ca_routes][pki][code-signing][security][pg][7815]") {
+    Harness h;
+    REQUIRE(h.store->set_root(sample_root()));
+    h.wire();
+    h.session_gone = true;
+
+    auto res = h.sink.Post("/api/v1/ca/issue-code-signing",
+                           R"({"csr_pem":"-----BEGIN CERTIFICATE REQUEST-----\nFAKE\n-----END )"
+                           R"(CERTIFICATE REQUEST-----\n","label":"build-signer-01",)"
+                           R"("validity_days":90})");
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(h.issue_calls == 0);
+}
+
 TEST_CASE("ca_routes: POST /ca/issue-code-signing issues, returns the JSON shape, audits",
           "[ca_routes][pki][code-signing][security][pg]") {
     Harness h;
@@ -1083,6 +1110,7 @@ TEST_CASE("ca_routes: POST /ca/issue-code-signing issues, returns the JSON shape
     REQUIRE(h.last_perm_type == "Security");
     REQUIRE(h.last_perm_op == "Write");
     REQUIRE(h.issue_calls == 1);
+    CHECK(h.last_issue_issued_by == "operator:tester");
     REQUIRE(h.last_issue_label == "build-signer-01");
     REQUIRE(h.last_issue_validity_days.has_value());
     REQUIRE(*h.last_issue_validity_days == 90);

@@ -52,6 +52,8 @@ namespace {
 std::atomic<bool> g_slot{false};
 std::atomic<bool> g_stop{false};
 
+[[nodiscard]] bool stop_flag_set() { return g_stop.load(std::memory_order_acquire); }
+
 /// Touched only by the pool thread that holds the slot (run_slice), never by a worker.
 [[nodiscard]] SearchState& search_state() {
     static SearchState state;
@@ -133,7 +135,7 @@ fsr::LoadReader make_live_load_reader() {
 
 SliceResult run_live_slice(const Request& req) {
     Boundaries b{.state = search_state(), .slot = g_slot};
-    b.read_mounts = &os_read_mounts;
+    b.read_mounts = [](const std::string& root) { return os_read_mounts(root, &stop_flag_set); };
     b.make_leg = &os_make_leg;
     b.make_ntfs_ops = &os_ntfs_ops; // bound by the driver on the worker, as the leg is
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
@@ -143,7 +145,7 @@ SliceResult run_live_slice(const Request& req) {
     b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
-    b.stop_requested = [] { return g_stop.load(std::memory_order_acquire); };
+    b.stop_requested = &stop_flag_set;
     b.os = kOs;
     b.cursor_key = cursor_key_holder().key; // all zero if the draw failed: run_slice refuses it
     return run_search_call(req, b.cursor_key, start_ledger(),
@@ -152,12 +154,12 @@ SliceResult run_live_slice(const Request& req) {
 
 SliceResult run_live_package_slice(const PackageRequest& req) {
     Boundaries b{.state = search_state(), .slot = g_slot};
-    b.read_mounts = &os_read_mounts;
+    b.read_mounts = [](const std::string& root) { return os_read_mounts(root, &stop_flag_set); };
     b.make_load_reader = &make_live_load_reader; // made on the worker
     b.run_bounded = &run_on_worker;
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
-    b.stop_requested = [] { return g_stop.load(std::memory_order_acquire); };
+    b.stop_requested = &stop_flag_set;
     b.os = kOs;
     PackageBoundaries p{.search = b};
     p.read_package = &yuzu::agent::read_package_files_bounded; // called on the worker

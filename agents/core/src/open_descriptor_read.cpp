@@ -1,6 +1,6 @@
 /**
- * open_descriptor_read.cpp -- read_open_descriptors() (open_descriptor_read.hpp): the bounded shell,
- * with its own single-flight slot, that binds each OS's calls to the pure assembly in
+ * open_descriptor_read.cpp -- read_open_descriptors() (open_descriptor_read.hpp): the bounded
+ * shell, with its own single-flight slot, that binds each OS's calls to the pure assembly in
  * open_descriptors.hpp. The worker owns every descriptor and the caller receives copied rows.
  *
  * A descriptor is described, never read: Linux asks for the text of its link and for the type,
@@ -9,6 +9,8 @@
  * bytes and a file keeps its offset. A call on a descriptor of an unresponsive network or FUSE
  * filesystem can hold the worker: the caller is bounded by its deadline, and the worker stays
  * abandoned until the OS answers (docs/adr/3012-open-descriptors-of-a-process.md).
+ *
+ * The Windows calls are in open_descriptor_read_win.cpp: this file only forwards to them.
  */
 
 #include <yuzu/agent/open_descriptor_read.hpp>
@@ -26,7 +28,7 @@
 #include <vector>
 
 #if defined(_WIN32)
-// No Windows leg: the function answers `unsupported` before it starts a worker.
+#include "open_descriptor_read_win.hpp"
 #elif defined(__APPLE__)
 #include <algorithm>
 #include <cerrno>
@@ -56,7 +58,11 @@ namespace sh = yuzu::shared;
 
 #if defined(_WIN32)
 
-// The Windows handle leg is its own change.
+sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
+                                std::chrono::steady_clock::time_point started,
+                                std::chrono::milliseconds deadline) {
+    return detail::read_windows_descriptors(only, started, deadline);
+}
 
 #elif defined(__APPLE__)
 
@@ -356,18 +362,9 @@ OpenDescriptorRead run(std::chrono::milliseconds deadline,
 
 OpenDescriptorRead read_open_descriptors(std::optional<std::uint32_t> pid,
                                          std::chrono::milliseconds deadline) {
-#if defined(_WIN32)
-    (void)pid;
-    (void)deadline;
-    OpenDescriptorRead out;
-    out.status = BoundedStatus::Completed;
-    out.list.outcome = sh::ListOutcome::unsupported;
-    return out;
-#else
     // Read here, before the driver and its slot wait, so the time budget counts that wait.
     const auto started = std::chrono::steady_clock::now();
     return run(deadline, [pid, started, deadline] { return read_all(pid, started, deadline); });
-#endif
 }
 
 OpenDescriptorRead read_open_descriptors_for_test(

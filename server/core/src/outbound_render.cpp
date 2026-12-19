@@ -21,6 +21,9 @@ namespace {
 
 using Fault = RenderFault;
 using Json = nlohmann::json;
+
+static_assert(std::variant_size_v<TemplatePart> == 3,
+              "render_path reads a part that is neither a constant nor a variable as the wire key");
 using Check = std::optional<Fault>;
 template <class T> using Result = std::expected<T, Fault>;
 
@@ -144,9 +147,10 @@ const std::string* variable_text(const Env& env, const std::string& name) {
     return &env.values.find(name)->second; // phase 1 saw a value for every declared variable
 }
 
-/// Phase 3. The auth check; never applies a credential. An ApiKeyHeader name follows the request
-/// header name rule (is_request_header_name: a token without `_`) and is not reserved, so a
-/// receiver that reads `_` as `-` cannot reach a reserved or a definition header through it.
+/// Phase 3. The auth check; never applies a credential. An ApiKeyHeader name follows
+/// connection_header_allowed: the request header name rule (ASCII letters, digits and `-` only),
+/// and not reserved except X-Api-Key. So a receiver that folds another byte to `-` cannot reach a
+/// reserved or a definition header through it.
 Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const KeyUse& key) {
     switch (auth.scheme) {
     case AuthScheme::None:
@@ -154,7 +158,7 @@ Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const 
     case AuthScheme::BearerStatic:
         return auth.header_name.empty() ? std::nullopt : Check{Fault::BadAuthHeader};
     case AuthScheme::ApiKeyHeader: {
-        if (!is_request_header_name(auth.header_name) || header_reserved(auth.header_name))
+        if (!connection_header_allowed(auth.header_name))
             return Fault::BadAuthHeader;
         for (const auto& h : def.headers) {
             if (detail::ascii_iequals(h.name, auth.header_name))

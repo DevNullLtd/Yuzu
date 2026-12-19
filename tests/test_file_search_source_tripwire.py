@@ -65,6 +65,11 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     torn-read check is pinned too: the file names `extract_if_unchanged(` exactly twice (the POSIX and the
     Windows body) and `extract_binary_version(` never, so a body that parses without the second read and the
     stamp question cannot be added;
+  - exactly one `read_volume_names(` call, in file_search_win.cpp and in no other file in scope: the one
+    bounded listing of the host's volumes is made once, by the all-volumes root's mount reader;
+  - exactly one `read_macos_firmlinks(` call, in file_search_posix.cpp and in no other file in scope: the one
+    bounded read of the verified macOS firmlinks is made once, by the mount reader of a search of `/` or of
+    every volume;
   - the extents request is built as `m->fm_flags = want.flags;` and that is the ONLY assignment to
     `fm_flags` in scope (the value is the pure builder's, which is flags 0);
   - the package probe (package_files) has ONE `fstatat` call, with `AT_SYMLINK_NOFOLLOW`, and the plugin
@@ -228,6 +233,10 @@ IOCTL_NAMES = ("FSCTL_GET_EXTERNAL_BACKING", "FSCTL_GET_RETRIEVAL_POINTERS")
 FM_FLAGS_WRITE = re.compile(_ID + r"fm_flags(?:<<|>>|[|&^+\-])?=(?!=)")
 VERSION_READ_CALL = re.compile(_ID + r"read_binary_version\(")
 VERSION_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
+VOLUME_NAMES_CALL = re.compile(_ID + r"read_volume_names\(")
+VOLUME_NAMES_SITES = {WIN_CPP: 1}
+FIRMLINKS_CALL = re.compile(_ID + r"read_macos_firmlinks\(")
+FIRMLINKS_SITES = {POSIX_CPP: 1}
 DATA_RIGHT = re.compile(_ID + r"FILE_READ_DATA\b")
 CAP_RAISE = re.compile(_ID + r"ScopedCapRaise\b")
 TORN_CHECKED = re.compile(_ID + r"extract_if_unchanged\(")
@@ -364,6 +373,16 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         found.append(("version-read-count", f"expected read_binary_version( exactly once in {POSIX_CPP} and once in "
                       f"{WIN_CPP} and nowhere else in scope; found {sites or 'none'}: the one bounded header read "
                       f"is made once per OS shell{SRC_HINT}"))
+    listings = {path: n for path, text in sorted(texts.items()) if (n := len(VOLUME_NAMES_CALL.findall(text)))}
+    if listings != VOLUME_NAMES_SITES:
+        found.append(("volume-names-read-count", f"expected read_volume_names( exactly once, in {WIN_CPP}, and nowhere "
+                      f"else in scope; found {listings or 'none'}: the one bounded listing of the host's volumes is "
+                      f"made by the all-volumes root's mount reader{SRC_HINT}"))
+    firmlink_reads = {path: n for path, text in sorted(texts.items()) if (n := len(FIRMLINKS_CALL.findall(text)))}
+    if firmlink_reads != FIRMLINKS_SITES:
+        found.append(("firmlinks-read-count", f"expected read_macos_firmlinks( exactly once, in {POSIX_CPP}, and nowhere "
+                      f"else in scope; found {firmlink_reads or 'none'}: the one bounded read of the verified macOS "
+                      f"firmlinks is made by the POSIX mount reader{SRC_HINT}"))
     data_rights = len(DATA_RIGHT.findall(pins.get(CONFINED_WIN, "")))
     if data_rights != 1:
         found.append(("data-right-count", f"{CONFINED_WIN} names FILE_READ_DATA {data_rights} time(s); it must name it "
@@ -817,6 +836,44 @@ def selftest() -> int:
            "version-read-count: a comment spelling the call must not count")
     expect("version-read-count" not in version_ids({driver: src[driver] + canonical("auto v = read_binary_version_for_test(r, d, f); auto w = my_read_binary_version(r);")}),
            "version-read-count: the _for_test seam and a longer name must not count as the one read")
+
+    # The one volume listing: exactly once, in the Windows shell, and nowhere else in scope.
+    def listing_ids(replace: dict[str, str]) -> set[str]:
+        return {r for r, _ in source_problems(dict(src, **replace)) if r == "volume-names-read-count"}
+
+    listing = canonical("auto l = yuzu::agent::win::read_volume_names(deadline);")
+    expect(listing_ids({}) == set(), "volume-names-read-count: the real tree must hold one call, in the Windows shell")
+    expect("volume-names-read-count" in listing_ids({WIN_CPP: src[WIN_CPP] + listing}),
+           "volume-names-read-count: a second read_volume_names( in the Windows shell was NOT detected")
+    expect("volume-names-read-count" in listing_ids({WIN_CPP: src[WIN_CPP].replace("read_volume_names(", "read_volume_nameses(", 1)}),
+           "volume-names-read-count: deleting the call was NOT detected")
+    expect("volume-names-read-count" in listing_ids({driver: src[driver] + listing}),
+           "volume-names-read-count: a call in the driver was NOT detected")
+    expect("volume-names-read-count" in listing_ids({POSIX_CPP: src[POSIX_CPP] + listing}),
+           "volume-names-read-count: a call in the POSIX shell was NOT detected")
+    expect("volume-names-read-count" not in listing_ids({driver: src[driver] + canonical("// auto l = read_volume_names(d);")}),
+           "volume-names-read-count: a comment spelling the call must not count")
+    expect("volume-names-read-count" not in listing_ids({driver: src[driver] + canonical("auto l = read_volume_names_for_test(d, f, g); auto m = my_read_volume_names(d);")}),
+           "volume-names-read-count: the _for_test seam and a longer name must not count as the one read")
+
+    # The one firmlinks read: exactly once, in the POSIX shell, and nowhere else in scope.
+    def firmlink_ids(replace: dict[str, str]) -> set[str]:
+        return {r for r, _ in source_problems(dict(src, **replace)) if r == "firmlinks-read-count"}
+
+    firmlinks = canonical("auto f = yuzu::agent::read_macos_firmlinks(m, d);")
+    expect(firmlink_ids({}) == set(), "firmlinks-read-count: the real tree must hold one call, in the POSIX shell")
+    expect("firmlinks-read-count" in firmlink_ids({POSIX_CPP: src[POSIX_CPP] + firmlinks}),
+           "firmlinks-read-count: a second read_macos_firmlinks( in the POSIX shell was NOT detected")
+    expect("firmlinks-read-count" in firmlink_ids({POSIX_CPP: src[POSIX_CPP].replace("read_macos_firmlinks(", "read_macos_firmlinkses(", 1)}),
+           "firmlinks-read-count: deleting the call was NOT detected")
+    expect("firmlinks-read-count" in firmlink_ids({driver: src[driver] + firmlinks}),
+           "firmlinks-read-count: a call in the driver was NOT detected")
+    expect("firmlinks-read-count" in firmlink_ids({WIN_CPP: src[WIN_CPP] + firmlinks}),
+           "firmlinks-read-count: a call in the Windows shell was NOT detected")
+    expect("firmlinks-read-count" not in firmlink_ids({driver: src[driver] + canonical("// auto f = read_macos_firmlinks(m, d);")}),
+           "firmlinks-read-count: a comment spelling the call must not count")
+    expect("firmlinks-read-count" not in firmlink_ids({driver: src[driver] + canonical("auto f = read_macos_firmlinks_for_test(m, d, g); auto h = my_read_macos_firmlinks(m);")}),
+           "firmlinks-read-count: the _for_test seam and a longer name must not count as the one read")
 
     # The one data-right open of confined_fs: FILE_READ_DATA occurs exactly once in confined_fs_win.cpp.
     confined_text = src.get(CONFINED_WIN, "")

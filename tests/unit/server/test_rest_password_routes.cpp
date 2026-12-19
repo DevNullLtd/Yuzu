@@ -68,6 +68,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using namespace yuzu::server;
 using yuzu::server::auth::AuthManager;
 using yuzu::server::auth::Role;
@@ -187,7 +189,7 @@ struct PasswordRoutesHarness {
                               httplib::Response& res) -> std::optional<auth::Session> {
             const auto cookie = req.get_header_value("Cookie");
             if (cookie.starts_with("yuzu_session=")) {
-                auto s = auth_mgr.validate_session(cookie.substr(13));
+                auto s = auth_mgr.validate_session(cookie.substr(13), SessionTouch::kSlide);
                 if (!s)
                     res.status = 401;
                 return s;
@@ -549,8 +551,8 @@ TEST_CASE("password routes: self change revokes EVERY session incl. the caller's
     CHECK(res->get_header_value("Set-Cookie") == kClearCookie);
 
     // Both sessions are dead — including the one that made the request.
-    CHECK_FALSE(h.auth_mgr.validate_session(*mine).has_value());
-    CHECK_FALSE(h.auth_mgr.validate_session(*other).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(*mine, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(*other, SessionTouch::kSlide).has_value());
     auto again = h.change_with_cookie(*mine, kNew, "third-password-789");
     REQUIRE(again);
     CHECK(again->status == 401);
@@ -874,7 +876,7 @@ TEST_CASE("password routes: a REAL audit fault makes NO change — the caller ke
     CHECK(res->get_header_value("Set-Cookie").empty()); // refusal: the cookie is NOT cleared
     // Nothing changed: same hash, the session still validates, old pw works.
     CHECK(h.stored_hash("ivy") == before);
-    CHECK(h.auth_mgr.validate_session(*token).has_value());
+    CHECK(h.auth_mgr.validate_session(*token, SessionTouch::kSlide).has_value());
     CHECK(h.sessions_of("ivy") == 1);
     CHECK(h.password_works("ivy", kOld));
     CHECK_FALSE(h.password_works("ivy", kNew));
@@ -946,7 +948,7 @@ TEST_CASE("password routes: a refusal under the row lock changes nothing — ses
     CHECK(res->status == 409);
     CHECK(error_message_of(*res).find("sessions were revoked") == std::string::npos);
     CHECK(h.has_audit("user.password_reset", "denied", "not_local"));
-    CHECK(h.auth_mgr.validate_session(lara_session).has_value());
+    CHECK(h.auth_mgr.validate_session(lara_session, SessionTouch::kSlide).has_value());
     CHECK(h.sessions_of("lara") == 1);
     CHECK(h.stored_hash("lara") == before);
     CHECK(h.committed("user.password_reset", "lara") == 0);
@@ -1022,7 +1024,7 @@ TEST_CASE("password routes: a session minted with the OLD credential during the 
     REQUIRE(fired);
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK((minted.empty() || !h.auth_mgr.validate_session(minted).has_value()));
+    CHECK((minted.empty() || !h.auth_mgr.validate_session(minted, SessionTouch::kSlide).has_value()));
     CHECK(h.sessions_of("vic") == 0);
     CHECK(h.password_works("vic", kNew));
 }
@@ -1348,7 +1350,7 @@ TEST_CASE("password routes: admin reset succeeds, revokes the target's sessions,
     CHECK(d["remediation"].get<std::string>().find("NOT revoked") != std::string::npos);
     CHECK(res->get_header_value("Set-Cookie").empty()); // the CALLER's cookie is untouched
 
-    CHECK_FALSE(h.auth_mgr.validate_session(lena_session).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(lena_session, SessionTouch::kSlide).has_value());
     CHECK(h.password_works("lena", kNew));
     CHECK_FALSE(h.db->lockout_status("lena")->locked);
     CHECK(h.has_audit("user.password_reset", "ok", "admin_reset target_role=user sessions_revoked="));
@@ -1624,7 +1626,7 @@ TEST_CASE("password routes: admin reset under a REAL audit fault makes no change
     CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
     CHECK(h.stored_hash("nora") == before);
     CHECK(h.password_works("nora", kOld));
-    CHECK(h.auth_mgr.validate_session(nora_session).has_value());
+    CHECK(h.auth_mgr.validate_session(nora_session, SessionTouch::kSlide).has_value());
     auto st = h.db->lockout_status("nora");
     REQUIRE(st.has_value());
     CHECK(st->locked);
@@ -1662,7 +1664,7 @@ TEST_CASE("password routes: a fault on ONLY the auth.lockout.cleared row rolls t
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     CHECK(h.stored_hash("lockd") == before);
     CHECK(h.password_works("lockd", kOld));
-    CHECK(h.auth_mgr.validate_session(lockd_session).has_value());
+    CHECK(h.auth_mgr.validate_session(lockd_session, SessionTouch::kSlide).has_value());
     auto st = h.db->lockout_status("lockd");
     REQUIRE(st.has_value());
     CHECK(st->locked);
@@ -1894,7 +1896,7 @@ TEST_CASE("password routes: a same-account recovery-code sign-in during an audit
     INFO("step2=" << step2->status << " " << step2->body);
     CHECK(step2->status == 200);
     CHECK_FALSE(step2->get_header_value("Set-Cookie").empty());
-    CHECK(h.auth_mgr.validate_session(prior).has_value());
+    CHECK(h.auth_mgr.validate_session(prior, SessionTouch::kSlide).has_value());
     CHECK(h.sessions_of("vic") == 2);
     CHECK(h.scalar("SELECT count(*) FROM auth.mfa_recovery_codes WHERE username = 'vic' AND "
                    "consumed_at IS NOT NULL") == "1");

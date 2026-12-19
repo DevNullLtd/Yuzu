@@ -44,6 +44,7 @@
 #include "fs_walk_fixture_tree.hpp"
 #include "file_search_driver.hpp"
 #include "file_search_test_support.hpp"
+#include "file_search_win_rules.hpp"
 
 #include <base64.hpp>
 #include <binary_version.hpp>
@@ -88,6 +89,9 @@ CursorKey test_key(unsigned char fill = 0x42) {
 struct Rig {
     MemTree fs;
     Mounts mounts;
+    /// The verified firmlinks the mount reader hands back with the table; absent is what the macOS shell returns
+    /// when the bounded read did not complete.
+    std::optional<std::vector<yuzu::shared::Firmlink>> firmlinks;
     SearchState state;
     std::atomic<bool> slot{false};
     Boundaries b;
@@ -125,7 +129,7 @@ struct Rig {
     Rig() : b{.state = state, .slot = slot} {
         b.read_mounts = [this](const std::string&) {
             ++mount_reads;
-            return std::optional<yuzu::shared::MountTable>(mounts.table());
+            return std::optional<yuzu::shared::MountTable>(table());
         };
         b.make_leg = [this](const Unit& u) { return leg_for(u); };
         b.read_user_roots = [this](const Unit& u) {
@@ -249,8 +253,13 @@ struct Rig {
         std::erase_if(list, [&](const DirEntry& e) { return e.name == path.substr(slash + 1); });
         fs.files.erase(path);
     }
+    [[nodiscard]] yuzu::shared::MountTable table() const {
+        auto t = mounts.table();
+        t.firmlinks = firmlinks;
+        return t;
+    }
     [[nodiscard]] VolumePlan plan(const std::string& root = "/r", Os os = Os::linux_os) const {
-        return build_plan(mounts.table(), root, os);
+        return build_plan(table(), root, os);
     }
 };
 
@@ -276,6 +285,13 @@ VersionFacts declares(std::vector<std::uint32_t> version, std::string product = 
                                       : (!product.empty() ? bv::VersionSource::pe_strings : bv::VersionSource::none);
     v.facts.version = std::move(version);
     v.facts.product_name = std::move(product);
+    return v;
+}
+
+/// The same, for a file whose declared ProductName was over the bound and so was not kept.
+VersionFacts declares_over(std::vector<std::uint32_t> version) {
+    VersionFacts v = declares(std::move(version));
+    v.facts.product_name_over = true;
     return v;
 }
 
@@ -350,6 +366,15 @@ std::vector<std::string> found(const Run& run) {
                 REQUIRE(d.has_value());
                 out.push_back(*d);
             }
+    return out;
+}
+
+std::vector<std::string> rows_of_kind(const Run& run, const std::string& prefix) {
+    std::vector<std::string> out;
+    for (const auto& s : run.slices)
+        for (const auto& row : s.rows)
+            if (starts(row, prefix))
+                out.push_back(row);
     return out;
 }
 
@@ -442,6 +467,26 @@ TEST_CASE("file_search request: a good request is normalised", "[file_search][fi
     CHECK(ok("/a", "both").query.kinds == fsr::Kinds::both);
     CHECK(ok("/a").query.pattern.semantics_id() == "bytes");
     CHECK(ok("/a").cursor.empty());
+}
+
+TEST_CASE("file_search request: the all-volumes root is accepted alike by both normalisers, near misses are refused",
+          "[file_search][file_search_driver][request]") {
+    for (const RootNormaliser normalise : {&normalise_root, &win_rules::normalise_windows_root}) {
+        const auto all = parse_request("*", "abc*", "", "", fsr::byte_exact(), normalise);
+        REQUIRE(all.has_value());
+        CHECK(all->query.root == fsr::kAllVolumesRoot);
+        for (const char* near : {"**", "* ", " *", "*/x", "*x", "a*"}) {
+            INFO(near);
+            const auto r = parse_request(near, "abc*", "", "", fsr::byte_exact(), normalise);
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == RequestError::root_not_absolute);
+        }
+    }
+    // a search of every volume is not a search of `/`: a cursor of one is refused by the other
+    const auto all = parse_request("*", "abc*", "", "", fsr::byte_exact());
+    const auto slash = parse_request("/", "abc*", "", "", fsr::byte_exact());
+    REQUIRE((all.has_value() && slash.has_value()));
+    CHECK(fsr::query_hash(all->query) != fsr::query_hash(slash->query));
 }
 
 TEST_CASE("file_search request: a canonicaliser that writes wildcards is refused, one that expands is a gap",
@@ -565,10 +610,11 @@ TEST_CASE("file_search state: a volume query that timed out is not asked again u
 
     // a runner that ran the work and still says timed_out leaves nothing blocked; neither does a refusal
     mode = Run::run_then_time_out;
-    CHECK_FALSE(ask("D:").has_value());
+    // the outcome is still the volume's timeout (the Windows table gives it an unreadable row, not a dropped table)
+    CHECK(ask("D:") == std::unexpected(driver_detail::QueryFailure::blocked));
     CHECK_FALSE(q.blocked("D:"));
     mode = Run::reject;
-    CHECK_FALSE(ask("E:").has_value());
+    CHECK(ask("E:") == std::unexpected(driver_detail::QueryFailure::not_asked));
     CHECK_FALSE(q.blocked("E:"));
 
     // a query that throws still sets its flag as it unwinds: the timed_out outcome has no value, and the volume
@@ -791,6 +837,38 @@ TEST_CASE("file_search driver: a unit nested in another is searched, never liste
     CHECK(row_of(run.slices[1], "volume|").find("volume|/r/data|ext4|complete|none|") == 0);
 }
 
+TEST_CASE("file_search driver: an all-volumes search walks one volume per slice and names each mount",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::windows;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/D:", "NTFS", "0:6").add("/C:", "NTFS", "0:5");
+    rig.fs.add_file("/C:/Windows/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/D:/data/yuzu-fs-control-2.bin", "");
+    const Run run = search(rig, kCtl, std::string(fsr::kAllVolumesRoot));
+    REQUIRE(run.slices.size() == 2); // slice 1 walks unit 0, slice 2 unit 1
+    CHECK(found(run) == Strs{"/C:/Windows/yuzu-fs-control-1.bin", "/D:/data/yuzu-fs-control-2.bin"});
+    CHECK(rig.legs == Strs{"/C:", "/D:"}); // each volume is walked from its own mount point
+    CHECK(row_of(run.slices[0], "volume|").find("volume|/C:|NTFS|complete|none|") == 0);
+    CHECK(row_of(run.slices[1], "volume|").find("volume|/D:|NTFS|complete|none|") == 0);
+    CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: an all-volumes unit whose root cannot be listed ends partial with a gap, the others are searched",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::windows;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6").add("/E:", "NTFS", "0:7");
+    rig.fs.add_file("/C:/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/E:/yuzu-fs-control-3.bin", ""); // /D: has no directory to list
+    const Run run = search(rig, kCtl, std::string(fsr::kAllVolumesRoot));
+    CHECK(found(run) == Strs{"/C:/yuzu-fs-control-1.bin", "/E:/yuzu-fs-control-3.bin"});
+    CHECK(count_rows(run, "gap|/D:") >= 1);
+    CHECK_FALSE(complete(run));
+    CHECK(run.last().status == Status::ok);
+}
+
 TEST_CASE("file_search driver: a refused mount beneath a unit is never listed, reported once with its own reason, and partial",
           "[file_search][file_search_driver]") {
     Rig rig;
@@ -966,6 +1044,134 @@ TEST_CASE("file_search driver: on macOS a search from '/' reports the data volum
     CHECK(rig.pruned_erased.contains("/System/Volumes/Data")); // listed in its parent, removed by the leg
 }
 
+namespace {
+
+/// A macOS host whose system volume (`/`) and Data volume share one container: `/Users` is a firmlink, so the same
+/// directory is listed under both mount points, and `/System/Volumes/Data/opt` is a directory no firmlink exposes.
+void macos_data_volume_fixture(Rig& rig) {
+    rig.b.os = Os::macos;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add("/System/Volumes/Data", "apfs", "1:2", "/", "/dev/disk3s5");
+    rig.firmlinks = std::vector<yuzu::shared::Firmlink>{{"/Users", "Users"}};
+    rig.fs.dirs["/"] = {{"Users", Type::dir}, {"System", Type::dir}};
+    rig.fs.add_dir("/Users");
+    rig.fs.add_dir("/Users/alex");
+    rig.fs.add_file("/Users/alex/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/Users/alex/yuzu-fs-control-3.bin", "");
+    rig.fs.add_dir("/System/Volumes/Data");
+    rig.fs.add_dir("/System/Volumes/Data/Users");
+    rig.fs.add_dir("/System/Volumes/Data/Users/alex");
+    rig.fs.add_file("/System/Volumes/Data/Users/alex/yuzu-fs-control-1.bin", ""); // the firmlink's twin
+    rig.fs.add_file("/System/Volumes/Data/Users/alex/yuzu-fs-control-3.bin", "");
+    rig.fs.add_dir("/System/Volumes/Data/opt");
+    rig.fs.add_dir("/System/Volumes/Data/opt/x");
+    rig.fs.add_file("/System/Volumes/Data/opt/x/yuzu-fs-control-2.bin", "");
+}
+
+} // namespace
+
+TEST_CASE("file_search driver: with verified firmlinks a search of '/' finds each file once, through the firmlink or the data tree",
+          "[file_search][file_search_driver][firmlinks]") {
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    const Run run = search(rig, kCtl, "/");
+    REQUIRE(run.slices.size() == 2); // the system volume, then the data volume as the next tree of its container
+    CHECK(sorted(found(run)) == Strs{"/System/Volumes/Data/opt/x/yuzu-fs-control-2.bin", "/Users/alex/yuzu-fs-control-1.bin",
+                                     "/Users/alex/yuzu-fs-control-3.bin"});
+    CHECK(rig.legs == Strs{"/", "/System/Volumes/Data"});
+    CHECK(count_rows(run, "volume|/|apfs|complete|none|") == 1);
+    CHECK(count_rows(run, "volume|/System/Volumes/Data|apfs|complete|none|") == 1);
+    CHECK(count_rows(run, "volume|/System/Volumes/Data|apfs|partial|firmlinks_only|") == 0);
+    CHECK(complete(run));
+    // the twin of the firmlink's directory is never listed through the data tree
+    CHECK(std::ranges::find(rig.fs.listed, "/System/Volumes/Data/Users") == rig.fs.listed.end());
+    CHECK(rig.pruned_erased.contains("/System/Volumes/Data/Users"));
+    CHECK(rig.pruned_erased.contains("/System/Volumes/Data")); // and the system volume never lists the data volume
+
+    // the token plans the same trees
+    Rig token;
+    macos_data_volume_fixture(token);
+    const Run all = search(token, kCtl, std::string{fsr::kAllVolumesRoot});
+    CHECK(sorted(found(all)) == sorted(found(run)));
+}
+
+TEST_CASE("file_search driver: a firmlink set that changes between slices ends the search as mount_table_changed",
+          "[file_search][file_search_driver][firmlinks]") {
+    using Links = std::vector<yuzu::shared::Firmlink>;
+    const int which = GENERATE(0, 1, 2);
+    const char* const what = which == 0 ? "a pair gained" : which == 1 ? "a pair lost" : "the list lost";
+    CAPTURE(what);
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    rig.b.limits.max_rows = 1; // the first slice stops inside the system volume's tree and carries a cursor
+    const SliceResult first = checked_slice(make_request(kCtl, "/"), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+
+    if (which == 0)
+        rig.firmlinks = Links{{"/Users", "Users"}, {"/opt", "opt"}};
+    else if (which == 1)
+        rig.firmlinks = Links{};
+    else
+        rig.firmlinks.reset();
+    const SliceResult next = checked_slice(make_request(kCtl, "/", "files", first.cursor), rig.b);
+    CHECK(next.status == Status::failed);
+    CHECK(next.reason == "mount_table_changed");
+    CHECK(next.cursor.empty());
+}
+
+TEST_CASE("file_search driver: a list gained between slices ends the search as mount_table_changed",
+          "[file_search][file_search_driver][firmlinks]") {
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    rig.firmlinks.reset(); // the first slice runs on a table the shell could not verify
+    rig.b.limits.max_rows = 1;
+    const SliceResult first = checked_slice(make_request(kCtl, "/"), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+
+    rig.firmlinks = std::vector<yuzu::shared::Firmlink>{{"/Users", "Users"}};
+    const SliceResult next = checked_slice(make_request(kCtl, "/", "files", first.cursor), rig.b);
+    CHECK(next.status == Status::failed);
+    CHECK(next.reason == "mount_table_changed");
+    CHECK(next.cursor.empty());
+}
+
+TEST_CASE("file_search driver: a table with no verified firmlinks searches '/', reads the data volume firmlinks_only and frees the slot",
+          "[file_search][file_search_driver][firmlinks]") {
+    Rig rig;
+    macos_data_volume_fixture(rig);
+    rig.firmlinks.reset();
+    const Run run = search(rig, kCtl, "/");
+    REQUIRE(run.slices.size() == 1);
+    CHECK(sorted(found(run)) == Strs{"/Users/alex/yuzu-fs-control-1.bin", "/Users/alex/yuzu-fs-control-3.bin"});
+    CHECK(count_rows(run, "volume|/System/Volumes/Data|apfs|partial|firmlinks_only|") == 1);
+    CHECK_FALSE(complete(run));
+    CHECK_FALSE(rig.slot.load()); // nothing is left held: the next call is admitted
+    const Run again = search(rig, kCtl, "/");
+    CHECK(sorted(found(again)) == sorted(found(run)));
+}
+
+TEST_CASE("file_search driver: a container's overlay root is searched from '/' and the answer is partial, never an empty complete one",
+          "[file_search][file_search_driver][overlay]") {
+    Rig rig;
+    rig.mounts = Mounts{};
+    rig.mounts.text += "1 0 0:50 / / rw - overlay overlay rw,lowerdir=/var/lib/c/l/A:/var/lib/c/l/B,upperdir=/var/lib/c/u,workdir=/var/lib/c/w\n";
+    rig.mounts.id = 2;
+    rig.mounts.add("/proc", "proc", "0:51", "/", "proc").add("/sys", "sysfs", "0:52", "/", "sysfs");
+    rig.fs.dirs["/"] = {{"srv", Type::dir}, {"proc", Type::dir}};
+    rig.fs.add_dir("/srv");
+    rig.fs.add_file("/srv/yuzu-fs-control-1.bin", "");
+    rig.fs.add_dir("/proc");
+    rig.fs.add_file("/proc/yuzu-fs-control-2.bin", ""); // a pseudo filesystem is pruned: never listed
+    const Run run = search(rig, kCtl, "/");
+    REQUIRE(run.slices.size() == 1);
+    CHECK(run.last().status == Status::ok);
+    CHECK(found(run) == Strs{"/srv/yuzu-fs-control-1.bin"});
+    CHECK(count_rows(run, "volume|/|overlay|complete|none|") == 1);
+    CHECK(count_rows(run, "volume|/proc|proc|not_searched|fstype_not_allowed|") == 1);
+    CHECK_FALSE(complete(run)); // the pseudo mounts are in the verdict
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
 // ---- single flight, stall and abandonment ----
 
 TEST_CASE("file_search driver: a second concurrent slice answers busy without calling the runner or touching state",
@@ -1040,6 +1246,69 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     CHECK(next.cursor.empty());
     CHECK(starts(row_of(next, "coverage|"), "coverage|partial|")); // the stalled volume is in the verdict
     CHECK(row_of(next, "coverage|").find("prior_gaps=1") != std::string::npos);
+}
+
+TEST_CASE("file_search driver: the trees of one disk container are searched one per slice, in order, one volume row each",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::macos;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "apfs", "8:1", "/", "/dev/disk3s1s1").add("/r/data", "apfs", "8:2", "/", "/dev/disk3s7");
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+    const VolumePlan plan = rig.plan("/r", Os::macos);
+    REQUIRE(plan.units.size() == 1); // one container, one unit of two trees
+    REQUIRE(plan.units[0].more.size() == 1);
+    const Run run = search(rig, kCtl);
+    REQUIRE(run.slices.size() == 2); // the cursor index counts trees
+    CHECK(sorted(found(run)) == Strs{"/r/data/yuzu-fs-control-2.bin", "/r/yuzu-fs-control-1.bin"});
+    CHECK(rig.legs == Strs{"/r", "/r/data"});
+    CHECK(row_of(run.slices[0], "volume|").find("volume|/|apfs|complete|none|") == 0);
+    CHECK(row_of(run.slices[1], "volume|").find("volume|/r/data|apfs|complete|none|") == 0);
+    CHECK(complete(run));
+
+    // the cursor after the first tree names the second: its index counts trees, not units
+    Rig again;
+    again.b.os = Os::macos;
+    again.mounts = rig.mounts;
+    again.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    again.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+    const SliceResult first = checked_slice(make_request(kCtl), again.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    const auto outer = decode_volume_cursor(first.cursor, fsr::query_hash(make_request(kCtl).query), again.b.cursor_key);
+    REQUIRE(outer.has_value());
+    CHECK(outer->index == 1);
+}
+
+TEST_CASE("file_search driver: a worker abandoned in one tree of a container stalls its sibling trees too",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.b.os = Os::macos;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "apfs", "8:1", "/", "/dev/disk3s1s1").add("/r/data", "apfs", "8:2", "/", "/dev/disk3s7");
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+
+    rig.mode = Rig::Mode::timeout;
+    const SliceResult t = checked_slice(make_request(kCtl), rig.b);
+    CHECK(t.reason == "timed_out");
+    REQUIRE(rig.state.abandoned_count() == 1);
+
+    // the first tree reads stalled, and so does the second: one hung disk, one key, no second worker on it
+    rig.mode = Rig::Mode::run;
+    const int calls = rig.runner_calls;
+    const SliceResult one = checked_slice(make_request(kCtl), rig.b);
+    CHECK(one.reason == "stalled");
+    CHECK(row_of(one, "volume|").find("volume|/|apfs|partial|stalled|") == 0);
+    REQUIRE_FALSE(one.cursor.empty());
+    const SliceResult two = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
+    CHECK(two.status == Status::ok);
+    CHECK(two.reason == "stalled");
+    CHECK(row_of(two, "volume|").find("volume|/r/data|apfs|partial|stalled|") == 0);
+    CHECK(two.cursor.empty());
+    CHECK(rig.runner_calls == calls);
+    CHECK(starts(row_of(two, "coverage|"), "coverage|partial|"));
+    CHECK(rig.state.abandoned_count() == 1);
 }
 
 TEST_CASE("file_search driver: a volume is stalled by its identity, not by the spelling of its mount point",
@@ -1741,6 +2010,27 @@ TEST_CASE("file_search driver: an unreadable or malformed mount table ends the s
     CHECK(rig.runner_calls == 0);
 }
 
+TEST_CASE("file_search driver: no mount table while the agent stops answers cancelled, without it mount_table_unreadable",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    bool stopping = true;
+    rig.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    rig.b.stop_requested = [&stopping] { return stopping; };
+    const SliceResult stopped = checked_slice(make_request(kCtl), rig.b);
+    CHECK(stopped.status == Status::failed);
+    CHECK(stopped.reason == "cancelled");
+    CHECK(stopped.cursor.empty());
+    CHECK(starts(row_of(stopped, "search|"), "search|failed|cancelled|"));
+    CHECK(rig.runner_calls == 0);
+    CHECK_FALSE(rig.slot.load()); // the slot is free for the next call
+
+    stopping = false;
+    const SliceResult unread = checked_slice(make_request(kCtl), rig.b);
+    CHECK(unread.reason == "mount_table_unreadable");
+    CHECK_FALSE(rig.slot.load());
+}
+
 // ---- caps ----
 
 TEST_CASE("file_search driver: the per-directory match cap is one gap and a partial verdict",
@@ -1772,6 +2062,83 @@ TEST_CASE("file_search driver: a gap path over the bound is counted, never emitt
     CHECK(count_rows(run, "gap|") == 0);
     CHECK(count_rows(run, "gaps_dropped|1") == 1);
     CHECK_FALSE(complete(run));
+}
+
+namespace {
+
+/// `base` and `levels` nested directories of `name` beneath it, each added to the tree; the deepest path.
+std::string nest(Rig& rig, std::string base, std::size_t levels, const std::string& name) {
+    for (std::size_t i = 0; i < levels; ++i) {
+        base += "/" + name;
+        rig.fs.add_dir(base);
+    }
+    return base;
+}
+
+} // namespace
+
+TEST_CASE("file_search driver: an entry at the depth limit is visited and one depth gap names it, a walk or a records read alike",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, "d"); // the deepest folder the walk enters
+    rig.fs.add_file(deepest + "/yuzu-fs-control-1.bin", "");
+    rig.fs.add_dir(deepest + "/yuzu-fs-control-2.bin"); // a folder named like a control: one level past the limit
+    rig.fs.add_file(deepest + "/yuzu-fs-control-2.bin/yuzu-fs-control-3.bin", "");
+    const Run run = search(rig, kCtl, "/r", "both");
+    CHECK(sorted(found(run)) == Strs{deepest + "/yuzu-fs-control-1.bin", deepest + "/yuzu-fs-control-2.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|" + deepest + "/yuzu-fs-control-2.bin|depth"});
+    CHECK_FALSE(complete(run));
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
+TEST_CASE("file_search driver: more than a thousand depth gaps end partial with the overflow counted, never emitted",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, "d");
+    constexpr std::size_t kFolders = fsr::kMaxGaps + 50;
+    for (std::size_t i = 0; i < kFolders; ++i)
+        rig.fs.add_dir(deepest + "/e" + std::to_string(i));
+    rig.fs.add_file(deepest + "/yuzu-fs-control-1.bin", "");
+    const Run run = search(rig, kCtl, "/r");
+    CHECK(found(run) == Strs{deepest + "/yuzu-fs-control-1.bin"});
+    CHECK(count_rows(run, "gap|") == fsr::kMaxGaps);
+    CHECK(count_rows(run, "gaps_dropped|50") == 1);
+    CHECK_FALSE(complete(run));
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
+}
+
+TEST_CASE("file_search driver: a depth gap path over the row bound is counted, never emitted",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    const std::string name(24, 'n');
+    const std::string deepest = nest(rig, "/r", fsr::kMaxPositionDepth, name);
+    rig.fs.add_dir(deepest + "/past");
+    REQUIRE(deepest.size() + 5 > kMaxGapPathBytes);
+    const Run run = search(rig, kCtl, "/r");
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(count_rows(run, "gaps_dropped|1") == 1);
+    CHECK_FALSE(complete(run));
+}
+
+TEST_CASE("file_search driver: a depth gap in the first unit of an all-volumes plan keeps the final verdict partial",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/", "ext4", "8:1").add("/data", "ext4", "8:2");
+    rig.fs.dirs["/"] = {{"d", Type::dir}, {"data", Type::dir}};
+    rig.fs.add_dir("/data");
+    const std::string deepest = nest(rig, "", fsr::kMaxPositionDepth, "d");
+    rig.fs.add_dir(deepest + "/past");
+    rig.fs.add_file("/data/yuzu-fs-control-1.bin", "");
+    const Run run = search(rig, kCtl, std::string{fsr::kAllVolumesRoot});
+    REQUIRE(run.slices.size() == 2); // one unit per slice
+    CHECK(found(run) == Strs{"/data/yuzu-fs-control-1.bin"});
+    CHECK(rows_of_kind(Run{{run.slices[0]}}, "gap|") == Strs{"gap|" + deepest + "/past|depth"});
+    CHECK(rows_of_kind(Run{{run.slices[1]}}, "gap|").empty()); // the last unit has none of its own
+    CHECK_FALSE(complete(run));
+    const std::string coverage = row_of(run.last(), "coverage|");
+    CHECK(starts(coverage, "coverage|partial|"));
+    CHECK(coverage.find("prior_gaps=1") != std::string::npos);
 }
 
 TEST_CASE("file_search driver: the byte budget ends a slice before a row would overflow, trailer and cursor intact",
@@ -1830,6 +2197,147 @@ TEST_CASE("file_search driver: a changed unit set between slices ends the search
     CHECK(starts(row_of(two, "search|"), "search|failed|mount_table_changed|"));
 }
 
+/// Two lettered NTFS volumes, a control file on each, searched as every volume: C: is unit 0, D: unit 1.
+void two_volume_world(Rig& rig) {
+    rig.b.os = Os::windows;
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6");
+    rig.fs.add_file("/C:/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/D:/yuzu-fs-control-2.bin", "");
+}
+
+const std::string kAllVolumes{fsr::kAllVolumesRoot};
+
+TEST_CASE("file_search driver: an all-volumes volume that appears, vanishes or is re-pointed ends the search mount_table_changed",
+          "[file_search][file_search_driver]") {
+    enum class Change { appears, vanishes, repointed, unreadable };
+    for (const Change change : {Change::appears, Change::vanishes, Change::repointed, Change::unreadable}) {
+        INFO(static_cast<int>(change));
+        Rig rig;
+        two_volume_world(rig);
+        const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+        REQUIRE_FALSE(one.cursor.empty());
+        rig.mounts = Mounts{};
+        switch (change) {
+        case Change::appears:
+            rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6").add("/E:", "NTFS", "0:7");
+            break;
+        case Change::vanishes:
+            rig.mounts.add("/C:", "NTFS", "0:5");
+            break;
+        case Change::repointed: // D: is a different volume on the second read
+            rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:60");
+            break;
+        case Change::unreadable: // D: identified on the first read, its facts do not answer on the second: never read as unchanged
+            rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "unreadable", "0:6");
+            break;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) { // the old cursor stays refused
+            const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+            CHECK(two.status == Status::failed);
+            CHECK(two.reason == "mount_table_changed");
+            CHECK(two.cursor.empty());
+            CHECK(count_rows(Run{{two}}, "match|") == 0);
+        }
+    }
+}
+
+TEST_CASE("file_search driver: an unreadable Windows volume is reported volume_unreadable and the others are searched, partial",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", std::string(fsr::kUnreadableVolume), "0:0").add("/E:", "NTFS", "0:7");
+    rig.fs.add_file("/E:/yuzu-fs-control-3.bin", "");
+    const Run run = search(rig, kCtl, kAllVolumes);
+    CHECK(found(run) == Strs{"/C:/yuzu-fs-control-1.bin", "/E:/yuzu-fs-control-3.bin"});
+    CHECK(count_rows(run, "volume|/D:|unreadable|not_searched|volume_unreadable|") == 1);
+    CHECK(rig.legs == Strs{"/C:", "/E:"}); // D: is never walked
+    CHECK_FALSE(complete(run));
+    CHECK(run.last().status == Status::ok);
+}
+
+TEST_CASE("file_search driver: a refused volume appearing mid all-volumes search is re-reported and the search continues",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    rig.mounts.add("/E:", "removable", "0:7");
+    const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+    CHECK(two.status == Status::ok);
+    CHECK(count_rows(Run{{two}}, "volume|/E:|removable|not_searched|fstype_not_allowed|") == 1);
+    CHECK(count_rows(Run{{two}}, "match|") == 1);
+    CHECK_FALSE(starts(row_of(two, "coverage|"), "coverage|complete|")); // the refused volume reads partial
+}
+
+TEST_CASE("file_search driver: one of several all-volumes units flipping its source is mount_table_changed, never source_changed",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    rig.mounts = Mounts{};
+    rig.mounts.add("/C:", "NTFS", "0:5").add("/D:", "NTFS", "0:6", "/", std::string(kNtfsEnumSource)); // only D: flips
+    const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+    CHECK(two.status == Status::failed);
+    CHECK(two.reason == "mount_table_changed"); // the swapped-source hash is exact for a one-unit plan only
+    CHECK(two.cursor.empty());
+}
+
+TEST_CASE("file_search driver: a cursor issued under another key is bad_cursor for an all-volumes search",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    const SliceResult one = checked_slice(make_request(kCtl, kAllVolumes), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    rig.b.cursor_key = test_key(0x43); // another process: every earlier cursor is refused before the slot
+    rig.mount_reads = 0;
+    const SliceResult two = checked_slice(make_request(kCtl, kAllVolumes, "files", one.cursor), rig.b);
+    CHECK(two.status == Status::invalid);
+    CHECK(two.reason == "bad_cursor");
+    CHECK(rig.mount_reads == 0);
+}
+
+TEST_CASE("file_search driver: a gap in the first all-volumes unit with a clean second one ends partial",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    two_volume_world(rig);
+    rig.fs.dangling_dir("/C:/bad"); // a folder of unit 0 that cannot be listed
+    const Run run = search(rig, kCtl, kAllVolumes);
+    REQUIRE(run.slices.size() == 2);
+    CHECK(found(run) == Strs{"/C:/yuzu-fs-control-1.bin", "/D:/yuzu-fs-control-2.bin"});
+    CHECK(row_of(run.slices[0], "gap|") == "gap|/C:/bad|dir_unreadable");
+    CHECK(row_of(run.slices[1], "volume|").find("volume|/D:|NTFS|complete|none|") == 0); // the clean unit
+    CHECK_FALSE(complete(run));                                                         // the gap is carried to the end
+    CHECK(row_of(run.last(), "coverage|").find("prior_gaps=1") != std::string::npos);
+}
+
+TEST_CASE("file_search driver: an unreadable or malformed mount table is a failed all-volumes search, never an empty plan",
+          "[file_search][file_search_driver]") {
+    Rig absent;
+    two_volume_world(absent);
+    absent.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    Rig malformed;
+    two_volume_world(malformed);
+    malformed.b.read_mounts = [&malformed](const std::string&) {
+        auto table = malformed.mounts.table();
+        table.malformed = 1;
+        return std::optional<yuzu::shared::MountTable>(std::move(table));
+    };
+    Rig empty;
+    two_volume_world(empty);
+    empty.mounts = Mounts{};
+    for (Rig* rig : {&absent, &malformed, &empty}) {
+        const SliceResult r = checked_slice(make_request(kCtl, kAllVolumes), rig->b);
+        CHECK(r.status == Status::failed);
+        CHECK(r.reason == "mount_table_unreadable");
+        CHECK(r.cursor.empty());
+        CHECK(count_rows(Run{{r}}, "match|") == 0);
+        CHECK_FALSE(rig->slot.load());
+    }
+}
+
 TEST_CASE("file_search driver: a refused mount appearing between slices is reported, counted and does not end the search",
           "[file_search][file_search_driver]") {
     Rig rig;
@@ -1856,6 +2364,32 @@ TEST_CASE("file_search driver: a refused mount appearing between slices is repor
     CHECK(three.cursor.empty());
     CHECK(count_rows(Run{{three}}, "volume|/r/tmpx|") == 0); // not re-emitted: the set did not change again
     CHECK_FALSE(starts(row_of(three, "coverage|"), "coverage|complete|"));
+}
+
+TEST_CASE("file_search driver: volumes dropped by the cap keep a later slice partial when the table shrinks",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    // only searched volumes, so nothing but the drop itself can make the verdict partial: 71 units, 64 planned
+    const auto add = [&rig](int i) {
+        const std::string mp = "/r/u" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+        rig.mounts.add(mp, "ext4", "8:" + std::to_string(20 + i));
+        rig.fs.add_file(mp + "/yuzu-fs-control.bin", "");
+    };
+    for (int i = 0; i < 63; ++i)
+        add(i);
+    const std::string within_cap = rig.mounts.text;
+    for (int i = 63; i < 70; ++i)
+        add(i);
+    const Run run = search(rig, kCtl, "/r", "files", [&](std::size_t slice) {
+        if (slice != 0)
+            rig.mounts.text = within_cap; // the volumes past the cap go away: the same trees, nothing dropped now
+    });
+    REQUIRE(run.slices.size() == 64);
+    CHECK(run.last().status == Status::ok);
+    CHECK(run.last().cursor.empty());
+    CHECK(count_rows(Run{{run.slices.front()}}, "volumes_dropped|") == 1);
+    CHECK(count_rows(Run{{run.last()}}, "volumes_dropped|") == 0);
+    CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 
 TEST_CASE("file_search driver: a resumed slice whose unit root can no longer be listed completes with one gap and a partial verdict",
@@ -2070,15 +2604,6 @@ RunOutcome<WorkResult> bounded_100ms(std::chrono::milliseconds, std::function<Wo
         out.status = RunStatus::rejected;
         break;
     }
-    return out;
-}
-
-std::vector<std::string> rows_of_kind(const Run& run, const std::string& prefix) {
-    std::vector<std::string> out;
-    for (const auto& s : run.slices)
-        for (const auto& row : s.rows)
-            if (starts(row, prefix))
-                out.push_back(row);
     return out;
 }
 
@@ -2621,6 +3146,108 @@ TEST_CASE("file_search driver: a cursor is bound to the filter it was issued und
     const auto added = parse_request("/r", kCtl, "files", unfiltered.cursor, fsr::byte_exact(), &normalise_root, ">=5", "", true);
     REQUIRE(added.has_value());
     CHECK(checked_slice(*added, plain.b).reason == "bad_cursor");
+}
+
+TEST_CASE("file_search driver: a product filter is a glob over the declared name, through the walk",
+          "[file_search][file_search_driver][product]") {
+    const auto rig_of = [] {
+        auto rig = std::make_unique<Rig>();
+        for (const char* n : {"a", "b", "c", "d"})
+            rig->fs.add_file(std::string("/r/yuzu-fs-control-") + n + ".bin", "");
+        rig->version_override = [](const std::string& p) {
+            if (p.ends_with("-a.bin"))
+                return declares({1}, "Microsoft Office Professional");
+            if (p.ends_with("-b.bin"))
+                return declares({1}, "Microsoft Word");
+            if (p.ends_with("-c.bin"))
+                return declares({1}, "OFFICE");
+            return declares({1}); // no product
+        };
+        return rig;
+    };
+    const auto names_for = [&](const std::string& product) {
+        const auto rig = rig_of();
+        const Run run = search_filtered(*rig, kCtl, "", product);
+        CHECK(count_rows(run, "gap|") == 0);
+        CHECK(complete(run));
+        return found(run);
+    };
+    CHECK(names_for("*OFFICE*") == Strs{"/r/yuzu-fs-control-a.bin", "/r/yuzu-fs-control-c.bin"});
+    CHECK(names_for("office") == Strs{"/r/yuzu-fs-control-c.bin"}); // no wildcard: equal, not a fragment
+    CHECK(names_for("Microsoft ?ord") == Strs{"/r/yuzu-fs-control-b.bin"});
+    CHECK(names_for("microsoft*") == Strs{"/r/yuzu-fs-control-a.bin", "/r/yuzu-fs-control-b.bin"});
+    CHECK(names_for("*").size() == 3); // every file that declares a product; the one that declares none is no match
+}
+
+TEST_CASE("file_search driver: a product name too long to judge is a gap, never a miss",
+          "[file_search][file_search_driver][product]") {
+    Rig rig;
+    for (const char* n : {"over", "hit", "miss", "stale"})
+        rig.fs.add_file(std::string("/r/yuzu-fs-control-") + n + ".bin", "");
+    rig.version_override = [](const std::string& p) {
+        if (p.ends_with("-over.bin"))
+            return declares_over({1});
+        if (p.ends_with("-hit.bin"))
+            return declares({1}, "Microsoft Office");
+        if (p.ends_with("-miss.bin"))
+            return declares({1}, "Microsoft Word");
+        return declares_over({2}); // over-long too, but its version fails first
+    };
+    const Run run = search_filtered(rig, kCtl, "=1", "*office*");
+    CHECK(found(run) == Strs{"/r/yuzu-fs-control-hit.bin"});
+    CHECK(count_rows(run, "gap|/r/yuzu-fs-control-over.bin|version_unreadable") == 1);
+    CHECK(count_rows(run, "gap|") == 1); // not the miss, and not the file whose version is no match
+    CHECK_FALSE(complete(run));
+    // a search with no product filter does not judge the product: the version alone reports the over-long file
+    Rig plain;
+    plain.fs.add_file("/r/yuzu-fs-control-over.bin", "");
+    plain.version_override = [](const std::string&) { return declares_over({1}); };
+    const Run no_product = search_filtered(plain, kCtl, "=1");
+    CHECK(found(no_product) == Strs{"/r/yuzu-fs-control-over.bin"});
+    CHECK(count_rows(no_product, "gap|") == 0);
+    CHECK(complete(no_product));
+}
+
+TEST_CASE("file_search driver: a cursor is bound to the product pattern it was issued under",
+          "[file_search][file_search_driver][product]") {
+    Rig rig;
+    for (const char* n : {"1", "2", "3"})
+        rig.fs.add_file(std::string("/r/yuzu-fs-control-") + n + ".bin", "");
+    rig.version_override = [](const std::string&) { return declares({5}, "Microsoft Office"); };
+    rig.b.limits.max_rows = 1; // one match per slice, so the first slice issues a cursor
+    const SliceResult first = checked_slice(make_filtered(kCtl, "", "*office*"), rig.b);
+    REQUIRE(first.status == Status::ok);
+    REQUIRE_FALSE(first.cursor.empty());
+    const auto status_with = [&](const std::string& product) {
+        const auto req =
+            parse_request("/r", kCtl, "files", first.cursor, fsr::byte_exact(), &normalise_root, "", product, true);
+        REQUIRE(req.has_value());
+        return checked_slice(*req, rig.b);
+    };
+    CHECK(status_with("*OFFICE*").status == Status::ok); // the same pattern, any case: the control
+    CHECK(status_with("*offic?").reason == "bad_cursor"); // another pattern
+    CHECK(status_with("office").reason == "bad_cursor");  // the same word without its wildcards
+    CHECK(status_with("*office").reason == "bad_cursor");
+}
+
+TEST_CASE("file_search driver: the per-directory cap counts reported matches whichever filter rejects a name",
+          "[file_search][file_search_driver][product]") {
+    Rig rig;
+    // 1,200 name matches in one directory: 0-399 fail the product glob, 400-799 fail the version, 800-899 hold
+    // both and 900-1199 fail both. Only the 100 reported count toward the cap of 500.
+    for (int i = 0; i < 1200; ++i)
+        rig.bulk_file("/r", "yuzu-fs-control-" + std::to_string(1000 + i) + ".bin");
+    rig.version_override = [](const std::string& p) {
+        const int n = std::stoi(p.substr(p.size() - 8, 4)) - 1000;
+        const bool product_ok = n >= 400 && n < 900;
+        const bool version_ok = n < 400 || (n >= 800 && n < 900);
+        return declares({version_ok ? 1u : 2u}, product_ok ? "Microsoft Office" : "Microsoft Word");
+    };
+    rig.b.limits.max_rows = 100'000;
+    const Run run = search_filtered(rig, kCtl, "=1", "*office*");
+    CHECK(found(run).size() == 100);
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
 }
 
 // ---- the device load check ----
@@ -3414,6 +4041,43 @@ TEST_CASE("file_search driver: the NTFS source composes with a version and a pro
     CHECK_FALSE(complete(all));
 }
 
+TEST_CASE("file_search driver: the NTFS source judges a product glob and reports a name too long to judge as a gap",
+          "[file_search][file_search_driver][ntfs][product]") {
+    const std::string one = "/C:/a/yuzu-fs-control-1.bin", two = "/C:/a/yuzu-fs-control-2.bin",
+                      three = "/C:/a/yuzu-fs-control-3.bin", four = "/C:/b/yuzu-fs-control-4.bin";
+    NtfsRig n;
+    n.record(0, 100, 20, "/a/yuzu-fs-control-1.bin");
+    n.record(0, 100, 21, "/a/yuzu-fs-control-2.bin");
+    n.record(0, 100, 22, "/a/yuzu-fs-control-3.bin");
+    n.record(0, 100, 23, "/b/yuzu-fs-control-4.bin");
+    n.rig.version_override = [&](const std::string& p) {
+        if (p == one)
+            return declares({1}, "Microsoft Office 2021");
+        if (p == two)
+            return declares({1}, "Microsoft Word");
+        if (p == three)
+            return declares_over({1});
+        return declares({1}, "OFFICE");
+    };
+    const Run run = search_filtered(n.rig, kCtl, "", "*office*", "/C:");
+    REQUIRE(run.last().status == Status::ok);
+    CHECK(found(run) == Strs{one, four});
+    CHECK(count_rows(run, "version|") == 2);
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|" + three + "|version_unreadable"});
+    CHECK_FALSE(complete(run));
+    CHECK(n.rig.version_calls == Strs{one, two, three, four}); // each name match once
+    CHECK(n.rig.fs.listed.empty());                            // nothing was walked
+
+    // no wildcard: only the name equal to the filter, case aside
+    NtfsRig exact;
+    exact.record(0, 100, 20, "/a/yuzu-fs-control-1.bin");
+    exact.record(0, 100, 21, "/a/yuzu-fs-control-2.bin");
+    exact.rig.version_override = [](const std::string& p) {
+        return p.ends_with("-1.bin") ? declares({1}, "Microsoft Office") : declares({1}, "Microsoft Office 2021");
+    };
+    CHECK(found(search_filtered(exact.rig, kCtl, "", "MICROSOFT OFFICE", "/C:")) == Strs{one});
+}
+
 TEST_CASE("file_search driver: the volume row names the NTFS source, and a walked unit's row is unchanged",
           "[file_search][file_search_driver][ntfs]") {
     NtfsRig n;
@@ -3674,6 +4338,23 @@ TEST_CASE("file_search driver: an NTFS match deeper than the walk enters is a de
     const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
     CHECK(found(Run{{r}}) == Strs{"/C:" + deep + "/yuzu-fs-control-1.bin"});
     CHECK(rows_of_kind(Run{{r}}, "gap|") == Strs{"gap|/C:" + deep + "/e|depth"});
+}
+
+TEST_CASE("file_search driver: an NTFS depth gap names the folder at the boundary, however far below it the match lies",
+          "[file_search][file_search_driver][ntfs]") {
+    std::string deep;
+    for (std::size_t i = 0; i < fsr::kMaxPositionDepth; ++i)
+        deep += "/d";
+    NtfsRig n;
+    n.record(0, 100, 20, deep + "/e/yuzu-fs-control-1.bin");         // one level past the limit: the folder itself
+    n.record(0, 100, 21, deep + "/e/f/yuzu-fs-control-2.bin");       // two past it
+    n.record(0, 100, 22, deep + "/e/f/g/h/yuzu-fs-control-3.bin");   // four past it
+    n.record(0, 100, 23, deep + "/other/x/yuzu-fs-control-4.bin");   // a second boundary folder
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    CHECK(found(Run{{r}}).empty());
+    // one gap per boundary folder, named the way a walk of the volume names it, sorted by the gap list
+    CHECK(sorted(rows_of_kind(Run{{r}}, "gap|")) ==
+          Strs{"gap|/C:" + deep + "/e|depth", "gap|/C:" + deep + "/other|depth"});
 }
 
 TEST_CASE("file_search driver: the NTFS source shares the walk's kinds, pattern and per-directory rules",

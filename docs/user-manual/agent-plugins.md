@@ -43,7 +43,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `firmware_posture` | ✅ 🟡 🟡 | Reports firmware/BIOS vendor, version, release date and update-pending posture | [README](../../agents/plugins/firmware_posture/README.md) |
 | `hardware` | ✅ ✅ ✅ | Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, drivers, chassis, baseboard, swap, machine id | [README](../../agents/plugins/hardware/README.md) |
 | `http_client` | ✅ ✅ ✅ | HTTP client — download files, GET/HEAD requests with hash verification (no shell-out) | [README](../../agents/plugins/http_client/README.md) |
-| `imprint` | ✅ ✅ ✅ | Retained file identity index kept on each device: owner-only store, byte budget with eviction, and a local switch (indexes nothing yet) | [README](../../agents/plugins/imprint/README.md) |
+| `imprint` | ✅ ✅ ✅ | Retained file identity index kept on each device: owner-only store, byte budget with eviction, a local switch, and the baseline that walks the device's local volumes and hashes their files under the governor | [README](../../agents/plugins/imprint/README.md) |
 | `installed_apps` | ✅ ✅ ✅ | Inventories installed applications and queries by name | [README](../../agents/plugins/installed_apps/README.md) |
 | `interaction` | ✅ ✅ ✅ | Desktop user interaction — notifications, message boxes, input dialogs, surveys, DND | [README](../../agents/plugins/interaction/README.md) |
 | `ioc` | ✅ ✅ ✅ | Indicator of Compromise checking — match IOCs against local endpoint state | [README](../../agents/plugins/ioc/README.md) |

@@ -65,8 +65,11 @@
 // header, never silent misbehaviour.
 
 #include "http_route_sink.hpp"
+#include "request_credential_pin.hpp"
 
 #include <httplib.h>
+
+#include <functional>
 
 #include <memory>
 #include <regex>
@@ -187,11 +190,20 @@ public:
 
             auto res = std::make_unique<httplib::Response>();
             res->status = 200;
+            // As in the server: one credential for the whole request (pre-routing to
+            // post-routing), and none carried to the next one.
+            const yuzu::server::request_pin::RequestScope pin_scope;
+            if (pre_routing)
+                pre_routing(req);
             route.handler(req, *res);
             return res;
         }
         return nullptr;
     }
+
+    /// Runs inside the request's pin scope, before the handler: stands in for what the server's
+    /// pre-routing resolved.
+    std::function<void(const httplib::Request&)> pre_routing;
 
     /// Sent with every dispatch before per-call headers (which override by name).
     std::unordered_map<std::string, std::string> default_headers;
@@ -274,6 +286,59 @@ inline std::string drain_chunked_provider_once(httplib::Response& res) {
     if (res.content_provider_)
         res.content_provider_(0, 0, sink);
     return out;
+}
+
+/// What one invocation of a chunked content provider did: the bytes it wrote, the bool it
+/// returned, and whether it called `sink.done()`. `drain_chunked_provider_once` discards the last
+/// two, which are exactly how a provider ends a body: `done()` then `true` is a clean chunked
+/// terminator, `false` without `done()` is a truncated body (`Error::Canceled`), and `true`
+/// without `done()` keeps the body open for another call.
+struct ChunkedProviderRun {
+    std::string body;
+    bool returned{false};   ///< the provider's return value
+    bool done_called{false}; ///< whether it called `sink.done()`
+};
+
+/// As `drain_chunked_provider_once`, but also reports the provider's return value and whether it
+/// called `done()`. Same preconditions and the same unmodelled behaviour (transfer-encoding
+/// framing, a second invocation, a slow reader). A response with no chunked provider reports
+/// `returned == false` and an empty body.
+inline ChunkedProviderRun drive_chunked_provider_once(httplib::Response& res) {
+    ChunkedProviderRun run;
+    httplib::DataSink sink;
+    sink.write = [&run](const char* d, size_t n) {
+        run.body.append(d, n);
+        return true;
+    };
+    sink.is_writable = [] { return true; };
+    sink.done = [&run] { run.done_called = true; };
+    if (res.content_provider_)
+        run.returned = res.content_provider_(0, 0, sink);
+    return run;
+}
+
+/// As `drive_chunked_provider_once`, with `after_write(n)` run after the n-th sink write: what a
+/// slow socket looks like from the stream authority watch's side.
+inline ChunkedProviderRun
+drive_chunked_provider_with_hook(httplib::Response& res,
+                                 const std::function<void(int)>& after_write) {
+    ChunkedProviderRun run;
+    int writes = 0;
+    httplib::DataSink sink;
+    sink.write = [&](const char* d, size_t n) {
+        run.body.append(d, n);
+        after_write(++writes);
+        return true;
+    };
+    sink.is_writable = [] {
+        return true;
+    };
+    sink.done = [&run] {
+        run.done_called = true;
+    };
+    if (res.content_provider_)
+        run.returned = res.content_provider_(0, 0, sink);
+    return run;
 }
 
 } // namespace yuzu::server::test

@@ -592,6 +592,14 @@ TEST_CASE("validate_spec bounds the root: non-empty, at most 4,096 bytes, plain 
           SpecDecision::invalid_root);
 }
 
+TEST_CASE("validate_spec accepts the all-volumes root and a volume-label root", "[file_search_job]") {
+    // The agent is the authority for what a root means; the server holds only the shape.
+    CHECK(validate_spec("*", "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec("*", "*.log", "files") == SpecDecision::ok);
+    CHECK(validate_spec("/C:", "*.log", "") == SpecDecision::ok);
+    CHECK(validate_spec("/", "*.log", "") == SpecDecision::ok);
+}
+
 TEST_CASE("validate_spec bounds the pattern: non-empty, at most 128 bytes, plain text",
           "[file_search_job]") {
     CHECK(kMaxPatternBytes == 128);

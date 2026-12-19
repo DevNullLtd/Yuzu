@@ -328,6 +328,26 @@ TEST_CASE("a caller queued behind a call that times out is answered Abandoned",
     CHECK(recovers(slot));
 }
 
+TEST_CASE("a set give_up flag ends the wait for a stalled call long before its deadline",
+          "[bounded_os_call][agent]") {
+    static yuzu::agent::SingleFlightSlot slot;
+    Gate gate;
+    const yuzu::test::ScopeExit open_gate{[&] { gate.open(); }};
+    const std::atomic<bool> stop{true};
+    yuzu::test::must_return_within(20s, "the given-up call", [&] {
+        const auto r = yuzu::agent::detail::bounded_single_flight(
+            slot, std::chrono::minutes{10}, yuzu::agent::SlotWait::none,
+            [opened = gate.opened] {
+                opened.wait();
+                return 1;
+            },
+            &stop);
+        CHECK(r.status == yuzu::agent::BoundedStatus::TimedOut);
+        CHECK_FALSE(r.value);
+    });
+    CHECK(slot.try_acquire().result == yuzu::agent::SingleFlightSlot::Acquire::abandoned);
+}
+
 TEST_CASE("a Rejected admission leaves the slot free", "[bounded_os_call][agent]") {
     using yuzu::shared::detail::g_outstanding_bounded_calls;
     using yuzu::shared::detail::kMaxOutstandingBoundedCalls;

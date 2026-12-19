@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -44,8 +45,9 @@ inline constexpr int kMaxCoalesceDirs = 4096;
 /// is not coalesced and the volume reads capped, exactly as for the directory bound. It bounds the
 /// work a join waits for to one batch or one coalesce of this many names.
 inline constexpr int64_t kMaxCoalesceNames = 4096;
-/// Names removed per statement batch while a coalesced subtree is emptied.
-inline constexpr int64_t kCoalesceBatchRows = 1000;
+/// Names removed per transaction while a coalesced subtree is emptied: a batch of this size keeps the
+/// transaction's log inside kWalAllowanceBytes (500 names wrote 12 MiB on a store of 4 million files).
+inline constexpr int64_t kCoalesceBatchRows = 500;
 
 /// Raw storage figures, read in one pass. The shape of echo_db.hpp's StorageBytes, kept local so
 /// this plugin does not edit an Echo file (the shared home is a recorded follow-up).
@@ -156,9 +158,47 @@ struct BudgetInputs {
     return IndexingState::active;
 }
 
+/// The one spelling of a stored scope path: '/' separates the names on every OS, and a name is
+/// plain bytes (UTF-8) that no path library converts. The walker, the exclusion list, the coverage
+/// rows and the pending-file paths all read it.
+inline constexpr char kScopeSep = '/';
+
+/// `base` with `name` below it: one separator, none doubled when `base` already ends with one
+/// (a volume root such as "/" or "C:/").
+[[nodiscard]] inline std::string join_scope(std::string_view base, std::string_view name) {
+    std::string out{base};
+    if (out.empty() || out.back() != kScopeSep)
+        out += kScopeSep;
+    out += name;
+    return out;
+}
+
+/// The names of `path` below `root`, top down: empty when `path` is `root` or is not below it
+/// (the comparison is on a component boundary, byte for byte, as the stored names are).
+[[nodiscard]] inline std::vector<std::string> names_below(std::string_view path, std::string_view root) {
+    while (root.size() > 1 && root.back() == kScopeSep)
+        root.remove_suffix(1);
+    std::vector<std::string> names;
+    if (root.empty() || path.size() <= root.size() || path.substr(0, root.size()) != root)
+        return names;
+    std::string_view rest = path.substr(root.size());
+    if (root.back() != kScopeSep) {
+        if (rest.front() != kScopeSep)
+            return names;
+        rest.remove_prefix(1);
+    }
+    for (std::size_t from = 0; from < rest.size();) {
+        const std::size_t cut = std::min(rest.find(kScopeSep, from), rest.size());
+        if (cut > from)
+            names.emplace_back(rest.substr(from, cut - from));
+        from = cut + 1;
+    }
+    return names;
+}
+
 namespace detail {
-inline std::string_view strip_trailing(std::string_view p, char sep) noexcept {
-    while (!p.empty() && p.back() == sep)
+inline std::string_view strip_trailing(std::string_view p) noexcept {
+    while (!p.empty() && p.back() == kScopeSep)
         p.remove_suffix(1);
     return p;
 }
@@ -171,13 +211,12 @@ inline std::string_view strip_trailing(std::string_view p, char sep) noexcept {
 /// coverage row for the whole volume would hide which subtrees were lost. nullopt means no group
 /// may be replaced and the caller stops admission.
 [[nodiscard]] inline std::optional<std::string>
-choose_coalesce_parent(const std::vector<std::string>& evicted_paths, std::string_view volume_root,
-                       char sep) {
-    const std::string_view root = detail::strip_trailing(volume_root, sep);
+choose_coalesce_parent(const std::vector<std::string>& evicted_paths, std::string_view volume_root) {
+    const std::string_view root = detail::strip_trailing(volume_root);
     std::map<std::string, std::size_t> groups;
     for (const auto& path : evicted_paths) {
-        const std::string_view p = detail::strip_trailing(path, sep);
-        const std::size_t cut = p.rfind(sep);
+        const std::string_view p = detail::strip_trailing(path);
+        const std::size_t cut = p.rfind(kScopeSep);
         if (cut == std::string_view::npos || p.size() <= root.size() ||
             p.substr(0, root.size()) != root)
             continue;

@@ -295,12 +295,17 @@ TEST_CASE("fix wiring: a stalled write makes its current rule unhealthy", "[guar
     CHECK(j.rt->report_fix_stalled("r1", 999));
     CHECK(j.rt->report_fix_stalled("nope", held[0].generation));
     CHECK(drain_all(*j.rt).empty());
+    const auto before = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
     CHECK(j.rt->report_fix_stalled("r1", held[0].generation));
     const auto sent = drain_all(*j.rt);
     REQUIRE(sent.size() == 1);
     CHECK(sent[0].domain == OutboxDomain::Health);
     CHECK_FALSE(sent[0].healthy);
     CHECK(sent[0].rule_id == "r1");
+    // Not truncated to the millisecond, which would sort it before a drift just made.
+    CHECK(sent[0].enqueued_ns >= before);
     j.rt->set_fix_observer({});
 }
 

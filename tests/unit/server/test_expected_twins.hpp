@@ -57,6 +57,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // (rest_api_v1.cpp) and legacy GET /api/executions/{id}/children
     // (execution_routes.cpp) handlers' shared (securable, operation) gate.
     {"get_execution_children", "Execution", "Read", true},
+    // Pinned against GET /api/v1/executions/{id}/targets (rest_api_v1.cpp).
+    {"get_execution_targets", "Execution", "Read", true},
     // #4029 (api-parity Batch A content/catalog half): instruction-definition
     // read twins, pinned against instruction_definition_model.hpp / the new
     // GET /api/v1/instructions* routes (rest_api_v1.cpp).

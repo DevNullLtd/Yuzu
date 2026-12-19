@@ -1144,6 +1144,18 @@ private:
 /// where consumers satisfying this test are tracked, not a hardcoded count
 /// in this comment.
 ///
+/// ONE EXCEPTION to that test and to the one-snapshot condition:
+/// `AuthRoutes::stream_authorities` (in its `read_stream_scope`), the recheck of an already open
+/// SSE stream (#7815). It samples the label before AND after the fleet-read gate, and if either
+/// sample is `kDegraded` it turns a `Forbidden` into `Degraded` and marks a narrowed admit as from
+/// a stale view
+/// (`authz::stale_view_unreliable`). So it DOES change what is acted on: a marked admit equal to
+/// the attach-time scope confirms the stream, and a different one is not acted on. It adds no admit
+/// at attach. Its effect on an open stream with a different answer is to CONTINUE it, with the
+/// scope it attached with (possibly wider than that narrowed answer), until the grace runs out:
+/// about 40 s from the last good refresh (the 5 s stale bound, then `kStreamRecheckGrace` 30 s
+/// and `kStreamRecheckGraceJitterMax` up to 5 s).
+///
 /// PRIMARY use: an AUDIT-FACING label for export/evidence surfaces
 /// (`access_review_model.cpp`, A3, the Periodic Access Review export, SOC 2
 /// CC6.2). An auditor reading an evidence export needs the distinction a

@@ -1,0 +1,328 @@
+#pragma once
+
+/**
+ * open_descriptor_probe_lane.hpp -- one probe thread for the queries on a duplicated File handle.
+ * A query on a file opened for synchronous I/O waits for as long as another thread's operation on
+ * it does, and cannot be cancelled. Internal to agent-core; std only, so it is tested on every
+ * host.
+ *
+ * The job owns what it queries. It is a local of the lane thread, destroyed there after its last
+ * use and before its answer is posted, so nothing is released under a running query and no other
+ * thread releases it: releasing can block too. The lane makes a job only once a thread can take it,
+ * so the caller never holds what a job owns. The thread is detached and never joined, holds its own
+ * state, logs nothing and touches no object with static storage.
+ *
+ * A probe with no answer inside its stall wait retires its thread: its probe is listed as stuck,
+ * and the thread is counted as parked until its job is destroyed. The probe is unlisted when its
+ * query returns, before the job is destroyed; a retire that lands while the job is being destroyed
+ * lists it until that destruction ends. The thread ends by itself and posts nothing; the next ask
+ * starts another. The parked count is capped, so a lane never gathers stuck threads without limit.
+ *
+ * A duplicate is itself a handle, of the process that reads. A job names its own in the registry
+ * (HeldProbeHandle), and every lane of that registry reads it as stuck while it is named, so no
+ * listing duplicates or queries a duplicate a probe holds, parked or running.
+ */
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <iterator>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+namespace yuzu::agent::detail {
+
+/// What names the object one probe asks about.
+struct ProbeKey {
+    std::uint64_t object{0};  ///< kernel object address, 0 when the caller may not read it
+    std::uint32_t pid{0};     ///< the process that holds the handle
+    std::uint64_t created{0}; ///< that process's creation stamp
+    std::uint64_t value{0};   ///< the handle value in that process
+};
+
+/// Whether two keys name one stuck object. Without an address, only the same handle of the same
+/// process matches, and the creation stamp tells a reused pid apart. An address names one object
+/// for as long as a duplicate of it is held, but a key's address is the handle snapshot's: a value
+/// reused before the duplicate was made (ADR-3012 D3, race W7) lists the probe under the earlier
+/// object's address, so another object there can read stuck until the probe ends.
+constexpr bool same_stuck_object(const ProbeKey& a, const ProbeKey& b) noexcept {
+    if (a.object != 0 && b.object != 0)
+        return a.object == b.object;
+    return a.pid == b.pid && a.created == b.created && a.value == b.value;
+}
+
+enum class ProbeMiss {
+    stalled, ///< no answer inside the stall wait
+    no_lane, ///< no thread could take a job (the parked cap, or none starts), so none was made
+    no_job   ///< the factory answered nothing
+};
+
+/// Starts a thread that runs `body` and is never joined. Throws when the OS cannot start one.
+using ProbeThreadStart = std::function<void(std::function<void()> body)>;
+
+inline void start_detached_probe_thread(std::function<void()> body) {
+    std::thread(std::move(body)).detach();
+}
+
+/// The parked threads of every lane given it, their stuck probes, and how many lane threads exist.
+/// Each lane and each lane thread holds a reference, so it outlives a parked thread.
+class ProbeRegistry {
+public:
+    /// The retired threads whose job is not destroyed yet: what the cap counts.
+    [[nodiscard]] std::size_t parked() const {
+        const std::lock_guard lock{mutex_};
+        return parked_;
+    }
+    /// Whether a listed probe is of the object `key` names, or `key` is a handle some job holds
+    /// (the same pid and value). A probe is unlisted before its job releases what it holds, unless
+    /// the retire lands during that release: it then stays listed until the job is destroyed.
+    [[nodiscard]] bool stuck(const ProbeKey& key) const {
+        const std::lock_guard lock{mutex_};
+        return std::ranges::any_of(
+                   listed_,
+                   [&key](const ProbeKey& entry) { return same_stuck_object(entry, key); }) ||
+               std::ranges::any_of(held_, [&key](const ProbeKey& entry) {
+                   return entry.pid == key.pid && entry.value == key.value;
+               });
+    }
+    /// Names `node`'s one entry as held. The node exists beforehand, so this never allocates.
+    std::list<ProbeKey>::iterator hold(std::list<ProbeKey>& node) noexcept {
+        const std::lock_guard lock{mutex_};
+        held_.splice(held_.end(), node);
+        return std::prev(held_.end());
+    }
+    void forget(std::list<ProbeKey>::iterator entry) noexcept {
+        const std::lock_guard lock{mutex_};
+        held_.erase(entry);
+    }
+    /// Waits until no lane thread exists or `until` passes; returns how many still do.
+    [[nodiscard]] std::size_t wait_idle(std::chrono::steady_clock::time_point until) const {
+        std::unique_lock lock{mutex_};
+        changed_.wait_until(lock, until, [this] { return threads_ == 0; });
+        return threads_;
+    }
+    void thread_started() {
+        const std::lock_guard lock{mutex_};
+        ++threads_;
+    }
+    void thread_ended() noexcept {
+        const std::lock_guard lock{mutex_};
+        --threads_;
+        changed_.notify_all();
+    }
+    /// Counts one parked thread and lists `node`'s one entry. The node exists beforehand, so parking
+    /// never allocates.
+    std::list<ProbeKey>::iterator park(std::list<ProbeKey>& node) noexcept {
+        const std::lock_guard lock{mutex_};
+        ++parked_;
+        listed_.splice(listed_.end(), node);
+        return std::prev(listed_.end());
+    }
+    void unlist(std::list<ProbeKey>::iterator entry) noexcept {
+        const std::lock_guard lock{mutex_};
+        listed_.erase(entry);
+    }
+    /// Takes one parked thread out of the count.
+    void unpark() noexcept {
+        const std::lock_guard lock{mutex_};
+        --parked_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    mutable std::condition_variable changed_;
+    std::list<ProbeKey> listed_;
+    std::list<ProbeKey> held_; ///< only `pid` and `value` are set
+    std::size_t parked_{0};
+    std::size_t threads_{0};
+};
+
+/// The name of one duplicate a job holds, for as long as this lives. Built before the duplicate is
+/// made, so naming it never allocates. Its owner destroys it before the duplicate is closed: a
+/// value the OS reuses after the close is never skipped for it.
+class HeldProbeHandle {
+public:
+    explicit HeldProbeHandle(std::shared_ptr<ProbeRegistry> registry)
+        : registry_(std::move(registry)) {}
+    HeldProbeHandle(const HeldProbeHandle&) = delete;
+    HeldProbeHandle& operator=(const HeldProbeHandle&) = delete;
+    ~HeldProbeHandle() {
+        if (entry_)
+            registry_->forget(*entry_);
+    }
+    /// Once: `value` is the handle value in the process `pid`, the one that holds the duplicate.
+    void hold(std::uint32_t pid, std::uint64_t value) noexcept {
+        node_.front() = {.pid = pid, .value = value};
+        entry_ = registry_->hold(node_);
+    }
+
+private:
+    const std::shared_ptr<ProbeRegistry> registry_;
+    std::list<ProbeKey> node_ = std::list<ProbeKey>(1);
+    std::optional<std::list<ProbeKey>::iterator> entry_;
+};
+
+/// One lane thread counted in its registry for as long as this lives.
+struct ProbeThreadCount {
+    explicit ProbeThreadCount(std::shared_ptr<ProbeRegistry> r) : registry(std::move(r)) {
+        registry->thread_started();
+    }
+    ProbeThreadCount(const ProbeThreadCount&) = delete;
+    ProbeThreadCount& operator=(const ProbeThreadCount&) = delete;
+    ~ProbeThreadCount() { registry->thread_ended(); }
+
+    const std::shared_ptr<ProbeRegistry> registry;
+};
+
+/// One job at a time, from one caller thread. `Job::run(const std::atomic<bool>& retired) noexcept`
+/// answers; its destructor releases what the job owns. The thread starts at the first ask and ends
+/// when the lane is destroyed. `run` reads `retired` between its queries and stops once it is set.
+/// The cap on parked threads is read before each ask, so it is exact while one lane asks at a time.
+template <class Job> class ProbeLane {
+public:
+    using Answer = std::invoke_result_t<decltype(&Job::run), Job&, const std::atomic<bool>&>;
+    static_assert(std::is_nothrow_move_constructible_v<Job> &&
+                      std::is_nothrow_move_constructible_v<Answer>,
+                  "a throw on the detached thread ends the process");
+
+    ProbeLane(std::shared_ptr<ProbeRegistry> registry, std::size_t max_parked,
+              ProbeThreadStart start = start_detached_probe_thread)
+        : registry_(std::move(registry)), max_parked_(max_parked), start_(std::move(start)) {}
+    ProbeLane(const ProbeLane&) = delete;
+    ProbeLane& operator=(const ProbeLane&) = delete;
+
+    ~ProbeLane() {
+        if (!state_)
+            return;
+        const std::lock_guard lock{state_->mutex};
+        state_->stop = true;
+        state_->wake.notify_all();
+    }
+
+    /// Whether to skip `key` as stuck. Never waits and starts no thread.
+    [[nodiscard]] bool stuck(const ProbeKey& key) const { return registry_->stuck(key); }
+
+    /// Runs the job `make` answers on the lane thread. `make` is called only once a thread can take
+    /// that job, so the job's thread is the one that releases what it owns; it returns
+    /// `std::optional<Job>` and does not throw.
+    template <class Make>
+    std::expected<Answer, ProbeMiss> ask(const ProbeKey& key, std::chrono::milliseconds stall,
+                                         Make&& make) {
+        static_assert(std::is_nothrow_invocable_r_v<std::optional<Job>, Make&>,
+                      "a throw would release a half-made job on this thread");
+        if (registry_->parked() >= max_parked_ || (!state_ && !start()))
+            return std::unexpected(ProbeMiss::no_lane);
+        const std::shared_ptr<State> state = state_; // held past a retire
+        std::unique_lock lock{state->mutex};         // before the job: nothing may fail after it
+        std::optional<Job> made = make();
+        if (!made)
+            return std::unexpected(ProbeMiss::no_job);
+        state->job.emplace(std::move(*made));
+        state->wake.notify_all();
+        // An answer that is there when the wait ends is taken, however late.
+        if (!state->wake.wait_for(lock, stall, [&state] { return state->answer.has_value(); })) {
+            retire(*state, key);
+            return std::unexpected(ProbeMiss::stalled);
+        }
+        return *std::exchange(state->answer, std::nullopt);
+    }
+
+private:
+    /// Shared by the lane and its thread, so either may outlive the other.
+    struct State {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::optional<Job> job;       ///< handed over, not yet taken
+        std::optional<Answer> answer; ///< posted, not yet read
+        std::atomic<bool> retired{false};
+        bool stop{false};
+        std::list<ProbeKey> node = std::list<ProbeKey>(1); ///< moved to the registry at a retire
+        std::optional<std::list<ProbeKey>::iterator> listed; ///< its probe, while it is listed
+    };
+
+    /// The whole stall policy, under the lane's mutex: the thread is left to end by itself.
+    void retire(State& state, const ProbeKey& key) noexcept {
+        state.retired = true;
+        state.node.front() = key;
+        state.listed = registry_->park(state.node);
+        state_ = nullptr;
+    }
+
+    static void unlist(State& state, ProbeRegistry& registry) noexcept {
+        const std::lock_guard lock{state.mutex};
+        if (state.listed)
+            registry.unlist(*std::exchange(state.listed, std::nullopt));
+    }
+    /// Declared after a job, so it runs before the job releases what it holds.
+    struct UnlistFirst {
+        State& state;
+        ProbeRegistry& registry;
+        ~UnlistFirst() { unlist(state, registry); }
+    };
+    /// Declared before every job, so it runs after the last one is destroyed: a retired thread stays
+    /// counted until then. A retire may land while a job is being destroyed, so it unlists too.
+    struct UnparkLast {
+        State& state;
+        ProbeRegistry& registry;
+        ~UnparkLast() {
+            if (!state.retired)
+                return;
+            unlist(state, registry);
+            registry.unpark();
+        }
+    };
+
+    static void serve(State& state, ProbeRegistry& registry) {
+        const UnparkLast unpark_last{state, registry};
+        for (;;) {
+            std::optional<Answer> answer;
+            { // the job ends with this block, on this thread, before its answer is posted
+                std::optional<Job> job;
+                const UnlistFirst unlist_first{state, registry};
+                {
+                    std::unique_lock lock{state.mutex};
+                    state.wake.wait(lock, [&state] { return state.stop || state.job; });
+                    if (!state.job)
+                        return;
+                    job.emplace(std::move(*state.job));
+                    state.job = std::nullopt;
+                }
+                answer.emplace(job->run(state.retired));
+            }
+            const std::lock_guard lock{state.mutex};
+            if (state.retired)
+                return;
+            state.answer = std::move(answer);
+            state.wake.notify_all();
+        }
+    }
+
+    bool start() noexcept {
+        try {
+            auto state = std::make_shared<State>();
+            auto count = std::make_shared<ProbeThreadCount>(registry_);
+            start_([state, count] { serve(*state, *count->registry); });
+            state_ = std::move(state);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::shared_ptr<ProbeRegistry> registry_;
+    std::size_t max_parked_;
+    ProbeThreadStart start_;
+    std::shared_ptr<State> state_;
+};
+
+} // namespace yuzu::agent::detail

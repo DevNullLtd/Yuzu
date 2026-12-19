@@ -170,7 +170,8 @@ using scan::without_volume;
         v.notes.push_back({"walk:mounts", {"inaccessible", "read_failed"}});
     } else {
         bool dropped = plan->volumes_dropped != 0;
-        for (const fsr::Unit& u : plan->units) {
+        for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
+            const fsr::Unit& u = *tree;
             if (in_user_dir(u.walk_root, v))
                 continue;
             if (u.mount_point.size() > kMaxWalkPathBytes) {

@@ -34,6 +34,8 @@
 #include <stdexcept>
 #include <string>
 
+using yuzu::server::auth::SessionTouch;
+
 using yuzu::MetricsRegistry;
 using yuzu::server::ScimStore;
 using yuzu::server::pg::PgConn;
@@ -175,7 +177,7 @@ TEST_CASE("link_saml_login_to_scim: a transient NameID Format forms NO link — 
     auto token = auth_mgr.create_saml_session("carol@example.com",
                                               "https://idp.example.com/saml/metadata");
     REQUIRE_FALSE(token.empty());
-    auto session = auth_mgr.validate_session(token);
+    auto session = auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
 }
 
@@ -373,7 +375,7 @@ TEST_CASE("link_saml_login_to_scim: a closed/unusable ScimStore is fail-OPEN —
     auto token = auth_mgr.create_saml_session("failopen@example.com",
                                               "https://idp.example.com/saml/metadata");
     REQUIRE_FALSE(token.empty());
-    auto session = auth_mgr.validate_session(token);
+    auto session = auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(session.has_value());
 }
 

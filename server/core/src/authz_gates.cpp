@@ -190,7 +190,8 @@ AuthRoutes::admit_fleet_read(const httplib::Request& req, httplib::Response& res
 
 std::expected<authz::ListAuthority, authz::GateFailure>
 AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& res,
-                               const std::string& securable_type, const std::string& operation) {
+                               const std::string& securable_type, const std::string& operation,
+                               std::optional<auth::Session>* admitted_session) {
     auto session = require_auth(req, res);
     if (!session)
         // require_auth already wrote the 401 response (unaudited — matches
@@ -198,6 +199,9 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
         // trail begins at the first post-authentication decision, not at
         // require_auth itself).
         return std::unexpected(authz::GateFailure::Unauthenticated);
+    // Every decision below is about this one session. Meaningful only when the gate admits.
+    if (admitted_session)
+        *admitted_session = *session;
 
     const std::string perm = securable_type + ":" + operation;
 

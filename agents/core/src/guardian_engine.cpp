@@ -248,7 +248,10 @@ struct BaselineRecord {
 
 /// What guardian_persist_baseline did (#4045). Refused is NOT a failure: the #4021 overwrite
 /// guard kept an existing same-target record (first capture wins), so a caller that retries
-/// failures must not retry it. Failed covers a null store and a kv->set failure.
+/// failures must not retry it. Failed covers a null store, a kv->set failure and (#9077) a failed
+/// re-check read of the existing record: the write is refused and the capture is NOT consumed, so
+/// the Spark persister keeps it staged and retries (a new value here would be treated as done and
+/// erased by the persister).
 enum class BaselinePersistOutcome { Written, Refused, Failed };
 
 /// Gate 2 governance (security-guardian): NOT `_locked` despite the name every
@@ -257,7 +260,7 @@ enum class BaselinePersistOutcome { Written, Refused, Failed };
 /// worker thread that must NEVER take `GuardianEngine::mtx_` (guardian_persist_baseline's
 /// call site). Named without the suffix so a future maintainer doesn't add
 /// engine-state access here on the false assumption mtx_ is already held.
-BaselineReadOutcome read_baseline_record(KvStore& kv, const std::string& rule_id,
+BaselineReadOutcome read_baseline_record(IJournalStore& kv, const std::string& rule_id,
                                          BaselineRecord& out) {
     auto raw = kv.get_entry(kKvNamespace, make_baseline_key(rule_id));
     if (!raw)
@@ -314,7 +317,7 @@ BaselineReadOutcome read_baseline_record(KvStore& kv, const std::string& rule_id
 /// genuinely Absent record from a read error, a malformed record or a fingerprint mismatch
 /// (which stays Ok); the return value and logging are unchanged. Only the shared seed block in
 /// reconcile_rule_locked passes it.
-std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string& rule_id,
+std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::string& rule_id,
                                                    const std::string& fingerprint,
                                                    BaselineReadOutcome* outcome = nullptr) {
     BaselineRecord rec;
@@ -342,7 +345,7 @@ std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string
     return rec.hash;
 }
 
-/// Persist a newly-captured baseline. Takes `KvStore*` by raw pointer (not
+/// Persist a newly-captured baseline. Takes `IJournalStore*` by raw pointer (not
 /// `GuardianEngine&`/`this`) so it is safe to call from a guard worker thread via a
 /// callback: the worker must never reach back into GuardianEngine state or take
 /// its lock (see emit_guard_event's own doc), and `kv_` outlives every guard
@@ -369,10 +372,17 @@ std::optional<std::string> guardian_seed_baseline(KvStore& kv, const std::string
 /// drift. A genuinely ABSENT record, a malformed one (self-heals — it was
 /// already unrecoverable), or one for a DIFFERENT fingerprint (a genuine
 /// retarget) all still write normally. A read failure on THIS (persist-side) re-
-/// read degrades to "write anyway" — the pre-existing, narrower posture — logged
-/// distinctly, so a KV outage cannot indefinitely wedge a rule out of ever
-/// getting a persisted baseline at all.
-BaselinePersistOutcome guardian_persist_baseline(KvStore* kv, const std::string& rule_id,
+/// read REFUSES the write and returns Failed (#9077, owner ruling 2026-12-15, reversing the
+/// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
+/// exactly the case the guard exists for, and the write that would follow is the
+/// one that can permanently replace a good record with drifted content. On Spark
+/// nothing is lost by refusing: the persister keeps a Failed capture staged and
+/// retries it once the store reads again (an intact record then Refuses it, an
+/// absent one is written). On the legacy path the capture itself is dropped (the
+/// FileGuard fires on_baseline once and discards the outcome): the next arm seeds
+/// from the intact record if one is readable, else captures the file afresh. The live rule keeps judging against its fresh
+/// capture until that re-arm (the refused window).
+BaselinePersistOutcome guardian_persist_baseline(IJournalStore* kv, const std::string& rule_id,
                                                  const std::string& fingerprint,
                                                  const std::string& hash) {
     if (!kv)
@@ -396,10 +406,10 @@ BaselinePersistOutcome guardian_persist_baseline(KvStore* kv, const std::string&
         break; // nothing usable on record - safe to write
     case BaselineReadOutcome::ReadError:
         spdlog::warn("Guardian: could not re-check rule '{}''s persisted baseline before "
-                    "writing (KV read error) - writing the fresh capture anyway rather than "
-                    "risk wedging the rule out of ever getting a persisted baseline",
+                    "writing (KV read error) - NOT writing the fresh capture, keeping whatever "
+                    "record is on disk (#9077)",
                     log_id_token(rule_id));
-        break;
+        return BaselinePersistOutcome::Failed;
     }
     nlohmann::json j;
     j["schema"] = kBaselineSchemaVersion;
@@ -963,8 +973,10 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     }
     // A throw here (lock) leaves the persisted entries staged, and a later pass that is not
     // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
-    // record with the same fingerprint (it is erased then); after a read error, or with the
-    // record absent or malformed, the capture is written again.
+    // record with the same fingerprint (it is erased then); with the record absent or malformed
+    // the capture is written again; after a read error nothing is written and it stays staged
+    // (Failed, #9077): a persistent per-key read fault keeps it staged, retried under the
+    // worker back-off and counted in persist_failures_.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
     return out;
@@ -3700,8 +3712,9 @@ bool GuardianEngine::start_guard_for_rule_locked(const gpb::GuaranteedStateRule&
             // Captures kv_ BY VALUE (a raw pointer, not `this`/GuardianEngine&) —
             // see guardian_persist_baseline's doc for why that's safe from a guard
             // worker thread.
-            // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write is
-            // logged by guardian_persist_baseline and nothing retries or counts it (the Spark
+            // The outcome is DELIBERATELY discarded on this LEGACY path: a failed write, or a
+            // refused write after a failed re-check read (#9077), is logged by
+            // guardian_persist_baseline and nothing retries or counts it (the Spark
             // path, by contrast, retries and counts; see the "Scope" note above
             // kBaselineSchemaVersion and the #4045 row in docs/spark-legacy-delta-registry.md).
             fcfg.on_baseline = [kv = kv_, rule_id = rule.rule_id(),
@@ -4549,13 +4562,30 @@ void guardian_emit_drift_for_test(
 // nothing else about them changes. Needed because the real call site
 // (`FileGuard::Config::on_baseline`) fires only from a running Windows-only
 // guard worker thread, which this platform's tests cannot exercise end-to-end.
-void guardian_persist_baseline_for_test(KvStore& kv, const std::string& rule_id,
+void guardian_persist_baseline_for_test(IJournalStore& kv, const std::string& rule_id,
                                         const std::string& fingerprint,
                                         const std::string& hash) {
-    guardian_persist_baseline(&kv, rule_id, fingerprint, hash);
+    (void)guardian_persist_baseline(&kv, rule_id, fingerprint, hash);
 }
 
-std::optional<std::string> guardian_seed_baseline_for_test(KvStore& kv,
+// #9077: the same forwarder, returning the outcome by name so a test can tell Failed (the
+// Spark persister keeps the capture staged and retries) from Refused (it erases it).
+std::string guardian_persist_baseline_outcome_for_test(IJournalStore& kv,
+                                                       const std::string& rule_id,
+                                                       const std::string& fingerprint,
+                                                       const std::string& hash) {
+    switch (guardian_persist_baseline(&kv, rule_id, fingerprint, hash)) {
+    case BaselinePersistOutcome::Written:
+        return "written";
+    case BaselinePersistOutcome::Refused:
+        return "refused";
+    case BaselinePersistOutcome::Failed:
+        break;
+    }
+    return "failed";
+}
+
+std::optional<std::string> guardian_seed_baseline_for_test(IJournalStore& kv,
                                                            const std::string& rule_id,
                                                            const std::string& fingerprint) {
     return guardian_seed_baseline(kv, rule_id, fingerprint);

@@ -128,6 +128,8 @@ TEST_CASE("in-handler step-up with no auth store still consumes a pass the choke
     // Order is part of the contract: the consume comes first (it replaces a store read, so it has
     // no use for the store). A pass can only exist if the chokepoint evaluated against a store, so
     // this is not a way past an unwired store; it pins that the 503 is the SECOND step.
+    // The chokepoint pins the request's credential on this thread; end that scope on every exit.
+    const yuzu::server::request_pin::RequestScope request_scope;
     httplib::Request req;
     req.method = "POST";
     req.matched_route = "/api/v1/tokens";
@@ -310,6 +312,7 @@ struct FallbackFixture {
     DurableProofFn durable;
 
     FallbackFixture() {
+        yuzu::server::request_pin::end_request(); // no scope left open by an earlier case
         auto salt = AuthManager::random_bytes(16);
         auto hash = AuthManager::pbkdf2_sha256("pw", salt, 1000);
         REQUIRE(db->upsert_user("alice", hash, AuthManager::bytes_to_hex(salt), Role::admin)
@@ -438,7 +441,7 @@ TEST_CASE("in-handler fallback at window 0: a survivor, a password-only session 
     // The fallback ran with no pass: nothing was armed, nothing was bound, nothing was spent.
     const auto& stash = detail::tls_step_up_pass();
     CHECK(stash.row == nullptr);
-    CHECK_FALSE(stash.bound);
+    CHECK(yuzu::server::request_pin::first_actor() == nullptr);
 }
 
 TEST_CASE("in-handler fallback at window 0: an ordinary kRequired row still passes without a proof "

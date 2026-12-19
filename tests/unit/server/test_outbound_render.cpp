@@ -12,6 +12,9 @@
  */
 #include "outbound_render.hpp"
 
+#include "outbound_encoders.hpp"
+#include "outbound_header_names.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
@@ -906,6 +909,38 @@ TEST_CASE("T-ORD render faults: the first failing phase wins", "[outbound_render
 // Auth
 // ---------------------------------------------------------------------------------------------
 
+TEST_CASE("T8r render headers: override and hop names, and names with other bytes, are refused",
+          "[outbound_render]") {
+    const auto refused = [](const std::string& n) {
+        INFO("name " << n);
+        RequestDefinition h = bare();
+        h.headers = {HeaderTemplate{n, {Constant{"1"}}}};
+        CHECK(fault_of(h, {}) == Fault::BadDefinition);
+        RequestDefinition c = mutation_a_header();
+        std::get<ReceiverDedupDecl>(*c.guarantee).header = n;
+        CHECK(fault_of(c, kHello, "", "abc") == Fault::BadDefinition);
+        const auto a =
+            go(mutation_a_header(), kHello, "", "abc", AuthInjection{AuthScheme::ApiKeyHeader, n});
+        REQUIRE_FALSE(a.has_value());
+        CHECK(a.error() == Fault::BadAuthHeader);
+    };
+    for (const auto n : yuzu::test::kOverrideAndHopHeaders)
+        for (const bool upper : {false, true})
+            refused(yuzu::test::header_in_case(n, upper));
+    for (const auto n : yuzu::test::kNonAlnumHeaderNames)
+        refused(std::string{n});
+}
+
+TEST_CASE("T-POS header byte rule agrees with check_header_value for all 256 bytes",
+          "[outbound_render]") {
+    for (int b = 0; b < 256; ++b) {
+        const std::string text{'x', static_cast<char>(b), 'x'};
+        INFO("byte " << b);
+        CHECK(encode_for(EncoderPosition::HeaderValue, text).has_value() ==
+              check_header_value(text).has_value());
+    }
+}
+
 TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     const RequestDefinition d =
         mutation_a_header(); // headers X-Request-Id, carrier Idempotency-Key
@@ -920,9 +955,8 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(ok->auth.header_name == "X-Vendor-Key");
     CHECK(ok->headers == HeaderList{{"X-Request-Id", "req-hello"}, {"Idempotency-Key", "kk"}});
     // A name that is not a token or is reserved.
-    for (const char* bad :
-         {"", "Bad Name", "x\r\ny", "a:b", "Authorization", "authorization", "Cookie", "Host",
-          "X-Api-Key", "x-api-key", "Proxy-Foo", "Content-Type", "Via"}) {
+    for (const char* bad : {"", "Bad Name", "x\r\ny", "a:b", "Authorization", "authorization",
+                            "Cookie", "Host", "Proxy-Foo", "Content-Type", "Via"}) {
         INFO("name " << bad);
         CHECK(go_auth(AuthScheme::ApiKeyHeader, bad).error() == Fault::BadAuthHeader);
     }
@@ -940,9 +974,14 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Request_Id").error() == Fault::BadAuthHeader);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency-Key").error() == Fault::AuthHeaderClash);
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "Idempotency_Key").error() == Fault::BadAuthHeader);
-    // X-Api-Key is a reserved name, so both spellings are BadAuthHeader (the clash rule is not
-    // reached).
-    CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Api-Key").error() == Fault::BadAuthHeader);
+    // X-Api-Key is reserved for a definition and allowed as the connection's key header; the `_`
+    // spelling is refused.
+    for (const char* key : {"X-Api-Key", "x-api-key", "X-API-KEY"}) {
+        INFO("name " << key);
+        const auto r = go_auth(AuthScheme::ApiKeyHeader, key);
+        REQUIRE(r.has_value());
+        CHECK(r->auth.header_name == key);
+    }
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X_Api_Key").error() == Fault::BadAuthHeader);
     // A name that clashes, ignoring case, with a definition header or the carrier header.
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "x-request-id").error() == Fault::AuthHeaderClash);
