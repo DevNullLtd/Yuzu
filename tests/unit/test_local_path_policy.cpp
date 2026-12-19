@@ -12,6 +12,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "mount_table_fixtures.hpp"
 #include "test_helpers.hpp"
 
 #include <bounded_file_hash.hpp>
@@ -217,7 +218,7 @@ TEST_CASE("network_fstype: every listed network FUSE suffix and every known-loca
     for (const auto& e : table.entries)
         rule.add(e);
     CHECK(rule.finish().empty());
-    CHECK(yuzu::shared::network_mount_points(text).empty());
+    CHECK(yuzu::test::listed_network_mounts(text).points.empty());
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix("sshfs"));
     // a GVFS export and an EncFS layer can sit on a network backing: the strict reading reports them
     for (const char* t : {"fuse.gvfsd-fuse", "fuse.encfs"}) {
@@ -238,11 +239,10 @@ TEST_CASE("network_fstype: the default reading lists the network types and leave
         "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n"
         "36 22 0:31 / /var/lib/ok rw - overlay overlay rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2\n"
         "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n";
-    const auto lax = yuzu::shared::network_mount_points(text);
-    CHECK(std::find(lax.begin(), lax.end(), "/mnt/nfs") != lax.end());
-    CHECK(std::find(lax.begin(), lax.end(), "/mnt/gcs") != lax.end());       // listed suffix
-    CHECK(std::find(lax.begin(), lax.end(), "/mnt/unknown") == lax.end());   // unchanged for others
-    CHECK(std::find(lax.begin(), lax.end(), "/var/lib/ctr") == lax.end());
+    const auto listed = yuzu::test::listed_network_mounts(text);
+    CHECK(listed.malformed == 0);
+    // nfs4 and the listed suffix gcsfuse; not fuse.chaosfs, plain fuse, fuse.portal or any overlay
+    CHECK(listed.points == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs"});
 }
 
 TEST_CASE("local_path: a leading control character or space is refused rather than guessed at",
@@ -296,7 +296,7 @@ TEST_CASE("local_path: a path on or under a network mount is refused; siblings a
         "30 22 0:25 / /mnt/nfs rw,relatime - nfs4 srv:/export rw\n"
         "31 22 0:26 / /mnt/space\\040dir rw - cifs //srv/share rw\n"
         "32 22 0:27 / /mnt/auto rw - autofs systemd-1 rw\n";
-    const auto mounts = yuzu::shared::network_mount_points(mountinfo);
+    const auto mounts = yuzu::test::listed_network_mounts(mountinfo).points;
     REQUIRE(mounts.size() == 3);
 
     CHECK(lp::posix_refusal("/mnt/nfs", mounts) == lp::Refusal::network_or_device);

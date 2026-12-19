@@ -3,6 +3,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <macos_name_fold.hpp>
+#include "mount_table_fixtures.hpp"
+
 #include <network_fstype.hpp>
 
 #include <algorithm>
@@ -198,31 +200,23 @@ TEST_CASE("mount_entries: the escapes of a NUL and a CR are malformed, other esc
     CHECK(ok.entries[2].mount_point == "/a\\000");
 }
 
-TEST_CASE("mount_entries: differential with network_mount_points on well-formed input",
-          "[network_fstype]") {
-    for (const std::string_view text :
-         {kRealShape, std::string_view{""},
-          std::string_view{"1 0 0:5 / /n rw - nfs4 s:/e rw\n2 0 0:6 / /a rw - autofs x rw\n"
-                           "3 0 0:7 / /f rw - fuse.sshfs u@h:/ rw\n4 0 8:1 / /l rw - ext4 /d rw\n"}}) {
-        const auto t = mount_entries(text);
-        REQUIRE(t.malformed == 0);
-        std::vector<std::string> net;
-        for (const auto& e : t.entries) {
-            if (is_network_fstype(e.fstype)) net.push_back(e.mount_point);
-        }
-        CHECK(net == network_mount_points(text));
-    }
+TEST_CASE("listed_network_mounts: the network mount points of well-formed input, in table order", "[network_fstype]") {
+    const auto real = yuzu::test::listed_network_mounts(kRealShape);
+    CHECK(real.malformed == 0);
+    CHECK(real.points == std::vector<std::string>{"/mnt/my share"});
+    const auto none = yuzu::test::listed_network_mounts("");
+    CHECK(none.malformed == 0);
+    CHECK(none.points.empty());
+    const auto mixed = yuzu::test::listed_network_mounts("1 0 0:5 / /n rw - nfs4 s:/e rw\n2 0 0:6 / /a rw - autofs x rw\n"
+                                                         "3 0 0:7 / /f rw - fuse.sshfs u@h:/ rw\n4 0 8:1 / /l rw - ext4 /d rw\n");
+    CHECK(mixed.malformed == 0);
+    CHECK(mixed.points == std::vector<std::string>{"/n", "/a", "/f"});
 }
 
-TEST_CASE("mount_entries: malformed device keeps the deny-list wider, allow-list fails closed",
-          "[network_fstype]") {
-    const std::string text = "40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n";
-    const auto points = network_mount_points(text);
-    REQUIRE(points.size() == 1);
-    CHECK(points[0] == "/mnt/nfs");
-    const auto t = mount_entries(text);
-    CHECK(t.entries.empty());
-    CHECK(t.malformed == 1);
+TEST_CASE("mount_entries: a malformed device is a refused line, so no mount point is listed from it", "[network_fstype]") {
+    const auto listed = yuzu::test::listed_network_mounts("40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\n");
+    CHECK(listed.points.empty());
+    CHECK(listed.malformed == 1);
 }
 
 TEST_CASE("is_searchable_local_fstype: exact allow-list", "[network_fstype]") {

@@ -235,8 +235,9 @@ TEST_CASE("runtimes linux: mountinfo parsing reports the network mounts and noth
           "[runtimes][linux][mounts]") {
     // The real capture (an overlay root, proc/sysfs/tmpfs/devpts/cgroup2/ext4 bind mounts and one
     // nfs4 mount): exactly the nfs4 mount point comes back.
-    CHECK(lnx::network_mount_points(read_text_fixture("mountinfo_docker_nfs4.txt")) ==
-          std::vector<std::string>{"/mnt/nfs"});
+    const auto real = yuzu::test::listed_network_mounts(read_text_fixture("mountinfo_docker_nfs4.txt"));
+    CHECK(real.malformed == 0);
+    CHECK(real.points == std::vector<std::string>{"/mnt/nfs"});
     // SYNTHETIC lines modelled on the real ones: octal escapes decode, optional fields before the
     // separator are skipped, fuse.overlayfs is local, a malformed line names nothing.
     const std::string text =
@@ -247,9 +248,12 @@ TEST_CASE("runtimes linux: mountinfo parsing reports the network mounts and noth
         "no separator here\n"
         "14 1 0:9 /only - nfs4 h:/x rw\n"
         "15 1 0:10 / /mnt/n rw - nfs4 h:/x rw\n";
-    CHECK(lnx::network_mount_points(text) ==
-          std::vector<std::string>{"/srv/a b", "/mnt/s", "/mnt/n"});
-    CHECK(lnx::network_mount_points("").empty());
+    const auto listed = yuzu::test::listed_network_mounts(text);
+    CHECK(listed.points == std::vector<std::string>{"/srv/a b", "/mnt/s", "/mnt/n"});
+    CHECK(listed.malformed == 2); // the line with no separator and the one with no mount point
+    const auto none = yuzu::test::listed_network_mounts("");
+    CHECK(none.points.empty());
+    CHECK(none.malformed == 0);
     CHECK(lnx::unescape_mountinfo("a\\040b\\011c\\134d\\12") == "a b\tc\\d\\12"); // short escape kept verbatim
 }
 
