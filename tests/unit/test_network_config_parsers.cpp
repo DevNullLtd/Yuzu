@@ -1424,6 +1424,26 @@ TEST_CASE("linux_adapter_kind reads the driver kind first, the link type second"
     CHECK(linux_adapter_kind(kNone, "") == AdapterKind::other);
 }
 
+TEST_CASE("macos_adapter_kind maps the link-layer type, and the unit-name family for IFT_OTHER",
+          "[network_config][macos]") {
+    CHECK(macos_adapter_kind(0x18, "lo0") == AdapterKind::loopback);
+    CHECK(macos_adapter_kind(0x17, "ppp0") == AdapterKind::ppp);
+    CHECK(macos_adapter_kind(0x37, "gif0") == AdapterKind::tunnel);
+    CHECK(macos_adapter_kind(0x39, "stf0") == AdapterKind::tunnel);
+    CHECK(macos_adapter_kind(0xd1, "bridge0") == AdapterKind::virt);
+    CHECK(macos_adapter_kind(0x87, "vlan0") == AdapterKind::virt);
+    CHECK(macos_adapter_kind(0x88, "bond0") == AdapterKind::virt);
+    CHECK(macos_adapter_kind(0x6, "en0") == AdapterKind::ethernet);
+    // IFT_OTHER: the kernel's own driver family decides
+    CHECK(macos_adapter_kind(0x1, "utun4") == AdapterKind::tunnel);
+    CHECK(macos_adapter_kind(0x1, "ipsec0") == AdapterKind::vpn);
+    CHECK(macos_adapter_kind(0x1, "awdl0") == AdapterKind::other);
+    CHECK(macos_adapter_kind(0x1, "") == AdapterKind::other);
+    // a declared type is never overridden by the name
+    CHECK(macos_adapter_kind(0x6, "utun0") == AdapterKind::ethernet);
+    CHECK(macos_adapter_kind(0xff, "utun0") == AdapterKind::other);
+}
+
 TEST_CASE("windows_adapter_kind maps the declared ifType and never answers vpn",
           "[network_config][windows]") {
     CHECK(windows_adapter_kind(6) == AdapterKind::ethernet);

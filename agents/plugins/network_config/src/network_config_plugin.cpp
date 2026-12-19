@@ -63,6 +63,7 @@
 #include <net/if.h>
 #include <net/if_dl.h>  // sockaddr_dl — getifaddrs' AF_LINK entries (adapters MAC)
 #include <net/if_media.h>
+#include <net/if_types.h> // IFT_* — the kind of an adapter
 #include <net/route.h>  // NET_RT_DUMP / RTF_GATEWAY — default-route sysctl (ip_addresses)
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -116,6 +117,16 @@
 namespace {
 
 #if defined(__APPLE__)
+static_assert(yuzu::network_config::kIftOther == IFT_OTHER);
+static_assert(yuzu::network_config::kIftEther == IFT_ETHER);
+static_assert(yuzu::network_config::kIftPpp == IFT_PPP);
+static_assert(yuzu::network_config::kIftLoop == IFT_LOOP);
+static_assert(yuzu::network_config::kIftGif == IFT_GIF);
+static_assert(yuzu::network_config::kIftStf == IFT_STF);
+static_assert(yuzu::network_config::kIftL2vlan == IFT_L2VLAN);
+static_assert(yuzu::network_config::kIftIeee8023adLag == IFT_IEEE8023ADLAG);
+static_assert(yuzu::network_config::kIftBridge == IFT_BRIDGE);
+
 // Real link speed via SIOCGIFMEDIA (a single ioctl on a throwaway datagram
 // socket — no framework). Only Ethernet media subtypes are decoded to a
 // numeric Mbps; Wi-Fi, virtual interfaces, or an ioctl failure/inactive link
@@ -811,6 +822,7 @@ int do_adapters(yuzu::CommandContext& ctx) {
     std::vector<std::string> order;
     std::map<std::string, std::string> mac_by_name;
     std::map<std::string, bool> up_by_name;
+    std::map<std::string, std::uint8_t> type_by_name; // sdl_type of the link-layer entry
     for (auto* p = head; p != nullptr; p = p->ifa_next) {
         if (!p->ifa_name)
             continue;
@@ -836,6 +848,7 @@ int do_adapters(yuzu::CommandContext& ctx) {
             const auto sa_len = static_cast<std::size_t>(p->ifa_addr->sa_len);
             struct sockaddr_dl sdl {};
             std::memcpy(&sdl, raw, std::min(sizeof(sdl), sa_len));
+            type_by_name[name] = sdl.sdl_type;
             const std::size_t needed = offsetof(struct sockaddr_dl, sdl_data) +
                                        static_cast<std::size_t>(sdl.sdl_nlen) +
                                        static_cast<std::size_t>(sdl.sdl_alen);
@@ -851,9 +864,14 @@ int do_adapters(yuzu::CommandContext& ctx) {
         auto mac_it = mac_by_name.find(name);
         const std::string mac =
             (mac_it != mac_by_name.end() && !mac_it->second.empty()) ? mac_it->second : "-";
+        // An interface with no link-layer entry has no declared type: other.
+        const auto type_it = type_by_name.find(name);
+        const auto kind = type_it == type_by_name.end()
+                              ? yuzu::network_config::AdapterKind::other
+                              : yuzu::network_config::macos_adapter_kind(type_it->second, name);
         ctx.write_output(yuzu::network_config::format_adapter_row(
             name, mac, std::to_string(mac_link_speed_mbps(name)),
-            up_by_name[name] ? "up" : "down", yuzu::network_config::AdapterKind::other));
+            up_by_name[name] ? "up" : "down", kind));
     }
 #endif
     return rc;

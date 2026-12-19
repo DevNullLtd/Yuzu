@@ -260,6 +260,51 @@ enum class AdapterKind { ethernet, loopback, tunnel, vpn, ppp, virt, other };
     }
 }
 
+// macOS link-layer types (net/if_types.h), static_asserted against the SDK in
+// network_config_plugin.cpp.
+inline constexpr std::uint8_t kIftOther = 0x1;
+inline constexpr std::uint8_t kIftEther = 0x6;
+inline constexpr std::uint8_t kIftPpp = 0x17;
+inline constexpr std::uint8_t kIftLoop = 0x18;
+inline constexpr std::uint8_t kIftGif = 0x37;
+inline constexpr std::uint8_t kIftStf = 0x39;
+inline constexpr std::uint8_t kIftL2vlan = 0x87;
+inline constexpr std::uint8_t kIftIeee8023adLag = 0x88;
+inline constexpr std::uint8_t kIftBridge = 0xd1;
+
+/// The kind of a macOS interface from its sockaddr_dl link-layer type. A tunnel or VPN pseudo
+/// device registers as IFT_OTHER, so for that one type the kernel's own unit-name family (the
+/// letters before the unit number: `utun`, `ipsec`) decides; that is the driver family's name, not
+/// a guess from a user-chosen label.
+[[nodiscard]] inline AdapterKind macos_adapter_kind(std::uint8_t sdl_type,
+                                                    std::string_view bsd_name) {
+    switch (sdl_type) {
+    case kIftLoop:
+        return AdapterKind::loopback;
+    case kIftPpp:
+        return AdapterKind::ppp;
+    case kIftGif:
+    case kIftStf:
+        return AdapterKind::tunnel;
+    case kIftBridge:
+    case kIftL2vlan:
+    case kIftIeee8023adLag:
+        return AdapterKind::virt;
+    case kIftEther:
+        return AdapterKind::ethernet;
+    case kIftOther: {
+        const auto family = bsd_name.substr(0, bsd_name.find_first_of("0123456789"));
+        if (family == "utun")
+            return AdapterKind::tunnel;
+        if (family == "ipsec")
+            return AdapterKind::vpn;
+        return AdapterKind::other;
+    }
+    default:
+        return AdapterKind::other;
+    }
+}
+
 // ── result-row formatters (every leg, every OS) ──────────────────────────
 //
 // One formatter per row shape, so no site builds a row by hand. Free text goes through
