@@ -9,6 +9,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "mount_table_fixtures.hpp"
 #include "virtualization_legs.hpp"
 
 #if !defined(_WIN32)
@@ -985,8 +986,12 @@ TEST_CASE("runtime seam: a data root on a network mount is never stat'd", "[virt
     unreadable.mountinfo_unreadable = true;
     const Posture u = unreadable.run("");
     CHECK(has_token(u, "mountinfo:unreadable"));
-    CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/var/lib/docker") ==
-          1); // with no table the roots are stat'd anyway
+    CHECK(u.status == StatusState::constrained);
+    // with no table the data roots are never stat'd; the sockets are not guarded by the table and still are
+    // MUTATION: removing the unreadable branch before the data-root stat stats the three roots again.
+    for (const char* data_root : {"/var/lib/docker", "/var/lib/containers", "/var/lib/containerd"})
+        CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), data_root) == 0);
+    CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/run/docker.sock") >= 1);
 }
 
 #if !defined(_WIN32)
@@ -1027,8 +1032,19 @@ TEST_CASE("runtime seam: a table with a row that does not parse leaves the mount
         CHECK(f.network_mounts.empty()); // the mounts of the rows that did parse are not used
         const Posture p = f.run("");
         CHECK(has_token(p, "mountinfo:unreadable"));
-        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == 1); // with no table the roots are stat'd anyway
+        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == 0); // with no table no root is stat'd
     }
+
+    // the kept-mount bound of the shared reader: 16,384 network mounts are a whole table, 16,385 are an unreadable one
+    Fake at = fake_over(yuzu::test::network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts));
+    CHECK_FALSE(at.mountinfo_unreadable);
+    CHECK(at.network_mounts.size() == yuzu::shared::fs_walk::kMaxKeptMounts);
+    Fake over = fake_over(yuzu::test::network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts + 1));
+    CHECK(over.mountinfo_unreadable);
+    CHECK(over.network_mounts.empty());
+    static_cast<void>(over.run(""));
+    for (const char* data_root : {"/var/lib/docker", "/var/lib/containers", "/var/lib/containerd"})
+        CHECK(std::count(over.stat_calls.begin(), over.stat_calls.end(), data_root) == 0);
 }
 #endif
 
