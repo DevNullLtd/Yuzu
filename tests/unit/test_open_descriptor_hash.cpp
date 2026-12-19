@@ -976,11 +976,60 @@ bool volume_trusted(const WinHandle& handle) {
     return sh::stamp_trusted_windows_volume(narrow);
 }
 
-/// A file of known bytes on the temp volume, written and closed: a case opens it as it needs.
+/// Whether the leg believes the stamp of the volume that holds the directory `dir`.
+bool directory_volume_trusted(const std::filesystem::path& dir) {
+    const WinHandle handle{::CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    return handle && volume_trusted(handle);
+}
+
+/// Where a fixture file goes: the temp directory, or a directory under %ProgramData% (the system drive).
+enum class Volume { trusted_if_possible, temp };
+
+/// A directory of its own under %ProgramData%, made only when the temp volume is not trusted and the system drive's
+/// volume is; `path` is empty otherwise. The runner's temp directory can be on a volume that is not named NTFS, and
+/// the trust rule is that name alone, so a fixture file there reads as untrusted. Removed with its contents.
+struct ProgramDataScratch {
+    std::filesystem::path path;
+    explicit ProgramDataScratch(Volume volume) {
+        if (volume == Volume::temp || directory_volume_trusted(std::filesystem::temp_directory_path()))
+            return;
+        wchar_t base[MAX_PATH + 1] = {};
+        const DWORD length = ::GetEnvironmentVariableW(L"ProgramData", base, static_cast<DWORD>(std::size(base)));
+        if (length == 0 || length >= std::size(base))
+            return;
+        const auto dir =
+            std::filesystem::path{base} / yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_dir_").filename();
+        std::error_code ec;
+        if (!std::filesystem::create_directory(dir, ec))
+            return;
+        if (directory_volume_trusted(dir))
+            path = dir;
+        else
+            std::filesystem::remove(dir, ec);
+    }
+    ~ProgramDataScratch() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    ProgramDataScratch(const ProgramDataScratch&) = delete;
+    ProgramDataScratch& operator=(const ProgramDataScratch&) = delete;
+};
+
+/// A file of known bytes, written and closed: a case opens it as it needs. It is on the temp volume when that volume
+/// is trusted, else under %ProgramData% when that volume is, else on the temp volume (the cases then skip, or fail
+/// where CI requires them). `Volume::temp` keeps it on the temp volume whatever that volume is.
 struct WinFile {
-    yuzu::test::TempDbFile file{"yuzu_test_descriptor_hash_"};
+    ProgramDataScratch scratch; // declared first: destroyed after the file
+    yuzu::test::TempDbFile file;
     std::vector<unsigned char> bytes;
-    explicit WinFile(unsigned char salt = 0) : bytes(patterned(5000, salt)) {
+    explicit WinFile(unsigned char salt = 0, Volume volume = Volume::trusted_if_possible)
+        : scratch(volume),
+          file((scratch.path.empty() ? std::filesystem::temp_directory_path() : scratch.path) /
+               yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_").filename()),
+          bytes(patterned(5000, salt)) {
         std::ofstream out(file.path, std::ios::binary);
         REQUIRE(out);
         out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -1046,13 +1095,27 @@ TEST_CASE("a file its holder keeps from readers is sharing_violation with its co
     CHECK(::DeleteFileW(file.file.path.c_str()));
 }
 
+TEST_CASE("a file on a volume the leg does not trust is unverifiable_filesystem and nothing is hashed",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file(0, Volume::temp); // the temp volume, whatever its name
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    if (volume_trusted(holder))
+        SKIP("the temp volume is trusted: there is no refusal to observe on it");
+    const auto hashed = yuzu::agent::hash_open_descriptor(handle_request(holder), 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    CHECK(hashed.outcome == DescriptorHashOutcome::unverifiable_filesystem);
+    CHECK(hashed.hex.empty());
+    CHECK(hashed.bytes == 0);
+}
+
 TEST_CASE("a file index that is not the handle's is descriptor_reused, and 0 is not checked",
           "[open_descriptors][bounded_os_call][agent]") {
     WinFile file;
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: its refusal comes before the index check");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("no volume this fixture can use has a trusted stamp: its refusal comes before the index check");
     const std::uint64_t index = listed_file_index(holder);
     REQUIRE(index != 0); // the listing gives a disk file its index
 
@@ -1085,7 +1148,7 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
         const WinHandle holder = open_for_read(first.file.path, kShareAll);
         REQUIRE(holder);
         if (!volume_trusted(holder))
-            YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
+            YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("no volume this fixture can use has a trusted stamp: no digest is given on it");
         value = value_of(holder);
         first_index = listed_file_index(holder);
         REQUIRE(first_index != 0);
@@ -1128,7 +1191,7 @@ TEST_CASE("a limit under a cached file's size is too_large, and a request that f
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("no volume this fixture can use has a trusted stamp: no digest is given on it");
     const auto token = fresh_token();
     const auto first = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
     REQUIRE(first.outcome == DescriptorHashOutcome::ok);
@@ -1154,7 +1217,7 @@ TEST_CASE("after a cache hit, a holder that shares nothing makes the next call s
         const WinHandle holder = open_for_read(file.file.path, kShareAll);
         REQUIRE(holder);
         if (!volume_trusted(holder))
-            YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
+            YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("no volume this fixture can use has a trusted stamp: no digest is given on it");
         REQUIRE(yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s).outcome ==
                 DescriptorHashOutcome::ok);
         CHECK(yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s).from_cache);
@@ -1190,7 +1253,7 @@ TEST_CASE("an alternate stream of a file is named_stream and stores nothing; the
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("no volume this fixture can use has a trusted stamp: no digest is given on it");
 
     const auto token = fresh_token();
     const auto on_a = yuzu::agent::hash_open_descriptor(handle_request(held_a, token), 20s);
@@ -1215,7 +1278,7 @@ TEST_CASE("a delete by the file's owner while the hash holds its data handle suc
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
     if (!volume_trusted(holder))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: no digest is given on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("no volume this fixture can use has a trusted stamp: no digest is given on it");
     bool deleted = false;
     const yuzu::agent::win::detail::HeldHashCache cache{
         .lookup = [&deleted, path = file.file.path](const sh::fs_read::FileStamp&) -> std::optional<std::string> {
