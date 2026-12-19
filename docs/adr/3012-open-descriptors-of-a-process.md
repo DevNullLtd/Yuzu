@@ -248,8 +248,7 @@ between.
   and pipe 300 live asks, and none answered EBADF or ENOTSUP on either pass (64 vnode asks answered `EPERM`,
   which the reader keeps as a named row); pshm, psem, kqueue, netpolicy, channel and nexus descriptors were listed
   with no ask made. Not covered: the `atalk` and `fsevents` kinds (no fixture; fsevents is counted in the sweep
-  as root only) and a run as root. The root run is [LAB-PENDING: the counts per kind as root on the macOS lab
-  host]. No descriptor answered either error on two passes, so the reader keeps its rule: both errors drop the row
+  as root only) and a run as root. The root run is not measured. No descriptor answered either error on two passes, so the reader keeps its rule: both errors drop the row
   as a descriptor that closed.
 
 ### D5. The outcomes
