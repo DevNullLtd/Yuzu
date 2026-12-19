@@ -402,6 +402,9 @@ int write_adapter_list_rows(yuzu::CommandContext& ctx,
                                 const yuzu::agent::win::AdapterList&)) {
     const auto list = yuzu::agent::win::read_adapters(yuzu::agent::win::kAdapterListDeadline);
     yuzu::agent::forward_bounded_failure(ctx, list.status, "network_config:adapter_list");
+    if (yuzu::network_config::emit_adapter_list_failure(ctx, list))
+        spdlog::warn("network_config: the OS refused the adapter list (win32 error {})",
+                     list.win_error);
     const auto out = build(list);
     for (const auto& row : out.rows)
         ctx.write_output(row);

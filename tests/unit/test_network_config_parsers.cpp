@@ -1465,6 +1465,69 @@ TEST_CASE("format_windows_mac renders exactly six bytes, any other length is a d
         CHECK(format_windows_mac(std::vector<std::uint8_t>(n, 0x11)) == "-");
 }
 
+namespace {
+
+// A result context that records the status calls a failure writer makes.
+struct RecordingCtx {
+    std::vector<std::string> rows;
+    int status_calls = 0;
+    YuzuResultStatus status = YUZU_RESULT_STATUS_UNDECLARED;
+    YuzuResultCompleteness completeness = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+    std::string provenance;
+    void write_output(std::string_view row) { rows.emplace_back(row); }
+    void set_result_status(YuzuResultStatus s, YuzuResultCompleteness c, std::string_view p = {}) {
+        ++status_calls;
+        status = s;
+        completeness = c;
+        provenance = std::string{p};
+    }
+};
+
+} // namespace
+
+TEST_CASE("adapter_list_failure_provenance names the Win32 error of a completed, refused read",
+          "[network_config][windows][bounded_os_call]") {
+    using yuzu::agent::BoundedStatus;
+    yuzu::agent::win::AdapterList list;
+    list.status = BoundedStatus::Completed;
+    list.win_error = 8;
+    CHECK(adapter_list_failure_provenance(list) == "network_config:adapter_list:win32_8");
+    list.win_error = 0;
+    CHECK_FALSE(adapter_list_failure_provenance(list));
+    // a read that did not complete is reported by forward_bounded_failure, not here
+    list.win_error = 8;
+    for (const auto st : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
+                          BoundedStatus::Rejected}) {
+        list.status = st;
+        CHECK_FALSE(adapter_list_failure_provenance(list));
+    }
+}
+
+TEST_CASE("emit_adapter_list_failure sets one UNAVAILABLE/PARTIAL status for a refused read only",
+          "[network_config][windows][bounded_os_call]") {
+    using yuzu::agent::BoundedStatus;
+    yuzu::agent::win::AdapterList list;
+    list.status = BoundedStatus::Completed;
+    list.win_error = 8;
+    RecordingCtx refused;
+    CHECK(emit_adapter_list_failure(refused, list));
+    CHECK(refused.status_calls == 1);
+    CHECK(refused.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(refused.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(refused.provenance == "network_config:adapter_list:win32_8");
+
+    list.win_error = 0;
+    RecordingCtx answered;
+    CHECK_FALSE(emit_adapter_list_failure(answered, list));
+    CHECK(answered.status_calls == 0);
+
+    list.win_error = 8;
+    list.status = BoundedStatus::TimedOut;
+    RecordingCtx timed_out;
+    CHECK_FALSE(emit_adapter_list_failure(timed_out, list));
+    CHECK(timed_out.status_calls == 0);
+}
+
 TEST_CASE("windows row builders on an empty table and on a failed read",
           "[network_config][windows][bounded_os_call]") {
     using yuzu::agent::BoundedStatus;
