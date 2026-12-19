@@ -3,6 +3,8 @@
 // smoke case on the host's own table.
 #include <catch2/catch_test_macros.hpp>
 
+#include "mount_table_fixtures.hpp"
+
 #include <mount_table_read.hpp>
 #include <network_fstype.hpp>
 
@@ -401,6 +403,50 @@ TEST_CASE("whole_mounts: an incomplete read answers nothing, a complete one its 
 
 // ---- the host's own table ----
 
+TEST_CASE("the listed read at the kept-mount cap: 16,384 network mounts are whole, 16,385 are a failed read",
+          "[mount_table_read][network_mounts]") {
+    using yuzu::test::listed_read_of;
+    using yuzu::test::network_mount_lines;
+    const auto at = listed_read_of(network_mount_lines(kMaxKeptMounts));
+    CHECK(at.complete);
+    CHECK(at.mounts.size() == kMaxKeptMounts);
+    CHECK(whole_mounts(at).has_value());
+
+    const auto over = listed_read_of(network_mount_lines(kMaxKeptMounts + 1));
+    CHECK_FALSE(over.complete);
+    CHECK(over.mounts.empty());
+    CHECK_FALSE(whole_mounts(over).has_value());
+
+    // the bound counts distinct mount points kept: one point listed 16,385 times is one, and mounts the keep rule
+    // refuses are not counted at all
+    std::string repeated;
+    for (std::size_t i = 0; i <= kMaxKeptMounts; ++i)
+        repeated += "30 22 0:25 / /mnt/same rw - nfs4 srv:/e rw\n";
+    const auto same = listed_read_of(repeated);
+    CHECK(same.complete);
+    CHECK(same.mounts == std::vector<std::string>{"/mnt/same"});
+
+    std::string local;
+    for (std::size_t i = 0; i < 20'000; ++i)
+        local += "22 1 8:1 / /l" + std::to_string(i) + " rw - ext4 /dev/sda1 rw\n";
+    const auto mixed = listed_read_of(local + network_mount_lines(1));
+    CHECK(mixed.complete);
+    CHECK(mixed.mounts == std::vector<std::string>{"/mnt/n0"});
+}
+
+TEST_CASE("both stream readers: a row that holds a NUL or a carriage return refuses the table",
+          "[mount_table_read][strict]") {
+    using namespace std::string_literals;
+    for (const std::string& row : {"22 1 8:2 / /m\0x rw - ext4 /dev/sda rw\n"s, "22 1 8:2 / /m rw - ext4 /dev/sda rw\r\n"s,
+                                   "22 1 8:2 / /m\\000 rw - ext4 /dev/sda rw\n"s}) {
+        const std::string text = kLocal + kNfs + row;
+        CHECK_FALSE(read_strict_network_mounts_stream(serve(text, 4096)).has_value());
+        const auto listed = network_mounts_of(read_mount_entries_stream(serve(text, 4096), keeps_network_mount));
+        CHECK_FALSE(listed.complete); // the rows that did parse are kept, and the answer is not whole
+        CHECK_FALSE(whole_mounts(listed).has_value());
+    }
+}
+
 TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lists its root mount", "[mount_table_read][host]") {
     const auto all = read_mount_table({});
     REQUIRE(all.has_value());
@@ -413,8 +459,14 @@ TEST_CASE("read_mount_table and read_strict_network_mounts: the host's table lis
     REQUIRE(none.has_value());
     CHECK(none->entries.empty());
 
-    // a bound of zero kept mounts refuses a table that has a root mount
+    // a bound of zero kept mounts refuses a table that has a root mount; a keep rule that accepts only the root fits
+    // a bound of one and not a bound of zero (the macOS read answers the same, the Linux one streams the table)
     CHECK_FALSE(read_mount_table({}, 0).has_value());
+    const MountKeep root_only = [](const MountEntry& e) { return e.mount_point == "/"; };
+    const auto one = read_mount_table(root_only, 1);
+    REQUIRE(one.has_value());
+    CHECK(one->entries.size() == 1);
+    CHECK_FALSE(read_mount_table(root_only, 0).has_value());
 
     CHECK(read_strict_network_mounts().has_value());
 }
