@@ -11,7 +11,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
       walk_read.hpp or
-      agents/core/src/device_load_read.hpp or agents/core/src/open_descriptor_hash_seam.hpp;
+      agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
+      agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -36,12 +37,13 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
-  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp) or of
-      `hash_open_descriptor` (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first
-      hashes a handle the caller already holds, bounded and cancellable, and no plugin names it (agent core's
-      walk_read.cpp calls it); the second hashes the file behind a descriptor of another process and no plugin
-      names it yet; so ALLOWED holds no entry for either; a plugin that first does adds its file here, on
-      purpose, in the change that adds the consumer;
+  (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp), of
+      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp) or of `hash_open_descriptor`
+      (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first hashes a handle the caller
+      already holds, bounded and cancellable, and no plugin names it (agent core's walk_read.cpp calls it); the
+      second is the body the descriptor hash shares with it and only agent core calls it; the third hashes the
+      file behind a descriptor of another process and no plugin names it yet; so ALLOWED holds no entry for any
+      of them; a plugin that first does adds its file here, on purpose, in the change that adds the consumer;
   (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
       unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
@@ -271,7 +273,7 @@ WRITE_ACTIONS = "files/src/files_actions.cpp"
 DIRECT_WRITE = re.compile(
     r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
-HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_open_descriptor)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
 PLUGIN_FLAG_DIRS = ("imprint/",)
 SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
@@ -385,7 +387,8 @@ def seams():
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       headers / "walk_read.hpp",
-                      core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp")
+                      core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
+                      core / "src" / "win_held_file.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -648,6 +651,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_descriptor_hash_dataless_guard_failure_for_test", self.seams)
         self.assertIn("set_walk_read_hook_for_test", self.seams)
         self.assertIn("hash_file_handle_setup_for_test", self.seams)
+        self.assertIn("hash_file_handle_with_cache_for_test", self.seams)
         self.assertIn("read_tag_ea_for_test", self.seams)
         self.assertIn("write_tag_ea_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
@@ -695,6 +699,13 @@ class BoundedOsCall(unittest.TestCase):
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_bounded(h, 1, d, c, m);",
              "names hash_file_handle_bounded"),
+            (new, "auto r = yuzu::agent::win::detail::hash_held_file_on_worker(h, 1, d, nullptr, nullptr);",
+             "names hash_held_file_on_worker"),
+            ("imprint/src/imprint_plugin.cpp",
+             "auto r = yuzu::agent::win::detail::hash_held_file_on_worker(h, 1, d, nullptr, nullptr);",
+             "names hash_held_file_on_worker"),
+            (new, "auto r = yuzu::agent::win::detail::hash_file_handle_with_cache_for_test(s, o, 1, d, c, k);",
+             "seam for test binaries"),
             (new, "auto r = yuzu::agent::hash_open_descriptor(q, d);", "names hash_open_descriptor"),
             (processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
             ("imprint/src/imprint_plugin.cpp", "auto r = yuzu::agent::hash_open_descriptor(q, d);",
