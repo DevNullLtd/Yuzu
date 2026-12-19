@@ -158,6 +158,19 @@ inline constexpr std::uint32_t kWinDevCdRom = 0x02, kWinDevCdRomFs = 0x03, kWinD
 /// FILE_REMOTE_DEVICE, in the characteristics the device type query answers with.
 inline constexpr std::uint32_t kWinFileRemoteDevice = 0x10;
 
+/// FILE_INTERNAL_INFORMATION (FileInternalInformation, class 6): one 8-byte IndexNumber, the file index.
+namespace file_internal_information {
+inline constexpr std::size_t kIndexNumber = 0, kSize = 8;
+} // namespace file_internal_information
+
+/// The file index in a FileInternalInformation answer, decoded from the bytes the call RETURNED (the
+/// status block's length), never from the buffer it was given: 0 for an answer that is not the whole
+/// 8-byte record, which reads as "no file index".
+[[nodiscard]] inline std::uint64_t decode_file_index(std::span<const unsigned char> answer) noexcept {
+    namespace fi = file_internal_information;
+    return answer.size() == fi::kSize ? detail::load_at<std::uint64_t>(answer, fi::kIndexNumber) : 0;
+}
+
 /// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
 /// code. The name is asked for only when the type query answered. A query not made reads as failed.
 struct WinFileFacts {
@@ -173,6 +186,7 @@ struct WinFileFacts {
     std::uint32_t name_status{kNtUnsuccessful}; ///< the object name query
     std::uint32_t name_win32{0};
     std::u16string name{}; ///< owned: it outlives the probe that read it
+    std::uint64_t file_id{0}; ///< a disk file's file index (class 6); 0 when not asked, refused or short
 };
 
 /// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
@@ -240,7 +254,8 @@ inline bool copy_object_name(std::span<const unsigned char> answer, std::uint64_
 /// One row from a handle's facts. A name past the name cap in UTF-8, or one that overflowed the
 /// query's buffer, is `oversized` and marks the account. An anonymous pipe has no name, and a pipe
 /// client whose server closed answers the name query with the same status: both read the empty name.
-/// There is no object id: the kernel object address is not one to report.
+/// The object id of a disk file is its file index, when its query answered; every other kind has none: the
+/// kernel object address is not one to report.
 inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFacts& facts,
                                          detail::RowAccount& account) {
     OpenDescriptor row;
@@ -253,6 +268,8 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
     if (row.kind == DescriptorKind::file || row.kind == DescriptorKind::directory)
         row.link_state =
             facts.delete_pending || facts.links == 0 ? LinkState::unlinked : LinkState::linked;
+    if (row.kind == DescriptorKind::file)
+        row.object_id = facts.file_id;
 
     bool oversized = facts.name_status == kNtBufferOverflow ||
                      facts.name_status == kNtBufferTooSmall ||

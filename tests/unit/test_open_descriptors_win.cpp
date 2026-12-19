@@ -329,6 +329,24 @@ TEST_CASE("object name: only the returned bytes are read, never what the buffer 
     CHECK_FALSE(copy_object_name({}, kAnswerBase, out));
 }
 
+TEST_CASE("file index: the 8 returned bytes are the index, anything else is none",
+          "[open_descriptors][agent]") {
+    std::vector<unsigned char> answer(file_internal_information::kSize);
+    put<std::uint64_t>(answer, file_internal_information::kIndexNumber, 0x0001000000001234ull);
+    CHECK(decode_file_index(answer) == 0x0001000000001234ull);
+    // Only the returned bytes count: a buffer that held more is not read past the returned length, and a short
+    // answer is not a record.
+    std::vector<unsigned char> buffer(32, 0xFF);
+    std::memcpy(buffer.data(), answer.data(), answer.size());
+    CHECK(decode_file_index(std::span{buffer}.first(file_internal_information::kSize)) == 0x0001000000001234ull);
+    CHECK(decode_file_index(std::span{buffer}.first(file_internal_information::kSize - 1)) == 0);
+    CHECK(decode_file_index(std::span{buffer}.first(file_internal_information::kSize + 1)) == 0);
+    CHECK(decode_file_index({}) == 0);
+    // An index of 0 is the same as none.
+    std::vector<unsigned char> zero(file_internal_information::kSize);
+    CHECK(decode_file_index(zero) == 0);
+}
+
 TEST_CASE("object name: a string that does not lie inside the answer is rejected",
           "[open_descriptors][agent]") {
     std::u16string out = u"kept";
@@ -370,7 +388,7 @@ TEST_CASE("handle snapshot: only the returned bytes are walked", "[open_descript
     CHECK(seen.empty());
 }
 
-TEST_CASE("link state is a file's or a directory's, and there is no object id",
+TEST_CASE("link state is a file's or a directory's, and the object id is a disk file's index only",
           "[open_descriptors][agent]") {
     auto f = facts_of(kWinDevDisk);
     CHECK(settle(f).row.link_state == LinkState::linked);
@@ -386,7 +404,21 @@ TEST_CASE("link state is a file's or a directory's, and there is no object id",
         CHECK(got.row.object_id == 0);
     }
     CHECK(settle(f).row.number == 8);
-    CHECK(settle(f).row.object_id == 0);
+    CHECK(settle(f).row.object_id == 0); // no index answered
+
+    f.file_id = 0x0001000000001234ull;
+    CHECK(settle(f).row.object_id == 0x0001000000001234ull);
+    // The index is a regular file's alone: a directory, a pipe, a socket and a device carry none even when facts
+    // hold one.
+    auto directory = facts_of(kWinDevDisk);
+    directory.directory = true;
+    auto pipe = facts_of(kWinDevNamedPipe);
+    auto sock = facts_of(kWinDevNamedPipe, kNtNotImplemented);
+    auto device = facts_of(kWinDevDisk, kNtInvalidDeviceRequest);
+    for (auto* other : {&directory, &pipe, &sock, &device}) {
+        other->file_id = 0x0001000000001234ull;
+        CHECK(settle(*other).row.object_id == 0);
+    }
 }
 
 // ── the owner-pid TCP and UDP tables ────────────────────────────────────────
