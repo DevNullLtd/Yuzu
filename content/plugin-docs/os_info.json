@@ -631,7 +631,7 @@
     {
       "grant": "None — `os_info.*` row is `default` (`docs/agent-privilege-model.md:84`)",
       "if_refused": "`os_name` and `os_build` fall back to their literals (`Windows`, `unknown`) for a refused value and set a constrained status with `windows:os_info:<action>:win32_<n>`; a fact action answers `-` with a constrained status and `windows:os_info:<fact>:win32_<n>`",
-      "measured": "2026-09-07, bare-metal, `SYSTEM` (windows.txt sample stamp)",
+      "measured": "2026-12-19, bare-metal, elevated interactive user — the capture did **not** run as the deployed LocalSystem service (windows.txt sample stamp)",
       "os": "Windows",
       "runs_as": "agent service account — registered as **LocalSystem** today (#1442; `docs/agent-privilege-model.md` Correction, 2026-07-03)"
     },
@@ -645,7 +645,7 @@
     {
       "grant": "None",
       "if_refused": "the affected field falls back to its literal (`unknown`, or the bare `Linux` name); a fact action answers `-` with a constrained status and `linux:os_info:<fact>:errno_<n>`",
-      "measured": "2026-09-06, container, euid 0 — the capture ran as **root**, not the intended unprivileged account (linux.txt sample stamp)",
+      "measured": "2026-12-19, VM, euid 0 — the capture ran as **root**, not the intended unprivileged account, and not inside the agent container (linux.txt sample stamp)",
       "os": "Linux",
       "runs_as": "agent daemon — unprivileged `yuzu` account by design (`docs/agent-privilege-model.md` TL;DR); `os_info.*` needs nothing beyond default"
     }
