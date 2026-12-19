@@ -2416,8 +2416,6 @@ TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing ke
     CHECK(c.cuts.back() == 1); // a new pass: polled at its first name
 }
 
-#endif // !_WIN32
-
 TEST_CASE("fs_walk_posix: a refused mount given with a trailing or a doubled slash is refused as the collapsed one is",
           "[runtime][fs_walk][fs_posix]") {
     Tree t;
@@ -2483,3 +2481,5 @@ TEST_CASE("fs_walk_posix: a folded mount given with a trailing slash is the hop 
     CHECK(fs.list(root + "/c", 100).error);
     CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == root + "/c" || p.starts_with(root + "/c/"); }));
 }
+
+#endif // !_WIN32
