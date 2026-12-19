@@ -192,18 +192,47 @@ mapped_drive_rows(const std::vector<MappedDrive>& drives) {
     return rows;
 }
 
+// ── adapter kind ─────────────────────────────────────────────────────────
+
+/// What the OS declares an adapter to be, as the last column of an adapter row. A closed
+/// vocabulary taken only from the interface type or the driver family the OS reports, never from
+/// an adapter name on Windows or Linux.
+enum class AdapterKind { ethernet, loopback, tunnel, vpn, ppp, virt, other };
+
+[[nodiscard]] inline std::string_view adapter_kind_token(AdapterKind k) {
+    switch (k) {
+    case AdapterKind::ethernet:
+        return "ethernet";
+    case AdapterKind::loopback:
+        return "loopback";
+    case AdapterKind::tunnel:
+        return "tunnel";
+    case AdapterKind::vpn:
+        return "vpn";
+    case AdapterKind::ppp:
+        return "ppp";
+    case AdapterKind::virt:
+        return "virtual";
+    case AdapterKind::other:
+        break;
+    }
+    return "other";
+}
+
 // ── result-row formatters (every leg, every OS) ──────────────────────────
 //
 // One formatter per row shape, so no site builds a row by hand. Free text goes through
 // yuzu::shared::row_field (a '|', CR or LF cannot add a column or forge a row); the closed tokens
 // (status, family, type) are written as they are.
 
-/// `adapter|name|mac|speed_mbps|status`.
+/// `adapter|name|mac|speed_mbps|status|kind`; the kind is the LAST column, so the MAC stays the
+/// second field after the prefix for every reader.
 [[nodiscard]] inline std::string format_adapter_row(std::string_view name, std::string_view mac,
                                                     std::string_view speed_mbps,
-                                                    std::string_view status) {
-    return std::format("adapter|{}|{}|{}|{}", yuzu::shared::row_field(name),
-                       yuzu::shared::row_field(mac), yuzu::shared::row_field(speed_mbps), status);
+                                                    std::string_view status, AdapterKind kind) {
+    return std::format("adapter|{}|{}|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(mac), yuzu::shared::row_field(speed_mbps), status,
+                       adapter_kind_token(kind));
 }
 
 /// `ip|name|address|prefix_len|gateway`.
@@ -248,7 +277,11 @@ mapped_drive_rows(const std::vector<MappedDrive>& drives) {
 // ── Windows adapters / ip_addresses / dns_servers rows ───────────────────
 
 // SDK values, static_asserted against the headers in network_config_plugin.cpp.
+inline constexpr std::uint32_t kIfTypeEthernetCsmacd = 6;    // IF_TYPE_ETHERNET_CSMACD
+inline constexpr std::uint32_t kIfTypePpp = 23;              // IF_TYPE_PPP
 inline constexpr std::uint32_t kIfTypeSoftwareLoopback = 24; // IF_TYPE_SOFTWARE_LOOPBACK
+inline constexpr std::uint32_t kIfTypePropVirtual = 53;      // IF_TYPE_PROP_VIRTUAL
+inline constexpr std::uint32_t kIfTypeIeee80211 = 71;        // IF_TYPE_IEEE80211
 inline constexpr std::uint32_t kIfTypeTunnel = 131;          // IF_TYPE_TUNNEL
 inline constexpr std::uint32_t kIfOperStatusUp = 1;          // IfOperStatusUp
 
@@ -263,9 +296,31 @@ inline bool adapter_list_answered(const yuzu::agent::win::AdapterList& list) {
     return list.status == yuzu::agent::BoundedStatus::Completed && list.win_error == 0;
 }
 
-/// Loopback and tunnel adapters are left out of all three actions.
+/// Loopback adapters are left out of all three actions; every other adapter, tunnel included, is
+/// listed.
 inline bool is_listed_adapter(const yuzu::agent::win::Adapter& a) {
-    return a.if_type != kIfTypeSoftwareLoopback && a.if_type != kIfTypeTunnel;
+    return a.if_type != kIfTypeSoftwareLoopback;
+}
+
+/// The kind of a Windows adapter from its IANA ifType. Wi-Fi is an Ethernet-class link here (the
+/// wifi plugin owns radio detail). Windows never answers `vpn`: IP_ADAPTER_ADDRESSES has no field
+/// that says so, so a VPN client reads as tunnel, ppp or virtual by how its driver registers.
+[[nodiscard]] inline AdapterKind windows_adapter_kind(std::uint32_t if_type) {
+    switch (if_type) {
+    case kIfTypeEthernetCsmacd:
+    case kIfTypeIeee80211:
+        return AdapterKind::ethernet;
+    case kIfTypeSoftwareLoopback:
+        return AdapterKind::loopback;
+    case kIfTypeTunnel:
+        return AdapterKind::tunnel;
+    case kIfTypePpp:
+        return AdapterKind::ppp;
+    case kIfTypePropVirtual:
+        return AdapterKind::virt;
+    default:
+        return AdapterKind::other;
+    }
 }
 
 /// The Windows MAC rendering: uppercase colon-separated hex of an address of exactly six bytes,
@@ -278,12 +333,12 @@ inline std::string format_windows_mac(const std::vector<std::uint8_t>& addr) {
                        addr[3], addr[4], addr[5]);
 }
 
-/// `adapter|name|mac|speed_mbps|status`. A failed read is an in-band error row at rc 1.
+/// `adapter|name|mac|speed_mbps|status|kind`. A failed read is an in-band error row at rc 1.
 inline WindowsRows windows_adapter_rows(const yuzu::agent::win::AdapterList& list) {
     if (!adapter_list_answered(list))
-        return {{"adapter|Error enumerating adapters|-|0|unknown"}, 1};
+        return {{"adapter|Error enumerating adapters|-|0|unknown|-"}, 1};
     if (list.empty_table)
-        return {{"adapter|No adapters found|-|0|unknown"}, 0};
+        return {{"adapter|No adapters found|-|0|unknown|-"}, 0};
     WindowsRows out;
     for (const auto& a : list.adapters) {
         if (!is_listed_adapter(a))
@@ -291,7 +346,7 @@ inline WindowsRows windows_adapter_rows(const yuzu::agent::win::AdapterList& lis
         out.rows.push_back(format_adapter_row(
             a.friendly_name, format_windows_mac(a.physical_address),
             std::to_string(a.transmit_link_speed / 1'000'000),
-            a.oper_status == kIfOperStatusUp ? "up" : "down"));
+            a.oper_status == kIfOperStatusUp ? "up" : "down", windows_adapter_kind(a.if_type)));
     }
     return out;
 }

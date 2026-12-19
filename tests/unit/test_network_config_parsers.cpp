@@ -1251,9 +1251,13 @@ yuzu::agent::win::AdapterList windows_adapter_fixture() {
     loopback.gateways = {"127.0.0.1"};
     loopback.dns_servers = {{"127.0.0.1", 4, 0}};
 
-    Adapter tunnel = loopback;
+    Adapter tunnel; // a tunnel adapter: an eight-byte address (reads `-`), an IPv6 address and resolver
     tunnel.friendly_name = "Teredo Tunneling Pseudo-Interface";
     tunnel.if_type = 131;
+    tunnel.oper_status = 1;
+    tunnel.physical_address = {0, 0, 0, 0, 0, 0, 0, 0};
+    tunnel.unicast = {{"2001::1", 6, 64}};
+    tunnel.dns_servers = {{"2001::53", 6, 0}};
 
     Adapter ethernet;
     ethernet.friendly_name = "Ethernet";
@@ -1293,14 +1297,16 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
     const auto adapters = windows_adapter_rows(list);
     CHECK(adapters.rc == 0);
     CHECK(adapters.rows == std::vector<std::string>{
-                               "adapter|Ethernet|00:00:5E:00:53:AB|1000|up",
-                               "adapter|Wi-Fi|-|18446744073709|down",
-                               "adapter|Short|-|0|up",
+                               "adapter|Teredo Tunneling Pseudo-Interface|-|0|up|tunnel",
+                               "adapter|Ethernet|00:00:5E:00:53:AB|1000|up|ethernet",
+                               "adapter|Wi-Fi|-|18446744073709|down|ethernet",
+                               "adapter|Short|-|0|up|ppp",
                            });
 
     const auto ips = windows_ip_rows(list);
     CHECK(ips.rc == 0);
     CHECK(ips.rows == std::vector<std::string>{
+                          "ip|Teredo Tunneling Pseudo-Interface|2001::1|64|-",
                           "ip|Ethernet|fe80::1|64|192.0.2.1",
                           "ip|Ethernet|192.0.2.10|24|192.0.2.1",
                           "ip|Wi-Fi|169.254.1.1|16|-",
@@ -1309,10 +1315,25 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
     const auto dns = windows_dns_rows(list);
     CHECK(dns.rc == 0);
     CHECK(dns.rows == std::vector<std::string>{
+                          "dns|Teredo Tunneling Pseudo-Interface|2001::53|IPv6",
                           "dns|Ethernet|192.0.2.53|IPv4",
                           "dns|Ethernet|2001:db8::53|IPv6",
                           "dns|Wi-Fi|fec0:0:0:ffff::1|IPv6",
                       });
+}
+
+TEST_CASE("windows_adapter_kind maps the declared ifType and never answers vpn",
+          "[network_config][windows]") {
+    CHECK(windows_adapter_kind(6) == AdapterKind::ethernet);
+    CHECK(windows_adapter_kind(71) == AdapterKind::ethernet);
+    CHECK(windows_adapter_kind(24) == AdapterKind::loopback);
+    CHECK(windows_adapter_kind(131) == AdapterKind::tunnel);
+    CHECK(windows_adapter_kind(23) == AdapterKind::ppp);
+    CHECK(windows_adapter_kind(53) == AdapterKind::virt);
+    CHECK(windows_adapter_kind(9999) == AdapterKind::other);
+    CHECK(adapter_kind_token(AdapterKind::virt) == "virtual");
+    for (std::uint32_t t = 0; t < 300; ++t)
+        CHECK(windows_adapter_kind(t) != AdapterKind::vpn);
 }
 
 TEST_CASE("format_windows_mac renders exactly six bytes, any other length is a dash",
@@ -1333,14 +1354,14 @@ TEST_CASE("windows row builders on an empty table and on a failed read",
         const auto adapters = windows_adapter_rows(list);
         CHECK(adapters.rc == 0);
         CHECK(adapters.rows ==
-              std::vector<std::string>{"adapter|No adapters found|-|0|unknown"});
+              std::vector<std::string>{"adapter|No adapters found|-|0|unknown|-"});
         CHECK(windows_ip_rows(list).rc == 0);
         CHECK(windows_ip_rows(list).rows.empty());
         CHECK(windows_dns_rows(list).rc == 0);
         CHECK(windows_dns_rows(list).rows.empty());
     }
 
-    const std::vector<std::string> error_row{"adapter|Error enumerating adapters|-|0|unknown"};
+    const std::vector<std::string> error_row{"adapter|Error enumerating adapters|-|0|unknown|-"};
 
     SECTION("OS error") {
         list.win_error = 87;

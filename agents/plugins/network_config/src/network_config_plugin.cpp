@@ -377,7 +377,11 @@ struct WNetEnumCloser {
 };
 using WNetEnumHandle = std::unique_ptr<void, WNetEnumCloser>;
 
+static_assert(yuzu::network_config::kIfTypeEthernetCsmacd == IF_TYPE_ETHERNET_CSMACD);
+static_assert(yuzu::network_config::kIfTypePpp == IF_TYPE_PPP);
 static_assert(yuzu::network_config::kIfTypeSoftwareLoopback == IF_TYPE_SOFTWARE_LOOPBACK);
+static_assert(yuzu::network_config::kIfTypePropVirtual == IF_TYPE_PROP_VIRTUAL);
+static_assert(yuzu::network_config::kIfTypeIeee80211 == IF_TYPE_IEEE80211);
 static_assert(yuzu::network_config::kIfTypeTunnel == IF_TYPE_TUNNEL);
 static_assert(yuzu::network_config::kIfOperStatusUp == static_cast<std::uint32_t>(IfOperStatusUp));
 
@@ -771,7 +775,8 @@ int do_adapters(yuzu::CommandContext& ctx) {
         // OPERATIONAL state, not the IFF_UP administrative flag — see
         // link_status_string()'s contract in network_config_parsers.hpp.
         ctx.write_output(yuzu::network_config::format_adapter_row(
-            rec.name, mac, speed, yuzu::network_config::link_status_string(rec)));
+            rec.name, mac, speed, yuzu::network_config::link_status_string(rec),
+            yuzu::network_config::AdapterKind::other));
     }
     if (!links.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -848,7 +853,7 @@ int do_adapters(yuzu::CommandContext& ctx) {
             (mac_it != mac_by_name.end() && !mac_it->second.empty()) ? mac_it->second : "-";
         ctx.write_output(yuzu::network_config::format_adapter_row(
             name, mac, std::to_string(mac_link_speed_mbps(name)),
-            up_by_name[name] ? "up" : "down"));
+            up_by_name[name] ? "up" : "down", yuzu::network_config::AdapterKind::other));
     }
 #endif
     return rc;

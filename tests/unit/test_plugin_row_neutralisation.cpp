@@ -260,9 +260,9 @@ TEST_CASE("network_config bypass row neutralises delimiters", "[plugin][row][wp1
 
 TEST_CASE("network_config adapter, ip and dns rows keep their field count", "[plugin][row][8152]") {
     namespace nc = yuzu::network_config;
-    const auto a = nc::format_adapter_row(kHostile, kHostile, "0", "up");
+    const auto a = nc::format_adapter_row(kHostile, kHostile, "0", "up", nc::AdapterKind::tunnel);
     CHECK(single_line(a));
-    CHECK(delimiters(a) == 4);
+    CHECK(delimiters(a) == 5);
     CHECK(a.rfind("adapter|a\\|b forged\\|row \\|x|", 0) == 0);
     const auto i = nc::format_ip_row(kHostile, "10.0.0.1", 24, kHostile);
     CHECK(single_line(i));
@@ -271,7 +271,8 @@ TEST_CASE("network_config adapter, ip and dns rows keep their field count", "[pl
     CHECK(single_line(d));
     CHECK(delimiters(d) == 3);
     // a name ending in a backslash cannot glue onto the delimiter
-    CHECK(nc::format_adapter_row("eth\\", "-", "0", "up") == "adapter|eth/|-|0|up");
+    CHECK(nc::format_adapter_row("eth\\", "-", "0", "up", nc::AdapterKind::ethernet) ==
+          "adapter|eth/|-|0|up|ethernet");
     CHECK(nc::format_ip_row("eth0", "10.0.0.1", 24, "-") == "ip|eth0|10.0.0.1|24|-");
     CHECK(nc::format_dns_row("system", "10.0.0.2", "IPv4") == "dns|system|10.0.0.2|IPv4");
 }
