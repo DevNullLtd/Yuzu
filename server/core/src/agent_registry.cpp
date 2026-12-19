@@ -1295,6 +1295,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.os_build", "OS build identifier"},
         {"os_info.os_arch", "CPU architecture"},
         {"os_info.uptime", "System uptime in seconds and human-readable form"},
+        {"os_info.os_display_version", "Release name the vendor shows for the OS (VERSION_ID, ProductVersion, DisplayVersion)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},

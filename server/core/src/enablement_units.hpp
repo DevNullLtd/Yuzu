@@ -280,6 +280,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"os_info", "os_build", kWin | kLin | kMac},
     {"os_info", "os_arch", kWin | kLin | kMac},
     {"os_info", "uptime", kWin | kLin | kMac},
+    {"os_info", "os_display_version", kWin | kLin | kMac},
     {"peripherals", "usb", kWin | kLin | kMac},
     {"peripherals", "pci", kWin | kLin | kMac},
     {"peripherals", "thunderbolt", kWin | kLin | kMac},
