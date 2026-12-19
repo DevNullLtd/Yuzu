@@ -22070,9 +22070,11 @@ private:
         // could otherwise run stop() (which joins this thread) before the thread exists and leave
         // a joinable std::thread to be destroyed. Under the lock either stop() has not begun (it
         // will join this thread) or it has finished (skip). The thread never takes lifecycle_mu_.
-        if (outbound_sender_) {
+        {
             std::lock_guard<std::mutex> life(lifecycle_mu_);
-            if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+            // The pointer is read under the lock too: stop() resets it under this mutex.
+            if (outbound_sender_ && !teardown_complete_ &&
+                !stop_requested_.load(std::memory_order_acquire)) {
                 outbound_sender_thread_ = std::thread([this]() {
                     spdlog::info("Outbound sender thread started");
                     while (!stop_requested_.load(std::memory_order_acquire)) {

@@ -130,8 +130,11 @@ WIRING_MUTANTS = [
      "        outbound_sender_.reset();\n        if (outbound_sender_thread_.joinable())\n            outbound_sender_thread_.join();",
      "check16"),
     ("30-sender-thread-started-without-the-recheck",
-     "if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {\n                outbound_sender_thread_",
-     "if (true) {\n                outbound_sender_thread_", "check16"),
+     "if (outbound_sender_ && !teardown_complete_ &&\n                !stop_requested_.load(std::memory_order_acquire)) {\n                outbound_sender_thread_",
+     "if (outbound_sender_ && true) {\n                outbound_sender_thread_", "check16"),
+    ("32-sender-pointer-tested-outside-the-lock",
+     "        {\n            std::lock_guard<std::mutex> life(lifecycle_mu_);\n            // The pointer is read under the lock too: stop() resets it under this mutex.\n            if (outbound_sender_ && !teardown_complete_ &&",
+     "        if (outbound_sender_) {\n            std::lock_guard<std::mutex> life(lifecycle_mu_);\n            if (!teardown_complete_ &&", "check16"),
     ("31-mismatch-sink-not-cleared-in-stop",
      "            outbound_connection_store_->set_binding_mismatch_sink({});\n", "", "check16"),
 ]

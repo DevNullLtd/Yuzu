@@ -488,11 +488,13 @@ def check16(server_text):
     if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*"outbound_request\.deliver"'
              r'\s*\)\s*>') is None:
         problems.append("the sender thread is not behind the leader gate")
-    # The start holds lifecycle_mu_ and rechecks teardown_complete_/stop_requested_ right before
-    # it, as the hardened late threads in run() do (a SIGTERM during boot must not leave a
-    # joinable thread that stop() never joins).
+    # The start holds lifecycle_mu_, reads the sender pointer under it (stop() resets it under
+    # that mutex) and rechecks teardown_complete_/stop_requested_ right before it, as the
+    # hardened late threads in run() do (a SIGTERM during boot must not leave a joinable thread
+    # that stop() never joins).
     if first(r"std::lock_guard\s*<\s*std::mutex\s*>\s*\w+\s*\(\s*lifecycle_mu_\s*\)\s*;"
-             r"\s*if\s*\(\s*!\s*teardown_complete_\s*&&\s*!\s*stop_requested_\s*\.\s*load"
+             r"\s*if\s*\(\s*outbound_sender_\s*&&\s*!\s*teardown_complete_\s*&&\s*!\s*stop_requested_"
+             r"\s*\.\s*load"
              r"\s*\([^)]*\)\s*\)\s*\{\s*outbound_sender_thread_\s*=\s*std::thread") is None:
         problems.append("the sender thread is not started under lifecycle_mu_ with the "
                         "teardown_complete_/stop_requested_ recheck")
@@ -653,7 +655,7 @@ class Check16(unittest.TestCase):
     a = std::make_unique<outbound::OutboundRequestStore>(*p);
     b = std::make_unique<outbound::OutboundSender>(deps);
     std::lock_guard<std::mutex> life(lifecycle_mu_);
-    if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+    if (outbound_sender_ && !teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
         outbound_sender_thread_ = std::thread([this]() {});
     }
     YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");
@@ -697,6 +699,10 @@ class Check16(unittest.TestCase):
             "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n", "")))
         self.assertTrue(check16(self.GOOD.replace(
             "!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)", "true")))
+        # the sender pointer tested before the lock instead of under it
+        self.assertTrue(check16(self.GOOD.replace(
+            "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (outbound_sender_ && ",
+            "    if (outbound_sender_) {}\n    std::lock_guard<std::mutex> life(lifecycle_mu_);\n    if (")))
         self.assertTrue(check16(self.GOOD.replace(
             "    outbound_connection_store_->set_binding_mismatch_sink({});\n", "")))
         self.assertTrue(check16(""))
