@@ -242,7 +242,7 @@ between.
   outcome. A process that changed during the walk has no rows and carries no `refused` count. `complete` is
   therefore not "every handle was read": a consumer reads `vanished` and `refused` beside the outcome.
 - **macOS: the descriptor kinds measured.** EBADF and ENOTSUP from `proc_pidfdinfo` are read as a descriptor that
-  closed, and the row is dropped. The hidden case `[open_descriptors_measure]` holds one live descriptor of each
+  closed, and the row is dropped. A lab program that is not committed holds one live descriptor of each
   kind that needs no private interface and lists the process twice, then sweeps every process twice. On one Mac
   host, as a normal user (789 pids, 582 listed on both passes, 204 refused with `EPERM`): vnode 5,855, socket 803
   and pipe 300 live asks, and none answered EBADF or ENOTSUP on either pass (64 vnode asks answered `EPERM`,

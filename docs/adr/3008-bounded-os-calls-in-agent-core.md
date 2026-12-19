@@ -497,20 +497,29 @@ Residuals, stated as they are:
 - One slot serves the whole process: a hash blocked on one volume answers `Abandoned` to every other hash until the OS
   returns.
 
-Measurement for `hash_open_descriptor`: the hidden case `[open_descriptor_hash_measure]` in
-`tests/unit/test_open_descriptor_hash.cpp` (it runs only when `YUZU_TEST_DESCRIPTOR_HASH_DIR` names a directory) prints, per
-size, the worst healthy call over five runs of 1 MiB and 64 MiB files and three of a 512 MiB file, the stamp resolution of
-the directory's filesystem over 20 writes one millisecond apart, whether a rewrite within one second of the previous one is
-`changed` on a whole-second stamp, and on Windows the time of the reopen alone. The figures are filled in from one lab run per OS and
-stay marked until it is made: Linux [LAB-PENDING: host class, kernel, filesystem, build type, worst healthy 1 MiB, 64 MiB and 512 MiB call],
-macOS [LAB-PENDING: host class, macOS version, build type, worst healthy 1 MiB, 64 MiB and 512 MiB call],
-Windows [LAB-PENDING: host class, OS build, build type, user token and LocalSystem, worst healthy 1 MiB, 64 MiB and 512 MiB call, worst healthy reopen alone].
-Stamp resolution: [LAB-PENDING: filesystem and distinct stamps out of 20, for each of ext4, APFS and NTFS]. Whole-second rule on ext3
-or an ext4 with small inodes: [LAB-PENDING: whether the rewrite within one second read `changed`]. D6 needs
-`kDescriptorHashBaseDeadline` to be at least four times the slowest healthy 1 MiB call, the floor rate at most a quarter of the slowest healthy rate, the
-longest deadline at least four times the slowest healthy 512 MiB call and `kDescriptorReopenStall` at least four times the
-slowest healthy reopen; a constant under that margin is raised in its own commit. Not covered by any figure: a cold file, a spinning disk,
-a loaded volume, a network or FUSE filesystem (refused), and on Windows a non-administrator service account.
+Measurement for `hash_open_descriptor`: a lab program that is not committed calls the function on a regular file of 1 MiB,
+64 MiB and 512 MiB (five calls each, warm, then with the page cache dropped, then under a 100 MB/s and 150 IOPS throttle),
+checks each digest against `sha256sum`, rewrites a one-byte file 200,000 times to count the distinct change times, and
+hashes a file straight after a write on a whole-second filesystem. On Windows it also times the reopen alone. The figures
+are filled in from one lab run per OS and stay marked until it is made.
+
+Linux (one host: Ubuntu 26.04 under WSL2, kernel 6.18, debug build with `-g1`, ext4 on a virtual disk, run as root, the host
+otherwise idle): the worst healthy call took 13.2 ms for 1 MiB, 892 ms for 64 MiB and 6,771 ms for 512 MiB across the warm,
+cold and throttled runs, about 80 MiB/s, and every digest matched `sha256sum`. Against the deadlines the function gives
+those sizes (2,250 ms, 18 s and 130 s) every D6 ratio holds, the tightest being about 19 times (512 MiB), and the
+4 MiB/s floor is about a twentieth of the measured rate. Stamp resolution on ext4: 200,000 same-size rewrites gave 200,000
+distinct change times. Whole-second rule on a loop-mounted ext3 image: a 1 MiB file hashed straight after it was written
+read `changed` three times out of three.
+
+macOS [LAB-PENDING: host class, macOS version, build type, worst healthy 1 MiB, 64 MiB and 512 MiB call].
+Windows [LAB-PENDING: host class, OS build, build type, token, worst healthy 1 MiB, 64 MiB and 512 MiB call, worst healthy reopen alone]; the figure is for the token the run used, and LocalSystem and a service account are not measured.
+Stamp resolution on APFS and NTFS: [LAB-PENDING: filesystem and distinct stamps out of the rewrites made, for each of APFS and NTFS].
+
+D6 needs `kDescriptorHashBaseDeadline` to be at least four times the slowest healthy 1 MiB call, the floor rate at most a
+quarter of the slowest healthy rate, the longest deadline at least four times the slowest healthy 512 MiB call and
+`kDescriptorReopenStall` at least four times the slowest healthy reopen; a constant under that margin is raised in its own
+commit. Not covered by any figure: a cold file on a spinning disk, a loaded volume, a network or FUSE filesystem (refused),
+and on Windows a non-administrator service account.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
