@@ -109,8 +109,10 @@ call together.
   the parked threads and the asks in flight are counted together under the registry's lock, so two lanes
   cannot park past the cap. The stall wait `kDescriptorReopenStall` is 1000 ms and is held under
   `kDescriptorHashBaseDeadline` by a `static_assert`, so a reopen that does not answer reads `stalled`, not a
-  driver timeout; it has not yet been measured alone (D6). A handle of an object a parked probe holds is not
-  duplicated again: it reads `stalled`. The exception above covers this function too.
+  driver timeout; it has not yet been measured alone (D6). A handle with the same process id, creation stamp and
+  value as one a parked probe holds is not duplicated again and reads `stalled`; another value of the same object
+  is duplicated, compared with the parked probes' duplicates on the probe thread and closed there, and reads
+  `stalled` when a stuck probe holds that object. The exception above covers this function too.
 
 ### D3. The worker owns every resource
 
@@ -242,8 +244,10 @@ call together.
   `hash_file_handle_bounded`. Over
   `open_descriptor_hash.cpp` it also pins the calls the POSIX legs make (one `open`, one `openat`, one
   `O_PATH`, one `O_RDONLY`, the two reads on the data descriptor and no other read, write, seek, map, lock or
-  control call) and the order of the Windows leg's steps (volume, trusted volume, name, stream, reopen, own
-  handle, refusal, hash, with the cache passed only for a non-zero action token).
+  control call) and the text order of the Windows leg's steps (volume, trusted volume, name, stream, file index,
+  reopen, own handle, refusal, hash, with the cache passed only for a non-zero action token). The checks of the
+  agent's own handle are written ahead of the function that runs them, so the text order is not the run order,
+  which is the reopen, the judgment of its answer, those checks in the order named, then the hash.
 
 ### D6. Deadline sizing
 
@@ -414,7 +418,7 @@ of its own and runs under D1 to D4.
 The deadline is read before the driver is asked, so a call queued behind another hash spends its own deadline, and it
 is clamped to the ceiling before it becomes a time point; a zero or negative one starts no body and answers
 `TimedOut`. The byte ceiling is the image-hash cap already in use (512 MiB), and a `static_assert` ties the longest
-deadline to it at the floor rate (2000 ms plus 128,000 ms is under 130,000 ms), so one hash holds the slot for at most the
+deadline to it at the floor rate (2000 ms plus 128,000 ms is within 130,000 ms), so one hash holds the slot for at most the
 longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`.
 
 One deadline covers, on Linux, the held `/proc/<pid>` directory, the start stamp of the process, the `O_PATH` pin of

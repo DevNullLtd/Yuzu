@@ -311,8 +311,9 @@ slot is inside it. The worker takes no new process or descriptor after three qua
 before each process and before every 64th descriptor, so a cut listing returns inside the caller's
 wait with the rows it has. ADR-3008 D6 needs the constant to be at least four times the worst healthy
 listing: 7,500 ms is that mark, and the worst first listing measured was 5,859 ms (as LocalSystem, with a 250 ms
-stall wait), so a host that measures a healthy listing over 7,500 ms raises the constant. The listing and the
-hash share one budget predicate (`time_budget_spent`, `bounded_wait.hpp`).
+stall wait), so a host that measures a healthy listing over 7,500 ms raises the constant. The listing's cut is
+`time_budget_spent` (`bounded_wait.hpp`); the hash does not use it and stops at its own stop time, checked inside the
+bounded stream hash.
 
 On Windows the stall waits come out of the same budget: the reader checks before every handle and
 counts one stall wait as already spent, so it takes no further handle once less than a stall wait
