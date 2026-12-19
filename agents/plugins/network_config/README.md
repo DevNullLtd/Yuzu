@@ -27,15 +27,15 @@ The plugin reports how a device is attached to its network: its adapters, addres
 | `routes` | `GetIpForwardTable2` | routing-socket `NET_RT_DUMP` | rtnetlink `RTM_GETROUTE` for IPv4 and IPv6 |
 | `mapped_drives` | WNet enumeration of each signed-in user's connected drives, read in that user's session | not supported (returns a `drive\|unsupported` row) | not supported (returns a `drive\|unsupported` row) |
 
-Every `adapters` row ends with a `kind` column, a closed vocabulary (`ethernet`, `loopback`, `tunnel`, `vpn`, `ppp`, `virtual`, `other`) taken only from what the OS declares for the interface, never from the adapter's name on Windows or Linux:
+Every `adapters` row ends with a `kind` column, a closed vocabulary (`ethernet`, `loopback`, `tunnel`, `vpn`, `ppp`, `virtual`, `other`) taken only from what the OS declares for the interface, never from the adapter's name on Windows or Linux. The two Windows status rows (a failed read and an empty list) carry `-` in that column:
 
 | OS | Where `kind` comes from | Mapping |
 |---|---|---|
 | Windows | the adapter's ifType | Ethernet and Wi-Fi: `ethernet`; software loopback: `loopback`; tunnel: `tunnel`; PPP: `ppp`; proprietary virtual: `virtual`; any other type: `other`. Windows never answers `vpn`: the adapter record has no field that says so, so a VPN client reads as `tunnel`, `ppp` or `virtual` by how its driver registers. |
 | Linux | the rtnetlink driver kind (`IFLA_INFO_KIND`), then the link type | `wireguard`, `xfrm`, `ovpn`, `vti`, `vti6`: `vpn`; `tun`: `tunnel` (a tap device, which carries Ethernet frames, is `virtual`); `gre`, `gretap`, `ip6gre`, `ip6gretap`, `ipip`, `sit`, `ip6tnl`, `vxlan`, `geneve`, `erspan`, `ip6erspan`, `gtp`, `l2tpeth`, `bareudp`: `tunnel`; `ppp`: `ppp`; any other driver kind (`bridge`, `veth`, `vlan`, ...): `virtual`. With no driver kind the link type decides: Ethernet is `ethernet`, loopback `loopback`, PPP `ppp`, the IP tunnel link types `tunnel`, anything else `other`. |
-| macOS | the link-layer type | loopback, PPP, `gif` and `stf` (tunnel), bridge, VLAN and link aggregate (virtual), Ethernet. A tunnel or VPN pseudo device registers as the unnamed other type, so for that one type the kernel's own unit-name family decides: `utun` is `tunnel`, `ipsec` is `vpn`. An interface with no link-layer entry is `other`. |
+| macOS | the interface type | loopback, PPP, `gif` and `stf` (tunnel), bridge, VLAN and link aggregate (virtual), Ethernet. A tunnel or VPN pseudo device registers as the unnamed other type, so for that one type the kernel's own unit-name family decides: `utun` is `tunnel`, `ipsec` is `vpn`. An interface with no link-layer entry is `other`. |
 
-The loopback row set differs by OS and is not aligned: Windows and Linux leave loopback out, macOS lists `lo0` with kind `loopback`. On Windows a tunnel adapter's addresses and resolvers also appear in `ip_addresses` and `dns_servers`. The Linux `status` of a device in `IF_OPER_UNKNOWN` (tun, tap, WireGuard) is `up` when both `IFF_UP` and `IFF_LOWER_UP` are set and `down` otherwise; every other operational state reads as the kernel reports it.
+The loopback row set differs by OS and is not aligned: Windows and Linux leave loopback out, macOS lists `lo0` with kind `loopback`. On Windows a tunnel adapter's addresses and resolvers also appear in `ip_addresses` and `dns_servers`. The Linux `status` of a device in `IF_OPER_UNKNOWN` (tun, tap, WireGuard) is `up` when both `IFF_UP` and `IFF_LOWER_UP` are set and `down` otherwise; every other known operational state reads `down`, and `unknown` appears only when the kernel sends no operational state.
 
 On Windows `proxy` and `mapped_drives` answer one signed-in user's setting, so the agent runs them in each signed-in user's session through its user-session bridge (the installer-registered task and helper) with a 30-second limit, and the answer holds one `user` row, one `session` row and that user's rows per signed-in session; `session_user` limits the call to one account. When nobody is signed in, or the task is absent, the call is answered `status|not_reachable` (see Caveat 2). `mapped_drives` reads the user's connected drives with `WNetOpenEnumW` and `WNetEnumResourceW` and stops at 256 rows; the plugin reads no registry key for it. The WNet enumeration has no time limit of its own: a read that does not return is answered `status|timeout` and the helper then leaves. On Windows `adapters`, `ip_addresses` and `dns_servers` share one adapter-list read, made inside the agent core and bounded at 5 seconds (see Result status). `arp` and `routes` each stop at 20,000 rows so a very large or forged table cannot grow a response without bound. `routes` reports the configured table (IPv4 and IPv6 together, with destination prefix, gateway, interface, metric, table, route type and origin), not the host's own addresses, and only after per-OS filtering described under Caveat 5. A read that fails or is cut short is reported through the result status, never as an empty success.
 
@@ -155,11 +155,11 @@ Binaries and subprocesses: only the Linux `dns_cache` leg spawns a process, `res
 ### Outputs
 
 Pipe-delimited rows via `write_output()`. `adapters`/`ip_addresses`/`dns_servers`/`arp`/`routes` each emit one
-row per record under a single literal-prefix discriminator. Every free-text field of the `adapters`, `ip_addresses`,
+row per record under a single literal-prefix discriminator. `proxy` and `dns_cache` do **not** — see
+their own notes below the field tables. Every free-text field of the `adapters`, `ip_addresses`,
 `dns_servers`, `arp` and `dns_cache` rows takes the shared row escape (`|` becomes `\|`, CR and LF become a space,
 interior backslashes are kept and a trailing backslash becomes `/`), so an adapter, interface or cache name cannot
-add a column or forge a row. `proxy` and `dns_cache` do **not** — see
-their own notes below the field tables. `-` marks a value the leg could not resolve; it never means
+add a column or forge a row. `-` marks a value the leg could not resolve; it never means
 zero, and it is not used as a "no rows" sentinel (a leg that finds nothing on `adapters`/
 `ip_addresses`/`dns_servers`/`arp`/`routes` simply emits zero rows, which is itself a legitimate host state
 distinguished from failure by the typed result status).
