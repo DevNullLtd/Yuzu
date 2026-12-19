@@ -5537,18 +5537,14 @@ platform. Shard C ended at 480.12 s to 480.13 s of its 480 s on the Windows MSVC
 reconcile change (491 s with no limit), and its slowest stretches are these cases, so they do not join it. C keeps its 480 s
 and the split stays tracked as #7177. Measured, with scope: the Windows MSVC debug run of shard C at `dd2bfb0797` (a lab run of
 another change on 2026-12-16; C timed out at 480.12 s with 7,688 of its 8,113 cases logged, and the other agent shards ran
-beside it) timed 13 of the 15 cases at 144.4 s together, the five longest at 41.8, 23.1, 14.3, 13.4 and 12.4 s; the other two
-were not logged. That is 60% of H's 240 s, above the 120 s standalone budget (50% of 240 s) the dedicated shards keep, so the
-first Windows reading of H on a quiet rig decides whether H is split; it is never given a longer timeout. On a Mac (macOS
-debug, a build of `f32cfd8ca0`, not a CI runner) the 15 cases ran in 2.4 s. The Windows readings of H and of C at the carve's head
-replace the Windows figures in this paragraph.
+beside it) timed 13 of the 15 cases at 144.4 s together. At the carve's head the same leg (Windows MSVC debug, a lab run, 2026-12-19) timed C at 347.85 s of 480 s and H at 187.49 s of 240 s (78%); H alone, one process, a quiet box, took 183.07 s (76%). The five longest cases alone were 41.4, 25.0, 21.9, 13.8 and 13.3 s, and about 4 s of every plugin start is a fixed wait. That is above the 120 s standalone budget (50% of 240 s) the dedicated shards keep, so H is over budget on Windows and is never given a longer timeout. On a Mac (macOS debug, a build of `f32cfd8ca0`, not a CI runner) the 15 cases ran in 2.4 s.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
 tags (except the dedicated shards H, G, D, E and F, which are carved first, in the order H, G, E, F, D: H holds the
 `[echo]` cases and every other shard carries `~[echo]`, so an `[echo]` case runs in H whatever other tags it has; G holds the
-`[imprint]` cases and every shard but H carries `~[imprint]`, so an `[imprint]` case without `[echo]` runs in G whatever other tags it has;
-every shard but H, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[imprint]` runs in E whatever other
+`[imprint]` cases and every shard but H and G carries `~[imprint]`, so an `[imprint]` case without `[echo]` runs in G whatever other tags it has;
+every shard but H, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[echo]` or `[imprint]` runs in E whatever other
 tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
 `[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
 `[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT
