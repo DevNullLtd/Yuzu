@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 9139daeb45d2
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders · leg-hash 85509cd48634
 == action=list
 proc|1|/sbin/launchd
 proc|399|/usr/libexec/logd
@@ -2465,3 +2465,7 @@ found|true
 proc|1|/sbin/launchd
 [result_status] UNDECLARED / UNKNOWN / 
 
+== action=detail pid=3828
+process|3828|3813|plugin-capture|1000|jsmith|ok|1000|1797508592971|0|running|2654735|41664512|13435432|2|3|34177024|0|3800|0|unsupported|unsupported|arm64|43341415393751|||||||||||
+summary||||||||||||||||||||||||complete||874|1|1|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN / 
