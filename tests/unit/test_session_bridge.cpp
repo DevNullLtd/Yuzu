@@ -2514,7 +2514,11 @@ TEST_CASE("session bridge: a purge of rows that are already gone clears them fro
 
 TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no more",
           "[session_bridge][stream][capacity]") {
-    // A real store, in memory (no disk, no clock): 500 records of about 66 KB each.
+    // A real store, in memory (no disk, no clock): 500 records of about 66 KB each. Their ids start
+    // with "f", which the counting test_random() never produces (its ids start with sixteen zeros):
+    // a new survey must never overwrite one of these, or the store holds one record fewer than
+    // the test expects, and which limit is reached depends on how many ids earlier cases took
+    // (#10023).
     auto kv = KvStore::open(":memory:");
     REQUIRE(kv);
     g_clock_offset = 0;
@@ -2522,7 +2526,7 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     std::vector<std::string> ids;
     std::size_t total = 0;
     for (int i = 0; i < 500; ++i) {
-        ids.push_back(std::format("{:032x}", i + 1));
+        ids.push_back(std::format("f{:031x}", i + 1));
         auto rec = stream::make_record(ids.back(), "", "survey_plugin", "ask", "ask_collector", {},
                                        {{.account = "CORP\\jsmith", .user_key = kSidA}}, now - 7200, 10);
         rec.members[0].state = stream::MemberState::answered;
@@ -2573,9 +2577,11 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     CHECK(result(*bridge, ids.front()).lines[1] == "state|complete");
     bridge.reset();
 
-    // One record purged: the room left is what the exact total says, and not a byte more.
-    REQUIRE(kv->del_keys("__bridge__", {"stream/" + ids[7]}) == 1);
-    const std::uint64_t after = exact - listed->at(7).bytes; // the keys are sorted: ids[7] is 8th
+    // Two records purged, so that 499 are stored once the survey that fits is in and the last
+    // refusal can only be the byte limit. The room left is what the exact total says, and not a
+    // byte more.
+    REQUIRE(kv->del_keys("__bridge__", {"stream/" + ids[7], "stream/" + ids[8]}) == 2);
+    const std::uint64_t after = exact - listed->at(7).bytes - listed->at(8).bytes; // sorted keys
     const std::size_t left = stream::kMaxRetainedBytes - static_cast<std::size_t>(after);
     const std::size_t members_that_fit = (left - 4096) / stream::kMemberGrowthMax;
     REQUIRE(members_that_fit >= 1);
@@ -2593,10 +2599,13 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     CHECK(too_big.provenance == "bridge:store_full");
     const auto after_big = kv->list_keys_sized("__bridge__", "stream/");
     REQUIRE(after_big);
-    CHECK(after_big->size() == 499); // the refusal stored nothing and evicted nothing
+    CHECK(after_big->size() == 498); // the refusal stored nothing and evicted nothing
     bridge.reset();
     bridge = make(users(members_that_fit));
     CHECK(defer(*bridge, "cmd-fits").rc == 0);
+    const auto after_fits = kv->list_keys_sized("__bridge__", "stream/");
+    REQUIRE(after_fits);
+    CHECK(after_fits->size() == 499); // stored beside the others, overwriting none
     // And now there is no room for even one more.
     bridge.reset();
     bridge = make(users(2));
