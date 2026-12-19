@@ -1,0 +1,13 @@
+20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+21 20 0:25 / /mnt/a rw - nfs4 srv:/a rw
+22 20 0:26 / /mnt/b rw - nfs4 srv:/b rw
+23 20 0:27 / /mnt/c rw - cifs //srv/c rw
+24 20 0:28 / /mnt/a rw - ext4 /dev/sdb1 rw
+25 20 0:29 / /mnt/b rw - nfs rw,vers=4 rw
+26 20 0:30 / /mnt/c rw - nfs4 srv:/c2 rw
+27 20 0:31 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/a/l:/mnt/b/l,upperdir=/u,workdir=/w
+28 20 0:32 / /var/lib/ctr2 rw - overlay overlay rw,lowerdir=/mnt/c/l,upperdir=/u2,workdir=/w2
+29 20 0:33 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/b/m,upperdir=/u3,workdir=/w3
+30 20 0:34 / / rw,relatime - overlay overlay rw,lowerdir=/mnt/c/root,upperdir=/u4,workdir=/w4
+31 20 0:35 / /mnt/b rw - tmpfs tmpfs rw,size=1k
+32 20 0:36 / /mnt/d rw - nfs4 srv:/d rw

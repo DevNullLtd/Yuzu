@@ -6,7 +6,8 @@
 // same malformed lines; and the strict stream reader, served the table in two reads cut at any byte, answers what it
 // answers served whole, which is the strict rule over the parsed entries (nothing for a table with a row that does not
 // parse). The cut is taken from the input's first two and last two bytes, so a table of any size is cut anywhere in it
-// (the seed over 64 KiB is one whose own cut is past 65,535).
+// (the seed over 64 KiB is one whose own cut is past 65,535). The listed reader (read_mount_entries_stream) and the
+// keep-and-bound rule under it (keep_mounts) are held against a plain, independent working-out of the kept table.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources.
 
@@ -64,6 +65,50 @@ constexpr std::size_t byte_cut_of_70k() {
     return byte_cut_of(bytes.data(), bytes.size());
 }
 static_assert(byte_cut_of_70k() == 65'536);
+
+bool same_entry(const sh::MountEntry& a, const sh::MountEntry& b) {
+    return a.mount_point == b.mount_point && a.root == b.root && a.fstype == b.fstype && a.source == b.source &&
+           a.super_options == b.super_options && a.dev_major == b.dev_major && a.dev_minor == b.dev_minor;
+}
+
+bool same_table(const sh::MountTable& a, const sh::MountTable& b) {
+    if (a.malformed != b.malformed || a.entries.size() != b.entries.size())
+        return false;
+    for (std::size_t i = 0; i < a.entries.size(); ++i)
+        if (!same_entry(a.entries[i], b.entries[i]))
+            return false;
+    return true;
+}
+
+/// The kept table of a mount-table read, worked out the plain way and independently of keep_mounts (no index map): the
+/// entries in order, each `keep` accepts replacing an earlier one at its mount point in place or joining at the end, one
+/// `keep` refuses removing the earlier one it covers, and options kept for an overlay only. nullopt when a mount point
+/// would make more than `max_kept` kept.
+std::optional<std::vector<sh::MountEntry>> expected_kept(const std::vector<sh::MountEntry>& entries,
+                                                         const sh::fs_walk::MountKeep& keep, std::size_t max_kept) {
+    std::vector<sh::MountEntry> out;
+    const auto find = [&out](const std::string& point) {
+        return std::find_if(out.begin(), out.end(), [&](const sh::MountEntry& e) { return e.mount_point == point; });
+    };
+    for (const auto& e : entries) {
+        const auto at = find(e.mount_point);
+        if (keep && !keep(e)) {
+            if (at != out.end())
+                out.erase(at);
+            continue;
+        }
+        sh::MountEntry kept = e;
+        if (kept.fstype != "overlay")
+            kept.super_options.clear();
+        if (at != out.end())
+            *at = std::move(kept);
+        else if (out.size() >= max_kept)
+            return std::nullopt;
+        else
+            out.push_back(std::move(kept));
+    }
+    return out;
+}
 
 } // namespace
 
@@ -125,5 +170,48 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (size <= sh::fs_walk::posix_detail::kMaxMountLine)
         require(uncut == (whole.malformed != 0 || whole.entries.empty() ? std::nullopt
                                                                         : std::optional<std::vector<std::string>>(strict)));
+
+    // the kept table of a read (read_mount_entries_stream, and keep_mounts under it) against expected_kept, for the
+    // network keep rule and for none, at a bound of one to seven mounts and at the production bound. Each entry's options
+    // are a separate piece of the input, so on an input no larger than kMaxOverlayOptionBytes the running total of the
+    // options kept cannot pass it and every overlay keeps its options, as the oracle has it; past the budget keep_mounts
+    // empties a non-root overlay's options and the oracle does not follow.
+    static_assert(sh::fs_walk::posix_detail::kMaxMountLine <= sh::fs_walk::kMaxOverlayOptionBytes);
+    const std::size_t small_bound = size == 0 ? 1 : 1 + data[size / 2] % 7;
+    const sh::fs_walk::MountKeep keeps[] = {sh::fs_walk::keeps_network_mount, sh::fs_walk::MountKeep{}};
+    for (const auto& keep : keeps)
+        for (const std::size_t bound : {small_bound, sh::fs_walk::kMaxKeptMounts}) {
+            const auto want = expected_kept(whole.entries, keep, bound);
+            const auto listed_uncut = sh::fs_walk::read_mount_entries_stream(served_cut_at(text, 0), keep,
+                                                                             sh::fs_walk::kMaxMountTable, bound);
+            const auto listed_cut = sh::fs_walk::read_mount_entries_stream(served_cut_at(text, byte_cut), keep,
+                                                                           sh::fs_walk::kMaxMountTable, bound);
+            require(listed_uncut.has_value() == listed_cut.has_value());
+            require(!listed_uncut || same_table(*listed_uncut, *listed_cut));
+            if (size <= sh::fs_walk::posix_detail::kMaxMountLine) {
+                require(listed_uncut.has_value() == (want.has_value() && !whole.entries.empty()));
+                if (listed_uncut) {
+                    require(listed_uncut->malformed == whole.malformed);
+                    require(listed_uncut->entries.size() == want->size());
+                    for (std::size_t k = 0; k < want->size(); ++k)
+                        require(same_entry(listed_uncut->entries[k], (*want)[k]));
+                }
+            }
+            if (size <= sh::fs_walk::kMaxOverlayOptionBytes) {
+                sh::fs_walk::KeptMounts kept;
+                const bool ok =
+                    sh::fs_walk::keep_mounts(kept, a, keep, bound) && sh::fs_walk::keep_mounts(kept, b, keep, bound);
+                require(ok == want.has_value());
+                if (ok) {
+                    require(kept.table.malformed == whole.malformed && kept.table.entries.size() == want->size());
+                    require(kept.at.size() == want->size());
+                    for (std::size_t k = 0; k < want->size(); ++k) {
+                        require(same_entry(kept.table.entries[k], (*want)[k]));
+                        const auto it = kept.at.find((*want)[k].mount_point);
+                        require(it != kept.at.end() && it->second == k);
+                    }
+                }
+            }
+        }
     return 0;
 }
