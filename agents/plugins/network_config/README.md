@@ -165,20 +165,21 @@ zero, and it is not used as a "no rows" sentinel (a leg that finds nothing on `a
 distinguished from failure by the typed result status).
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`device.network_config.adapters` — `name|mac|speed_mbps|status`**
+**`device.network_config.adapters` — `name|mac|speed_mbps|status|kind`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `name` | string | - | Windows, Linux, macOS | `en0` | Adapter's OS-reported display name (Windows friendly name; Linux/macOS kernel interface name). Values: free text. |
-| `mac` | string | - | Windows, Linux, macOS | `00:00:5e:00:53:04` | Adapter's MAC address, colon-separated hex, or '-' when the leg could not resolve one (loopback, tunnel/utun interfaces). |
+| `name` | string | - | Windows, Linux, macOS | `en0` | Adapter's OS-reported display name (Windows friendly name; Linux/macOS kernel interface name). A '\|' in the name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: free text. |
+| `mac` | string | - | Windows, Linux, macOS | `00:00:5e:00:53:04` | Adapter's MAC address, colon-separated hex, or '-' when the leg could not resolve one: loopback and tunnel/utun interfaces, and on Windows any hardware address whose length is not exactly six bytes. |
 | `speed_mbps` | int64 | - | Windows, Linux, macOS | `1000` | Link speed reported by the OS, in megabits per second; 0 when unknown, inactive, or not applicable (loopback/tunnel). Values: integer Mbps, 0 for unknown/inactive (Linux/macOS); Windows emits the unclamped TransmitLinkSpeed sentinel (18446744073709) instead of 0 when the adapter reports no known speed — see Caveats. |
-| `status` | string | - | Windows, Linux, macOS | `up` | Adapter link state. Windows/Linux report the OS's OPERATIONAL state (IfOperStatus / IFLA_OPERSTATE); macOS reports the ADMINISTRATIVE IFF_UP flag instead, so a cable-unplugged Mac NIC can read 'up' where Windows/Linux would read 'down'. Values: up, down (Windows, macOS); up, down, unknown (Linux, when the kernel omits IFLA_OPERSTATE). |
+| `status` | string | - | Windows, Linux, macOS | `up` | Adapter link state. Windows/Linux report the OS's OPERATIONAL state (IfOperStatus / IFLA_OPERSTATE); macOS reports the ADMINISTRATIVE IFF_UP flag instead, so a cable-unplugged Mac NIC can read 'up' where Windows/Linux would read 'down'. A Linux interface in IF_OPER_UNKNOWN (tun, tap, WireGuard) reads 'up' when both IFF_UP and IFF_LOWER_UP are set and 'down' otherwise. Values: up, down (Windows, macOS); up, down, unknown (Linux, when the kernel omits IFLA_OPERSTATE). |
+| `kind` | string | - | Windows, Linux, macOS | `tunnel` | What the OS declares the adapter to be, from its interface type or driver family and never from its name on Windows or Linux. Windows maps the ifType (Ethernet and Wi-Fi: ethernet; loopback; tunnel; ppp; virtual) and never answers vpn, so a VPN client reads as tunnel, ppp or virtual by how its driver registers. Linux maps the rtnetlink driver kind (wireguard, xfrm, ovpn, vti: vpn; tun, gre, ipip, sit, vxlan, geneve and the other encapsulations: tunnel, a tap device virtual; ppp; any other driver kind: virtual) and, with no driver kind, the link type. macOS maps the interface type (if_data ifi_type: a bridge, VLAN or link aggregate is virtual) and, for the unnamed IFT_OTHER type, the kernel's unit-name family (utun: tunnel, ipsec: vpn). The two Windows status rows (a failed read and an empty list) carry '-' in this column. Values: ethernet, loopback, tunnel, vpn, ppp, virtual, other. |
 
 **`device.network_config.arp` — `interface|ip_address|mac_address|entry_type`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `interface` | string | - | Windows, Linux, macOS | `Ethernet` | Owning network interface name; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no interface field. Values: interface name, or '-' (macOS, always). |
+| `interface` | string | - | Windows, Linux, macOS | `Ethernet` | Owning network interface name; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no interface field. A '\|' in an interface name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: interface name, or '-' (macOS, always). |
 | `ip_address` | string | - | Windows, Linux, macOS | `203.0.113.61` | Neighbour's IPv4 or IPv6 address. Values: IPv4 or IPv6 literal. |
 | `mac_address` | string | - | Windows, Linux, macOS | `00:00:5e:00:53:0f` | Neighbour's MAC address, colon-separated hex; '-' for a Windows entry with no resolved hardware address yet (incomplete). Linux drops all-zero-MAC rows rather than emitting '-'. Values: colon-separated hex, or '-' (Windows incomplete entries only). |
 | `entry_type` | string | - | Windows, Linux, macOS | `dynamic` | Static/dynamic/incomplete classification; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no such distinction. Values: static, dynamic, incomplete (Windows only); static, dynamic (Linux); '-' (macOS, always). |
@@ -187,7 +188,7 @@ distinguished from failure by the typed result status).
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `name` | string | - | Windows | `windowsupdate.microsoft.com` | Resolved DNS name of the cached entry. Populated only on Windows — Linux emits opaque, unparsed resolvectl/systemd-resolve text under a different row shape, and macOS never populates this action at all. See Caveats. Values: free text (FQDN or reverse-lookup name). |
+| `name` | string | - | Windows | `windowsupdate.microsoft.com` | Resolved DNS name of the cached entry; a '\|' in it is written as `\\|` and CR or LF as a space. Populated only on Windows — Linux emits opaque, unparsed resolvectl/systemd-resolve text under a different row shape, and macOS never populates this action at all. See Caveats. Values: free text (FQDN or reverse-lookup name). |
 | `record_type` | string | - | Windows | `PTR` | DNS resource-record type of the cached entry, decoded from DnsGetCacheDataTable's wType. Populated only on Windows; an unrecognised wType value reports 'unknown'. Values: A, AAAA, CNAME, PTR, MX, SRV, unknown. |
 | `ttl` | int32 | - | Windows | `0` | Always the literal 0 — the Windows leg does not decode a real time-to-live from DnsGetCacheDataTable's cache entry structure, so this is not a measured value. |
 
@@ -195,7 +196,7 @@ distinguished from failure by the typed result status).
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `adapter` | string | - | Windows, Linux, macOS | `system` | Adapter owning this resolver on Windows; Linux and macOS report the system-wide resolver list under the literal value 'system' (resolv.conf and SCDynamicStore are not per-adapter). Values: adapter name (Windows), or the literal 'system' (Linux, macOS). |
+| `adapter` | string | - | Windows, Linux, macOS | `system` | Adapter owning this resolver on Windows; Linux and macOS report the system-wide resolver list under the literal value 'system' (resolv.conf and SCDynamicStore are not per-adapter). A '\|' in a Windows adapter name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: adapter name (Windows), or the literal 'system' (Linux, macOS). |
 | `server` | string | - | Windows, Linux, macOS | `192.0.2.100` | Configured DNS server address. Values: IPv4 or IPv6 literal. |
 | `type` | string | - | Windows, Linux, macOS | `IPv4` | Address family of the server value. Values: IPv4, IPv6. |
 
@@ -203,7 +204,7 @@ distinguished from failure by the typed result status).
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `adapter` | string | - | Windows, Linux, macOS | `en0` | Adapter name the address belongs to (same name as the adapters action's name field). Values: free text. |
+| `adapter` | string | - | Windows, Linux, macOS | `en0` | Adapter name the address belongs to (same name as the adapters action's name field). A '\|' in the name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: free text. |
 | `address` | string | - | Windows, Linux, macOS | `203.0.113.131` | IPv4 or IPv6 unicast address assigned to the adapter; an IPv6 link-local zone suffix ('%ifname') is stripped on macOS. Values: IPv4 or IPv6 literal. |
 | `prefix_length` | int32 | - | Windows, Linux, macOS | `24` | CIDR prefix length of the address's subnet. Values: integer, 0-32 (IPv4) or 0-128 (IPv6). |
 | `gateway` | string | - | Windows, Linux, macOS | `203.0.113.1` | Default gateway address for this row. Windows resolves it per-adapter (FirstGatewayAddress); Linux/macOS resolve a single system-wide default gateway and repeat it on every row. Values: IPv4 literal, or '-' when none or unresolved. |
@@ -334,44 +335,44 @@ Windows sets a typed status on `proxy` only when the WinHTTP call failed, on `dn
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 7b82b6fe771d
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated; addresses, MACs and DNS servers redacted) · leg-hash 665a4c04db08
 
 ```
 == action=adapters
-adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down
-adapter|Tailscale|-|100000|up
-adapter|Ethernet 3|00:00:5e:00:53:02|1000|up
-adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down
-adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down
-adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down
-adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down
-adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up
+adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down|ethernet
+adapter|Tailscale|-|100000|up|virtual
+adapter|Ethernet 3|00:00:5e:00:53:02|1000|up|ethernet
+adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down|ethernet
+adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down|ethernet
+adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down|ethernet
+adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down|ethernet
+adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up|ethernet
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
 ip|Ethernet 4|fe80::200:5eff:fe00:5301|64|-
-ip|Ethernet 4|169.254.100.1|16|-
+ip|Ethernet 4|169.254.167.91|16|-
 ip|Tailscale|fd7a:115c:a1e0::20|128|-
 ip|Tailscale|fe80::200:5eff:fe00:5302|64|-
-ip|Tailscale|198.51.100.11|32|-
-ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|203.0.113.1
-ip|Ethernet 3|203.0.113.149|24|203.0.113.1
+ip|Tailscale|100.64.0.1|32|-
+ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|192.0.2.2
+ip|Ethernet 3|192.0.2.3|24|192.0.2.2
 ip|Wi-Fi 2|fe80::200:5eff:fe00:5304|64|-
-ip|Wi-Fi 2|169.254.101.38|16|-
+ip|Wi-Fi 2|169.254.148.147|16|-
 ip|Local Area Connection* 3|fe80::200:5eff:fe00:5305|64|-
-ip|Local Area Connection* 3|169.254.102.75|16|-
+ip|Local Area Connection* 3|169.254.37.192|16|-
 ip|Local Area Connection* 4|fe80::200:5eff:fe00:5306|64|-
 … 12 of 17 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
-dns|Ethernet 4|192.0.2.109|IPv4
-dns|Ethernet 4|192.0.2.110|IPv4
+dns|Ethernet 4|192.0.2.5|IPv4
+dns|Ethernet 4|192.0.2.6|IPv4
 dns|Tailscale|fec0:0:0:ffff::1|IPv6
 dns|Tailscale|fec0:0:0:ffff::2|IPv6
 dns|Tailscale|fec0:0:0:ffff::3|IPv6
-dns|Ethernet 3|192.0.2.111|IPv4
-dns|Ethernet 3|192.0.2.112|IPv4
+dns|Ethernet 3|192.0.2.7|IPv4
+dns|Ethernet 3|192.0.2.8|IPv4
 dns|Wi-Fi 2|fec0:0:0:ffff::1|IPv6
 dns|Wi-Fi 2|fec0:0:0:ffff::2|IPv6
 dns|Wi-Fi 2|fec0:0:0:ffff::3|IPv6
@@ -387,36 +388,36 @@ status|not_reachable
 
 == action=dns_cache
 dns_cache|not_available|query failed
-[result_status] UNDECLARED / UNKNOWN
+[result_status] UNAVAILABLE / PARTIAL / network_config:dns_cache:query_failed
 
 == action=arp
 arp|Loopback Pseudo-Interface 1|224.0.0.22|-|static
 arp|Loopback Pseudo-Interface 1|239.255.255.250|-|static
 arp|Tailscale|100.100.100.100|-|incomplete
-arp|Tailscale|169.254.105.186|-|dynamic
+arp|Tailscale|169.254.83.107|-|dynamic
 arp|Tailscale|169.254.169.254|-|incomplete
 arp|Tailscale|224.0.0.22|-|static
 arp|Tailscale|224.0.0.251|-|static
 arp|Tailscale|239.255.255.250|-|static
-arp|Ethernet 3|169.254.105.186|00:00:00:00:00:00|incomplete
+arp|Ethernet 3|169.254.83.107|00:00:00:00:00:00|incomplete
 arp|Ethernet 3|169.254.255.255|00:00:00:00:00:00|incomplete
-arp|Ethernet 3|203.0.113.1|00:00:5e:00:53:08|dynamic
-arp|Ethernet 3|203.0.113.61|00:00:5e:00:53:09|dynamic
-… 12 of 124 rows shown
+arp|Ethernet 3|192.0.2.2|00:00:5e:00:53:08|dynamic
+arp|Ethernet 3|192.0.2.9|00:00:5e:00:53:09|dynamic
+… 12 of 149 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
-route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet 3|0|-|unicast|netmgmt
-route|ipv4|198.51.100.12|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|0.0.0.0|0|192.0.2.2|Ethernet 3|0|-|unicast|netmgmt
+route|ipv4|100.64.0.17|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|100.100.100.100|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.13|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.14|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.15|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.18|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.19|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.20|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|127.0.0.0|8|-|Loopback Pseudo-Interface 1|256|-|unicast|local
-route|ipv4|198.18.32.0|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
-route|ipv4|203.0.113.0|24|-|Ethernet 3|256|-|unicast|local
-route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::21|Tailscale|0|-|unicast|netmgmt
-route|ipv6|fd7a:115c:a1e0::21|128|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|192.0.2.21|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
+route|ipv4|192.0.2.22|24|-|Ethernet 3|256|-|unicast|local
+route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::53|Tailscale|0|-|unicast|netmgmt
+route|ipv6|fd7a:115c:a1e0::53|128|-|Tailscale|0|-|unicast|netmgmt
 route|ipv6|fe80::|64|-|Ethernet 3|256|-|unicast|local
 … 12 of 18 rows shown
 [result_status] OK / FULL
@@ -427,39 +428,39 @@ status|not_reachable
 [rc] 1
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-12 · euid 501 (addresses redacted) · leg-hash 7b82b6fe771d
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-19 · euid 501 (addresses redacted) · leg-hash 665a4c04db08
 
 ```
 == action=adapters
-adapter|lo0|-|0|up
-adapter|gif0|-|0|down
-adapter|stf0|-|0|down
-adapter|anpi3|00:00:5e:00:53:01|0|up
-adapter|anpi0|00:00:5e:00:53:02|0|up
-adapter|anpi1|00:00:5e:00:53:03|0|up
-adapter|en0|00:00:5e:00:53:04|1000|up
-adapter|en5|00:00:5e:00:53:05|0|up
-adapter|en6|00:00:5e:00:53:06|0|up
-adapter|en7|00:00:5e:00:53:07|0|up
-adapter|en2|00:00:5e:00:53:08|0|up
-adapter|en3|00:00:5e:00:53:09|0|up
-… 12 of 31 rows shown
+adapter|lo0|-|0|up|loopback
+adapter|gif0|-|0|down|tunnel
+adapter|stf0|-|0|down|tunnel
+adapter|anpi3|00:00:5e:00:53:01|0|up|ethernet
+adapter|anpi0|00:00:5e:00:53:02|0|up|ethernet
+adapter|anpi1|00:00:5e:00:53:03|0|up|ethernet
+adapter|en0|00:00:5e:00:53:04|1000|up|ethernet
+adapter|en5|00:00:5e:00:53:05|0|up|ethernet
+adapter|en6|00:00:5e:00:53:06|0|up|ethernet
+adapter|en7|00:00:5e:00:53:07|0|up|ethernet
+adapter|en2|00:00:5e:00:53:08|0|up|ethernet
+adapter|en3|00:00:5e:00:53:09|0|up|ethernet
+… 12 of 32 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
 ip|en0|203.0.113.66|24|203.0.113.1
 ip|en0|fe80::200:5eff:fe00:5380|64|203.0.113.1
-ip|en1|fe80::200:5eff:fe00:5381|64|203.0.113.1
-ip|en1|203.0.113.200|24|203.0.113.1
-ip|awdl0|fe80::200:5eff:fe00:5382|64|203.0.113.1
-ip|llw0|fe80::200:5eff:fe00:5382|64|203.0.113.1
-ip|utun0|fe80::200:5eff:fe00:5383|64|203.0.113.1
-ip|utun1|fe80::200:5eff:fe00:5384|64|203.0.113.1
-ip|utun2|fe80::200:5eff:fe00:5385|64|203.0.113.1
-ip|utun3|fe80::200:5eff:fe00:5386|64|203.0.113.1
+ip|awdl0|fe80::200:5eff:fe00:5381|64|203.0.113.1
+ip|llw0|fe80::200:5eff:fe00:5381|64|203.0.113.1
+ip|utun0|fe80::200:5eff:fe00:5382|64|203.0.113.1
+ip|utun1|fe80::200:5eff:fe00:5383|64|203.0.113.1
+ip|utun2|fe80::200:5eff:fe00:5384|64|203.0.113.1
+ip|utun3|fe80::200:5eff:fe00:5385|64|203.0.113.1
 ip|bridge100|198.51.100.2|24|203.0.113.1
-ip|bridge100|fe80::200:5eff:fe00:5387|64|203.0.113.1
-… 12 of 21 rows shown
+ip|bridge100|fe80::200:5eff:fe00:5386|64|203.0.113.1
+ip|bridge100|2001:db8:1::1|64|203.0.113.1
+ip|bridge101|192.0.2.2|24|203.0.113.1
+… 12 of 19 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
@@ -483,35 +484,43 @@ dns_cache|unsupported|macOS does not expose DNS resolver cache contents
 
 == action=routes
 route|ipv4|0.0.0.0|0|203.0.113.1|en0|-|-|unicast|static
-route|ipv4|0.0.0.0|0|203.0.113.1|en1|-|-|unicast|static
 route|ipv4|0.0.0.0|0|-|bridge100|-|-|unicast|static
 route|ipv4|0.0.0.0|0|-|bridge101|-|-|unicast|static
-route|ipv4|0.0.0.0|0|-|utun4|-|-|unicast|static
+route|ipv4|0.0.0.0|0|-|utun7|-|-|unicast|static
 route|ipv4|192.0.2.0|24|-|bridge101|-|-|unicast|other
 route|ipv4|198.51.100.0|24|-|bridge100|-|-|unicast|other
-route|ipv4|100.64.0.0|10|-|utun4|-|-|unicast|static
-route|ipv4|100.100.100.100|32|-|utun4|-|-|unicast|static
+route|ipv4|100.64.0.0|10|-|utun7|-|-|unicast|static
+route|ipv4|100.100.100.100|32|-|utun7|-|-|unicast|static
 route|ipv4|127.0.0.0|8|127.0.0.1|lo0|-|-|unicast|static
 route|ipv4|169.254.0.0|16|-|en0|-|-|unicast|static
-route|ipv4|169.254.0.0|16|-|en1|-|-|unicast|static
-… 12 of 44 rows shown
+route|ipv4|203.0.113.0|24|-|en0|-|-|unicast|static
+route|ipv4|203.0.113.1|32|-|en0|-|-|unicast|static
+… 12 of 37 rows shown
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04 x86_64 (WSL2 VM) · vm · 2026-12-12 · euid 0 (root; lane session in a WSL2 VM; addresses, names and MACs redacted) · leg-hash 7b82b6fe771d
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 (root; addresses and MACs redacted) · leg-hash 665a4c04db08
 
 ```
 == action=adapters
-adapter|eth0|00:00:5e:00:53:01|0|up
+adapter|eth0|00:00:5e:00:53:01|10000|up|ethernet
+adapter|docker0|00:00:5e:00:53:02|10000|up|virtual
+adapter|veth561966e|00:00:5e:00:53:03|10000|up|virtual
+adapter|vh173|00:00:5e:00:53:04|10000|up|virtual
 [result_status] UNDECLARED / UNKNOWN
 
 == action=ip_addresses
-ip|eth0|192.0.2.10|30|192.0.2.1
-ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.1
+ip|eth0|192.0.2.1|20|192.0.2.2
+ip|docker0|192.0.2.3|16|192.0.2.2
+ip|vh173|192.0.2.4|30|192.0.2.2
+ip|eth0|fe80::200:5eff:fe00:5301|64|192.0.2.2
+ip|docker0|fe80::200:5eff:fe00:5302|64|192.0.2.2
+ip|veth561966e|fe80::200:5eff:fe00:5303|64|192.0.2.2
+ip|vh173|fe80::200:5eff:fe00:5304|64|192.0.2.2
 [result_status] UNDECLARED / UNKNOWN
 
 == action=dns_servers
-dns|system|192.0.2.53|IPv4
+dns|system|192.0.2.5|IPv4
 [result_status] UNDECLARED / UNKNOWN
 
 == action=proxy
@@ -523,12 +532,22 @@ dns_cache|not_available|no systemd-resolved
 [result_status] UNAVAILABLE / PARTIAL / network_config:no_resolver_cache_tool
 
 == action=arp
+arp|docker0|192.0.2.6|00:00:5e:00:53:05|dynamic
+arp|eth0|192.0.2.2|00:00:5e:00:53:06|dynamic
+arp|vh173|192.0.2.7|00:00:5e:00:53:07|dynamic
+arp|docker0|192.0.2.8|00:00:5e:00:53:08|dynamic
+arp|docker0|192.0.2.9|00:00:5e:00:53:09|dynamic
 [result_status] UNDECLARED / UNKNOWN
 
 == action=routes
-route|ipv4|0.0.0.0|0|192.0.2.1|eth0|0|main|unicast|boot
-route|ipv4|192.0.2.0|30|-|eth0|0|main|unicast|kernel
+route|ipv4|0.0.0.0|0|192.0.2.2|eth0|0|main|unicast|kernel
+route|ipv4|192.0.2.10|30|-|vh173|0|main|unicast|kernel
+route|ipv4|192.0.2.11|16|-|docker0|0|main|unicast|kernel
+route|ipv4|192.0.2.12|20|-|eth0|0|main|unicast|kernel
 route|ipv6|fe80::|64|-|eth0|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|docker0|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|veth561966e|256|main|unicast|kernel
+route|ipv6|fe80::|64|-|vh173|256|main|unicast|kernel
 [result_status] OK / FULL
 
 == action=mapped_drives
