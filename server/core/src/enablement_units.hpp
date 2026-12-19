@@ -298,6 +298,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"printing", "clear_queue", kWin | kLin | kMac},
     {"printing", "printer_connections", kWin},
     {"privacy_permissions", "permissions", kWin | kLin | kMac},
+    {"processes", "detail", kWin | kLin | kMac},
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},
     {"processes", "list_tree", kWin | kLin | kMac},

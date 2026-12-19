@@ -1468,3 +1468,59 @@ TEST_CASE("the three line splitters' CR handling is pinned (WP07 review)", "[res
     CHECK(yuzu::server::split_output_lines(in) == std::vector<std::string>{"ab", "c"});
     CHECK(yuzu::server::live::split_lines(in) == std::vector<std::string>{"a\rb", "c"});
 }
+
+// processes.detail declares one schema for both its row kinds and opts in to the every-pipe split,
+// so a column matcher reads each declared column of a process row and of the summary row. A literal
+// copy of the names and of `partialWhenConstrained`; tests/test_processes_definition.py pins both to
+// the shipped definition.
+namespace {
+const char* kProcessDetailSchema =
+    R"({"partialWhenConstrained":true,)"
+    R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"ppid"},{"name":"name"},)"
+    R"({"name":"owner_id"},{"name":"owner_name"},{"name":"owner_name_status"},)"
+    R"({"name":"real_uid"},{"name":"start_unix_ms"},{"name":"age_seconds"},)"
+    R"({"name":"state"},{"name":"cpu_time_100ns"},{"name":"resident_bytes"},)"
+    R"({"name":"private_bytes"},{"name":"threads"},{"name":"handles"},)"
+    R"({"name":"io_read_bytes"},{"name":"io_write_bytes"},{"name":"session_id"},)"
+    R"({"name":"controlling_tty"},{"name":"integrity_rid"},{"name":"elevated"},)"
+    R"({"name":"arch"},{"name":"start_token"},{"name":"list_verdict"},)"
+    R"({"name":"list_causes"},{"name":"rows_read"},{"name":"rows_matched"},)"
+    R"({"name":"rows_written"},{"name":"exited"},{"name":"torn"},)"
+    R"({"name":"refused"},{"name":"unidentified"},{"name":"names_unread"},)"
+    R"({"name":"filter_unevaluated"}]})";
+
+const char* kProcessDetailRow =
+    "process|4242|1|nginx|33|www-data|ok|33|1700000000000|90|sleeping|1234|4096|2048|3|12|7|8|4242|0|"
+    "unsupported|unsupported|unsupported|987654|||||||||||";
+const char* kProcessSummaryRow =
+    "summary||||||||||||||||||||||||partial|permission_denied|9|1|1|0|0|1|0|0|0";
+
+bool process_detail_matches(const std::string& column, const std::string& op,
+                            const std::string& value, std::string_view output) {
+    nlohmann::json m{{"column", column}, {"op", op}, {"value", value}};
+    bind_declared_columns(m, kProcessDetailSchema, "processes");
+    return response_matches(m.dump(), kOk, output);
+}
+} // namespace
+
+TEST_CASE("matcher: processes.detail columns bind on its process rows and its summary row",
+          "[result_set][matcher]") {
+    const std::string output = std::string{kProcessDetailRow} + "\n" + kProcessSummaryRow;
+    CHECK(process_detail_matches("pid", "eq", "4242", output));
+    CHECK(process_detail_matches("owner_id", "eq", "33", output));
+    CHECK_FALSE(process_detail_matches("owner_id", "eq", "34", output));
+    CHECK(process_detail_matches("list_verdict", "eq", "partial", output));
+    // The summary row's process columns are empty, so an owner filter does not select it.
+    CHECK_FALSE(process_detail_matches("owner_id", "eq", "33", kProcessSummaryRow));
+    // A refusal is one short row and no data row.
+    CHECK_FALSE(process_detail_matches("row_kind", "eq", "error", "error|filter_not_supported|user"));
+}
+
+TEST_CASE("matcher: a partial processes.detail answer with no matching process is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "name"}, {"op", "eq"}, {"value", "nginx"}};
+    bind_declared_columns(m, kProcessDetailSchema, "processes");
+    CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+}
