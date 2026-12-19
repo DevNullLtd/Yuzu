@@ -1601,6 +1601,15 @@ bool image_stamp_trusted(const std::string& path) {
     return fd.valid() && yuzu::shared::posix_fs_trusted(fd.fd());
 }
 
+// Where CI requires the image cases (YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS), an image on a filesystem outside the trusted
+// list is a failure: the digest the case exists to prove was never asserted. Elsewhere the marker is asserted and the
+// case runs on.
+void fail_when_required_and_untrusted(const std::string& image) {
+    if (yuzu::test::oversize_image_tests_required())
+        FAIL("the child image " << image << " is on a filesystem outside the trusted list: its digest is not asserted "
+             "(YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS is set)");
+}
+
 } // namespace
 
 // One dispatch per action (procfetch, list_hashed, list_tree): each is a whole-box hash, so the
@@ -1639,6 +1648,7 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
         // bytes fed that did not equal the size would read every image as changed.
         CHECK(sha1 == file_sha1(exe.c_str()));
     } else {
+        fail_when_required_and_untrusted(exe);
         CHECK(sha1 == "hash_unavailable:unverifiable_filesystem");
     }
     if (!big_running)
@@ -1689,6 +1699,7 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
         CHECK(sha256 == want);
         CHECK(t[4] == want);
     } else {
+        fail_when_required_and_untrusted(exe);
         CHECK(sha256 == "hash_unavailable:unverifiable_filesystem");
         CHECK(t[4] == "hash_unavailable:unverifiable_filesystem");
     }
