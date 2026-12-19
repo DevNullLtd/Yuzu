@@ -179,6 +179,8 @@ struct ExecHarness {
     /// before `sink` for the same borrowed-pointer-lifetime reason as
     /// `metrics`/`registry` in `CommandHarness` (test_command_routes.cpp).
     CommandCapabilityRegistry capability_registry{std::span<const CommandCapability>(kBr001Fixture)};
+    /// Four-eyes P2: what the legacy execute route's pre-check seam answers; unset = not refused.
+    yuzu::server::FourEyesRefusalFn four_eyes_hook;
     yuzu::server::test::TestRouteSink sink;
 
     /// Optional shared admission budget (ADR-0034). Default nullptr keeps every
@@ -661,6 +663,10 @@ struct ExecHarness {
         wf_deps.workflow_run_budget = workflow_run_budget_arg;
         wf_deps.metrics = &metrics;            // #2500 targeting-refusal counter
         wf_deps.capability_registry = &capability_registry; // BR-001 targeting gate
+        wf_deps.four_eyes_refusal = [this](const std::string& plugin, const std::string& action) {
+            return four_eyes_hook ? four_eyes_hook(plugin, action)
+                                  : std::optional<yuzu::server::detail::DispatchDenialReason>{};
+        };
         wf_deps.param_validators = std::move(param_validators_override);
         if (wire_authorize_instruction) {
             wf_deps.authorize_instruction_fn =
@@ -10022,4 +10028,82 @@ TEST_CASE("POST /api/product-packs (D5): a fragment that names no instruction in
     REQUIRE(frag.has_value());
     REQUIRE(frag->has_value());
     CHECK((*frag)->instruction_pairs.empty());
+}
+
+// Four-eyes P2 (ADR-1009, owner ruling D2 A): the legacy route refuses a workflow with ANY step
+// four-eyes refuses BEFORE step one and before the execution row, as the v1 and MCP twins do.
+TEST_CASE("workflow execute (four-eyes P2): a three-step workflow whose third step four-eyes "
+          "refuses sends nothing for steps one and two and creates no execution",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {Reason::SecondPersonRequired, Reason::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                      /*with_workflow_engine=*/true);
+        h.make_def("def-S1", "Step one");
+        h.make_def("def-S2", "Step two");
+        h.make_def("def-S3", "Step three", "test", "change");
+        const std::string yaml = "kind: Workflow\nmetadata:\n  displayName: wf-three\nspec:\n"
+                                 "  steps:\n"
+                                 "    - instruction: def-S1\n"
+                                 "    - instruction: def-S2\n"
+                                 "    - instruction: def-S3\n";
+        auto wf = h.workflows->create_workflow(yaml);
+        REQUIRE(wf.has_value());
+        h.four_eyes_hook = [reason](const std::string& plugin,
+                                    const std::string& action) -> std::optional<Reason> {
+            if (plugin == "test" && action == "change")
+                return reason;
+            return std::nullopt;
+        };
+        auto res =
+            h.sink.Post("/api/workflows/" + *wf + "/execute", R"({"agent_ids":["agent-A"]})");
+        REQUIRE(res);
+        CHECK(res->status == (reason == Reason::SecondPersonRequired ? 403 : 500));
+        CHECK(h.dispatch_calls == 0); // steps one and two were never sent
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["error"]["reason"] == token);
+        CHECK_FALSE(body["error"].contains("execution_id")); // no execution row was created
+        if (reason == Reason::FourEyesStateUnknown)
+            CHECK(body["error"]["retry_after_ms"].is_number());
+        else
+            CHECK(body["error"]["retry_after_ms"].is_null());
+        int denied_rows = 0;
+        for (const auto& call : h.audit_calls) {
+            if (call.action != "workflow.execute")
+                continue;
+            CHECK(call.result == "denied");
+            ++denied_rows;
+            CHECK(call.detail.find("reason=" + token) != std::string::npos);
+            CHECK(call.detail.find(" step=def-S3 ") != std::string::npos);
+            CHECK(call.detail.find("sent=none") != std::string::npos);
+        }
+        CHECK(denied_rows == 1);
+    }
+}
+
+TEST_CASE("workflow execute (four-eyes P2): with the pre-check not refusing, the same workflow "
+          "runs as before",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true);
+    h.make_def("def-S1", "Step one");
+    h.make_def("def-S2", "Step two");
+    auto wf_id = h.make_workflow2("wf-two", "def-S1", "def-S2");
+    h.dispatch_sent_override = 1; // each step reaches its one agent
+    int asked = 0;
+    h.four_eyes_hook = [&asked](const std::string&, const std::string&) {
+        ++asked;
+        return std::optional<yuzu::server::detail::DispatchDenialReason>{};
+    };
+    auto res = h.sink.Post("/api/workflows/" + wf_id + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(asked == 2);
+    CHECK(h.dispatch_calls == 2);
 }

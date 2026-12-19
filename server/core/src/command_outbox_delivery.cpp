@@ -285,6 +285,31 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
         return;
     }
 
+    // 1b. Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is enforcing, an occurrence
+    //     of a pair that changes a device is refused before any send, WHATEVER `approval_id` it
+    //     carries (a `Ticket` is not in the chokepoint's admit set), and including a row queued
+    //     before enforcement began. The refusal is PERMANENT and the row is marked failed with
+    //     the typed cause; without this check the chokepoint refuses at send and the row settles
+    //     as "no agents reached". `four_eyes_state_unknown` is not handled here: it falls through
+    //     to the send, where the chokepoint refuses it without sending and the row is
+    //     rescheduled with back-off (a failed read, retryable), exactly as before P2.
+    if (const auto four_eyes = ask_four_eyes(d_.four_eyes_refusal, c.plugin, c.action);
+        four_eyes && *four_eyes == detail::DispatchDenialReason::SecondPersonRequired) {
+        count_four_eyes_automation_refusal(d_.metrics, "schedule_delivery", *four_eyes);
+        spdlog::warn("command_outbox_delivery: occurrence '{}' refused: four-eyes is enforcing "
+                     "and {}.{} needs a second person",
+                     c.occurrence_id, c.plugin, c.action);
+        // Own-the-mark gating and the exec cancel route, as on every terminal path here.
+        const std::string cause(kFourEyesScheduleRefused);
+        auto marked = d_.outbox->mark_failed(c.occurrence_id, lock_name, epoch, cause);
+        if (marked.has_value() && *marked) {
+            if (d_.execution_tracker && !c.execution_id.empty())
+                decline_or_cancel_exec(c.execution_id, c.principal, c.occurrence_id, cause);
+            audit(c, "denied", cause);
+        }
+        return;
+    }
+
     // #2437-class guard: depth-check the raw stored `parameters` text BEFORE
     // decode_payload() ever parses or, worse, dumps it. `c.parameters` is
     // sourced from ScheduleRunner's `parameter_values` (schedule CREATION is

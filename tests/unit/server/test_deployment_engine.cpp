@@ -12,6 +12,10 @@
 
 #include "../test_helpers.hpp"
 
+#include <yuzu/metrics.hpp>
+
+#include <optional>
+
 #include <chrono>
 #include <stdexcept>
 #include <string>
@@ -864,4 +868,105 @@ TEST_CASE("#1398: advance() stamps GovernedPipeline provenance on every content_
     CHECK(reached.principal == "dana");
     CHECK_FALSE(reached.principal_is_admin);
     CHECK(reached.approval_provenance == yuzu::server::ApprovalProvenance::GovernedPipeline);
+}
+
+// Four-eyes P2 (ADR-1009, owner ruling OD-19): while four-eyes refuses content_dist, neither the
+// stage nor the execute claim is taken and nothing is sent; the rows stay as they were, the
+// responses to commands sent before are still settled, and the run resumes once it stops refusing.
+TEST_CASE("deployment engine: four-eyes P2 holds the stage and execute claims, sends nothing and "
+          "leaves the rows as they are; it resumes when four-eyes stops refusing",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+
+    const std::string id = "e-4eyes";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1"), tgt("a2")}));
+    Harness h{store};
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    std::vector<std::string> asked;
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = [&](const std::string& plugin, const std::string& action) {
+        asked.push_back(plugin + "." + action);
+        return answer;
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"a1", "a2"};
+
+    // Tick 1, refusing: no stage claim, nothing sent, the rows stay pending.
+    auto r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::SecondPersonRequired);
+    CHECK(h.dispatched.empty());
+    CHECK(step_of(store, id, "a1") == "pending");
+    CHECK(step_of(store, id, "a2") == "pending");
+    CHECK(asked.front() == "content_dist.stage");
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "deployment"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
+
+    // Not refusing: stage goes out as before.
+    answer.reset();
+    r = advance(deps, id, cfg, authorized, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(h.dispatch_count("stage", "a1") == 1);
+    CHECK(step_of(store, id, "a1") == "staging");
+
+    // Refusing again while the stage answer arrives: the response is settled (staging ->
+    // staged), but no execute claim is taken and no execute_staged is sent.
+    answer = Reason::SecondPersonRequired;
+    h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
+                                      {"a2", {1, "status|ok\nstaged_path|/p"}}};
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "a1") == "staged");
+    CHECK(step_of(store, id, "a2") == "staged");
+    CHECK(h.dispatch_count("execute_staged", "a1") == 0);
+    auto dep = store.get_deployment(id);
+    REQUIRE(dep);
+    CHECK(dep->status == "running"); // held, never failed or completed
+
+    // An unreadable state holds the same way.
+    answer = Reason::FourEyesStateUnknown;
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::FourEyesStateUnknown);
+    CHECK(h.dispatch_count("execute_staged", "a1") == 0);
+
+    // Resumed: the execute-once CAS claims each staged row once.
+    answer.reset();
+    advance(deps, id, cfg, authorized, test_caller());
+    advance(deps, id, cfg, authorized, test_caller());
+    CHECK(h.dispatch_count("execute_staged", "a1") == 1);
+    CHECK(h.dispatch_count("execute_staged", "a2") == 1);
+}
+
+TEST_CASE("deployment engine: four-eyes P2 is not asked when nothing is left to claim",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "e-4eyes-none";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1")}));
+    Harness h{store};
+    int asked = 0;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [&](const std::string&, const std::string&) {
+        ++asked;
+        return std::optional<yuzu::server::detail::DispatchDenialReason>{
+            yuzu::server::detail::DispatchDenialReason::SecondPersonRequired};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    // a1 is not authorized: it is skipped, nothing is claimable, and four-eyes is never asked.
+    const auto r = advance(deps, id, cfg, {}, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(asked == 0);
+    CHECK(step_of(store, id, "a1") == "skipped");
 }

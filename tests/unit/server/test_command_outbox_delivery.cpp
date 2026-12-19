@@ -21,6 +21,8 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "schedule_arming_check.hpp"
+#include "capability_fragments.hpp" // four-eyes P2: the shipped catalogue the refusal classifies on
+#include "four_eyes_automation.hpp" // four-eyes P2: the delivery refusal seam
 
 #include <yuzu/metrics.hpp>
 
@@ -169,12 +171,12 @@ public:
     // Build a delivery loop whose dispatch/arming seams the test controls.
     // `metrics` is optional (defaulted) - most tests here assert on the
     // OutboxCommand state machine, not on observability, and don't need it.
-    CommandOutboxDelivery make_delivery(DispatchProbe& probe, bool arming_allow,
-                                        yuzu::MetricsRegistry* metrics = nullptr,
-                                        std::int64_t horizon =
-                                            yuzu::kMaxOutboxRedeliveryHorizonCommands,
-                                        yuzu::server::AuditStore* audit = nullptr,
-                                        CommandOutboxDelivery::ArmingCheckFn arming_override = {}) {
+    CommandOutboxDelivery
+    make_delivery(DispatchProbe& probe, bool arming_allow, yuzu::MetricsRegistry* metrics = nullptr,
+                  std::int64_t horizon = yuzu::kMaxOutboxRedeliveryHorizonCommands,
+                  yuzu::server::AuditStore* audit = nullptr,
+                  CommandOutboxDelivery::ArmingCheckFn arming_override = {},
+                  yuzu::server::FourEyesRefusalFn four_eyes = {}) {
         CommandOutboxDelivery::Deps d;
         d.outbox = store_.get();
         d.audit_store = audit;
@@ -208,6 +210,7 @@ public:
                                         const std::unordered_map<std::string, std::string>&) { return arming_allow; };
         if (arming_override)
             d.arming_check = std::move(arming_override);
+        d.four_eyes_refusal = std::move(four_eyes);
         return CommandOutboxDelivery{std::move(d)};
     }
 
@@ -2093,4 +2096,110 @@ TEST_CASE("CommandOutboxDelivery[pg]: undecodable stored parameters fail the row
         CHECK(probe.calls == 0);
         CHECK(fx.raw_state(occ) == "failed");
     }
+}
+
+// ── Four-eyes P2 (ADR-1009, owner ruling D2 A): delivery refuses an in-scope row ─────────────────
+namespace {
+/// The production seam over the shipped catalogue, with a mode the test flips.
+yuzu::server::FourEyesRefusalFn four_eyes_seam(const yuzu::server::FourEyesMode& mode) {
+    return [&mode](const std::string& plugin, const std::string& action) {
+        static const yuzu::server::CommandCapabilityRegistry registry{
+            YUZU_ALL_CAPABILITY_FRAGMENTS};
+        return yuzu::server::four_eyes_automation_refusal(registry, plugin, action, mode);
+    };
+}
+} // namespace
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a row enqueued BEFORE enforcement began, with "
+          "a non-empty approval_id, is not sent and is marked failed with the cause",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::NotEnforcing;
+    auto r = fx.req("occ-4e", "cmd-4e", /*approval=*/"ticket-77");
+    r.plugin = "power_health";
+    r.action = "set_power_plan"; // Destructive: in scope
+    REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    mode = yuzu::server::FourEyesMode::Enforcing; // the flag is set after the row was queued
+
+    yuzu::MetricsRegistry metrics;
+    DispatchProbe probe;
+    probe.next.sent = 1;
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands, &audit, {},
+                                 four_eyes_seam(mode));
+    loop.tick();
+
+    CHECK(probe.calls == 0); // the approval_id never reaches a send
+    CHECK(fx.raw_state("occ-4e") == "failed");
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule_delivery"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
+    yuzu::server::AuditQuery q;
+    q.action = "command.outbox_delivered";
+    auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].result == "denied");
+    CHECK((*rows)[0].detail.find("four_eyes_schedule_refused") != std::string::npos);
+    loop.tick();
+    CHECK(probe.calls == 0); // terminal: never re-driven
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a read-only row is still sent while enforcing, "
+          "and an in-scope row is sent as before when not enforcing",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto ro = fx.req("occ-ro", "cmd-ro");
+    ro.plugin = "os_info";
+    ro.action = "uptime"; // ReadOnly: out of scope
+    REQUIRE(fx.store().claim_and_enqueue(ro, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    DispatchProbe probe;
+    probe.next.sent = 1;
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, nullptr,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr, {},
+                                 four_eyes_seam(mode));
+    loop.tick();
+    CHECK(probe.calls == 1);
+    CHECK(probe.last_action == "uptime");
+    CHECK(fx.raw_state("occ-ro") == "sent");
+
+    mode = yuzu::server::FourEyesMode::NotEnforcing;
+    auto in = fx.req("occ-in", "cmd-in", /*approval=*/"ticket-78");
+    in.plugin = "power_health";
+    in.action = "set_power_plan";
+    REQUIRE(fx.store().claim_and_enqueue(in, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    loop.tick();
+    CHECK(probe.calls == 2);
+    CHECK(probe.last_action == "set_power_plan");
+    CHECK(fx.raw_state("occ-in") == "sent");
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: an unreadable four-eyes state is left to the "
+          "send (the chokepoint refuses it and the row is retried), never marked failed early",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::StateUnknown;
+    auto r = fx.req("occ-4u", "cmd-4u");
+    r.plugin = "power_health";
+    r.action = "set_power_plan";
+    REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    DispatchProbe probe;
+    // What the chokepoint answers for this state: refused, nothing sent, retryable.
+    probe.next.denied = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "PowerManagement",
+        yuzu::server::authz::Operation::Write};
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, nullptr,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr, {},
+                                 four_eyes_seam(mode));
+    loop.tick();
+    CHECK(probe.calls == 1);
+    CHECK(fx.raw_state("occ-4u") == "pending"); // rescheduled, as before P2
 }

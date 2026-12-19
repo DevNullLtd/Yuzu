@@ -550,6 +550,8 @@ struct RefusalRoutes {
     bool perm_allows{true};
     /// An audit row with this `result` reports that it was not stored (empty: every row is).
     std::string audit_fail_result;
+    /// Four-eyes P2: the mode the evaluator's seam answers for (NotEnforcing = as before P2).
+    yuzu::server::FourEyesMode four_eyes_mode{yuzu::server::FourEyesMode::NotEnforcing};
 
     /// `with_auth_fn` false registers the routes with an empty session lookup (cpp-g8-2).
     RefusalRoutes(const std::string& dsn, const CommandCapabilityRegistry* registry,
@@ -576,6 +578,13 @@ struct RefusalRoutes {
         d.instruction_store = &is;
         d.mgmt_group_store = &mg;
         d.capability_registry = registry;
+        d.four_eyes_refusal = [this, registry](const std::string& plugin, const std::string& action)
+            -> std::optional<yuzu::server::detail::DispatchDenialReason> {
+            if (registry == nullptr)
+                return std::nullopt;
+            return yuzu::server::four_eyes_automation_refusal(*registry, plugin, action,
+                                                              four_eyes_mode);
+        };
         d.dispatch_fn = [this](const std::string&, const std::string&,
                                const std::vector<std::string>& agents, const std::string&,
                                const std::unordered_map<std::string, std::string>&,
@@ -2759,4 +2768,63 @@ TEST_CASE("POST /api/policy-fragments and /reapprove (comp-2): the snapshot is s
     REQUIRE(f->has_value());
     CHECK((*f)->approved_by == "tester");
     CHECK((*f)->approved_at > 0);
+}
+
+// ── Four-eyes P2 (ADR-1009, owner ruling D2 A): /remediate while four-eyes is enforcing ──────────
+TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): enforcing answers 403 "
+          "fix_blocked_four_eyes, sends nothing and the devices show blocked with that reason",
+          "[pg][policy][admin][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.four_eyes_mode = yuzu::server::FourEyesMode::Enforcing;
+    SECTION("the operator's dry run also answers second_person_required, as production's does") {
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            InstructionAuthority a = refused_authority(403, "second person required");
+            a.denial_reason = "second_person_required";
+            return a;
+        });
+    }
+    SECTION("the operator's dry run admits (the rig authoriser)") {}
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(r.dispatch_calls == 0);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "fix_blocked_four_eyes");
+    CHECK(err.at("retry_after_ms").is_null());
+    CHECK(status_row(r, pid, "agentA") == "blocked");
+    CHECK(status_row(r, pid, "agentB") == "non_compliant"); // not a target
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail == "reason=fix_blocked_four_eyes");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): an unreadable four-eyes state is a "
+          "retryable 503 and writes nothing; not enforcing is 202 as before",
+          "[pg][policy][admin][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.four_eyes_mode = yuzu::server::FourEyesMode::StateUnknown;
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "four_eyes_state_unknown");
+    CHECK_FALSE(err.at("retry_after_ms").is_null());
+    CHECK(r.dispatch_calls == 0);
+    CHECK(status_row(r, pid, "agentA") == "non_compliant");
+
+    r.four_eyes_mode = yuzu::server::FourEyesMode::NotEnforcing;
+    res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                      "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(r.dispatch_calls == 1);
+    CHECK(status_row(r, pid, "agentA") == "fixing");
 }

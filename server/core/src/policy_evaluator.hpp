@@ -2,6 +2,7 @@
 
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 #include "policy_dispatch.hpp"       // G01: the refusal seam, its denial type and DispatchOrigin
+#include "four_eyes_automation.hpp"  // four-eyes P2: FourEyesRefusalFn
 
 /// @file policy_evaluator.hpp
 /// Drives the compliance CHECK -> VERDICT pipeline that was previously dead.
@@ -165,6 +166,11 @@ public:
         /// evaluator. UNSET REFUSES EVERY DISPATCH (reason `unwired`): an evaluator with no
         /// registry fails closed, never open.
         const CommandCapabilityRegistry* capability_registry{nullptr};
+        /// Four-eyes P2: the refusal the fix instruction's pair meets while four-eyes is enforcing
+        /// (four_eyes_automation.hpp), asked by `remediate` before any claim is taken. Unset =
+        /// never asked: a remediation behaves as before P2 and the chokepoint still refuses at
+        /// send.
+        FourEyesRefusalFn four_eyes_refusal;
         /// Optional forensic sink for the `policy.dispatch` / `denied` audit rows written when a
         /// dispatch is refused. Borrowed, nullable (a harness without one writes none), same
         /// shape as `ScheduleRunner::Deps::audit_store`.
@@ -244,6 +250,10 @@ public:
         std::string message; ///< what to tell the caller
         /// C-g8-4: false for a 503 a retry cannot clear (no authoriser wired): no retry hint.
         bool retryable{true};
+        /// The dispatch dry run's reason token when it refused (`forbidden`,
+        /// `second_person_required`, ...), empty otherwise. Four-eyes P2 reads it to tell a
+        /// four-eyes refusal from every other one before any claim is taken.
+        std::string denial_reason;
     };
     /// The request-bound authorisation of the FIX instruction, asked once per remediation. It is
     /// invoked after the dispatch gate (so a refusal by the gate keeps its 409 and `blocked` rows)
@@ -281,6 +291,11 @@ public:
         /// neutral message. The route answers 409 on `denial`, ahead of any matching on
         /// `error`.
         std::optional<PolicyDispatchDenial> denial;
+        /// Four-eyes P2: set when four-eyes refused the fix before any claim was taken. With
+        /// `second_person_required`, `denial` is `fix_blocked_four_eyes` and the unclaimed
+        /// targets were recorded as `blocked` with that reason. With `four_eyes_state_unknown`,
+        /// `degraded` is true and nothing was written (a failed read, retryable).
+        std::optional<detail::DispatchDenialReason> four_eyes;
         // Governance (2026-08-24): set explicitly by remediate() at each
         // degrade return point — the caller must not infer this from a
         // string prefix on `error`. A previous route-layer version keyed off
@@ -510,6 +525,15 @@ private:
                          const std::string& snapshot,
                          const CallerAuthorizeFn* caller_authorize = nullptr,
                          bool* send_started = nullptr);
+
+    /// Four-eyes P2: the refusal of a remediation whose fix four-eyes refuses, decided before any
+    /// claim is taken, or `nullopt` to go on as before P2. An operator `caller` is asked first,
+    /// so a refusal for any other reason (no grant, a kill switch) keeps its own answer and an
+    /// operator who may not run the fix causes no status write.
+    std::optional<RemediateResult> refuse_fix_for_four_eyes(const std::string& policy_id,
+                                                            const std::string& fix_instruction,
+                                                            const std::vector<std::string>& targets,
+                                                            const RemediateCaller* caller);
 
     /// The shared body of both `remediate` overloads. A null `caller` is the system caller.
     RemediateResult remediate_impl(const std::string& policy_id,

@@ -2664,653 +2664,709 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     // POST /api/workflows/:id/execute -- execute workflow against agents
-    sink.Post(R"(/api/workflows/([^/]+)/execute)", [auth_fn, perm_fn, audit_fn, emit_fn,
-                                                    workflow_engine, instruction_store,
-                                                    cmd_dispatch, cmd_dispatch_concurrency,
-                                                    caller_fn, approval_manager,
-                                                    capability_registry, metrics,
-                                                    stream_budget = deps.stream_budget,
-                                                    draining = deps.draining,
-                                                    run_budget = deps.workflow_run_budget](  // BR2-001/BR3-001
-                                                        const httplib::Request& req,
-                                                        httplib::Response& res) {
-        if (!perm_fn(req, res, "Workflow", "Execute"))
-            return;
-        if (!workflow_engine || !workflow_engine->is_open()) {
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "workflow engine not available"),
-                            "application/json");
-            return;
-        }
-
-        auto workflow_id = req.matches[1].str();
-
-        // Parse agent_ids from request body
-        std::vector<std::string> agent_ids;
-        try {
-            auto j = nlohmann::json::parse(req.body);
-            if (j.contains("agent_ids") && j["agent_ids"].is_array()) {
-                for (const auto& aid : j["agent_ids"])
-                    agent_ids.push_back(aid.get<std::string>());
-            }
-        } catch (const std::exception&) {
-            res.status = 400;
-            res.set_content(detail::a4_error(res, "invalid request body"), "application/json");
-            return;
-        }
-
-        if (agent_ids.empty()) {
-            res.status = 400;
-            res.set_content(detail::a4_error(res, "agent_ids array is required"),
-                            "application/json");
-            return;
-        }
-
-        // K-R7-02 / PLAN-006: derive the operator's DispatchCaller ONCE for this
-        // request and thread it into every step dispatch below, so a workflow
-        // step is confined AND identified exactly as /api/command and MCP are.
-        // An UNWIRED derivation fails CLOSED on visibility (present-empty set →
-        // reaches nobody).
-        const yuzu::server::DispatchCaller caller =
-            caller_fn ? caller_fn(req)
-                      : yuzu::server::DispatchCaller{
-                            .exec_visible = yuzu::server::authz::deny_all()};
-
-        // The run's clock starts here (everything below, the reads included, counts against it).
-        const auto run_deadline = std::chrono::steady_clock::now() +
-            run_budget.value_or(std::chrono::milliseconds{yuzu::server::kWorkflowSyncBudget});
-
-        // ADMISSION (#2146 op-3): this handler holds a worker for the whole synchronous run, so it
-        // takes the SAME lease through the SAME admit_workflow_run() as POST /api/v1/workflows/
-        // {id}/execute and MCP execute_workflow, keyed by the same principal: walking to this route
-        // must not escape the per-principal or global cap, or a draining server's refusal. Placed
-        // before the workflow and instruction reads below. A stack local, so every return and a
-        // throw release it. A refusal wrote and read nothing: no audit row (the counter is its
-        // record), nothing dispatched.
-        auto admission = yuzu::server::admit_workflow_run(stream_budget, draining,
-                                                          caller.principal, metrics);
-        if (admission.refusal) {
-            const auto& refused = *admission.refusal;
-            res.status = refused.status == yuzu::server::WorkflowExecuteStatus::kDraining ? 503 : 429;
-            res.set_header(
-                "Retry-After",
-                std::to_string((yuzu::server::kWorkflowRunCapRetryAfterMs + 999) / 1000));
-            detail::A4ErrorOpts opts;
-            opts.retry_after_ms = yuzu::server::kWorkflowRunCapRetryAfterMs;
-            opts.remediation = refused.remediation;
-            res.set_content(detail::a4_error(res, refused.message, opts), "application/json");
-            return;
-        }
-
-        // --- Pre-validate approval gates on all workflow steps ---------------
-        // If any instruction in the workflow requires approval, reject the
-        // entire execution rather than allowing partial bypass.
-        if (approval_manager && instruction_store && instruction_store->is_open()) {
-            auto workflow_result = workflow_engine->get_workflow(workflow_id);
-            if (!workflow_result) {
+    sink.Post(
+        R"(/api/workflows/([^/]+)/execute)",
+        [auth_fn, perm_fn, audit_fn, emit_fn, workflow_engine, instruction_store, cmd_dispatch,
+         cmd_dispatch_concurrency, caller_fn, approval_manager, capability_registry, metrics,
+         four_eyes_precheck = deps.four_eyes_refusal, stream_budget = deps.stream_budget,
+         draining = deps.draining,
+         run_budget = deps.workflow_run_budget]( // BR2-001/BR3-001
+            const httplib::Request& req, httplib::Response& res) {
+            if (!perm_fn(req, res, "Workflow", "Execute"))
+                return;
+            if (!workflow_engine || !workflow_engine->is_open()) {
                 res.status = 503;
-                res.set_content(
-                    detail::a4_error(res, yuzu::server::genericize_db_error(
-                                              "get_workflow", workflow_result.error())),
-                    "application/json");
+                res.set_content(detail::a4_error(res, "workflow engine not available"),
+                                "application/json");
                 return;
             }
-            // Not-found falls through unchanged — execute() below reports the same
-            // "workflow not found" error this pre-check would otherwise skip ahead of.
-            if (*workflow_result) {
-                const auto& workflow = **workflow_result;
-                auto session = auth_fn(req, res);
-                if (!session)
+
+            auto workflow_id = req.matches[1].str();
+
+            // Parse agent_ids from request body
+            std::vector<std::string> agent_ids;
+            try {
+                auto j = nlohmann::json::parse(req.body);
+                if (j.contains("agent_ids") && j["agent_ids"].is_array()) {
+                    for (const auto& aid : j["agent_ids"])
+                        agent_ids.push_back(aid.get<std::string>());
+                }
+            } catch (const std::exception&) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "invalid request body"), "application/json");
+                return;
+            }
+
+            if (agent_ids.empty()) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "agent_ids array is required"),
+                                "application/json");
+                return;
+            }
+
+            // K-R7-02 / PLAN-006: derive the operator's DispatchCaller ONCE for this
+            // request and thread it into every step dispatch below, so a workflow
+            // step is confined AND identified exactly as /api/command and MCP are.
+            // An UNWIRED derivation fails CLOSED on visibility (present-empty set →
+            // reaches nobody).
+            const yuzu::server::DispatchCaller caller =
+                caller_fn
+                    ? caller_fn(req)
+                    : yuzu::server::DispatchCaller{.exec_visible = yuzu::server::authz::deny_all()};
+
+            // The run's clock starts here (everything below, the reads included, counts against
+            // it).
+            const auto run_deadline =
+                std::chrono::steady_clock::now() +
+                run_budget.value_or(std::chrono::milliseconds{yuzu::server::kWorkflowSyncBudget});
+
+            // ADMISSION (#2146 op-3): this handler holds a worker for the whole synchronous run, so
+            // it takes the SAME lease through the SAME admit_workflow_run() as POST
+            // /api/v1/workflows/ {id}/execute and MCP execute_workflow, keyed by the same
+            // principal: walking to this route must not escape the per-principal or global cap, or
+            // a draining server's refusal. Placed before the workflow and instruction reads below.
+            // A stack local, so every return and a throw release it. A refusal wrote and read
+            // nothing: no audit row (the counter is its record), nothing dispatched.
+            auto admission = yuzu::server::admit_workflow_run(stream_budget, draining,
+                                                              caller.principal, metrics);
+            if (admission.refusal) {
+                const auto& refused = *admission.refusal;
+                res.status =
+                    refused.status == yuzu::server::WorkflowExecuteStatus::kDraining ? 503 : 429;
+                res.set_header(
+                    "Retry-After",
+                    std::to_string((yuzu::server::kWorkflowRunCapRetryAfterMs + 999) / 1000));
+                detail::A4ErrorOpts opts;
+                opts.retry_after_ms = yuzu::server::kWorkflowRunCapRetryAfterMs;
+                opts.remediation = refused.remediation;
+                res.set_content(detail::a4_error(res, refused.message, opts), "application/json");
+                return;
+            }
+
+            // --- Pre-validate approval gates on all workflow steps ---------------
+            // If any instruction in the workflow requires approval, reject the
+            // entire execution rather than allowing partial bypass.
+            if (approval_manager && instruction_store && instruction_store->is_open()) {
+                auto workflow_result = workflow_engine->get_workflow(workflow_id);
+                if (!workflow_result) {
+                    res.status = 503;
+                    res.set_content(
+                        detail::a4_error(res, yuzu::server::genericize_db_error(
+                                                  "get_workflow", workflow_result.error())),
+                        "application/json");
                     return;
-                for (const auto& step : workflow.steps) {
-                    // ADR-0058: get_definition now returns std::expected — distinguish a
-                    // genuine DB error (503) from "no such instruction" (400, unchanged).
-                    auto step_def_result = instruction_store->get_definition(step.instruction_id);
-                    if (!step_def_result) {
-                        res.status = 503;
-                        res.set_content(detail::a4_error(res, "instruction store unavailable"),
-                                        "application/json");
+                }
+                // Not-found falls through unchanged — execute() below reports the same
+                // "workflow not found" error this pre-check would otherwise skip ahead of.
+                if (*workflow_result) {
+                    const auto& workflow = **workflow_result;
+                    auto session = auth_fn(req, res);
+                    if (!session)
                         return;
-                    }
-                    if (!*step_def_result) {
-                        res.status = 400;
-                        res.set_content(
-                            detail::a4_error(res, "workflow step '" + step.label +
-                                                      "' references unknown instruction: " +
-                                                      step.instruction_id),
-                            "application/json");
-                        return;
-                    }
-                    const auto& step_def = **step_def_result;
-                    if (step_def.approval_mode == "auto")
-                        continue;
-                    bool blocked = false;
-                    if (step_def.approval_mode == "always") {
-                        blocked = true;
-                    } else if (step_def.approval_mode == "role-gated") {
-                        // effective_role so an active JIT admin elevation bypasses
-                        // role-gated approval, consistent with require_admin.
-                        blocked = (auth::effective_role(*session) != auth::Role::admin);
-                    } else {
-                        blocked = true; // unknown mode — fail closed
-                    }
-                    if (blocked) {
-                        res.status = 403;
-                        res.set_content(
-                            detail::a4_error(
-                                res, "workflow step '" + step.label +
-                                        "' references instruction '" + step.instruction_id +
-                                        "' which requires approval (mode: " +
+                    for (const auto& step : workflow.steps) {
+                        // ADR-0058: get_definition now returns std::expected — distinguish a
+                        // genuine DB error (503) from "no such instruction" (400, unchanged).
+                        auto step_def_result =
+                            instruction_store->get_definition(step.instruction_id);
+                        if (!step_def_result) {
+                            res.status = 503;
+                            res.set_content(detail::a4_error(res, "instruction store unavailable"),
+                                            "application/json");
+                            return;
+                        }
+                        if (!*step_def_result) {
+                            res.status = 400;
+                            res.set_content(
+                                detail::a4_error(res, "workflow step '" + step.label +
+                                                          "' references unknown instruction: " +
+                                                          step.instruction_id),
+                                "application/json");
+                            return;
+                        }
+                        const auto& step_def = **step_def_result;
+                        if (step_def.approval_mode == "auto")
+                            continue;
+                        bool blocked = false;
+                        if (step_def.approval_mode == "always") {
+                            blocked = true;
+                        } else if (step_def.approval_mode == "role-gated") {
+                            // effective_role so an active JIT admin elevation bypasses
+                            // role-gated approval, consistent with require_admin.
+                            blocked = (auth::effective_role(*session) != auth::Role::admin);
+                        } else {
+                            blocked = true; // unknown mode — fail closed
+                        }
+                        if (blocked) {
+                            res.status = 403;
+                            res.set_content(
+                                detail::a4_error(
+                                    res,
+                                    "workflow step '" + step.label + "' references instruction '" +
+                                        step.instruction_id + "' which requires approval (mode: " +
                                         step_def.approval_mode +
                                         "). Submit each instruction individually for approval."),
-                            "application/json");
-                        return;
+                                "application/json");
+                            return;
+                        }
                     }
                 }
             }
-        }
 
-        // --- BR3-001 (branch-review round 3): preflight destructive/forensic --
-        // targeting for EVERY step before workflow_engine->execute() is called
-        // at all. BR2-001 (below, inside dispatch_fn) correctly gates the
-        // per-step dispatch on evaluate_destructive_targeting, so a bad-target
-        // Forensics/Destructive step genuinely reaches zero agents — but
-        // dispatch_fn has no metrics/audit_fn/req/res (it returns
-        // std::expected<std::string,std::string>, consumed internally by
-        // WorkflowEngine::execute), so that refusal was silently absorbed into
-        // the one step's own failed-step result while THIS route
-        // unconditionally audited "workflow.execute"/"success" once execute()
-        // returned — regardless of whether every step actually ran.
-        // docs/observability-conventions.md: "Denied operations MUST emit an
-        // audit event." Preflighting every step against the SAME
-        // evaluate_destructive_targeting call closes that gap: any step that
-        // would be refused refuses the WHOLE request up front — audited,
-        // metered, 400 — and execute() is never invoked. dispatch_fn's own
-        // per-step gate stays in place as defense-in-depth for a workflow
-        // definition mutated between this preflight and execute(), or a future
-        // dispatch_fn caller that skips this preflight — BR4-001 (round 4)
-        // closed that specific race's own audit/metric gap: dispatch_fn now
-        // reports a late refusal back to this route via the
-        // late_targeting_denied/late_targeting_reason pair declared just above
-        // the dispatch_fn definition below, so a definition mutated in the
-        // window between this preflight and dispatch_fn's re-read still gets a
-        // denied audit event and the rejection metric, instead of the blanket
-        // "success" this route audits once execute() returns an execution id.
-        //
-        // Unwired instruction_store/capability_registry: skip the preflight
-        // entirely rather than fail closed on a structural absence neither of
-        // this route's other checks treats as fatal — dispatch_fn's own guards
-        // ("instruction store not available" / "capability registry not
-        // available") remain the backstop for that case, unchanged from today.
-        if (instruction_store && instruction_store->is_open() && capability_registry) {
-            auto preflight_wf = workflow_engine->get_workflow(workflow_id);
-            if (!preflight_wf) {
-                res.status = 503;
-                res.set_content(
-                    nlohmann::json(
-                        {{"error", {{"code", 503},
-                                    {"message", yuzu::server::genericize_db_error(
-                                                    "get_workflow", preflight_wf.error())}}},
-                         {"meta", {{"api_version", "v1"}}}})
-                        .dump(),
-                    "application/json");
-                return;
-            }
-            // Not-found falls through unchanged, same as the approval
-            // pre-validation above — execute() below reports the canonical
-            // "workflow not found" error this preflight would otherwise skip
-            // ahead of.
-            if (*preflight_wf) {
-                for (const auto& step : (*preflight_wf)->steps) {
-                    // ADR-0058: get_definition returns std::expected — a
-                    // genuine DB error fails the WHOLE request closed (503);
-                    // "no such instruction" is not a targeting decision this
-                    // preflight can make, so it defers to the existing per-step
-                    // handling (the approval block above, or dispatch_fn's own
-                    // "unknown instruction" failure) as the backstop.
-                    auto step_def_result = instruction_store->get_definition(step.instruction_id);
-                    if (!step_def_result) {
-                        res.status = 503;
-                        res.set_content(
-                            nlohmann::json(
-                                {{"error",
-                                  {{"code", 503},
-                                   {"message", yuzu::server::genericize_db_error(
-                                                   "workflow preflight instruction lookup",
-                                                   step_def_result.error())}}},
-                                 {"meta", {{"api_version", "v1"}}}})
-                                .dump(),
-                            "application/json");
-                        return;
-                    }
-                    if (!*step_def_result)
-                        continue;
-                    const auto& step_def = **step_def_result;
-                    // SAME chokepoint dispatch_fn's own per-step gate below
-                    // uses — evaluate_destructive_targeting from
-                    // dispatch_destructive_gate.hpp, not a copy. scope_key_present
-                    // is always false: WorkflowStep carries no per-step scope
-                    // field, exactly matching dispatch_fn's own derivation.
-                    const auto gate = yuzu::server::evaluate_destructive_targeting(
-                        capability_registry->classify(step_def.plugin, step_def.action),
-                        /*valid_nonempty_agent_ids=*/!agent_ids.empty(),
-                        /*scope_key_present=*/false,
-                        /*agent_id_count=*/agent_ids.size());
-                    if (gate.verdict != yuzu::server::DestructiveTargetingVerdict::RefuseUntargeted)
-                        continue;
-                    // Counted on the SAME series as the instruction-execute,
-                    // /api/command, MCP and dashboard refusals, with this
-                    // route's own `route="workflow"` label — a NEW emission
-                    // point, not a reuse of "instruction_execute".
-                    if (metrics) {
-                        try {
-                            metrics
-                                ->counter("yuzu_server_dispatch_target_rejected_total",
-                                          {{"route", "workflow"},
-                                           {"reason", std::string(gate.refusal_reason)}})
-                                .increment();
-                        } catch (const std::exception& e) {
-                            spdlog::error(
-                                "dispatch_target_rejected_total counter threw for {}:{} "
-                                "(reason={}): {}",
-                                step_def.plugin, step_def.action, gate.refusal_reason, e.what());
-                        } catch (...) {
-                            spdlog::error(
-                                "dispatch_target_rejected_total counter threw for {}:{} "
-                                "(reason={})",
-                                step_def.plugin, step_def.action, gate.refusal_reason);
-                        }
-                    }
-                    audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
-                             "reason=" + std::string(gate.refusal_reason));
-                    res.status = 400;
+            // --- BR3-001 (branch-review round 3): preflight destructive/forensic --
+            // targeting for EVERY step before workflow_engine->execute() is called
+            // at all. BR2-001 (below, inside dispatch_fn) correctly gates the
+            // per-step dispatch on evaluate_destructive_targeting, so a bad-target
+            // Forensics/Destructive step genuinely reaches zero agents — but
+            // dispatch_fn has no metrics/audit_fn/req/res (it returns
+            // std::expected<std::string,std::string>, consumed internally by
+            // WorkflowEngine::execute), so that refusal was silently absorbed into
+            // the one step's own failed-step result while THIS route
+            // unconditionally audited "workflow.execute"/"success" once execute()
+            // returned — regardless of whether every step actually ran.
+            // docs/observability-conventions.md: "Denied operations MUST emit an
+            // audit event." Preflighting every step against the SAME
+            // evaluate_destructive_targeting call closes that gap: any step that
+            // would be refused refuses the WHOLE request up front — audited,
+            // metered, 400 — and execute() is never invoked. dispatch_fn's own
+            // per-step gate stays in place as defense-in-depth for a workflow
+            // definition mutated between this preflight and execute(), or a future
+            // dispatch_fn caller that skips this preflight — BR4-001 (round 4)
+            // closed that specific race's own audit/metric gap: dispatch_fn now
+            // reports a late refusal back to this route via the
+            // late_targeting_denied/late_targeting_reason pair declared just above
+            // the dispatch_fn definition below, so a definition mutated in the
+            // window between this preflight and dispatch_fn's re-read still gets a
+            // denied audit event and the rejection metric, instead of the blanket
+            // "success" this route audits once execute() returns an execution id.
+            //
+            // Unwired instruction_store/capability_registry: skip the preflight
+            // entirely rather than fail closed on a structural absence neither of
+            // this route's other checks treats as fatal — dispatch_fn's own guards
+            // ("instruction store not available" / "capability registry not
+            // available") remain the backstop for that case, unchanged from today.
+            if (instruction_store && instruction_store->is_open() && capability_registry) {
+                auto preflight_wf = workflow_engine->get_workflow(workflow_id);
+                if (!preflight_wf) {
+                    res.status = 503;
                     res.set_content(
-                        nlohmann::json({{"error", {{"code", 400},
-                                                   {"message", std::string(gate.refusal_message)}}},
+                        nlohmann::json({{"error",
+                                         {{"code", 503},
+                                          {"message", yuzu::server::genericize_db_error(
+                                                          "get_workflow", preflight_wf.error())}}},
                                         {"meta", {{"api_version", "v1"}}}})
                             .dump(),
                         "application/json");
                     return;
                 }
-            }
-        }
-
-        // BR4-001 (branch-review round 4): dispatch_fn's per-step gate below is the
-        // correct backstop for a workflow/instruction definition mutated between this
-        // route's own preflight (above) and execute() reaching this step — it still
-        // refuses the actual agent dispatch — but that refusal reaches
-        // WorkflowEngine::execute as an ordinary failed-step result, indistinguishable
-        // from any other step failure, and this route unconditionally audits
-        // "workflow.execute"/"success" once execute() returns an execution id
-        // regardless of what happened inside. execute() runs dispatch_fn synchronously
-        // on THIS thread (no background thread, no async handoff — the whole step loop
-        // completes before execute() returns below), so a plain by-reference capture
-        // set inside dispatch_fn is safely observable here immediately after execute()
-        // returns, with no cross-thread lifetime concern.
-        bool late_targeting_denied = false;
-        std::string late_targeting_reason;
-
-        // Four-eyes refusal at send time (the chokepoint's SecondPersonRequired and
-        // FourEyesStateUnknown). Same capture pattern and the same reason: dispatch_fn cannot
-        // audit or answer, and without this the route below audits "success" and answers 202
-        // for a run whose step was refused. The tracker keeps the refusal the way the engine
-        // keeps its own `refusal_stop`: the one the step's LAST attempt ended on, the last of
-        // them within that attempt, forgotten only when a later attempt of the step is actually
-        // dispatched (workflow_four_eyes.hpp), never by a later send of the same attempt, and
-        // never by an attempt the engine announced but did not make (the run's deadline or a
-        // shutdown stopped it first). The chokepoint has already counted every refusal in
-        // yuzu_server_dispatch_denied_total, so this route counts nothing.
-        yuzu::server::FourEyesRefusalTracker four_eyes;
-        // True once any dispatch of this run sent to an agent, in any step, item or attempt. It
-        // decides whether the refusal answer may invite a retry: a run that sent nothing can be
-        // started again, a run that sent something must not be repeated blind.
-        bool run_sent_any = false;
-
-        // Create a dispatch function that uses the real command dispatch.
-        // caller is captured by value (workflow_engine->execute invokes this
-        // synchronously below, but a value capture is lifetime-safe
-        // regardless) so every step narrows to AND identifies the operator.
-        auto dispatch_fn = [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
-                            capability_registry, &late_targeting_denied, &late_targeting_reason,
-                            &four_eyes, &run_sent_any]( // BR2-001/BR4-001
-                               const std::string& instruction_id, const std::string& agent_ids_json,
-                               const std::string& parameters_json)
-            -> std::expected<std::string, yuzu::server::StepDispatchError> {
-            // The first dispatch of a (step, attempt) forgets the refusal an earlier attempt left.
-            four_eyes.on_dispatch();
-            // Look up the instruction definition to get plugin + action
-            if (!instruction_store || !instruction_store->is_open())
-                return std::unexpected<std::string>("instruction store not available");
-
-            // ADR-0058: get_definition now returns std::expected — a genuine DB error
-            // and "no such instruction" are distinct dispatch-path failures, both
-            // fail the step (neither can silently widen or narrow the target set).
-            auto def_result = instruction_store->get_definition(instruction_id);
-            if (!def_result)
-                // Gate 2 SEC-1: def_result.error() carries raw PQerrorMessage() text on a
-                // genuine DB failure — genericized before it reaches the stored step result
-                // (GET /api/workflow-executions/:id echoes this verbatim to any Workflow:Read
-                // holder).
-                return std::unexpected<std::string>(yuzu::server::genericize_db_error(
-                    "dispatch_fn instruction lookup", def_result.error()));
-            if (!*def_result)
-                return std::unexpected<std::string>("unknown instruction: " + instruction_id);
-            const auto& def = **def_result;
-
-            // Parse agent_ids from JSON array
-            std::vector<std::string> target_ids;
-            try {
-                auto j = nlohmann::json::parse(agent_ids_json);
-                if (j.is_array()) {
-                    // Build into a scratch vector and commit only on FULL
-                    // success. `get<std::string>()` throws on the first
-                    // non-string, and the bare catch below swallows it — so
-                    // pushing directly into `target_ids` left a PARTIALLY
-                    // filled list on `["a","b",3,"d"]` and this step then
-                    // dispatched to the truncated prefix, reporting
-                    // `agents_reached: 2` as success. That is #2500's defect
-                    // pointing the other way: a target the caller named,
-                    // silently NARROWED rather than widened. Both directions
-                    // are the same lie — the set that ran is not the set that
-                    // was asked for (governance, Gate 5 CH-1).
-                    std::vector<std::string> parsed_ids;
-                    parsed_ids.reserve(j.size());
-                    for (const auto& a : j)
-                        parsed_ids.push_back(a.get<std::string>());
-                    target_ids = std::move(parsed_ids);
-                }
-            } catch (...) {
-                // target_ids stays EMPTY on any malformed stored targeting.
-                // Empty reaches nobody at the shared sink (#2500), so a corrupt
-                // or legacy `agent_ids_json` fails this step loudly instead of
-                // dispatching to whatever happened to parse — or, before the
-                // inversion, to the entire fleet.
-                target_ids.clear();
-            }
-
-            // Parse parameters from JSON object
-            std::unordered_map<std::string, std::string> params;
-            try {
-                auto j = nlohmann::json::parse(parameters_json);
-                if (j.is_object()) {
-                    for (auto& [k, v] : j.items())
-                        params[k] = v.is_string() ? v.get<std::string>() : v.dump();
-                }
-            } catch (...) {}
-
-            // BR2-001 (round-2 branch review): the instruction-execute route's
-            // BR-001 fix gated `/api/instructions/{id}/execute` but this SIBLING
-            // route's own step dispatcher — reached from workflow execution, not
-            // that route — was a second real CommandRequest producer nobody had
-            // wired. SAME chokepoint (dispatch_destructive_gate.hpp), not a copy:
-            // a Forensics/Destructive-classified step now refuses a multi-agent
-            // or omitted-scope target instead of fanning out to every `target_ids`
-            // entry. `metrics`/`audit_fn` are not threaded into this per-step
-            // closure (it returns std::expected<std::string,std::string>, not an
-            // httplib::Response, and has no `req` to audit against) — the refusal
-            // surfaces as a failed step through workflow_engine's own per-step
-            // error/audit path exactly like every other dispatch_fn failure above
-            // (instruction store down, unknown instruction, no agents reached).
-            if (!capability_registry)
-                return std::unexpected<std::string>("capability registry not available");
-            {
-                const auto gate = yuzu::server::evaluate_destructive_targeting(
-                    capability_registry->classify(def.plugin, def.action),
-                    /*valid_nonempty_agent_ids=*/!target_ids.empty(),
-                    /*scope_key_present=*/false,
-                    /*agent_id_count=*/target_ids.size());
-                switch (gate.verdict) {
-                case yuzu::server::DestructiveTargetingVerdict::NotDestructive:
-                case yuzu::server::DestructiveTargetingVerdict::ClassifyMiss:
-                case yuzu::server::DestructiveTargetingVerdict::Targeted:
-                    break;
-                case yuzu::server::DestructiveTargetingVerdict::RefuseUntargeted:
-                    // BR4-001: surfaced to the route below so a refusal reached via a
-                    // late (post-preflight) definition mutation still gets the denied
-                    // audit event and rejection metric a step-level failure alone
-                    // cannot carry (dispatch_fn has no audit_fn/metrics of its own —
-                    // see the capture-site comment above).
-                    late_targeting_denied = true;
-                    late_targeting_reason = std::string(gate.refusal_reason);
-                    // Permanent: a targeting refusal repeats on every retry, so the engine
-                    // records the step failed without the retry sleeps.
-                    return std::unexpected(yuzu::server::StepDispatchError{
-                        std::string(gate.refusal_message), /*permanent=*/true});
+                // Not-found falls through unchanged, same as the approval
+                // pre-validation above — execute() below reports the canonical
+                // "workflow not found" error this preflight would otherwise skip
+                // ahead of.
+                if (*preflight_wf) {
+                    for (const auto& step : (*preflight_wf)->steps) {
+                        // ADR-0058: get_definition returns std::expected — a
+                        // genuine DB error fails the WHOLE request closed (503);
+                        // "no such instruction" is not a targeting decision this
+                        // preflight can make, so it defers to the existing per-step
+                        // handling (the approval block above, or dispatch_fn's own
+                        // "unknown instruction" failure) as the backstop.
+                        auto step_def_result =
+                            instruction_store->get_definition(step.instruction_id);
+                        if (!step_def_result) {
+                            res.status = 503;
+                            res.set_content(
+                                nlohmann::json(
+                                    {{"error",
+                                      {{"code", 503},
+                                       {"message", yuzu::server::genericize_db_error(
+                                                       "workflow preflight instruction lookup",
+                                                       step_def_result.error())}}},
+                                     {"meta", {{"api_version", "v1"}}}})
+                                    .dump(),
+                                "application/json");
+                            return;
+                        }
+                        if (!*step_def_result)
+                            continue;
+                        const auto& step_def = **step_def_result;
+                        // Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is enforcing,
+                        // a workflow with ANY step that changes a device is refused whole, here,
+                        // before the execution row and before step one, as the v1 and MCP twins'
+                        // pre-check
+                        // (`prepare_workflow_execute`) refuses it. Without this, the steps ahead of
+                        // the refused one were sent first (the send-time answer below).
+                        if (const auto refused = yuzu::server::ask_four_eyes(
+                                four_eyes_precheck, step_def.plugin, step_def.action)) {
+                            const yuzu::server::detail::DispatchDenial denial{
+                                *refused, {}, yuzu::server::authz::Operation::Execute};
+                            const auto text =
+                                describe_dispatch_denial(*refused, step_def.plugin, step_def.action,
+                                                         denial, DenialSurface::kRest);
+                            const bool retryable =
+                                yuzu::server::zero_reach_denial(*refused).retryable;
+                            const std::string token(yuzu::server::detail::to_string(*refused));
+                            audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                                     "reason=" + token +
+                                         " step=" + audit_token(step.instruction_id) +
+                                         " action=" + audit_token(step_def.plugin) + "." +
+                                         audit_token(step_def.action) + " sent=none");
+                            const int denial_status = denial_http_status(text.cls);
+                            res.set_header(
+                                "HX-Trigger",
+                                nlohmann::json({{"showToast",
+                                                 {{"message", text.message}, {"level", "error"}}}})
+                                    .dump());
+                            res.status = denial_status;
+                            res.set_content(
+                                nlohmann::json(
+                                    {{"error",
+                                      {{"code", denial_status},
+                                       {"message", text.message},
+                                       {"remediation", text.remediation},
+                                       {"reason", token},
+                                       {"retry_after_ms",
+                                        retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                                  : nlohmann::json(nullptr)},
+                                       {"correlation_id", detail::ensure_correlation_id(res)}}},
+                                     {"meta", {{"api_version", "v1"}}}})
+                                    .dump(),
+                                "application/json");
+                            return;
+                        }
+                        // SAME chokepoint dispatch_fn's own per-step gate below
+                        // uses — evaluate_destructive_targeting from
+                        // dispatch_destructive_gate.hpp, not a copy. scope_key_present
+                        // is always false: WorkflowStep carries no per-step scope
+                        // field, exactly matching dispatch_fn's own derivation.
+                        const auto gate = yuzu::server::evaluate_destructive_targeting(
+                            capability_registry->classify(step_def.plugin, step_def.action),
+                            /*valid_nonempty_agent_ids=*/!agent_ids.empty(),
+                            /*scope_key_present=*/false,
+                            /*agent_id_count=*/agent_ids.size());
+                        if (gate.verdict !=
+                            yuzu::server::DestructiveTargetingVerdict::RefuseUntargeted)
+                            continue;
+                        // Counted on the SAME series as the instruction-execute,
+                        // /api/command, MCP and dashboard refusals, with this
+                        // route's own `route="workflow"` label — a NEW emission
+                        // point, not a reuse of "instruction_execute".
+                        if (metrics) {
+                            try {
+                                metrics
+                                    ->counter("yuzu_server_dispatch_target_rejected_total",
+                                              {{"route", "workflow"},
+                                               {"reason", std::string(gate.refusal_reason)}})
+                                    .increment();
+                            } catch (const std::exception& e) {
+                                spdlog::error(
+                                    "dispatch_target_rejected_total counter threw for {}:{} "
+                                    "(reason={}): {}",
+                                    step_def.plugin, step_def.action, gate.refusal_reason,
+                                    e.what());
+                            } catch (...) {
+                                spdlog::error(
+                                    "dispatch_target_rejected_total counter threw for {}:{} "
+                                    "(reason={})",
+                                    step_def.plugin, step_def.action, gate.refusal_reason);
+                            }
+                        }
+                        audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                                 "reason=" + std::string(gate.refusal_reason));
+                        res.status = 400;
+                        res.set_content(
+                            nlohmann::json(
+                                {{"error",
+                                  {{"code", 400}, {"message", std::string(gate.refusal_message)}}},
+                                 {"meta", {{"api_version", "v1"}}}})
+                                .dump(),
+                            "application/json");
+                        return;
+                    }
                 }
             }
 
-            // Dispatch via gRPC. PR 2: workflow-step dispatch path
-            // does not yet wire execution_id correlation (CONSIST-2 /
-            // sec-M2 — PR 2.x will close); pass empty execution_id so
-            // the dispatch record carries an empty execution id and responses arrive with
-            // the legacy sentinel (legacy fallback in detail handler
-            // covers the rendering).
-            // ADR-1007: per-device concurrency gate, when wired — falls back
-            // to the ungated dispatch when unwired (test harnesses that
-            // don't construct an ExecutionTracker), matching the
-            // ConcurrencyDispatchFn doc contract.
-            auto dispatch_outcome =
-                cmd_dispatch_concurrency
-                    ? cmd_dispatch_concurrency(def.plugin, def.action, target_ids, "", params,
-                                              /*execution_id=*/"", caller, def.id,
-                                              def.concurrency_mode)
-                    : cmd_dispatch(def.plugin, def.action, target_ids, "", params,
-                                   /*execution_id=*/"", caller);
-            const auto& command_id = dispatch_outcome.command_id;
-            const auto sent = dispatch_outcome.sent;
+            // BR4-001 (branch-review round 4): dispatch_fn's per-step gate below is the
+            // correct backstop for a workflow/instruction definition mutated between this
+            // route's own preflight (above) and execute() reaching this step — it still
+            // refuses the actual agent dispatch — but that refusal reaches
+            // WorkflowEngine::execute as an ordinary failed-step result, indistinguishable
+            // from any other step failure, and this route unconditionally audits
+            // "workflow.execute"/"success" once execute() returns an execution id
+            // regardless of what happened inside. execute() runs dispatch_fn synchronously
+            // on THIS thread (no background thread, no async handoff — the whole step loop
+            // completes before execute() returns below), so a plain by-reference capture
+            // set inside dispatch_fn is safely observable here immediately after execute()
+            // returns, with no cross-thread lifetime concern.
+            bool late_targeting_denied = false;
+            std::string late_targeting_reason;
 
-            // A four-eyes refusal is read BEFORE the zero-reach fold below, which would turn it
-            // into "no agents reached" and let the route answer 202 and audit success. The other
-            // denial reasons (the secret refusals) still read as generic zero reach here, as
-            // before. Permanent unless the refusal is a failed state read, which the step's retry
-            // policy may try again.
-            if (dispatch_outcome.denied) {
-                const auto denial = yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
-                // Ends the run at this step once its retries are spent, whatever the step's
-                // on_failure policy says: the steps before it stay applied, the later ones are
-                // recorded skipped with the token. The factory answers only for the two
-                // four-eyes reasons.
-                if (auto stop = yuzu::server::four_eyes_stop_error(
-                        dispatch_outcome.denied->reason,
-                        "no agents reached for " + instruction_id + " (" +
-                            std::string(denial.token) + ")",
-                        /*permanent=*/!denial.retryable, std::string(denial.token))) {
-                    four_eyes.refused(
-                        {*dispatch_outcome.denied, instruction_id, def.plugin, def.action});
-                    return std::unexpected(std::move(*stop));
+            // Four-eyes refusal at send time (the chokepoint's SecondPersonRequired and
+            // FourEyesStateUnknown). Same capture pattern and the same reason: dispatch_fn cannot
+            // audit or answer, and without this the route below audits "success" and answers 202
+            // for a run whose step was refused. The tracker keeps the refusal the way the engine
+            // keeps its own `refusal_stop`: the one the step's LAST attempt ended on, the last of
+            // them within that attempt, forgotten only when a later attempt of the step is actually
+            // dispatched (workflow_four_eyes.hpp), never by a later send of the same attempt, and
+            // never by an attempt the engine announced but did not make (the run's deadline or a
+            // shutdown stopped it first). The chokepoint has already counted every refusal in
+            // yuzu_server_dispatch_denied_total, so this route counts nothing.
+            yuzu::server::FourEyesRefusalTracker four_eyes;
+            // True once any dispatch of this run sent to an agent, in any step, item or attempt. It
+            // decides whether the refusal answer may invite a retry: a run that sent nothing can be
+            // started again, a run that sent something must not be repeated blind.
+            bool run_sent_any = false;
+
+            // Create a dispatch function that uses the real command dispatch.
+            // caller is captured by value (workflow_engine->execute invokes this
+            // synchronously below, but a value capture is lifetime-safe
+            // regardless) so every step narrows to AND identifies the operator.
+            auto dispatch_fn = [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
+                                capability_registry, &late_targeting_denied, &late_targeting_reason,
+                                &four_eyes, &run_sent_any]( // BR2-001/BR4-001
+                                   const std::string& instruction_id,
+                                   const std::string& agent_ids_json,
+                                   const std::string& parameters_json)
+                -> std::expected<std::string, yuzu::server::StepDispatchError> {
+                // The first dispatch of a (step, attempt) forgets the refusal an earlier attempt
+                // left.
+                four_eyes.on_dispatch();
+                // Look up the instruction definition to get plugin + action
+                if (!instruction_store || !instruction_store->is_open())
+                    return std::unexpected<std::string>("instruction store not available");
+
+                // ADR-0058: get_definition now returns std::expected — a genuine DB error
+                // and "no such instruction" are distinct dispatch-path failures, both
+                // fail the step (neither can silently widen or narrow the target set).
+                auto def_result = instruction_store->get_definition(instruction_id);
+                if (!def_result)
+                    // Gate 2 SEC-1: def_result.error() carries raw PQerrorMessage() text on a
+                    // genuine DB failure — genericized before it reaches the stored step result
+                    // (GET /api/workflow-executions/:id echoes this verbatim to any Workflow:Read
+                    // holder).
+                    return std::unexpected<std::string>(yuzu::server::genericize_db_error(
+                        "dispatch_fn instruction lookup", def_result.error()));
+                if (!*def_result)
+                    return std::unexpected<std::string>("unknown instruction: " + instruction_id);
+                const auto& def = **def_result;
+
+                // Parse agent_ids from JSON array
+                std::vector<std::string> target_ids;
+                try {
+                    auto j = nlohmann::json::parse(agent_ids_json);
+                    if (j.is_array()) {
+                        // Build into a scratch vector and commit only on FULL
+                        // success. `get<std::string>()` throws on the first
+                        // non-string, and the bare catch below swallows it — so
+                        // pushing directly into `target_ids` left a PARTIALLY
+                        // filled list on `["a","b",3,"d"]` and this step then
+                        // dispatched to the truncated prefix, reporting
+                        // `agents_reached: 2` as success. That is #2500's defect
+                        // pointing the other way: a target the caller named,
+                        // silently NARROWED rather than widened. Both directions
+                        // are the same lie — the set that ran is not the set that
+                        // was asked for (governance, Gate 5 CH-1).
+                        std::vector<std::string> parsed_ids;
+                        parsed_ids.reserve(j.size());
+                        for (const auto& a : j)
+                            parsed_ids.push_back(a.get<std::string>());
+                        target_ids = std::move(parsed_ids);
+                    }
+                } catch (...) {
+                    // target_ids stays EMPTY on any malformed stored targeting.
+                    // Empty reaches nobody at the shared sink (#2500), so a corrupt
+                    // or legacy `agent_ids_json` fails this step loudly instead of
+                    // dispatching to whatever happened to parse — or, before the
+                    // inversion, to the entire fleet.
+                    target_ids.clear();
                 }
-            }
 
-            if (sent == 0)
-                return std::unexpected<std::string>("no agents reached for " + instruction_id);
-            run_sent_any = true;
+                // Parse parameters from JSON object
+                std::unordered_map<std::string, std::string> params;
+                try {
+                    auto j = nlohmann::json::parse(parameters_json);
+                    if (j.is_object()) {
+                        for (auto& [k, v] : j.items())
+                            params[k] = v.is_string() ? v.get<std::string>() : v.dump();
+                    }
+                } catch (...) {}
 
-            return nlohmann::json({{"status", "dispatched"},
-                                   {"command_id", command_id},
-                                   {"agents_reached", sent}})
-                .dump();
-        };
+                // BR2-001 (round-2 branch review): the instruction-execute route's
+                // BR-001 fix gated `/api/instructions/{id}/execute` but this SIBLING
+                // route's own step dispatcher — reached from workflow execution, not
+                // that route — was a second real CommandRequest producer nobody had
+                // wired. SAME chokepoint (dispatch_destructive_gate.hpp), not a copy:
+                // a Forensics/Destructive-classified step now refuses a multi-agent
+                // or omitted-scope target instead of fanning out to every `target_ids`
+                // entry. `metrics`/`audit_fn` are not threaded into this per-step
+                // closure (it returns std::expected<std::string,std::string>, not an
+                // httplib::Response, and has no `req` to audit against) — the refusal
+                // surfaces as a failed step through workflow_engine's own per-step
+                // error/audit path exactly like every other dispatch_fn failure above
+                // (instruction store down, unknown instruction, no agents reached).
+                if (!capability_registry)
+                    return std::unexpected<std::string>("capability registry not available");
+                {
+                    const auto gate = yuzu::server::evaluate_destructive_targeting(
+                        capability_registry->classify(def.plugin, def.action),
+                        /*valid_nonempty_agent_ids=*/!target_ids.empty(),
+                        /*scope_key_present=*/false,
+                        /*agent_id_count=*/target_ids.size());
+                    switch (gate.verdict) {
+                    case yuzu::server::DestructiveTargetingVerdict::NotDestructive:
+                    case yuzu::server::DestructiveTargetingVerdict::ClassifyMiss:
+                    case yuzu::server::DestructiveTargetingVerdict::Targeted:
+                        break;
+                    case yuzu::server::DestructiveTargetingVerdict::RefuseUntargeted:
+                        // BR4-001: surfaced to the route below so a refusal reached via a
+                        // late (post-preflight) definition mutation still gets the denied
+                        // audit event and rejection metric a step-level failure alone
+                        // cannot carry (dispatch_fn has no audit_fn/metrics of its own —
+                        // see the capture-site comment above).
+                        late_targeting_denied = true;
+                        late_targeting_reason = std::string(gate.refusal_reason);
+                        // Permanent: a targeting refusal repeats on every retry, so the engine
+                        // records the step failed without the retry sleeps.
+                        return std::unexpected(yuzu::server::StepDispatchError{
+                            std::string(gate.refusal_message), /*permanent=*/true});
+                    }
+                }
 
-        // Condition evaluator using compliance_eval
-        auto condition_fn = [](const std::string& expression,
-                               const std::map<std::string, std::string>& fields) -> bool {
-            return evaluate_compliance_bool(expression, fields);
-        };
+                // Dispatch via gRPC. PR 2: workflow-step dispatch path
+                // does not yet wire execution_id correlation (CONSIST-2 /
+                // sec-M2 — PR 2.x will close); pass empty execution_id so
+                // the dispatch record carries an empty execution id and responses arrive with
+                // the legacy sentinel (legacy fallback in detail handler
+                // covers the rendering).
+                // ADR-1007: per-device concurrency gate, when wired — falls back
+                // to the ungated dispatch when unwired (test harnesses that
+                // don't construct an ExecutionTracker), matching the
+                // ConcurrencyDispatchFn doc contract.
+                auto dispatch_outcome =
+                    cmd_dispatch_concurrency
+                        ? cmd_dispatch_concurrency(def.plugin, def.action, target_ids, "", params,
+                                                   /*execution_id=*/"", caller, def.id,
+                                                   def.concurrency_mode)
+                        : cmd_dispatch(def.plugin, def.action, target_ids, "", params,
+                                       /*execution_id=*/"", caller);
+                const auto& command_id = dispatch_outcome.command_id;
+                const auto sent = dispatch_outcome.sent;
 
-        // Bounded like the v1 twin: no dispatch attempt starts at or after the deadline and no
-        // retry delay runs past it; the engine then closes the execution `failed` (remaining steps
-        // skipped). Nothing else of the v1 sequence applies here (no prepare split, no
-        // reauthorize, no sleep precheck); the hook only records that the bound was what stopped
-        // the run, so the audit row can say so.
-        bool deadline_hit = false;
-        yuzu::server::WorkflowRunControl control;
-        control.deadline = run_deadline;
-        control.stored_copy_first = [&caller](const std::string& id) {
-            return authz::in_scope(caller.exec_visible, id);
-        };
-        control.before_attempt = [&deadline_hit, run_deadline] {
-            if (std::chrono::steady_clock::now() < run_deadline)
-                return true;
-            deadline_hit = true;
-            return false;
-        };
-        // The engine announces an attempt BEFORE it asks whether the run may go on, so the
-        // announcement only tells the tracker which (step, attempt) the next dispatch belongs to;
-        // the refusal is forgotten by that dispatch, not here.
-        control.on_attempt = [&four_eyes](int step_index, int attempt) {
-            four_eyes.on_attempt(step_index, attempt);
-        };
-        // The engine ended the run because the server is stopping. Recorded so the closing row can
-        // say so; nothing else changes (the engine skips the unstarted steps itself).
-        bool interrupted = false;
-        control.on_interrupted = [&interrupted] {
-            interrupted = true;
-        };
-        auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn, condition_fn,
-                                               control);
+                // A four-eyes refusal is read BEFORE the zero-reach fold below, which would turn it
+                // into "no agents reached" and let the route answer 202 and audit success. The
+                // other denial reasons (the secret refusals) still read as generic zero reach here,
+                // as before. Permanent unless the refusal is a failed state read, which the step's
+                // retry policy may try again.
+                if (dispatch_outcome.denied) {
+                    const auto denial =
+                        yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
+                    // Ends the run at this step once its retries are spent, whatever the step's
+                    // on_failure policy says: the steps before it stay applied, the later ones are
+                    // recorded skipped with the token. The factory answers only for the two
+                    // four-eyes reasons.
+                    if (auto stop = yuzu::server::four_eyes_stop_error(
+                            dispatch_outcome.denied->reason,
+                            "no agents reached for " + instruction_id + " (" +
+                                std::string(denial.token) + ")",
+                            /*permanent=*/!denial.retryable, std::string(denial.token))) {
+                        four_eyes.refused(
+                            {*dispatch_outcome.denied, instruction_id, def.plugin, def.action});
+                        return std::unexpected(std::move(*stop));
+                    }
+                }
 
-        if (!result) {
-            if (yuzu::server::is_generic_db_error(result.error())) {
-                res.status = 503;
-                res.set_content(
-                    detail::a4_error(res, yuzu::server::genericize_db_error(
-                                              "execute", result.error())),
-                    "application/json");
+                if (sent == 0)
+                    return std::unexpected<std::string>("no agents reached for " + instruction_id);
+                run_sent_any = true;
+
+                return nlohmann::json({{"status", "dispatched"},
+                                       {"command_id", command_id},
+                                       {"agents_reached", sent}})
+                    .dump();
+            };
+
+            // Condition evaluator using compliance_eval
+            auto condition_fn = [](const std::string& expression,
+                                   const std::map<std::string, std::string>& fields) -> bool {
+                return evaluate_compliance_bool(expression, fields);
+            };
+
+            // Bounded like the v1 twin: no dispatch attempt starts at or after the deadline and no
+            // retry delay runs past it; the engine then closes the execution `failed` (remaining
+            // steps skipped). Nothing else of the v1 sequence applies here (no prepare split, no
+            // reauthorize, no sleep precheck); the hook only records that the bound was what
+            // stopped the run, so the audit row can say so.
+            bool deadline_hit = false;
+            yuzu::server::WorkflowRunControl control;
+            control.deadline = run_deadline;
+            control.stored_copy_first = [&caller](const std::string& id) {
+                return authz::in_scope(caller.exec_visible, id);
+            };
+            control.before_attempt = [&deadline_hit, run_deadline] {
+                if (std::chrono::steady_clock::now() < run_deadline)
+                    return true;
+                deadline_hit = true;
+                return false;
+            };
+            // The engine announces an attempt BEFORE it asks whether the run may go on, so the
+            // announcement only tells the tracker which (step, attempt) the next dispatch belongs
+            // to; the refusal is forgotten by that dispatch, not here.
+            control.on_attempt = [&four_eyes](int step_index, int attempt) {
+                four_eyes.on_attempt(step_index, attempt);
+            };
+            // The engine ended the run because the server is stopping. Recorded so the closing row
+            // can say so; nothing else changes (the engine skips the unstarted steps itself).
+            bool interrupted = false;
+            control.on_interrupted = [&interrupted] {
+                interrupted = true;
+            };
+            auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn,
+                                                   condition_fn, control);
+
+            if (!result) {
+                if (yuzu::server::is_generic_db_error(result.error())) {
+                    res.status = 503;
+                    res.set_content(detail::a4_error(res, yuzu::server::genericize_db_error(
+                                                              "execute", result.error())),
+                                    "application/json");
+                    return;
+                }
+                res.status = 400;
+                res.set_content(detail::a4_error(res, result.error()), "application/json");
                 return;
             }
-            res.status = 400;
-            res.set_content(detail::a4_error(res, result.error()), "application/json");
-            return;
-        }
-        if (late_targeting_denied) {
-            // BR4-001: at least one step's dispatch was refused by the SAME
-            // evaluate_destructive_targeting chokepoint the preflight above uses —
-            // just reached late, via a definition that changed after the preflight
-            // read it. The dispatch itself was correctly blocked (dispatch_fn's
-            // return), but that alone leaves no denied audit event and no rejection
-            // metric — docs/observability-conventions.md: "Denied operations MUST
-            // emit an audit event." Counted on the SAME series/route label as the
-            // preflight's own denial so the two paths are equally visible.
-            if (metrics) {
-                try {
-                    metrics
-                        ->counter("yuzu_server_dispatch_target_rejected_total",
-                                  {{"route", "workflow"}, {"reason", late_targeting_reason}})
-                        .increment();
-                } catch (const std::exception& e) {
-                    spdlog::error(
-                        "dispatch_target_rejected_total counter threw for late workflow "
-                        "targeting refusal (reason={}): {}",
-                        late_targeting_reason, e.what());
-                } catch (...) {
-                    spdlog::error(
-                        "dispatch_target_rejected_total counter threw for late workflow "
-                        "targeting refusal (reason={})",
-                        late_targeting_reason);
+            if (late_targeting_denied) {
+                // BR4-001: at least one step's dispatch was refused by the SAME
+                // evaluate_destructive_targeting chokepoint the preflight above uses —
+                // just reached late, via a definition that changed after the preflight
+                // read it. The dispatch itself was correctly blocked (dispatch_fn's
+                // return), but that alone leaves no denied audit event and no rejection
+                // metric — docs/observability-conventions.md: "Denied operations MUST
+                // emit an audit event." Counted on the SAME series/route label as the
+                // preflight's own denial so the two paths are equally visible.
+                if (metrics) {
+                    try {
+                        metrics
+                            ->counter("yuzu_server_dispatch_target_rejected_total",
+                                      {{"route", "workflow"}, {"reason", late_targeting_reason}})
+                            .increment();
+                    } catch (const std::exception& e) {
+                        spdlog::error(
+                            "dispatch_target_rejected_total counter threw for late workflow "
+                            "targeting refusal (reason={}): {}",
+                            late_targeting_reason, e.what());
+                    } catch (...) {
+                        spdlog::error(
+                            "dispatch_target_rejected_total counter threw for late workflow "
+                            "targeting refusal (reason={})",
+                            late_targeting_reason);
+                    }
                 }
+                audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                         "reason=" + late_targeting_reason + " (late; execution_id=" + *result +
+                             ")");
             }
-            audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
-                     "reason=" + late_targeting_reason + " (late; execution_id=" + *result + ")");
-        }
-        // Why the run ended early, when the route learned it: the run's deadline, or a server
-        // shutdown. Both ends of the closing row (success or denied) name it, so audit agrees
-        // with the stored run.
-        const std::string stop_note = deadline_hit  ? " (run stopped: deadline_exceeded)"
-                                      : interrupted ? " (run stopped: server_shutdown)"
-                                                    : "";
-        // The refusal that STANDS at the end of the run: the one the last attempt of the step the
-        // run stopped on ended on, or one the run's deadline or a shutdown stopped the retries of
-        // before any retry was dispatched (the retry never got past it).
-        const auto& four_eyes_refusal = four_eyes.standing();
-        if (four_eyes_refusal) {
-            // A step was refused by the four-eyes check at send time. docs/user-manual/four-eyes.md
-            // "Who sees a refusal": a request-driven surface answers the caller and writes a denied
-            // audit row naming the reason. The run exists (earlier steps stay applied), so the row
-            // carries its execution id and so does the answer. Like the twins' per-step row it
-            // names the step and the action; `run_outcome=partial` says something was sent first.
-            const auto reason_token = std::string(
-                yuzu::server::detail::to_string(four_eyes_refusal->denial.reason));
-            audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
-                     "reason=" + reason_token +
-                         " step=" + audit_token(four_eyes_refusal->instruction_id) +
-                         " action=" + audit_token(four_eyes_refusal->plugin) + "." +
-                         audit_token(four_eyes_refusal->action) +
-                         (run_sent_any ? " run_outcome=partial" : "") +
-                         " (execution_id=" + *result + ")" + stop_note);
-        }
-        if (!late_targeting_denied && !four_eyes_refusal) {
-            audit_fn(req, "workflow.execute", "success", "workflow", workflow_id,
-                     "execution_id=" + *result + stop_note);
-        }
-        emit_fn("workflow.executed", req);
-        if (four_eyes_refusal) {
-            // The refusal, not "Workflow execution started". A run that sent nothing answers with
-            // the class status (403 permanent, 500 retryable). A refusal that stands stands even
-            // when the run's deadline or a shutdown also ended it: the step was refused and not got
-            // past, and a 202 would hide that.
-            const auto text = describe_dispatch_denial(
-                four_eyes_refusal->denial.reason, four_eyes_refusal->plugin,
-                four_eyes_refusal->action, four_eyes_refusal->denial, DenialSurface::kRest);
-            const bool retryable =
-                yuzu::server::zero_reach_denial(four_eyes_refusal->denial.reason).retryable;
-            if (run_sent_any) {
-                // The run had already sent steps when the refusal stopped it, and they stay
-                // applied. A 403/500 would invite the caller to run it again, which sends them
-                // again, so this answers like the v1 twin's aborted run: 202, status `aborted`, the
-                // refusal token as `reason`, `retryable:false`. A client branches on the body
-                // `status`, not on the HTTP code. The denied audit row above still names the
-                // reason.
-                const auto message =
-                    text.message +
-                    "; the steps before it were already sent and stay applied, the steps after it "
-                    "were skipped, and running the workflow again repeats the sent steps";
-                res.set_header("HX-Trigger",
-                               nlohmann::json({{"showToast", {{"message", message},
-                                                              {"level", "warning"}}}})
-                                   .dump());
-                res.status = 202;
+            // Why the run ended early, when the route learned it: the run's deadline, or a server
+            // shutdown. Both ends of the closing row (success or denied) name it, so audit agrees
+            // with the stored run.
+            const std::string stop_note = deadline_hit  ? " (run stopped: deadline_exceeded)"
+                                          : interrupted ? " (run stopped: server_shutdown)"
+                                                        : "";
+            // The refusal that STANDS at the end of the run: the one the last attempt of the step
+            // the run stopped on ended on, or one the run's deadline or a shutdown stopped the
+            // retries of before any retry was dispatched (the retry never got past it).
+            const auto& four_eyes_refusal = four_eyes.standing();
+            if (four_eyes_refusal) {
+                // A step was refused by the four-eyes check at send time.
+                // docs/user-manual/four-eyes.md "Who sees a refusal": a request-driven surface
+                // answers the caller and writes a denied audit row naming the reason. The run
+                // exists (earlier steps stay applied), so the row carries its execution id and so
+                // does the answer. Like the twins' per-step row it names the step and the action;
+                // `run_outcome=partial` says something was sent first.
+                const auto reason_token =
+                    std::string(yuzu::server::detail::to_string(four_eyes_refusal->denial.reason));
+                audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                         "reason=" + reason_token +
+                             " step=" + audit_token(four_eyes_refusal->instruction_id) +
+                             " action=" + audit_token(four_eyes_refusal->plugin) + "." +
+                             audit_token(four_eyes_refusal->action) +
+                             (run_sent_any ? " run_outcome=partial" : "") +
+                             " (execution_id=" + *result + ")" + stop_note);
+            }
+            if (!late_targeting_denied && !four_eyes_refusal) {
+                audit_fn(req, "workflow.execute", "success", "workflow", workflow_id,
+                         "execution_id=" + *result + stop_note);
+            }
+            emit_fn("workflow.executed", req);
+            if (four_eyes_refusal) {
+                // The refusal, not "Workflow execution started". A run that sent nothing answers
+                // with the class status (403 permanent, 500 retryable). A refusal that stands
+                // stands even when the run's deadline or a shutdown also ended it: the step was
+                // refused and not got past, and a 202 would hide that.
+                const auto text = describe_dispatch_denial(
+                    four_eyes_refusal->denial.reason, four_eyes_refusal->plugin,
+                    four_eyes_refusal->action, four_eyes_refusal->denial, DenialSurface::kRest);
+                const bool retryable =
+                    yuzu::server::zero_reach_denial(four_eyes_refusal->denial.reason).retryable;
+                if (run_sent_any) {
+                    // The run had already sent steps when the refusal stopped it, and they stay
+                    // applied. A 403/500 would invite the caller to run it again, which sends them
+                    // again, so this answers like the v1 twin's aborted run: 202, status `aborted`,
+                    // the refusal token as `reason`, `retryable:false`. A client branches on the
+                    // body `status`, not on the HTTP code. The denied audit row above still names
+                    // the reason.
+                    const auto message =
+                        text.message +
+                        "; the steps before it were already sent and stay applied, the steps after "
+                        "it "
+                        "were skipped, and running the workflow again repeats the sent steps";
+                    res.set_header("HX-Trigger",
+                                   nlohmann::json({{"showToast",
+                                                    {{"message", message}, {"level", "warning"}}}})
+                                       .dump());
+                    res.status = 202;
+                    res.set_content(
+                        nlohmann::json({{"execution_id", *result},
+                                        {"status", "aborted"},
+                                        {"reason", std::string(yuzu::server::detail::to_string(
+                                                       four_eyes_refusal->denial.reason))},
+                                        {"retryable", false},
+                                        {"message", message},
+                                        {"remediation", text.remediation}})
+                            .dump(),
+                        "application/json");
+                    return;
+                }
+                const int denial_status = denial_http_status(text.cls);
+                res.set_header(
+                    "HX-Trigger",
+                    nlohmann::json({{"showToast", {{"message", text.message}, {"level", "error"}}}})
+                        .dump());
+                res.status = denial_status;
                 res.set_content(
-                    nlohmann::json({{"execution_id", *result},
-                                    {"status", "aborted"},
-                                    {"reason", std::string(yuzu::server::detail::to_string(
-                                                   four_eyes_refusal->denial.reason))},
-                                    {"retryable", false},
-                                    {"message", message},
-                                    {"remediation", text.remediation}})
+                    nlohmann::json({{"error",
+                                     {{"code", denial_status},
+                                      {"message", text.message},
+                                      {"remediation", text.remediation},
+                                      {"reason", std::string(yuzu::server::detail::to_string(
+                                                     four_eyes_refusal->denial.reason))},
+                                      {"execution_id", *result},
+                                      {"retry_after_ms",
+                                       retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                                 : nlohmann::json(nullptr)},
+                                      {"correlation_id", detail::ensure_correlation_id(res)}}},
+                                    {"meta", {{"api_version", "v1"}}}})
                         .dump(),
                     "application/json");
                 return;
             }
-            const int denial_status = denial_http_status(text.cls);
-            res.set_header("HX-Trigger",
-                           nlohmann::json({{"showToast", {{"message", text.message},
-                                                          {"level", "error"}}}})
-                               .dump());
-            res.status = denial_status;
+            res.set_header(
+                "HX-Trigger",
+                R"({"showToast":{"message":"Workflow execution started","level":"success"}})");
+            res.status = 202;
             res.set_content(
-                nlohmann::json(
-                    {{"error",
-                      {{"code", denial_status},
-                       {"message", text.message},
-                       {"remediation", text.remediation},
-                       {"reason", std::string(yuzu::server::detail::to_string(
-                                      four_eyes_refusal->denial.reason))},
-                       {"execution_id", *result},
-                       {"retry_after_ms", retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
-                                                    : nlohmann::json(nullptr)},
-                       {"correlation_id", detail::ensure_correlation_id(res)}}},
-                     {"meta", {{"api_version", "v1"}}}})
-                    .dump(),
+                nlohmann::json({{"execution_id", *result}, {"status", "running"}}).dump(),
                 "application/json");
-            return;
-        }
-        res.set_header(
-            "HX-Trigger",
-            R"({"showToast":{"message":"Workflow execution started","level":"success"}})");
-        res.status = 202;
-        res.set_content(nlohmann::json({{"execution_id", *result}, {"status", "running"}}).dump(),
-                        "application/json");
-    });
+        });
 
     // POST /api/v1/workflows/:id/execute -- the REST v1 twin of the route above (#2146 batch B).
     // Its own file: a different, fail-closed sequence shared with MCP `execute_workflow`

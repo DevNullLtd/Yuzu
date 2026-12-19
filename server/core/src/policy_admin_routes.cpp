@@ -1059,8 +1059,13 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                     return PolicyEvaluator::CallerRefusal{
                         503, "instruction authorization is not available", /*retryable=*/false};
                 const auto a = authorize_instruction_fn_(req, instruction_id);
-                if (!a.ok)
-                    return PolicyEvaluator::CallerRefusal{a.status == 0 ? 403 : a.status, a.message};
+                if (!a.ok) {
+                    PolicyEvaluator::CallerRefusal refusal{a.status == 0 ? 403 : a.status,
+                                                           a.message};
+                    refusal.denial_reason =
+                        a.denial_reason; // four-eyes P2 tells its own refusal apart
+                    return refusal;
+                }
                 if (a.plugin != plugin || a.action != action)
                     return PolicyEvaluator::CallerRefusal{
                         409, "the fix instruction changed while the request was being authorized; "
@@ -1080,6 +1085,43 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                                       "device status before trying again",
                                                  detail::A4ErrorOpts{}),
                                 "application/json");
+                return;
+            }
+            if (!result.ok && result.four_eyes) {
+                // Four-eyes P2 (ADR-1009, owner ruling D2 A): refused before any claim was taken
+                // and nothing was sent. Enforcing: 403 with the typed token, and the unclaimed
+                // devices show `blocked` with the same reason. State unknown: a failed read, 503
+                // with a retry hint, nothing written.
+                const bool unknown =
+                    *result.four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown;
+                const std::string reason =
+                    unknown
+                        ? std::string(detail::to_string(*result.four_eyes))
+                        : std::string(to_string(PolicyDispatchDenialReason::FixBlockedFourEyes));
+                audit_fn_(req, "policy.remediate", unknown ? "error" : "denied", "policy", id,
+                          "reason=" + reason);
+                res.status = unknown ? 503 : 403;
+                detail::A4ErrorOpts opts;
+                opts.reason = reason;
+                if (unknown) {
+                    opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                    opts.remediation = "retry shortly; if it persists, an administrator should "
+                                       "check the server's database connection (see the "
+                                       "YuzuFourEyesStateUnknown alert)";
+                } else {
+                    opts.remediation =
+                        "four-eyes is enforcing on this server and the policy's fix instruction "
+                        "changes a device, so policy remediation is refused until a later release "
+                        "can record a second person's approval for it. Nothing was sent; the "
+                        "devices show blocked with reason fix_blocked_four_eyes.";
+                }
+                res.set_content(
+                    detail::a4_error(res,
+                                     unknown ? "the four-eyes state could not be read, "
+                                               "so the fix was not sent"
+                                             : "remediation refused: four-eyes is enforcing",
+                                     opts),
+                    "application/json");
                 return;
             }
             if (!result.ok && result.caller_refusal) {

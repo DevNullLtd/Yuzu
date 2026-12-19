@@ -33247,6 +33247,62 @@ TEST_CASE("MCP execute_bundle threads the caller's principal_is_admin into Dispa
     CHECK(captured_admin);
 }
 
+TEST_CASE(
+    "MCP execute_bundle: while four-eyes is enforcing, a three-step bundle whose third step "
+    "changes a device is refused whole and sends nothing for steps one and two (four-eyes P2)",
+    "[pg][mcp][bundle][four_eyes]") {
+    using yuzu::server::FourEyesMode;
+    for (const auto mode : {FourEyesMode::Enforcing, FourEyesMode::NotEnforcing}) {
+        INFO("enforcing=" << (mode == FourEyesMode::Enforcing));
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        yuzu::server::ResponseStore store(pool);
+        REQUIRE(store.is_open());
+        int sent = 0;
+        McpTestServer ts;
+        ts.response_store_for_test = &store;
+        ts.caller_fn_for_test = [](const auth::Session& s) -> yuzu::server::DispatchCaller {
+            std::unordered_set<std::string> v{"agent-A"};
+            return yuzu::server::DispatchCaller{.principal = s.username,
+                                                .exec_visible = yuzu::server::authz::VisibleSet{v},
+                                                .principal_is_admin = true};
+        };
+        ts.authorize_dispatch_fn_for_test =
+            [mode](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                   std::string_view action) -> std::expected<yuzu::server::CommandCapability,
+                                                             yuzu::server::detail::DispatchDenial> {
+            static const yuzu::server::CommandCapabilityRegistry registry{
+                YUZU_ALL_CAPABILITY_FRAGMENTS};
+            return yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, caller, plugin, action,
+                [](std::string_view, std::string_view, yuzu::server::authz::Operation) {
+                    return true;
+                },
+                nullptr, mode);
+        };
+        ts.start_with_dispatch(
+            [&sent](const std::string&, const std::string&, const std::vector<std::string>&,
+                    const std::string&, const std::unordered_map<std::string, std::string>&,
+                    const std::string&,
+                    const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+                ++sent;
+                return {.sent = 1, .command_id = "cmd-" + std::to_string(sent)};
+            });
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":61,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[)"
+            R"({"plugin":"os_info","action":"uptime"},{"plugin":"network_diag","action":"connections"},{"plugin":"content_dist","action":"stage"}]}}})");
+        REQUIRE(res);
+        if (mode == FourEyesMode::Enforcing) {
+            CHECK(res->body.find("second_person_required") != std::string::npos);
+            CHECK(res->body.find("bundle_id") == std::string::npos);
+            CHECK(sent == 0);
+        } else {
+            CHECK(res->body.find("bundle_id") != std::string::npos);
+            CHECK(sent == 3);
+        }
+    }
+}
+
 // ── #9162: execute_bundle holds a service-scoped token to its ITServiceOwner ceiling ────────────
 TEST_CASE("MCP execute_bundle: a service-scoped token clears the Execution:Execute ceiling and "
           "its steps carry service_scoped (#9162)",

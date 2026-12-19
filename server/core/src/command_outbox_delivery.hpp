@@ -96,6 +96,7 @@
 #include "dispatch_caller.hpp"          // DispatchCaller, ApprovalProvenance
 #include "dispatch_confined_arms.hpp"   // ConfinedDispatchOutcome
 #include "dispatch_position.hpp"         // DispatchPosition (#3678)
+#include "four_eyes_automation.hpp"      // FourEyesRefusalFn (four-eyes P2)
 
 #include <yuzu/command_replay_horizon.hpp> // kMaxOutboxRedeliveryHorizonCommands (#3678)
 
@@ -162,6 +163,9 @@ public:
         DispatchFn dispatch_fn;                        // required
         ResolveCallerFn resolve_caller;                // required
         ArmingCheckFn arming_check;                    // required (fail-closed when unset)
+        // Four-eyes P2: the refusal a delivery of plugin.action meets while four-eyes is enforcing
+        // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
+        yuzu::server::FourEyesRefusalFn four_eyes_refusal;
         // Mirrors ScheduleRunner/QuarantineContainmentReconciler: a shutdown
         // request stops the loop starting the NEXT occurrence; one already
         // in flight completes. Unset = never stop.

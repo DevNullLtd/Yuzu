@@ -215,6 +215,31 @@ void ScheduleRunner::fire(const InstructionSchedule& s) {
         return;
     }
 
+    // Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is enforcing, a schedule of a
+    // pair that changes a device is refused here, whatever its approval mode, before an approval
+    // is submitted, an execution row is created or an outbox row is queued. The chokepoint would
+    // refuse it at delivery anyway; refusing here records a typed answer instead of an occurrence
+    // that reached no agent. The schedule advances, as for an arming denial, so it does not spin.
+    // While the four-eyes state is unknown nothing is advanced: the occurrence is asked again on
+    // the next tick (no I/O is spent on the question) and fires once the state reads again.
+    if (const auto four_eyes = ask_four_eyes(d_.four_eyes_refusal, def.plugin, def.action)) {
+        count_four_eyes_automation_refusal(d_.metrics, "schedule", *four_eyes);
+        if (*four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
+            spdlog::warn("schedule_runner: schedule '{}' (id={}) not fired: four-eyes state "
+                         "unknown for {}.{}; asked again next tick",
+                         s.name, s.id, def.plugin, def.action);
+            return;
+        }
+        spdlog::warn("schedule_runner: schedule '{}' (id={}) refused: four-eyes is enforcing and "
+                     "{}.{} needs a second person",
+                     s.name, s.id, def.plugin, def.action);
+        audit(s, "instruction.schedule_fired", "denied",
+              std::string(kFourEyesScheduleRefused) + " schedule_id=" + s.id +
+                  " plugin=" + def.plugin + " action=" + def.action);
+        d_.schedule_engine->advance_schedule(s.id);
+        return;
+    }
+
     // Approval gate — mirrors the interactive execute path: "auto" dispatches
     // directly, everything else (always / role-gated / unknown) requires an
     // approval ticket. There is no operator session here, so role-gated

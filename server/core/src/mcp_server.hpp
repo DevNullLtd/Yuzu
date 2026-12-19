@@ -27,6 +27,7 @@
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn (get_deployment's hold)
 // ADR-0031 operator surface (PR1.6c) — MCP twins of the operator
 // mint/list/revoke upload-grant routes. Reuses UploadGrantListAuthorization/
 // UploadGrantListDecision verbatim (not redefined) so the REST list-admit
@@ -625,6 +626,9 @@ public:
     /// (`nullptr`, the default) => both tools answer "unavailable". This is the live
     /// `/auto` engine's store, NOT the dormant `SoftwareDeploymentStore`.
     void set_deployment_run_store(DeploymentRunStore* store) { deployment_run_store_ = store; }
+    /// Four-eyes P2: the seam `get_deployment` asks for a running deployment's four-eyes hold
+    /// (the same `FourEyesRefusalFn` the `/auto` Deploy engine asks). Unset = no hold shown.
+    void set_four_eyes_refusal_fn(FourEyesRefusalFn fn) { four_eyes_refusal_fn_ = std::move(fn); }
     /// Network discovery read seam, backing `list_discovered_devices` (mirrors
     /// GET /api/v1/network/discovered-devices; same shared builders). A
     /// function rather than a store so tests inject fixtures. Unset (empty,
@@ -1580,6 +1584,7 @@ private:
     // #4036 (api-parity Batch A) — see set_preflight_run_store above.
     PreflightRunStore* preflight_run_store_{nullptr};
     DeploymentRunStore* deployment_run_store_{nullptr};
+    FourEyesRefusalFn four_eyes_refusal_fn_; ///< four-eyes P2; see set_four_eyes_refusal_fn
     DiscoveredDevicesReadFn discovered_devices_reader_;
     // #2146 Batch B2 — see set_result_set_store above.
     ResultSetStore* result_set_store_{nullptr};

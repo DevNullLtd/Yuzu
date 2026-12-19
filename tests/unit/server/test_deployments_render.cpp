@@ -7,6 +7,7 @@
 #include "deployment_routes.hpp" // deployment_row_json / deployment_device_json / detail json
 #include "deployments_render.hpp"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -95,14 +96,14 @@ TEST_CASE("deployment_detail_json: truncated reflects the exact run total",
 
     auto full = row();
     full.total = 2;
-    auto j = deployment_detail_json(full, {a, b}, 500);
+    auto j = deployment_detail_json(full, {a, b}, 500, std::nullopt);
     CHECK(j["truncated"] == false);
     CHECK(j["device_limit"] == 500);
     REQUIRE(j["devices"].size() == 2);
     CHECK(j["devices"][1]["step"] == "skipped"); // the parser's fail-safe: never claimed to have run
 
     auto part = row(); // total 10, only two device rows returned
-    j = deployment_detail_json(part, {a, b}, 2);
+    j = deployment_detail_json(part, {a, b}, 2, std::nullopt);
     CHECK(j["truncated"] == true);
 }
 
@@ -196,4 +197,26 @@ TEST_CASE("render_deployments_list: each name drills into the detail fragment wi
 
     CHECK(render_deployments_list({}, {}, false).find("data-empty=\"deployments\"") != std::string::npos);
     CHECK(render_deployments_list({plain}, {"t"}, true).find("data-truncated=\"1\"") != std::string::npos);
+}
+
+TEST_CASE("deployment_detail_json and deployment_four_eyes_hold: a running run held by four-eyes "
+          "carries the typed reason; a finished run and an unset seam carry none (four-eyes P2)",
+          "[deployment][builder][four_eyes]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const FourEyesRefusalFn refusing = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{Reason::SecondPersonRequired};
+    };
+    auto running = row("running");
+    const auto hold = deployment_four_eyes_hold(refusing, running);
+    REQUIRE(hold.has_value());
+    auto j = deployment_detail_json(running, {}, 500, hold);
+    CHECK(j["four_eyes_hold"]["reason"] == "second_person_required");
+    CHECK(j["four_eyes_hold"]["message"].get<std::string>().find("four-eyes is enforcing") !=
+          std::string::npos);
+    CHECK(j["status"] == "running"); // the run row is unchanged
+
+    CHECK_FALSE(deployment_four_eyes_hold(refusing, row("complete")).has_value());
+    CHECK_FALSE(deployment_four_eyes_hold(FourEyesRefusalFn{}, running).has_value());
+    j = deployment_detail_json(running, {}, 500, std::nullopt);
+    CHECK(j["four_eyes_hold"].is_null());
 }

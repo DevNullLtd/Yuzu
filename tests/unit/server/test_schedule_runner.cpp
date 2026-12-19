@@ -153,6 +153,8 @@ struct Harness {
     std::function<void(const std::string&)> on_ledger_read;
     // Runs inside enqueue_fn, i.e. AFTER the runner took its ticket snapshot.
     std::function<void()> on_enqueue_hook;
+    // Four-eyes P2: the refusal the runner's seam answers; unset = not refused.
+    yuzu::server::FourEyesRefusalFn four_eyes_hook;
 
     ScheduleRunner runner;
 
@@ -160,13 +162,12 @@ struct Harness {
     // pre-D7 test's assumption that the schedule fires whenever nothing else
     // blocks it. D7-specific test cases pass `false` or an explicitly empty
     // ScheduleRunner::ArmingCheckFn{} to prove the deny/unset paths.
-    explicit Harness(ScheduleRunner::ArmingCheckFn arming =
-                          [](const std::string&, const std::string&, const std::string&,
-          const std::unordered_map<std::string, std::string>&) {
-                              return true;
-                          },
-                      AuditStore* audit = nullptr, yuzu::MetricsRegistry* metrics_reg = nullptr,
-                      InstructionStore* instruction_store_override = nullptr)
+    explicit Harness(
+        ScheduleRunner::ArmingCheckFn arming =
+            [](const std::string&, const std::string&, const std::string&,
+               const std::unordered_map<std::string, std::string>&) { return true; },
+        AuditStore* audit = nullptr, yuzu::MetricsRegistry* metrics_reg = nullptr,
+        InstructionStore* instruction_store_override = nullptr)
         : runner(ScheduleRunner::Deps{
               .schedule_engine = &engine,
               .instruction_store = instruction_store_override ? instruction_store_override : &is,
@@ -176,9 +177,8 @@ struct Harness {
               .metrics = metrics_reg,
               // WS-3 3.3: records the durable-occurrence request instead of
               // dispatching inline, and returns the test-controlled outcome.
-              .enqueue_fn =
-                  [this](const yuzu::server::OutboxEnqueueRequest& req)
-                      -> yuzu::server::OutboxEnqueueOutcome {
+              .enqueue_fn = [this](const yuzu::server::OutboxEnqueueRequest& req)
+                  -> yuzu::server::OutboxEnqueueOutcome {
                   enqueues.push_back({req.occurrence_id, req.plugin, req.action, req.scope_expr,
                                      req.execution_id, req.principal, req.approval_id,
                                      req.parameters});
@@ -194,8 +194,7 @@ struct Harness {
                   return enqueue_result;
               },
               .arming_check = std::move(arming),
-              .outbox_occurrences_fn =
-                  [this](const std::string& approval_id)
+              .outbox_occurrences_fn = [this](const std::string& approval_id)
                   -> std::expected<std::vector<std::string>, std::string> {
                   ++ledger_calls[approval_id];
                   if (on_ledger_read)
@@ -210,8 +209,8 @@ struct Harness {
                           out.push_back(occ);
                   return out;
               },
-              .outbox_exists_fn = [this](const std::string& occurrence_id)
-                  -> std::expected<bool, std::string> {
+              .outbox_exists_fn =
+                  [this](const std::string& occurrence_id) -> std::expected<bool, std::string> {
                   ++exists_calls;
                   if (outbox_read_throws)
                       throw std::runtime_error("ledger boom");
@@ -219,9 +218,12 @@ struct Harness {
                       return std::unexpected("ledger unavailable");
                   return outbox_rows.contains(occurrence_id);
               },
+              .four_eyes_refusal = [this](const std::string& plugin, const std::string& action)
+                  -> std::optional<yuzu::server::detail::DispatchDenialReason> {
+                  return four_eyes_hook ? four_eyes_hook(plugin, action) : std::nullopt;
+              },
               .should_stop = [this] { return should_stop_hook && should_stop_hook(); },
-              .now_epoch_fn =
-                  [this]() -> std::int64_t {
+              .now_epoch_fn = [this]() -> std::int64_t {
                   if (now_hook)
                       return now_hook();
                   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -2400,4 +2402,56 @@ TEST_CASE("ScheduleRunner: stored parameters that do not decode deny the arming,
         CHECK(h.enqueues.empty());
         CHECK(h.get(id).next_execution_at > 1); // advanced: a poisoned row must not spin
     }
+}
+
+// ── Four-eyes P2 (ADR-1009, owner ruling D2 A): a schedule whose pair four-eyes refuses ──────────
+TEST_CASE("ScheduleRunner: four-eyes P2: a refused pair enqueues nothing, submits no ticket, "
+          "advances, counts and audits the typed cause",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              nullptr, &metrics);
+    std::vector<std::string> asked;
+    h.four_eyes_hook = [&asked](const std::string& plugin,
+                                const std::string& action) -> std::optional<Reason> {
+        asked.push_back(plugin + "." + action);
+        return Reason::SecondPersonRequired;
+    };
+    const auto auto_id = h.make_due("test.def", "interval");
+    const auto gated_id = h.make_due("test.gated", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+
+    CHECK(h.enqueues.empty());
+    CHECK(asked.size() == 2);
+    CHECK(h.get(auto_id).next_execution_at > 1); // advanced: a standing refusal must not spin
+    CHECK(h.get(gated_id).next_execution_at > 1);
+    CHECK(h.approvals.query().empty()); // the approval-gated fire submits no ticket either
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule"}, {"reason", "second_person_required"}})
+              .value() == 2.0);
+}
+
+TEST_CASE("ScheduleRunner: four-eyes P2: an unreadable four-eyes state holds the schedule (not "
+          "advanced, nothing enqueued) and the next readable tick fires it",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    Harness h;
+    std::optional<Reason> answer = Reason::FourEyesStateUnknown;
+    h.four_eyes_hook = [&answer](const std::string&, const std::string&) {
+        return answer;
+    };
+    const auto id = h.make_due("test.def", "interval");
+    const auto before = h.get(id).next_execution_at;
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).next_execution_at == before);
+
+    answer.reset(); // readable again, not enforcing: the schedule fires as before P2
+    h.runner.tick();
+    CHECK(h.enqueues.size() == 1);
 }

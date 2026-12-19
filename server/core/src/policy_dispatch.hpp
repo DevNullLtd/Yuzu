@@ -61,6 +61,10 @@ enum class PolicyDispatchDenialReason : uint8_t {
     /// WP06 F4: the fragment holds no authorised-pair snapshot (no record of the actions its
     /// instructions were approved for). Its own reason, so it never reads as a mismatch.
     SnapshotMissing,
+    /// Four-eyes P2 (ADR-1009, owner ruling D2 A): four-eyes is enforcing and the fix changes a
+    /// device, so an operator remediation is refused before any claim is taken. Fix phase only:
+    /// the check and verify phases are not refused under this reason.
+    FixBlockedFourEyes,
 };
 
 /// The reason only: keeps the seam `noexcept` and allocation free. The caller holds
@@ -92,7 +96,9 @@ enum class DispatchOrigin : uint8_t {
         case PolicyDispatchDenialReason::InstructionPairMismatch:
             return "instruction_pair_mismatch";
         case PolicyDispatchDenialReason::SnapshotMissing: return "snapshot_missing";
-    }
+        case PolicyDispatchDenialReason::FixBlockedFourEyes:
+            return "fix_blocked_four_eyes";
+        }
     return "";
 }
 

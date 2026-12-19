@@ -395,7 +395,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
     // continuously rather than only at boot.
 
     // G01: describe and pre-seed the refusal counter at 0, one series per reason, so a rate()
-    // over it exists before the first refusal. The ten labels are the lowercase tokens the
+    // over it exists before the first refusal. The eleven labels are the lowercase tokens the
     // `blocked` row, the audit detail and the log use too (`to_string`).
     if (d_.metrics) {
         d_.metrics->describe(
@@ -404,7 +404,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
             "per refused dispatch call (per policy and phase per attempt, not per target), "
             "whether or not an audit row is written. Reasons: unclassified, ambiguous, gated, "
             "destructive, reserved, unwired, dispatch_identifier_invalid, approval_required, "
-            "instruction_pair_mismatch, snapshot_missing.",
+            "instruction_pair_mismatch, snapshot_missing, fix_blocked_four_eyes.",
             "counter");
         for (const auto reason :
              {PolicyDispatchDenialReason::Unclassified, PolicyDispatchDenialReason::Ambiguous,
@@ -413,7 +413,8 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
               PolicyDispatchDenialReason::DispatchIdentifierInvalid,
               PolicyDispatchDenialReason::ApprovalRequired,
               PolicyDispatchDenialReason::InstructionPairMismatch,
-              PolicyDispatchDenialReason::SnapshotMissing}) {
+              PolicyDispatchDenialReason::SnapshotMissing,
+              PolicyDispatchDenialReason::FixBlockedFourEyes}) {
             d_.metrics->counter("yuzu_server_policy_dispatch_denied_total",
                                 {{"reason", std::string(to_string(reason))}});
         }
@@ -1365,6 +1366,84 @@ PolicyEvaluator::remediate(const std::string& policy_id, const std::vector<std::
     return remediate_impl(policy_id, agent_ids, &caller);
 }
 
+namespace {
+/// The phase a four-eyes refusal of a fix is recorded under (see refuse_fix_for_four_eyes).
+constexpr std::string_view kFourEyesFixPhase = "fix";
+} // namespace
+
+std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_four_eyes(
+    const std::string& policy_id, const std::string& fix_instruction,
+    const std::vector<std::string>& targets, const RemediateCaller* caller) {
+    if (!d_.four_eyes_refusal || !d_.instruction_store)
+        return std::nullopt;
+    // A failed read or a deleted instruction is left to the dispatch path, which reports both
+    // exactly as before P2 (degraded, or `instruction_missing`).
+    auto def_result = d_.instruction_store->get_definition(fix_instruction);
+    if (!def_result || !*def_result)
+        return std::nullopt;
+    const auto& def = **def_result;
+    const auto four_eyes = d_.four_eyes_refusal(def.plugin, def.action);
+    if (!four_eyes)
+        return std::nullopt;
+
+    RemediateResult out;
+    out.four_eyes = *four_eyes;
+    if (*four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
+        // A failed read of the four-eyes state, not a verdict on the fix: nothing is written.
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+        out.degraded = true;
+        out.error = "the four-eyes state could not be read, so the fix was not sent; try again";
+        return out;
+    }
+    // The operator first: a refusal for any other reason keeps its own answer, and an operator
+    // who may not run the fix causes no status write. While four-eyes is enforcing the dry run
+    // itself answers `second_person_required` for an operator who holds the grant.
+    if (caller && caller->authorize) {
+        if (auto refusal = caller->authorize(fix_instruction, def.plugin, def.action);
+            refusal && refusal->denial_reason !=
+                           detail::to_string(detail::DispatchDenialReason::SecondPersonRequired)) {
+            out.four_eyes.reset();
+            out.caller_refusal = std::move(*refusal);
+            out.error = "operator not authorized for the fix instruction";
+            return out;
+        }
+    }
+    count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+
+    // No claim is taken, so the `blocked` write is unfenced. A row that is `fixing` belongs to a
+    // remediation already in flight (sent before four-eyes was enforcing): it is left to that
+    // remediation's own verify, never overwritten. An unreadable status list writes nothing and
+    // still refuses: nothing was sent either way.
+    std::vector<std::string> writable;
+    if (auto statuses = d_.policy_store->get_policy_agent_statuses(policy_id); statuses) {
+        std::unordered_set<std::string> in_flight;
+        for (const auto& s : *statuses)
+            if (s.status == "fixing")
+                in_flight.insert(s.agent_id);
+        for (const auto& t : targets)
+            if (!in_flight.count(t))
+                writable.push_back(t);
+    } else {
+        spdlog::warn("policy_evaluator: four-eyes refused the fix for policy {}; the device "
+                     "statuses could not be read, so no blocked row was written",
+                     policy_id);
+    }
+    DispatchInstructionResult r;
+    r.denial = PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
+    r.denied_plugin = def.plugin;
+    r.denied_action = def.action;
+    // record_denial writes the status rows and then the policy.dispatch audit row; no claim is
+    // held here, so there is nothing to release in between. The phase is the named constant so
+    // that the G01 gate's own fix refusal (below, in remediate_impl) stays the one literal site
+    // tests/test_policy_dispatch_wiring_lexical.py pins; this site is pinned by the [four_eyes]
+    // cases in test_policy_evaluator.cpp.
+    record_denial(policy_id, kFourEyesFixPhase, writable, r, DispatchOrigin::Operator,
+                  std::nullopt);
+    out.denial = r.denial;
+    out.error = "policy dispatch refused";
+    return out;
+}
+
 PolicyEvaluator::RemediateResult
 PolicyEvaluator::remediate_impl(const std::string& policy_id,
                                 const std::vector<std::string>& agent_ids,
@@ -1467,6 +1546,13 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         out.error = "no non_compliant agents to remediate";
         return out;
     }
+
+    // Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is enforcing, a fix that changes
+    // a device is refused HERE, before `claim_remediation`, so no claim is taken and nothing is
+    // sent. The chokepoint would refuse the send anyway; this keeps the claim untouched and writes
+    // the typed `fix_blocked_four_eyes` status. The check phases and `collect_ready` are untouched.
+    if (auto refused = refuse_fix_for_four_eyes(policy_id, frag->fix_instruction, targets, caller))
+        return std::move(*refused);
 
     // HA WS-3 3.4: claim BEFORE dispatch via a durable per-(policy,agent) CAS
     // in PolicyStore, replacing the old process-local `remediating_`/

@@ -95,11 +95,23 @@ nlohmann::json deployment_row_json(const DeploymentRow& d);
 /// PURE: one device row of a deployment (frozen identity + current step).
 nlohmann::json deployment_device_json(const DeploymentDeviceRow& d);
 
-/// PURE: the detail object, `deployment_row_json` plus `devices[]`, `device_limit`
-/// and `truncated` (the grid holds fewer rows than the run's exact `total`).
+/// PURE: the detail object, `deployment_row_json` plus `devices[]`, `device_limit`,
+/// `truncated` (the grid holds fewer rows than the run's exact `total`) and `four_eyes_hold`
+/// (four-eyes P2: null, or `{reason, message}` when four-eyes holds the run's stage and execute
+/// steps). `four_eyes` has no default, so the REST and MCP twins cannot drift apart on it.
 nlohmann::json deployment_detail_json(const DeploymentRow& d,
                                       const std::vector<DeploymentDeviceRow>& devices,
-                                      int device_limit);
+                                      int device_limit,
+                                      const std::optional<detail::DispatchDenialReason>& four_eyes);
+
+/// Four-eyes P2 (OD-19): the hold a RUNNING deployment meets now (`deployment::four_eyes_hold`),
+/// or `nullopt` for a finished run or an unset seam. Asked at read time: a hold writes nothing
+/// to the run, so the cause is computed, never stored. Shared by REST, MCP and the page.
+std::optional<detail::DispatchDenialReason> deployment_four_eyes_hold(const FourEyesRefusalFn& fn,
+                                                                      const DeploymentRow& d);
+
+/// The operator text for a four-eyes hold, one wording for the page, REST and MCP.
+std::string deployment_four_eyes_message(detail::DispatchDenialReason reason);
 
 /// Outcome of the shared detail read. A store fault is NOT a miss: not-found and
 /// not-yours read identically (no existence oracle), a fault is a retryable error.
@@ -156,6 +168,13 @@ public:
     void register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn perm_fn, DevicesFn devices_fn,
                          DispatchFn dispatch_fn, PollFn poll_fn, AuditFn audit_fn,
                          PreflightRunStore* preflight_store, DeploymentRunStore* deploy_store);
+
+    /// Four-eyes P2 (OD-19): the seam `advance` and the detail read ask before a stage or execute
+    /// claim. Call after `register_routes` (which builds the engine deps). Unset = never asked.
+    void set_four_eyes_refusal(FourEyesRefusalFn fn, yuzu::MetricsRegistry* metrics) {
+        engine_.four_eyes_refusal = std::move(fn);
+        engine_.metrics = metrics;
+    }
 
 private:
     /// Deny a service-scoped API token on a `/auto` Deploy surface that scopes

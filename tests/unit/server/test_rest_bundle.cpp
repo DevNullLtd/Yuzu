@@ -581,6 +581,55 @@ TEST_CASE("POST /api/v1/bundles: the dry run answers the two four-eyes reasons b
     }
 }
 
+TEST_CASE("POST /api/v1/bundles: while four-eyes is enforcing, a three-step bundle whose third "
+          "step changes a device is refused whole and sends nothing for steps one and two "
+          "(four-eyes P2)",
+          "[pg][bundle][rest][four_eyes]") {
+    using yuzu::server::FourEyesMode;
+    const std::string body =
+        R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"},)"
+        R"({"plugin":"network_diag","action":"connections"},)"
+        R"({"plugin":"content_dist","action":"stage"}]})";
+    const auto authorizer = [](FourEyesMode mode) {
+        return
+            [mode](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                   std::string_view action) -> std::expected<yuzu::server::CommandCapability,
+                                                             yuzu::server::detail::DispatchDenial> {
+                static const yuzu::server::CommandCapabilityRegistry registry{
+                    YUZU_ALL_CAPABILITY_FRAGMENTS};
+                // The real chokepoint decision, every grant held: only four-eyes can refuse.
+                return yuzu::server::detail::classify_and_authorize_dispatch(
+                    registry, caller, plugin, action,
+                    [](std::string_view, std::string_view, yuzu::server::authz::Operation) {
+                        return true;
+                    },
+                    nullptr, mode);
+            };
+    };
+    SECTION("enforcing: 403 second_person_required, nothing sent") {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        BundleHarness h(pool);
+        h.real_authorizer = authorizer(FourEyesMode::Enforcing);
+        int status = 0;
+        const auto j = h.post("/api/v1/bundles", body, status);
+        CHECK(status == 403);
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["reason"] == "second_person_required");
+        CHECK(h.calls.empty());
+    }
+    SECTION("not enforcing: the same bundle sends all three steps, as before P2") {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        BundleHarness h(pool);
+        h.real_authorizer = authorizer(FourEyesMode::NotEnforcing);
+        int status = 0;
+        h.post("/api/v1/bundles", body, status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 3);
+    }
+}
+
 TEST_CASE("POST /api/v1/bundles denies an out-of-scope target agent, no dispatch (K-R6-01)",
           "[pg][bundle][rest][scope]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

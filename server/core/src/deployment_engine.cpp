@@ -253,11 +253,20 @@ best_response_per_agent(const std::vector<StoredResponse>& rows) {
     return out;
 }
 
-void advance(const EngineDeps& deps, const std::string& deployment_id, const DeploymentConfig& cfg,
-             const std::unordered_set<std::string>& authorized,
-             const yuzu::server::DispatchCaller& caller) {
+std::optional<yuzu::server::detail::DispatchDenialReason>
+four_eyes_hold(const yuzu::server::FourEyesRefusalFn& fn) {
+    if (auto r = yuzu::server::ask_four_eyes(fn, "content_dist", "stage"))
+        return r;
+    return yuzu::server::ask_four_eyes(fn, "content_dist", "execute_staged");
+}
+
+AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
+                      const DeploymentConfig& cfg,
+                      const std::unordered_set<std::string>& authorized,
+                      const yuzu::server::DispatchCaller& caller) {
+    AdvanceResult result;
     if (deps.store == nullptr || deployment_id.empty())
-        return;
+        return result;
 
     // #1398: content_dist.{stage,execute_staged} are role-gated content —
     // ExecuteGate::AdminOrApproval at the dispatch chokepoint. The `/auto`
@@ -329,8 +338,33 @@ void advance(const EngineDeps& deps, const std::string& deployment_id, const Dep
     if (!skip.empty())
         deps.store->mark_skipped(deployment_id, skip);
 
-    // ── 5. CAS-claim + dispatch STAGE to authorized 'pending' devices ────────
+    // ── 4b. Four-eyes P2 (OD-19): while four-eyes is enforcing, the stage and execute steps
+    // change a device, so neither claim is taken and nothing is sent. Steps 1-4 still run: they
+    // settle responses to commands sent before, and skip devices the operator no longer sees.
+    // The rows a refusal would have claimed stay `pending` / `staged`, so the run resumes once
+    // four-eyes stops refusing (or, in M1b, once the run is approved).
     if (deps.dispatch_fn) {
+        bool claimable = false;
+        for (const auto& d : grid) {
+            const Step s = step_from_token(d.step);
+            if ((s == Step::kPending || s == Step::kStaged) &&
+                authorized.find(d.agent_id) != authorized.end()) {
+                claimable = true;
+                break;
+            }
+        }
+        if (claimable) {
+            if (auto refused = four_eyes_hold(deps.four_eyes_refusal)) {
+                yuzu::server::count_four_eyes_automation_refusal(deps.metrics, "deployment",
+                                                                 *refused);
+                result.four_eyes = *refused;
+            }
+        }
+    }
+    const bool held = result.four_eyes.has_value();
+
+    // ── 5. CAS-claim + dispatch STAGE to authorized 'pending' devices ────────
+    if (deps.dispatch_fn && !held) {
         std::vector<std::string> cand;
         for (const auto& d : grid)
             if (step_from_token(d.step) == Step::kPending &&
@@ -351,7 +385,7 @@ void advance(const EngineDeps& deps, const std::string& deployment_id, const Dep
     // ── 6. CAS-claim + dispatch EXECUTE to authorized 'staged' devices ───────
     // claim_for_exec is the execute-once guard: only rows still 'staged' are
     // claimed + dispatched, exactly once across concurrent advances / restart.
-    if (deps.dispatch_fn) {
+    if (deps.dispatch_fn && !held) {
         std::vector<std::string> cand;
         for (const auto& d : grid)
             if (step_from_token(d.step) == Step::kStaged &&
@@ -381,6 +415,7 @@ void advance(const EngineDeps& deps, const std::string& deployment_id, const Dep
     // ── 7. Recompute summary + complete if every device is settled ───────────
     deps.store->refresh_counts(deployment_id);
     deps.store->complete_deployment(deployment_id, now_ms());
+    return result;
 }
 
 } // namespace yuzu::server::deployment

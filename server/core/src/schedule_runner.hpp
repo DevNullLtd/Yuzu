@@ -1,6 +1,7 @@
 #pragma once
 
 #include "command_outbox_store.hpp" // WS-3 3.3: OutboxEnqueueRequest / OutboxEnqueueOutcome
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn
 
 /// @file schedule_runner.hpp
 /// Drives the recurring-instruction schedules that were previously dead.
@@ -136,6 +137,9 @@ public:
         ArmingCheckFn arming_check;                      // fail-closed when unset — see above
         OutboxOccurrencesFn outbox_occurrences_fn;       // #6096 ledger; fail-closed when unset
         OutboxExistsFn outbox_exists_fn;                 // #6096 ledger; fail-closed when unset
+        // Four-eyes P2: the refusal a fire of plugin.action meets while four-eyes is enforcing
+        // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
+        yuzu::server::FourEyesRefusalFn four_eyes_refusal;
         // #3495: lets a shutdown request stop tick() from firing further due
         // schedules once stop_requested_ flips — checked once per schedule,
         // before fire() runs, so a schedule already firing still completes

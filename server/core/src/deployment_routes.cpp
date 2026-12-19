@@ -170,10 +170,36 @@ nlohmann::json deployment_device_json(const DeploymentDeviceRow& d) {
     };
 }
 
-nlohmann::json deployment_detail_json(const DeploymentRow& d,
-                                      const std::vector<DeploymentDeviceRow>& devices,
-                                      int device_limit) {
+std::string deployment_four_eyes_message(detail::DispatchDenialReason reason) {
+    if (reason == detail::DispatchDenialReason::FourEyesStateUnknown)
+        return "Deployment held: the server could not read its four-eyes state, so nothing was "
+               "staged or run on this tick. It retries on the next poll.";
+    return "Deployment held: four-eyes is enforcing on this server and staging or running an "
+           "installer changes a device, so nothing is staged or run until a later release can "
+           "record a second person's approval for the run. Devices waiting to be staged or run "
+           "stay as they are.";
+}
+
+std::optional<detail::DispatchDenialReason> deployment_four_eyes_hold(const FourEyesRefusalFn& fn,
+                                                                      const DeploymentRow& d) {
+    if (d.status != "running")
+        return std::nullopt; // a finished run has nothing left to stage or run
+    return deployment::four_eyes_hold(fn);
+}
+
+nlohmann::json deployment_four_eyes_json(const std::optional<detail::DispatchDenialReason>& hold) {
+    if (!hold)
+        return nullptr;
+    return nlohmann::json{{"reason", std::string(detail::to_string(*hold))},
+                          {"message", deployment_four_eyes_message(*hold)}};
+}
+
+nlohmann::json
+deployment_detail_json(const DeploymentRow& d, const std::vector<DeploymentDeviceRow>& devices,
+                       int device_limit,
+                       const std::optional<detail::DispatchDenialReason>& four_eyes) {
     nlohmann::json j = deployment_row_json(d);
+    j["four_eyes_hold"] = deployment_four_eyes_json(four_eyes);
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& dev : devices)
         arr.push_back(deployment_device_json(dev));
@@ -246,7 +272,7 @@ std::string DeploymentRoutes::advance_and_render(const std::string& deployment_i
             authorized.insert(d.agent_id);
 
     const auto cfg = config_from_row(*dep);
-    deployment::advance(engine_, deployment_id, cfg, authorized, caller);
+    const auto advanced = deployment::advance(engine_, deployment_id, cfg, authorized, caller);
 
     // Re-read fresh state for the render.
     dep = deploy_store_->get_deployment(deployment_id, viewer);
@@ -258,6 +284,11 @@ std::string DeploymentRoutes::advance_and_render(const std::string& deployment_i
     if (dep->status == "running" && attempt < kPollCap)
         repoll = "/fragments/auto/deploy/result?dep=" + url_encode(deployment_id) + "&n=" +
                  std::to_string(attempt + 1);
+    // Four-eyes P2 (OD-19): the run is held, not failed; say why above the grid. The poll keeps
+    // running, so the page resumes on its own once four-eyes stops refusing.
+    if (advanced.four_eyes)
+        return render_deploy_note(deployment_four_eyes_message(*advanced.four_eyes)) +
+               render_deploy_results(*dep, devices, repoll);
     return render_deploy_results(*dep, devices, repoll);
 }
 
@@ -749,7 +780,9 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             return;
         }
         nlohmann::json out = {
-            {"data", deployment_detail_json(read.deployment, read.devices, read.device_limit)},
+            {"data", deployment_detail_json(
+                         read.deployment, read.devices, read.device_limit,
+                         deployment_four_eyes_hold(engine_.four_eyes_refusal, read.deployment))},
             {"meta", {{"api_version", "v1"}}},
         };
         res.set_content(out.dump(), "application/json");

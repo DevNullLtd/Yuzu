@@ -325,6 +325,7 @@
 #include "leader_gate.hpp"     // WS-3 3.2: runtime FencedLeaderOnly loop gate over kBackgroundJobs
 #include "policy_evaluator.hpp"
 #include "schedule_arming_check.hpp"
+#include "four_eyes_automation.hpp"
 #include "command_outbox_delivery.hpp" // WS-3 3.3: leader-gated outbox delivery loop
 #include "command_outbox_store.hpp"    // WS-3 3.3: durable command outbox store
 #include "schedule_runner.hpp"
@@ -16163,6 +16164,16 @@ private:
         return four_eyes_state_ ? four_eyes_state_->mode() : yuzu::server::FourEyesMode::StateUnknown;
     }
 
+    /// Four-eyes P2: the seam the background automations are given (four_eyes_automation.hpp):
+    /// the chokepoint's own four-eyes refusal for plugin.action under the live mode, asked before
+    /// a claim is taken or anything is sent.
+    [[nodiscard]] yuzu::server::FourEyesRefusalFn four_eyes_refusal_fn() {
+        return [this](const std::string& plugin, const std::string& action) {
+            return yuzu::server::four_eyes_automation_refusal(capability_registry_, plugin, action,
+                                                              four_eyes_mode());
+        };
+    }
+
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(
         const yuzu::server::DispatchCaller& caller, const std::string& plugin,
         const std::string& action, const std::string& command_id,
@@ -20993,6 +21004,9 @@ private:
             // run at all. `capability_registry_` is declared before `policy_evaluator_`, so it
             // outlives the evaluator.
             .capability_registry = &capability_registry_,
+            // Four-eyes P2: an operator remediation of a fix four-eyes refuses is refused before
+            // any claim is taken (four_eyes_automation.hpp).
+            .four_eyes_refusal = four_eyes_refusal_fn(),
             // The `policy.dispatch` / `denied` audit rows; same store the other background
             // engines write to.
             .audit_store = audit_store_.get(),
@@ -21450,6 +21464,20 @@ private:
                           "which denies fail-closed). Zero means the check ran and passed.",
                           "counter");
         metrics_.counter("yuzu_schedule_arming_denied_total");
+        // Four-eyes P2: background automations stopped by a four-eyes refusal, pre-seeded at 0
+        // for every automation and both reasons so the alert sees a step from 0.
+        metrics_.describe(yuzu::server::kFourEyesAutomationRefusedMetric,
+                          "Background automation work refused by four-eyes before anything was "
+                          "sent, by automation (schedule, schedule_delivery, policy_remediation, "
+                          "deployment) and reason (second_person_required, "
+                          "four_eyes_state_unknown).",
+                          "counter");
+        for (const auto automation : yuzu::server::kFourEyesAutomations)
+            for (const auto reason : {detail::DispatchDenialReason::SecondPersonRequired,
+                                      detail::DispatchDenialReason::FourEyesStateUnknown})
+                metrics_.counter(yuzu::server::kFourEyesAutomationRefusedMetric,
+                                 {{"automation", std::string(automation)},
+                                  {"reason", std::string(detail::to_string(reason))}});
         // The arming answer could not be determined (a transient auth-store fault): the occurrence
         // is HELD (schedule not advanced / outbox rescheduled), never counted as a denial.
         metrics_.describe("yuzu_schedule_arming_unavailable_total",
@@ -21504,8 +21532,7 @@ private:
             // for the fenced claim. FencedOut (leadership moved mid-tick) or a
             // degraded store leaves the schedule due to retry — the stable
             // occurrence key makes the retry idempotent.
-            .enqueue_fn =
-                [this](const yuzu::server::OutboxEnqueueRequest& req_in)
+            .enqueue_fn = [this](const yuzu::server::OutboxEnqueueRequest& req_in)
                 -> yuzu::server::OutboxEnqueueOutcome {
                 if (!command_outbox_store_ || !leader_elector_)
                     return yuzu::server::OutboxEnqueueOutcome::Degraded;
@@ -21547,24 +21574,25 @@ private:
             // cases and the legacy-open posture are documented there.
             .arming_check = [this](const std::string& principal, const std::string& plugin,
                                    const std::string& action,
-                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
+                                   const std::unordered_map<std::string, std::string>& parameters)
+                -> yuzu::server::ArmingResult {
                 return schedule_arming(principal, plugin, action, parameters);
             },
             // #6096: the outbox as the spent-ticket ledger (clock-free). A missing store
             // is an error, not an empty answer, so the runner holds rather than fires.
-            .outbox_occurrences_fn =
-                [this](const std::string& approval_id)
+            .outbox_occurrences_fn = [this](const std::string& approval_id)
                 -> std::expected<std::vector<std::string>, std::string> {
                 if (!command_outbox_store_)
                     return std::unexpected("command outbox not available");
                 return command_outbox_store_->occurrences_for_approval(approval_id);
             },
-            .outbox_exists_fn = [this](const std::string& occurrence_id)
-                -> std::expected<bool, std::string> {
+            .outbox_exists_fn =
+                [this](const std::string& occurrence_id) -> std::expected<bool, std::string> {
                 if (!command_outbox_store_)
                     return std::unexpected("command outbox not available");
                 return command_outbox_store_->occurrence_exists(occurrence_id);
             },
+            .four_eyes_refusal = four_eyes_refusal_fn(),
             // #3495: lets a shutdown request stop tick() from firing further
             // due schedules once stop_requested_ flips — same field and
             // wiring as QuarantineContainmentReconciler::Deps above.
@@ -21585,16 +21613,19 @@ private:
                 .dispatch_fn = command_outbox_deliver_dispatch_fn,
                 .resolve_caller =
                     [this](const std::string& username) {
-                    return derive_dispatch_caller_for_username(username);
-                },
+                        return derive_dispatch_caller_for_username(username);
+                    },
                 // Same arming seam as ScheduleRunner (schedule_arming_check.hpp) —
                 // re-verified AGAIN here at send time (authority may have changed
                 // between enqueue and delivery), the load-bearing re-authorization.
-                .arming_check = [this](const std::string& principal, const std::string& plugin,
-                                   const std::string& action,
-                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
-                return schedule_arming(principal, plugin, action, parameters);
-            },
+                .arming_check =
+                    [this](const std::string& principal, const std::string& plugin,
+                           const std::string& action,
+                           const std::unordered_map<std::string, std::string>& parameters)
+                    -> yuzu::server::ArmingResult {
+                    return schedule_arming(principal, plugin, action, parameters);
+                },
+                .four_eyes_refusal = four_eyes_refusal_fn(),
                 .should_stop = [this] { return stop_requested_.load(std::memory_order_acquire); },
                 // #3678 (R4): the dispatch counts (DispatchPosition) the retry limit is
                 // measured on. An unwired tracker reads as unreadable, which HOLDS every
@@ -24817,6 +24848,8 @@ private:
             // dispatch — the exact failure shape dispatch_caller.hpp's contract
             // reserves for a genuine `.system = true` background dispatcher only.
             [this](const auth::Session& sess) { return derive_exec_visible(sess); });
+        // Four-eyes P2 (OD-19): hold the stage and execute claims while four-eyes refuses them.
+        deployment_routes_->set_four_eyes_refusal(four_eyes_refusal_fn(), &metrics_);
 
         // EchoTreeRoutes — /echo Frame 3 process tree viewer. Reuses DeviceRoutes'
         // scoped device picker (devices_fn) + identity lookup (lookup_fn) + the SAME
@@ -25198,6 +25231,8 @@ private:
         wf_deps.workflow_run = workflow_run_fn; // same closure MCP execute_workflow gets
         wf_deps.workflow_idempotency_lookup = workflow_idempotency_lookup_fn; // and the same lookup
         wf_deps.authorize_dispatch = authorize_dispatch; // the step-pair dry run (sec-4)
+        wf_deps.four_eyes_refusal =
+            four_eyes_refusal_fn(); // four-eyes P2: legacy execute pre-check
         // WP06 F4 (#6065 owns the dispatch-identity change and is NOT touched here): a policy
         // fragment's check/postCheck/fix instruction later runs as the SYSTEM caller: at fire time
         // the dispatch gate (G01) refuses every approval-gated, Destructive or reserved pair, but
@@ -27585,6 +27620,7 @@ private:
             // Read-only deployment list/detail twins (list_deployments / get_deployment):
             // the live /auto engine's store, already built at server.cpp:4843.
             mcp_server_->set_deployment_run_store(deployment_run_store_.get());
+            mcp_server_->set_four_eyes_refusal_fn(four_eyes_refusal_fn()); // four-eyes P2
             // Network discovery read twin — the same reader NetworkRoutes holds.
             mcp_server_->set_discovered_devices_reader(discovered_reader);
             // #2146 Batch B2 — backs the 12 result-set MCP tools. Same store

@@ -26,6 +26,7 @@
 
 #include "deployment_parse.hpp" // DeploymentConfig
 #include "dispatch_caller.hpp"  // DispatchCaller
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn
 
 #include <functional>
 #include <string>
@@ -88,7 +89,25 @@ struct EngineDeps {
     DeploymentRunStore* store = nullptr;
     PollFn poll_fn;
     DispatchFn dispatch_fn;
+    /// Four-eyes P2 (ADR-1009, owner ruling OD-19): asked before `claim_for_stage` and
+    /// `claim_for_exec`. A refusal takes neither claim and sends nothing, so the run's rows are
+    /// left as they are. Unset = never asked (the chokepoint still refuses at send).
+    yuzu::server::FourEyesRefusalFn four_eyes_refusal;
+    yuzu::MetricsRegistry* metrics = nullptr; ///< optional; counts a four-eyes refusal
 };
+
+/// What one `advance` tick did that a caller must show.
+struct AdvanceResult {
+    /// Set when four-eyes held back a stage or execute claim this tick (`second_person_required`,
+    /// or `four_eyes_state_unknown` when the state could not be read). Nothing was claimed or sent.
+    std::optional<yuzu::server::detail::DispatchDenialReason> four_eyes;
+};
+
+/// The four-eyes refusal a deployment's mutating steps meet now, or `nullopt`. Both steps
+/// (`content_dist.stage`, `content_dist.execute_staged`) are asked; the first refusal wins.
+/// The ONE question `advance` and the read surfaces (REST, MCP, page) share.
+std::optional<yuzu::server::detail::DispatchDenialReason>
+four_eyes_hold(const yuzu::server::FourEyesRefusalFn& fn);
 
 /// Correlation ids. The `deployment-` prefix is skipped by
 /// AgentServiceImpl::notify_exec_tracker (like `preflight-`/`polchk-`/`bundle-`) so
@@ -110,9 +129,10 @@ inline std::string exec_execution_id(const std::string& deployment_id) {
 /// the other). Safe to call concurrently / repeatedly: the store's guarded
 /// transitions + the execute CAS make every step idempotent at the
 /// state-machine level.
-void advance(const EngineDeps& deps, const std::string& deployment_id, const DeploymentConfig& cfg,
-             const std::unordered_set<std::string>& authorized,
-             const yuzu::server::DispatchCaller& caller);
+AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
+                      const DeploymentConfig& cfg,
+                      const std::unordered_set<std::string>& authorized,
+                      const yuzu::server::DispatchCaller& caller);
 
 } // namespace deployment
 } // namespace yuzu::server
