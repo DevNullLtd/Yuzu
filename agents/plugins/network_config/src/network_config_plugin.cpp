@@ -1017,7 +1017,10 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
         std::string line;
         while (std::getline(resolv, line)) {
             if (line.starts_with("nameserver ")) {
-                auto server = line.substr(11);
+                const auto first = line.find_first_not_of(" \t", 11);
+                const auto last = line.find_last_not_of(" \t\r");
+                const auto server =
+                    first == std::string::npos ? std::string{} : line.substr(first, last - first + 1);
                 auto type = (server.find(':') != std::string::npos) ? "IPv6" : "IPv4";
                 ctx.write_output(yuzu::network_config::format_dns_row("system", server, type));
             }

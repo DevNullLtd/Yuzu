@@ -194,26 +194,32 @@ mapped_drive_rows(const std::vector<MappedDrive>& drives) {
 
 // ── result-row formatters (every leg, every OS) ──────────────────────────
 //
-// One formatter per row shape, so no site builds a row by hand.
+// One formatter per row shape, so no site builds a row by hand. Free text goes through
+// yuzu::shared::row_field (a '|', CR or LF cannot add a column or forge a row); the closed tokens
+// (status, family, type) are written as they are.
 
 /// `adapter|name|mac|speed_mbps|status`.
 [[nodiscard]] inline std::string format_adapter_row(std::string_view name, std::string_view mac,
                                                     std::string_view speed_mbps,
                                                     std::string_view status) {
-    return std::format("adapter|{}|{}|{}|{}", name, mac, speed_mbps, status);
+    return std::format("adapter|{}|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(mac), yuzu::shared::row_field(speed_mbps), status);
 }
 
 /// `ip|name|address|prefix_len|gateway`.
 [[nodiscard]] inline std::string format_ip_row(std::string_view name, std::string_view address,
                                                unsigned int prefix_len, std::string_view gateway) {
-    return std::format("ip|{}|{}|{}|{}", name, address, prefix_len, gateway);
+    return std::format("ip|{}|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(address), prefix_len,
+                       yuzu::shared::row_field(gateway));
 }
 
 /// `dns|name|address|family`; family is `IPv4` or `IPv6`, name is `system` where the OS has no
 /// per-adapter resolver list.
 [[nodiscard]] inline std::string format_dns_row(std::string_view name, std::string_view address,
                                                 std::string_view family) {
-    return std::format("dns|{}|{}|{}", name, address, family);
+    return std::format("dns|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(address), family);
 }
 
 /// `arp|iface|ip|mac|type`.
