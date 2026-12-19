@@ -762,8 +762,12 @@ TEST_CASE("a hash call leaves no descriptor of its own open, on an answer or on 
         return answered.outcome;
     };
 
+    if (!sh::posix_fs_trusted(hashed_file.fd.get()))
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp filesystem is not on the trusted list: no data open is made on it");
     const auto answer = hash(request_for(hashed_file.number(), hashed_listed));
-    INFO("the answer is " << static_cast<int>(answer));
+    if (answer == DescriptorHashOutcome::changed)
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the filesystem stamps whole seconds: a fresh file reads as changed before its open");
+    REQUIRE(answer == DescriptorHashOutcome::ok); // the data open is made and closed, and counted below
     CHECK(open_fd_count() == baseline);
     auto over_limit = request_for(hashed_file.number(), hashed_listed);
     over_limit.max_bytes = hashed_file.bytes.size() - 1;
