@@ -64,6 +64,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -358,6 +359,17 @@ TEST_CASE("os_info plugin: last_boot is the kernel boot time and does not move b
     const auto first = run_fact_action("last_boot", "last_boot_epoch");
     CHECK(first == std::to_string(boottime.tv_sec));
     CHECK(run_fact_action("last_boot", "last_boot_epoch") == first);
+}
+
+TEST_CASE("os_info plugin: install_date is the birth time of the setup marker",
+          "[agent][os_info][wave3_pr31]") {
+    struct stat st{};
+    if (::stat("/var/db/.AppleSetupDone", &st) != 0) {
+        WARN("/var/db/.AppleSetupDone is absent on this host -- skipping content cross-check");
+        return;
+    }
+    CHECK(run_fact_action("install_date", "install_date_epoch") ==
+          std::to_string(st.st_birthtimespec.tv_sec));
 }
 
 TEST_CASE("os_info plugin: the five existing actions keep their keys",

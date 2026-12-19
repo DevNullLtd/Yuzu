@@ -26,6 +26,8 @@
 #include <string_view>
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #endif
 
@@ -549,6 +551,53 @@ int do_last_boot(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── install_date action ─────────────────────────────────────────────────────
+// Unix seconds. The source differs by OS and each descriptor states what it measures.
+
+#ifdef __linux__
+// The birth time of `/`: the root filesystem's creation time. DONT_SYNC lets a network
+// filesystem answer from its cache without a server round trip.
+yuzu::os_info::Fact linux_install_date() {
+    struct statx sx{};
+    if (::statx(AT_FDCWD, "/", AT_STATX_DONT_SYNC, STATX_BTIME, &sx) != 0)
+        return {{}, "errno_" + std::to_string(errno)};
+    if ((sx.stx_mask & STATX_BTIME) == 0)
+        return {{}, "no_birth_time"};
+    return {std::to_string(static_cast<long long>(sx.stx_btime.tv_sec)), {}};
+}
+#endif
+
+#ifdef __APPLE__
+// When Setup Assistant last completed (first setup or the last erase).
+yuzu::os_info::Fact mac_install_date() {
+    struct stat st{};
+    if (::stat("/var/db/.AppleSetupDone", &st) != 0)
+        return {{}, errno == ENOENT ? std::string("setup_marker_absent")
+                                    : "errno_" + std::to_string(errno)};
+    return {std::to_string(static_cast<long long>(st.st_birthtimespec.tv_sec)), {}};
+}
+#endif
+
+int do_install_date(yuzu::CommandContext& ctx) {
+    yuzu::os_info::Fact f;
+#ifdef __linux__
+    f = linux_install_date();
+
+#elif defined(__APPLE__)
+    f = mac_install_date();
+
+#elif defined(_WIN32)
+    yuzu::os_info::WinCurrentVersion v;
+    if (!read_current_version(ctx, v)) {
+        ctx.write_output(yuzu::os_info::fact_row("install_date_epoch", ""));
+        return 0;
+    }
+    f = yuzu::os_info::windows_install_date(v);
+#endif
+    emit_fact(ctx, "install_date_epoch", f);
+    return 0;
+}
+
 // ABI4 capability declarations (#2204). Every leg is now native in-process:
 // Linux and Windows read native kernel/OS surfaces throughout (sysfs/proc
 // reads, uname(2), bounded registry reads, RtlGetVersion, GetNativeSystemInfo,
@@ -628,6 +677,21 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "NtQuerySystemInformation SystemTimeOfDayInformation",
          "moves only on a restart or when the system clock is stepped"},
     },
+    {
+        /* .action      = */ "install_date",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "statx(2) birth time of /",
+         "root filesystem creation time, not an installer record: an image-deployed host reports "
+         "when the image filesystem was made and a container when its root layer was made; no "
+         "value where the filesystem keeps no birth time"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "stat(2) birth time of /var/db/.AppleSetupDone",
+         "when Setup Assistant last completed (first setup or the last erase); an OS update does "
+         "not move it"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "bounded registry read: CurrentVersion InstallDate",
+         "Windows rewrites the value at each feature update"},
+    },
 };
 
 } // namespace
@@ -637,13 +701,14 @@ public:
     std::string_view name() const noexcept override { return "os_info"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
-        return "Reports OS name, version, build, architecture, and system uptime";
+        return "Reports OS name, version, build, architecture, system uptime, display version, time zone, "
+               "last boot and install date";
     }
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"os_name", "os_version", "os_build",
                                      "os_arch", "uptime",     "os_display_version", "timezone",
-                                     "last_boot", nullptr};
+                                     "last_boot", "install_date", nullptr};
         return acts;
     }
 
@@ -677,6 +742,8 @@ public:
             return do_timezone(ctx);
         if (action == "last_boot")
             return do_last_boot(ctx);
+        if (action == "install_date")
+            return do_install_date(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
