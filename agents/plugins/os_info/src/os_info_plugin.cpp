@@ -2,14 +2,19 @@
  * os_info_plugin.cpp — OS information plugin for Yuzu
  *
  * Actions:
- *   "os_name"    — Returns the full OS product name.
- *   "os_version" — Returns the OS version string.
- *   "os_build"   — Returns the OS build identifier.
- *   "os_arch"    — Returns the CPU architecture.
- *   "uptime"     — Returns system uptime in seconds and human-readable form.
+ *   "os_name"            — Returns the full OS product name.
+ *   "os_version"         — Returns the OS version string.
+ *   "os_build"           — Returns the OS build identifier.
+ *   "os_arch"            — Returns the CPU architecture.
+ *   "uptime"             — Returns system uptime in seconds and human-readable form.
+ *   "os_display_version" — Returns the release name the vendor shows (24.04, 14.5, 23H2).
+ *   "timezone"           — Returns the operating system's own time zone name.
+ *   "last_boot"          — Returns the last boot as unix seconds.
+ *   "install_date"       — Returns the install date as unix seconds.
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value
+ * The four last actions answer exactly one row and a typed result status.
  */
 
 #include "os_info_parsers.hpp"

@@ -219,7 +219,8 @@ WIRED = (
     ("network_config/src/network_config_plugin.cpp", r"\bread_adapters\s*\(",
      r"[^;]*;\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*list\.status\s*,\s*\)\s*;",
      1),
-    # os_info's one registry read forwards a call that did not answer, and its callers return 1 without a row.
+    # os_info's one registry read forwards a call that did not answer; os_name and os_build return 1 without a row,
+    # and the three Windows fact actions write a `-` row and return 0.
     ("os_info/src/os_info_plugin.cpp", r"\bread_hklm_values\s*\(",
      r"[^;]*;\s*return\s*!\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*out\.status\s*,"
      r"\s*\)\s*;", 1),
