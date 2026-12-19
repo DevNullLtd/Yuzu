@@ -404,7 +404,7 @@ def check14(server_text):
     enrolled = _ENROL_RE.search(code)
     if enrolled is None or f"out.push_back({_CODEC}.get())" not in enrolled.group(1):
         problems.append(_CODEC + " is not in kek_enrolled_codecs()")
-    if not re.search(r"\boutbound_connection_store_->set_binding_mismatch_sink\s*\(", code):
+    if not re.search(r"\boutbound_connection_store_->set_binding_mismatch_sink\s*\(\s*\[", code):
         problems.append("the destination-mismatch sink is not wired")
     made = re.search(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
     init = re.search(r"\b" + _CODEC + r"->init\s*\(", code)
@@ -488,6 +488,18 @@ def check16(server_text):
     if first(r'leader_gate_permits\s*<\s*background_job_class\s*\(\s*"outbound_request\.deliver"'
              r'\s*\)\s*>') is None:
         problems.append("the sender thread is not behind the leader gate")
+    # The start holds lifecycle_mu_ and rechecks teardown_complete_/stop_requested_ right before
+    # it, as the hardened late threads in run() do (a SIGTERM during boot must not leave a
+    # joinable thread that stop() never joins).
+    if first(r"std::lock_guard\s*<\s*std::mutex\s*>\s*\w+\s*\(\s*lifecycle_mu_\s*\)\s*;"
+             r"\s*if\s*\(\s*!\s*teardown_complete_\s*&&\s*!\s*stop_requested_\s*\.\s*load"
+             r"\s*\([^)]*\)\s*\)\s*\{\s*outbound_sender_thread_\s*=\s*std::thread") is None:
+        problems.append("the sender thread is not started under lifecycle_mu_ with the "
+                        "teardown_complete_/stop_requested_ recheck")
+    cleared = first(r"\boutbound_connection_store_\s*->\s*set_binding_mismatch_sink\s*\(\s*\{\s*\}"
+                    r"\s*\)")
+    if cleared is None or cleared > (first(r"\boutbound_connection_store_\.reset\s*\(\s*\)") or 0):
+        problems.append("stop() does not clear the binding-mismatch sink before the store is reset")
     order = [
         first(r"\boutbound_sender_thread_\.join\s*\(\s*\)"),
         first(r"\boutbound_sender_\.reset\s*\(\s*\)"),
@@ -578,14 +590,14 @@ class Check14Mutants(unittest.TestCase):
     [[nodiscard]] std::vector<pg::SecretCodec*> kek_enrolled_codecs() const {
         out.push_back(outbound_secret_codec_.get());
     }
-    outbound_connection_store_->set_binding_mismatch_sink(f);
+    outbound_connection_store_->set_binding_mismatch_sink([&](int) {});
 """
 
     def test_check14(self):
         self.assertEqual([], check14(self.GOOD))
         for old, new in (
                 ("out.push_back(outbound_secret_codec_.get());", ""),
-                ("outbound_connection_store_->set_binding_mismatch_sink(f);", ""),
+                ("outbound_connection_store_->set_binding_mismatch_sink([&](int) {});", ""),
                 ("auto r = outbound_secret_codec_->init(lease.get());", ""),
                 ("outbound_secret_codec_.reset();\n", ""),
                 ("    outbound_secret_codec_.reset();\n    auth_key_provider_.reset();",
@@ -640,12 +652,17 @@ class Check16(unittest.TestCase):
     std::thread outbound_sender_thread_;
     a = std::make_unique<outbound::OutboundRequestStore>(*p);
     b = std::make_unique<outbound::OutboundSender>(deps);
+    std::lock_guard<std::mutex> life(lifecycle_mu_);
+    if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+        outbound_sender_thread_ = std::thread([this]() {});
+    }
     YUZU_ASSERT_BACKGROUND_JOB("outbound_request.deliver");
     if (leader_gate_permits<background_job_class("outbound_request.deliver")>(e)) {}
     outbound_sender_thread_.join();
     outbound_sender_.reset();
     outbound_enqueue_service_.reset();
     outbound_request_store_.reset();
+    outbound_connection_store_->set_binding_mismatch_sink({});
     outbound_connection_store_.reset();
 """
 
@@ -675,6 +692,13 @@ class Check16(unittest.TestCase):
         self.assertTrue(check16(swap(
             "std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;",
             "std::unique_ptr<outbound::OutboundSender> outbound_sender_;")))
+        # the start without the lock, and without the recheck
+        self.assertTrue(check16(self.GOOD.replace(
+            "    std::lock_guard<std::mutex> life(lifecycle_mu_);\n", "")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)", "true")))
+        self.assertTrue(check16(self.GOOD.replace(
+            "    outbound_connection_store_->set_binding_mismatch_sink({});\n", "")))
         self.assertTrue(check16(""))
 
 

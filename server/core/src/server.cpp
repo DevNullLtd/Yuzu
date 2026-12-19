@@ -9625,11 +9625,12 @@ public:
                 outbound_submitter_authority_ =
                     std::make_unique<outbound::FunctionSubmitterAuthority>(
                         // The first release is administrator-only: the principal must still hold
-                        // the Administrator role. A grant that cannot be read is Unknown (a hold),
-                        // and the securable of the submit surface (PR 1.8) replaces this.
+                        // the Administrator role on an ACTIVE account. A grant or account state
+                        // that cannot be read is Unknown (a hold), and the securable of the
+                        // submit surface (PR 1.8) replaces this.
                         [this](std::string_view submitter) {
                             const auto held =
-                                auth_mgr_.holds_administrator_grant(std::string{submitter});
+                                auth_mgr_.holds_active_administrator_grant(std::string{submitter});
                             if (!held)
                                 return outbound::AuthorityVerdict::Unknown;
                             return *held ? outbound::AuthorityVerdict::Permitted
@@ -14179,6 +14180,10 @@ public:
         outbound_enqueue_service_.reset();
         outbound_submit_backend_.reset();
         outbound_request_store_.reset();
+        // The mismatch sink captures this and the audit throttle: cleared with the store still
+        // alive, as the codec hook is below.
+        if (outbound_connection_store_)
+            outbound_connection_store_->set_binding_mismatch_sink({});
         outbound_connection_store_.reset();
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
@@ -22059,31 +22064,41 @@ private:
 
         // The outbound sender (PR 1.6, ADR-0079): FencedLeaderOnly, on its OWN thread because a
         // send holds the worker for the whole send deadline. It idles one second when nothing is
-        // due and loops at once after a pass that attempted something.
+        // due and loops at once after a pass that attempted something. The start holds
+        // lifecycle_mu_, the mutex stop() holds for its whole teardown, and re-checks
+        // teardown_complete_/stop_requested_ like the late threads in run(): a SIGTERM during boot
+        // could otherwise run stop() (which joins this thread) before the thread exists and leave
+        // a joinable std::thread to be destroyed. Under the lock either stop() has not begun (it
+        // will join this thread) or it has finished (skip). The thread never takes lifecycle_mu_.
         if (outbound_sender_) {
-            outbound_sender_thread_ = std::thread([this]() {
-                spdlog::info("Outbound sender thread started");
-                while (!stop_requested_.load(std::memory_order_acquire)) {
-                    std::size_t attempted = 0;
-                    try {
-                        YUZU_ASSERT_BACKGROUND_JOB(
-                            "outbound_request.deliver"); // WS-10 FencedLeaderOnly
-                        if (leader_gate_permits<background_job_class("outbound_request.deliver")>(
-                                leader_elector_.get()))
-                            attempted = outbound_sender_->tick();
-                    } catch (const std::exception& e) {
-                        spdlog::error("outbound_sender: tick threw ({}) - continuing", e.what());
-                    } catch (...) {
-                        spdlog::error(
-                            "outbound_sender: tick threw an unknown exception - continuing");
+            std::lock_guard<std::mutex> life(lifecycle_mu_);
+            if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
+                outbound_sender_thread_ = std::thread([this]() {
+                    spdlog::info("Outbound sender thread started");
+                    while (!stop_requested_.load(std::memory_order_acquire)) {
+                        std::size_t attempted = 0;
+                        try {
+                            YUZU_ASSERT_BACKGROUND_JOB(
+                                "outbound_request.deliver"); // WS-10 FencedLeaderOnly
+                            if (leader_gate_permits<background_job_class(
+                                    "outbound_request.deliver")>(leader_elector_.get()))
+                                attempted = outbound_sender_->tick();
+                        } catch (const std::exception& e) {
+                            spdlog::error("outbound_sender: tick threw ({}) - continuing",
+                                          e.what());
+                        } catch (...) {
+                            spdlog::error(
+                                "outbound_sender: tick threw an unknown exception - continuing");
+                        }
+                        if (attempted > 0)
+                            continue;
+                        for (int i = 0; i < 10 && !stop_requested_.load(std::memory_order_acquire);
+                             ++i)
+                            std::this_thread::sleep_for(std::chrono::milliseconds{100});
                     }
-                    if (attempted > 0)
-                        continue;
-                    for (int i = 0; i < 10 && !stop_requested_.load(std::memory_order_acquire); ++i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
-                }
-                spdlog::info("Outbound sender thread stopped");
-            });
+                    spdlog::info("Outbound sender thread stopped");
+                });
+            }
         }
 
         // Result-set maintenance thread (capability §30) — materialises pending
