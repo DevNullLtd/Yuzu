@@ -5359,9 +5359,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is seven entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F and G 240 s;
+240 s budget) is eight entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, `shard H`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F, G and H 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5376,7 +5376,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
+comma-free shards C, D, F, G and H, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5529,11 +5529,26 @@ build and a Linux leg, where the cases common to that run and to two lab runs of
 likely an overestimate of the cost the carve moves, and not G's own time. The first Windows CI run of G replaces this paragraph's
 figure.
 
+Shard H is the dedicated `[echo]` shard for the Echo plugin's dispatcher cases, carved first, ahead of G, E, F and D. In
+`yuzu_agent_tests` the one source carrying `[echo]` is `tests/unit/test_echo_local_dispatcher.cpp`: 15 cases, each starting
+the real Echo plugin over its own SQLite store. A new case there MUST carry `[echo]` (one that does not runs in shard C, the
+complement). The other Echo sources are in the separate `yuzu_echo_tests` binary, suite `echo`. H is non-empty on every
+platform. Shard C ended at 480.12 s to 480.13 s of its 480 s on the Windows MSVC debug leg in three lab runs of the Imprint
+reconcile change (491 s with no limit), and its slowest stretches are these cases, so they do not join it. C keeps its 480 s
+and the split stays tracked as #7177. Measured, with scope: the Windows MSVC debug run of shard C at `dd2bfb0797` (a lab run of
+another change on 2026-12-16; C timed out at 480.12 s with 7,688 of its 8,113 cases logged, and the other agent shards ran
+beside it) timed 13 of the 15 cases at 144.4 s together, the five longest at 41.8, 23.1, 14.3, 13.4 and 12.4 s; the other two
+were not logged. That is 60% of H's 240 s, above the 120 s standalone budget (50% of 240 s) the dedicated shards keep, so the
+first Windows reading of H on a quiet rig decides whether H is split; it is never given a longer timeout. On a Mac (macOS
+debug, a build of `f32cfd8ca0`, not a CI runner) the 15 cases ran in 2.4 s. The Windows readings of H and of C at the carve's head
+replace the Windows figures in this paragraph.
+
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards G, D, E and F, which are carved first, in the order G, E, F, D: G holds the
-`[imprint]` cases and every other shard carries `~[imprint]`, so an `[imprint]` case runs in G whatever other tags it has;
-every shard but G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[imprint]` runs in E whatever other
+tags (except the dedicated shards H, G, D, E and F, which are carved first, in the order H, G, E, F, D: H holds the
+`[echo]` cases and every other shard carries `~[echo]`, so an `[echo]` case runs in H whatever other tags it has; G holds the
+`[imprint]` cases and every shard but H carries `~[imprint]`, so an `[imprint]` case without `[echo]` runs in G whatever other tags it has;
+every shard but H, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[imprint]` runs in E whatever other
 tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
 `[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
 `[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT
