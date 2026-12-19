@@ -6,16 +6,16 @@ deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the
   engineering colleagues under the dev-branch protection rule.
 effective: >-
-  Binding on merge for `read_open_descriptors` and for any code that lists what a process has open,
-  on any OS.
+  Binding on merge for `read_open_descriptors`, for `hash_open_descriptor` and for any code that lists
+  what a process has open or hashes a file behind one of its descriptors, on any OS.
 scope: >-
   agent-core: what one listing of a process's open descriptors reports, the one identity check that
   decides whether its rows are returned, what the snapshot does not prove, the outcomes and caps,
-  and which OS answers what
+  which OS answers what, and the rights the listing and the hash of one descriptor's file use
 builds-on: >-
   ADR-3008 (bounded OS calls in agent-core)
 related: ["3008-bounded-os-calls-in-agent-core", "3009-cap-sys-ptrace-on-the-packaged-linux-agent"]
-context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp"]
+context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp"]
 ---
 
 # ADR-3012: the open descriptors of a process
@@ -27,7 +27,7 @@ them. A later action that answers "which process holds this file" or "which proc
 port" needs each descriptor's number, kind, name and, for a socket, its endpoints, for one process or
 for every process, in one bounded call. This decision is that primitive for Linux, macOS and Windows.
 
-No plugin action calls the reader and no instruction row exists for it. Which securable guards a
+No plugin action calls the reader or the hash of D1 and no instruction row exists for either. Which securable guards a
 listing of file names and socket endpoints belongs to the change that adds the action.
 
 ## Decision
@@ -48,6 +48,21 @@ duplicate for its device type, standard information and name. `tests/test_open_d
 pins the calls in source text, and a unit case lists this process while it holds a pipe with unread bytes and a file at a
 non-zero offset and checks both afterwards (on Windows it also holds a second pipe with a read pending, which a byte
 written after the listing reaches).
+
+A Linux kernel without `statx`, or a seccomp profile that blocks it, fails the `statx` of every descriptor: the
+descriptor gets no row, each process ends `partial_enumeration_error` with the errno recorded, and the listing
+describes nothing on that host. A `readlinkat` or `statx` that answers `EINTR` is asked again up to three more times,
+and a fourth `EINTR` is the failure above. `statx` is asked with `AT_NO_AUTOMOUNT`, so an entry that names an
+automount point is described and never mounted.
+
+The hash of what a descriptor names is a separate function, `hash_open_descriptor` (`open_descriptor_hash.hpp`,
+ADR-3008 D6), with its own slot: it takes the process, the listing's start stamp and the descriptor number, and answers
+the SHA-256 of the regular file's default data stream or the one cause it has none. It makes a new open of its own, so the
+target's file position and descriptor flags are untouched, and it never opens a device, a FIFO or a socket. The reader
+does not open what a descriptor names; the hash does, and only a regular file on a filesystem whose stamp is trusted
+(ADR-3008 D6). The two are never one call, and on Windows the reader's translation unit makes the one attribute-only
+reopen the hash needs (D8) and asks no data right. A listing and a hash can run together, since each has its slot; two
+listings never overlap, so a parked probe belongs to an earlier listing's lane.
 
 ### D2. A row
 
@@ -88,8 +103,10 @@ shows the same live process.
 
 - **Windows.** The identity is the process creation time: the process snapshot gives it, and
   `GetProcessTimes` on the opened process is read before the first handle and after the last. Rows are
-  returned only when all three show the same creation time and neither sample carries an exit time,
-  which the reader zeroes before each call because a running process leaves it undefined. No handle is
+  returned only when all three show the same creation time and neither shows the process exited. An exit is
+  decided by `GetExitCodeProcess` alone: `STILL_ACTIVE` is running, whatever `GetProcessTimes` wrote, and any
+  other code is an exit, only then is the exit time taken from `GetProcessTimes`; a process that exited with code
+  259 reads as running. No handle is
   duplicated before the first sample agrees. The handle list and the endpoint tables are read after the
   process snapshot and before the first sample, so an entry under a pid whose creation time holds is
   that process's; the handles are described between the two samples.
@@ -104,7 +121,7 @@ planted link cannot redirect a read.
 | Gone during the read | `changed_during_read`; `leader_exited` when other threads still run | `changed_during_read` |
 | Pid reused during the read | `changed_during_read` (the held pid directory never resolves to a recycled number: the closing read answers gone, or the start ticks differ) | `changed_during_read` (start stamps differ) |
 | One descriptor closed between the list and its describe | no row, counted in `vanished` | no row, counted in `vanished` |
-| No descriptor at all while the process holds memory | `changed_during_read` (the read of an exec by another thread) | not applicable |
+| No descriptor at all | `changed_during_read` only when the process held memory at the opening stat and holds none, or an unreadable amount, at the closing stat (an exit releases the memory before the descriptors). A daemon that closed every descriptor keeps its memory and reads `complete` with zero rows; a kernel thread reads `complete` and empty | not applicable |
 | The OS refused | `refused` | `refused` |
 | Any other failed read | `unreadable`, the errno recorded | `unreadable`, the errno recorded |
 
@@ -112,7 +129,7 @@ planted link cannot redirect a read.
 |---|---|
 | W1: the pid is gone before it is opened | `exited` |
 | W2: the creation time is not the process snapshot's | `exited`, nothing duplicated |
-| W3: the first sample carries an exit time | `exited`, nothing duplicated |
+| W3: the first sample shows an exit code other than `STILL_ACTIVE` | `exited`, nothing duplicated |
 | W4: the open is refused | `refused`, counted |
 | W5: a handle closes before it is duplicated | no row, counted in `vanished` |
 | W6: its value is reused for an object that is not a File | no row, counted in `vanished` |
@@ -168,15 +185,16 @@ between.
 - **Windows: a query that does not answer.** A query on a file opened for synchronous I/O waits for as
   long as another thread's operation on it does. A query that misses the stall wait (D5) leaves its
   thread parked until the OS answers, holding its duplicate, which has no access rights but keeps the
-  object open, so the object's last close can then happen in the agent. While a probe is stuck a
-  handle of the same object is not queried: the same object address where the OS shows it, else the
-  same pid, creation time and handle value (a token that reads object addresses as zero matches only
-  the same handle). The address is the handle snapshot's: a value reused before it is duplicated (W7)
-  lists the probe under the earlier object's address, so another object there can read `stalled` until
-  the probe ends, and the stuck one can cost one more thread inside the cap.
+  object open, so the object's last close can then happen in the agent. A probe is named by the handle's
+  own process id, creation time and value, and the reader reads no kernel object address at all. A new
+  duplicate is compared with every parked one, on the probe thread and before any query, with
+  `CompareObjectHandles` (resolved by name beside the NT entry points): a duplicate of the same object a
+  parked probe holds is not queried and reads `stalled`, and it is closed on that probe thread, so a close
+  that blocks holds that thread and counts against the cap, never the listing's worker. A probe that was
+  retired before its thread started asks nothing.
 - **Windows: the reader's own duplicates.** A duplicate is a handle of the agent process, so a
-  listing that reads that process meets it. The probe job names its duplicate, by the agent's pid and
-  the handle value, from when it is made until just before it is closed. An entry that names one,
+  listing that reads that process meets it. The probe job holds the name of its duplicate, the agent's pid
+  and the handle value, before the duplicate is made, and the name ends before the close starts. An entry that names one,
   parked or still running, in this listing's lane or another's, is not duplicated or queried: it reads
   `stalled`, so the agent process's outcome is then `partial_enumeration_error`. This holds with or
   without object addresses. A snapshot entry of the agent's own process whose handle value a duplicate
@@ -190,7 +208,14 @@ between.
   `stalled`.
 - **Windows: the parked cap is shared.** Once 32 probes are parked, every further handle of every
   process reads `stalled`, in that listing and later ones, until one ends; any local process can keep
-  it there. The list still reads `listed`.
+  it there. The list still reads `listed`. The cap counts the parked threads and the asks in flight
+  together, taken from the registry before a job exists, so the listing's lane and the hash's reopen
+  lane, which share the registry, cannot park past it.
+- **Windows: what a parked duplicate holds for its owner.** A parked duplicate did not block the owner's
+  delete or rename of the file, except where the owner had opened the file with `FILE_SHARE_NONE`, where it
+  held them until the duplicate was released (measured 2026-12-18 on one Windows host, OS build 26300, NTFS,
+  an elevated administrator token; LocalSystem and a service account were not measured). An attribute-only
+  handle of the agent's own never blocks another holder.
 - **Windows: what a held duplicate changes for its owner** (measured on one Windows 11 x64 host,
   with child processes the probe owned, the peer watched for 1 to 2 s). While the agent holds its
   duplicate of another program's pipe or socket handle, that program's own close can behave
@@ -203,7 +228,27 @@ between.
   once, until the other program's operation ends. No query on an overlapped socket parked, so the
   overlapped effects last only while its queries run.
 - **Windows: endpoints are per process.** The four owner-pid tables are read once, after the process
-  snapshot. They name a pid, not a handle. An AF_UNIX socket is a socket row and is in none of them.
+  snapshot. They name a pid, not a handle. An AF_UNIX socket is a socket row and is in none of them. A table
+  is sized by one call and filled in at most two attempts, since it can grow between them; a table that
+  grew past its size on both attempts, or past `kWinEndpointTableCap`, reads as unread and makes every
+  socket row `unavailable`. An IPv6 endpoint carries its zone (`%<scope>`) when its scope id is not zero, so a
+  link-local endpoint on one interface differs from the one on another.
+- **Windows: what `complete` covers.** A handle that closed, or whose value was reused for an object that is not a
+  File, before it was duplicated has no row and is counted in `vanished`; neither makes the entry partial. A refused
+  duplicate has no row, is counted in `refused` and makes the entry `partial_enumeration_error`; a name or type
+  query the OS refused keeps its row with the cause named, is counted in `refused` and does not change the
+  outcome. A process that changed during the walk has no rows and carries no `refused` count. `complete` is
+  therefore not "every handle was read": a consumer reads `vanished` and `refused` beside the outcome.
+- **macOS: the descriptor kinds measured.** EBADF and ENOTSUP from `proc_pidfdinfo` are read as a descriptor that
+  closed, and the row is dropped. The hidden case `[open_descriptors_measure]` holds one live descriptor of each
+  kind that needs no private interface and lists the process twice, then sweeps every process twice. On one Mac
+  host, as a normal user (789 pids, 582 listed on both passes, 204 refused with `EPERM`): vnode 5,855, socket 803
+  and pipe 300 live asks, and none answered EBADF or ENOTSUP on either pass (64 vnode asks answered `EPERM`,
+  which the reader keeps as a named row); pshm, psem, kqueue, netpolicy, channel and nexus descriptors were listed
+  with no ask made. Not covered: the `atalk` and `fsevents` kinds (no fixture; fsevents is counted in the sweep
+  as root only) and a run as root. The root run is [LAB-PENDING: the counts per kind as root on the macOS lab
+  host]. No descriptor answered either error on two passes, so the reader keeps its rule: both errors drop the row
+  as a descriptor that closed.
 
 ### D5. The outcomes
 
@@ -231,8 +276,10 @@ buffer, and a `refused` or `unreadable` entry records a Win32 code. The stall wa
 from one measured host (2026-12-16, Windows 11 x64, about 101,000 handles of which 4,500 to 4,700 were
 File handles, an administrator token with the debug privilege, a program making the same calls):
 answered queries took up to 136 ms, so a wait under about 150 ms would call healthy handles stalled,
-and 22 distinct objects did not answer, the same number as LocalSystem. A healthy query slower than the
-wait reads `stalled`.
+and 22 distinct objects did not answer for the administrator token and 22 for LocalSystem. A healthy
+query slower than the wait reads `stalled`. The reopen of the hash has its own stall wait,
+`kDescriptorReopenStall` (1000 ms), held under the hash's base deadline by a `static_assert`; it has not yet
+been measured alone (ADR-3008 D6).
 
 A process cut more than one way reports the first cut the read met; a name cut is reported only when
 nothing else cut it. A cut is never reported as `complete`.
@@ -260,7 +307,10 @@ descriptor.
 `kOpenDescriptorsDeadline` is 30,000 ms. The deadline is counted from the call, so the wait for the
 slot is inside it. The worker takes no new process or descriptor after three quarters of it, checked
 before each process and before every 64th descriptor, so a cut listing returns inside the caller's
-wait with the rows it has.
+wait with the rows it has. ADR-3008 D6 needs the constant to be at least four times the worst healthy
+listing: 7,500 ms is that mark, and the worst first listing measured was 5,859 ms (as LocalSystem, with a 250 ms
+stall wait), so a host that measures a healthy listing over 7,500 ms raises the constant. The listing and the
+hash share one budget predicate (`time_budget_spent`, `bounded_wait.hpp`).
 
 On Windows the stall waits come out of the same budget: the reader checks before every handle and
 counts one stall wait as already spent, so it takes no further handle once less than a stall wait
@@ -304,14 +354,40 @@ No grant is added on any OS.
   access to the process), so one translation unit takes it and the source gate holds it there. A
   process the account may not open is `refused`: on the measured host, 15 to 19 processes for the
   administrator token with the debug privilege, 152 to 159 for a restricted, medium-integrity token of
-  the same account, and 17 for LocalSystem (7 more had exited). LocalSystem holds the debug privilege,
+  the same account, and 17 for LocalSystem (7 more answered error 87, which `OpenProcess` gives for a pid
+  that is not running; that they had exited is inferred, not shown). LocalSystem holds the debug privilege,
   so a process's access list does not limit the open; those refusals are the remaining limit.
+
+The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another process nothing the listing does not:
+
+- **Linux:** the agent's own. It holds `/proc/<pid>` and its `fd` directory, pins the descriptor with an `O_PATH`
+  `openat` (no right to read it), judges the pin, and opens the object once for reading through
+  `/proc/self/fd/<pin>`. Another account's `fd` directory needs the ptrace access check of ADR-3009; a process the
+  agent may not inspect is `permission_denied`.
+- **macOS:** `proc_pidinfo` and `proc_pidfdinfo` for the descriptor's vnode record, then one open of the record's
+  path by the checked opener, which follows no link and judges the opened file's filesystem. No task port is taken.
+- **Windows:** the same two process rights as the listing and no privilege. The one translation unit that holds
+  `PROCESS_DUP_HANDLE` makes one duplicate (no access, not inheritable) and one `ReOpenFile` of it asking
+  `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` with full sharing, closes the duplicate on its probe thread, and asks no
+  data right: that handle can neither read nor delay another holder of the file. The data right,
+  `FILE_READ_DATA` and `SYNCHRONIZE` with full sharing, is asked by a second `ReOpenFile` made from the agent's own
+  attribute handle, in agent-core's held-file hash body, and the hash is made from that handle only. Nothing is
+  opened by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
+  the owner opened with `FILE_SHARE_NONE` refuses the data reopen with `ERROR_SHARING_VIOLATION`, and the answer is
+  `sharing_violation`. Measured 2026-12-18 on one Windows host (OS build 26300, NTFS, an elevated administrator
+  token); LocalSystem and the virtual service account were not measured.
 
 ## Consequences
 
 - A consumer treats a row set as meaningful only for the outcomes that keep rows, and reads
   `not_read`, `refused` and `endpoint_tables_complete` before it says anything about what is absent
-  from a listing.
+  from a listing. It also reads each entry's own outcome (every `partial_*` outcome says part of what the process
+  holds was not read or not named, and on Windows `partial_enumeration_error` is also what a refused duplicate or a handle that reads `stalled`
+  leaves), the entry's `stalled` count and, on Windows, its `vanished` count: none of them is a row, and none
+  is shown by the list's own outcome `listed`.
+- A consumer that hashes a row's file passes the listing's start stamp and descriptor, reads the answer's cause
+  before it reads a digest, and shows a cause through `descriptor_hash_field`. A digest is never half of an
+  answer, and a refusal is not "the file has no hash".
 - On Windows the first listing of a host with stuck objects waits one stall for each (measured: 5.7 s
   for the whole host as administrator and 5.9 s as LocalSystem, then 104 to 439 ms for later listings
   by the administrator's process while those probes stayed parked). A parked probe thread and its duplicate stay until the OS answers or the agent exits.
