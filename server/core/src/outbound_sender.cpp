@@ -80,24 +80,29 @@ private:
     std::vector<std::thread> threads_;
 };
 
-/// Counts one attempt in flight for the gauge, for as long as it lives.
+/// Counts one attempt in flight for the gauge, for as long as it lives. The count and the gauge
+/// change under one mutex, so the gauge never ends on a value an earlier change left behind.
 class InFlightScope {
 public:
-    InFlightScope(std::atomic<std::int64_t>& n, yuzu::MetricsRegistry* m) : n_(n), metrics_(m) {
-        publish(n_.fetch_add(1) + 1);
+    InFlightScope(std::mutex& mu, std::int64_t& n, yuzu::MetricsRegistry* m)
+        : mu_(mu), n_(n), metrics_(m) {
+        change(+1);
     }
     InFlightScope(const InFlightScope&) = delete;
     InFlightScope& operator=(const InFlightScope&) = delete;
     InFlightScope(InFlightScope&&) = delete;
     InFlightScope& operator=(InFlightScope&&) = delete;
-    ~InFlightScope() { publish(n_.fetch_sub(1) - 1); }
+    ~InFlightScope() { change(-1); }
 
 private:
-    void publish(std::int64_t v) const {
+    void change(std::int64_t by) {
+        const std::lock_guard<std::mutex> lock{mu_};
+        n_ += by;
         if (metrics_)
-            metrics_->gauge(kInFlightMetric).set(static_cast<double>(v));
+            metrics_->gauge(kInFlightMetric).set(static_cast<double>(n_));
     }
-    std::atomic<std::int64_t>& n_;
+    std::mutex& mu_;
+    std::int64_t& n_;
     yuzu::MetricsRegistry* metrics_;
 };
 
@@ -288,8 +293,8 @@ private:
         ReleaseSpec spec;
         spec.to = RequestState::RetryWait;
         spec.reason = std::string{reason::kPaced};
-        spec.delay = std::max(std::chrono::seconds{1},
-                              std::chrono::ceil<std::chrono::seconds>(wait));
+        spec.delay =
+            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));
         const auto released = deps_.backend.release_unsent(rec_.id, token_, spec, *f);
         if (!released)
             spdlog::warn("outbound_sender: request {}: release failed ({}); the claim will expire",
@@ -583,8 +588,8 @@ private:
                                    " reason=" + spec.reason +
                                    (spec.external_ref ? " has_ref=true" : " has_ref=false");
         // A delivery whose reference could not be read is flagged: it is recorded, not a success.
-        const bool clean_success = spec.to == RequestState::Delivered &&
-                                   spec.reason != reason::kDeliveredReferenceUnknown;
+        const bool clean_success =
+            spec.to == RequestState::Delivered && spec.reason != reason::kDeliveredReferenceUnknown;
         if (audit(kOutcomeAction, clean_success ? "success" : "recorded", detail)) {
             (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
         } else {
@@ -689,48 +694,80 @@ bool AuditThrottle::admit(const std::string& key, Clock::time_point now) {
 
 // --- result table ----------------------------------------------------------------------------
 
-MappedResult map_result(const ResultInput& in, const JitterFn&) {
-    // RED: the 1.6 table, unchanged (conservative; no backoff, no Retry-After).
+MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
     MappedResult out;
     SettleSpec& spec = out.spec;
-    const auto hold = [&](std::string_view result, std::string_view why) {
-        spec.to = RequestState::RetryWait;
+    const auto set = [&](RequestState to, std::string_view result, std::string_view why) {
+        spec.to = to;
         spec.result = std::string{result};
         spec.reason = std::string{why};
-        spec.delay = kRetryHold;
+    };
+    // A wait: backoff for this attempt, raised to the vendor's Retry-After when it gave one.
+    const auto wait = [&](RequestState to, std::string_view result, std::string_view why) {
+        set(to, result, why);
+        spec.delay = next_delay(in.attempt_no, in.retry_after, jitter).seconds;
+    };
+    // A vendor's request to slow down. The connection waits as long as the request does; when the
+    // request itself ends, it still waits the vendor's stated time (at most the 72 hour horizon),
+    // so the requests queued behind it respect the vendor's delay too.
+    const auto throttle = [&] {
+        out.throttled = true;
+        const Delay d = next_delay(in.attempt_no, in.retry_after, jitter);
+        if (throttle_ends_request(in.retry_after, in.expired)) {
+            set(RequestState::Dead, reason::kThrottled, reason::kThrottleBeyondHorizon);
+            out.pacer_hold = std::min(d.seconds, kRetryAfterHorizonCap);
+            return;
+        }
+        set(RequestState::RetryWait, reason::kThrottled, reason::kThrottled);
+        spec.delay = d.seconds;
+        out.pacer_hold = d.seconds;
     };
     switch (in.outcome) {
     case ContractOutcome::Delivered:
-        spec.to = RequestState::Delivered;
-        spec.result = "delivered";
-        spec.reason = std::string{reason::kDelivered};
+        set(RequestState::Delivered, reason::kDelivered, reason::kDelivered);
+        // A reference past the column's bound is not stored; the delivery stands.
+        if (in.reference && !in.reference->empty() && in.reference->size() <= kMaxExternalRefBytes)
+            spec.external_ref = *in.reference;
         return out;
     case ContractOutcome::Rejected:
+        set(RequestState::Dead, "rejected", reason::kRejectedByVendor);
+        return out;
     case ContractOutcome::AuthFailed:
-        spec.to = RequestState::Dead;
-        spec.result = "rejected";
-        spec.reason = std::string{reason::kRejectedByVendor};
+        // A rotated or wrong credential is an operator's fix: the request waits (it is still
+        // bound by its expiry) and so does the connection, so one bad credential does not burn
+        // every request queued behind it.
+        set(RequestState::RetryWait, reason::kAuthFailed, reason::kAuthFailed);
+        spec.delay = kAuthHold;
+        out.pacer_hold = kAuthHold;
         return out;
     case ContractOutcome::Throttled:
-        hold("throttled", reason::kNoEffect);
+        throttle();
         return out;
     case ContractOutcome::NoEffect:
+        if (in.retry_after) { // a vendor that says "no effect" and "wait" is throttling
+            throttle();
+            return out;
+        }
+        if (in.transport == SendOutcome::NotSent)
+            wait(RequestState::RetryWait, reason::kNotSent, reason::kNotSent);
+        else
+            wait(RequestState::RetryWait, reason::kNoEffect, reason::kNoEffect);
+        return out;
     case ContractOutcome::ReadFailed:
-        hold(in.transport == SendOutcome::NotSent ? "not_sent" : "no_effect",
-             in.transport == SendOutcome::NotSent ? reason::kNotSent : reason::kNoEffect);
+        wait(RequestState::RetryWait, reason::kReadFailed, reason::kReadFailed);
         return out;
     case ContractOutcome::EffectAssumed:
-        spec.to = RequestState::NeedsResolution;
-        spec.result = "effect_assumed";
-        spec.reason = std::string{reason::kEffectAssumed};
+        // A success whose reference or body could not be read: the effect almost certainly
+        // happened, and waiting for an operator would invite a duplicate. Delivered, flagged.
+        set(RequestState::Delivered, reason::kDeliveredReferenceUnknown,
+            reason::kDeliveredReferenceUnknown);
         return out;
     case ContractOutcome::Ambiguous:
     case ContractOutcome::kCount:
         break;
     }
-    spec.to = RequestState::NeedsResolution;
-    spec.result = "ambiguous";
-    spec.reason = std::string{reason::kAmbiguousSend};
+    // Ambiguous, and any value outside the enum: an operator decides, nothing is repeated.
+    set(RequestState::NeedsResolution, "ambiguous", reason::kAmbiguousSend);
     return out;
 }
 
@@ -875,7 +912,10 @@ void OutboundSender::worker_loop(bool with_housekeeping) {
     while (!stopping()) {
         std::size_t attempted = 0;
         try {
-            attempted = with_housekeeping ? tick() : work();
+            // The leader gate: a replica that is not the leader does nothing, not even the
+            // housekeeping. No gate function means "not the leader" (fail closed).
+            if (deps_.leader_ok && deps_.leader_ok())
+                attempted = with_housekeeping ? tick() : work();
         } catch (const std::exception& e) {
             spdlog::error("outbound_sender: a pass threw ({}) - continuing", e.what());
         } catch (...) {
@@ -899,7 +939,7 @@ void OutboundSender::run() {
 }
 
 void OutboundSender::attempt_one(const RequestRecord& record, Clock::time_point claimed) {
-    const InFlightScope in_flight{in_flight_, deps_.metrics};
+    const InFlightScope in_flight{in_flight_mutex_, in_flight_, deps_.metrics};
     AttemptRun run{deps_, hold_throttle_, pacer_, jitter_fn_, record, claimed};
     run.run();
 }

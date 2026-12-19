@@ -32,7 +32,6 @@
 /// workers and joins every one of them before it returns. The leader gate there is the attempt
 /// gate; the correctness fence is in each store write.
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -341,17 +340,19 @@ private:
     AuditThrottle hold_throttle_; ///< rows for held requests: one per connection and reason
     JitterFn jitter_fn_; ///< the backoff's random source (deps.jitter, or a process-local one)
     OutboundSendPacer pacer_;
-    std::atomic<std::int64_t> in_flight_{0};
+    std::mutex in_flight_mutex_;
+    std::int64_t in_flight_ = 0; ///< attempts in progress; guarded by in_flight_mutex_
 };
 
 /// Everything the result table reads about one answer.
 struct ResultInput {
     ContractOutcome outcome = ContractOutcome::Ambiguous;
-    SendOutcome transport = SendOutcome::Ambiguous; ///< separates "not sent" from a vendor's "no effect"
-    std::optional<RetryAfter> retry_after;          ///< the vendor's stated wait, when it gave one
-    std::optional<std::string> reference;           ///< the reference the evaluator extracted
-    bool expired = false;                           ///< the request is at or past its own expiry
-    int attempt_no = 1;                             ///< this attempt (1 is the first)
+    SendOutcome transport =
+        SendOutcome::Ambiguous;            ///< separates "not sent" from a vendor's "no effect"
+    std::optional<RetryAfter> retry_after; ///< the vendor's stated wait, when it gave one
+    std::optional<std::string> reference;  ///< the reference the evaluator extracted
+    bool expired = false;                  ///< the request is at or past its own expiry
+    int attempt_no = 1;                    ///< this attempt (1 is the first)
 };
 
 /// What the table decides: how to settle, how long the connection is held in the pacer, and
