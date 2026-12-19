@@ -59,7 +59,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -412,25 +411,16 @@ inline bool is_listed_adapter(const yuzu::agent::win::Adapter& a) {
     }
 }
 
-/// The provenance of an adapter-list read that completed but that the OS refused:
-/// `network_config:adapter_list:win32_<code>`. None when the read answered, and None when it did
-/// not complete (forward_bounded_failure reports that case).
-[[nodiscard]] inline std::optional<std::string>
-adapter_list_failure_provenance(const yuzu::agent::win::AdapterList& list) {
-    if (list.status != yuzu::agent::BoundedStatus::Completed || list.win_error == 0)
-        return std::nullopt;
-    return std::format("network_config:adapter_list:win32_{}", list.win_error);
-}
-
-/// Declares an OS-refused adapter-list read as UNAVAILABLE/PARTIAL with its provenance; true when
-/// it did. Templated over the context so a test can pass a recording fake.
+/// Declares a completed adapter-list read that the OS refused as UNAVAILABLE/PARTIAL with the
+/// provenance `network_config:adapter_list:win32_<code>`; true when it did. A read that did not
+/// complete is reported by forward_bounded_failure, not here. Templated over the context so a test
+/// can pass a recording fake.
 template <typename Ctx>
 inline bool emit_adapter_list_failure(Ctx& ctx, const yuzu::agent::win::AdapterList& list) {
-    const auto provenance = adapter_list_failure_provenance(list);
-    if (!provenance)
+    if (list.status != yuzu::agent::BoundedStatus::Completed || list.win_error == 0)
         return false;
     ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                          *provenance);
+                          std::format("network_config:adapter_list:win32_{}", list.win_error));
     return true;
 }
 

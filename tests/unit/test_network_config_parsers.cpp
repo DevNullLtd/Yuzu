@@ -1485,24 +1485,6 @@ struct RecordingCtx {
 
 } // namespace
 
-TEST_CASE("adapter_list_failure_provenance names the Win32 error of a completed, refused read",
-          "[network_config][windows][bounded_os_call]") {
-    using yuzu::agent::BoundedStatus;
-    yuzu::agent::win::AdapterList list;
-    list.status = BoundedStatus::Completed;
-    list.win_error = 8;
-    CHECK(adapter_list_failure_provenance(list) == "network_config:adapter_list:win32_8");
-    list.win_error = 0;
-    CHECK_FALSE(adapter_list_failure_provenance(list));
-    // a read that did not complete is reported by forward_bounded_failure, not here
-    list.win_error = 8;
-    for (const auto st : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
-                          BoundedStatus::Rejected}) {
-        list.status = st;
-        CHECK_FALSE(adapter_list_failure_provenance(list));
-    }
-}
-
 TEST_CASE("emit_adapter_list_failure sets one UNAVAILABLE/PARTIAL status for a refused read only",
           "[network_config][windows][bounded_os_call]") {
     using yuzu::agent::BoundedStatus;
@@ -1521,11 +1503,15 @@ TEST_CASE("emit_adapter_list_failure sets one UNAVAILABLE/PARTIAL status for a r
     CHECK_FALSE(emit_adapter_list_failure(answered, list));
     CHECK(answered.status_calls == 0);
 
+    // a read that did not complete is reported by forward_bounded_failure, not here
     list.win_error = 8;
-    list.status = BoundedStatus::TimedOut;
-    RecordingCtx timed_out;
-    CHECK_FALSE(emit_adapter_list_failure(timed_out, list));
-    CHECK(timed_out.status_calls == 0);
+    for (const auto st : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
+                          BoundedStatus::Rejected}) {
+        list.status = st;
+        RecordingCtx not_completed;
+        CHECK_FALSE(emit_adapter_list_failure(not_completed, list));
+        CHECK(not_completed.status_calls == 0);
+    }
 }
 
 TEST_CASE("windows_dns_cache_failure gives each cause its sentinel row and provenance token",
