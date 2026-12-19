@@ -280,9 +280,10 @@ FRAGMENT_FILES = [
 # UCB-6 printing.printer_connections and network_config.mapped_drives: +2 (ReadOnly/None, Windows session actions, gate None, no stored-row tier) on top of 270 = 272, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
 # imprint.configure (Mutating/Reversible, Infrastructure:Write, Medium, gate AdminOrApproval): +1 on top of 272 = 273,
 # re-derived by running this test. Ships enabled: no kill-switch seed.
-# os_info.os_display_version, timezone, last_boot and install_date (ReadOnly/None, Inventory:Read, Low, gate None): +4 on top of 273 = 277,
+# processes.detail: +1 on top of 273 = 274, re-derived by running this test.
+# os_info.os_display_version, timezone, last_boot and install_date (ReadOnly/None, Inventory:Read, Low, gate None): +4 on top of 274 = 278,
 # re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 277
+EXPECTED_TOTAL_ROWS = 278
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

@@ -1,0 +1,1 @@
+- **Outbound request store (#9382).** The server can hold queued outbound requests, with a global queue cap, deduplication by caller key and expiry. It creates the `outbound_request_store` schema at start-up and refuses to start if it cannot open it. Nothing sends them yet and there is no way to submit one. See `docs/outbound-requests.md`.

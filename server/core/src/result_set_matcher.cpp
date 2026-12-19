@@ -362,8 +362,8 @@ void bind_declared_columns(nlohmann::json& matcher, const std::string& result_sc
     matcher[kPluginKey] = plugin;
     if (declares_row_discriminator(result_schema_json))
         matcher[kRowDiscriminatorKey] = true;
-    // `partialWhenConstrained: true` on the result schema (object form; search_dir): opt-in only,
-    // so a definition without it, a stored one that predates the key included, binds as before.
+    // `partialWhenConstrained: true` on the result schema (object form): opt-in only, so a
+    // definition without the key binds without it.
     if (flag_is_true(nlohmann::json::parse(result_schema_json, nullptr, false),
                      "partialWhenConstrained"))
         matcher[kPartialWhenConstrainedKey] = true;

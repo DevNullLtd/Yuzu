@@ -316,8 +316,11 @@ List and query running processes. Demonstrates multi-row results and aggregation
 
 | Action | Definition ID | Description |
 |---|---|---|
-| `list` | `crossplatform.process.list` | List all running processes (PID + name) |
+| `list` | `crossplatform.process.list` | List running processes (PID + name); optional `pid` and `name` filters |
 | `query` | `crossplatform.process.query` | Search processes by name substring |
+| `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
+
+`list`, `list_hashed`, `list_tree` and `query` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
 #### Python: Check if a Process is Running Across the Fleet
 
@@ -951,7 +954,8 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `crossplatform.process.list` | list | Q | WLM | *(none)* | pid:int64, name:string |
+| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
+| `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
