@@ -493,7 +493,8 @@ TEST_CASE("request store[pg]: a give-back keeps the reason of an owed audit row,
     ReleaseSpec to_dead;
     to_dead.to = S::Dead;
     to_dead.reason = "connection_removed";
-    CHECK(f.store->release_unsent(owed_dead.id, *owed_dead.attempt_token, to_dead, fence()).value());
+    CHECK(
+        f.store->release_unsent(owed_dead.id, *owed_dead.attempt_token, to_dead, fence()).value());
     CHECK(f.column(owed_dead.id, "state") == "dead");
     CHECK(f.column(owed_dead.id, "outcome_reason") == "connection_removed"); // dead keeps its own
     CHECK(f.column(owed_dead.id, "audit_owed") == "true");
