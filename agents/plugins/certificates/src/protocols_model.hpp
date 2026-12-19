@@ -426,16 +426,13 @@ public:
             end_.interrupted = true;
             return false;
         }
-        ++rows_;
         return true;
     }
-    [[nodiscard]] std::size_t rows() const { return rows_; }
     [[nodiscard]] ParseEnd& end() { return end_; }
 
 private:
     const RowSink& sink_;
     ParseEnd& end_;
-    std::size_t rows_ = 0;
 };
 
 // ---------------------------------------------------------------------------
