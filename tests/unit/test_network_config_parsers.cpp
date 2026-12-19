@@ -1398,6 +1398,29 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
                       });
 }
 
+TEST_CASE("linux_adapter_kind reads the driver kind first, the link type second",
+          "[network_config][linux]") {
+    constexpr unsigned short kNone = 65534; // ARPHRD_NONE
+    CHECK(linux_adapter_kind(kNone, "wireguard") == AdapterKind::vpn);
+    for (const char* k : {"xfrm", "ovpn", "vti", "vti6"})
+        CHECK(linux_adapter_kind(kNone, k) == AdapterKind::vpn);
+    CHECK(linux_adapter_kind(kNone, "tun") == AdapterKind::tunnel);
+    CHECK(linux_adapter_kind(1, "tun") == AdapterKind::virt); // a tap device
+    for (const char* k : {"gre", "gretap", "ip6gre", "ip6gretap", "ipip", "sit", "ip6tnl", "vxlan",
+                          "geneve", "erspan", "ip6erspan", "gtp", "l2tpeth", "bareudp"})
+        CHECK(linux_adapter_kind(1, k) == AdapterKind::tunnel);
+    CHECK(linux_adapter_kind(512, "ppp") == AdapterKind::ppp);
+    CHECK(linux_adapter_kind(1, "bridge") == AdapterKind::virt);
+    CHECK(linux_adapter_kind(1, "veth") == AdapterKind::virt);
+    // no driver kind: the link type decides
+    CHECK(linux_adapter_kind(1, "") == AdapterKind::ethernet);
+    CHECK(linux_adapter_kind(772, "") == AdapterKind::loopback);
+    CHECK(linux_adapter_kind(512, "") == AdapterKind::ppp);
+    for (const unsigned short t : {768, 769, 776, 778, 823})
+        CHECK(linux_adapter_kind(t, "") == AdapterKind::tunnel);
+    CHECK(linux_adapter_kind(kNone, "") == AdapterKind::other);
+}
+
 TEST_CASE("windows_adapter_kind maps the declared ifType and never answers vpn",
           "[network_config][windows]") {
     CHECK(windows_adapter_kind(6) == AdapterKind::ethernet);

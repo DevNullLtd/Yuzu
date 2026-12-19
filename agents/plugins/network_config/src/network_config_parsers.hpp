@@ -52,6 +52,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -217,6 +218,46 @@ enum class AdapterKind { ethernet, loopback, tunnel, vpn, ppp, virt, other };
         break;
     }
     return "other";
+}
+
+/// The kind of a Linux interface. `info_kind` is IFLA_INFO_KIND, the kernel's own name for the
+/// device's driver family; `arphrd_type` is ifinfomsg.ifi_type, written here as the kernel's
+/// ARPHRD_* numbers (linux/if_arp.h) so the rule is pure and runs on every host. No interface name
+/// is read.
+[[nodiscard]] inline AdapterKind linux_adapter_kind(unsigned short arphrd_type,
+                                                    std::string_view info_kind) {
+    constexpr unsigned short kArphrdEther = 1, kArphrdPpp = 512, kArphrdTunnel = 768,
+                             kArphrdTunnel6 = 769, kArphrdLoopback = 772, kArphrdSit = 776,
+                             kArphrdIpgre = 778, kArphrdIp6gre = 823;
+    if (!info_kind.empty()) {
+        constexpr std::array<std::string_view, 5> kVpn{"wireguard", "xfrm", "ovpn", "vti", "vti6"};
+        constexpr std::array<std::string_view, 14> kTunnel{
+            "gre",   "gretap", "ip6gre", "ip6gretap", "ipip",  "sit",  "ip6tnl",
+            "vxlan", "geneve", "erspan", "ip6erspan", "gtp",   "l2tpeth", "bareudp"};
+        if (std::ranges::find(kVpn, info_kind) != kVpn.end())
+            return AdapterKind::vpn;
+        if (info_kind == "tun") // a tap device carries Ethernet frames, a tun device raw IP
+            return arphrd_type == kArphrdEther ? AdapterKind::virt : AdapterKind::tunnel;
+        if (std::ranges::find(kTunnel, info_kind) != kTunnel.end())
+            return AdapterKind::tunnel;
+        return info_kind == "ppp" ? AdapterKind::ppp : AdapterKind::virt;
+    }
+    switch (arphrd_type) {
+    case kArphrdLoopback:
+        return AdapterKind::loopback;
+    case kArphrdEther:
+        return AdapterKind::ethernet;
+    case kArphrdPpp:
+        return AdapterKind::ppp;
+    case kArphrdTunnel:
+    case kArphrdTunnel6:
+    case kArphrdSit:
+    case kArphrdIpgre:
+    case kArphrdIp6gre:
+        return AdapterKind::tunnel;
+    default:
+        return AdapterKind::other;
+    }
 }
 
 // ── result-row formatters (every leg, every OS) ──────────────────────────

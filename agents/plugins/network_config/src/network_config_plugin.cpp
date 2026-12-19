@@ -776,7 +776,7 @@ int do_adapters(yuzu::CommandContext& ctx) {
         // link_status_string()'s contract in network_config_parsers.hpp.
         ctx.write_output(yuzu::network_config::format_adapter_row(
             rec.name, mac, speed, yuzu::network_config::link_status_string(rec),
-            yuzu::network_config::AdapterKind::other));
+            yuzu::network_config::linux_adapter_kind(rec.arp_type, rec.info_kind)));
     }
     if (!links.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
