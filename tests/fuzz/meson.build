@@ -106,7 +106,7 @@ fuzz_targets = {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],
   },
-  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries, the lenient reading and the strict
+  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries and the strict
   # rule) and the readers of agents/shared/mount_table_read.hpp (the strict stream reader, and the listed reader with
   # keep_mounts held against an independent kept table): agents/shared only, found through server_src_inc.
   'fuzz_mount_entries': {

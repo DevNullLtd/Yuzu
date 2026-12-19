@@ -281,9 +281,8 @@ inline constexpr std::array<std::string_view, 3> kPythonRoots{"usr/bin", "usr/lo
 
 // -- network-mount guard (pure) ---------------------------------------------------
 
-// The mountinfo text parser and the path matcher live in agents/shared/network_fstype.hpp (the other plugins that read
+// The path matcher and the mountinfo unescape live in agents/shared/network_fstype.hpp (the other plugins that read
 // the same table share them); re-exported so this plugin's call sites and tests keep their names.
-using yuzu::shared::network_mount_points;
 using yuzu::shared::touches_network_mount; // on, under or containing a listed mount point; "/" contains everything
 using yuzu::shared::unescape_mountinfo;
 

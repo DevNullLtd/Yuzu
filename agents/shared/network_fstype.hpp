@@ -10,8 +10,8 @@
 // filesystem_posture's `mounts` leg (governance G4-04: a name this list misses is an
 // availability risk, not a missing number), privacy_permissions' macOS leg and
 // remote_access_audit's macOS leg, which use `is_network_mount_fstype` (the same list plus the
-// macOS-only names webdav, afpfs, macfuse, osxfuse), and remote_access_audit's Linux leg, which
-// reads the mount table through `network_mount_points`.
+// macOS-only names webdav, afpfs, macfuse, osxfuse), and the Linux walks that read the mount
+// table through fs_walk::read_mount_table with the keep rule `keeps_network_mount` (mount_table_read.hpp).
 //
 // This is a DENY-list by name and is inherently incomplete -- the durable fix is a known-local
 // allowlist, which needs its own review. It covers the network, cluster and paravirtualised types
@@ -27,8 +27,8 @@
 // echo_mapdrive_collector.cpp keeps a deliberately different, map-drive-specific set.
 //
 // Platform-agnostic pure C++, no OS call, no I/O: the zero-dependency leaf-helper convention of
-// this directory. `network_mount_points` parses TEXT the caller already read; reading the file
-// stays the caller's job.
+// this directory. `mount_entries` parses TEXT the caller already read; reading the file
+// stays the caller's job (mount_table_read.hpp).
 //
 // Two additions serve an on-demand file search that must stay on local disks: `mount_entries`
 // parses the same text into one MountEntry per well-formed line (plus a `malformed` count so an
@@ -37,10 +37,8 @@
 // (the Windows names are volume-type names; the "fixed disk" half of the Windows rule is a
 // drive-type check the Windows leg makes separately). `dev_major:dev_minor` is a mount label for
 // searching each filesystem once, NOT a substitute for the device identity fstat reports (they
-// differ on btrfs subvolumes). `mount_entries` is deliberately stricter than
-// `network_mount_points` on a malformed line: it counts the line and yields no entry, while the
-// unchanged deny-list parser, which never reads the device field, may still report that line's
-// mount point.
+// differ on btrfs subvolumes). `mount_entries` counts a line it cannot take as malformed and yields
+// no entry for it.
 // The deny-list consumers named above have not moved to this allow-list; for them it is still the
 // durable fix that needs its own review.
 // `malformed` cannot see every short read: text cut between two lines, or inside the last line's
@@ -252,40 +250,6 @@ namespace detail {
     return {};
 }
 
-/// One mountinfo line as the lenient reading sees it (the reading network_mount_points makes): the raw
-/// mount point (field 5 of the head before ` - `) and the filesystem type. A line with no ` - ` or an empty mount
-/// point names no mount this reading can name; one whose device number does not parse still does.
-struct LenientMount {
-    std::string_view mount_point;
-    std::string_view fstype;
-};
-
-/// `fn(LenientMount)` for every line of `mountinfo` text that names a mount, in table order.
-template <typename Fn>
-inline void for_each_lenient_mount(std::string_view mountinfo, Fn&& fn) {
-    std::size_t pos = 0;
-    while (pos < mountinfo.size()) {
-        const auto nl = mountinfo.find('\n', pos);
-        const std::string_view line =
-            mountinfo.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
-        pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
-        const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos) continue;
-        const std::string_view head = line.substr(0, sep);
-        std::string_view mount_point; // the 5th space-separated field of the head
-        std::size_t start = 0;
-        for (int field = 0; field <= 4 && start <= head.size(); ++field) {
-            const auto sp = head.find(' ', start);
-            const auto end = sp == std::string_view::npos ? head.size() : sp;
-            if (field == 4) mount_point = head.substr(start, end - start);
-            start = end + 1;
-        }
-        if (mount_point.empty()) continue;
-        const auto after = line.substr(sep + 3);
-        fn(LenientMount{mount_point, after.substr(0, after.find(' '))});
-    }
-}
-
 } // namespace detail
 
 /// One mount from /proc/self/mountinfo. `dev_major:dev_minor` labels the mount; it is not the
@@ -431,20 +395,6 @@ private:
     std::vector<std::string> out_;
     std::vector<Overlay> overlays_;
 };
-
-/// The mount points of network-backed filesystems in /proc/self/mountinfo text. A line is
-/// `id parent maj:min root mount_point options [optional...] - fstype source super_options`;
-/// the mount point is field 5 and the filesystem type follows the ` - ` separator. A malformed
-/// line is skipped (it names no mount we can avoid); a well-formed line of a local type is not
-/// reported. A reader that must not miss a mount reads the strict reading (StrictNetworkMounts) through
-/// fs_walk::read_strict_network_mounts (mount_table_read.hpp), which refuses a table with a row the parser cannot take.
-[[nodiscard]] inline std::vector<std::string> network_mount_points(std::string_view mountinfo) {
-    std::vector<std::string> out;
-    detail::for_each_lenient_mount(mountinfo, [&out](const detail::LenientMount& l) {
-        if (is_network_fstype(l.fstype)) out.push_back(unescape_mountinfo(l.mount_point));
-    });
-    return out;
-}
 
 namespace detail {
 [[nodiscard]] inline bool parse_dev_number(std::string_view s, std::uint32_t& out) noexcept {

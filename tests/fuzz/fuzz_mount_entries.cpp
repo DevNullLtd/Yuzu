@@ -1,6 +1,6 @@
 // libFuzzer harness for the reading of a mount table: agents/shared/network_fstype.hpp's mount_entries (the parser of the
-// host's /proc/<pid>/mountinfo that every mount-table read hands its batches to), the lenient network_mount_points
-// reading and the strict rule (StrictNetworkMounts), and agents/shared/mount_table_read.hpp's strict stream reader. The
+// host's /proc/<pid>/mountinfo that every mount-table read hands its batches to) and the strict rule
+// (StrictNetworkMounts), and agents/shared/mount_table_read.hpp's strict stream reader. The
 // text is a host file, so each must be total on any bytes, and the properties the stream reader relies on must hold:
 // reading a table in two batches cut at a line end answers what reading it whole answers, entry for entry, and counts the
 // same malformed lines; and the strict stream reader, served the table in two reads cut at any byte, answers what it
@@ -128,12 +128,6 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         require(!e.fstype.empty());
         require(sh::detail::starts_with_ro_or_rw(e.super_options));
     }
-
-    // every network mount the parser names is one the lenient reading names too: it is the wider of the two
-    const auto lenient = sh::network_mount_points(text);
-    for (const auto& e : whole.entries)
-        if (sh::is_network_fstype(e.fstype))
-            require(std::find(lenient.begin(), lenient.end(), e.mount_point) != lenient.end());
 
     // cut at a line end (chosen from the text itself, so mutations move it): two batches are one table
     std::vector<std::size_t> ends;
