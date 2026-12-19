@@ -75,6 +75,13 @@ TEST_CASE("parse_current_version: values, absent and failed fields", "[os_info][
     CHECK(d.ubr.number == 4780);
     // a name with no entry in the result is failed, never absent
     CHECK(d.product_name.state == RegField::State::failed);
+
+    // present with 234 (ERROR_MORE_DATA): the reader capped it and returned no data, so it is failed
+    auto capped = sz("DisplayVersion", "");
+    capped.win_error = 234;
+    const auto c = version_of({capped});
+    CHECK(c.display_version.state == RegField::State::failed);
+    CHECK(c.display_version.win_error == 234);
 }
 
 TEST_CASE("parse_current_version: a root error fails every field", "[os_info][parsers][agent]") {
