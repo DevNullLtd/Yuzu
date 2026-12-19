@@ -29,8 +29,9 @@
  * taken before and after the read and the bytes read must be the size it had.
  *
  * RESIDUALS. The stamp is the file's device, id, size, modification and change time: a same-size rewrite inside
- * one timestamp tick of the volume, and a mapped write whose times have not moved yet, are not seen. The
- * filesystems the stamp is trusted on are listed in agents/shared/open_descriptors_hash.hpp.
+ * one timestamp tick of the volume, and a mapped write whose times have not moved yet, are not seen, and a
+ * digest taken inside that window stays in the cache under the unchanged stamp and is served for the life of the
+ * action token. The filesystems the stamp is trusted on are listed in agents/shared/open_descriptors_hash.hpp.
  */
 
 #include <fs_read.hpp>

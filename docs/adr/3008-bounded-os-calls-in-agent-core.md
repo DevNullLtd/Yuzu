@@ -479,7 +479,8 @@ Residuals, stated as they are:
 
 - A same-size rewrite that lands inside one timestamp tick of the volume, between the stamp before the read and the stamp
   after it, leaves an equal stamp and is not seen. The owner accepts this residual. The tick is the stamp resolution of the
-  filesystem (D6 measurement below).
+  filesystem (D6 measurement below). A digest taken inside that window stays in the cache under the unchanged stamp and is
+  served for the life of the action token.
 - A write through a shared mapping of the file need not move its times until the pages are flushed, so a mapped writer can
   change bytes the hash reads without moving the stamp.
 - On Windows a holder with the right to write attributes can set the file's times, the change time included, back to an
