@@ -43,8 +43,6 @@ inline constexpr std::chrono::milliseconds kTransportDrainAllowance{500};
 inline constexpr std::chrono::seconds kClaimTtl{120};
 /// Slack kept between the end of a send and the end of its claim.
 inline constexpr std::chrono::seconds kClaimMargin{5};
-/// How long a request waits after a send that had no effect (a fixed hold, not Retry-After).
-inline constexpr std::chrono::seconds kRetryHold{60};
 /// How long a request waits after a send-time check held it (paused connection, store down).
 inline constexpr std::chrono::seconds kHeldCheckDelay{60};
 /// Most requests one sender tick claims, so the stop flag and the leader check run between batches.

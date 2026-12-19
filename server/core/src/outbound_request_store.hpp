@@ -88,10 +88,14 @@ public:
     // --- the sender's writes (PR 1.6). Every timestamp is the database's; `ttl` and the delays
     // --- are durations the database adds to its own `now()`.
 
-    /// Claims the oldest due `pending` or `retry_wait` request that has not expired: state
-    /// `sending`, a new attempt token, `attempt_no` plus one, a claim that ends `ttl` from now.
-    /// Returns it WITH its variables (the sender is their only reader), or nullopt when none is due
-    /// or the fence is lost.
+    /// Claims the oldest due `pending` or `retry_wait` request that has not expired, of a
+    /// connection that has no request `sending`: state `sending`, a new attempt token, `attempt_no`
+    /// plus one, a claim that ends `ttl` from now. Returns it WITH its variables (the sender is
+    /// their only reader), or nullopt when none is due or the fence is lost. At most one request
+    /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
+    /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
+    /// expired still counts, because its sender may still be sending: the connection is used
+    /// again only after `reclaim_expired` has resolved it.
     [[nodiscard]] Result<std::optional<RequestRecord>>
     claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
@@ -101,9 +105,10 @@ public:
     [[nodiscard]] Result<bool> record_send_intent(std::string_view id, std::string_view token,
                                                   const LeaderFence& fence);
     /// Ends the claim after a send: the new state, `audit_owed` set, the attempt's result stored,
-    /// in one transaction. false means stale (the token is not current, the request is not
-    /// `sending`, or the fence is lost): nothing changed, and the caller records the result with
-    /// record_late_result.
+    /// and for a delivery the vendor's reference (never empty, at most kMaxExternalRefBytes; a
+    /// reference on any other state is refused), in one transaction. false means stale (the token
+    /// is not current, the request is not `sending`, or the fence is lost): nothing changed, and
+    /// the caller records the result with record_late_result.
     [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
                                       const SettleSpec& spec, const LeaderFence& fence);
     /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. false as
