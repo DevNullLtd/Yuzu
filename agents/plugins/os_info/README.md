@@ -37,6 +37,16 @@ flowchart LR
   WIN & MAC & LIN --> ROWS["key|value rows + typed status (fact actions)"] --> RS[("ResponseStore")] --> API["REST /api/responses, live JSON"]
 ```
 
+### What you can decide with it
+
+| Question | Where the answer is | What it does not tell you |
+|---|---|---|
+| Which release is this device on, as the vendor names it? | `os_display_version` row `os_display_version\|<value>` | The kernel or the build (`os_version`, `os_build`). `-` with status `OK` means the system defines no such field; `-` with `CONSTRAINED` means the read failed |
+| Which time zone is it set to? | `timezone` row `timezone\|<name>` | A UTC offset or an abbreviation. A Windows name (`GMT Standard Time`) and an IANA name for the same place are different strings |
+| When did it last start? | `last_boot` row `last_boot_epoch\|<unix seconds>` | Why it started. The value also moves when the system clock is stepped, and on Linux in a container it is the host's boot time |
+| When was the operating system installed? | `install_date` row `install_date_epoch\|<unix seconds>` | An installer record on Linux or macOS: Linux gives the root filesystem's creation time and macOS the last Setup Assistant completion. Windows rewrites its value at each feature update |
+| Why is a fact `-`? | The result status: `CONSTRAINED` with `<os>:os_info:<fact>:<cause>` names the cause | A `-` the system defines no value for carries no cause and status `OK` |
+
 ## OS capability
 
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
@@ -54,7 +64,7 @@ flowchart LR
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
 | Windows | agent service account — registered as **LocalSystem** today (#1442; `docs/agent-privilege-model.md` Correction, 2026-07-03) | None — `os_info.*` row is `default` (`docs/agent-privilege-model.md:84`) | 2026-09-07, bare-metal, `SYSTEM` (windows.txt sample stamp) | `os_name` and `os_build` fall back to their literals (`Windows`, `unknown`) for a refused value; a fact action answers `-` with a constrained status and `windows:os_info:<fact>:win32_<n>` |
-| macOS | agent LaunchDaemon — runs as **root** today (no `UserName` key; `docs/agent-privilege-model.md` TL;DR) | None — `os_info.*` row is `default` | 2026-09-07, bare-metal, euid 501 (jsmith) — the capture ran **unprivileged**, not as the deployed root daemon (macos.txt sample stamp) | the affected field falls back to its literal (`unknown`, or the bare `macOS` name); a fact action answers `-` with a constrained status and `macos:os_info:<fact>:errno_<n>` |
+| macOS | agent LaunchDaemon — runs as **root** today (no `UserName` key; `docs/agent-privilege-model.md` TL;DR) | None — `os_info.*` row is `default` | 2026-12-19, bare-metal, euid 501 — the capture ran **unprivileged**, not as the deployed root daemon (macos.txt sample stamp) | the affected field falls back to its literal (`unknown`, or the bare `macOS` name); a fact action answers `-` with a constrained status and `macos:os_info:<fact>:errno_<n>` |
 | Linux | agent daemon — unprivileged `yuzu` account by design (`docs/agent-privilege-model.md` TL;DR); `os_info.*` needs nothing beyond default | None | 2026-09-06, container, euid 0 — the capture ran as **root**, not the intended unprivileged account (linux.txt sample stamp) | the affected field falls back to its literal (`unknown`, or the bare `Linux` name); a fact action answers `-` with a constrained status and `linux:os_info:<fact>:errno_<n>` |
 
 None — every leg reads native OS surfaces in-process (files, the bounded registry read, sysctl, `uname`, `readlink`, `stat`, `statx`); zero subprocesses anywhere. No network access.
