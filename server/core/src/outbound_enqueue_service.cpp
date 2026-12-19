@@ -23,14 +23,6 @@ constexpr std::string_view kPlaceholderWireKey = "000000000000000000000000000000
 /// Hex characters of the payload digest an audit row shows.
 constexpr std::size_t kDigestPrefixChars = 16;
 
-bool allows(const Connection& connection, const std::string& pack, const std::string& id) {
-    for (const auto& ref : connection.spec.allowed) {
-        if (ref.pack == pack && ref.id == id)
-            return true;
-    }
-    return false;
-}
-
 } // namespace
 
 OutboundEnqueueService::OutboundEnqueueService(SubmitBackend& backend,
@@ -84,7 +76,7 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
                                                                       : E::Unavailable);
     if (connection->paused)
         return refuse(E::ConnectionPaused);
-    if (!allows(*connection, request.pack, request.definition_id))
+    if (!connection->allows(request.pack, request.definition_id))
         return refuse(E::DefinitionNotAllowed);
 
     // 5. The variables, and one dry render so a request the renderer would refuse is refused now.

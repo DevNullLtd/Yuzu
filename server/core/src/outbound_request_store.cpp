@@ -12,6 +12,8 @@
 #include <string>
 #include <utility>
 
+#include "leader_elector.hpp"
+#include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
@@ -743,6 +745,393 @@ OutboundRequestStore::expire_due(std::size_t limit) {
         refresh_gauges();
     }
     return ids;
+}
+
+// --- the sender's writes (PR 1.6) ------------------------------------------------------------
+
+namespace {
+
+/// The leader fence of `fence` as an SQL boolean, composed into the writing statement itself.
+std::string fence_sql(const LeaderFence& fence) {
+    return LeaderElector::epoch_fence_sql(fence.lock_name, fence.epoch);
+}
+
+/// Run `fn` in one write transaction with the three bounds set. Unavailable when no transaction
+/// began, the fault `fn` set when it returned false, DbError otherwise.
+template <class Fn> std::expected<void, Error> in_write_txn(pg::PgPool& pool, Fn&& fn) {
+    bool ran = false;
+    Error fault = Error::DbError;
+    const bool committed = pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
+        ran = true;
+        if (!set_write_bounds(conn)) {
+            fault = Error::Unavailable;
+            return false;
+        }
+        return fn(conn, fault);
+    });
+    if (committed)
+        return {};
+    return std::unexpected(ran ? fault : Error::Unavailable);
+}
+
+bool ids_ok(std::string_view id, std::string_view token) {
+    return is_uuid_text(id) && is_uuid_text(token);
+}
+
+/// A statement with a RETURNING of one column: the number of rows, or nullopt (the fault is set).
+std::optional<int> returning_rows(const pg::PgResult& res, const char* step, Error& fault) {
+    if (res.status() != PGRES_TUPLES_OK) {
+        statement_failed(res, step, fault);
+        return std::nullopt;
+    }
+    return PQntuples(res.get());
+}
+
+/// "attempt row exists for the request's current token", as an SQL predicate on alias `r`.
+constexpr const char* kHadIntent =
+    "EXISTS (SELECT 1 FROM outbound_request_store.attempt a WHERE a.request_id = r.id AND "
+    "a.attempt_token = r.attempt_token)";
+
+} // namespace
+
+OutboundRequestStore::Result<std::optional<RequestRecord>>
+OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (ttl < std::chrono::seconds{1})
+        return std::unexpected(Error::BadTtl);
+    std::optional<RequestRecord> claimed;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // One statement: pick the oldest due row (a row another transaction holds is skipped),
+        // claim it and return it, all under the epoch fence. The clock is now().
+        const std::string sql =
+            "UPDATE outbound_request_store.request SET state = 'sending', "
+            "attempt_token = gen_random_uuid(), "
+            "claim_expires_at = now() + make_interval(secs => $1::double precision), "
+            "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
+            "SELECT id FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
+            "AND next_attempt_at <= now() AND expires_at > now() ORDER BY next_attempt_at, "
+            "created_at LIMIT 1 FOR UPDATE SKIP LOCKED) AND state IN ('pending','retry_wait') "
+            "AND " +
+            fence_sql(fence) + " RETURNING " + record_columns(true);
+        const pg::PgResult res = pg::exec_params(
+            conn, sql.c_str(), std::vector<std::string>{std::to_string(ttl.count())});
+        const auto rows = returning_rows(res, "claim failed", fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true;
+        auto record = *rows == 1 ? parse_record(res, 0) : std::nullopt;
+        if (!record) {
+            spdlog::error("outbound_request_store: the claim answered an unexpected row");
+            return false;
+        }
+        claimed = std::move(*record);
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (claimed) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "sending"}}).increment();
+        refresh_gauges();
+    }
+    return claimed;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_send_intent(std::string_view id, std::string_view token,
+                                         const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    bool inserted = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The row is locked first, so a reclaim that checks for an attempt row either sees this
+        // insert or finds the row locked and skips it; the same statement checks the token, the
+        // claim's expiry and the fence. A token has one intent: a second insert does nothing.
+        const std::string sql =
+            "WITH locked AS (SELECT id, attempt_token, attempt_no FROM "
+            "outbound_request_store.request WHERE id = $1::uuid AND attempt_token = $2::uuid AND "
+            "state = 'sending' AND claim_expires_at > now() AND " +
+            fence_sql(fence) +
+            " FOR UPDATE) INSERT INTO outbound_request_store.attempt (request_id, attempt_token, "
+            "attempt_no) SELECT id, attempt_token, attempt_no FROM locked "
+            "ON CONFLICT DO NOTHING RETURNING request_id";
+        const pg::PgResult res = pg::exec_params(
+            conn, sql.c_str(), std::vector<std::string>{std::string{id}, std::string{token}});
+        const auto rows = returning_rows(res, "send intent failed", fault);
+        if (!rows)
+            return false;
+        inserted = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return inserted;
+}
+
+OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view id,
+                                                                std::string_view token,
+                                                                const SettleSpec& spec,
+                                                                const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::Sending, spec.to) || spec.result.empty() ||
+        spec.result.size() > 64 || spec.reason.empty() || spec.reason.size() > 128 ||
+        (spec.to != RequestState::RetryWait && spec.delay.count() != 0) || spec.delay.count() < 0)
+        return std::unexpected(Error::DbError);
+    bool settled = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const std::string sql =
+            "UPDATE outbound_request_store.request SET state = $3, outcome = $4, "
+            "outcome_reason = $5, next_attempt_at = CASE WHEN $6::double precision IS NULL THEN "
+            "next_attempt_at ELSE now() + make_interval(secs => $6::double precision) END, "
+            "audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND " +
+            fence_sql(fence) + " RETURNING id";
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::optional<std::string>>{
+                                std::string{id}, std::string{token},
+                                std::string{state_name(spec.to)}, spec.result, spec.reason,
+                                spec.to == RequestState::RetryWait
+                                    ? std::optional<std::string>{std::to_string(spec.delay.count())}
+                                    : std::nullopt});
+        const auto rows = returning_rows(res, "settle failed", fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true; // stale: nothing changed, nothing to roll back
+        // The attempt's own result, in the same transaction. A send intent exists for every
+        // settle; one that does not is refused, and the claim then ends by reclaim.
+        const pg::PgResult attempt = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.attempt SET result = $3, settled_at = now() WHERE "
+            "request_id = $1::uuid AND attempt_token = $2::uuid AND result IS NULL RETURNING "
+            "request_id",
+            std::vector<std::string>{std::string{id}, std::string{token}, spec.result});
+        const auto attempt_rows = returning_rows(attempt, "attempt result failed", fault);
+        if (!attempt_rows)
+            return false;
+        if (*attempt_rows != 1) {
+            spdlog::error("outbound_request_store: a settle found no open attempt row; refused");
+            return false;
+        }
+        settled = true;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (settled) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(spec.to)}}})
+                .increment();
+        refresh_gauges();
+    }
+    return settled;
+}
+
+OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::string_view id,
+                                                                        std::string_view token,
+                                                                        const ReleaseSpec& spec,
+                                                                        const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    if ((spec.to != RequestState::RetryWait && spec.to != RequestState::Dead) ||
+        !transition_allowed(RequestState::Sending, spec.to) || spec.reason.empty() ||
+        spec.reason.size() > 128 || spec.delay.count() < 0)
+        return std::unexpected(Error::DbError);
+    bool released = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // A request with an attempt row is never released: it may have been sent, so only a
+        // settle or the reclaim ends it.
+        const std::string sql =
+            "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = $4, "
+            "next_attempt_at = CASE WHEN $3 = 'retry_wait' THEN now() + make_interval(secs => "
+            "$5::double precision) ELSE r.next_attempt_at END, audit_owed = r.audit_owed OR "
+            "$6::boolean, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "WHERE r.id = $1::uuid AND r.attempt_token = $2::uuid AND r.state = 'sending' AND "
+            "NOT " +
+            std::string{kHadIntent} + " AND " + fence_sql(fence) + " RETURNING r.id";
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::string>{std::string{id}, std::string{token},
+                                                     std::string{state_name(spec.to)}, spec.reason,
+                                                     std::to_string(spec.delay.count()),
+                                                     spec.audit_owed ? "t" : "f"});
+        const auto rows = returning_rows(res, "release failed", fault);
+        if (!rows)
+            return false;
+        released = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (released) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(spec.to)}}})
+                .increment();
+        refresh_gauges();
+    }
+    return released;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_late_result(std::string_view id, std::string_view token,
+                                         std::string_view result) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    if (result.empty() || result.size() > 64)
+        return std::unexpected(Error::DbError);
+    bool stored = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // Not fenced: it records what a former leader's send returned. Insert-only: a result
+        // that is set is never replaced, and no request row is touched.
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.attempt SET result = $3, late_result = true, "
+            "settled_at = now() WHERE request_id = $1::uuid AND attempt_token = $2::uuid AND "
+            "result IS NULL RETURNING request_id",
+            std::vector<std::string>{std::string{id}, std::string{token}, std::string{result}});
+        const auto rows = returning_rows(res, "late result failed", fault);
+        if (!rows)
+            return false;
+        stored = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return stored;
+}
+
+OutboundRequestStore::Result<ReclaimCounts>
+OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    limit = std::min(limit, kMaxRequestPage);
+    ReclaimCounts counts;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // Two statements. The first takes the row locks (a row another transaction holds, such as
+        // a send intent in progress, is skipped); the second takes its snapshot after the locks
+        // are held, so an attempt row committed before the lock is seen and no intent can start
+        // on a row this statement holds.
+        const std::string pick =
+            "SELECT id::text FROM outbound_request_store.request WHERE state = 'sending' AND "
+            "claim_expires_at <= now() AND " +
+            fence_sql(fence) +
+            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";
+        const pg::PgResult due =
+            pg::exec_params(conn, pick.c_str(), std::vector<std::string>{std::to_string(limit)});
+        const auto due_rows = returning_rows(due, "reclaim pick failed", fault);
+        if (!due_rows)
+            return false;
+        if (*due_rows == 0)
+            return true;
+        std::vector<std::string_view> ids;
+        for (int row = 0; row < *due_rows; ++row) {
+            if (!is_uuid_text(text_at(due, row, 0))) {
+                spdlog::error("outbound_request_store: the reclaim answered an unexpected row");
+                return false;
+            }
+            ids.push_back(text_at(due, row, 0));
+        }
+        const std::string move =
+            std::string{"UPDATE outbound_request_store.request r SET state = CASE WHEN "} +
+            kHadIntent +
+            " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN " +
+            kHadIntent +
+            " THEN 'claim_lost_after_intent' ELSE 'claim_lost_before_intent' END, "
+            "next_attempt_at = CASE WHEN " +
+            kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
+            kHadIntent +
+            ", attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "WHERE r.id = ANY($1::uuid[]) AND r.state = 'sending' AND r.claim_expires_at <= now() "
+            "AND " +
+            fence_sql(fence) + " RETURNING r.state";
+        const pg::PgResult res =
+            pg::exec_params(conn, move.c_str(), std::vector<std::string>{pg::to_text_array(ids)});
+        const auto rows = returning_rows(res, "reclaim failed", fault);
+        if (!rows)
+            return false;
+        for (int row = 0; row < *rows; ++row) {
+            if (text_at(res, row, 0) == "needs_resolution")
+                ++counts.ambiguous;
+            else
+                ++counts.unsent;
+        }
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (counts.unsent + counts.ambiguous > 0) {
+        if (metrics_) {
+            if (counts.unsent > 0)
+                metrics_->counter(kRequestsMetric, {{"state", "retry_wait"}})
+                    .increment(static_cast<double>(counts.unsent));
+            if (counts.ambiguous > 0)
+                metrics_->counter(kRequestsMetric, {{"state", "needs_resolution"}})
+                    .increment(static_cast<double>(counts.ambiguous));
+        }
+        refresh_gauges();
+    }
+    return counts;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attempt_no) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    bool cleared = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.request SET audit_owed = false WHERE id = $1::uuid AND "
+            "audit_owed AND attempt_no = $2::integer RETURNING id",
+            std::vector<std::string>{std::string{id}, std::to_string(attempt_no)});
+        const auto rows = returning_rows(res, "audit flag failed", fault);
+        if (!rows)
+            return false;
+        cleared = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (cleared)
+        refresh_gauges();
+    return cleared;
+}
+
+OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owed() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), "SELECT count(*) FROM outbound_request_store.request WHERE audit_owed",
+        std::vector<std::string>{});
+    const auto n = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 ? int_at(res, 0, 0)
+                                                                                : std::nullopt;
+    if (!n) {
+        spdlog::error("outbound_request_store: {}", failure(res, "audit count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return *n;
 }
 
 } // namespace yuzu::server::outbound

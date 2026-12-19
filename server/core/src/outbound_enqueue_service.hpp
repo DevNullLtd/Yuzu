@@ -60,7 +60,8 @@ struct SubmitAuditRow {
     std::string principal;
     std::string correlation_id;
     std::string action;
-    std::string result; ///< "attempted", "success" or "failure"
+    /// "attempted", "success" or "failure"; the sender also writes "held", "denied" and "recorded".
+    std::string result;
     std::string target_id;
     std::string detail;
 };

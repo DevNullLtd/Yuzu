@@ -69,6 +69,30 @@ covers the new tables. Nothing submits a request and nothing sends one yet, so t
 in this release. `/health` and `/readyz` report the store as `outbound_request_store`. See
 [outbound requests](../outbound-requests.md).
 
+## Behaviour change: the outbound sender starts (leader only)
+
+The server now runs one extra background thread, the outbound sender, on the leader only
+(`outbound_request.deliver`). Nothing can submit a request yet, so a running server sends nothing and
+the queue stays empty. What changes on upgrade:
+
+- **Metrics:** new `yuzu_server_outbound_*` series are created at 0: refusals by reason, stale
+  settlements, reclaims by kind, send status classes, the `audit_owed` gauge, and the two credential
+  counters `yuzu_server_outbound_credential_unavailable_total` and
+  `yuzu_server_outbound_credential_binding_mismatch_total` (see
+  [metrics](metrics.md)). There is no alert rule for them yet.
+- **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
+  `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
+  SIEM mapping. Nothing writes them until a request can be submitted. See
+  [audit log](audit-log.md).
+- **Shutdown:** stopping the server waits for a send in flight; that wait is designed to be about 31 seconds (the 30 second send deadline plus a 500 ms drain wait), not a bound: local work such as a CA bundle load can add to it.
+- **Network:** once requests can be sent, the leader makes outbound HTTPS connections to each
+  connection's host and port. Allow the egress from every replica: only the current leader sends, so
+  the source address changes on a failover.
+- **Rolling upgrade:** until the releases that add the reconciler and the submit surface (see the outbound sender page), upgrade all replicas together or drain the queue first.
+  A changed pack digest or definition ends queued requests `dead`.
+
+See [outbound sender](../outbound-sender.md).
+
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
