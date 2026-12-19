@@ -703,9 +703,16 @@ TEST_CASE("a descriptor number that was closed or names another file is refused"
     CHECK(reused.outcome == DescriptorHashOutcome::descriptor_reused);
     CHECK(reused.hex.empty());
 
-    const std::uint64_t number = first.number();
-    first.fd.reset(); // closed
-    const auto closed = yuzu::agent::hash_open_descriptor(request_for(number, listed), 20s);
+    // The hash asks in this process, and its own opens of /proc, the process directory and the descriptor
+    // directory take the lowest numbers free: a number just closed here could be one of them before the pin.
+    // A number from a floor above those is not taken by the call, so closing it is a closed descriptor.
+    yuzu::agent::ScopedFd high{::fcntl(second.fd.get(), F_DUPFD_CLOEXEC, 100)};
+    REQUIRE(high.valid());
+    const std::uint64_t number = static_cast<std::uint64_t>(high.get());
+    const Listed high_listed = list_own_descriptor(number);
+    REQUIRE(high_listed.found);
+    high.reset(); // closed
+    const auto closed = yuzu::agent::hash_open_descriptor(request_for(number, high_listed), 20s);
     CHECK(closed.outcome == DescriptorHashOutcome::descriptor_closed);
 }
 
