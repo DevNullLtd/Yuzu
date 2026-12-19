@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "files_action_mounts.hpp"
+#include "mount_table_fixtures.hpp"
 
 #include <network_fstype.hpp>
 #if !defined(_WIN32)
@@ -97,6 +98,22 @@ TEST_CASE("files mounts list: a table with a row that does not parse is an empty
         CHECK(refused.mounts.empty()); // the mounts of the rows that did parse are discarded: the table is not trusted
         CHECK_FALSE(refused.complete);
     }
+}
+
+TEST_CASE("files mounts list: 16,385 network mounts are an empty, incomplete list and 16,384 a complete one",
+          "[files_mounts][mount_table]") {
+    // MUTATION: mount_list_from(true, ...) over the reader's answer keeps the mounts of a read that passed the bound.
+    const auto list_of = [](const std::string& table) {
+        const auto read = yuzu::test::listed_read_of(table);
+        return mounts::mount_list_from(read.complete, read.mounts);
+    };
+    constexpr auto kCap = yuzu::shared::fs_walk::kMaxKeptMounts;
+    const auto over = list_of(yuzu::test::network_mount_lines(kCap + 1));
+    CHECK(over.mounts.empty());
+    CHECK_FALSE(over.complete);
+    const auto at = list_of(yuzu::test::network_mount_lines(kCap));
+    CHECK(at.mounts.size() == kCap);
+    CHECK(at.complete);
 }
 #endif
 
