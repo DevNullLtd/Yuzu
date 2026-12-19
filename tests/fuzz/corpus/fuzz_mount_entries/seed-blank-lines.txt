@@ -1,6 +1,5 @@
 
 
-22 1 8:1 / / rw - ext4 /dev/sda1 rw
 
-30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw
+
 
