@@ -14,7 +14,8 @@
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value
- * The four last actions answer exactly one row and a typed result status.
+ * The four last actions answer exactly one row and a typed result status. On Windows os_name and
+ * os_build keep their fallback row for a registry value that failed and set a constrained status.
  */
 
 #include "os_info_parsers.hpp"
@@ -217,14 +218,18 @@ constexpr std::string_view kOsLeg = "macos";
 constexpr std::string_view kOsLeg = "linux";
 #endif
 
+void set_constrained(yuzu::CommandContext& ctx, std::string_view fact, std::string_view cause) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          yuzu::os_info::fact_token(kOsLeg, fact, cause));
+}
+
 // A fact action's answer: exactly one key|value row (`-` for no value), then the typed status.
 void emit_fact(yuzu::CommandContext& ctx, std::string_view fact, const yuzu::os_info::Fact& f) {
     ctx.write_output(yuzu::os_info::fact_row(fact, f.value));
     if (f.cause.empty())
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
     else
-        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              yuzu::os_info::fact_token(kOsLeg, fact, f.cause));
+        set_constrained(ctx, fact, f.cause);
 }
 
 // ── os_name action ──────────────────────────────────────────────────────────
@@ -247,6 +252,9 @@ int do_os_name(yuzu::CommandContext& ctx) {
     if (!read_current_version(ctx, v))
         return 1;
     ctx.write_output(std::format("os_name|{}", yuzu::os_info::windows_os_name(v)));
+    // A failed value still writes its fallback row; the status says the row is a fallback.
+    if (const auto cause = yuzu::os_info::windows_os_name_cause(v); !cause.empty())
+        set_constrained(ctx, "os_name", cause);
 
 #else
     ctx.write_output("os_name|unknown");
@@ -325,6 +333,8 @@ int do_os_build(yuzu::CommandContext& ctx) {
     if (!read_current_version(ctx, v))
         return 1;
     ctx.write_output(std::format("os_build|{}", yuzu::os_info::windows_os_build(v)));
+    if (const auto cause = yuzu::os_info::windows_os_build_cause(v); !cause.empty())
+        set_constrained(ctx, "os_build", cause);
 
 #else
     ctx.write_output("os_build|unknown");
