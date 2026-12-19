@@ -17,8 +17,11 @@
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.hpp>
 
+#include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -94,6 +97,16 @@ std::string mac_version_field(std::string_view plist, std::string_view plist_key
             return sysctl_v;
     }
     return std::string(literal_fallback);
+}
+
+// Unix seconds of the last boot (sysctl KERN_BOOTTIME), shared by uptime and last_boot.
+std::optional<long long> mac_boot_time() {
+    struct timeval boottime{};
+    size_t len = sizeof(boottime);
+    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+    if (sysctl(mib, 2, &boottime, &len, nullptr, 0) != 0)
+        return std::nullopt;
+    return static_cast<long long>(boottime.tv_sec);
 }
 #endif
 
@@ -363,12 +376,8 @@ int do_uptime(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(__APPLE__)
-    struct timeval boottime{};
-    size_t len = sizeof(boottime);
-    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
-    if (sysctl(mib, 2, &boottime, &len, nullptr, 0) == 0) {
-        seconds = static_cast<long long>(std::time(nullptr) - boottime.tv_sec);
-    }
+    if (const auto boot = mac_boot_time())
+        seconds = static_cast<long long>(std::time(nullptr)) - *boot;
 
 #elif defined(_WIN32)
     seconds = static_cast<long long>(GetTickCount64() / 1000);
@@ -475,6 +484,71 @@ int do_timezone(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── last_boot action ────────────────────────────────────────────────────────
+// Unix seconds of the last boot. Stable between reads: it moves only on a restart or when the
+// system clock is stepped, unlike an uptime subtracted from "now".
+
+#ifdef __linux__
+constexpr std::size_t kProcStatCap = 1024 * 1024; // the `intr` line grows with the CPU count
+
+yuzu::os_info::Fact linux_last_boot() {
+    const auto r = yuzu::shared::read_file_no_follow("/proc/stat", kProcStatCap);
+    if (!r.ok())
+        return {{}, read_failure_cause(r)};
+    const auto btime = yuzu::os_info::parse_proc_stat_btime(r.data);
+    if (!btime)
+        return {{}, "bad_value"};
+    return {std::to_string(*btime), {}};
+}
+#endif
+
+#ifdef _WIN32
+// NtQuerySystemInformation(SystemTimeOfDayInformation), loaded from ntdll like RtlGetVersion: an
+// in-memory kernel query that takes no bounded wrapper. Layout of the 48 bytes: BootTime at
+// offset 0, BootTimeBias at offset 32, both 64-bit FILETIME ticks.
+using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+constexpr ULONG kSystemTimeOfDayInformation = 3;
+
+yuzu::os_info::Fact windows_last_boot() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto fn = ntdll ? reinterpret_cast<NtQuerySystemInformationFn>(
+                                GetProcAddress(ntdll, "NtQuerySystemInformation"))
+                          : nullptr;
+    if (!fn)
+        return {{}, "win32_" + std::to_string(ERROR_PROC_NOT_FOUND)};
+    alignas(8) unsigned char info[48]{};
+    ULONG returned = 0;
+    if (fn(kSystemTimeOfDayInformation, info, sizeof(info), &returned) != 0 ||
+        returned < sizeof(info))
+        return {{}, "bad_value"};
+    std::int64_t boot_time = 0, boot_time_bias = 0;
+    std::memcpy(&boot_time, info, sizeof(boot_time));
+    std::memcpy(&boot_time_bias, info + 32, sizeof(boot_time_bias));
+    const auto unix_seconds = yuzu::os_info::filetime_to_unix_seconds(boot_time - boot_time_bias);
+    if (!unix_seconds)
+        return {{}, "bad_value"};
+    return {std::to_string(*unix_seconds), {}};
+}
+#endif
+
+int do_last_boot(yuzu::CommandContext& ctx) {
+    yuzu::os_info::Fact f;
+#ifdef __linux__
+    f = linux_last_boot();
+
+#elif defined(__APPLE__)
+    if (const auto boot = mac_boot_time())
+        f.value = std::to_string(*boot);
+    else
+        f.cause = "bad_value";
+
+#elif defined(_WIN32)
+    f = windows_last_boot();
+#endif
+    emit_fact(ctx, "last_boot_epoch", f);
+    return 0;
+}
+
 // ABI4 capability declarations (#2204). Every leg is now native in-process:
 // Linux and Windows read native kernel/OS surfaces throughout (sysfs/proc
 // reads, uname(2), bounded registry reads, RtlGetVersion, GetNativeSystemInfo,
@@ -542,6 +616,18 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "bounded registry read: TimeZoneInformation TimeZoneKeyName",
          "the name is the operating system's own; Windows names are not IANA names"},
     },
+    {
+        /* .action      = */ "last_boot",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/stat btime",
+         "moves only on a restart or when the system clock is stepped"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(2) KERN_BOOTTIME",
+         "moves only on a restart or when the system clock is stepped"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "NtQuerySystemInformation SystemTimeOfDayInformation",
+         "moves only on a restart or when the system clock is stepped"},
+    },
 };
 
 } // namespace
@@ -557,7 +643,7 @@ public:
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"os_name", "os_version", "os_build",
                                      "os_arch", "uptime",     "os_display_version", "timezone",
-                                     nullptr};
+                                     "last_boot", nullptr};
         return acts;
     }
 
@@ -589,6 +675,8 @@ public:
             return do_os_display_version(ctx);
         if (action == "timezone")
             return do_timezone(ctx);
+        if (action == "last_boot")
+            return do_last_boot(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;

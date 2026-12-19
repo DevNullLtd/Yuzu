@@ -74,6 +74,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -346,6 +347,34 @@ TEST_CASE("os_info plugin: timezone reads the /etc/localtime link target",
         yuzu::os_info::zone_from_localtime_target(std::string_view(buf, static_cast<std::size_t>(n)));
     REQUIRE_FALSE(expected.empty());
     CHECK(run_fact_action("timezone", "timezone") == expected);
+}
+
+TEST_CASE("os_info plugin: last_boot is the kernel boot time and does not move between calls",
+          "[agent][os_info][wave3_pr31]") {
+    struct timeval boottime{};
+    size_t len = sizeof(boottime);
+    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+    REQUIRE(sysctl(mib, 2, &boottime, &len, nullptr, 0) == 0);
+    const auto first = run_fact_action("last_boot", "last_boot_epoch");
+    CHECK(first == std::to_string(boottime.tv_sec));
+    CHECK(run_fact_action("last_boot", "last_boot_epoch") == first);
+}
+
+TEST_CASE("os_info plugin: the five existing actions keep their keys",
+          "[agent][os_info][wave3_pr31]") {
+    auto plugin = load_plugin("os_info");
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const auto& [action, key, rows] :
+         {std::tuple{"os_name", "os_name|", 1}, std::tuple{"os_version", "os_version|", 2},
+          std::tuple{"os_build", "os_build|", 1}, std::tuple{"os_arch", "os_arch|", 1},
+          std::tuple{"uptime", "uptime_seconds|", 2}}) {
+        auto result = dispatcher.run(plugin.descriptor, action);
+        CHECK(result.rc == 0);
+        CHECK(result.captured.find(key) != std::string::npos);
+        CHECK(std::count(result.captured.begin(), result.captured.end(), '\n') + 1 -
+                  (result.captured.ends_with('\n') ? 1 : 0) ==
+              rows);
+    }
 }
 
 TEST_CASE("processes plugin: list enumerates this process, skips pid 0, sorts ascending by pid",
