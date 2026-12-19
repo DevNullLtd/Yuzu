@@ -1265,7 +1265,7 @@ yuzu::agent::win::AdapterList windows_adapter_fixture() {
     ethernet.gateways = {"", "192.0.2.1", "192.0.2.2"};
     ethernet.dns_servers = {{"192.0.2.53", 4, 0}, {"", 4, 0}, {"2001:db8::53", 6, 0}};
 
-    Adapter wifi; // down, unknown speed, an address longer than six bytes, no gateway
+    Adapter wifi; // down, unknown speed, an eight-byte address (reads `-`), no gateway
     wifi.friendly_name = "Wi-Fi";
     wifi.if_type = 71;
     wifi.oper_status = 2;
@@ -1294,7 +1294,7 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
     CHECK(adapters.rc == 0);
     CHECK(adapters.rows == std::vector<std::string>{
                                "adapter|Ethernet|00:00:5E:00:53:AB|1000|up",
-                               "adapter|Wi-Fi|0A:BB:CC:DD:EE:FF|18446744073709|down",
+                               "adapter|Wi-Fi|-|18446744073709|down",
                                "adapter|Short|-|0|up",
                            });
 
@@ -1313,6 +1313,13 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
                           "dns|Ethernet|2001:db8::53|IPv6",
                           "dns|Wi-Fi|fec0:0:0:ffff::1|IPv6",
                       });
+}
+
+TEST_CASE("format_windows_mac renders exactly six bytes, any other length is a dash",
+          "[network_config][windows]") {
+    CHECK(format_windows_mac({0x00, 0x00, 0x5e, 0x00, 0x53, 0xab}) == "00:00:5E:00:53:AB");
+    for (const std::size_t n : {0u, 5u, 8u, 20u})
+        CHECK(format_windows_mac(std::vector<std::uint8_t>(n, 0x11)) == "-");
 }
 
 TEST_CASE("windows row builders on an empty table and on a failed read",

@@ -268,10 +268,11 @@ inline bool is_listed_adapter(const yuzu::agent::win::Adapter& a) {
     return a.if_type != kIfTypeSoftwareLoopback && a.if_type != kIfTypeTunnel;
 }
 
-/// The Windows MAC rendering: uppercase, the first six bytes, '-' when shorter. Not format_mac
-/// below, which is lowercase and refuses any length but six.
+/// The Windows MAC rendering: uppercase colon-separated hex of an address of exactly six bytes,
+/// '-' for any other length, so an eight-byte or twenty-byte hardware address never reads as a
+/// six-byte MAC. Not format_mac below, which is lowercase (the same exact-six rule).
 inline std::string format_windows_mac(const std::vector<std::uint8_t>& addr) {
-    if (addr.size() < 6)
+    if (addr.size() != 6)
         return "-";
     return std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", addr[0], addr[1], addr[2],
                        addr[3], addr[4], addr[5]);
