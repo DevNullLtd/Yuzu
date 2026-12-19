@@ -103,7 +103,7 @@ struct ObjectRecord {
     /// the decoder of a relative kind accepted them): a malformed X.509 one is still a certificate and is delivered
     /// as a failed decode. false for anything else a label framed (a key body), or an item its decoder refuses: a
     /// driver delivers no row, and no bytes, of such an object.
-    bool walked_as_certificate{false};
+    bool walked_as_object{false};
     // the common columns; "unknown" or empty when the object did not give them
     std::string subject, issuer, not_before, not_after, key_alg, sig_alg;
     std::optional<std::size_t> key_bits;

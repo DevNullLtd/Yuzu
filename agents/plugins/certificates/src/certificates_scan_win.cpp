@@ -20,18 +20,13 @@
 #endif
 #include <windows.h>
 
-#include <shlobj.h> // SHGetKnownFolderPath, FOLDERID_*
-
 #include <fs_walk_win.hpp>
 
-#include <yuzu/agent/file_content_read.hpp>
 #include <yuzu/agent/win_profile_list_read.hpp>
+#include <yuzu/agent/win_volumes.hpp>
 
-#include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,18 +35,6 @@ namespace yuzu::certificates_scan {
 namespace {
 
 namespace fsw = ::yuzu::shared::fs_walk;
-
-/// A known folder as a walk path (`C:/Program Files`), or nothing when the lookup failed.
-[[nodiscard]] std::optional<std::string> known_folder(const KNOWNFOLDERID& id) {
-    PWSTR raw = nullptr;
-    const HRESULT hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &raw);
-    // CoTaskMemFree is the required deallocator, whether or not the call succeeded.
-    const std::unique_ptr<std::remove_pointer_t<PWSTR>, decltype(&::CoTaskMemFree)> owned(raw, &::CoTaskMemFree);
-    if (FAILED(hr) || raw == nullptr)
-        return std::nullopt;
-    const std::wstring_view w{raw};
-    return fsw::walk_path_from_native(fsw::wtf8_from_utf16(std::u16string(w.begin(), w.end())));
-}
 
 [[nodiscard]] DriveClass drive_class_of(fsw::DriveClass c) noexcept {
     switch (c) {
@@ -68,6 +51,8 @@ namespace fsw = ::yuzu::shared::fs_walk;
     case fsw::RootState::not_found: return ProfileRoot::absent;
     case fsw::RootState::is_link: return ProfileRoot::link;
     case fsw::RootState::not_a_directory:
+    case fsw::RootState::network_mount:
+    case fsw::RootState::permission_denied:
     case fsw::RootState::other: break;
     }
     return ProfileRoot::unknown;
@@ -76,42 +61,6 @@ namespace fsw = ::yuzu::shared::fs_walk;
 } // namespace
 
 } // namespace yuzu::certificates_scan
-
-namespace yuzu::certificates_discover {
-
-std::optional<std::string> known_folder_program_data() {
-    return ::yuzu::certificates_scan::known_folder(FOLDERID_ProgramData);
-}
-
-namespace {
-
-FileLeg win_file_leg(const std::shared_ptr<fsw::WinVolumeLegs>& legs, std::function<bool()> stop) {
-    FileLeg leg;
-    // One set of volume legs for the listing and the root check: a root is judged by the same open a listing makes.
-    leg.fs = fsw::make_fs_ops(legs, fsw::live_drive_class);
-    leg.root_state = [legs](const std::string& path) { return legs->root_state(path); };
-    leg.read_chunk = [](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
-        return yuzu::agent::chunk_of(
-            yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes, yuzu::agent::kFileContentDeadline));
-    };
-    leg.stop = std::move(stop);
-    return leg;
-}
-
-} // namespace
-
-FileLeg make_win_file_leg(std::function<bool()> stop) {
-    return win_file_leg(std::make_shared<fsw::WinVolumeLegs>(fsw::live_drive_class), std::move(stop));
-}
-
-FileLeg make_held_win_file_leg(std::function<bool()> stop) {
-    std::shared_ptr<void>& legs = walk_held_leg().take("windows", HeldLeg::Clock::now(), [] {
-        return std::static_pointer_cast<void>(std::make_shared<fsw::WinVolumeLegs>(fsw::live_drive_class));
-    });
-    return win_file_leg(std::static_pointer_cast<fsw::WinVolumeLegs>(legs), std::move(stop));
-}
-
-} // namespace yuzu::certificates_discover
 
 namespace yuzu::certificates_scan {
 
@@ -127,11 +76,28 @@ WindowsFacts read_windows_facts() {
         out.drives.push_back({letter, drive_class_of(fsw::live_drive_class(letter))});
     }
 
+    // The volume behind each letter: ONE bounded names-only listing (ADR-3008; it opens no volume), so two letters of one
+    // volume are known as one. A listing that did not answer, or did not end whole (a failed or capped enumeration), names
+    // no volume and says why; the plan then walks no drive.
+    const auto names = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
+    if (const auto gap = cd::bounded_gap(names.status)) {
+        out.volumes_cause = gap->reason.str();
+    } else if (names.enum_end != yuzu::agent::win::VolumeEnumEnd::Complete) {
+        out.volumes_cause = "read_failed";
+    } else {
+        std::vector<VolumeMounts> listed; // a volume whose mount points could not be read names no letter
+        for (const auto& v : names.volumes)
+            if (!v.unread && !v.mounts_error)
+                listed.push_back({v.name, v.mount_points});
+        for (WinDrive& drive : out.drives)
+            drive.volume = volume_of_letter(drive.letter, listed);
+    }
+
     // The profile list, whole: the plan judges it before it drops any record. One bounded call (ADR-3008): a call that
     // did not answer is a failed list, and its coverage names the cause.
     const auto listing = yuzu::agent::win::read_profile_list(yuzu::agent::win::kProfileListDeadline);
     if (const auto gap = cd::bounded_gap(listing.status)) {
-        out.profiles.cause = gap->reason;
+        out.profiles.cause = gap->reason.str();
         return out;
     }
     out.profiles.root_rc = listing.root_rc;
@@ -157,10 +123,10 @@ ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& fa
         in.windows = facts(); // the snapshot the walk already read
     else
         in.windows = read_windows_facts();
-    in.program_data = known_folder(FOLDERID_ProgramData);
-    in.program_files = known_folder(FOLDERID_ProgramFilesX64);
-    in.program_files_x86 = known_folder(FOLDERID_ProgramFilesX86);
-    if (const auto windows = known_folder(FOLDERID_Windows); windows && windows->size() >= 2 && (*windows)[1] == ':')
+    in.program_data = cd::known_folder(cd::KnownFolder::program_data);
+    in.program_files = cd::known_folder(cd::KnownFolder::program_files);
+    in.program_files_x86 = cd::known_folder(cd::KnownFolder::program_files_x86);
+    if (const auto windows = cd::known_folder(cd::KnownFolder::windows); windows && windows->size() >= 2 && (*windows)[1] == ':')
         in.system_drive = windows->substr(0, 2);
     in.make_leg = [&ctx](std::vector<std::string>) { return cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace); };
     return in;

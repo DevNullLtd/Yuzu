@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -58,7 +59,7 @@ namespace cd = ::yuzu::certificates_discover;
         return sc::decode_ssh(bytes);
     case sc::Kind::openpgp:
         return sc::decode_openpgp(bytes, [](std::span<const unsigned char> d) {
-            return ::yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
+            return ::yuzu::cert_x509::digest_hex(EVP_sha1(), d);
         });
     case sc::Kind::crl:
         return stamped(sc::decode_crl(bytes));
@@ -89,8 +90,9 @@ namespace cd = ::yuzu::certificates_discover;
 // parser of a FileRoot. The file's text is read by the decoders' own grammars (cert_ssh.hpp, cert_openpgp.hpp,
 // cert_keybox.hpp); this adapter only maps what they return onto file objects and coverage gaps:
 //  - an object is a refused item NEVER: a line or packet the decoder refuses is counted, never delivered, and makes
-//    the file `partial` (`unreadable_file` for a malformed one, `format_unsupported` for a key type, key version or
-//    algorithm this build does not read);
+//    the file `partial` (`unreadable_file` for a malformed one, `format_unsupported` for a key type this build does
+//    not read). An OpenPGP certificate of a version or algorithm the decoder does not read is not refused: it is
+//    delivered with decode `unsupported`, and it is no gap;
 //  - a tag 5 or 7 packet in any stream of an OpenPGP file, and a secret blob of a keybox, means NO object from the
 //    file (`partial` with `format_unsupported`);
 //  - an OpenPGP or keybox object is marked `needs_whole_file`: it is delivered only from a read that covered the file
@@ -107,14 +109,6 @@ enum class KeyFormat : std::uint8_t { ssh, openpgp, keybox };
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
 namespace detail {
-
-[[nodiscard]] inline std::string ascii_lower(const std::string& name) {
-    std::string out = name;
-    for (char& c : out)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    return out;
-}
 
 [[nodiscard]] inline std::span<const unsigned char> bytes_of(std::string_view s) noexcept {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
@@ -140,6 +134,28 @@ namespace detail {
     return std::ranges::any_of(bytes, [](char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\0'; });
 }
 
+/// What a split of a key text, a keyring or a keybox leaves in the file's gaps, in one mapping: a key or block the
+/// format refuses (or whose size is out of bound) is `unreadable_file`; a block that is no certificate this build reads
+/// (an X.509 blob, a lead that is not a public key, a packet of another kind) is `format_unsupported`; a cap is the
+/// budget's reason, or `walk_budget` when the cap is not the budget's (a keybox's blob cap).
+inline void note_split(cd::ParsedFile& out, bool refused, bool unsupported, bool capped, const sc::Budget& budget) {
+    if (refused)
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
+    if (unsupported)
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
+    if (capped)
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, budget.stopped() == sc::BudgetStop::none
+                                                                           ? cd::Reason{"walk_budget"}
+                                                                           : cd::reason_of(budget.stopped())});
+}
+
+/// A file opened by NAME that gave no object and no gap yet has text a key file does not hold: said as
+/// `format_unsupported`, never skipped.
+inline void note_unread_text(cd::ParsedFile& out, bool by_name, bool has_text) {
+    if (by_name && has_text && out.objects.empty() && out.gaps.empty())
+        out.gaps.push_back({cd::CoverageState::partial, "format_unsupported"});
+}
+
 } // namespace detail
 
 /// The line grammar of a file name (lower case), when the name says one: authorized_keys, known_hosts, or a public key
@@ -157,7 +173,7 @@ namespace detail {
 [[nodiscard]] inline cd::ParsedFile parse_ssh_file(const std::string& name, std::string_view bytes, bool by_name,
                                                    sc::Budget& budget) {
     cd::ParsedFile out;
-    const sc::SshGrammar grammar = ssh_grammar_of(detail::ascii_lower(name)).value_or(sc::SshGrammar::bare_keys);
+    const sc::SshGrammar grammar = ssh_grammar_of(sc::ascii_lower(name)).value_or(sc::SshGrammar::bare_keys);
     const std::string_view format = grammar == sc::SshGrammar::authorized_keys ? "ssh_authorized_keys"
                                     : grammar == sc::SshGrammar::known_hosts   ? "ssh_known_hosts"
                                                                                 : "ssh_public_key";
@@ -168,15 +184,10 @@ namespace detail {
             f.props.push_back(std::move(p));
         out.objects.push_back(std::move(f));
     }
-    if (parsed.refused != 0 || parsed.oversized != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
-    if (parsed.unknown_type != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-    if (parsed.capped) // the lines read are kept: a text of public keys has no secret to check for
-        cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+    // a cap keeps the lines read: a text of public keys has no secret to check for
+    detail::note_split(out, parsed.refused != 0 || parsed.oversized != 0, parsed.unknown_type != 0, parsed.capped, budget);
     // a key file named for keys that holds prose: said, not skipped (bare keys are the only grammar with other text)
-    if (by_name && out.objects.empty() && out.gaps.empty() && parsed.other_lines != 0)
-        out.gaps.push_back({"unsupported", "format_unsupported"});
+    detail::note_unread_text(out, by_name, parsed.other_lines != 0);
     return out;
 }
 
@@ -186,7 +197,7 @@ namespace detail {
 [[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, yuzu::shared::SecretBytes& scratch,
                                                        sc::Budget& budget) {
     cd::ParsedFile out;
-    const auto cut = [&] { cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))}); };
+    const auto cut = [&] { cd::detail::push_unique(out.gaps, cd::budget_gap(budget)); };
     const bool binary = sc::openpgp_public_magic(bytes);
     std::vector<std::span<const unsigned char>> streams;
     if (binary) {
@@ -198,7 +209,7 @@ namespace detail {
                 cut();
                 return out;
             }
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); // a block refused: no object from it
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"}); // a block refused: no object from it
         }
         for (const auto& b : blocks)
             if (!b.refused)
@@ -209,7 +220,7 @@ namespace detail {
     for (const auto s : streams) {
         const auto framing = sc::frame_openpgp_stream(s, budget);
         if (framing.secret_seen) {
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
             return out;
         }
         if (framing.stopped) {
@@ -221,7 +232,7 @@ namespace detail {
     std::size_t index = 0;
     for (std::size_t i = 0; i < streams.size(); ++i) {
         if (!whole[i]) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         const auto split = sc::split_openpgp_keyring(streams[i], budget);
@@ -229,17 +240,11 @@ namespace detail {
             out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp,
                                                     binary ? std::optional<std::uint64_t>(c.offset) : std::nullopt, index++,
                                                     "openpgp", true));
-        if (split.refused != 0)
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
-        if (split.unsupported != 0)
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-        if (split.capped) {
-            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+        detail::note_split(out, split.refused != 0, split.unsupported != 0, split.capped, budget);
+        if (split.capped)
             break; // the budget is spent: no further stream is split
-        }
     }
-    if (by_name && out.objects.empty() && out.gaps.empty() && detail::has_content(bytes))
-        out.gaps.push_back({"unsupported", "format_unsupported"});
+    detail::note_unread_text(out, by_name, detail::has_content(bytes));
     return out;
 }
 
@@ -247,19 +252,12 @@ namespace detail {
     cd::ParsedFile out;
     const auto split = sc::split_keybox(detail::bytes_of(bytes), budget);
     if (split.secret_seen) {
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     for (const auto& c : split.certs)
         out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp, c.offset, c.blob, "gnupg_keybox", true));
-    if (split.refused != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
-    if (split.unsupported != 0)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-    if (split.capped) // blobs past the blob cap are the only cap that is not the budget's
-        cd::detail::push_unique(out.gaps, {"partial", budget.stopped() == sc::BudgetStop::none
-                                                          ? std::string("walk_budget")
-                                                          : std::string(sc::budget_reason(budget.stopped()))});
+    detail::note_split(out, split.refused != 0, split.unsupported != 0, split.capped, budget); // blobs past the blob cap are the only cap that is not the budget's
     return out;
 }
 
@@ -286,7 +284,7 @@ namespace detail {
 // sniff of one is made. Every other name is skipped.
 
 [[nodiscard]] inline cd::Admit ssh_user_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     return lower == "authorized_keys" || lower == "authorized_keys2" || lower == "known_hosts" ||
                    (lower.size() > 4 && lower.ends_with(".pub"))
                ? cd::Admit::read
@@ -294,7 +292,7 @@ namespace detail {
 }
 
 [[nodiscard]] inline cd::Admit gnupg_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     return lower == "pubring.gpg" || lower == "trustedkeys.gpg" || lower == "pubring.kbx" || lower == "trustedkeys.kbx"
                ? cd::Admit::read
                : cd::Admit::skip;
@@ -305,7 +303,7 @@ namespace detail {
 /// whole with no key blob (the file GnuPG writes on its first use), which says nothing.
 [[nodiscard]] inline cd::FileParser key_dir_parser() {
     return [](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
-        const std::string lower = detail::ascii_lower(name);
+        const std::string lower = sc::ascii_lower(name);
         const KeyFormat format = ssh_grammar_of(lower) ? KeyFormat::ssh : lower.ends_with(".kbx") ? KeyFormat::keybox : KeyFormat::openpgp;
         return parse_key_file(name, bytes, format, true, budget);
     };
@@ -313,7 +311,7 @@ namespace detail {
 
 /// The private-key file a public key file sits beside: `X.pub` and `X-cert.pub` name `X`; any other name, none.
 [[nodiscard]] inline std::string ssh_key_sibling(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     if (lower.ends_with("-cert.pub") && name.size() > 9)
         return name.substr(0, name.size() - 9);
     if (lower.ends_with(".pub") && name.size() > 4)
@@ -336,14 +334,14 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 /// The machine's SSH directory: the system known_hosts and the host PUBLIC keys. A host private key (`ssh_host_*_key`),
 /// authorized_keys and sshd_config are skipped and never opened.
 [[nodiscard]] inline cd::Admit ssh_machine_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     return lower == "ssh_known_hosts" || (lower.size() > 4 && lower.ends_with(".pub")) ? cd::Admit::read : cd::Admit::skip;
 }
 
 /// A system keyring directory: the keyring extensions, the distribution key files (`RPM-GPG-KEY-*`) and a GnuPG keybox.
 /// `secring.gpg` and every other name are skipped.
 [[nodiscard]] inline cd::Admit keyring_dir_admit(const std::string& name) {
-    const std::string lower = detail::ascii_lower(name);
+    const std::string lower = sc::ascii_lower(name);
     if (lower == "secring.gpg")
         return cd::Admit::skip;
     if (lower.ends_with(".gpg") || lower.ends_with(".pgp") || lower.ends_with(".asc") || lower.ends_with(".kbx") ||
@@ -353,10 +351,14 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 }
 
 /// The source of one machine key directory: a walk over the shared file source, read by name, with no owner rule (a
-/// machine root) and the presence answer for an SSH directory's `.pub` files.
+/// machine root) and the presence answer for an SSH directory's `.pub` files. A key file that is a link or a special file
+/// is a `link_not_followed` gap, unless a root of its kind that also reads with the key directory parser (cd::Reader::keys)
+/// in `read_roots` (the reading roots of the plan) reads the file its text names. The source adds its own root to
+/// `read_roots`, so a root that walks is always on the list its links are judged by.
 [[nodiscard]] inline cd::Source key_dir_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                                std::function<cd::Admit(const std::string&)> admit, bool ssh,
-                                               const cd::FileLeg& leg) {
+                                               const cd::FileLeg& leg,
+                                               std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     cd::FileRoot fr;
     fr.id = id;
     fr.kind = kind;
@@ -366,8 +368,14 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     fr.depth = depth;
     fr.admit = std::move(admit);
     fr.verify_multi_chunk = true;
+    fr.judge_key_names = true;
+    fr.reader = cd::Reader::keys;
     if (ssh)
         fr.key_sibling = ssh_key_sibling;
+    if (read_roots) {
+        read_roots->push_back(cd::read_root_of(fr));
+        fr.read_roots = std::move(read_roots);
+    }
     cd::Source s;
     s.id = std::move(id);
     s.kind = std::move(kind);
@@ -381,19 +389,12 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 /// the one place that decision is made; the three discover shells build every SSH and keyring source through it.
 [[nodiscard]] inline cd::Source key_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                            std::function<cd::Admit(const std::string&)> admit, bool ssh,
-                                           const std::optional<cd::FileLeg>& leg) {
+                                           const std::optional<cd::FileLeg>& leg,
+                                           std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     if (leg)
-        return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg);
-    cd::Source s;
-    s.id = std::move(id);
-    s.kind = std::move(kind);
-    s.read = [](const std::string&, std::size_t, std::size_t) {
-        cd::Chunk c;
-        c.ok = false;
-        c.failure = {"inaccessible", "read_failed"};
-        return c;
-    };
-    return s;
+        return key_dir_source(std::move(id), std::move(kind), std::move(root), depth, std::move(admit), ssh, *leg,
+                              std::move(read_roots));
+    return cd::failed_source(std::move(id), std::move(kind));
 }
 
 } // namespace yuzu::certificates_ssh_openpgp
