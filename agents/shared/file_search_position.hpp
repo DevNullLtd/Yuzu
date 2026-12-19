@@ -31,8 +31,11 @@ namespace yuzu::shared::file_search {
 // POSIX NAME_MAX of 255. A longer name is never placed in a Position: the walker reports it as a
 // `name_too_long` gap instead.
 inline constexpr std::size_t kMaxNameBytes = 765;
+// The largest creation time a Position can carry, in microseconds since the epoch: 56 bits, which is a little over 2,284
+// years. A creation time that does not fit is unknown (0), never a clamp.
+inline constexpr std::uint64_t kBirthMicrosMax = (std::uint64_t{1} << 56) - 1;
 // The deepest directory a Position names (a deeper one is a `depth` gap). 61 is the deepest position of
-// kMaxNameBytes names that fits kMaxCursorTokenBytes (62 needs 65,824 against 65,408): file_search_cursor.hpp.
+// kMaxNameBytes names that fits kMaxCursorTokenBytes (61 needs 65,356, 62 needs 66,412 against 65,408): file_search_cursor.hpp.
 inline constexpr std::size_t kMaxPositionDepth = 61;
 
 enum class GapCause {
@@ -57,7 +60,16 @@ enum class GapCause {
     // a file whose name matched but whose header could not be read to a verdict while a version or product
     // filter was set (denied, changed, a placeholder, a bound hit, malformed, or a read that did not
     // complete): neither reported nor ruled out
-    version_unreadable
+    version_unreadable,
+    // a file whose name matched but whose digest could not be had while a digest was asked for, so it is neither
+    // reported nor ruled out: unreadable (denied, changed, a link, not a regular file, a placeholder, gone, a
+    // refused mount, an i/o error), over the byte limit, over the time limit, or the one content reader busy
+    hash_unreadable,
+    hash_too_large,
+    hash_timed_out,
+    hash_busy,
+    // a file whose name matched and that is the agent's own secret: never read
+    reserved
 };
 
 [[nodiscard]] constexpr const char* to_token(GapCause c) noexcept {
@@ -88,6 +100,16 @@ enum class GapCause {
         return "reparse_unknown";
     case GapCause::version_unreadable:
         return "version_unreadable";
+    case GapCause::hash_unreadable:
+        return "hash_unreadable";
+    case GapCause::hash_too_large:
+        return "hash_too_large";
+    case GapCause::hash_timed_out:
+        return "hash_timed_out";
+    case GapCause::hash_busy:
+        return "hash_busy";
+    case GapCause::reserved:
+        return "reserved";
     }
     return "unknown";
 }
@@ -97,6 +119,7 @@ struct Frame {
     std::string name;
     std::uint64_t dev{0};
     std::uint64_t file_id{0};
+    std::uint64_t birth{0}; // creation time in microseconds, 0 = unknown, at most kBirthMicrosMax
     bool operator==(const Frame&) const = default;
 };
 
@@ -107,10 +130,12 @@ struct Position {
     std::uint64_t root_file_id{0};
     std::vector<Frame> dirs;
     std::string after;
+    std::uint64_t root_birth{0}; // the root's creation time, as Frame::birth (last, so a position spelled by its first four
+                                 // members names a root of unknown creation time)
     bool operator==(const Position&) const = default;
 };
 
-/// THE identity rule of a Position, for its root and for every Frame: a half (device or file id) that
+/// THE identity rule of a Position, for its root and for every Frame: a half (device, file id or creation time) that
 /// is 0 is unknown. The ordered walker and the cursor validator both use these two functions; there is
 /// no other identity comparison.
 /// known(): what a recorded half becomes after a later reading (an unknown half takes the reading).
@@ -118,10 +143,15 @@ struct Position {
     return now != 0 ? now : recorded;
 }
 /// True when a half the EARLIER identity knows is not the same in the LATER one: another value, or
-/// back to unknown. Unknown-to-known is refinement, never a change.
+/// back to unknown. Unknown-to-known is refinement, never a change. The creation time (`birth`, microseconds, 0 =
+/// unknown) is the one exception to "back to unknown": it is compared only when both readings know it, since a
+/// volume that records none answers 0 on every reading and a leg that cannot read it on one reading is not a
+/// replaced directory. A directory made again under the same device and file id (a recycled inode) is told apart by it.
 [[nodiscard]] constexpr bool identity_changed(std::uint64_t dev, std::uint64_t id, std::uint64_t later_dev,
-                                              std::uint64_t later_id) noexcept {
-    return (dev != 0 && dev != later_dev) || (id != 0 && id != later_id);
+                                              std::uint64_t later_id, std::uint64_t birth,
+                                              std::uint64_t later_birth) noexcept {
+    return (dev != 0 && dev != later_dev) || (id != 0 && id != later_id) ||
+           (birth != 0 && later_birth != 0 && birth != later_birth);
 }
 
 /// One directory-entry name: 1..kMaxNameBytes bytes, no NUL, no '/', not "." or "..".
@@ -134,12 +164,13 @@ struct Position {
     return true;
 }
 
-/// Depth at most kMaxPositionDepth, every dir name a valid component, `after` empty or valid.
+/// Depth at most kMaxPositionDepth, every dir name a valid component, every creation time within 56 bits, `after` empty
+/// or valid.
 [[nodiscard]] inline bool valid_position(const Position& p) noexcept {
-    if (p.dirs.size() > kMaxPositionDepth)
+    if (p.dirs.size() > kMaxPositionDepth || p.root_birth > kBirthMicrosMax)
         return false;
     for (const auto& f : p.dirs)
-        if (!valid_component(f.name))
+        if (!valid_component(f.name) || f.birth > kBirthMicrosMax)
             return false;
     return p.after.empty() || valid_component(p.after);
 }

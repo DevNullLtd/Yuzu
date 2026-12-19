@@ -170,6 +170,42 @@ enum class GuardianRebuildPath : std::uint8_t { Legacy = 0, Spark };
     return "other";
 }
 
+/// #7658: true for the four reasons that say the rule's existing arm was observed unhealthy or
+/// could not be shown healthy when the push arrived: a key the mechanism reported faulted
+/// (KeyFaulted), a Dead key (KeyDead), a health query that gave no answer (HealthUnknown), and an
+/// Unknown evaluation episode (UnknownEpisode). Feeds GuardianEngine::rules_rebuilt_unhealthy().
+/// SubscriptionReplaced is deliberately false: GuardianSparkRuntime::reuse_existing_locked reports
+/// it when the backend's probe names a different subscription than the one this runtime armed,
+/// which says the arm was superseded, and the only causes the runtime ever records against a key
+/// are KeyFaulted, KeyDead and HealthUnknown (the scoped-detach cause recorders and the death
+/// sweep in guardian_spark_runtime.cpp), never this one. Every other reason is false too: None is
+/// no rebuild, and KeyBusy, FirstAttach, ContentChanged, BaselineEmpty and BaselineDiffers
+/// describe the push or the claim queue, not the arm's health; Other is a defensive invariant
+/// (reuse_existing_locked's final step), not a health observation. The switch has no default, so
+/// a new enumerator draws -Wswitch, but that is only a WARNING in this build (werror is off) and
+/// the trailing `return false` would then classify it healthy. The guard that actually fails is
+/// the unit test (test_guardian_spark_reapply_skip_engine.cpp): a static_assert pins its
+/// every-reason list to the enumerator count, and it classifies every enumerator by hand.
+[[nodiscard]] constexpr bool is_unhealthy_reason(GuardianRebuildReason r) noexcept {
+    switch (r) {
+    case GuardianRebuildReason::KeyFaulted:
+    case GuardianRebuildReason::KeyDead:
+    case GuardianRebuildReason::HealthUnknown:
+    case GuardianRebuildReason::UnknownEpisode:
+        return true;
+    case GuardianRebuildReason::None:
+    case GuardianRebuildReason::KeyBusy:
+    case GuardianRebuildReason::FirstAttach:
+    case GuardianRebuildReason::SubscriptionReplaced:
+    case GuardianRebuildReason::ContentChanged:
+    case GuardianRebuildReason::BaselineEmpty:
+    case GuardianRebuildReason::BaselineDiffers:
+    case GuardianRebuildReason::Other:
+        return false;
+    }
+    return false;
+}
+
 class GuardianRebuildTally {
 public:
     static constexpr std::size_t kMaxIds = 64;

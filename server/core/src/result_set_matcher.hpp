@@ -180,6 +180,10 @@ std::optional<std::string> validate_matcher_object(const nlohmann::json& matcher
 void bind_declared_columns(nlohmann::json& matcher, const std::string& result_schema_json,
                            const std::string& plugin);
 
+/// True when the result schema's first declared column carries `discriminator: true`: a row of
+/// that definition is split on every unescaped pipe and its cells are the declared columns.
+[[nodiscard]] bool result_schema_has_row_discriminator(const std::string& result_schema_json);
+
 /// True when the stored echo SQL still reads a raw capture table: one of the sixteen real
 /// `<source>_live` table names, or its `$<Source>_Live` spelling (the `$` is not a word character,
 /// so both tokenise to the same lower-cased name), as a whole identifier outside comments
@@ -214,7 +218,8 @@ inline constexpr std::string_view kStaleSourceMessage =
 /// Count the rows in an echo `echo.sql` response `output`. The echo plugin emits
 /// a `__schema__|col|col` header line, one `|`-joined line per row, then a
 /// `__total__|N` trailer (see agents/plugins/echo do_sql). Returns N from the
-/// trailer when present; otherwise counts data lines. An `error|...` output
+/// trailer when present and well-formed (all digits, non-negative, fits an int);
+/// otherwise counts data lines. An `error|...` output
 /// (the echo failure shape) returns 0. Exposed for direct testing.
 int echo_row_count(std::string_view output);
 

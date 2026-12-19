@@ -29,6 +29,7 @@
 #include "guardian_boot_epoch.hpp"    // claim_guardian_boot_epoch, kGuardianBootEpochKey (UP-14)
 #include "guardian_legacy_sink_executor.hpp" // LegacySendOutcome (EventSink's return type, #4783)
 
+#include "fake_journal_store.hpp"
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -37,9 +38,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <system_error>
@@ -441,6 +444,105 @@ TEST_CASE("persist writes normally over a malformed existing record (self-heals)
     CHECK(*seeded == hash);
 }
 
+// ── failed re-check read (#9077) ────────────────────────────────────────────
+//
+// When the persist-side re-read of the record FAILS (a KV read error, not absence), the write is
+// refused: the seed read and the re-check both failing is exactly the case the overwrite guard
+// exists for. The outcome must be "failed" (the Spark persister keeps a Failed capture staged and
+// retries; a "refused" would be erased). FakeJournalStore fails ONE key's read while set() keeps
+// working, which no KvStore seam can do.
+
+namespace {
+void fail_baseline_reads(yuzu::test::FakeJournalStore& store, bool& armed) {
+    store.on_get_entry = [&armed](std::string_view, std::string_view key)
+        -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+        if (armed && key == "baseline:r1")
+            return std::unexpected(yuzu::agent::KvStoreError{"injected read failure"});
+        return std::nullopt;
+    };
+}
+
+std::string good_record(const std::string& fp, const std::string& hash) {
+    nlohmann::json j;
+    j["schema"] = 1;
+    j["fingerprint"] = fp;
+    j["hash"] = hash;
+    return j.dump();
+}
+} // namespace
+
+TEST_CASE("persist keeps a good record when its re-check read fails (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string good(64, 'a');
+    const std::string drifted(64, 'b');
+    REQUIRE(store.set(GuardianEngine::kv_namespace(), "baseline:r1", good_record(fp, good)));
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, drifted) ==
+          "failed");
+
+    fault = false;
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == good); // NOT overwritten with the drifted capture
+}
+
+TEST_CASE("persist defers, not drops, an absent record's capture on a failed re-check read (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string hash(64, 'c');
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, hash) ==
+          "failed");
+    fault = false;
+    CHECK_FALSE(yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp).has_value());
+
+    // Once the store reads again the same capture is written: deferred, never lost.
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, hash) ==
+          "written");
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == hash);
+}
+
+TEST_CASE("a failed seed read and a failed re-check read leave the good baseline intact (#9077)",
+          "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    const std::string good(64, 'a');
+    const std::string drifted(64, 'b');
+    REQUIRE(store.set(GuardianEngine::kv_namespace(), "baseline:r1", good_record(fp, good)));
+    bool fault = true;
+    fail_baseline_reads(store, fault);
+
+    // The issue's correlated case: arm-time seed fails (arms fresh), then the persist re-check fails.
+    CHECK_FALSE(yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp).has_value());
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp, drifted) ==
+          "failed");
+
+    fault = false; // a later re-arm seeds from the intact record, so the drift still reports
+    auto seeded = yuzu::agent::guardian_seed_baseline_for_test(store, "r1", fp);
+    REQUIRE(seeded.has_value());
+    CHECK(*seeded == good);
+}
+
+TEST_CASE("persist outcome names: written, refused (#9077)", "[guardian][engine][baseline][persist]") {
+    yuzu::test::FakeJournalStore store;
+    const std::string fp = "file-hash-equals|/tmp/x";
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp,
+                                                                  std::string(64, 'a')) ==
+          "written");
+    CHECK(yuzu::agent::guardian_persist_baseline_outcome_for_test(store, "r1", fp,
+                                                                  std::string(64, 'b')) ==
+          "refused");
+}
+
 // ── schema-version mismatch (Gate 3 quality-engineer follow-up) ────────────
 //
 // Pins the exact scenario the 7451b67df fingerprint/schema-version-separation
@@ -507,6 +609,42 @@ TEST_CASE("GuardianEngine: start_local on fresh KV reports zero rules",
     GuardianFixture f;
     CHECK(f.engine->rule_count() == 0);
     CHECK(f.engine->policy_generation() == 0);
+}
+
+TEST_CASE("GuardianEngine: a stored policy generation loads only as a whole unsigned decimal",
+          "[guardian][engine][start][generation]") {
+    // A value that is not a whole in-range unsigned decimal is treated as absent (0); "007"
+    // is accepted as 7, matching parse_guardian_decimal's behaviour for the boot epoch. The KV
+    // read returns a C string, so a stored "5\0" reads back as "5": only a value that begins
+    // with NUL (an empty read) can be pinned through the store.
+    // The embedded-NUL cases are covered by the direct parse_guardian_decimal test in
+    // test_guardian_boot_epoch.cpp.
+    struct Case {
+        std::string_view stored;
+        std::uint64_t expected;
+    };
+    const Case cases[] = {
+        {"5", 5},
+        {"007", 7},
+        {"18446744073709551615", 18446744073709551615ULL},
+        {"5abc", 0},
+        {"", 0},
+        {"+5", 0},
+        {"-5", 0},
+        {" 5", 0},
+        {"5 ", 0},
+        {"18446744073709551616", 0},
+        {std::string_view("\0", 1), 0},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.stored);
+        GuardianFixture f;
+        REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "meta:policy_generation",
+                          std::string(c.stored)));
+        GuardianEngine reloaded(f.kv.get(), "agent-test");
+        REQUIRE(reloaded.start_local().has_value());
+        CHECK(reloaded.policy_generation() == c.expected);
+    }
 }
 
 TEST_CASE("GuardianEngine: apply_rules persists rules and bumps generation",
@@ -595,6 +733,24 @@ TEST_CASE("GuardianEngine: a full_sync below the held generation is refused and 
     REQUIRE_FALSE(f.engine->apply_rules(unlabelled).has_value());
     CHECK(f.engine->lower_generation_refusals() == 2);
     CHECK(f.engine->rule_count() == 1);
+}
+
+TEST_CASE("GuardianEngine: a malformed stored generation leaves the stale-full_sync window open",
+          "[guardian][engine][apply][full_sync][generation]") {
+    GuardianFixture f;
+    REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "meta:policy_generation", "5abc"));
+    GuardianEngine reloaded(f.kv.get(), "agent-test");
+    REQUIRE(reloaded.start_local().has_value());
+    REQUIRE(reloaded.policy_generation() == 0);
+
+    // Treated as absent: a full_sync at generation 3 is accepted, not refused as below 5.
+    gpb::GuaranteedStatePush p;
+    p.set_full_sync(true);
+    p.set_policy_generation(3);
+    *p.add_rules() = GuardianFixture::make_rule("r-3", "three");
+    REQUIRE(reloaded.apply_rules(p).has_value());
+    CHECK(reloaded.policy_generation() == 3);
+    CHECK(reloaded.lower_generation_refusals() == 0);
 }
 
 TEST_CASE("GuardianEngine: a full_sync at the held generation is still applied, a higher one too",

@@ -120,4 +120,19 @@ inline void plant_group_role_row(const std::string& dsn,
     REQUIRE(std::string(PQcmdTuples(res.get())) == "1");
 }
 
+/// TEST-ONLY. `plant_group_role_row`, then REQUIREs the row is present through the LISTING read
+/// (`get_group_roles`). Every test that asserts a planted row "confers nothing" calls this, so
+/// the assertion cannot pass because the row was never stored. Not a second seam: the insert is
+/// still `plant_group_role_row`.
+inline void plant_group_role_row_confirmed(const std::string& dsn,
+                                           const yuzu::server::ManagementGroupStore& store,
+                                           const yuzu::server::GroupRoleAssignment& a) {
+    plant_group_role_row(dsn, a);
+    bool present = false;
+    for (const auto& row : store.get_group_roles(a.group_id))
+        present = present || (row.principal_type == a.principal_type &&
+                              row.principal_id == a.principal_id && row.role_name == a.role_name);
+    REQUIRE(present);
+}
+
 } // namespace yuzu::test

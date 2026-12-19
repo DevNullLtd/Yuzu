@@ -1,5 +1,6 @@
 #include "nvd_client.hpp"
 
+#include "outbound_http_client.hpp"
 #include "settings_model.hpp" // sanitize_url_userinfo
 
 #include <httplib.h>
@@ -301,6 +302,7 @@ NvdFetchResult NvdClient::fetch_paginated(const std::string& date_params) {
         }
 
         httplib::Client client(base_url_);
+        harden_outbound_client(client, OutboundBodyCap::NvdPage);
         configure_client(client);
 
         std::string query = std::string(kNvdPath) + "?" + date_params +
@@ -317,9 +319,19 @@ NvdFetchResult NvdClient::fetch_paginated(const std::string& date_params) {
         auto res = client.Get(query, headers);
 
         if (!res) {
-            spdlog::error("NVD API request failed: connection error");
+            // A falsy Result is a connect/read failure or a response over the body cap
+            // (OutboundBodyCap::NvdPage); httplib does not say which.
+            spdlog::error("NVD API request failed: no usable response (connection error, or a response over the body cap)");
             combined.ok = false;
             combined.reason = NvdFailureReason::kConnection;
+            return combined;
+        }
+
+        // Before any use of the body, on every status: this client does not decode.
+        if (!response_is_identity_encoded(*res)) {
+            spdlog::error("NVD API response has an unsupported Content-Encoding; refusing it");
+            combined.ok = false;
+            combined.reason = NvdFailureReason::kParse;
             return combined;
         }
 

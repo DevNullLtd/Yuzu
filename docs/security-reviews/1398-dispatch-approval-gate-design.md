@@ -176,11 +176,17 @@ meaning would corrupt audit rows.
 API token's session) joins these two as a field the orchestrator must thread to every
 step. It is not an approval field and only narrows: the permission binder adds the
 ITServiceOwner ceiling for a flagged caller, so a bundle step cannot exceed the token's
-ceiling on its minter's grant. It is stamped by `derive_dispatch_caller`, so every
-session-derived caller carries it; MCP `quarantine_caller` stamps it from the session's
-`token_scope_service`, while the other hand-built callers (the REST `caller_from_session`
-helpers, `DeploymentRoutes::caller_from_session`) do not, and a NEW construction site that
-rebuilds a caller for a session must carry it.
+ceiling on its minter's grant. Stamped: `ServerImpl::derive_dispatch_caller`, so every
+session-derived caller carries it (including the dashboard, workflow and instruction-execute
+caller functions), the MCP `execute_bundle` handler, MCP `quarantine_caller` and the REST
+`postBundles` `pre_caller` (each from the session's `token_scope_service`), and
+`BundleOrchestrator::dispatch` forwards the field to every step it rebuilds. Not stamped: the
+REST `caller_from_session` helpers (quarantine create and release, and the echo
+retention-paused purge through `resolve_secondary_caller`), the REST result-set create literal,
+`DeploymentRoutes::caller_from_session`, `caller_for_stored_username` (the schedule fire path),
+headless and `system` callers, and the `deny_all` fail-closed fallbacks. A NEW construction
+site that rebuilds a caller for a session must carry it;
+`tests/test_dispatch_caller_stamping_sites_lexical.py` pins the list and fails on an unlisted site.
 
 **F-fix (security, Decision 5 requirement 1) — provenance is typed, not a bare
 bool.** The original `bool approval_satisfied` would read, on a deployment
@@ -200,11 +206,11 @@ failure, fail-closed), `deployment_routes.cpp` `caller_from_session`,
 `rest_api_v1.cpp` `resolve_secondary_caller` (which delegates to the file's `caller_from_session`; `POST` and `DELETE /api/v1/quarantine` reach it through one shared helper, #6065 PR-Q), MCP `quarantine_device` inline
 mint.
 
-**`approval_provenance` stamped at exactly three production sites** (deliberately
+**`approval_provenance` stamped at exactly four production sites** (deliberately
 not at the workflow/governed-execute layer — see Decision 4). **This is a
 stated, closed contract**: `DispatchCaller`'s declaration comment must
-enumerate all three by name (mirroring how `DispatchCaller::system`'s comment
-states its own closed call-site set) so a fourth stamping site is a visible
+enumerate all four by name (mirroring how `DispatchCaller::system`'s comment
+states its own closed call-site set) so a fifth stamping site is a visible
 diff against a documented list, not a silent addition:
 1. `ScheduleRunner::dispatch_tracked` — `= Ticket` when firing on an approved
    ticket, `= None` on a direct `auto` fire (the only non-MCP ticket-redemption
@@ -228,6 +234,41 @@ diff against a documented list, not a silent addition:
    it. No other stamping site reads the new flag, and the list stays closed.
 3. `DeploymentEngine` / `DeploymentRoutes` content_dist dispatches — `=
    GovernedPipeline` (Decision 5).
+4. `FileSearchJobRunner::admit` (the file search job tick) — `= Ticket`, for a job
+   whose row holds an approval id and whose approval still covered it at that turn.
+   **Owner ruling, 2026-12-07:** the file search job's approval mirrors the MCP
+   cover above, and three things are decided together. (a) A new approval origin,
+   `file_search_job`, with an unbound ticket. (b) This fourth stamping site: the
+   ticket was spent by the surface (`POST /api/v1/file-search/jobs`, in
+   `file_search_job_routes.cpp`, which also mints the approval) in the request that created the job, and the tick
+   stamps `Ticket` after the claim and before the dispatch, consuming nothing. (c) A
+   second production caller of `ApprovalManager::covers_continuation`
+   (`file_search_job_approval_covers`, in `file_search_job_runner.cpp`; the source
+   tripwire pins both callers). The cover is asked for the creator who spent the
+   ticket, for a subject recomputed from the stored job row at every turn (the
+   search, the device count and the SHA-256 of the sorted device ids), for 24 hours
+   from first use and never past the approval's own lifetime. It covers the first
+   slice of every device of the job, not only continuation slices, and it carries no
+   use count and no per-slice approver re-check (#8501 stays open for the MCP cover).
+   A job with no approval id is never stamped: the chokepoint judges its creator's
+   administrator role.
+
+**`DispatchCaller::continuation_binding` has one stamping site.** It is not a fifth stamp of
+`approval_provenance`; it carries the approval a call rode, so a covered read can retry a
+refused or failed first step. The MCP `execute_instruction` handler sets it beside the
+`Ticket` stamp (site 2), as a digest of the spent approval id and the approved principal
+(`approval_continuation::approval_binding`), and nothing else sets it: a rebuilt caller that
+drops it sends no binding and the device answers no start token (fail closed). The chokepoint
+(`finalize_classified_command`) sets it as the reserved `approval_binding` parameter of a row
+that declares a continuation parameter, in the wire parameters, the dispatch tag and the secret
+attach, and erases a caller-typed `approval_binding` on every such row on every surface; any
+other row's parameters reach the wire unchanged. The device accepts the start token it answers
+once, for the same search and binding, three failed first steps per approval per device. The
+file search job tick (site 4) sets no binding, and REST's execute routes redeem no ticket, so the
+start-token retry is answered only for a first step `execute_instruction` dispatched: ADR-1005's
+exception ledger records that (2026-12-13, acceptance pending).
+`tests/test_file_search_source_tripwire.py` pins the stamp, its one argument to the chokepoint,
+the plugin's one read and the wrapper.
 
 **F4 note (security) — the JIT-elevation asymmetry is intentional, stated
 here explicitly rather than left implicit.** `principal_is_admin` is JIT-aware
@@ -422,6 +463,11 @@ excluded by construction per Decision 1):
 - Row count (184 across 45+55+34+42+5+3 in the six fragments) and the
   20-invalid-definition count (18 `manual` + 2 `none`) both independently
   reproduced by architect's own audit — exact match.
+  That is the count at authoring time. `EXPECTED_TOTAL_ROWS` in
+  `tests/test_capability_gate_consistency.py` holds the current total (261), and
+  `plugin_action_catalogue_files.hpp` holds the `files` rows
+  (`files.search` and `files.package_files` among the `AdminOrApproval`
+  ones).
 
 ## Content remap (rung 1, 20 definitions currently outside the valid
 `{auto, role-gated, always}` vocabulary)

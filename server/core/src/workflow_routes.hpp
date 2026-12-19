@@ -3,6 +3,7 @@
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 
 #include "stream_budget.hpp"
+#include "stream_attach.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -25,6 +26,7 @@
 #include "tag_store.hpp"
 #include "workflow_api.hpp" // ADR-0031 WS-A4 (eighth family): WorkflowApi — replaces a direct WorkflowEngine reach for the v1 workflow reads
 #include "workflow_engine.hpp"
+#include "instruction_authority.hpp"
 #include "workflow_execute.hpp"  // WorkflowAuthorizeFn (Deps::authorize_dispatch)
 #include "workflow_run_port.hpp" // WorkflowRunFn (Deps::workflow_run)
 
@@ -40,6 +42,9 @@
 #include <vector>
 
 namespace yuzu::server {
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 
 class CommandCapabilityRegistry;
 
@@ -200,6 +205,9 @@ public:
         /// = nothing proven = the section is not drawn. Do not wire `perm_fn` here: that gate is loud.
         FleetReadFn response_probe_fn;
         AuditFn audit_fn;
+        /// `AuthRoutes::audit_as_session_fn()`: the `GET /sse/executions/{id}` subscribe rows
+        /// name the admitted session. Unwired (tests): `audit_fn`.
+        yuzu::server::stream_attach::AuditAsSessionFn audit_as_session_fn;
         /// #4990: persist-reporting sink for the drawer's `response.forensics.read` row (set-and-
         /// proceed: a failed persist sets `Sec-Audit-Failed` and the drawer still renders). Unwired
         /// is audit-off, the established `AuditFn` contract (`rest_audit.hpp`): no row is written.
@@ -256,6 +264,11 @@ public:
         /// `WorkflowExecuteRequest::reauthorize`). Unset == the run makes no per-step credential
         /// check: a test seam only, server.cpp always wires it (a lexical gate pins that).
         RevalidateFn revalidate;
+        /// #7815: the stream authority seam of `GET /sse/executions/{id}` (recheck, close audit,
+        /// clock, cadence). Unwired (null) fails CLOSED: the route answers 503 at attach, before
+        /// it takes a lease or a bus subscription, because an unwired seam must never mean "the
+        /// stream is never rechecked". server.cpp always wires it (a lexical gate pins that).
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api;
         /// ADR-0031 WS-A4 (seventh family): the schedule-read seam — replaces
         /// a direct `ScheduleEngine*` reach for `GET /fragments/schedules` /
         /// `GET /api/v1/schedules` (the seamed read triad; the unversioned
@@ -272,6 +285,15 @@ public:
         ProductPackStore* product_pack_store{nullptr};
         InstructionStore* instruction_store{nullptr};
         PolicyStore* policy_store{nullptr};
+        /// WP06 F4: the SAME authorize-an-instruction closure `PolicyAdminRoutes` takes
+        /// (`instruction_authority.hpp`), used by `POST /api/product-packs` to authorize the
+        /// installing principal for every instruction a PolicyFragment item names. Unwired (the
+        /// default) REFUSES a pack carrying a fragment that names an instruction.
+        AuthorizeInstructionFn authorize_instruction_fn;
+        /// #9402: asked by `POST /api/product-packs` before it stores a Policy document on a
+        /// fragment that has a pair snapshot, the same decision `POST /api/policies` asks. Unwired
+        /// (the default) REFUSES such a document.
+        PolicyBindingRefusalFn policy_binding_refusal_fn;
         /// The shared "what still points at this definition?" lookup (instruction_referrers.hpp),
         /// the SAME closure the instruction DELETE routes take. `DELETE /api/product-packs/{id}`
         /// asks it about every InstructionDefinition item the pack carries BEFORE deleting any

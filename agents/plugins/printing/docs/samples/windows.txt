@@ -1,14 +1,17 @@
-captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-09-08 · LocalSystem (elevated) · leg-hash a6ac30dd4945
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 22f933212437
 == action=printers
-printer|OneNote (Desktop)|idle|-|0|Send to Microsoft OneNote 16 Driver|nul:|0
-printer|Microsoft XPS Document Writer|idle|-|0|Microsoft XPS Document Writer v4|PORTPROMPT:|0
 printer|Microsoft Print to PDF|idle|-|1|Microsoft Print To PDF|PORTPROMPT:|0
-printer|Fax|idle|-|0|Microsoft Shared Fax Driver|SHRFAX:|0
-[result_status] UNDECLARED / UNKNOWN /
+[result_status] OK / FULL / 
 
 == action=jobs
 job|none
-[result_status] UNDECLARED / UNKNOWN /
+[result_status] OK / FULL / 
 
 == action=clear_queue
 [not captured] Destructive/Irreversible: mutating action, not executed in a docs capture
+
+== action=printer_connections
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+

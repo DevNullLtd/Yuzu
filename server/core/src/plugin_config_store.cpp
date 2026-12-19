@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -195,6 +196,33 @@ std::string bytes_to_hex(std::span<const std::uint8_t> bytes) {
     for (std::uint8_t b : bytes) {
         out.push_back(kHex[(b >> 4) & 0xF]);
         out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+/// Inverse of `bytes_to_hex` for a blob this server wrote itself. An odd length or any non-hex
+/// byte is nullopt: a blob that does not parse is never partially used (it would fail to decrypt
+/// anyway, and the caller reports that as unavailable, never as an absent secret).
+std::optional<std::vector<std::uint8_t>> hex_to_bytes(std::string_view hex) {
+    if (hex.size() % 2 != 0)
+        return std::nullopt;
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<std::uint8_t> out;
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0)
+            return std::nullopt;
+        out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
     }
     return out;
 }
@@ -479,6 +507,45 @@ std::expected<void, PluginConfigStore::Error> PluginConfigStore::delete_secret(
     return {};
 }
 
+std::expected<SecureBuffer, PluginConfigStore::Error>
+PluginConfigStore::open_secret_for_dispatch(std::string_view plugin, std::string_view key) const {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    auto pk = plugin_config::parse_plugin_key(plugin, key);
+    if (!pk)
+        return std::unexpected(Error::InvalidInput);
+    const std::string scope_key = plugin_config::canonical_plugin_key(*pk);
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(Error::Unavailable); // never NotFound: a failed read is not absence
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT encode(sealed_value, 'hex') FROM plugin_config_store.secrets WHERE scope_key = $1",
+        std::vector<std::string>{scope_key});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(Error::Unavailable);
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound); // the one definitive "no such secret"
+    // A row that exists but holds no usable blob is a fault (the anti-downgrade rule of ADR-0010:
+    // never "no secret"), not absence.
+    if (PQgetisnull(res.get(), 0, 0))
+        return std::unexpected(Error::SecretUnavailable);
+    const auto blob = hex_to_bytes(col(res.get(), 0, 0));
+    if (!blob || blob->empty())
+        return std::unexpected(Error::SecretUnavailable);
+
+    auto dec = secret_codec_.decrypt(
+        pg::SecretCodec::SecretId{kStoreName, "secrets", "sealed_value", scope_key}, *blob);
+    if (!dec.has_value()) {
+        // The codec has already audited and counted the failure (identifiers only).
+        spdlog::warn("PluginConfigStore::open_secret_for_dispatch: decrypt failed ({})",
+                     plugin_config::redact_secret_for_log(*pk));
+        return std::unexpected(Error::SecretUnavailable);
+    }
+    return std::move(*dec);
+}
+
 // ── Kill switch ──────────────────────────────────────────────────────────
 
 std::expected<PluginConfigStore::KillSwitchEntry, PluginConfigStore::Error>
@@ -638,15 +705,22 @@ bool PluginConfigStore::action_allowed(std::string_view plugin, std::string_view
 
 std::optional<std::unordered_set<std::string>>
 PluginConfigStore::kill_switch_decision(std::string_view plugin, std::string_view action) const {
+    // Every read that could not answer collapses to "no decision" here: fail closed.
+    return kill_switch_decision_checked(plugin, action).value_or(std::nullopt);
+}
+
+std::expected<std::optional<std::unordered_set<std::string>>, PluginConfigStore::Error>
+PluginConfigStore::kill_switch_decision_checked(std::string_view plugin,
+                                                std::string_view action) const {
     if (!open_)
-        return std::nullopt; // degraded/unopened — fail closed, never "enabled"
+        return std::unexpected(Error::Unavailable); // degraded/unopened, never "enabled"
     auto scope = plugin_config::parse_kill_switch_scope(plugin, action);
     if (!scope)
-        return std::nullopt; // an unresolvable scope must never resolve to "allowed"
+        return std::unexpected(Error::InvalidInput); // an unresolvable scope is never "allowed"
 
     auto lease = pool_.try_acquire_for(kKillSwitchCheckTimeout);
     if (!lease)
-        return std::nullopt; // lease timeout — fail closed
+        return std::unexpected(Error::Unavailable); // lease timeout
 
     // ONE statement covering every scope level (not sequential ones) — a
     // single SELECT reads a single MVCC snapshot, so a concurrently-committed
@@ -658,7 +732,7 @@ PluginConfigStore::kill_switch_decision(std::string_view plugin, std::string_vie
         "WHERE plugin = $1 AND (action = '' OR action = $2)",
         std::vector<std::string>{scope->plugin, scope->action});
     if (res.status() != PGRES_TUPLES_OK)
-        return std::nullopt; // query failure — fail closed
+        return std::unexpected(Error::Unavailable); // query failure
 
     const int n = PQntuples(res.get());
     // The views point into `res`, which outlives them; resolve_kill_switch

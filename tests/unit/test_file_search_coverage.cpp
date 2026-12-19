@@ -98,6 +98,19 @@ TEST_CASE("coverage: exact rows for two volumes and two gaps", "[file_search][co
     CHECK(fs::format_coverage_rows(e) == want);
 }
 
+TEST_CASE("coverage: a volume row names its source only when it was not walked, and stays seven fields wide",
+          "[file_search][coverage]") {
+    auto e = clean();
+    const std::string walked = fs::format_coverage_rows(e).front();
+    CHECK(walked == "volume|/|ext4|complete|none|extents=not_collected|entries=0");
+    e.volumes.back().source = "ntfs_enum";
+    const std::string recorded = fs::format_coverage_rows(e).front();
+    CHECK(recorded == "volume|/|ext4|complete|none|extents=not_collected|entries=0,source=ntfs_enum");
+    // the server's result-set matcher reads a line as data only at the declared width (seven fields)
+    for (const std::string& row : {walked, recorded})
+        CHECK(std::ranges::count(row, '|') == 6);
+}
+
 TEST_CASE("coverage: hostile names round-trip through decode_name", "[file_search][coverage]") {
     const std::string mp = std::string("/a|b\nc\xff") + "d";
     const std::string path = std::string("/p|q\r\n\xc3(") + "z";
@@ -189,6 +202,27 @@ TEST_CASE("coverage: volumes the plan dropped make the verdict partial and are c
     CHECK(fs::format_coverage_rows(e).size() == 2); // no row for none
 }
 
+TEST_CASE("coverage: a not_searched volume with the volume_unreadable reason is valid and never complete",
+          "[file_search][coverage]") {
+    fs::CoverageEnvelope e;
+    e.volumes = {vol("/C:", fs::VolumeState::complete, fs::Reason::none),
+                 vol("/D:", fs::VolumeState::not_searched, fs::Reason::volume_unreadable)};
+    CHECK(e.valid());
+    CHECK_FALSE(e.complete());
+    CHECK(fs::format_coverage_rows(e)[1] == "volume|/D:|ext4|not_searched|volume_unreadable|extents=not_collected|entries=0");
+}
+
+TEST_CASE("coverage: a not_searched volume with the snapshot reason is valid and never complete",
+          "[file_search][coverage]") {
+    fs::CoverageEnvelope e;
+    e.volumes = {vol("/", fs::VolumeState::complete, fs::Reason::none),
+                 vol("/Volumes/snap", fs::VolumeState::not_searched, fs::Reason::snapshot)};
+    CHECK(e.valid());
+    CHECK_FALSE(e.complete());
+    CHECK(fs::format_coverage_rows(e)[1] ==
+          "volume|/Volumes/snap|ext4|not_searched|snapshot|extents=not_collected|entries=0");
+}
+
 TEST_CASE("coverage: every reason and gap cause is spelled, and the shared tokens are equal",
           "[file_search][coverage]") {
     using fs::GapCause;
@@ -214,6 +248,10 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {Reason::mount_table_changed, "mount_table_changed"},
         {Reason::firmlinks_only, "firmlinks_only"},
         {Reason::device_busy, "device_busy"},
+        {Reason::ntfs_read_failed, "ntfs_read_failed"},
+        {Reason::source_changed, "source_changed"},
+        {Reason::volume_unreadable, "volume_unreadable"},
+        {Reason::snapshot, "snapshot"},
     };
     std::set<std::string> seen;
     for (const auto& [r, token] : reasons) {
@@ -234,6 +272,11 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {GapCause::private_namespace, "private_namespace"},
         {GapCause::name_too_long, "name_too_long"},
         {GapCause::match_cap, "match_cap"},
+        {GapCause::hash_unreadable, "hash_unreadable"},
+        {GapCause::hash_too_large, "hash_too_large"},
+        {GapCause::hash_timed_out, "hash_timed_out"},
+        {GapCause::hash_busy, "hash_busy"},
+        {GapCause::reserved, "reserved"},
     };
     std::set<std::string> gaps;
     for (const auto& [c, token] : causes) {

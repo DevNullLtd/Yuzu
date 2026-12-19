@@ -57,7 +57,7 @@ related: >-
   evolution path; note the long-lived-launch scope split in Non-goals). docs/echo-implementer.md
   (capture sources — already built at rung 1: Endpoint Security, ETW).
   docs/agent-spawn-sink-manifest.md (the sink manifest — stub ships with this ADR).
-  docs/adr/0028-agent-component-inventory-collection.md (component_inventory — the first
+  docs/adr/0028-agent-component-inventory-collection.md (components — the first
   plugin designed to be born on the ladder rather than migrated to it).
 ---
 
@@ -185,7 +185,7 @@ recognised categories:
   shell helpers of varying shapes (`run_command`, `run_command_rc`,
   `run_command_lines`, bare `system()` probes, bespoke `echo`/`interaction`
   helpers) wrapping `popen()`/`system()`. Exactly three plugins exec directly
-  today (`script_exec`, `content_dist`, `filesystem`), each with a private
+  today (`script_exec`, `content_dist`, `files`), each with a private
   helper. The divergence is itself the disease: timeouts, exit-code handling,
   and stderr behaviour differ per copy.
 - **The standard already points up-ladder.** `docs/cpp-conventions.md`
@@ -631,7 +631,7 @@ schedule; ordering is owned by the roadmap:
   Echo ES/ETW capture sources, `/proc`//`sys` reads) are untouched — they are
   already the target state. Plugins designed after the runner lands are
   **born on the ladder** — no migration applies to them; ADR-0028's
-  `component_inventory` (not yet built) is the first such plugin, and its
+  `components` (not yet built) is the first such plugin, and its
   design already converges on this discipline independently.
 - **Long-lived / ownership-transferring process launch is a separate
   governed contract, out of scope for the bounded runner.** Decision 3's

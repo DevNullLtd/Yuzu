@@ -237,6 +237,12 @@ struct Config {
     std::vector<std::string> gateway_peer_pin_files; // --gateway-peer-pin-file, PEM or hex lines
     bool insecure_gateway_peer{false};               // --insecure-gateway-peer: ack, peer authz OFF
 
+    // Four-eyes (two-person integrity) P1, ADR-1009: see server_four_eyes_options.hpp and
+    // four_eyes_state.hpp. PREVIEW until the activation readiness change: with the flag on, every
+    // action that changes a device is refused, because this build has no way to approve one yet.
+    bool four_eyes_mandatory{false};         // --four-eyes-mandatory / YUZU_FOUR_EYES_MANDATORY
+    bool four_eyes_acknowledge_disable{false}; // --four-eyes-acknowledge-disable: turn the durable state OFF
+
     // HA WS-4 4.3: per-cluster ManagementService addresses for cross-cluster
     // command fan-out (`--gateway-cluster-addr cluster_id=host:port`, comma-
     // repeatable). Empty (the default) means single-cluster mode:
@@ -573,6 +579,10 @@ struct Config {
 
     // Fleet visualization (PR 3 of feat/viz-engine ladder)
     bool viz_disable{false}; // Kill switch: reject all /viz/fleet requests (DEP-1)
+
+    /// Kill switch: skip the hourly prune of file search job rows, which are then kept
+    /// indefinitely (--file-search-job-retention-disable). Off by default: the prune runs.
+    bool file_search_job_retention_disable{false};
 
     // Product pack signature enforcement (#802 / W7.4)
     /// When true, install_pack accepts packs WITHOUT a `signature` field

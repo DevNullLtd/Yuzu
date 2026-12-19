@@ -53,7 +53,7 @@
 #include "capability_decls/plugin_action_catalogue_update_source_trust.hpp"
 #include "capability_decls/plugin_action_catalogue_app_control.hpp"
 #include "capability_decls/plugin_action_catalogue_firmware_posture.hpp"
-#include "capability_decls/plugin_action_catalogue_component_inventory.hpp"
+#include "capability_decls/plugin_action_catalogue_components.hpp"
 #include "capability_decls/plugin_action_catalogue_runtimes.hpp"
 #include "capability_decls/plugin_action_catalogue_platform_security.hpp"
 #include "capability_decls/plugin_action_catalogue_browser_inventory.hpp"
@@ -63,9 +63,11 @@
 #include "capability_decls/plugin_action_catalogue_pkg_inventory.hpp"
 #include "capability_decls/plugin_action_catalogue_mgmt_posture.hpp"
 #include "capability_decls/plugin_action_catalogue_shares.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
+#include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "command_capability.hpp"
 #include "dispatch_caller.hpp"
 
@@ -452,13 +454,13 @@ TEST_CASE("remote_access_audit: the REAL catalogue fragment is Forensics-securab
     }
 }
 
-TEST_CASE("file_search: the REAL catalogue fragment is NOT single-target — its stored rows are "
-          "Forensics-tier through the stored-row flag, but its dispatch securable is FileRetrieval, so "
-          "a multi-target, group or fleet dispatch is not refused for targeting",
-          "[server][dispatch][security]") {
+TEST_CASE(
+    "files: the REAL catalogue fragment is NOT single-target — its dispatch securable is "
+    "FileRetrieval, so a multi-target, group or fleet dispatch is not refused for targeting",
+    "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{
-        yuzu::server::capdecls::plugin_action_catalogue_file_search()};
-    auto classified = registry.classify("file_search", "search");
+        yuzu::server::capdecls::plugin_action_catalogue_files()};
+    auto classified = registry.classify("files", "search");
     REQUIRE(classified.has_value());
     CHECK(classified->securable != kForensicsSecurable);
     CHECK(classified->dispatch_class == DispatchClass::ReadOnly);
@@ -702,7 +704,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
           "[server][dispatch][security]") {
     namespace capdecls = yuzu::server::capdecls;
 
-    const std::array<std::span<const CommandCapability>, 30> sources{{
+    const auto sources = std::to_array<std::span<const CommandCapability>>({
         capdecls::plugin_action_catalogue_content_dist(),
         capdecls::plugin_action_catalogue_a(),
         capdecls::plugin_action_catalogue_b(),
@@ -721,7 +723,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_update_source_trust(),
         capdecls::plugin_action_catalogue_app_control(),
         capdecls::plugin_action_catalogue_firmware_posture(),
-        capdecls::plugin_action_catalogue_component_inventory(),
+        capdecls::plugin_action_catalogue_components(),
         capdecls::plugin_action_catalogue_runtimes(),
         capdecls::plugin_action_catalogue_platform_security(),
         capdecls::plugin_action_catalogue_browser_inventory(),
@@ -732,8 +734,11 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_mgmt_posture(),
         capdecls::plugin_action_catalogue_shares(),
         capdecls::plugin_action_catalogue_remote_access_audit(),
+        capdecls::plugin_action_catalogue_certificates(),
+        capdecls::plugin_action_catalogue_interaction(),
+        capdecls::plugin_action_catalogue_files(),
         capdecls::core_dispatch_capabilities(),
-    }};
+    });
 
     std::size_t destructive_count = 0;
     std::size_t destructive_execution_securable_count = 0;
@@ -770,7 +775,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
     CHECK(destructive_execution_securable_count == 4);
 
     // Composability spot check — mirrors test_capability_catalogue.cpp's own
-    // `build_registry`: the same twenty-nine spans compose into a real registry
+    // `build_registry`: the same thirty-one spans compose into a real registry
     // exactly as the production composition site does, and a known
     // Destructive row still resolves through it.
     CommandCapabilityRegistry registry{
@@ -792,7 +797,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_update_source_trust(),
         capdecls::plugin_action_catalogue_app_control(),
         capdecls::plugin_action_catalogue_firmware_posture(),
-        capdecls::plugin_action_catalogue_component_inventory(),
+        capdecls::plugin_action_catalogue_components(),
         capdecls::plugin_action_catalogue_runtimes(),
         capdecls::plugin_action_catalogue_platform_security(),
         capdecls::plugin_action_catalogue_browser_inventory(),
@@ -803,6 +808,8 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_mgmt_posture(),
         capdecls::plugin_action_catalogue_shares(),
         capdecls::plugin_action_catalogue_remote_access_audit(),
+        capdecls::plugin_action_catalogue_certificates(),
+        capdecls::plugin_action_catalogue_interaction(),
         capdecls::core_dispatch_capabilities(),
     };
     auto classified = registry.classify("echo", "purge_source");

@@ -27,6 +27,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
 
 #include <yuzu/agent/file_content_read.hpp>
@@ -63,6 +64,8 @@
 #include <future>
 #include <limits>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -70,6 +73,7 @@ namespace agent = yuzu::agent;
 namespace fr = yuzu::shared::fs_read;
 namespace fs = std::filesystem;
 using agent::BoundedStatus;
+using yuzu::test::WipeProbe;
 
 namespace {
 
@@ -117,13 +121,15 @@ struct Tree {
 // A seam function has no captures: its gate and counter are static, set at the start of the case that uses them.
 std::atomic<int> g_calls{0};
 std::shared_future<void> g_gate;
+std::atomic<const void*> g_last_block{nullptr}; // the block of the chunk fixed_chunk last built
 
 [[nodiscard]] fr::Chunk fixed_chunk(const std::string&, std::uint64_t, std::size_t) {
     fr::Chunk c;
     c.status = fr::ReadStatus::ok;
-    c.bytes = "seam";
+    c.bytes = yuzu::shared::SecretBytes(std::string_view("seam"));
     c.eof = true;
     c.stamp = {7, 8, 4, 1, 0, 1, 0};
+    g_last_block.store(c.bytes.data());
     return c;
 }
 
@@ -138,18 +144,18 @@ std::shared_future<void> g_gate;
 TEST_CASE("file content read: an installed function's chunk is returned with status Completed", "[fs_read][file_content_read]") {
     yuzu::test::ScopeExit restore{[] { agent::detail::set_file_content_for_test(nullptr, false); }};
     agent::detail::set_file_content_for_test(&fixed_chunk, true);
-    const agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
+    agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
     CHECK(r.status == BoundedStatus::Completed);
     CHECK(r.chunk.status == fr::ReadStatus::ok);
     CHECK(r.chunk.bytes == "seam");
-    CHECK(agent::chunk_of(r).bytes == "seam");
+    CHECK(agent::chunk_of(std::move(r)).bytes == "seam");
 
     // A call that did not complete is an unanswered chunk with nothing in it, whatever the chunk held.
     for (const BoundedStatus status : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
                                        BoundedStatus::Rejected}) {
         INFO("status " << static_cast<int>(status));
-        agent::FileContentRead none{status, r.chunk};
-        const fr::Chunk c = agent::chunk_of(none);
+        agent::FileContentRead none{status, fixed_chunk({}, 0, 0)};
+        const fr::Chunk c = agent::chunk_of(std::move(none));
         CHECK(c.status == fr::ReadStatus::unanswered);
         CHECK(c.bytes.empty());
     }
@@ -192,6 +198,97 @@ TEST_CASE("file content read: a function that blocks past the deadline answers T
         [] { return agent::read_file_content_chunk("/x", {}, 0, 16, kPatient).status == BoundedStatus::Completed; }));
 }
 
+TEST_CASE("file content read: the late chunk of an abandoned read is wiped on the worker that destroys it",
+          "[fs_read][file_content_read]") {
+    WipeProbe probe; // arms the hook of this image and of agent core's
+    std::promise<void> gate;
+    g_gate = gate.get_future().share();
+    g_calls = 0;
+    g_last_block = nullptr;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit restore{[&] {
+        release();
+        agent::detail::set_file_content_for_test(nullptr, false);
+    }};
+    agent::detail::set_file_content_for_test(&blocked_chunk, true);
+
+    CHECK(agent::read_file_content_chunk("/x", {}, 0, 16, 1ms).status == BoundedStatus::TimedOut);
+    REQUIRE(yuzu::test::spin_until([] {
+        if (g_calls.load() == 0)
+            static_cast<void>(agent::read_file_content_chunk("/x", {}, 0, 16, 1ms));
+        return g_calls.load() > 0;
+    }));
+    release();
+    // The chunk the worker builds after the release belongs to nobody who is waiting: the call's state destroys it.
+    REQUIRE(yuzu::test::spin_until([] {
+        const void* block = g_last_block.load();
+        return block != nullptr && WipeProbe::wiped_once(block, 4);
+    }));
+}
+
+TEST_CASE("file content read: a completed read's block is wiped when the caller's result ends",
+          "[fs_read][file_content_read]") {
+    WipeProbe probe;
+    yuzu::test::ScopeExit restore{[] { agent::detail::set_file_content_for_test(nullptr, false); }};
+    agent::detail::set_file_content_for_test(&fixed_chunk, true);
+    const void* block = nullptr;
+    {
+        agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
+        REQUIRE(r.status == BoundedStatus::Completed);
+        block = r.chunk.bytes.data();
+        CHECK(WipeProbe::count() == 0); // moved out of the worker's state, not copied
+    }
+    CHECK(WipeProbe::wiped_once(block, 4));
+}
+
+TEST_CASE("file content read: chunk_of moves the chunk of a completed call, and one that did not complete is "
+          "unanswered and wipes what it held",
+          "[fs_read][file_content_read]") {
+    WipeProbe probe;
+    {
+        agent::FileContentRead r{BoundedStatus::Completed, fixed_chunk({}, 0, 0)};
+        const void* moved = r.chunk.bytes.data();
+        fr::Chunk c = agent::chunk_of(std::move(r));
+        CHECK(c.bytes.data() == moved);
+        CHECK(r.chunk.bytes.empty()); // NOLINT(bugprone-use-after-move): the moved-from state is the case
+        CHECK(WipeProbe::count() == 0);
+    }
+    CHECK(WipeProbe::count() == 1); // one block, one wipe, at its final owner
+
+    const void* held = nullptr;
+    WipeProbe again; // a fresh log: the block below may reuse the address of the one above
+    {
+        agent::FileContentRead none{BoundedStatus::TimedOut, fixed_chunk({}, 0, 0)};
+        held = none.chunk.bytes.data();
+        const fr::Chunk c = agent::chunk_of(std::move(none));
+        CHECK(c.status == fr::ReadStatus::unanswered);
+        CHECK(WipeProbe::count() == 0); // `none` still holds its block
+    }
+    CHECK(WipeProbe::wiped_once(held, 4));
+}
+
+TEST_CASE("file content read: chunk_of gives an unanswered chunk the cause of the call that did not complete",
+          "[fs_read][file_content_read]") {
+    // the three causes a plugin reports (bounded_cause): a deadline or a refused call, a call in flight, an abandoned worker
+    for (const auto& [status, cause] : {std::pair{BoundedStatus::TimedOut, std::string_view("deadline_exceeded")},
+                                        std::pair{BoundedStatus::Rejected, std::string_view("deadline_exceeded")},
+                                        std::pair{BoundedStatus::Busy, std::string_view("call_in_progress")},
+                                        std::pair{BoundedStatus::Abandoned, std::string_view("abandoned_call_pending")}}) {
+        agent::FileContentRead none{status, fixed_chunk({}, 0, 0)};
+        const fr::Chunk c = agent::chunk_of(std::move(none));
+        CHECK(c.status == fr::ReadStatus::unanswered);
+        CHECK(c.cause == cause);
+    }
+    agent::FileContentRead done{BoundedStatus::Completed, fixed_chunk({}, 0, 0)};
+    CHECK(agent::chunk_of(std::move(done)).cause.empty()); // a call that completed has no cause
+}
+
 #if !defined(_WIN32)
 
 TEST_CASE("file content read: a regular file is read at offsets, eof only on a short read, with its own stamp",
@@ -205,11 +302,11 @@ TEST_CASE("file content read: a regular file is read at offsets, eof only on a s
     REQUIRE(stamp.has_value());
 
     const auto at = [&](std::uint64_t offset, std::size_t max_bytes) {
-        const agent::FileContentRead r = read_chunk(t.root / "f.bin", offset, max_bytes);
+        agent::FileContentRead r = read_chunk(t.root / "f.bin", offset, max_bytes);
         REQUIRE(r.status == BoundedStatus::Completed);
         REQUIRE(r.chunk.status == fr::ReadStatus::ok);
         CHECK(r.chunk.stamp == *stamp);
-        return r.chunk;
+        return std::move(r.chunk);
     };
     const fr::Chunk head = at(0, 1000);
     CHECK(head.bytes == data.substr(0, 1000));
@@ -416,6 +513,7 @@ TEST_CASE("file content read: a regular file is read at offsets; a junction and 
     CHECK(status_of(t.root / "absent.txt") == fr::ReadStatus::not_found);
 }
 
+// The real-host run: `yuzu_agent_tests "[.fs_read_placeholder]"` on a Windows host with a cloud sync root (below).
 TEST_CASE("file content read: an unhydrated cloud file is a placeholder and is not recalled",
           "[.fs_read_placeholder]") {
     // The real-host run (not run by CI): YUZU_TEST_CLOUD_PLACEHOLDER names an unhydrated file of a cloud sync

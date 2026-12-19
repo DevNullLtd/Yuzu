@@ -13,6 +13,7 @@
 #include "auth_routes.hpp"
 #include "authz_gates.hpp"
 #include "device_routes.hpp"  // the dashboard "Get live info" run route, held to the same ceiling
+#include "execution_scope_rules.hpp" // execution_owner_key: the result poll's owner bind (#9163)
 #include "live_model.hpp" // kind_grant_pairs: the pairs a live kind asks the ceiling about
 #include "service_scope_policy.hpp"
 
@@ -22,6 +23,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
+#include "tag_routes.hpp"
 #include "tag_store.hpp"
 #include "test_api_token_pg_helper.hpp"  // ApiTokenStorePg
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
@@ -48,6 +50,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -1009,9 +1012,12 @@ TEST_CASE("require_fleet_read: Enrollment:Read under seeded defaults => 403 for 
     }
 }
 
-// The eight literal securables fleet-read callers use (all Read). Seeded ITServiceOwner holds
-// seven; Enrollment is the documented exception. Revoking one pair refuses only that pair.
-TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - seeded and after "
+// Nine of the literal securables fleet-read callers use (all Read; Tag joined with the tag query
+// routes). Seeded ITServiceOwner holds eight; Enrollment is the documented exception. Revoking one
+// pair refuses only that pair. For Tag the gate itself would admit a service-scoped token narrowed
+// to its ceiling: it is the routes' own deny-first step that keeps such a token out (see the tag
+// query real-gate case below), so this pin is what makes that deny load-bearing.
+TEST_CASE("require_fleet_read: ceiling over the nine fleet-read securables - seeded and after "
           "a single-pair revoke",
           "[pg][auth_routes][authz_gates][service_scope]") {
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
@@ -1020,7 +1026,7 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
     const auto svc = r.mint("printers");
     const std::vector<std::string> securables = {"Execution", "Infrastructure", "Response",
                                                  "Inventory", "Policy",         "GuaranteedState",
-                                                 "Workflow",  "Enrollment"};
+                                                 "Workflow",  "Enrollment",     "Tag"};
     const auto admitted = [&](const std::string& securable) {
         auto req = bearer_request(svc);
         httplib::Response res;
@@ -1042,7 +1048,7 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
             ++admits;
         }
     }
-    CHECK(admits == 7);
+    CHECK(admits == 8);
 
     REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Policy", "Read").has_value());
     for (const auto& s : securables) {
@@ -1051,6 +1057,80 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
             CHECK_FALSE(admitted(s));
         else
             CHECK(admitted(s));
+    }
+}
+
+// POST /api/tags/query over the REAL gate (the legacy route, registered the way server.cpp wires
+// it: the service-scoped deny closure then `require_fleet_read` as the sole gate). Tags in the rig:
+// service=printers on a_p, a_c1 and a_s. P's subtree is {a_p, a_c1, a_c2}; S is {a_s}.
+TEST_CASE("POST /api/tags/query over the real gate: a group-scoped operator sees exactly its "
+          "subtree, a global holder and RBAC-off see all, a service-scoped token is refused",
+          "[pg][auth_routes][authz_gates][tag]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    REQUIRE(r.rbac.create_role({"TagReader", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"TagReader", "Tag", "Read", "allow"}).has_value());
+
+    yuzu::server::test::TestRouteSink sink;
+    tag::Deps deps;
+    deps.store = &r.tags;
+    deps.fleet_read_fn = [&r](const httplib::Request& req, httplib::Response& res,
+                              const std::string& type,
+                              const std::string& op) -> authz::FleetReadGate {
+        auto result = r.ar->require_fleet_read(req, res, type, op);
+        if (!result)
+            return {};
+        return {true, result->visible_for_query()};
+    };
+    deps.deny_service_scoped_fn = [&r](const httplib::Request& req, httplib::Response& res,
+                                       const std::string& action, const std::string& message,
+                                       const std::string& target_type,
+                                       const std::string& target_id) -> bool {
+        return r.ar->deny_service_scoped_session(req, res, action, message, target_type,
+                                                 target_id);
+    };
+    // The legacy route's other gates are not under test here; a permissive perm_fn would mask a
+    // stacked global gate only if it were consulted, so make any consultation a hard failure.
+    deps.perm_fn = [](const httplib::Request&, httplib::Response& res, const std::string&,
+                      const std::string&) {
+        res.status = 500;
+        return false;
+    };
+    tag::register_tag_routes(sink, deps);
+
+    const auto ids_for = [&](const std::string& token, int expect_status) {
+        auto res = sink.dispatch("POST", "/api/tags/query", R"({"key":"service"})",
+                                 "application/json", {{"Authorization", "Bearer " + token}});
+        REQUIRE(res);
+        CHECK(res->status == expect_status);
+        std::set<std::string> ids;
+        if (res->status == 200) {
+            for (const auto& a : nlohmann::json::parse(res->body)["agents"])
+                ids.insert(a.get<std::string>());
+        } else {
+            CHECK(res->body.find("a_") == std::string::npos); // no id in any refusal body
+        }
+        return ids;
+    };
+
+    SECTION("a group-scoped holder is admitted and filtered to the group's subtree") {
+        r.group_assign(r.gP, "minter", "TagReader");
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1"});
+    }
+    SECTION("a global holder sees every tagged agent") {
+        REQUIRE(r.rbac.assign_role({"user", "minter", "TagReader"}).has_value());
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
+    }
+    SECTION("a caller with no Tag:Read grant is refused") {
+        CHECK(ids_for(r.mint(), 403).empty());
+    }
+    SECTION("a service-scoped token is refused even with a global Tag:Read grant") {
+        REQUIRE(r.rbac.assign_role({"user", "minter", "TagReader"}).has_value());
+        CHECK(ids_for(r.mint("printers"), 403).empty());
+    }
+    SECTION("with RBAC enforcement off the route still answers for an admin session") {
+        REQUIRE(r.rbac.set_rbac_enabled(false).has_value());
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
     }
 }
 
@@ -1828,8 +1908,43 @@ struct DashRig {
     std::vector<std::string> audited;    // "action|result|target"
     std::string last_detail;             // the detail of the last dashboard audit row
     int responses_read = 0;              // stored-response reads the result route made
+    // #9219: the server's dispatch record the result poll must find bound to the kind. Absent an
+    // override it is the polled kind's own pair for the command id's plugin (what the route's own
+    // dispatch would have recorded), so the cases below keep their meaning.
+    std::unordered_map<std::string, CommandRecord> record_override; // command id -> record
+    std::string last_kind;                                          // `kind` of the last result()
+    // #9163: the result poll binds a stored result to the operator who dispatched it, so every
+    // record this rig serves names `plain_minter()`'s username as its owner, and the closure is the
+    // one server.cpp injects (`execution_owner_key(session).owns(record)`): a plain session reads
+    // its own command, a service-scoped one has an empty key and owns nothing. `admit_any_owner`
+    // is a seam for the CEILING cases only: it lets a service-scoped session past the owner bind so
+    // a case can still prove what the ceiling alone admits or omits. Never set for an owner case.
+    bool admit_any_owner = false;
+    static CommandRecord rec(std::string plugin, std::string action) {
+        return CommandRecord{.plugin = std::move(plugin),
+                             .action = std::move(action),
+                             .owner_key = "minter"};
+    }
 
-    explicit DashRig(GatesRig& rig, bool wire_ceiling = true) : r(rig) {
+    explicit DashRig(GatesRig& rig, bool wire_ceiling = true, bool wire_record = true) : r(rig) {
+        if (wire_record)
+            routes.set_command_record_fn(
+                [this](const std::string& cmd, std::string*) -> std::optional<CommandRecord> {
+                    if (const auto o = record_override.find(cmd); o != record_override.end())
+                        return o->second;
+                    const std::string prefix = cmd.substr(0, cmd.find('-'));
+                    if (const auto lk = live::resolve_dashboard_kind(last_kind)) {
+                        if (prefix == lk->plugin)
+                            return rec(lk->plugin, lk->action);
+                        if (prefix == lk->plugin2)
+                            return rec(lk->plugin2, lk->action2);
+                    }
+                    return std::nullopt;
+                });
+        routes.set_record_owner_admits_fn(
+            [this](const auth::Session& s, const CommandRecord& r) {
+                return admit_any_owner || execution_owner_key(s).owns(r);
+            });
         if (wire_ceiling)
             routes.set_service_ceiling_fn(
                 [this](const httplib::Request& req, httplib::Response& res,
@@ -1846,7 +1961,7 @@ struct DashRig {
             [](const httplib::Request&, httplib::Response&, const std::string&, const std::string&,
                const std::string&) { return true; },
             nullptr, /*visible_set_fn=*/{}, /*dex_score_fn=*/{},
-            [this](const std::string& plugin, const std::string& action,
+            [this](const auth::Session&, const std::string& plugin, const std::string& action,
                    const std::vector<std::string>&, const std::string&,
                    const std::unordered_map<std::string, std::string>&) -> ConfinedDispatchOutcome {
                 dispatches.push_back(plugin + "/" + action);
@@ -1868,6 +1983,7 @@ struct DashRig {
     }
     std::unique_ptr<httplib::Response> result(const std::string& kind, const std::string& plugin,
                                               const std::string& extra = {}) {
+        last_kind = kind;
         return sink.Get("/fragments/device/live/result?command_id=" + plugin +
                         "-test&agent_id=a-1&kind=" + kind + "&n=1" + extra);
     }
@@ -1934,11 +2050,21 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         CHECK(rows->front().action == "auth.scoped_permission_required");
         CHECK(rows->front().result == "denied");
     }
-    SECTION("a kind the ceiling holds is read as before") {
+    SECTION("a kind the ceiling holds: admitted by the ceiling, then owns nothing, so pending (#9163, #9703)") {
+        // The ceiling passes, but a service-scoped session has an empty owner key and owns no
+        // record, so the owner bind reads nothing and the card stays pending. The first half
+        // isolates the ceiling (owner bind admitted) and proves the pair is read; the second is
+        // the real closure.
         d.session = service_session();
+        d.admit_any_owner = true;
+        REQUIRE(d.result("uptime", "os_info"));
+        CHECK(d.responses_read == 1); // the ceiling alone admits the kind
+        d.admit_any_owner = false;
+        d.responses_read = 0;
         const auto res = d.result("uptime", "os_info");
         REQUIRE(res);
-        CHECK(d.responses_read == 1);
+        CHECK(d.responses_read == 0);
+        CHECK(res->body.find("Waiting for the device to respond") != std::string::npos);
     }
     SECTION("a session that is not service-scoped is read as before, whatever the kind") {
         d.session = plain_minter();
@@ -1947,7 +2073,10 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         CHECK(d.responses_read == 1);
     }
     SECTION("process_tree: the second pair is read only while the ceiling holds it") {
+        // Owner bind isolated (#9163): the real closure would read nothing for a service-scoped
+        // session, and this section is about what the ceiling alone omits.
         d.session = service_session();
+        d.admit_any_owner = true;
         const std::string with2 = "&command_id2=network_diag-test";
         REQUIRE(d.result("process_tree", "processes", with2));
         CHECK(d.responses_read == 2); // the ceiling holds both pairs: tree and connections
@@ -1960,6 +2089,41 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         plain.session = plain_minter();
         REQUIRE(plain.result("process_tree", "processes", with2));
         CHECK(plain.responses_read == 2); // not service-scoped: unchanged
+    }
+    SECTION("a command whose server record does not bind the kind is never read (#9219)") {
+        d.session = service_session();
+        // The ceiling holds echo/status (capture_sources). The id is another echo command's
+        // (echo/sql): same plugin, other action, so the plugin prefix and the stored row's plugin
+        // both pass and only the record tells them apart.
+        // Owner bind isolated (#9163): this section is about the plugin/action bind, and the real
+        // closure would read nothing for a service-scoped session whatever the record says.
+        d.admit_any_owner = true;
+        d.record_override["echo-test"] = DashRig::rec("echo", "sql");
+        REQUIRE(d.result("capture_sources", "echo"));
+        CHECK(d.responses_read == 0); // no stored row is read before the record check
+        d.record_override["echo-test"] = DashRig::rec("echo", "");
+        REQUIRE(d.result("capture_sources", "echo"));
+        CHECK(d.responses_read == 0); // a record with no action binds nothing
+        d.record_override.erase("echo-test");
+        d.record_override["echo-test"] = DashRig::rec("echo", "status");
+        REQUIRE(d.result("capture_sources", "echo"));
+        CHECK(d.responses_read == 1); // control: the bound record is read
+        DashRig plain{r};
+        plain.session = plain_minter();
+        plain.record_override["echo-test"] = DashRig::rec("echo", "sql");
+        REQUIRE(plain.result("capture_sources", "echo"));
+        CHECK(plain.responses_read == 0); // the record check applies to every session
+        plain.record_override["echo-test"] = DashRig::rec("echo", "status");
+        REQUIRE(plain.result("capture_sources", "echo"));
+        CHECK(plain.responses_read == 1); // control: the same session reads the bound record
+    }
+    SECTION("an unwired record function reads nothing, whatever the session") {
+        DashRig unwired{r, /*wire_ceiling=*/true, /*wire_record=*/false};
+        unwired.session = service_session();
+        const auto res = unwired.result("uptime", "os_info");
+        REQUIRE(res);
+        CHECK(unwired.responses_read == 0);
+        CHECK(res->body.find("unavailable on this server") != std::string::npos);
     }
     SECTION("an unwired ceiling function refuses a service-scoped session and reads nothing") {
         DashRig unwired{r, /*wire_ceiling=*/false};
@@ -2005,28 +2169,44 @@ TEST_CASE("dashboard live result: an unreadable ceiling refuses with a retry not
     CHECK(res->body.find("\"error\"") == std::string::npos);
 }
 
-TEST_CASE("dashboard live run: a pair the ITServiceOwner role holds is admitted; a revoked one is refused",
+// #9163, #9703: a service-scoped session is refused by the run arm AFTER the ceiling admits it, so
+// "the ceiling admitted this pair" is observable as the refusal's own audit row, and "the ceiling
+// denied it" as the ceiling's own note and row with no `service_scoped_refused` row.
+TEST_CASE("dashboard live run: a pair the ITServiceOwner role holds passes the ceiling and is then refused as service-scoped; a revoked one is the ceiling's refusal",
           "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
     GatesRig r{rbac_db_.dsn()};
     DashRig d{r};
     d.session = service_session();
-    SECTION("uptime (Inventory:Read) is admitted and dispatched") {
+    SECTION("uptime (Inventory:Read): the ceiling admits it, then nothing is dispatched and the refusal is audited") {
         const auto res = d.run("uptime");
         REQUIRE(res);
-        REQUIRE(d.dispatches.size() == 1);
-        CHECK(d.dispatches.front() == "os_info/uptime");
-        CHECK(res->body.find("/fragments/device/live/result") != std::string::npos);
+        CHECK(d.dispatches.empty()); // a service-scoped token owns no result, so nothing runs (#9163)
+        CHECK(res->body.find("Service-scoped API tokens cannot run this tool") !=
+              std::string::npos);
+        CHECK(res->body.find("/fragments/device/live/result") == std::string::npos);
+        REQUIRE(d.audited.size() == 1);
+        CHECK(d.audited.front().find("|failure|") != std::string::npos);
+        CHECK(d.last_detail == "service_scoped_refused");
+        CHECK(audit_rows(r) == 0); // the ceiling admitted: it wrote no row of its own
     }
-    SECTION("arp is admitted while the role holds Infrastructure:Read, and refused once it is revoked") {
+    SECTION("arp: refused as service-scoped while the role holds Infrastructure:Read; the ceiling's own refusal once it is revoked") {
         REQUIRE(d.run("arp"));
-        CHECK(d.dispatches.size() == 1);
+        CHECK(d.dispatches.empty());
+        REQUIRE(d.audited.size() == 1);
+        CHECK(d.last_detail == "service_scoped_refused");
         REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
-        d.dispatches.clear();
+        d.audited.clear();
+        d.last_detail.clear();
         const auto res = d.run("arp");
         REQUIRE(res);
         CHECK(d.dispatches.empty());
         CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+        // The ceiling decides first: its own note and row, and no service-scoped refusal row.
+        CHECK(res->body.find("Service-scoped API tokens cannot run this tool") ==
+              std::string::npos);
+        CHECK(d.audited.empty());
+        CHECK(audit_rows(r) == 1);
     }
 }
 
@@ -2078,32 +2258,36 @@ TEST_CASE("dashboard live run: an unreadable ceiling refuses with a retry note a
     CHECK(res->body.find("\"error\"") == std::string::npos);
 }
 
-TEST_CASE("dashboard live run: process_tree sends the connections command only when the ceiling holds its pair",
+// #9163, #9703: a service-scoped session never dispatches here, so the second pair's omission is
+// no longer observable on the run arm (the poll still proves it, in the result cases above).
+TEST_CASE("dashboard live run: process_tree dispatches nothing for a service-scoped session, and the ceiling still decides first",
           "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
     GatesRig r{rbac_db_.dsn()};
     DashRig d{r};
     d.session = service_session();
-    SECTION("both pairs held: the tree and the connections are dispatched") {
-        REQUIRE(d.run("process_tree"));
-        REQUIRE(d.dispatches.size() == 2);
-        CHECK(d.dispatches[0] == "processes/list_tree");
-        CHECK(d.dispatches[1] == "network_diag/connections");
+    SECTION("both pairs held: refused as service-scoped, neither command is dispatched") {
+        const auto res = d.run("process_tree");
+        REQUIRE(res);
+        CHECK(d.dispatches.empty());
+        REQUIRE(d.audited.size() == 1);
+        CHECK(d.last_detail == "service_scoped_refused");
+        CHECK(res->body.find("command_id2=") == std::string::npos);
     }
-    SECTION("the second pair revoked: the tree alone, and the dispatch row says why") {
+    SECTION("the second pair revoked: still refused as service-scoped, nothing dispatched") {
         REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
         const auto res = d.run("process_tree");
         REQUIRE(res);
-        REQUIRE(d.dispatches.size() == 1);
-        CHECK(d.dispatches[0] == "processes/list_tree");
+        CHECK(d.dispatches.empty());
         REQUIRE(d.audited.size() == 1);
-        CHECK(d.last_detail.find("connections_omitted=dispatch_denied") != std::string::npos);
-        CHECK(res->body.find("command_id2=") == std::string::npos);
+        CHECK(d.last_detail == "service_scoped_refused");
     }
-    SECTION("the first pair revoked: nothing is dispatched") {
+    SECTION("the first pair revoked: the ceiling's own refusal, nothing dispatched, no refusal row") {
         REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Inventory", "Read").has_value());
         const auto res = d.run("process_tree");
         REQUIRE(res);
         CHECK(d.dispatches.empty());
+        CHECK(d.audited.empty());
+        CHECK(res->body.find("ITServiceOwner") != std::string::npos);
     }
 }

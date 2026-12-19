@@ -30,6 +30,7 @@
 #include "audit_store.hpp"
 #include "credential_change_owner.hpp"
 #include "mfa_disable_owner.hpp" // #6079 PR 2c: the one-transaction factor clear behind the disable route
+#include "request_credential_pin.hpp" // the one-credential-per-request scope (#7815)
 #include "session_store.hpp"
 #include "mfa_factor_state.hpp" // judge_local_mfa_binding: is the stored proof bound (#6079)
 #include "step_up_gate.hpp"
@@ -71,6 +72,8 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+using yuzu::server::auth::SessionTouch;
 
 namespace fs = std::filesystem;
 using namespace yuzu::server;
@@ -132,6 +135,11 @@ struct MfaSettingsHarness {
     /// production shape: the session carries the cached proof anchor the generic gate ages)
     /// instead of synthesising a session from `session_user`. Off by default.
     bool use_cookie_sessions{false};
+    /// #7815: a credential the request was FIRST authenticated with. `auth_fn` pins it the way
+    /// `AuthRoutes::resolve_session` pins the first resolved session, so a later direct session
+    /// validation in the handler meets a request that already answers to another credential. (The
+    /// sink opens its own pin scope per dispatch, so a test cannot open one around the call.)
+    std::optional<auth::Session> pin_first_credential;
     std::vector<AuditCall> audit_calls;
 
     explicit MfaSettingsHarness(StepUpFn step_up_fn = {})
@@ -160,8 +168,10 @@ struct MfaSettingsHarness {
                               httplib::Response&) -> std::optional<auth::Session> {
             if (session_user.empty())
                 return std::nullopt;
+            if (pin_first_credential)
+                (void)yuzu::server::request_pin::admits(*pin_first_credential);
             if (use_cookie_sessions)
-                return auth_mgr.validate_session(AuthRoutes::extract_session_cookie(req));
+                return auth_mgr.validate_session(AuthRoutes::extract_session_cookie(req), SessionTouch::kSlide);
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
@@ -442,7 +452,7 @@ std::unique_ptr<httplib::Response> post_verify_with_cookie(MfaSettingsHarness& h
 }
 
 bool has_step_up_proof(const MfaSettingsHarness& h, const std::string& token) {
-    const auto s = h.auth_mgr.validate_session(token);
+    const auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     return s->steady_mfa_verified.time_since_epoch().count() != 0;
 }
@@ -620,8 +630,8 @@ TEST_CASE("POST /api/settings/mfa/verify success stamps a step-up proof on the c
     CHECK_FALSE(has_step_up_proof(h, other));
 
     // The decision a kRequired route applies: the stamped session passes, the control does not.
-    const auto stamped = h.auth_mgr.validate_session(token);
-    const auto unstamped = h.auth_mgr.validate_session(other);
+    const auto stamped = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
+    const auto unstamped = h.auth_mgr.validate_session(other, SessionTouch::kSlide);
     REQUIRE(stamped.has_value());
     REQUIRE(unstamped.has_value());
     // The generic gate also judges the stored proof, so read each session's own from the store.
@@ -687,6 +697,31 @@ TEST_CASE("POST /api/settings/mfa/verify stamps only a cookie that resolves to t
     }
 }
 
+TEST_CASE("POST /api/settings/mfa/verify never stamps a cookie that is not the request's pinned "
+          "credential (#7815)",
+          "[pg][mfa][routes][settings][stepup][7815]") {
+    // One credential per request: this request was first authenticated with an API token of the
+    // same account, so a cookie of that account that becomes readable later in the handler is a
+    // second credential and must not receive the proof. The enrolment itself still commits.
+    MfaSettingsHarness h;
+    const auto token = h.auth_mgr.create_local_session_for_test("admin", auth::Role::admin, false);
+    REQUIRE_FALSE(token.empty());
+    const auto code = begin_admin_enrolment(h);
+
+    SECTION("a different pinned credential: not stamped") {
+        auth::Session first;
+        first.username = "admin";
+        first.auth_source = "api_token";
+        first.api_token_id = "tok-first";
+        h.pin_first_credential = first;
+        auto res = post_verify_with_cookie(h, code, token);
+        REQUIRE(res);
+        CHECK(res->body.find("Store these recovery codes now") != std::string::npos);
+        CHECK(h.audit_detail("mfa.enroll.verified") == "step_up_proof=not_stamped");
+        CHECK_FALSE(has_step_up_proof(h, token));
+    }
+}
+
 TEST_CASE("POST /api/settings/mfa/verify never stamps from a non-local settings session",
           "[pg][mfa][routes][settings][stepup]") {
     // The first guard in the stamp block (`session->auth_source == "local"`). The settings
@@ -734,7 +769,7 @@ TEST_CASE("POST /api/settings/mfa/verify never stamps an OIDC cookie session tha
     params.auth_source = "oidc";
     params.session_lifetime_ms = 3600'000;
     REQUIRE(sessions.create(params).has_value());
-    const auto cookie_session = h.auth_mgr.validate_session(raw_token);
+    const auto cookie_session = h.auth_mgr.validate_session(raw_token, SessionTouch::kSlide);
     REQUIRE(cookie_session.has_value());
     REQUIRE(cookie_session->auth_source == "oidc");
     REQUIRE(cookie_session->username == "admin");
@@ -766,7 +801,7 @@ TEST_CASE("POST /api/settings/mfa/verify: a failed durable stamp reports not_sta
     const auto code = begin_admin_enrolment(h);
     // A first validate confirms this replica's generation view, which is what lets the cache be
     // trusted once the store is damaged.
-    REQUIRE(h.auth_mgr.validate_session(token).has_value());
+    REQUIRE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
 
     // The durable sessions table is moved aside AFTER the route's durable-session check (#6079:
     // a store already damaged at that point is refused before the commit, see the 503 case) and
@@ -1246,9 +1281,9 @@ TEST_CASE("POST /api/settings/mfa/disable ends EVERY session of the account, the
     REQUIRE_FALSE(bobs.empty());
 
     // Warm the validate cache so the assertions below prove the local erase, not a cold miss.
-    REQUIRE(h.auth_mgr.validate_session(mine).has_value());
-    REQUIRE(h.auth_mgr.validate_session(other).has_value());
-    REQUIRE(h.auth_mgr.validate_session(bobs).has_value());
+    REQUIRE(h.auth_mgr.validate_session(mine, SessionTouch::kSlide).has_value());
+    REQUIRE(h.auth_mgr.validate_session(other, SessionTouch::kSlide).has_value());
+    REQUIRE(h.auth_mgr.validate_session(bobs, SessionTouch::kSlide).has_value());
 
     // The intent row is written before the clear, through the session-bound writer: record what
     // that writer is handed. The success row is the owner's (below).
@@ -1297,9 +1332,9 @@ TEST_CASE("POST /api/settings/mfa/disable ends EVERY session of the account, the
     CHECK_FALSE(sessions.find(auth::AuthManager::sha256_hex(other)).value().has_value());
     CHECK(sessions.find(auth::AuthManager::sha256_hex(bobs)).value().has_value());
     // Cache view (warmed above): neither account session validates; bob's still does.
-    CHECK_FALSE(h.auth_mgr.validate_session(mine).has_value());
-    CHECK_FALSE(h.auth_mgr.validate_session(other).has_value());
-    CHECK(h.auth_mgr.validate_session(bobs).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(mine, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(other, SessionTouch::kSlide).has_value());
+    CHECK(h.auth_mgr.validate_session(bobs, SessionTouch::kSlide).has_value());
 }
 
 // #6079 PR 2c: the factor clear, the session delete and the outcome row are ONE transaction, so a
@@ -1349,7 +1384,7 @@ TEST_CASE("POST /api/settings/mfa/disable with a failing session delete leaves t
     CHECK(status->enrolled);
     CHECK(status->recovery_codes_remaining == codes_before);
     CHECK(sessions.find(auth::AuthManager::sha256_hex(mine)).value().has_value());
-    CHECK(h.auth_mgr.validate_session(mine).has_value());
+    CHECK(h.auth_mgr.validate_session(mine, SessionTouch::kSlide).has_value());
 }
 
 // The success path writes its outcome row INSIDE the transaction, so an audit store that cannot
@@ -1396,7 +1431,7 @@ TEST_CASE("POST /api/settings/mfa/disable with a failing outcome audit INSERT an
     REQUIRE(status.has_value());
     CHECK(status->enrolled);
     CHECK(sessions.find(auth::AuthManager::sha256_hex(mine)).value().has_value());
-    CHECK(h.auth_mgr.validate_session(mine).has_value());
+    CHECK(h.auth_mgr.validate_session(mine, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("POST /api/settings/mfa/disable cancelling an unfinished enrolment keeps the sessions "
@@ -1428,7 +1463,7 @@ TEST_CASE("POST /api/settings/mfa/disable cancelling an unfinished enrolment kee
     CHECK(stored[0].detail == "no verified factor to clear");
     CHECK(disable_results(h) == std::vector<std::string>{"attempted", "ok"});
     CHECK(sessions.find(auth::AuthManager::sha256_hex(mine)).value().has_value());
-    CHECK(h.auth_mgr.validate_session(mine).has_value());
+    CHECK(h.auth_mgr.validate_session(mine, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("POST /api/settings/mfa/disable answers 503 and changes nothing when the clear itself "
@@ -1595,7 +1630,7 @@ TEST_CASE("POST /api/settings/mfa/disable refuses to clear when the intent audit
     REQUIRE(status.has_value());
     CHECK(status->enrolled);
     CHECK(sessions.find(auth::AuthManager::sha256_hex(mine)).value().has_value());
-    CHECK(h.auth_mgr.validate_session(mine).has_value());
+    CHECK(h.auth_mgr.validate_session(mine, SessionTouch::kSlide).has_value());
 }
 
 // The disable handler falls back to the request-resolving AuditFn when the session-bound writer
@@ -2196,7 +2231,7 @@ TEST_CASE("the factor-credential routes refuse an admission that is not local an
     REQUIRE(st.has_value());
     CHECK(st->enrolled);
     CHECK(st->factor_gen == gen);
-    CHECK(h.auth_mgr.validate_session(token).has_value());
+    CHECK(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK_FALSE(h.has_audit("mfa.recovery_codes.generated", "ok"));
     CHECK_FALSE(h.has_audit("mfa.disabled", "ok"));
     CHECK(h.stored_disable_rows().empty());
@@ -2244,7 +2279,7 @@ TEST_CASE("recovery-codes route: a factor rotated after the gate admitted the re
     CHECK(factor_changed_count(h, "recovery_codes") == 1);
     CHECK(factor_changed_count(h, "disable") == 0);
     // The session is neither ended nor signed out.
-    CHECK(h.auth_mgr.validate_session(token).has_value());
+    CHECK(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
 }
 
 TEST_CASE("disable route: a factor rotated after the gate admitted the request answers 409, "
@@ -2282,8 +2317,8 @@ TEST_CASE("disable route: a factor rotated after the gate admitted the request a
     CHECK(st->factor_gen != admitted_gen);
     CHECK(code_ids(h) == f2_ids);
     CHECK(count_ids(f2_ids) == 10);
-    CHECK(h.auth_mgr.validate_session(token).has_value());
-    CHECK(h.auth_mgr.validate_session(other).has_value());
+    CHECK(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
+    CHECK(h.auth_mgr.validate_session(other, SessionTouch::kSlide).has_value());
     CHECK(scope.sessions.find(auth::AuthManager::sha256_hex(token)).value().has_value());
     CHECK(scope.sessions.find(auth::AuthManager::sha256_hex(other)).value().has_value());
     CHECK(h.has_audit("mfa.disabled", "denied", "admin"));
@@ -2320,7 +2355,7 @@ TEST_CASE("disable route: cancelling an enrolment that completed after the gate 
     CHECK(st->factor_gen > 0);
     CHECK(st->factor_gen != admitted_gen);
     CHECK(count_ids(code_ids(h)) == 10);
-    CHECK(h.auth_mgr.validate_session(token).has_value());
+    CHECK(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(h.audit_detail("mfa.disabled") ==
           "reason=factor_changed expected_gen=" + std::to_string(admitted_gen));
 }
@@ -2346,7 +2381,7 @@ TEST_CASE("the factor-credential routes with no rotation in the window behave as
     REQUIRE(disable);
     CHECK(disable->status == 200);
     CHECK(disable->get_header_value("HX-Redirect") == "/home"); // every session ended
-    CHECK_FALSE(h.auth_mgr.validate_session(token).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
     CHECK(fired == 2);
     CHECK(factor_changed_count(h, "recovery_codes") == 0);
     CHECK(factor_changed_count(h, "disable") == 0);
@@ -2455,7 +2490,7 @@ TEST_CASE("the factor-credential routes ignore the window-0 hatch: a survivor an
     }
     CHECK(code_ids(h) == ids);                       // nothing regenerated
     CHECK(h.auth_db->mfa_status("admin")->enrolled); // nothing cleared
-    CHECK(h.auth_mgr.validate_session(survivor).has_value());
+    CHECK(h.auth_mgr.validate_session(survivor, SessionTouch::kSlide).has_value());
 
     // A bound fresh session of F2 succeeds on both rows (a window of 0 does not lock it out).
     const auto legit = h.auth_mgr.create_local_session_for_test("admin", auth::Role::admin, true);
@@ -2488,7 +2523,7 @@ TEST_CASE("recovery-codes route: a cached-fresh proof that is durably old is ref
     wire_real_gate(h);
     // Warm the cache, then move the stored instant 400 s back WITH the bind sequence so the guard
     // keeps the binding: the cached anchor still reads fresh.
-    REQUIRE(h.auth_mgr.validate_session(token).has_value());
+    REQUIRE(h.auth_mgr.validate_session(token, SessionTouch::kSlide).has_value());
     {
         auto lease = h.auth_db.pool().acquire();
         REQUIRE(lease);
@@ -2552,7 +2587,7 @@ TEST_CASE(
     const auto call = src.find("detail::run_in_handler_step_up(", wired);
     REQUIRE(call != std::string::npos);
     CHECK(call - wired < 2500);
-    // The out-parameter is a real admission, not the nullptr the 40 kRequired rows pass.
+    // The out-parameter is a real admission, not the nullptr the 46 kRequired rows pass.
     const auto args = src.substr(call, 800);
     CHECK(args.find("&admitted") != std::string::npos);
 }

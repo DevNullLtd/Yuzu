@@ -84,6 +84,31 @@ TEST_CASE("matcher: echo_row_count trailer + fallback", "[result_set][matcher]")
     REQUIRE(echo_row_count("") == 0);
 }
 
+TEST_CASE("matcher: echo_row_count malformed __total__ trailer falls back to line count",
+          "[result_set][matcher]") {
+    // Trailing characters or a negative value must not be trusted as the authoritative count.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|12abc") == 2);
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|-5") == 2);
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|") == 2);
+    // A well-formed trailer still wins over the line count.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|7") == 7);
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|7\n") == 7);
+}
+
+TEST_CASE("matcher: echo_row_count __total__ trailer edge values", "[result_set][matcher]") {
+    // Out of int range: from_chars reports result_out_of_range, so the line count is used.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|99999999999") == 2);
+    // INT_MAX is representable and accepted.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|2147483647") == 2147483647);
+    // Zero is a valid count (`n >= 0` is inclusive): it wins over the two data lines.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|0") == 0);
+    // A CRLF-terminated trailer is not fully consumed (the '\r' remains), so the line count is
+    // used. Accepted behaviour: agent core joins plugin output lines with '\n' only (agent.cpp flush_output_locked), so a real agent does not emit a CR.
+    REQUIRE(echo_row_count("__schema__|a\nx\ny\n__total__|7\r\n") == 2);
+    // Two trailers: rfind selects the last one.
+    REQUIRE(echo_row_count("__schema__|a\nx\n__total__|5\n__total__|7") == 7);
+}
+
 TEST_CASE("matcher: unknown kind excludes conservatively", "[result_set][matcher]") {
     REQUIRE_FALSE(response_matches(R"({"kind":"does_not_exist"})", kOk, echo_rows(9)));
 }
@@ -413,15 +438,11 @@ TEST_CASE("matcher: declared columns leave echo and json matching unchanged",
 }
 
 // ── declared columns wider than a key/value plugin's key + remainder schema (#5624) ──
-// find_by_hash declares row_kind/path/size on the key/value `filesystem` plugin and OPTS IN to an
-// every-pipe split with `discriminator: true` on its first column. The matcher then takes a row
-// as a data row only when its field count equals the declared width, so the 9-field
-// `truncated|...` trailer and the 2-field `matches_found|N` summary are never data rows. A
-// definition without the key (search, search_dir, a stored 0.3.0 find_by_hash) keeps the
-// key + remainder split and never matches a wider declaration.
-// The schemas are literal copies (this binary has no YAML loader), in the object form
-// embed_content.py stores; the shipped find_by_hash definition is pinned to the same names, types,
-// row_kind values and `discriminator` by tests/test_filesystem_definition.py.
+// A definition that OPTS IN with `discriminator: true` on its first column is split on every pipe,
+// and a row is a data row only when its field count equals the declared width, so a longer trailer
+// and a two-field summary are never data rows. Without the key a definition keeps the key +
+// remainder split and never matches a wider declaration. The schemas below are literal ones in the
+// object form embed_content.py stores (this binary has no YAML loader): fixtures of the matcher.
 namespace {
 const char* kFindByHashSchema =
     R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
@@ -441,15 +462,14 @@ const char* kSearchSchema =
 const char* kSearchDirSchema =
     R"({"columns":[{"name":"path","type":"string"},{"name":"entry_type","type":"string"},)"
     R"({"name":"total_matches","type":"int32"}]})";
-// search_dir 0.5.0 (#6478): the find_by_hash column shape. A literal copy; the shipped definition is
-// pinned to the same names, types, row_kind values, `discriminator` and `partialWhenConstrained` by
-// tests/test_filesystem_definition.py.
+// A schema with a row discriminator and `partialWhenConstrained` over `result|<path>|<entry_type>`
+// rows (#6478): a fixture of the matcher, not a shipped definition.
 const char* kSearchDir050Schema =
     R"({"partialWhenConstrained":true,)"
     R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
     R"({"name":"path","type":"string"},{"name":"entry_type","type":"string"}]})";
 
-// The verbatim trailer filesystem_find_by_hash.hpp writes (nine fields).
+// A nine-field scan trailer row: a fixture of the matcher, not output of a shipped action.
 const char* kTrailer = "truncated|deadline|visited=5|hashed=9|skipped_unreadable=1|"
                        "skipped_symlink=0|skipped_not_regular=0|skipped_oversize=0|"
                        "skipped_network_mount=0";
@@ -472,7 +492,7 @@ bool matches(const char* schema, const std::string& column, const std::string& o
     nlohmann::json m{{"column", column}, {"op", op}};
     if (!value.empty())
         m["value"] = value;
-    bind_declared_columns(m, schema, "filesystem");
+    bind_declared_columns(m, schema, "files");
     return response_matches(m.dump(), kOk, output);
 }
 
@@ -516,7 +536,7 @@ TEST_CASE("matcher: the trailer and the matches_found summary are not data rows 
 TEST_CASE("matcher: the discriminator is stored only from the definition and only when true",
           "[result_set][matcher]") {
     nlohmann::json opted{{"column", "path"}, {"op", "exists"}};
-    bind_declared_columns(opted, kFindByHashSchema, "filesystem");
+    bind_declared_columns(opted, kFindByHashSchema, "files");
     CHECK(opted["row_discriminator"] == true);
 
     // The array form of result_schema binds the same way.
@@ -524,7 +544,7 @@ TEST_CASE("matcher: the discriminator is stored only from the definition and onl
     bind_declared_columns(array_form,
                           R"([{"name":"row_kind","type":"string","discriminator":true},)"
                           R"({"name":"path","type":"string"},{"name":"size","type":"int64"}])",
-                          "filesystem");
+                          "files");
     CHECK(array_form["row_discriminator"] == true);
 
     // Absent, false, non-boolean, or on a later column: not opted in.
@@ -536,7 +556,7 @@ TEST_CASE("matcher: the discriminator is stored only from the definition and onl
           R"({"name":"line_number","type":"int32","discriminator":true}]})"}) {
         CAPTURE(schema);
         nlohmann::json m{{"column", "line_number"}, {"op", "exists"}};
-        bind_declared_columns(m, schema, "filesystem");
+        bind_declared_columns(m, schema, "files");
         REQUIRE(m.contains("declared_columns"));
         CHECK_FALSE(m.contains("row_discriminator"));
     }
@@ -601,7 +621,7 @@ TEST_CASE("matcher: partialWhenConstrained is bound from the definition only and
           "CONSTRAINED answer unresolved (#6478)",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/absent"}};
-    bind_declared_columns(m, kSearchDir050Schema, "filesystem");
+    bind_declared_columns(m, kSearchDir050Schema, "files");
     CHECK(m["partial_when_constrained"] == true);
     // Who matches is unchanged; only a CONSTRAINED (4) answer is unresolved. 0 is a row with no
     // typed status (an agent older than the bounded walk, a legacy row), 1 OK, 2 and 3 the others.
@@ -623,7 +643,7 @@ TEST_CASE("matcher: partialWhenConstrained is bound from the definition only and
           R"([{"name":"path","type":"string","partialWhenConstrained":true}])"}) {
         CAPTURE(schema);
         nlohmann::json other{{"column", "path"}, {"op", "exists"}};
-        bind_declared_columns(other, schema, "filesystem");
+        bind_declared_columns(other, schema, "files");
         REQUIRE(other.contains("declared_columns"));
         CHECK_FALSE(other.contains("partial_when_constrained"));
         CHECK_FALSE(constrained_answer_is_unresolved(other.dump(), 4));
@@ -723,7 +743,7 @@ TEST_CASE("matcher: admission refuses a column, op or value over its byte bound 
 TEST_CASE("matcher: one parsed matcher answers every row as the one-shot predicates do (#6478)",
           "[result_set][matcher]") {
     nlohmann::json bound{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/foo"}};
-    bind_declared_columns(bound, kSearchDir050Schema, "filesystem"); // the four stored keys
+    bind_declared_columns(bound, kSearchDir050Schema, "files"); // the four stored keys
     const std::vector<std::string> matchers{
         "", "{}", "{", "[]", R"({"kind":"any_response"})", R"({"kind":"echo_rows_ge","n":2})",
         R"({"kind":"echo_rows_ge","n":"2"})", R"({"kind":5})", R"({"column":"pid"})",
@@ -810,15 +830,71 @@ TEST_CASE("matcher: list_dir's four-field wire row is not a row of its three dec
                           R"([{"name":"entry_name","type":"string"},)"
                           R"({"name":"entry_type","type":"string"},)"
                           R"({"name":"entry_size","type":"int64"}])",
-                          "filesystem");
+                          "files");
     CHECK_FALSE(response_matches(m.dump(), kOk, "entry|foo.txt|file|12"));
+}
+
+// The walk actions of the `files` plugin declare row_kind plus field_1..field_6 with row_kind the
+// discriminator (names and keys pinned on the shipped definitions by tests/test_files_definition.py);
+// search_dir also opts in to partialWhenConstrained, find_by_hash does not.
+TEST_CASE("matcher: files search_dir and find_by_hash match rows bind by declared position",
+          "[result_set][matcher]") {
+    const std::string found =
+        "match|/srv/data/a.pdf|file|00000000000000fd:0000000000a1b2c3|48213|1763251200|system\n"
+        "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass\n"
+        "search|ok|-|-|seq=1|q=0011aabb|links_skipped=0";
+    const std::string none = "coverage|partial|slices=1|prior_gaps=0|consistency=single_pass\n"
+                             "search|ok|-|-|seq=1|q=0011aabb|links_skipped=0";
+    for (const bool partial : {false, true}) {
+        CAPTURE(partial);
+        std::string schema = partial ? R"({"partialWhenConstrained":true,"columns":[)" : R"({"columns":[)";
+        schema += R"({"name":"row_kind","type":"string","discriminator":true})";
+        for (int i = 1; i <= 6; ++i)
+            schema += R"(,{"name":"field_)" + std::to_string(i) + R"(","type":"string"})";
+        schema += "]}";
+        CHECK(matches(schema.c_str(), "row_kind", "eq", "match", found));
+        CHECK(matches(schema.c_str(), "field_1", "eq", "/srv/data/a.pdf", found));
+        CHECK(matches(schema.c_str(), "field_2", "eq", "file", found));
+        CHECK(matches(schema.c_str(), "field_4", "eq", "48213", found));
+        CHECK_FALSE(matches(schema.c_str(), "field_1", "eq", "/srv/data/b.pdf", found));
+        CHECK_FALSE(matches(schema.c_str(), "row_kind", "eq", "match", none));
+        nlohmann::json m{{"column", "row_kind"}, {"op", "eq"}, {"value", "match"}};
+        bind_declared_columns(m, schema, "files");
+        CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained) == partial);
+    }
+}
+
+TEST_CASE("matcher: files search and package_files rows bind by declared position only with the "
+          "discriminator",
+          "[result_set][matcher]") {
+    // search declares row_kind and six fields, package_files row_kind and eight.
+    struct Case {
+        int fields;
+        const char* kind;
+        const char* row;
+    };
+    for (const Case& c :
+         {Case{6, "match", "match|/srv/a.pdf|file|00fd:00a1|48213|1763251200|system"},
+          Case{8, "files",
+               "files|checked=2|found=2|dirs=0|links=0|missing=0|listed=2|list=0011223344556677|"
+               "next_offset=-"}}) {
+        CAPTURE(c.kind);
+        std::string rest;
+        for (int i = 1; i <= c.fields; ++i)
+            rest += R"(,{"name":"field_)" + std::to_string(i) + R"(","type":"string"})";
+        const std::string opted =
+            R"({"columns":[{"name":"row_kind","type":"string","discriminator":true})" + rest + "]}";
+        const std::string plain = R"({"columns":[{"name":"row_kind","type":"string"})" + rest + "]}";
+        CHECK(matches(opted.c_str(), "row_kind", "eq", c.kind, c.row));
+        CHECK_FALSE(matches(plain.c_str(), "row_kind", "eq", c.kind, c.row));
+    }
 }
 
 TEST_CASE("matcher: a two-column definition over a key/value plugin is unchanged",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "value"}, {"op", "eq"}, {"value", "ok"}};
     bind_declared_columns(m, R"([{"name":"key","type":"string"},{"name":"value","type":"string"}])",
-                          "filesystem");
+                          "files");
     CHECK(response_matches(m.dump(), kOk, "status|ok"));
     CHECK_FALSE(response_matches(m.dump(), kOk, "status|no"));
 }
@@ -1391,4 +1467,60 @@ TEST_CASE("the three line splitters' CR handling is pinned (WP07 review)", "[res
     const std::string in = "a\rb\r\nc";
     CHECK(yuzu::server::split_output_lines(in) == std::vector<std::string>{"ab", "c"});
     CHECK(yuzu::server::live::split_lines(in) == std::vector<std::string>{"a\rb", "c"});
+}
+
+// processes.detail declares one schema for both its row kinds and opts in to the every-pipe split,
+// so a column matcher reads each declared column of a process row and of the summary row. A literal
+// copy of the names and of `partialWhenConstrained`; tests/test_processes_definition.py pins both to
+// the shipped definition.
+namespace {
+const char* kProcessDetailSchema =
+    R"({"partialWhenConstrained":true,)"
+    R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"ppid"},{"name":"name"},)"
+    R"({"name":"owner_id"},{"name":"owner_name"},{"name":"owner_name_status"},)"
+    R"({"name":"real_uid"},{"name":"start_unix_ms"},{"name":"age_seconds"},)"
+    R"({"name":"state"},{"name":"cpu_time_100ns"},{"name":"resident_bytes"},)"
+    R"({"name":"private_bytes"},{"name":"threads"},{"name":"handles"},)"
+    R"({"name":"io_read_bytes"},{"name":"io_write_bytes"},{"name":"session_id"},)"
+    R"({"name":"controlling_tty"},{"name":"integrity_rid"},{"name":"elevated"},)"
+    R"({"name":"arch"},{"name":"start_token"},{"name":"list_verdict"},)"
+    R"({"name":"list_causes"},{"name":"rows_read"},{"name":"rows_matched"},)"
+    R"({"name":"rows_written"},{"name":"exited"},{"name":"torn"},)"
+    R"({"name":"refused"},{"name":"unidentified"},{"name":"names_unread"},)"
+    R"({"name":"filter_unevaluated"}]})";
+
+const char* kProcessDetailRow =
+    "process|4242|1|nginx|33|www-data|ok|33|1700000000000|90|sleeping|1234|4096|2048|3|12|7|8|4242|0|"
+    "unsupported|unsupported|unsupported|987654|||||||||||";
+const char* kProcessSummaryRow =
+    "summary||||||||||||||||||||||||partial|permission_denied|9|1|1|0|0|1|0|0|0";
+
+bool process_detail_matches(const std::string& column, const std::string& op,
+                            const std::string& value, std::string_view output) {
+    nlohmann::json m{{"column", column}, {"op", op}, {"value", value}};
+    bind_declared_columns(m, kProcessDetailSchema, "processes");
+    return response_matches(m.dump(), kOk, output);
+}
+} // namespace
+
+TEST_CASE("matcher: processes.detail columns bind on its process rows and its summary row",
+          "[result_set][matcher]") {
+    const std::string output = std::string{kProcessDetailRow} + "\n" + kProcessSummaryRow;
+    CHECK(process_detail_matches("pid", "eq", "4242", output));
+    CHECK(process_detail_matches("owner_id", "eq", "33", output));
+    CHECK_FALSE(process_detail_matches("owner_id", "eq", "34", output));
+    CHECK(process_detail_matches("list_verdict", "eq", "partial", output));
+    // The summary row's process columns are empty, so an owner filter does not select it.
+    CHECK_FALSE(process_detail_matches("owner_id", "eq", "33", kProcessSummaryRow));
+    // A refusal is one short row and no data row.
+    CHECK_FALSE(process_detail_matches("row_kind", "eq", "error", "error|filter_not_supported|user"));
+}
+
+TEST_CASE("matcher: a partial processes.detail answer with no matching process is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "name"}, {"op", "eq"}, {"value", "nginx"}};
+    bind_declared_columns(m, kProcessDetailSchema, "processes");
+    CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
 }

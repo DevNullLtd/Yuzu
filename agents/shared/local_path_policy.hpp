@@ -27,10 +27,11 @@
 //     in its strict form: unlisted FUSE and an overlay over a network mount count) is refused.
 //     A `..` that follows a missing component cannot be resolved and fails closed. The resolved
 //     path is returned so a caller can apply a further policy to it (ioc refuses /proc /sys /dev
-//     for hashing). A caller that OPENS the file uses `posix_open_checked`, which has no window
-//     between judging and opening: the path is opened component by component relative to its
-//     parent descriptor (O_NOFOLLOW|O_PATH|O_DIRECTORY), and the OPENED file's filesystem type is
-//     checked (network, FUSE and pseudo filesystems are refused whatever the path text said).
+//     for hashing). A caller that OPENS the file uses `PosixFs::open_checked` (fs_walk_posix.hpp),
+//     which has no window between judging and opening: the path is opened component by component
+//     relative to its parent descriptor (O_NOFOLLOW|O_DIRECTORY, with O_PATH where the OS has it), and the OPENED file's
+//     filesystem type is checked (network, FUSE and pseudo filesystems are refused whatever the
+//     path text said).
 //   /proc magic links -- the walk above resolves `/proc/<pid>/exe`, `cwd`, `root` and `fd/<n>` to
 //     their targets, so the resolved path no longer names /proc. A caller that refuses them judges
 //     the caller's own spelling first (`posix_spelling_matches`: absolute, `//` and `.` collapsed,
@@ -47,7 +48,7 @@
 //     follows one. filesystem (validate_path and its canonical re-check), disk_space, the
 //     http_client download destination (fs::canonical runs before the re-judge) and, on Windows and
 //     macOS, processes/procfetch's path-resolving sha256_file (macOS procfetch opens through
-//     posix_open_checked) are lexical-refusal-only; link traversal is a residual there with no fix in
+//     PosixFs::open_checked) are lexical-refusal-only; link traversal is a residual there with no fix in
 //     this build. `posix_refusal` (lexical) has no production caller: tests only.
 //   * POSIX: a stacked filesystem (overlay or ecryptfs over a network mount), a network type the
 //     deny-list does not name, a bind-mounted NFS subdirectory whose mount point is not itself in
@@ -62,15 +63,18 @@
 // (`Refusal::mount_table_unreadable`) when the POSIX table cannot be read.
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "network_fstype.hpp"
@@ -84,8 +88,7 @@
 #include <sys/vfs.h>
 // openat2 (Linux 5.6) is syscall 437 on x86, arm, arm64 and riscv. An old linux-libc-dev only lacks
 // the SYS_ macro, not the kernel the agent runs on. Architectures with their own numbering (alpha,
-// mips, ia64) stay undefined: no probe there, never a wrong syscall. Same fallback as
-// filesystem_find_by_hash.hpp.
+// mips, ia64) stay undefined: no probe there, never a wrong syscall.
 #if !defined(SYS_openat2) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) ||  \
                               defined(__arm__) || defined(__riscv))
 #define SYS_openat2 437
@@ -105,10 +108,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__linux__)
-#include "posix_secure_read.hpp"
-#elif defined(__APPLE__)
-#include "macos_network_mounts.hpp"
+#elif defined(__linux__) || defined(__APPLE__)
+#include "mount_table_read.hpp"
 #endif
 
 namespace yuzu::shared::local_path {
@@ -526,29 +527,13 @@ struct Judged {
     return {Refusal::none, std::move(cur)};
 }
 
-/// The file the judged path names, opened WITHOUT a window between judging and opening: every
-/// component of the (already resolved, symlink-free) path is opened relative to its parent
-/// descriptor with O_NOFOLLOW|O_DIRECTORY|O_PATH, so a component swapped for a symlink or a
-/// directory renamed away after the judgement fails the open (`unresolvable`) instead of being
-/// followed; the final component is opened with `final_flags | O_NOFOLLOW`; and the OPENED file's
-/// filesystem is checked with fstatfs/fstatfs-equivalents: a network, FUSE or pseudo filesystem is
-/// refused whatever the path text said (this also catches an unlisted network mount and an
-/// overlay the mount table could not name). `absent` distinguishes a clean ENOENT/ENOTDIR (a
-/// definitive "not there") from every refusal.
+/// The flag a directory hop is opened with where only the search right is wanted: O_PATH where the OS has it. The one
+/// open of a judged path, PosixFs::open_checked (fs_walk_posix.hpp), opens every hop with it.
 #if defined(O_PATH)
 inline constexpr int kPathFlag = O_PATH; // Linux: a directory handle that needs no read permission
 #else
 inline constexpr int kPathFlag = O_RDONLY; // macOS: no O_PATH; a directory is opened for reading
 #endif
-
-struct CheckedOpen {
-    yuzu::shared::ScopedFile file;
-    Refusal refusal{Refusal::none};
-    bool absent{false};
-    bool not_regular{false}; ///< `require_regular` was set and the leaf is a FIFO/device/socket/directory
-    int err{0};
-    [[nodiscard]] bool opened() const noexcept { return file.valid(); }
-};
 
 namespace detail {
 
@@ -587,11 +572,12 @@ namespace detail {
 
 } // namespace detail
 
-/// The refusal for the filesystem an OPEN descriptor lives on, whatever path text reached it: a network, FUSE or
-/// pseudo filesystem is refused (this also catches an unlisted network mount and an overlay the mount table could
-/// not name). `unresolvable` when fstatfs fails, with errno in `err`; `none` where there is nothing to judge. The
-/// tail of posix_open_checked, shared with a caller that opens by its own means (the bounded content read,
-/// fs_walk_posix.hpp), so the filesystem rule is stated once.
+/// The refusal for the filesystem an OPEN descriptor lives on, whatever path text reached it. Linux: the f_type of
+/// the descriptor is judged against a fixed table, so a network, FUSE or pseudo filesystem is refused (this also
+/// catches an unlisted network mount and an overlay the mount table could not name) and anything else is not.
+/// macOS: the f_fstypename is judged against the network deny-list (network_fstype.hpp), so only a type that list
+/// names is refused. `unresolvable` when fstatfs fails, with errno in `err`; `none` on any other OS, where there is
+/// nothing to judge. The tail of PosixFs::open_checked (fs_walk_posix.hpp), so the filesystem rule is stated once.
 [[nodiscard]] inline Refusal posix_fd_refusal([[maybe_unused]] int fd, [[maybe_unused]] int& err) noexcept {
 #if defined(__linux__) || defined(__APPLE__)
     struct statfs sfs{};
@@ -609,117 +595,41 @@ namespace detail {
 #endif
 }
 
-///
-/// The LEAF is always opened with O_NONBLOCK added, whatever `path_flag` is: where there is no
-/// O_PATH (macOS) the leaf is opened O_RDONLY, and a plain O_RDONLY open of a FIFO with no writer
-/// (or a device node) blocks in open(2) before any fstat could refuse it. `require_regular` fstat's
-/// the opened descriptor and refuses (closing it, `not_regular`) anything but a regular file, so a
-/// FIFO, a device, a socket or a symlink-to-/dev/zero is refused without being read. `path_flag` is a
-/// seam: tests pass O_RDONLY to force the non-O_PATH (macOS) code path on Linux.
-[[nodiscard]] inline CheckedOpen posix_open_checked(const std::string& resolved, int final_flags,
-                                                    bool require_regular = false,
-                                                    int path_flag = kPathFlag) {
-    CheckedOpen out;
-    if (resolved.empty() || resolved.front() != '/') {
-        out.refusal = Refusal::unresolvable;
-        return out;
-    }
-    std::vector<std::string> parts;
-    for (std::size_t start = 1; start <= resolved.size();) {
-        const auto slash = resolved.find('/', start);
-        const auto comp = resolved.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
-        if (comp == "..") { // a resolved path has none: refuse rather than interpret
-            out.refusal = Refusal::unresolvable;
-            return out;
-        }
-        if (!comp.empty() && comp != ".")
-            parts.push_back(comp);
-        if (slash == std::string::npos)
-            break;
-        start = slash + 1;
-    }
-    yuzu::shared::ScopedFile dir{::open("/", path_flag | O_DIRECTORY | O_CLOEXEC)};
-    if (!dir.valid()) {
-        out.err = errno;
-        out.refusal = Refusal::unresolvable;
-        return out;
-    }
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        const bool last = i + 1 == parts.size();
-        const int flags = last ? (final_flags | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)
-                               : (path_flag | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        yuzu::shared::ScopedFile next{::openat(dir.fd(), parts[i].c_str(), flags)};
-        if (!next.valid()) {
-            out.err = errno;
-            if (errno == ENOENT || (errno == ENOTDIR && !last)) {
-                // ENOTDIR on a non-final component with O_DIRECTORY|O_NOFOLLOW is also what a
-                // component swapped for a symlink reports: tell them apart by looking.
-                struct stat lst{};
-                if (errno == ENOENT || ::fstatat(dir.fd(), parts[i].c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0) {
-                    out.absent = true;
-                    return out;
-                }
-                out.refusal = Refusal::unresolvable; // exists but is a link / not a directory
-                return out;
-            }
-            out.refusal = (errno == ELOOP || errno == ENOTDIR) ? Refusal::unresolvable : Refusal::none;
-            return out; // EACCES/EIO/...: err carries it, refusal none, absent false
-        }
-        dir = std::move(next);
-    }
-    out.file = std::move(dir); // the opened leaf (or the root itself for "/")
-    if (require_regular) {
-        struct stat lst{};
-        if (::fstat(out.file.fd(), &lst) != 0 || !S_ISREG(lst.st_mode)) {
-            out.err = errno;
-            out.file = yuzu::shared::ScopedFile{};
-            out.not_regular = true;
-            return out;
-        }
-    }
-    int fs_err = 0;
-    if (const auto r = posix_fd_refusal(out.file.fd(), fs_err); r != Refusal::none) {
-        out.err = fs_err;
-        out.file = yuzu::shared::ScopedFile{};
-        out.refusal = r;
-    }
-    return out;
-}
-
 #endif // !_WIN32
 
 // -- OS glue ------------------------------------------------------------------------------------
 // The one place that asks the OS. Not exercised by the unit suite on Windows/macOS.
 
 /// One judge per ACTION: the mount table (Linux /proc/self/mountinfo, macOS getmntinfo) is read
-/// ONCE at construction and every path is judged against that snapshot. Windows has no table; the
+/// ONCE at construction and every path is judged against that snapshot. A table that cannot be had in full, or holds
+/// a row the parser cannot take, refuses every path (mount_table_unreadable). Windows has no table; the
 /// drive type is asked per drive-letter path (GetDriveTypeW is cheap).
 class LocalPathGuard {
 public:
     LocalPathGuard() {
-#if defined(__linux__)
-        // /proc/self/mountinfo reports st_size 0, so the reader streams to the cap (the 16 MiB
-        // bound find_by_hash and the runtimes walk use). An unreadable or oversized table is a
-        // refusal: a guard that cannot see the mounts must not read as "no network mounts".
-        constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
-        const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountinfoCap);
-        table_ok_ = table.ok();
-        if (table_ok_)
-            mounts_ = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
-#elif defined(__APPLE__)
-        const auto mounts = yuzu::shared::read_macos_network_mounts();
-        table_ok_ = mounts.has_value();
-        if (mounts)
-            mounts_ = *mounts;
+#if defined(__linux__) || defined(__APPLE__)
+        // The shared strict reading of the host's table (mount_table_read.hpp), bounded by the guard's own 16 MiB. An
+        // unreadable or oversized table, or one with a row the parser cannot take, is a refusal: a guard that cannot
+        // see the mounts must not read as "no network mounts".
+        adopt(yuzu::shared::fs_walk::read_strict_network_mounts(kMountinfoCap));
 #endif
     }
 
 #if defined(__linux__) || defined(__APPLE__)
     /// Test seam: judge against a GIVEN mountinfo-format table instead of reading the host's, so a
-    /// refusal can be asserted deterministically without a real network mount. Same strict reading
-    /// as the default constructor.
-    explicit LocalPathGuard(std::string_view mountinfo_text)
-        : table_ok_(true), mounts_(yuzu::shared::network_mount_points(mountinfo_text, /*strict=*/true)) {}
+    /// refusal can be asserted deterministically without a real network mount. The text goes through the
+    /// same stream reader and strict rule as the default constructor's table, a row it cannot parse included.
+    explicit LocalPathGuard(std::string_view mountinfo_text) {
+        std::size_t pos = 0;
+        adopt(yuzu::shared::fs_walk::read_strict_network_mounts_stream(
+            [&](char* buf, std::size_t len) -> ssize_t {
+                const std::size_t n = std::min(len, mountinfo_text.size() - pos);
+                std::memcpy(buf, mountinfo_text.data() + pos, n);
+                pos += n;
+                return static_cast<ssize_t>(n);
+            },
+            kMountinfoCap));
+    }
 #endif
 
 #if defined(_WIN32)
@@ -745,6 +655,16 @@ public:
 
 private:
 #if defined(__linux__) || defined(__APPLE__)
+    // /proc/self/mountinfo reports st_size 0, so the reader streams to this bound, the guard's own (the walk readers'
+    // is kMaxMountTable, mount_table_read.hpp).
+    static constexpr std::size_t kMountinfoCap = 16 * 1024 * 1024;
+
+    void adopt(std::optional<std::vector<std::string>> mounts) {
+        table_ok_ = mounts.has_value();
+        if (mounts)
+            mounts_ = std::move(*mounts);
+    }
+
     bool table_ok_{false};
     std::vector<std::string> mounts_;
 #endif

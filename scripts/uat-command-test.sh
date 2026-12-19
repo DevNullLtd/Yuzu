@@ -323,34 +323,36 @@ dispatch_and_poll device_identity domain
 dispatch_and_poll device_identity ou
 echo ""
 
-# ── Group 12: Filesystem ────────────────────────────────────────────────
-echo -e "${BOLD}[Filesystem]${NC}"
+# ── Group 12: Files ─────────────────────────────────────────────────────
+echo -e "${BOLD}[Files]${NC}"
 # Detect OS and use appropriate paths
 if [ -f /etc/os-release ] || [ "$(uname)" = "Linux" ] || [ "$(uname)" = "Darwin" ]; then
-    dispatch_and_poll filesystem exists '{"path":"/etc/hosts"}'
-    dispatch_and_poll filesystem list_dir '{"path":"/tmp"}'
-    dispatch_and_poll filesystem file_hash '{"path":"/etc/hosts"}'
-    dispatch_and_poll filesystem read '{"path":"/etc/hosts"}'
-    dispatch_and_poll filesystem get_acl '{"path":"/tmp"}'
-    dispatch_and_poll filesystem get_signature '{"path":"/usr/bin/env"}'
-    dispatch_and_poll filesystem search_dir '{"root":"/tmp","pattern":"*"}'
-    dispatch_and_poll filesystem find_by_hash '{"directory":"/tmp","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
-    dispatch_and_poll filesystem search '{"root":"/etc","pattern":"host*","max_depth":"1"}'
-    dispatch_and_poll filesystem get_version_info '{"path":"/usr/bin/env"}'
+    # file_hash, read and the search roots follow no link: on macOS /etc and /tmp are links.
+    real=""; [ "$(uname)" = "Darwin" ] && real="/private"
+    dispatch_and_poll files exists '{"path":"/etc/hosts"}'
+    dispatch_and_poll files list_dir '{"path":"/tmp"}'
+    dispatch_and_poll files file_hash "{\"path\":\"$real/etc/hosts\"}"
+    dispatch_and_poll files read "{\"path\":\"$real/etc/hosts\"}"
+    dispatch_and_poll files get_acl '{"path":"/tmp"}'
+    dispatch_and_poll files get_signature '{"path":"/usr/bin/env"}'
+    dispatch_and_poll files search_dir "{\"root\":\"$real/tmp\",\"pattern\":\"*\"}"
+    dispatch_and_poll files find_by_hash "{\"root\":\"$real/tmp\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}"
+    dispatch_and_poll files search "{\"root\":\"$real/etc\",\"pattern\":\"host*\",\"max_depth\":\"1\"}"
+    dispatch_and_poll files get_version_info '{"path":"/usr/bin/env"}'
 else
-    dispatch_and_poll filesystem exists '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
-    dispatch_and_poll filesystem list_dir '{"path":"C:\\\\Windows"}'
-    dispatch_and_poll filesystem file_hash '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
-    dispatch_and_poll filesystem read '{"path":"C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts"}'
-    dispatch_and_poll filesystem get_acl '{"path":"C:\\\\Windows\\\\System32"}'
-    dispatch_and_poll filesystem get_signature '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
-    dispatch_and_poll filesystem search_dir '{"root":"C:\\\\Windows\\\\Temp","pattern":"*.log"}'
-    dispatch_and_poll filesystem find_by_hash '{"directory":"C:\\\\Windows\\\\System32","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
-    dispatch_and_poll filesystem search '{"root":"C:\\\\Windows\\\\System32","pattern":"notepad*","max_depth":"1"}'
-    dispatch_and_poll filesystem get_version_info '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
+    dispatch_and_poll files exists '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
+    dispatch_and_poll files list_dir '{"path":"C:\\\\Windows"}'
+    dispatch_and_poll files file_hash '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
+    dispatch_and_poll files read '{"path":"C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts"}'
+    dispatch_and_poll files get_acl '{"path":"C:\\\\Windows\\\\System32"}'
+    dispatch_and_poll files get_signature '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
+    dispatch_and_poll files search_dir '{"root":"C:\\\\Windows\\\\Temp","pattern":"*.log"}'
+    dispatch_and_poll files find_by_hash '{"root":"C:\\\\Windows\\\\System32","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
+    dispatch_and_poll files search '{"root":"C:\\\\Windows\\\\System32","pattern":"notepad*","max_depth":"1"}'
+    dispatch_and_poll files get_version_info '{"path":"C:\\\\Windows\\\\System32\\\\notepad.exe"}'
 fi
-dispatch_and_poll filesystem create_temp '{"prefix":"yuzu_uat","persist":"false"}'
-dispatch_and_poll filesystem create_temp_dir '{"prefix":"yuzu_uat","persist":"false"}'
+dispatch_and_poll files create_temp '{"prefix":"yuzu_uat","persist":"false"}'
+dispatch_and_poll files create_temp_dir '{"prefix":"yuzu_uat","persist":"false"}'
 echo ""
 
 # ── Group 13: Registry ──────────────────────────────────────────────────

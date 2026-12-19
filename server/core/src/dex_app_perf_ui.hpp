@@ -96,15 +96,12 @@ std::string render_dex_app_perf_picker(const std::vector<AppPerfAppSummary>& app
 /// land on a URL naming both from this UI (a hand-edited URL naming both is
 /// still handled: the route resolves it to the group scope, never silently
 /// combining the two).
-std::string render_dex_app_perf_trend(const std::string& app_name,
-                                      const std::vector<AppPerfVersionSummary>& versions,
-                                      const std::string& scope_group_id,
-                                      const std::vector<DexGroupOption>& groups,
-                                      std::int64_t group_floor, int window_days,
-                                      const std::string& active_version = "",
-                                      const std::vector<std::string>& model_values = {},
-                                      const std::string& active_model = "",
-                                      const DexVersionFailureView& failures = {});
+std::string render_dex_app_perf_trend(
+    const std::string& app_name, const std::vector<AppPerfVersionSummary>& versions,
+    const std::string& scope_group_id, const std::vector<DexGroupOption>& groups,
+    std::int64_t group_floor, int window_days, const std::string& active_version = "",
+    const std::vector<std::string>& model_values = {}, const std::string& active_model = "",
+    const DexVersionFailureView& failures = {}, bool groups_unreadable = false);
 
 /// PURE: the per-version crash and hang table of the fleet trend (also embedded
 /// by `render_dex_app_perf_trend`). Every figure carries its population (the

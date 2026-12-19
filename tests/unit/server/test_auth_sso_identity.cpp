@@ -51,6 +51,8 @@
 #include <string>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 namespace fs = std::filesystem;
 using namespace yuzu::server;
 using yuzu::server::auth::Role;
@@ -145,7 +147,8 @@ TEST_CASE("AuthDB::upsert_sso_identity and AuthManager::provision_sso_identity n
         db->upsert_sso_identity("engine:" + breaks, "https://idp/", "s", "x", "oidc").has_value());
     yuzu::server::auth::AuthManager mgr;
     mgr.set_auth_db(db.get());
-    mgr.provision_sso_identity(bad, "https://idp.example.com/", "s'ub", "x");
+    CHECK(mgr.provision_sso_identity(bad, "https://idp.example.com/", "s'ub", "x", "") ==
+          yuzu::server::auth::SsoProvisionOutcome::kInvalidPrincipal);
     // A read of an invalid principal (quote refuses it, the Unicode breaks ride along).
     CHECK_FALSE(db->get_user(bad).has_value());
     cap.stop();
@@ -340,7 +343,7 @@ TEST_CASE("POST /api/v1/elevate: a provisioned, eligible OIDC session elevates",
     CHECK(res->status == 200);
     CHECK(nlohmann::json::parse(res->body).value("expires_in", 0) == 600);
 
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK(auth::is_elevated(*s));
     CHECK(auth::effective_role(*s) == Role::admin);
@@ -358,7 +361,7 @@ TEST_CASE("POST /api/v1/elevate: an OIDC session with no durable row is denied f
     REQUIRE(res);
     CHECK(res->status == 403);
 
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 }
@@ -392,7 +395,7 @@ TEST_CASE("POST /api/v1/elevate: an OIDC session with no amr-attested MFA is den
     REQUIRE(res);
     CHECK(res->status == 403);
 
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 }
@@ -427,7 +430,7 @@ TEST_CASE("POST /api/v1/elevate: an OIDC session cannot borrow a legacy identity
     CHECK(res->status == 403);
     CHECK(res->body.find("not authorized to elevate") != std::string::npos);
 
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 }
@@ -467,7 +470,7 @@ TEST_CASE("POST /api/v1/elevate: a SAML session whose stable principal collides 
     REQUIRE(res);
     CHECK(res->status == 403);
 
-    auto s = h.auth_mgr.validate_session(token);
+    auto s = h.auth_mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(s.has_value());
     CHECK_FALSE(auth::is_elevated(*s));
 }

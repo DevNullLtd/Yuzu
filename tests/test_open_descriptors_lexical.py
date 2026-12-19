@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""Lexical gate for the open-descriptor reader (agent core, ADR-3012).
+
+The reader describes what a process has open and never reads it, so what it may call is pinned in
+source text:
+  * macOS: libproc only, every call naming an allow-listed flavour (the descriptor list, the vnode,
+    pipe and socket records of one descriptor, rusage V2); no task port, no Mach VM, no path call;
+  * Linux: /proc is walked and read through held descriptors only (the no-follow route); the one
+    link-text call is readlinkat and the one type/inode/link-count call is statx, each made once and
+    asking only for the fields the assembly uses; nothing opens, reads, receives, maps or controls a
+    descriptor's target, and no /proc entry that holds contents is named;
+  * Windows: this TU forwards to the Windows TU with the caller's start and unscaled deadline and
+    names no process, handle or file call;
+  * Windows handle calls live in one TU of their own: two process rights, one duplicate with no
+    access, made by the factory the probe lane calls and owned by its probe job, no hand close,
+    three queries with the retired flag read between them, and a closed list of entry points. No
+    other source under agents/ takes a right to another process's handles; the pure headers name no
+    Windows type; the probe lane makes a job only after it admits it, detaches and never joins;
+  * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
+    judge (agents/shared/proc_visibility.hpp);
+  * one bounded read, on the TU's own slot, with the caller's deadline;
+  * a name that fills its buffer is a cut name (ADR-3012 D5): the Linux link text and the macOS
+    vnode path are each compared with `>=` against the buffer, written once, so a name of exactly
+    the buffer's size is never read as whole;
+  * the time budget is counted from the call: the start is taken from the steady clock in
+    read_open_descriptors, before the driver and its slot wait, and every OS leg asks
+    time_budget_spent(started, deadline, ...) with the caller's deadline unscaled;
+  * the public header includes exactly the six headers named here and keeps std::function, default
+    arguments and the test seam out;
+  * no plugin is spelled in the files, and no plugin names the reader, its public header or its test
+    seam: READER_ALLOWED, the plugin files that may, is empty and a plugin that needs the reader
+    adds its file there in the change that adds the action (ADR-3008).
+
+Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
+planted mutant in self_check(), so a check that stops matching fails the gate.
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import cpp_lex_helper as lexh  # noqa: E402
+
+TU = "agents/core/src/open_descriptor_read.cpp"
+WIN_TU = "agents/core/src/open_descriptor_read_win.cpp"
+PUBLIC = "agents/core/include/yuzu/agent/open_descriptor_read.hpp"
+WIN_CORE = "agents/shared/open_descriptors_win.hpp"
+LANE = "agents/core/src/open_descriptor_probe_lane.hpp"
+SHARED = ("agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp",
+          "agents/shared/proc_visibility.hpp", WIN_CORE, LANE)
+AGENTS = "agents"
+PLUGINS = "agents/plugins"
+PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".mm", ".m"}
+
+BANS = re.compile(
+    r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
+    r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
+    r"proc_pidpath|proc_regionfilename|proc_name|proc_listpids|proc_listpidspath|"
+    r"proc_pidfileportinfo|proc_regionfilename|sysctl|sysctlbyname|"
+    r"OpenProcess\w*|DuplicateHandle|PROCESS_\w+|(?:Nt|Zw)[A-Z]\w*|CreateFile\w*|ReadFile\w*|"
+    r"DeviceIoControl|ReadProcessMemory|CreateToolhelp32Snapshot|"
+    r"process_vm_readv|pidfd_getfd|pidfd_open)\b")
+MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
+PROC_PID = re.compile(r"\bPROC_PID\w*")
+PROC_PID_ALLOWED = {"PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE", "PROC_PIDFDVNODEPATHINFO",
+                    "PROC_PIDFDPIPEINFO", "PROC_PIDFDSOCKETINFO"}
+RUSAGE = re.compile(r"\bRUSAGE_INFO_\w+")
+RUSAGE_ALLOWED = {"RUSAGE_INFO_V2"}
+# Every use of a libproc read is a call whose flavour argument is an allowed one, so a number, a
+# variable or a bare reference to the function is a finding.
+LIBPROC_NAME = re.compile(r"\b(proc_pidinfo|proc_pidfdinfo|proc_pid_rusage)\b")
+ARGUMENT = r"(?:static_cast\s*<\s*int\s*>\s*\(\s*\w+\s*\)|\w+)"
+LIBPROC_CALL = {
+    "proc_pidinfo": re.compile(rf"proc_pidinfo\s*\(\s*{ARGUMENT}\s*,\s*PROC_PIDLISTFDS\s*,"),
+    "proc_pidfdinfo": re.compile(
+        rf"proc_pidfdinfo\s*\(\s*{ARGUMENT}\s*,\s*{ARGUMENT}\s*,\s*"
+        r"(?:PROC_PIDFDVNODEPATHINFO|PROC_PIDFDPIPEINFO|PROC_PIDFDSOCKETINFO)\s*,"),
+    "proc_pid_rusage": re.compile(rf"proc_pid_rusage\s*\(\s*{ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
+}
+# A call to the syscall or stdio name, qualified (any file) or bare (the TU and the public header,
+# which hold no callable of that name). `read(` as a member or a parameter's call is not matched.
+LINUX_SYSCALL = r"(?:openat2?|open|creat|fopen|freopen|read|pread|pread64|readv|preadv|recv|recvfrom|recvmsg|ioctl|mmap|readlink)"
+LINUX_QUALIFIED = re.compile(rf"(?<![\w>])::\s*({LINUX_SYSCALL})\s*\(")
+LINUX_BARE = re.compile(rf"(?<![\w.>:])({LINUX_SYSCALL})\s*\(")
+LINUX_STREAMS = re.compile(r"\b(ifstream|ofstream|fstream|FILE)\b")
+OWN_WALK = re.compile(r"\b(opendir|fdopendir|readdir|readdir_r|closedir|scandir|ftw|nftw)\b")
+# A literal that is one of these /proc entries, or a path that ends in one.
+LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem|fdinfo)"')
+READLINKAT_CALL = re.compile(r"\breadlinkat\s*\(")
+STATX_CALL = re.compile(r"\bstatx\s*\(")
+STATX_NAME = re.compile(r"\b(?:AT_)?STATX_\w+")
+STATX_ALLOWED = {"STATX_TYPE", "STATX_INO", "STATX_NLINK", "AT_STATX_DONT_SYNC"}
+INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
+HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
+DEFAULT_ARGUMENT = re.compile(r"\bread_open_descriptors\s*\([^;{]*=")
+# The one /proc file the TU names outside a pid directory's stat: this process's own mount table,
+# the input of the hidepid judge (proc_visibility).
+MOUNTINFO_NAME = re.compile(r'"mountinfo"')
+# A named pid /proc answers "no such file" for is judged by the mount options only when the pid
+# was asked for by name (`only`) and the answer was "absent"; a listed pid was shown to the agent.
+NAMED_PID_HIDEPID = re.compile(
+    r"const\s+bool\s+absent\s*=\s*sh::linux_errno_cause\s*\(\s*dir\.err\s*\)\s*==\s*"
+    r"sh::FieldCause::exited\s*;\s*return\s+sh::settle_unopened_pid\s*\(\s*pid\s*,\s*dir\.err\s*,\s*"
+    r"only\s*&&\s*absent\s*\?\s*own_proc_visibility\s*\(\s*proc\.dir\.fd\s*\(\s*\)\s*\)\s*:\s*"
+    r"sh::ProcVisibility::visible\s*\)\s*;")
+NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
+          "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
+          "stx_mask", "run_bounded_read", "proc_visibility", "read_windows_descriptors")
+WINDOWS_FORWARD = re.compile(r"\breturn\s+detail::read_windows_descriptors\s*\(\s*only\s*,\s*started"
+                             r"\s*,\s*deadline\s*\)\s*;")
+PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
+                   "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
+BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
+BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*OpenDescriptorRead\s*>\s*\(\s*"
+                               r"g_open_descriptor_slot\s*,\s*deadline\s*,")
+# A name that fills its buffer was cut: readlinkat gives no other sign, and the path buffer must
+# leave room for its terminator. Each comparison is `>=`, written once.
+LINK_NAME_FULL = re.compile(
+    r"\bout\.full\s*=\s*static_cast\s*<\s*std::size_t\s*>\s*\(\s*n\s*\)\s*>=\s*out\.target\.size\s*\(\s*\)\s*;")
+PATH_NAME_FULL = re.compile(
+    r"\bout\.path_full\s*=\s*length\s*\+\s*1\s*>=\s*sizeof\s+info\.pvip\.vip_path\s*;")
+# The start of the time budget: read in read_open_descriptors straight before the one call that
+# hands the reader to the driver, and carried into read_all by value with the unscaled deadline.
+TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
+BUDGET_STARTED_AT_CALL = re.compile(
+    r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
+    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]\s*"
+    r"\{\s*return\s+read_all\s*\(\s*pid\s*,\s*started\s*,\s*deadline\s*\)\s*;\s*\}\s*\)\s*;")
+SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_open_descriptor_slot\s*=")
+SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|parked_descriptor_probes_for_test|"
+                  r"open_descriptor_read_seam)\b")
+# The reader and its public header are agent-core's: a plugin that names either is a plugin that
+# reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
+READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
+READER_ALLOWED: set[str] = set()
+
+
+# ── the Windows leg's own TU ────────────────────────────────────────────────
+# The one place that duplicates another process's handle, so its calls are pinned by shape.
+WIN_BANS = re.compile(
+    r"\b(ReadFile\w*|WriteFile\w*|DeviceIoControl|ReadProcessMemory|WriteProcessMemory|"
+    r"OpenThread\w*|OpenProcessToken|AdjustToken\w+|LookupPrivilege\w+|SetThreadToken|"
+    r"Impersonate\w+|TerminateThread|SuspendThread|TerminateProcess|CreateRemoteThread\w*|"
+    r"CreateThread\w*|_beginthread\w*|Sleep\w*|WaitFor\w+|SwitchToThread|GetTickCount\w*|"
+    r"QueryPerformance\w+|thread|jthread|this_thread|async|DUPLICATE_\w+|CloseHandle)\b")
+# A hand-written release, and an Nt call that does not go through the resolved entry points.
+WIN_RELEASE = re.compile(r"(?:\.|->)\s*reset\s*\(|\bclose_handle_\s*\(")
+WIN_DIRECT_NT = re.compile(r"\b(?:Nt|Zw|Rtl)[A-Z]\w*\s*\(")
+WIN_OPEN = re.compile(r"::\s*OpenProcess\s*\(\s*PROCESS_DUP_HANDLE\s*\|\s*"
+                      r"PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,")
+# No access, not inheritable, no options, and owned from the next statement.
+WIN_DUPLICATE = re.compile(
+    r"::\s*DuplicateHandle\s*\(\s*process\s*,[^;]*?,\s*::\s*GetCurrentProcess\s*\(\s*\)\s*,"
+    r"\s*&raw\s*,\s*0\s*,\s*FALSE\s*,\s*0\s*\)\s*;\s*"
+    r"KernelHandle\s+duplicate\s*\{\s*copied\s*\?\s*raw\s*:\s*nullptr\s*\}\s*;")
+# Made only by the factory the lane calls once a probe thread can take the job, so no other thread
+# holds a duplicate.
+WIN_FACTORY = re.compile(r"\blane\s*\.\s*ask\s*\(\s*key\s*,\s*kDescriptorProbeStall\s*,\s*\[\s*&\s*\]"
+                         r"\s*\(\s*\)\s*noexcept\s*->\s*std\s*::\s*optional\s*<\s*WinProbeJob\s*>\s*\{"
+                         r"\s*HANDLE\s+raw\s*=\s*nullptr\s*;\s*const\s+BOOL\s+copied\s*=\s*::\s*"
+                         r"DuplicateHandle\b")
+# A kernel object address is not one to report: it only builds the probe key.
+WIN_OBJECT_READ = re.compile(r"\b(?:entry|key)\s*\.\s*object\b")
+WIN_OBJECT_KEY = re.compile(r"\bProbeKey\s+key\s*\{\s*entry\s*\.\s*object\s*,")
+WIN_JOB_OWNS = re.compile(r"\breturn\s+WinProbeJob\s*\{\s*std\s*::\s*move\s*\(\s*duplicate\s*\)\s*,")
+# The job names its duplicate as it takes it, and the name is the member after the duplicate, so it is
+# destroyed before the close.
+WIN_HELD_MADE = re.compile(r"\bmake_unique\s*<\s*HeldProbeHandle\s*>\s*\(\s*g_probe_registry\s*\)")
+WIN_HELD_NAMED = re.compile(
+    r"\bheld\s*->\s*hold\s*\(\s*::\s*GetCurrentProcessId\s*\(\s*\)\s*,\s*reinterpret_cast\s*<\s*std\s*::\s*"
+    r"uintptr_t\s*>\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*\)\s*\)\s*;\s*return\s+WinProbeJob\s*\{\s*std\s*::\s*"
+    r"move\s*\(\s*duplicate\s*\)\s*,\s*std\s*::\s*move\s*\(\s*held\s*\)")
+WIN_HELD_ORDER = re.compile(r"\bKernelHandle\s+duplicate\s*;\s*std\s*::\s*unique_ptr\s*<\s*HeldProbeHandle\s*>\s*"
+                            r"held\s*;")
+WIN_STUCK_FIRST = re.compile(r"\blane\s*\.\s*stuck\s*\(\s*key\s*\).*?\bDuplicateHandle\b", re.S)
+# A handle that was not asked about, or did not answer, reads stalled: never as a described one.
+WIN_STUCK_ANSWER = re.compile(r"\bif\s*\(\s*lane\s*\.\s*stuck\s*\(\s*key\s*\)\s*\)\s*return\s*\{\s*\.stalled"
+                              r"\s*=\s*true\s*\}\s*;")
+WIN_LANE_ANSWER = re.compile(
+    r"\bif\s*\(\s*answered\s*\)\s*return\s*\{\s*\.facts\s*=\s*std\s*::\s*move\s*\(\s*\*\s*answered\s*\)\s*\}"
+    r"\s*;\s*if\s*\(\s*answered\s*\.\s*error\s*\(\s*\)\s*==\s*ProbeMiss\s*::\s*no_job\s*\)\s*return\s*\{\s*"
+    r"\.duplicate_err\s*=\s*refused\s*\}\s*;\s*return\s*\{\s*\.stalled\s*=\s*true\s*\}\s*;")
+# The retired flag is read between the queries.
+WIN_QUERY_ORDER = re.compile(
+    r"nt\.volume\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;"
+    r".*?nt\.file\s*\(.*?if\s*\(\s*retired\s*\)\s*return\s+out\s*;.*?nt\.object\s*\(", re.S)
+WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
+WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
+# The snapshot's ceiling (ADR-3012 D6): the buffer grows only to what snapshot_capacity_for allows.
+WIN_SNAPSHOT_CAPACITY = re.compile(
+    r"\bconst\s+auto\s+capacity\s*=\s*sh::snapshot_capacity_for\s*\(\s*needed\s*\)\s*;\s*"
+    r"if\s*\(\s*!\s*capacity\s*\)\s*return\s*\{\s*\}\s*;\s*buf\.resize\s*\(\s*\*\s*capacity\s*\)\s*;")
+# One describe can wait out a whole stall, so the budget counts it first.
+WIN_BUDGET = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,\s*"
+                        r"std::chrono::steady_clock::now\s*\(\s*\)\s*\+\s*kDescriptorProbeStall\s*\)")
+WIN_REGISTRY = re.compile(r"\bg_probe_registry\s*=\s*\*\s*new\s+std::shared_ptr\s*<\s*ProbeRegistry\s*>")
+WIN_NUL = re.compile(r'\bCreateFileW\s*\(\s*L"NUL"\s*,\s*0\s*,')
+# The parked cap of the ADR, on the one lane of a listing.
+WIN_CAP = re.compile(r"\bProbeLane\s*<\s*WinProbeJob\s*>\s*lane\s*\{\s*g_probe_registry\s*,\s*"
+                     r"kMaxParkedDescriptorProbes\s*\}")
+WIN_CAP_VALUE = re.compile(r"\bkMaxParkedDescriptorProbes\s*=\s*32\s*;")
+# The stall wait of the ADR (D5).
+WIN_STALL_VALUE = re.compile(r"\bkDescriptorProbeStall\s*\{\s*250\s*\}\s*;")
+# A running process leaves its exit time unwritten.
+WIN_ZEROED = re.compile(r"\bFILETIME\s+created\s*\{\s*\}\s*,\s*exited\s*\{\s*\}")
+# Both are read after the process snapshot, before any process is opened.
+WIN_ORDER = re.compile(r"\bfetch_system_process_snapshot\s*\(\s*\).*?\bread_endpoint_tables\s*\(\s*\)"
+                       r".*?\bfetch_system_handle_snapshot\s*\(\s*\*\s*nt\s*\)", re.S)
+WIN_LITERALS = {"ntdll.dll", "NUL", "NtQuerySystemInformation", "NtQueryVolumeInformationFile",
+                "NtQueryInformationFile", "NtQueryObject", "RtlNtStatusToDosError"}
+
+
+def win_findings(win: str) -> list[str]:
+    """The Windows TU's call shapes. The argument is its source text."""
+    out = []
+    code = lexh.lex(win)
+    ident = lexh.lex(win, keep_strings=False)
+
+    def once(pattern, what: str, text: str = ident):
+        if len(re.findall(pattern, text)) != 1:
+            out.append(f"{WIN_TU}: {what}, written once")
+
+    for pattern in (WIN_BANS, WIN_RELEASE, WIN_DIRECT_NT):
+        for m in pattern.finditer(ident):
+            out.append(f"{WIN_TU}: names {m.group(0)}")
+    once(r"\bOpenProcess\w*", "one OpenProcess")
+    once(WIN_OPEN, "the process is opened with its two rights, not inheritable")
+    if re.findall(r"\bPROCESS_\w+", ident) != ["PROCESS_DUP_HANDLE", "PROCESS_QUERY_LIMITED_INFORMATION"]:
+        out.append(f"{WIN_TU}: names a process right beyond its two rights")
+    once(r"\bDuplicateHandle\w*", "one DuplicateHandle")
+    once(WIN_DUPLICATE, "the duplicate has no access, is not inheritable and is owned at once")
+    once(WIN_FACTORY, "the duplicate is made by the factory the lane calls")
+    once(WIN_JOB_OWNS, "the probe job takes the duplicate")
+    once(WIN_HELD_MADE, "the duplicate's name is in the probe registry")
+    once(WIN_HELD_NAMED, "the duplicate is named before the job takes it")
+    once(WIN_HELD_ORDER, "the duplicate's name is destroyed before its close")
+    once(WIN_OBJECT_READ, "the object address is read once")
+    once(WIN_OBJECT_KEY, "the object address builds the probe key")
+    if not WIN_STUCK_FIRST.search(ident):
+        out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
+    once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
+    once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
+    for member in ("query_system", "volume", "file", "object"):
+        once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
+    if not WIN_QUERY_ORDER.search(ident):
+        out.append(f"{WIN_TU}: the retired flag is read before the second and the third query")
+    once(WIN_SNAPSHOT, "the handle snapshot class is 64")
+    once(WIN_SNAPSHOT_CALL, "the snapshot call names that class")
+    once(WIN_SNAPSHOT_CAPACITY, "the snapshot buffer grows only to a capped capacity")
+    once(r"\btime_budget_spent\b", "one time budget check")
+    once(WIN_BUDGET, "the time budget adds the stall to now")
+    once(WIN_REGISTRY, "the probe registry is never destroyed (bound through *new)")
+    once(WIN_CAP, "the listing's one lane takes the parked cap")
+    once(WIN_CAP_VALUE, "the parked cap is 32")
+    once(WIN_STALL_VALUE, "the stall wait is 250 ms")
+    once(WIN_ZEROED, "the exit time is zeroed before an identity sample")
+    if not WIN_ORDER.search(ident):
+        out.append(f"{WIN_TU}: the endpoint tables and the handle snapshot follow the process snapshot")
+    once(r"\bCreateFile\w*", "one file open")
+    once(WIN_NUL, "the one file open is NUL with no access", code)
+    body = re.sub(r"\bstatic_assert\s*\([^;]*;", "", code)
+    body = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#include"))
+    for m in re.finditer(r'"([^"\n]*)"', body):
+        if m.group(1) not in WIN_LITERALS:
+            out.append(f'{WIN_TU}: the literal "{m.group(1)}" is not on the allow-list')
+    return out
+
+
+def win_self_check(win: str) -> list[str]:
+    """Every planted mutant of the Windows TU must be flagged."""
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str, last: bool = False):
+        def apply(src: str) -> str:
+            at = src.rfind(old) if last else src.find(old)
+            if at < 0:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src[:at] + new + src[at + len(old):]
+        return apply
+
+    dup = "&raw, 0, FALSE, 0)"
+    held = "std::unique_ptr<HeldProbeHandle> held;"
+    errs = []
+    for name, mutate, expected in (
+            ("a second OpenProcess", add("::OpenProcess(0, FALSE, 1);"), "one OpenProcess"),
+            ("an extra right", swap("PROCESS_DUP_HANDLE | ", "PROCESS_VM_READ | PROCESS_DUP_HANDLE | "),
+             "beyond its two rights"),
+            ("an inheritable process handle", swap("LIMITED_INFORMATION, FALSE", "LIMITED_INFORMATION, TRUE"),
+             "not inheritable"),
+            ("a second DuplicateHandle", add("::DuplicateHandle(a, b, c, &d, 0, FALSE, 0);"),
+             "one DuplicateHandle"),
+            ("the source's access", swap(dup, "&raw, 0, FALSE, DUPLICATE_SAME_ACCESS)"),
+             "DUPLICATE_SAME_ACCESS"),
+            ("some access", swap(dup, "&raw, GENERIC_READ, FALSE, 0)"), "has no access"),
+            ("an inheritable duplicate", swap(dup, "&raw, 0, TRUE, 0)"), "has no access"),
+            ("a use before the owner", swap("KernelHandle duplicate{", "use(raw); KernelHandle duplicate{"),
+             "owned at once"),
+            ("a job without the duplicate",
+             swap("std::move(duplicate), std::move(held)", "KernelHandle{}, std::move(held)"),
+             "takes the duplicate"),
+            ("an unnamed duplicate", swap("held->hold(", "held->skip("), "is named before"),
+            ("a name in another registry",
+             swap("HeldProbeHandle>(g_probe_registry)", "HeldProbeHandle>(other)"), "in the probe registry"),
+            ("a name that outlives the close",
+             lambda s: swap(held, "KernelHandle duplicate;", last=True)(swap("KernelHandle duplicate;", held)(s)),
+             "destroyed before its close"),
+            ("an object address in a log", add("log(entry.object);"), "read once"),
+            ("a key's address in a log", add("log(key.object);"), "read once"),
+            ("a key without the address", swap("ProbeKey key{entry.object,", "ProbeKey key{0,"),
+             "builds the probe key"),
+            ("a duplicate made outside the factory",
+             swap("std::optional<WinProbeJob> {", "std::optional<WinProbeJob> { return {}; }, [&] {"),
+             "made by the factory"),
+            ("no stuck check", swap("lane.stuck(key)", "false"), "stuck object"),
+            ("a stuck handle read as described", swap("return {.stalled = true};", "return {};"),
+             "stuck handle reads stalled"),
+            ("an unanswered handle read as described",
+             swap("return {.stalled = true};", "return {};", last=True), "did not answer reads stalled"),
+            ("a failed duplication read as stalled",
+             swap("return {.duplicate_err = refused};", "return {.stalled = true};"),
+             "did not answer reads stalled"),
+            ("a close of the duplicate", add("::CloseHandle(raw);"), "names CloseHandle"),
+            ("a reset of an owner", add("duplicate.reset();"), "names .reset("),
+            ("no retired read before the second query", swap("if (retired)", "if (false)"),
+             "retired flag"),
+            ("no retired read before the third query", swap("if (retired)", "if (false)", last=True),
+             "retired flag"),
+            ("a second name query", add("nt.object(h, 1, b, n, &x);"), "one object query"),
+            ("another snapshot class", swap("HandleInformation = 64", "HandleInformation = 51"),
+             "class is 64"),
+            ("a second system query", add("nt.query_system(5, b, n, &x);"), "one query_system query"),
+            ("an uncapped snapshot buffer", swap("resize(*capacity)", "resize(needed)"), "capped capacity"),
+            ("a budget without the stall", swap(" + kDescriptorProbeStall", ""), "adds the stall"),
+            ("a second budget check", add("bool b = time_budget_spent(started, deadline, now);"),
+             "one time budget check"),
+            ("a lane without the cap", swap("g_probe_registry, kMaxParkedDescriptorProbes", "g_probe_registry, 4096"),
+             "takes the parked cap"),
+            ("another cap", swap("DescriptorProbes = 32", "DescriptorProbes = 4096"), "cap is 32"),
+            ("another stall", swap("ProbeStall{250}", "ProbeStall{5000}"), "stall wait is 250"),
+            ("the snapshot class as a number",
+             swap("nt.query_system(kSystemExtendedHandleInformation,", "nt.query_system(64,"), "names that class"),
+            ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
+            ("a file write", add("WriteFile(h, b, n, &w, 0);"), "names WriteFile"),
+            ("a thread suspended", add("SuspendThread(t);"), "names SuspendThread"),
+            ("a process kill", add("TerminateProcess(p, 0);"), "names TerminateProcess"),
+            ("a token opened", add("OpenProcessToken(p, 0, &t);"), "names OpenProcessToken"),
+            ("a privilege looked up", add("LookupPrivilegeValueW(0, n, &l);"), "names LookupPrivilegeValueW"),
+            ("a thread token", add("SetThreadToken(&t, token);"), "names SetThreadToken"),
+            ("an impersonation", add("ImpersonateLoggedOnUser(t);"), "names ImpersonateLoggedOnUser"),
+            ("a hand release", add("close_handle_(raw);"), "names close_handle_("),
+            ("an unzeroed exit time", swap("exited{},", "exited,"), "is zeroed"),
+            ("no endpoint tables after the processes", swap("tables = read_endpoint_tables()", "tables = no_tables"),
+             "follow the process snapshot"),
+            ("a destroyed registry", swap("*new std::shared_ptr<ProbeRegistry>", "std::shared_ptr<ProbeRegistry>"),
+             "never destroyed"),
+            ("another entry point", add('x = "NtReadVirtualMemory";'), "allow-list"),
+            ("NUL opened for reading", swap('L"NUL", 0,', 'L"NUL", GENERIC_READ,'), "NUL with no access"),
+            ("another file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "one file open"),
+            ("a file read", add("ReadFile(h, b, n, &r, 0);"), "names ReadFile"),
+            ("a memory read", add("ReadProcessMemory(h, a, b, n, &r);"), "names ReadProcessMemory"),
+            ("a thread kill", add("TerminateThread(t, 0);"), "names TerminateThread"),
+            ("a privilege change", add("AdjustTokenPrivileges(t, 0, &p, 0, 0, 0);"),
+             "names AdjustTokenPrivileges"),
+            ("a thread of its own", add("std::thread t(f);"), "names thread"),
+            ("a sleep", add("::Sleep(10);"), "names Sleep"),
+            ("a wait", add("::WaitForSingleObject(h, 1);"), "names WaitForSingleObject"),
+            ("a direct Nt call", add("NtClose(h);"), "names NtClose(")):
+        if not any(expected in f for f in win_findings(mutate(win))):
+            errs.append(f"self-check: did not flag the Windows mutant: {name}")
+    return errs
+
+
+# ── the pure headers, the probe lane, and the rest of agents/ ───────────────
+# The model and the Windows assembly are tested on every host: no Windows header or type.
+PORTABLE = (SHARED[0], WIN_CORE)
+WINDOWS_TEXT = re.compile(r"#\s*include\s*<(?:windows|winsock2|ws2tcpip|winternl|winioctl|iphlpapi)\.h>|"
+                          r"\b(?:HANDLE|DWORD|NTSTATUS)\b")
+# The lane's thread is detached once and never joined, and it releases nothing by hand or log.
+LANE_BANS = re.compile(r"(?:\.|->)\s*join\s*\(|\bjthread\b|\basync\b|\bspdlog\b|\bCloseHandle\b")
+LANE_DETACH = re.compile(r"(?:\.|->)\s*detach\s*\(")
+# A job is made once, after the cap and the thread were checked: what a refused one would own is
+# released on the caller's thread.
+LANE_MAKE = re.compile(r"\bmake\s*\(\s*\)")
+LANE_ADMISSION = re.compile(r"parked\s*\(\s*\)\s*>=\s*max_parked_\s*\|\|\s*\(\s*!\s*state_\s*&&\s*!\s*start"
+                            r"\s*\(\s*\)\s*\)\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*ProbeMiss\s*::\s*"
+                            r"no_lane\s*\)\s*;.*?\bmake\s*\(\s*\)", re.S)
+# A right to another process's handles, and a duplication whose source is not this process.
+FOREIGN_RIGHT = re.compile(r"\b(PROCESS_DUP_HANDLE|PROCESS_ALL_ACCESS|(?:Nt|Zw)DuplicateObject)\b")
+FOREIGN_SOURCE = re.compile(r"\bDuplicateHandle\s*\((?!\s*(?:::\s*)?GetCurrentProcess\s*\(\s*\)\s*,)")
+
+
+def scope_findings(shared: dict[str, str], others: dict[str, str]) -> list[str]:
+    """`others` is every source under agents/ that names a duplication, the Windows TU apart."""
+    out = []
+    for name in PORTABLE:
+        for m in WINDOWS_TEXT.finditer(lexh.lex(shared[name], keep_strings=False)):
+            out.append(f"{name}: a portable header names {m.group(0)}")
+    lane = lexh.lex(shared[LANE], keep_strings=False)
+    for m in LANE_BANS.finditer(lane):
+        out.append(f"{LANE}: names {m.group(0)}")
+    if len(LANE_DETACH.findall(lane)) != 1:
+        out.append(f"{LANE}: exactly one detach")
+    if len(LANE_MAKE.findall(lane)) != 1 or not LANE_ADMISSION.search(lane):
+        out.append(f"{LANE}: a job is made once, only after the lane admitted it")
+    for path in INCLUDE.findall(lexh.lex(shared[LANE])):
+        if "." in path or "/" in path:
+            out.append(f"{LANE}: includes {path}: the lane is std only")
+    for name, src in others.items():
+        for m in FOREIGN_RIGHT.finditer(lexh.lex(src)):
+            out.append(f"{name}: names {m.group(1)}: only {WIN_TU} reaches another process's handles")
+        if FOREIGN_SOURCE.search(lexh.lex(src, keep_strings=False)):
+            out.append(f"{name}: duplicates a handle from another process: only {WIN_TU} may")
+    return out
+
+
+def scope_self_check(shared: dict[str, str]) -> list[str]:
+    """Every planted mutant of a header or of another agent source must be flagged."""
+    errs = []
+    for name, path, text, expected in (
+            ("a Windows include", SHARED[0], "#include <windows.h>", "portable header"),
+            ("a Windows type", WIN_CORE, "HANDLE held;", "portable header"),
+            ("a join", LANE, "thread.join();", "join("),
+            ("a second detach", LANE, "thread.detach();", "one detach"),
+            ("a log line", LANE, "spdlog::warn(x);", "spdlog"),
+            ("an OS header", LANE, "#include <windows.h>", "std only"),
+            ("a hand close", LANE, "::CloseHandle(h);", "CloseHandle")):
+        mutated = dict(shared, **{path: shared[path] + "\n" + text + "\n"})
+        if not any(expected in f for f in scope_findings(mutated, {})):
+            errs.append(f"self-check: did not flag the scope mutant: {name}")
+    made = "std::optional<Job> made = make();"
+    for name, mutate in (
+            ("a job made before admission",
+             lambda src: src.replace(made, "").replace("if (registry_->parked()", made + " if (registry_->parked()")),
+            ("an admission past the cap", lambda src: src.replace(">= max_parked_", "> max_parked_"))):
+        mutated = dict(shared, **{LANE: mutate(shared[LANE])})
+        if mutated[LANE] == shared[LANE] or not any("only after the lane" in f for f in scope_findings(mutated, {})):
+            errs.append(f"self-check: did not flag the lane mutant: {name}")
+    other = "agents/core/src/x.cpp"
+    for name, text, expected in (
+            ("the right in a second file", "OpenProcess(PROCESS_DUP_HANDLE, FALSE, 1);",
+             "names PROCESS_DUP_HANDLE"),
+            ("every right", "auto r = PROCESS_ALL_ACCESS;", "names PROCESS_ALL_ACCESS"),
+            ("the native call by name", 'p = GetProcAddress(n, "NtDuplicateObject");',
+             "names NtDuplicateObject"),
+            ("the native call by its Zw name", 'p = GetProcAddress(n, "ZwDuplicateObject");',
+             "names ZwDuplicateObject"),
+            ("a foreign source", "::DuplicateHandle(process, h, GetCurrentProcess(), &d, 0, FALSE, 0);",
+             "from another process")):
+        if not any(expected in f for f in scope_findings(shared, {other: text})):
+            errs.append(f"self-check: did not flag the scope mutant: {name}")
+    own = ("::DuplicateHandle(::GetCurrentProcess(), h, ::GetCurrentProcess(), &d, 0, FALSE, 0);"
+           " // PROCESS_DUP_HANDLE")
+    if scope_findings(shared, {other: own}):
+        errs.append("self-check: flagged a duplication of this process's own handle")
+    return errs
+
+
+def agent_texts() -> dict[str, str]:
+    """The sources under agents/ that mention a duplication or a right to one."""
+    found = {}
+    for path in sorted((ROOT / AGENTS).rglob("*")):
+        if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        name = path.relative_to(ROOT).as_posix()
+        if name != WIN_TU and ("Duplicate" in text or "PROCESS_" in text):
+            found[name] = text
+    return found
+
+
+def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
+    """One message per violation. The arguments are source texts; comments are not matched."""
+    out = []
+    sources = {TU: tu, PUBLIC: public, **shared}
+    for name, src in sources.items():
+        code = lexh.lex(src)
+        ident = lexh.lex(src, keep_strings=False)
+        for m in BANS.finditer(ident):
+            out.append(f"{name}: names {m.group(1)}")
+        for m in MACH_INCLUDE.finditer(code):
+            out.append(f"{name}: includes <{m.group(1)}>")
+        for m in PROC_PID.finditer(ident):
+            if m.group(0) not in PROC_PID_ALLOWED:
+                out.append(f"{name}: libproc flavour {m.group(0)} is not on the allow-list")
+        for m in RUSAGE.finditer(ident):
+            if m.group(0) not in RUSAGE_ALLOWED:
+                out.append(f"{name}: rusage flavour {m.group(0)} is not on the allow-list")
+        for m in LIBPROC_NAME.finditer(ident):
+            if not LIBPROC_CALL[m.group(1)].match(ident, m.start()):
+                out.append(f"{name}: {m.group(1)} is not called with an allowed flavour")
+        for m in LINUX_QUALIFIED.finditer(ident):
+            out.append(f"{name}: calls ::{m.group(1)} (a descriptor is described, never opened or read)")
+        for m in LINUX_STREAMS.finditer(ident):
+            out.append(f"{name}: names {m.group(1)} (/proc is read descriptor-relative only)")
+        for m in LINUX_LITERALS.finditer(code):
+            out.append(f'{name}: names the /proc entry "{m.group(1)}"')
+        for m in STATX_NAME.finditer(ident):
+            if m.group(0) not in STATX_ALLOWED:
+                out.append(f"{name}: asks statx for {m.group(0)}")
+        for m in INCLUDE.finditer(code):
+            path = m.group(1)
+            if "plugins/" in path or path.rsplit("/", 1)[-1].startswith("echo_"):
+                out.append(f"{name}: includes a plugin header ({path})")
+        if name in SHARED:
+            for m in SEAM.finditer(code):
+                out.append(f"{name}: names the test seam ({m.group(0)})")
+
+    ident = lexh.lex(tu, keep_strings=False)
+    for src_name, src in ((TU, tu), (PUBLIC, public)):
+        for m in LINUX_BARE.finditer(lexh.lex(src, keep_strings=False)):
+            out.append(f"{src_name}: calls {m.group(1)} (a descriptor is described, never opened or read)")
+    for m in OWN_WALK.finditer(ident):
+        out.append(f"{TU}: walks a directory itself ({m.group(1)})")
+    if not re.search(r"\b(read_file_no_follow_at|bind_proc_dir)\b", ident):
+        out.append(f"{TU}: reads /proc without the no-follow descriptor-relative route")
+    if len(READLINKAT_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: readlinkat must be called exactly once")
+    if len(STATX_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: statx must be called exactly once")
+    if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
+        out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if len(LINK_NAME_FULL.findall(ident)) != 1:
+        out.append(f"{TU}: the Linux link text must be marked cut by "
+                   "`out.full = static_cast<std::size_t>(n) >= out.target.size()`, written once")
+    if len(PATH_NAME_FULL.findall(ident)) != 1:
+        out.append(f"{TU}: the macOS vnode path must be marked cut by "
+                   "`out.path_full = length + 1 >= sizeof info.pvip.vip_path`, written once")
+    if len(TIME_BUDGET_CALL.findall(ident)) != 2:
+        out.append(f"{TU}: time_budget_spent(started, deadline, ...) must be asked exactly twice, "
+                   "once per OS leg, with the caller's deadline")
+    if len(BUDGET_STARTED_AT_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
+                   "steady_clock::now() in read_open_descriptors straight before `return run(deadline, ...)`, "
+                   "outside the worker, and passed to read_all with the unscaled deadline")
+    if len(WINDOWS_FORWARD.findall(ident)) != 1:
+        out.append(f"{TU}: the Windows leg must forward `only, started, deadline` as given, written once")
+    if len(SLOT_DEFINITION.findall(ident)) != 1:
+        out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
+    if len(MOUNTINFO_NAME.findall(lexh.lex(tu))) != 1:
+        out.append(f'{TU}: "mountinfo" must be named exactly once, as the input of the hidepid judge')
+    if len(NAMED_PID_HIDEPID.findall(ident)) != 1:
+        out.append(f"{TU}: an unopened pid must be settled with `only && absent ? own_proc_visibility(...) "
+                   ": visible`, written once (a named pid is judged by the mount options, a listed one is not)")
+    for needed in NEEDED:
+        if not re.search(rf"\b{needed}\b", ident):
+            out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
+
+    included = set(INCLUDE.findall(lexh.lex(public)))
+    if included != PUBLIC_INCLUDES:
+        out.append(f"{PUBLIC}: includes {sorted(included)}, not exactly {sorted(PUBLIC_INCLUDES)}")
+    public_ident = lexh.lex(public, keep_strings=False)
+    for m in HEADER_BANS.finditer(public_ident):
+        out.append(f"{PUBLIC}: names {m.group(1)}")
+    if DEFAULT_ARGUMENT.search(public_ident):
+        out.append(f"{PUBLIC}: read_open_descriptors has a default argument")
+
+    for name, src in plugins.items():
+        code = lexh.lex(src)
+        for m in SEAM.finditer(code):
+            out.append(f"{name}: a plugin names the test seam ({m.group(0)})")
+        if name not in READER_ALLOWED:
+            for m in READER.finditer(code):
+                out.append(f"{name}: a plugin names the descriptor reader ({m.group(0)}): only a file "
+                           "in READER_ALLOWED may, added on purpose in the change that adds its action")
+    return out
+
+
+def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
+    """Every planted mutant must be flagged by the check it is planted for."""
+    opened = SHARED[0]
+    net = SHARED[1]
+    judge = SHARED[2]
+
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str, count: int = -1):
+        def apply(src: str) -> str:
+            if old not in src:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src.replace(old, new, count)
+        return apply
+
+    plugin = {"agents/plugins/x/src/x.cpp": "int f() { return 0; }\n"}
+    tu_mutants = [
+        ("an extra libproc flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"),
+         "PROC_PIDVNODEPATHINFO"),
+        ("a path flavour", add("int f = PROC_PIDPATHINFO;"), "PROC_PIDPATHINFO"),
+        ("a different fd flavour", swap("PROC_PIDFDPIPEINFO", "PROC_PIDFDKQUEUEINFO"),
+         "PROC_PIDFDKQUEUEINFO"),
+        ("another rusage flavour", swap("RUSAGE_INFO_V2", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
+        ("a numeric libproc flavour", add("proc_pidinfo(1, 9, 0, 0, 0);"), "allowed flavour"),
+        ("a variable libproc flavour", add("proc_pidfdinfo(1, 2, flavour, 0, 0);"),
+         "allowed flavour"),
+        ("a bare libproc reference", add("auto* fn = &proc_pidfdinfo;"), "allowed flavour"),
+        ("a numeric rusage flavour", add("proc_pid_rusage(1, 2, &info);"), "allowed flavour"),
+        ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("a task port", add("task_for_pid(a, b, &t);"), "names task_for_pid"),
+        ("a Mach VM read", add("mach_vm_read(t, a, n, &p, &c);"), "names mach_vm_read"),
+        ("a path call", add("proc_pidpath(1, b, n);"), "names proc_pidpath"),
+        ("a sysctl", add("sysctlbyname(n, 0, 0, 0, 0);"), "names sysctlbyname"),
+        ("a ptrace", add("ptrace(0, 1, 0, 0);"), "names ptrace"),
+        ("an open", add("int fd = ::open(p, 0);"), "calls ::open"),
+        ("an openat", add("int fd = ::openat(d, p, 0);"), "calls ::openat"),
+        ("a bare open", add("int fd = open(p, 0);"), "calls open"),
+        ("a read", add("::read(fd, b, n);"), "calls ::read"),
+        ("a bare read", add("read(fd, b, n);"), "calls read"),
+        ("a pread", add("::pread(fd, b, n, 0);"), "calls ::pread"),
+        ("a recv", add("::recv(fd, b, n, 0);"), "calls ::recv"),
+        ("an ioctl", add("::ioctl(fd, 1, 0);"), "calls ::ioctl"),
+        ("a mmap", add("::mmap(0, n, 1, 1, fd, 0);"), "calls ::mmap"),
+        ("a path readlink", add("::readlink(p, b, n);"), "calls ::readlink"),
+        ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
+        ("a stdio read", add('FILE* f = nullptr;'), "names FILE"),
+        ("an own directory open", add("DIR* d = opendir(p);"), "walks a directory itself (opendir)"),
+        ("an own walk", add("while (readdir(d)) {}"), "walks a directory itself (readdir)"),
+        ("the fdinfo entry", add('open_dir_no_follow_at(d, "fdinfo");'), 'entry "fdinfo"'),
+        ("the exe entry", add('x = "/proc/1/exe";'), 'entry "exe"'),
+        ("the cmdline entry", add('x = "cmdline";'), 'entry "cmdline"'),
+        ("the environ entry", add('x = "/proc/1/environ";'), 'entry "environ"'),
+        ("the maps entry", add('x = "maps";'), 'entry "maps"'),
+        ("the mem entry", add('x = "/proc/1/mem";'), 'entry "mem"'),
+        ("a second readlinkat", add("::readlinkat(d, n, b, 1);"), "readlinkat must be called exactly once"),
+        ("a second statx", add("::statx(d, n, 0, 0, &s);"), "statx must be called exactly once"),
+        ("a wider statx", swap("STATX_TYPE | STATX_INO | STATX_NLINK", "STATX_ALL"),
+         "asks statx for STATX_ALL"),
+        ("a size field", add("auto m = STATX_SIZE;"), "asks statx for STATX_SIZE"),
+        ("a syncing statx", swap("AT_STATX_DONT_SYNC", "AT_STATX_FORCE_SYNC"),
+         "asks statx for AT_STATX_FORCE_SYNC"),
+        ("no mask use", swap("stx_mask", "stx_unused"), "stx_mask"),
+        ("no no-follow route", swap("bind_proc_dir", "bind_path"), "no-follow"),
+        ("a second mountinfo", add('x = "mountinfo";'), "exactly once"),
+        ("no mountinfo", swap('"mountinfo"', '"mounts"'), "exactly once"),
+        ("no hidepid judge", swap("sh::proc_visibility(", "sh::visible_of("), "vacuously"),
+        ("the named-pid hidepid judge always visible",
+         swap("only && absent ? own_proc_visibility(proc.dir.fd())", "only && absent ? sh::ProcVisibility::visible"),
+         "unopened pid must be settled"),
+        ("the named-pid hidepid judge ignoring absence",
+         swap("only && absent ?", "only ?"), "unopened pid must be settled"),
+        ("the named-pid hidepid judge on every pid",
+         swap("only && absent ?", "absent ?"), "unopened pid must be settled"),
+        ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
+        ("no fd walk", swap("walk_dir_capped", "walk_all"), "vacuously"),
+        ("an open process", add("OpenProcess(0, FALSE, pid);"), "names OpenProcess"),
+        ("a duplicated handle", add("DuplicateHandle(a, b, c, &d, 0, 0, 0);"),
+         "names DuplicateHandle"),
+        ("a process right", add("DWORD r = PROCESS_QUERY_INFORMATION;"),
+         "names PROCESS_QUERY_INFORMATION"),
+        ("an Nt call", add("NtQuerySystemInformation(1, 0, 0, 0);"), "names NtQuerySystemInformation"),
+        ("a Zw call", add("ZwQueryObject(h, 1, 0, 0, 0);"), "names ZwQueryObject"),
+        ("a file open", add("CreateFileW(p, 0, 0, 0, 0, 0, 0);"), "names CreateFileW"),
+        ("a file read", add("ReadFile(h, b, n, &r, 0);"), "names ReadFile"),
+        ("a device control", add("DeviceIoControl(h, 1, 0, 0, 0, 0, 0, 0);"), "names DeviceIoControl"),
+        ("a plugin include", add('#include "../../plugins/echo/src/echo_proc_perf.hpp"'),
+         "plugin header"),
+        ("a constant deadline",
+         swap("g_open_descriptor_slot, deadline,",
+              "g_open_descriptor_slot, kOpenDescriptorsDeadline,"), "one bounded read"),
+        ("another slot",
+         swap("g_open_descriptor_slot, deadline,", "g_other_slot, deadline,"), "one bounded read"),
+        ("a second bounded read",
+         add("run_bounded_read<OpenDescriptorRead>(g_open_descriptor_slot, deadline, \"x\", f);"),
+         "one bounded read"),
+        ("a link name cut only past the buffer",
+         swap("static_cast<std::size_t>(n) >= out.target.size()",
+              "static_cast<std::size_t>(n) > out.target.size()"), "link text must be marked cut"),
+        ("a link name cut test removed",
+         swap("static_cast<std::size_t>(n) >= out.target.size()", "false"),
+         "link text must be marked cut"),
+        ("a vnode path cut only past the buffer",
+         swap("length + 1 >= sizeof info.pvip.vip_path", "length + 1 > sizeof info.pvip.vip_path"),
+         "vnode path must be marked cut"),
+        ("a vnode path with no room for its terminator",
+         swap("length + 1 >= sizeof info.pvip.vip_path", "length >= sizeof info.pvip.vip_path"),
+         "vnode path must be marked cut"),
+        ("a second link name test",
+         add("out.full = static_cast<std::size_t>(n) >= out.target.size();"),
+         "link text must be marked cut"),
+        ("the budget started inside the worker",
+         swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
+              "[pid, started, deadline] { return read_all(pid, started, deadline); });",
+              "return run(deadline, [pid, deadline] {\n        const auto started = "
+              "std::chrono::steady_clock::now();\n        return read_all(pid, started, deadline); });"),
+         "not counted from the call"),
+        ("a halved deadline for the driver", swap("return run(deadline, [pid", "return run(deadline / 2, [pid"),
+         "not counted from the call"),
+        ("a constant deadline for the driver",
+         swap("return run(deadline, [pid", "return run(kOpenDescriptorsDeadline, [pid"),
+         "not counted from the call"),
+        ("a halved budget in one leg",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(started, deadline / 2,", 1),
+         "asked exactly twice"),
+        ("the budget arguments swapped in one leg",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(deadline, started,", 1),
+         "asked exactly twice"),
+        ("a third budget check", add("bool x = time_budget_spent(started, deadline, now);"),
+         "asked exactly twice"),
+        ("a halved deadline on Windows",
+         swap("read_windows_descriptors(only, started, deadline)",
+              "read_windows_descriptors(only, started, deadline / 2)"), "Windows leg must forward"),
+        ("a second slot definition",
+         add("SingleFlightSlot& g_open_descriptor_slot = other;"), "defined exactly once"),
+    ]
+
+    errs = []
+    got = findings(tu, public, shared, plugin)
+    if got:
+        errs.append(f"self-check: the real sources are not clean: {got}")
+    for name, mutate, expected in tu_mutants:
+        if not any(expected in f for f in findings(mutate(tu), public, shared, plugin)):
+            errs.append(f"self-check: did not flag the mutant: {name}")
+    for name, mutate, expected in (
+            ("driver include", add("#include <yuzu/agent/bounded_single_flight.hpp>"), "not exactly"),
+            ("a seventh include", add("#include <vector>"), "not exactly"),
+            ("std::function", add("std::function<void()> hook;"), "std::function"),
+            ("default argument",
+             swap("milliseconds deadline);", "milliseconds deadline = kOpenDescriptorsDeadline);"),
+             "default argument"),
+            ("test seam", add("void read_open_descriptors_for_test();"), "_for_test"),
+            ("a bare open", add("void f() { open(p, 0); }"), "calls open"),
+            ("a plugin include", add('#include "echo_proc_perf.hpp"'), "plugin header")):
+        if not any(expected in f for f in findings(tu, mutate(public), shared, plugin)):
+            errs.append(f"self-check: did not flag the header mutant: {name}")
+    for name, path, mutate, expected in (
+            ("a read in the assembly", opened, add("::read(fd, b, n);"), "calls ::read"),
+            ("an open in the net parser", net, add("::open(p, 0);"), "calls ::open"),
+            ("a task port in the assembly", opened, add("task_for_pid(a, b, &t);"),
+             "names task_for_pid"),
+            ("a libproc flavour in the assembly", opened, add("PROC_PIDVNODEPATHINFO;"),
+             "PROC_PIDVNODEPATHINFO"),
+            ("a plugin include in the assembly", opened, add('#include "echo_proc_perf.hpp"'),
+             "plugin header"),
+            ("the seam in the net parser", net, add("read_open_descriptors_for_test();"),
+             "names the test seam"),
+            ("an open process in the net parser", net, add("OpenProcess(0, FALSE, 1);"),
+             "names OpenProcess"),
+            ("a read in the visibility judge", judge, add("::read(fd, b, n);"), "calls ::read"),
+            ("a task port in the visibility judge", judge, add("task_for_pid(a, b, &t);"),
+             "names task_for_pid")):
+        mutated = dict(shared, **{path: mutate(shared[path])})
+        if not any(expected in f for f in findings(tu, public, mutated, plugin)):
+            errs.append(f"self-check: did not flag the shared mutant: {name}")
+    for name, text, expected in (
+            ("a plugin spelling the seam", "auto r = read_open_descriptors_for_test(d, f);",
+             "a plugin names the test seam"),
+            ("a plugin spelling the parked count", "auto n = parked_descriptor_probes_for_test(w);",
+             "a plugin names the test seam"),
+            ("a plugin including the seam", '#include "open_descriptor_read_seam.hpp"',
+             "a plugin names the test seam"),
+            ("a plugin calling the reader", "auto r = yuzu::agent::read_open_descriptors(p, d);",
+             "a plugin names the descriptor reader"),
+            ("a plugin including the public header",
+             "#include <yuzu/agent/open_descriptor_read.hpp>", "a plugin names the descriptor reader"),
+            ("a plugin quoting the public header",
+             '#include "yuzu/agent/open_descriptor_read.hpp"', "a plugin names the descriptor reader")):
+        mutated = {"agents/plugins/x/src/x.cpp": text}
+        if not any(expected in f for f in findings(tu, public, shared, mutated)):
+            errs.append(f"self-check: did not flag the plugin mutant: {name}")
+    quiet = {"agents/plugins/x/src/x.cpp":
+             "// read_open_descriptors is agent-core's, in open_descriptor_read.hpp\nint f() { return 0; }\n"}
+    if findings(tu, public, shared, quiet):
+        errs.append("self-check: flagged a comment that names the reader")
+    return errs
+
+
+def plugin_texts() -> dict[str, str]:
+    """The plugin sources that mention the reader at all; the others cannot name its seam."""
+    found = {}
+    for path in sorted((ROOT / PLUGINS).rglob("*")):
+        if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "open_descriptor" in text:
+            found[str(path.relative_to(ROOT))] = text
+    return found
+
+
+def main() -> int:
+    missing = [p for p in (TU, WIN_TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    if missing:
+        print(f"FAIL: not found, the gate would pass vacuously: {missing}")
+        return 1
+
+    def read(path: str) -> str:
+        return (ROOT / path).read_text(encoding="utf-8", errors="replace")
+
+    tu, public = read(TU), read(PUBLIC)
+    shared = {p: read(p) for p in SHARED}
+    win = read(WIN_TU)
+    others = agent_texts()
+    if not others:
+        print("FAIL: no agent source duplicates a handle: the repo-wide rule would pass vacuously")
+        return 1
+    errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win)
+            + scope_findings(shared, others)
+            or self_check(tu, public, shared) + win_self_check(win) + scope_self_check(shared))
+    for e in errs:
+        print("FAIL:", e)
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

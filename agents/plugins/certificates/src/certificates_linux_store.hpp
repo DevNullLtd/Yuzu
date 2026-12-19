@@ -32,7 +32,7 @@
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include "certificates_macos_parsers.hpp"
-#include "certificates_x509.hpp"
+#include "cert_x509.hpp"
 
 namespace yuzu::certificates_linux {
 
@@ -166,7 +166,7 @@ template <typename OnName>
 
 /// Result of reading one directory entry as a candidate certificate.
 struct CertEntryRead {
-    std::optional<yuzu::certificates_x509::CertFields> cert;
+    std::optional<yuzu::cert_x509::CertFields> cert;
     CertEntryOpen state;
     std::optional<CertEntryIdentity> identity;
 };
@@ -291,7 +291,7 @@ struct CertEntryRead {
         contents.append(rbuf, static_cast<std::size_t>(n));
     }
 
-    auto certs = yuzu::certificates_x509::parse_pem_certs(contents);
+    auto certs = yuzu::cert_x509::parse_pem_certs(contents);
     if (!certs.empty())
         result.cert = std::move(certs.front());
     return result;

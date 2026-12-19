@@ -74,6 +74,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import bounded_git  # noqa: E402  (bounded, config-safe git calls, #9637)
 # The extractor is ALWAYS the copy beside this file, never the --root tree's:
 # --root names a tree to read as DATA, and the PR hook relies on that to check
 # a worktree without executing any code from it.
@@ -95,6 +97,7 @@ FLAG_SOURCES = (
     "server/core/src/server_ota_options.hpp",
     "server/core/src/server_gateway_peer_options.hpp",
     "server/core/src/server_guardian_reconcile_options.hpp",
+    "server/core/src/server_four_eyes_options.hpp",
     "agents/core/src/main.cpp",
 )
 
@@ -102,8 +105,6 @@ FLAG_SOURCES = (
 # under --root the tree is untrusted, and a symlink to /dev/zero or a FIFO
 # must fail the run, not exhaust memory or hang it.
 MAX_READ_BYTES = 16 * 1024 * 1024
-# Applied to every git call: a tree's own .git/config must not run anything.
-GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
 
 # Fail closed below these extraction counts (about half of the October 2026
 # tree). A broken extractor otherwise reads as "nothing undocumented", which
@@ -403,9 +404,11 @@ def manifest_errors(rules, files, exists):
 
 
 def repo_files(root=ROOT):
-    out = subprocess.run(["git", *GIT_SAFE, "-C", str(root), "ls-files"], capture_output=True, text=True,
-                         check=True).stdout
-    return out.splitlines()
+    # Only matched against the rules' globs, never read from the work tree, so a
+    # skip-worktree entry is listed like any other (reads: none). bounded_git keeps
+    # a tree's own .git/config from running its fsmonitor or hooks, and sets
+    # GIT_NO_LAZY_FETCH so a partial clone does not fetch (and run core.sshCommand).
+    return bounded_git.ls_files(root, reads=lambda _rel: False)
 
 
 # ── Touch rule ────────────────────────────────────────────────────────────
@@ -529,12 +532,17 @@ def touch_check(changed, rules, body):
 
 def changed_files(base, head, root=ROOT):
     for ref in (base, head):
-        if subprocess.run(["git", *GIT_SAFE, "-C", str(root), "cat-file", "-e", f"{ref}^{{commit}}"],
-                          capture_output=True).returncode:
-            raise RuntimeError(f"commit {ref} unavailable - cannot evaluate, failing closed")
-    out = subprocess.run(["git", *GIT_SAFE, "-C", str(root), "diff", "--name-only", "--no-renames", base, head, "--"],
-                         capture_output=True, text=True, check=True).stdout
-    return [l for l in out.splitlines() if l]
+        try:
+            bounded_git.run_repo_git(root, "cat-file", "-e", f"{ref}^{{commit}}")
+        except RuntimeError as e:
+            # "unavailable" only when git ran and exited with an error; a signal, an overrun or a
+            # start failure is git's own failure, named as such.
+            cause = e.__cause__
+            what = (f"commit {ref} unavailable ({e})" if isinstance(cause, subprocess.CalledProcessError)
+                    and cause.returncode > 0 else f"cannot check commit {ref}: {e}")
+            raise RuntimeError(f"{what} - cannot evaluate, failing closed") from e
+    out = bounded_git.run_repo_git(root, "diff", "--name-only", "--no-renames", base, head, "--")
+    return [l for l in out.decode("utf-8", "surrogateescape").splitlines() if l]
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────

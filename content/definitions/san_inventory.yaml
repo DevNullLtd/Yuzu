@@ -1,0 +1,189 @@
+## SAN Inventory Definitions
+## Reports the device's Fibre Channel adapters and iSCSI sessions.
+## Plugin: san_inventory | Actions: fc_hba, iscsi
+##
+## No operating system is read yet: every dispatch answers one unsupported status
+## row (windows:planned, linux:planned or macos:planned). Planned sources:
+##   Linux:   /sys/class/fc_host; /sys/class/iscsi_session and
+##            /sys/class/iscsi_connection.
+##   Windows: the WMI Fibre Channel adapter classes and the WMI iSCSI initiator
+##            session class.
+##   macOS:   no source ruled; stays planned.
+##
+## No row carries a credential.
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.san.fc_hba
+  displayName: Fibre Channel Adapters
+  version: 1.0.0
+  description: >
+    Reports each Fibre Channel adapter port: port and node WWN, model, driver, speed
+    and state.
+    Not read yet on any OS: every dispatch answers one unsupported status row
+    (windows:planned, linux:planned or macos:planned) until its leg lands. It is
+    dispatched by the daily device-record sync, so its status (including the
+    planned one) is recorded as the fc_hba section of the record.
+  tags: [storage, san, fibre-channel]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: san_inventory
+    action: fc_hba
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # status|fc_hba|<level>|<reason>   (always first; the only row until a leg lands)
+    # fc_hba|<port_wwn>|<node_wwn>|<model>|<driver>|<source>|<speed>|<state>
+    columns:
+      - name: row_kind
+        type: string
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: status
+          (exactly one per result, always first), fc_hba (one per adapter port read).
+        values: [status, fc_hba]
+        example: status
+        platforms: [windows, linux, darwin]
+      - name: port_wwn
+        type: string
+        description: >-
+          Port World Wide Name, 16 lower-case hex digits with no separators. Status
+          rows: the action name.
+        example: "0123456789abcdef"
+        platforms: [windows, linux, darwin]
+      - name: node_wwn
+        type: string
+        description: >-
+          Node World Wide Name, 16 lower-case hex digits with no separators. Status
+          rows: the level (unsupported).
+        example: "fedcba9876543210"
+        platforms: [windows, linux, darwin]
+      - name: model
+        type: string
+        description: >-
+          Adapter model, or "-". Status rows: the reason token (<os>:planned).
+        example: "-"
+        platforms: [windows, linux, darwin]
+      - name: driver
+        type: string
+        description: >-
+          Driver name, or "-". Absent on status rows.
+        example: "example_fc"
+        platforms: [windows, linux, darwin]
+      - name: source
+        type: string
+        description: >-
+          Where the row was read from. Absent on status rows.
+        example: "sysfs"
+        platforms: [windows, linux, darwin]
+      - name: speed
+        type: string
+        description: >-
+          Current link speed as the OS reports it, or "-". Not stored in the device
+          record. Absent on status rows.
+        example: "16 Gbit"
+        platforms: [windows, linux, darwin]
+      - name: state
+        type: string
+        description: >-
+          Current port state as the OS reports it, or "-". Not stored in the device
+          record. Absent on status rows.
+        example: "Online"
+        platforms: [windows, linux, darwin]
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.san.iscsi
+  displayName: iSCSI Sessions
+  version: 1.0.0
+  description: >
+    Reports each iSCSI session: initiator name, target, portal and state.
+    Not read yet on any OS: every dispatch answers one unsupported status row
+    (windows:planned, linux:planned or macos:planned) until its leg lands. It is
+    dispatched by the daily device-record sync, so its status (including the
+    planned one) is recorded as the iscsi section of the record.
+  tags: [storage, san, iscsi]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: san_inventory
+    action: iscsi
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # status|iscsi|<level>|<reason>   (always first; the only row until a leg lands)
+    # iscsi|<initiator_name>|<target>|<portal>|<source>|<state>
+    columns:
+      - name: row_kind
+        type: string
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: status
+          (exactly one per result, always first), iscsi (one per session read).
+        values: [status, iscsi]
+        example: status
+        platforms: [windows, linux, darwin]
+      - name: initiator_name
+        type: string
+        description: >-
+          Initiator name of this device; it can contain the host name. Status rows:
+          the action name.
+        example: "iqn.2001-04.com.example:host1"
+        platforms: [windows, linux, darwin]
+      - name: target
+        type: string
+        description: >-
+          Target name. Status rows: the level (unsupported).
+        example: "iqn.2001-05.com.example:storage.disk1"
+        platforms: [windows, linux, darwin]
+      - name: portal
+        type: string
+        description: >-
+          Target portal address, or "-". Status rows: the reason token
+          (<os>:planned).
+        example: "192.0.2.10:3260"
+        platforms: [windows, linux, darwin]
+      - name: source
+        type: string
+        description: >-
+          Where the row was read from. Absent on status rows.
+        example: "sysfs"
+        platforms: [windows, linux, darwin]
+      - name: state
+        type: string
+        description: >-
+          Current session state as the OS reports it, or "-". Not stored in the device
+          record. Absent on status rows.
+        example: "LOGGED_IN"
+        platforms: [windows, linux, darwin]
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]

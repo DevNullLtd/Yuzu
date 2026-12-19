@@ -7,6 +7,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <cctype>
 
@@ -96,10 +98,9 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
         // lowercase BEFORE anything downstream compares against them —
         // mirrors the REST v1 twin (rest_api_v1.cpp), which already did
         // this. Without it, a caller writing `key="Service"` (capital)
-        // stored the tag under the wrong case and silently skipped the
-        // `ensure_service_management_group` side effect below (a
-        // case-sensitive literal comparison), even though it isn't a
-        // security issue — the #3289 guard's own key check is already
+        // stored the tag under the wrong case, where an exact-match read of
+        // the `service` key could miss it, even though it isn't a security
+        // issue — the #3289 guard's own key check is already
         // case-insensitive regardless of this normalization. Uses
         // `kCategoryKeys` (the same constant the tag-push block 40 lines
         // below already reads) rather than a second hardcoded literal
@@ -157,8 +158,6 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
                             "application/json");
             return;
         }
-        if (key == "service")
-            deps.ensure_service_management_group_fn(value);
         // Push updated tags to agent if a structured category changed
         // Case-insensitive: API may receive "Role" but kCategoryKeys are lowercase
         {
@@ -263,7 +262,26 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     sink.Post("/api/tags/query", [deps](const httplib::Request& req, httplib::Response& res) {
-        if (!deps.perm_fn(req, res, "Tag", "Read"))
+        // Admit-then-filter: the fleet-read gate is the SOLE authorization gate on this route
+        // (never stacked with `perm_fn`, which would refuse a group-scoped holder the gate
+        // admits). An unwired closure is a 503, never an unrestricted read. The service-scoped
+        // deny runs FIRST because the gate admits a service-scoped token narrowed to its
+        // minter's authority, and a service-scoped token has never reached this query.
+        if (!deps.deny_service_scoped_fn || !deps.fleet_read_fn) {
+            spdlog::error("tag: /api/tags/query gate closure is unwired - misconfigured call "
+                          "site; failing closed");
+            res.status = 503;
+            res.set_content(
+                R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})",
+                "application/json");
+            return;
+        }
+        if (deps.deny_service_scoped_fn(req, res, "tag.query.access_denied",
+                                        "service-scoped tokens may not query tags fleet-wide",
+                                        "Tag", ""))
+            return;
+        auto gate = deps.fleet_read_fn(req, res, "Tag", "Read");
+        if (!gate.admitted)
             return;
         if (!deps.store) {
             res.status = 503;
@@ -294,9 +312,14 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
                 "application/json");
             return;
         }
+        // The store answers fleet-wide; the caller sees only the agents inside its authority
+        // (an unconfined caller's scope is TOP, so every id passes). The response carries no
+        // count of what was filtered out: `count` is the visible list's size.
         nlohmann::json arr = nlohmann::json::array();
-        for (const auto& a : *agents)
-            arr.push_back(a);
+        for (const auto& a : *agents) {
+            if (authz::in_scope(gate.scope, a))
+                arr.push_back(a);
+        }
         res.set_content(nlohmann::json({{"agents", arr}, {"count", arr.size()}}).dump(),
                         "application/json");
     });

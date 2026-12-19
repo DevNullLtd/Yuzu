@@ -48,7 +48,7 @@ TEST_CASE("background-job table classifies every audited pass correctly",
     // Count tripwire — forces a conscious table update when a pass is added or
     // removed (a silent count change is exactly what WS-10 exists to prevent).
     // Update this number ONLY alongside a real classification change.
-    CHECK(kBackgroundJobs.size() == 58);
+    CHECK(kBackgroundJobs.size() == 60);
 
     // The load-bearing per-pass calls — a regression here is the WS-10 hazard.
     SECTION("MUST-run-per-replica passes are ReplicaSafe, never leader-gated") {
@@ -76,6 +76,10 @@ TEST_CASE("background-job table classifies every audited pass correctly",
         auto* norm = find("software_normalization_job.run_tick");
         REQUIRE(norm != nullptr);
         CHECK(norm->cls == BackgroundJobClass::ReplicaSafe);
+        // Four-eyes: every replica's mode() reads the row, so the refresh is never leader-gated.
+        auto* four_eyes = find("four_eyes_state.refresh");
+        REQUIRE(four_eyes != nullptr);
+        CHECK(four_eyes->cls == BackgroundJobClass::ReplicaSafe);
     }
     SECTION("the three #2508 clock-guard prune targets are ReplicaSafe (single-writer via guard)") {
         for (std::string_view p : {"app_perf_fleet_store.run_retention_prune",
@@ -95,6 +99,12 @@ TEST_CASE("background-job table classifies every audited pass correctly",
     }
     SECTION("the device removal feed prune is ReplicaSafe on preflight_runner_thread_") {
         auto* j = find("device_inventory_store.run_retention_prune_removals");
+        REQUIRE(j != nullptr);
+        CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
+        CHECK(j->owning_thread == "preflight_runner_thread_");
+    }
+    SECTION("the file search job prune is ReplicaSafe on preflight_runner_thread_") {
+        auto* j = find("file_search_job_store.run_retention_prune");
         REQUIRE(j != nullptr);
         CHECK(j->cls == BackgroundJobClass::ReplicaSafe);
         CHECK(j->owning_thread == "preflight_runner_thread_");

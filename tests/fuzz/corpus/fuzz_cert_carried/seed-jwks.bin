@@ -1,0 +1,1 @@
+{"keys":[{"kty":"EC","crv":"P-256","x":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","y":"ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A","kid":"seed-ec","use":"sig","alg":"ES256"},{"kty":"OKP","crv":"Ed25519","x":"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A","kid":"seed-okp"}]}

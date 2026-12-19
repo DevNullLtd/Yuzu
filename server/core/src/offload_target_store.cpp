@@ -3,6 +3,7 @@
 #include "delivery_pool_metrics.hpp"
 
 #include "outbound_destination_guard.hpp"
+#include "outbound_http_client.hpp"
 #include "outbound_url_policy.hpp"
 
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
@@ -923,31 +924,40 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
                 metrics_->counter("yuzu_server_delivery_connect_addresses_truncated_total").increment();
             targets.resize(kMaxDeliveryConnectAddresses);
         }
-        httplib::Result result;
+        StatusOnlyOutcome outcome;
         for (const auto& ip : targets) {
             httplib::Client cli(scheme + "://" + host_port);
+            harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
             if (!ip.empty())
                 cli.set_hostname_addr_map({{vetted.host, ip}});
             cli.set_connection_timeout(5);
             cli.set_read_timeout(10);
             cli.set_write_timeout(10);
-            result = cli.Post(path, headers, payload_body, "application/json");
-            if (result)
+            outcome = post_status_only(cli, path, headers, payload_body, "application/json");
+            if (outcome.error == httplib::Error::Success)
                 break;
             // Move to the next vetted address ONLY when no connection was made (the connect failed or
             // the CONNECT timed out: nothing was sent): once the POST may have reached the receiver
             // (a read or write error or timeout) a second POST to another address would deliver the
             // event twice.
-            if (result.error() != httplib::Error::Connection &&
-                result.error() != httplib::Error::ConnectionTimeout)
+            if (outcome.error != httplib::Error::Connection &&
+                outcome.error != httplib::Error::ConnectionTimeout)
                 break;
         }
-        if (result) {
-            status_code = result->status;
+        if (outcome.status != 0) {
+            // The status came from the response head; an answer body over the cap is discarded and
+            // does not turn an accepted delivery into a failed one.
+            status_code = outcome.status;
+            if (outcome.body_discarded)
+                spdlog::warn("OffloadTargetStore: delivery to {} (target {}): status {} received, response "
+                             "body discarded (over the {} byte cap, or the read failed): {}",
+                             url_log_host(tgt.url), tgt.id, outcome.status,
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly),
+                             httplib::to_string(outcome.error));
         } else {
             error = "connection_failed";
-            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: connection error",
-                         url_log_host(tgt.url), tgt.id);
+            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: {}",
+                         url_log_host(tgt.url), tgt.id, httplib::to_string(outcome.error));
         }
     } catch (const std::exception& ex) {
         error = ex.what();

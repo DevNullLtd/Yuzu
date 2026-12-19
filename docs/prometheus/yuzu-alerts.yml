@@ -710,10 +710,11 @@ groups:
             file again fails.
 
       # #4632: a request the gateway could not encode never leaves it, so the
-      # server never sees it and the circuit breaker is not touched (request
-      # faults do not count against the breaker). The consequence is that a
+      # server never sees it and no upstream endpoint's circuit breaker is
+      # touched (request faults do not count against a breaker). The
+      # consequence is that a
       # SYSTEMATIC local encode failure (every Register answered INTERNAL)
-      # leaves the breaker closed and /readyz ready, and this counter is the
+      # leaves every breaker closed and /readyz ready, and this counter is the
       # signal for it. The series is pre-seeded at 0 for the RPC names that can
       # fail to encode locally (register, inventory, notify_stream, guardian;
       # yuzu_gw_telemetry:declare_metrics/0), so the first increase is visible.
@@ -747,7 +748,7 @@ groups:
             The gateway refused to send about 10 or more requests in 10 minutes
             because it could not encode them here (a field that is not UTF-8,
             or a request over the 4 MiB server limit). Such a failure leaves
-            the circuit breaker closed and /readyz ready, so this alert is the
+            every endpoint's circuit breaker closed and /readyz ready, so this alert is the
             signal for a systematic local encode fault (every Register of one
             kind answered INTERNAL). A lone failure is most likely a single
             rejected request and does not reach this alert, which needs about
@@ -1210,7 +1211,8 @@ groups:
             restart); any op="announce_connected" refusal is NOT the
             artifact; and (b) they all occur within that start's window: one
             or two agent heartbeat cycles (30 s by default, --heartbeat
-            changes it), plus the breaker backoff if it opened (up to 30 s on
+            changes it), plus the breaker backoff if the server's endpoint
+            breaker opened (up to 30 s on
             a gateway that includes #5695, cap
             circuit_breaker_max_reset_timeout_ms; 300 s on an older gateway),
             plus the replay (up to 1 s start jitter, then up to 24 at once on
@@ -1554,7 +1556,7 @@ groups:
             observed fix), and restart the gateway node only if many agents behind
             one node are affected and the checks still fail. This alert stays
             active for about 11 minutes after the last refusal (a 10 minute
-            window, so the gateway's circuit breaker, which can leave up to 300
+            window, so an upstream endpoint's circuit breaker, which can leave up to 300
             seconds between two calls it makes, cannot blank it): check that the
             counter is flat rather than waiting for it to clear. See
             docs/user-manual/server-admin.md "Gateway upstream peer authorization".
@@ -1572,8 +1574,9 @@ groups:
         # warning although the same cause can be a total outage of that gateway
         # (no call to the server completes).
         #
-        # The window is [10m], not [5m]: once the gateway's upstream circuit
-        # breaker opens, calls stop reaching the client and the failure is
+        # The window is [10m], not [5m]: once the breaker of every upstream
+        # endpoint the TLS failure affects opens, calls stop reaching the client
+        # and the failure is
         # counted only at the half-open probe, whose spacing doubles up to the
         # cap circuit_breaker_max_reset_timeout_ms (30 s by default since #5695;
         # an operator can raise it to 300 s or more). A 5 m window can then hold no
@@ -1602,32 +1605,37 @@ groups:
             the gateway log line "TLS handshake failure" for the underlying
             term, and "Gateway Disconnections" in
             docs/operations/troubleshooting.md. This alert stays active for about
-            11 minutes after the last failure (a 10 minute window: the gateway's
-            circuit breaker can leave up to its maximum backoff, 30 seconds by
+            11 minutes after the last failure (a 10 minute window: an upstream
+            endpoint's circuit breaker can leave up to its maximum backoff, 30 seconds by
             default, between two failures it counts): check that the counter is
             flat rather than waiting for it to clear.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#gateway-upstream-peer-authorization"
 
       - alert: YuzuGatewayUpstreamCircuitOpened
-        # yuzu_gw_upstream_circuit_transitions_total{state} counts the gateway's
-        # upstream circuit breaker transitions (yuzu_gw_upstream.erl: state is
-        # open, half_open or closed). `open` is the configured number (default
-        # 5) of consecutive failed upstream calls, or a failed half-open probe
-        # reopening it with a doubled timeout, up to
-        # circuit_breaker_max_reset_timeout_ms (30 s by default, #5695: it was
-        # 300 s, which left a recovered server unused for up to 5 minutes).
-        # While it is not closed /readyz answers 503 and upstream calls are
-        # refused, so this is the gateway-wide "cannot reach a working server"
-        # signal whatever the cause.
+        # yuzu_gw_upstream_circuit_transitions_total{endpoint,state} counts the
+        # transitions of ONE upstream endpoint's circuit breaker (#5648;
+        # yuzu_gw_upstream.erl: state is open, half_open or closed, endpoint is the
+        # host:port of the gateway's own upstream_client configuration). A gateway
+        # that dials two server replicas has two breakers, so a hung replica opens
+        # its own and the other keeps serving: this alert names the endpoint that
+        # cannot be reached and says nothing about the gateway as a whole (that is
+        # YuzuGatewayNoUsableUpstream, below, which pages). `open` is the
+        # configured number (default 5) of consecutive failed upstream calls
+        # charged to that endpoint, or a failed half-open probe reopening it with a
+        # doubled timeout, up to circuit_breaker_max_reset_timeout_ms (30 s by
+        # default, #5695: it was 300 s, which left a recovered server unused for up
+        # to 5 minutes). With ONE endpoint the endpoint is the whole upstream, the
+        # gateway answers /readyz 503 while it is open, and this rule fires on the
+        # same conditions it always did.
         #
         # It fires only when someone has to act (owner policy):
-        #   1. the breaker opened and has NOT closed since: an open in the last
-        #      5 minutes and no close in the last 5 minutes, held for 3 minutes.
-        #      A server that comes back within 3 minutes closes the breaker and
-        #      the alert never fires (a deploy, a restart, a blip). While the
-        #      server stays down the breaker reopens at least every 30 s plus
-        #      the probe's time (the default cap), so the 5-minute window keeps
-        #      seeing opens; an operator who raises the cap above about 4
+        #   1. the endpoint's breaker opened and has NOT closed since: an open in
+        #      the last 5 minutes and no close in the last 5 minutes, held for 3
+        #      minutes. A server that comes back within 3 minutes closes the
+        #      breaker and the alert never fires (a deploy, a restart, a blip).
+        #      While the server stays down the breaker reopens at least every 30 s
+        #      plus the probe's time (the default cap), so the 5-minute window
+        #      keeps seeing opens; an operator who raises the cap above about 4
         #      minutes must widen both windows with it.
         #   2. OR it is flapping: three or more closes in 15 minutes, i.e. the
         #      breaker opened and recovered again and again. Clause 1 alone would
@@ -1637,43 +1645,110 @@ groups:
         # clause 1 sees.
         #
         # Pre-seeded: yuzu_gw_telemetry.erl creates the closed, open and
-        # half_open series at 0 when the gateway starts, so the FIRST open of a
-        # gateway process is a 0 -> 1 step that increase() sees.
-        # Known gap: a half_open breaker that nothing probes (an idle gateway: no
-        # registration, no held notification) makes no transition, so clause 1
-        # clears 5 minutes after the last open while the breaker is still not
-        # closed; /readyz still answers 503 there.
+        # half_open series of EVERY configured endpoint at 0 when the gateway
+        # starts, so the FIRST open of an endpoint is a 0 -> 1 step that
+        # increase() sees (an unseeded first open is invisible to it).
+        # Known gap, only with upstream_idle_probe=false (otherwise the gateway probes a
+        # half_open endpoint with an empty BatchHeartbeat when no call does, and an
+        # unanswered probe reopens it): a half_open breaker that nothing decides makes no
+        # transition, so clause 1 clears 5 minutes after the last open while the
+        # breaker is still not closed; yuzu_gw_upstream_endpoint_state still reads 2.
         # INITIAL thresholds, to be tuned on a real deployment.
         expr: |
           (
-            sum by (instance) (increase(yuzu_gw_upstream_circuit_transitions_total{state="open"}[5m])) > 0
-            unless on (instance)
-            sum by (instance) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[5m])) > 0
+            sum by (instance, endpoint) (increase(yuzu_gw_upstream_circuit_transitions_total{state="open"}[5m])) > 0
+            unless on (instance, endpoint)
+            sum by (instance, endpoint) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[5m])) > 0
           )
-          or on (instance)
+          or on (instance, endpoint)
           (
-            sum by (instance) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[15m])) >= 3
+            sum by (instance, endpoint) (increase(yuzu_gw_upstream_circuit_transitions_total{state="closed"}[15m])) >= 3
           )
         for: 3m
         labels:
           severity: warning
         annotations:
-          summary: "Gateway {{ $labels.instance }} cannot reach a working server"
+          summary: "Gateway {{ $labels.instance }} cannot reach upstream endpoint {{ $labels.endpoint }}"
           description: >-
-            The upstream circuit breaker on {{ $labels.instance }} opened and has
-            not closed for 3 minutes, or it has opened and closed again at least
-            three times in 15 minutes. While it is open the gateway reports not
-            ready, refuses registrations (agents retry on another gateway) and
-            holds stream-status notices. FIRST: is the server up? If it is down,
-            its own alerts cover it. If it is up, read
+            The circuit breaker of upstream endpoint {{ $labels.endpoint }} on
+            {{ $labels.instance }} opened and has not closed for 3 minutes, or it
+            has opened and closed again at least three times in 15 minutes. While
+            it is open the gateway sends nothing to that endpoint; with another
+            endpoint usable it keeps serving and stays ready, so this is a
+            degraded pair, not an outage (YuzuGatewayNoUsableUpstream is the
+            outage). With a single endpoint the gateway reports not ready,
+            refuses registrations (agents retry on another gateway) and holds
+            stream-status notices. FIRST: is that server up? If it is down, its
+            own alerts cover it. A server that is up but hung (a frozen process, a
+            stuck database) shows as yuzu_gw_upstream_rpc_errors_total rising with
+            code="timeout" while yuzu_gw_upstream_endpoint_connection_up for it
+            is 1. A half-open endpoint is probed by the gateway (an empty BatchHeartbeat whenever
+            no probe of that endpoint is out), so it closes within about one probe after the server
+            answers; one that stays at 2 with connection_up 1 is not being probed (upstream_idle_probe=false). A dead endpoint beside a healthy one is never
+            charged, so its breaker stays closed and only connection_up 0 shows it. For
+            a server that is reachable but failing, read
             yuzu_gw_upstream_rpc_errors_total by code (16 = the server refuses
-            this gateway's certificate, 14 = unavailable, 4 = deadline) and
+            this gateway's certificate, 14 = unavailable, 4 = the server answered
+            deadline exceeded; a client timeout is code="timeout" above) and
             yuzu_gw_upstream_tls_handshake_failures_total by kind, and on the
             server yuzu_server_gateway_peer_denied_total by reason, to tell a
             network or certificate problem from a server that is up but failing;
-            see "Gateway Disconnections" in docs/operations/troubleshooting.md.
+            see "Gateway Disconnections" in docs/operations/troubleshooting.md and
+            "Per-endpoint circuit breakers" in docs/user-manual/gateway.md.
             The alert clears as soon as the breaker closes and stays quiet for 5
             minutes (15 minutes for the flapping case).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
+
+      - alert: YuzuGatewayNoUsableUpstream
+        # No upstream endpoint of this gateway is BOTH closed AND connected: every
+        # endpoint's breaker is open or half_open, or the closed ones have no
+        # connection up (#5648). Built from yuzu_gw_upstream_endpoint_state (0 =
+        # closed, set on every transition) and yuzu_gw_upstream_endpoint_connection_up
+        # (sampled every telemetry_gauge_interval_ms, 10 s by default). It is NOT built
+        # from yuzu_gw_upstream_usable_endpoints, deliberately: that gauge is what
+        # /readyz calls usable, which counts a half_open endpoint (it is about to be
+        # probed), so a hung pair cycling open (10-30 s) and half_open (one RPC timeout)
+        # reads 1 for part of every cycle and would reset this rule's 3-minute hold
+        # for ever; and, with upstream_idle_probe=false, a half_open endpoint nothing probes
+        # stays half_open and reads usable for ever. Here a half_open endpoint is not
+        # closed, so those cases fire. The converse is accepted: /readyz can answer
+        # 200 (a half_open endpoint, about to be probed) while this fires, and a
+        # half_open endpoint beside a closed one never fires it.
+        #
+        # With ONE endpoint it fires on the same outage as YuzuGatewayUpstreamCircuitOpened;
+        # route it with an Alertmanager inhibit rule (source YuzuGatewayNoUsableUpstream,
+        # target YuzuGatewayUpstreamCircuitOpened, equal [instance]), see "Per-endpoint
+        # circuit breakers" in docs/user-manual/gateway.md. A gateway with no series
+        # (down) is YuzuGatewayDown's.
+        # INITIAL threshold, to be tuned on a real deployment.
+        expr: |
+          sum by (instance) (
+            (yuzu_gw_upstream_endpoint_state == bool 0)
+            * on (instance, endpoint) yuzu_gw_upstream_endpoint_connection_up
+          ) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway {{ $labels.instance }} has no usable upstream server"
+          description: >-
+            For 3 minutes no upstream endpoint of {{ $labels.instance }} has been both
+            closed and connected: every endpoint's circuit breaker is open or half
+            open, or the closed ones have no connection up. With none usable the
+            gateway refuses registrations (agents retry on another gateway) and holds
+            stream-status notices; /readyz answers 503 unless an endpoint is half open
+            (it counts as usable there, about to be probed). Read
+            yuzu_gw_upstream_endpoint_state (1 open, 2 half open) and
+            yuzu_gw_upstream_endpoint_connection_up per endpoint, and the per-endpoint
+            detail in the /readyz body (upstream_endpoints), to see which servers are
+            open and which are simply not connected. If every gateway reports it, the
+            servers (or their database) are down or hung: their own alerts cover it. If
+            one gateway does, check its network path and certificates first. With a
+            single endpoint this fires together with YuzuGatewayUpstreamCircuitOpened
+            (inhibit the latter in Alertmanager, see the manual). A closed endpoint with
+            no connection and no failed calls (an endpoint nothing is sent to because it
+            is down while another is up) is visible only as connection_up 0 beside state
+            0. See "Per-endpoint circuit breakers" in docs/user-manual/gateway.md.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/gateway.md"
 
       # yuzu_gw_upstream_slow is 1 while the gateway's backpressure duty cycle over
@@ -1713,8 +1788,8 @@ groups:
             (yuzu_gw_upstream_permit_refused_total{class="register"}). A
             notification is held while its slots are full and lost only when
             the held store is full (yuzu_gw_upstream_notify_dropped_total); a
-            Guardian forward past its slots is dropped. The circuit breaker
-            stays closed, because the calls succeed. FIRST: is it
+            Guardian forward past its slots is dropped. The circuit breakers
+            stay closed, because the calls succeed. FIRST: is it
             every gateway? avg(yuzu_gw_upstream_slow) near 1 means the server or
             its database is slow (check PostgreSQL, including a failover that
             slowed both servers); one gateway among many at 0 means that gateway
@@ -3185,6 +3260,144 @@ groups:
             exception line carries the policy id only), check Postgres health and memory
             pressure, and remember the status shown for the affected devices may be stale.
 
+      # WP06 F4: the dispatch seam compares each instruction's (plugin, action) with the pair the
+      # fragment was approved for. `instruction_pair_mismatch` is a definition that now resolves to
+      # ANOTHER pair, counted before the dispatch gate, so a definition repointed at a pair the gate
+      # refuses still reaches this alert. One refusal is enough (a healthy deployment never edits an
+      # instruction under a stored policy). The window is 25 hours, not one: a refused policy is
+      # refused again only at its next evaluation, which is hourly by default and can be daily, so a
+      # one-hour window would clear between evaluations while the devices stay `blocked`. It clears
+      # 25 hours after the last refusal. A policy evaluated less often than every 25 hours (its
+      # interval is not capped) clears between evaluations; its devices' `blocked` status is the
+      # state. The metric is per phase and pre-seeded at 0.
+      - alert: YuzuPolicyInstructionPairMismatch
+        expr: |
+          sum by (phase) (increase(yuzu_server_policy_instruction_pair_mismatch_total[25h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A policy {{ $labels.phase }} step was refused: its instruction resolves to a pair other than the approved one"
+          description: >-
+            yuzu_server_policy_instruction_pair_mismatch_total{phase="{{ $labels.phase }}"}
+            increased in the last 25 hours: the policy evaluator did not dispatch a policy
+            instruction because its plugin.action differs from the pair the fragment was approved
+            for. The affected devices show `blocked` with reason instruction_pair_mismatch. The
+            policy.dispatch audit row (and the policy_evaluator warning in the server log) names the
+            policy, the fragment (`fragment=`), the current pair and the approved pair. Restore the
+            instruction, or re-approve that fragment
+            (POST /api/policy-fragments/{fragment}/reapprove) under an account that is authorised
+            for the instruction as it is defined. The alert clears 25 hours after the last refusal, so a policy evaluated less often than
+            every 25 hours can clear while its devices still show `blocked`: read the policy's device
+            status for the current state.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: a fragment with no authorised-pair snapshot. Its policies are refused (`blocked`,
+      # reason snapshot_missing) until the fragment is re-approved. Its OWN signal and alert, so it
+      # never reads as a repointed instruction. Same 25-hour window as the mismatch alert, same reason.
+      - alert: YuzuPolicySnapshotMissing
+        expr: |
+          sum by (phase) (increase(yuzu_server_policy_snapshot_missing_total[25h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A policy {{ $labels.phase }} step was refused: its fragment holds no authorised-pair snapshot"
+          description: >-
+            yuzu_server_policy_snapshot_missing_total{phase="{{ $labels.phase }}"} increased in the
+            last 25 hours: the policy evaluator did not dispatch a policy instruction because the
+            fragment has no record of the actions its instructions were approved for. Every policy
+            that uses such a fragment shows `blocked` (reason snapshot_missing) for its devices and
+            does no checking. The policy.dispatch audit row (and the policy_evaluator warning in
+            the server log) names the fragment (`fragment=`). Re-approve it
+            (POST /api/policy-fragments/{fragment}/reapprove) under an account that is authorised
+            for its instructions. The alert clears 25 hours after the last refusal, so a policy evaluated less often than
+            every 25 hours can clear while its devices still show `blocked`: read the policy's device
+            status for the current state.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: the check, fix or post-fix check instruction of a policy resolves to no definition
+      # (it was deleted). Any increase is a signal. Same 25-hour window as the two alerts
+      # above, for the same reason. The affected devices carry an explicit `error` verdict (result
+      # instruction_missing) instead of the last verdict standing as current.
+      - alert: YuzuPolicyInstructionMissing
+        expr: |
+          sum by (phase) (increase(yuzu_server_policy_instruction_missing_total[25h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A policy {{ $labels.phase }} step was skipped: its instruction does not exist"
+          description: >-
+            yuzu_server_policy_instruction_missing_total{phase="{{ $labels.phase }}"} increased in
+            the last 25 hours: the policy evaluator did not dispatch a policy instruction because
+            its instruction id resolves to no definition. The affected devices carry an
+            `error` verdict (result instruction_missing, phase check, fix or verify). Restore the
+            instruction, or delete the policy and create one whose fragment names an instruction
+            that exists (a fragment is never edited). The alert clears 25 hours after the last skipped step, so a policy evaluated less often than
+            every 25 hours can clear while its devices still show `error`: read the policy's device
+            status for the current state.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: the evaluator could not write a per-device `error` or `blocked` verdict. Those
+      # devices keep their PREVIOUS verdict, which may read compliant, until the policy next writes
+      # one for them. A STATE alert on a gauge, not an increase() alert. The gauge counts
+      # (policy, device) pairs, exactly: a device under two such policies counts twice. A pair leaves
+      # it when a verdict for that device is next written, when
+      # its policy is disabled or deleted, or 24 hours after it entered; it is per server and does not
+      # survive a restart. Seeded at 0, so a healthy server exports it; `for: 5m` ignores a blip that
+      # the next write already cleared.
+      - alert: YuzuPolicyErrorVerdictWriteFailed
+        expr: |
+          max by (instance) (yuzu_server_policy_error_verdict_unwritten_agents) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Policy error or blocked verdicts are unwritten on {{ $labels.instance }}"
+          description: >-
+            yuzu_server_policy_error_verdict_unwritten_agents is above zero: a policy check or fix
+            was refused or failed (a deleted instruction, a mismatched pair, a gated action), but its
+            per-device `error` or `blocked` verdict could not be written for that many
+            (policy, device) pairs, so those devices still show their previous verdict, which may
+            read compliant. The server log names
+            the policy (policy_evaluator and PolicyStore warnings). Check Postgres reachability and
+            the policy store, then wait for the current evaluation to finish and run
+            POST /api/policies/{id}/evaluate once; do not call it in a loop during database trouble.
+            A device leaves the figure when a verdict for it is written on that server, when its
+            policy is disabled or deleted, or after 24 hours; the figure is per server and starts
+            at zero after a restart.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: error-verdict writes needed a retry on a fresh pool lease in at least three separate
+      # five-minute windows within the last hour: the policy store connection is unhealthy even if
+      # every write eventually succeeds. One burst (a Postgres restart) touches one or two windows and
+      # stays quiet; writes run when policies evaluate, so the rule counts windows with retries rather
+      # than asking for a retry in every window. Each window is the counter now minus the counter
+      # five minutes earlier, not increase()[5m]: on a five-minute step a range window drops a rise
+      # that falls between the last sample before a step and the first after it, so a retry could
+      # count in no window at all. A pool that lends no connection in time is not counted here (it
+      # fails the chunk and is logged as a lease timeout). Floor: retries that all fall in one or two
+      # windows an hour (one policy on an hourly interval, or writes that cluster in one tick) never
+      # fire this rule; YuzuPolicyErrorVerdictWriteFailed is the alert for writes that are lost.
+      - alert: YuzuPolicyErrorVerdictWriteRetrying
+        expr: |
+          count_over_time((
+            sum by (instance) (yuzu_server_policy_eval_errors_total{phase="error_verdict_retry"})
+            - sum by (instance) (yuzu_server_policy_eval_errors_total{phase="error_verdict_retry"} offset 5m)
+            > 0)[1h:5m]) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Policy error-verdict writes keep retrying on {{ $labels.instance }}"
+          description: >-
+            yuzu_server_policy_eval_errors_total{phase="error_verdict_retry"} increased in at least
+            three separate five-minute windows in the last hour: error-verdict chunk writes are
+            being retried on fresh pool leases. Check Postgres reachability and pool health before
+            the retries run out and YuzuPolicyErrorVerdictWriteFailed fires.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
       # WP07: the server's boot-time check found the PostgreSQL database encoding is not UTF8.
       # The gauge is per replica but the fact is per database (every replica shares one), so the
       # alert groups by job only: one alert for the deployment, not one per replica. The check is
@@ -3613,14 +3826,18 @@ groups:
             this ONE budget (MCP GET and streamed POST, /api/v1/events, the dashboard
             executions drawer, the legacy /events stream, POST /api/v1/workflows/{id}/execute,
             MCP execute_workflow and the legacy POST /api/workflows/{id}/execute, and for
-            live reads POST /api/v1/dex/devices/{id}/live, MCP get_device_live and the
-            confirmation wait of DELETE /api/v1/quarantine/{agent_id}), and each lease pins
+            live reads POST /api/v1/dex/devices/{id}/live and MCP get_device_live, the two
+            per-device DEX reads POST /api/v1/dex/devices/{id}/perf-live and /procperf-live
+            with their MCP tools get_dex_device_perf_live and get_dex_device_procperf_live,
+            and the confirmation wait of DELETE /api/v1/quarantine/{agent_id}), and each lease pins
             one HTTP worker thread. At 100% the next stream or workflow run is refused with a 429
             (yuzu_server_workflow_run_refused_total{reason="global_stream_cap"} for a
             workflow run). Read yuzu_server_workflow_runs_in_flight for the workflow
             share (a run holds its slot for up to 60 seconds, at most 2 per caller),
-            yuzu_server_live_in_flight for the live read share (at most 4 per server
-            process, 2 per caller), and yuzu_mcp_streams_active /
+            yuzu_server_live_in_flight for the live read share, which counts all of those
+            holders together (at most 4 per server process, 2 per caller; the two DEX reads
+            are counted in yuzu_server_dex_device_read_requests_total, not in
+            yuzu_server_live_requests_total), and yuzu_mcp_streams_active /
             yuzu_mcp_post_streams_active for the MCP share. These gauges are sampled on the server's maintenance tick (about every 15
             seconds), so a burst shorter than that can be missed; the 5 minute window is
             a level, not a count. The remedy is a higher --max-sse-streams (the worker
@@ -4375,7 +4592,7 @@ groups:
       # AS INTENDED, not store unhealth -- a single hostile/misbehaving agent
       # sending malformed command_ids would otherwise page this "store
       # degraded"-flavored alert for its own bad input, exactly the false-page
-      # class the inventory sibling's reason!="stale" exclusion exists to
+      # class the inventory sibling's reason exclusions exist to
       # avoid (yuzu_inventory_ingest_dropped_total, above). Excluded here the
       # same way; by (reason) so a genuine store_not_open/pool_acquire_timeout/
       # query_error drop stays distinguishable from a benign malformed-input
@@ -4693,6 +4910,31 @@ groups:
           severity: critical
         annotations:
           summary: "Secret blob failed GCM authentication (tamper signal)"
+
+      # ADR-3011: a dispatch that names a secret was refused because the secret could not be READ
+      # (the store was closed or timed out, a statement failed, the sealed blob was empty or failed
+      # to decrypt, or the plugin_secret.deliver evidence row could not be stored). It is the
+      # operator-facing twin of the two decrypt alerts above: those say the codec failed, this says
+      # a delivery was refused because of it (or because the store itself is down). A reference
+      # that is merely not configured is `secret_not_configured`, a caller mistake that never
+      # pages. The series is pre-seeded to 0 at boot, so `increase()` sees the first refusal.
+      - alert: YuzuSecretDeliveryUnavailable
+        expr: |
+          sum by (job) (increase(yuzu_server_dispatch_denied_total{reason="secret_unavailable"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dispatches naming a secret are being refused: the secret could not be read"
+          description: >-
+            Over the last 5 minutes, {{ $value }} dispatch(es) that name a plugin secret were
+            refused with reason secret_unavailable: the server could not read the secret (the
+            plugin config store is unavailable, the sealed value is empty or does not decrypt,
+            or the plugin_secret.deliver audit row could not be stored). Nothing was sent to any
+            agent. Check the yuzu-postgres alerts first, then YuzuSecretDecryptKekUnresolvable
+            and YuzuSecretDecryptTamperSignal and the secret.decrypt_failure audit rows for the
+            plugin_config_store. A reference with no configured secret is a different refusal
+            (secret_not_configured) and does not raise this alert.
 
       # ── #2530 KEK rotation-runaway hardening ────────────────────────────
       # yuzu_server_kek_op_lock_held is sampled every 15s off
@@ -5902,6 +6144,89 @@ groups:
             once the store recovers.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#4-push-to-agents"
 
+      # #5612. Both thresholds are first guesses with no fleet data behind them: after a large
+      # policy bump shed is expected while the replica budget drains, so the shed alert needs
+      # more than 30 sheds per 10 minutes (a lone shed every few minutes is noise) for 30.
+      # observability-conventions.md asks for an expected transient to be suppressed by a metric
+      # of the event that explains it. No metric here tells a slow healthy drain from a stall, so
+      # a long drain fires this: about 23 minutes of shedding is enough, because the 10m window
+      # keeps the condition true after it stops. In a model (not a measurement) at 8 ms per push and
+      # the default budget, a replica's drain lasts that long from about 12,000 agents when every
+      # heartbeat arrives at once, and from about 86,000 when heartbeats are evenly spread.
+      - alert: YuzuGuardianReconcileShedding
+        expr: sum(increase(yuzu_server_guardian_reconciles_total{result="shed"}[10m])) > 30
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian reconcile shed condition has held for 30 minutes"
+          description: >-
+            For 30 minutes, more than 30 heartbeat reconciles had been shed in the previous 10
+            (yuzu_server_guardian_reconciles_total{result="shed"}: admission budget or
+            per-second ceiling exhausted, or in-flight cap reached), so agents that are behind
+            the policy generation stay behind longer. A long, healthy drain after a policy
+            change on a large fleet also fires this: if result="sent" is still rising and the
+            shedding ends with the drain, no action is needed. Otherwise compare yuzu_server_guardian_reconcile_budget_balance_ms (negative: the budget is
+            in debt) and yuzu_server_guardian_reconcile_in_flight (near 256: pushes are stuck
+            in a store call or a send). Add replicas, or raise the budget only if push duration
+            is flat and Postgres has headroom.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#sizing-the-guardian-reconcile-budget"
+
+      - alert: YuzuGuardianAgentsPersistentlyBehind
+        expr: sum by (job) (max_over_time(yuzu_server_guardian_agents_persistently_behind[5m])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agents are not catching up with the Guardian policy generation"
+          description: >-
+            About {{ $value }} agent(s) (summed across core replicas, so one agent can be
+            counted more than once) were re-pushed until the server slowed them to one push every
+            300 s and have not acknowledged the current rule set since. The usual cause is a
+            rule that fails to arm on the endpoint; if many gateway agents are counted at once,
+            check that the server can reach the gateway. Find agents in the server log
+            ("is persistently behind") or in the guaranteed_state.reconcile audit rows that
+            repeat for one agent, then read that agent's log and fix the rule or endpoint.
+            Restarting the agent or editing policy without fixing the cause does not by itself
+            clear this count; a server restart clears it until the agent is counted again. A
+            disconnected agent leaves the count after about 11 minutes (longer on a very large
+            fleet), and this alert clears about 5 minutes after the count does.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#agents-that-stay-behind"
+
+      # A Guardian push the server WITHHELD because the rule set in scope for an agent serializes
+      # to more than the push size limit (guardian::serialize_push_bounded). The push is never
+      # truncated, so the agent keeps the rules it has and nothing converges until the set is
+      # shrunk: it does not heal by itself, and YuzuGuardianReconcileDegraded cannot see it (it
+      # selects result="degraded", this refusal counts as result="push_too_large"). The counter
+      # moves once per withheld push, and an over-limit agent is looked at again on every
+      # heartbeat reconcile slot, so a standing condition rises continuously while a single
+      # operator push that skipped agents rises once: `for: 15m` over a [10m] window leaves that
+      # one-off pending and never firing. The counter is pre-seeded to 0 at boot, so the first
+      # refusal after boot is an increase. sum() makes a multi-replica fleet one signal.
+      - alert: YuzuGuardianPushWithheld
+        expr: sum(increase(yuzu_guardian_push_refused_total{reason="too_large"}[10m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guardian rule pushes are being withheld: the rule set is over the push size limit"
+          description: >-
+            yuzu_guardian_push_refused_total{reason="too_large"} has risen for 15 minutes: the
+            rules in scope for at least one agent serialize to more than the push size limit,
+            so the server sends that agent nothing (it is never sent a truncated set) and the
+            agent keeps the rules it already has. A new or changed rule, and a disable or
+            delete of a rule, does not reach it until the set fits again. A freshly enrolled
+            agent in that scope receives no rules at all. Find the agents: the
+            guaranteed_state.reconcile audit rows with result=degraded and a detail beginning
+            "heartbeat reconcile ABORTED — push over the size limit" name them, one row per
+            agent per policy generation and replica (a replica records at most 10000 agents per
+            generation; beyond that use the counter). Withheld agents are looked at again every
+            reconcile slot and spend reconcile budget, so also watch
+            yuzu_server_guardian_reconciles_total{result="shed"}. Shrink the set by disabling or deleting rules (a
+            disabled rule is not in a push); a change takes effect at the next heartbeat
+            reconcile. yuzu_guardian_push_bytes shows how large the pushes being built are.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#push-size-limit"
+
       # Collection settings are delivered by the heartbeat reconcile: an agent that reports a
       # settings version other than the one that applies to it is sent the document once, and
       # not again inside the 300 s re-push gap. After a settings change each agent therefore
@@ -6018,6 +6343,11 @@ groups:
             inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
+            The REST Guardian rule writes (guaranteed_state.rule.create, .update and .delete)
+            keep their 2xx when their success row cannot be stored: they set Sec-Audit-Failed
+            and add audit_persisted:false to the response data, and the change was made (the
+            MCP twins add audit_persisted:false only). Their refusal rows, every row of the
+            dashboard Guard create and the dashboard baseline writes also set Sec-Audit-Failed.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
             when the "attempted" row or the in-transaction outcome row cannot be stored,
             and nothing is cleared; the CLI --mfa-reset exits 1 for the same condition.
@@ -6051,6 +6381,9 @@ groups:
             its prior state (usually pending, but read its status). Check the status of any
             request that has more "attempted" rows than outcome rows (compare counts per
             target_id; the example query is in the runbook).
+            The SSE stream close rows (api.v1.events.close, execution.live_close and
+            events.stream.close) feed this counter too: the stream is closed anyway and the
+            row is lost (yuzu_server_sse_stream_close_audit_failed_total counts those).
           runbook_url: "docs/ops-runbooks/audit-store-clock-guard.md"
 
       # #2360 retention clock guard. The guard declines a cleanup pass that would
@@ -6789,7 +7122,8 @@ groups:
             version-skew incident to fix by reprovisioning matching builds.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventorySectionDeltaMismatch
-        # A delta or component_inventory section that did not verify is rolled back alone
+        # cutover-ok: a database savepoint rollback, not an earlier build
+        # A delta or components section that did not verify is rolled back alone
         # (the facet keeps its previously held rows and hash) and nacked, so the agent
         # resends that facet in full, which repairs a delta that went out of step. An isolated
         # mismatch is expected (an agent restored from a snapshot, a report racing a
@@ -6940,10 +7274,13 @@ groups:
         # Generic InventoryStore ingest is intentionally fail-soft. Alert on a
         # sustained rate, not a single event: transient pool pressure can
         # self-heal on a later changed/full report. reason="stale" is excluded
-        # because clock-step suppression is expected to self-clear. The reason
-        # dimension is pre-seeded, so absent() remains a scrape/config signal.
+        # because clock-step suppression is expected to self-clear; reason="invalid_key"
+        # and reason="source_limit" because they are refusals of an entry, not a
+        # persistence fault, and YuzuInventoryReportEntriesRefused covers them.
+        # The reason dimension is pre-seeded, so absent() remains a scrape/config
+        # signal.
         expr: |
-          sum(rate(yuzu_inventory_ingest_dropped_total{reason!="stale"}[15m])) by (reason) > 0
+          sum(rate(yuzu_inventory_ingest_dropped_total{reason!~"stale|invalid_key|source_limit"}[15m])) by (reason) > 0
         for: 15m
         labels:
           severity: warning
@@ -6952,8 +7289,36 @@ groups:
           description: >-
             Generic inventory writes have been dropped for 15 minutes. Check
             yuzu_pg_pool_* for saturation or connection failures and the server
-            InventoryStore warnings. The alert excludes reason="stale"; firing
-            reasons indicate unavailable storage, bad keys, or query failures.
+            InventoryStore warnings. Firing reasons indicate unavailable storage,
+            query failures or pool exhaustion. reason="stale" is excluded, and so
+            are reason="invalid_key" and reason="source_limit", which
+            YuzuInventoryReportEntriesRefused reports.
+          runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
+      - alert: YuzuInventoryReportEntriesRefused
+        # A generic report entry the store REFUSES (a blank or over-bound key, or a new source
+        # name from an agent at the source limit) is acknowledged,
+        # not stored and not retried until the entry changes or the weekly full report, so it
+        # is too sparse for the sustained rate above ever to see. increase over a day with NO
+        # hold (the YuzuCertInventoryReportsRejected shape): one refusal a day is enough. The
+        # reason series is pre-seeded at 0.
+        expr: |
+          sum by (reason) (increase(yuzu_inventory_ingest_dropped_total{reason=~"invalid_key|source_limit"}[1d])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Generic inventory report entries refused ({{ $labels.reason }})"
+          description: >-
+            The generic inventory store refused at least one report entry in the last
+            day. invalid_key is a blank source name or agent id, a source name over 128
+            bytes or an agent id over 256 bytes. source_limit is a new source name from a
+            device that already holds 1000: find what is producing new source names
+            there and stop it; stored rows go only with a device decommission, which
+            is irreversible. Find the agent in the server log, in the InventoryStore:
+            upsert rejected WARN. A blank key is logged every time. The other two
+            WARNs are sampled; only debug logging names every such refusal
+            (InventoryStore: upsert refused (key over the bound), upsert refused
+            (source limit)). The alert clearing does not mean the cause is fixed: an entry
+            re-sent only with the weekly full report is still refused.
           runbook_url: "https://docs.yuzu.io/runbooks/inventory-ingest"
       - alert: YuzuInventoryReadDegraded
         # An AUTHORITATIVE inventory read (query_software / get_agent_software)
@@ -7071,9 +7436,10 @@ groups:
             with it fixed); pool_acquire_timeout and query_error correlate with
             yuzu_pg_* saturation or outage; outcome_unknown means the connection was
             lost after the DELETE was sent (the row may or may not be gone - check);
-            link_read_failed means an already-inactive SCIM user's linked oidc:/saml:
-            identities could not be read, so only the user name's row was erased (a
-            linked principal's row may remain - check).
+            link_read_failed means a second read of an already-inactive SCIM user's linked
+            oidc:/saml: identities failed on a PUT/PATCH active:false replay after the
+            sweep's own read succeeded, so only the identities the sweep resolved were
+            erased (an identity linked since may keep its row - check).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/crypto.md#deprovision-erasure"
       - alert: YuzuMgmtGroupReadDegraded
         # A CONFINEMENT-feeding management-group read (ancestors / descendants /
@@ -7102,9 +7468,13 @@ groups:
         # The group LIST joins them: list_groups_checked and
         # count_members_by_group_checked (the /groups page, which shows a
         # "could not be read" box) count here, and the legacy list_groups() is
-        # now list_groups_checked().value_or({}), so its other callers
-        # (dashboard, Pre-flight, Settings, MCP, REST, server) count a failed
-        # group-list read here too and still render an empty list.
+        # list_groups_checked().value_or({}), so a caller still on it counts a
+        # failed group-list read here too and renders an empty list. The REST
+        # list, the MCP list and update, the Settings page, the dashboard scope
+        # picker and the DEX, Pre-flight and VERIFY pickers read through the
+        # checked twins and report the degrade instead.
+        # The group-ROLE listing (REST and MCP) counts here too, through
+        # get_group_roles_checked, and answers 503 / a retryable error.
         # reason = store_not_open | pool_acquire_timeout | query_error.
         expr: |
           sum(rate(yuzu_server_mgmt_group_read_degrade_total[5m])) by (reason) > 0
@@ -7121,7 +7491,9 @@ groups:
             caller (e.g. the DEX app-perf group trend, /auto VERIFY compare,
             or GET /api/v1/management-groups/{id} and its MCP twin — both now
             on get_group_checked for the group row as well as
-            get_members_checked for the member list), or — for the legacy
+            get_members_checked for the member list, and the group-role
+            listing GET /api/v1/management-groups/{id}/roles and MCP
+            list_management_group_roles, on get_group_roles_checked), or — for the legacy
             get_group()/get_members() wrappers' remaining callers (#4907) —
             received a flat not-found / an empty member list rather than the
             real row/membership, which for the dashboard scope picker is a
@@ -7146,6 +7518,75 @@ groups:
             an audit row with action auth.scoped_permission_required whose
             detail ends "(read degraded: mgmt_group_store)".
           runbook_url: "https://docs.yuzu.io/runbooks/management-groups"
+      - alert: YuzuCollectionSettingsBootSweepFailed
+        # The collection-settings orphan sweep (#7274) ran at boot and either failed or
+        # REFUSED. result="failed": the pass did not complete, so the settings and history
+        # rows of deleted groups stay until a later pass succeeds (nothing is lost).
+        # result="would_wipe": a boot pass declined to reap a suspiciously large
+        # orphan set (a restore of the groups table from an old backup, or a partial loss,
+        # looks exactly like that), so nothing was reaped on purpose.
+        # RAW value, deliberately NOT increase(): the boot pass runs BEFORE the listener
+        # opens, so the first scrape already reads the series at 1 and an increase() over a
+        # window never sees a step (the same blind spot YuzuEchoDbCorruptionDetected case 5
+        # records). A restart zeroes the counter, so the alert clears once a boot pass
+        # succeeds; a failing boot keeps it firing. The two results are SUMMED, so a silenced
+        # would_wipe also hides a later boot failed on the same instance: read the log line.
+        expr: |
+          sum by (instance) (yuzu_server_collection_settings_orphan_sweep_total{trigger="boot",result=~"failed|would_wipe"}) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings boot sweep failed or declined on {{ $labels.instance }}"
+          description: >-
+            The boot pass of the collection-settings orphan sweep ended failed or
+            would_wipe on {{ $labels.instance }}. failed means the settings and
+            history rows of deleted management groups stay until a later pass
+            succeeds; nothing is lost. would_wipe means the pass REFUSED to reap a
+            suspiciously large orphan set: confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not restart repeatedly, and do
+            not delete groups until the groups are verified. Follow the runbook
+            before restarting or deleting any group. The two results are summed, so a
+            silenced would_wipe also hides a later start-up failed: read the start-up
+            log lines, not only the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
+      - alert: YuzuCollectionSettingsSweepFailing
+        # The request-path collection-settings orphan sweep (#7274) keeps failing or keeps
+        # REFUSING: after a group delete (group_delete), after a settings write (put_recheck)
+        # or on a delete retry (delete_retry). result="failed" loses nothing (the rows stay for
+        # a later pass). result="would_wipe" is the pass after a group delete declining to
+        # reap a suspiciously large orphan set (a partial loss or an older per-schema restore
+        # of the groups table looks exactly like that, as does a legitimate delete of a very
+        # large subtree); nothing was deleted, and only group_delete can report it (the
+        # put_recheck and delete_retry statements name one group and carry no would-wipe
+        # verdict, so would_wipe is matched for group_delete ONLY). Failed and would_wipe
+        # passes of one trigger count together; the alert needs three in a day. Boot is a
+        # separate rule because its counter cannot be read with increase(). ok, capped and
+        # guard_declined never match.
+        expr: |
+          sum by (instance, trigger) (increase(yuzu_server_collection_settings_orphan_sweep_total{trigger=~"group_delete|put_recheck|delete_retry",result="failed"}[1d]) or increase(yuzu_server_collection_settings_orphan_sweep_total{trigger="group_delete",result="would_wipe"}[1d])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Collection-settings cleanup failing after {{ $labels.trigger }} on {{ $labels.instance }}"
+          description: >-
+            At least three collection-settings orphan sweeps with trigger
+            {{ $labels.trigger }} failed (or, for group_delete, declined as would_wipe)
+            in the last day on {{ $labels.instance }}; the two results are summed. After
+            a failure the settings and history rows of deleted groups stay until a later
+            pass succeeds; nothing is lost. Read the log line
+            "CollectionSettingsOrphanOwner: ... pass failed: reason=... sqlstate=..."
+            and check the Postgres pool first. A would_wipe on group_delete means the
+            pass REFUSED to reap a suspiciously large orphan set and deleted nothing:
+            the set is retained for as long as the rule holds, not queued, and every
+            later group delete is declined too. This alert resolves itself a day after
+            the last decline while the set may still be retained, and the rule can stop
+            holding with the passage of time alone, after which the next pass removes
+            the set irreversibly. Confirm the management groups are intact
+            (GET /api/v1/management-groups) and do not delete groups until they are
+            verified. Follow the runbook.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/management-groups.md#when-the-collection-settings-cleanup-fails"
       - alert: YuzuAnalyticsStoreNotOpen
         # AnalyticsEventStore (ADR-0049) failed to open at boot and is
         # DEGRADED FOR THE ENTIRE PROCESS UPTIME — is_open() is latched
@@ -7870,8 +8311,9 @@ groups:
             alert clears up to about 5 minutes after the backlog drains (the window is
             left-open). No per-device view of the underlying tag exists: this gauge is a fleet
             sum and the alert cannot name the affected endpoints. If you ship agent logs to a
-            central store, search them for "failed to persist captured baseline" and for the
-            ERROR lines logged at stop; otherwise check the logs on the affected hosts. Fix the
+            central store, search them for "failed to persist captured baseline", the warning
+            "could not re-check rule" (a failed re-check read) and the ERROR lines logged at
+            stop; otherwise check the logs on the affected hosts. Fix the
             store first (a full or read-only data directory, permissions, a locked
             kv_store.db). A graceful restart while the store is still failing loses the staged
             capture, because the stop-time flush uses the same store. After the store is
@@ -7908,12 +8350,13 @@ groups:
   #           sweep stopped. Correlate with yuzu_fleet_net_*/agent-online gauges before
   #           reading this as a spark problem.
 
-  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry only (#2084) ──
+  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry (#2084), Windows and Linux Service (#8988) ──
   # A fleet CAPABILITY DEFICIT: agents reporting the Spark engine running, minus agents listing
   # the mechanism in yuzu.spark_mechs (an agent leaves out a mechanism that is inert or was
   # never registered). Both are server gauges rebuilt each sweep on each core replica.
   #
-  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml):
+  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml; the
+  # Service rules copy the shape and carry their own cases, SV1 to SV14):
   #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
   #    each operand instead subtracts peaks taken at different times: while one inert agent's
   #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
@@ -7937,6 +8380,51 @@ groups:
   #
   # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
   # The threshold, window and hold are not derived from fleet data.
+  #
+  # The Service rules (#8988) are two rules, one per OS, so that the Linux one can be silenced
+  # on its own. Service is registered on Windows and Linux (macOS has no mechanism: never select
+  # it, the rule would fire for as long as macOS agents report). The Linux rule also counts every
+  # agent that never offers `service`: an agent with no systemd system bus (typically a
+  # container), a host with a bus but no systemd owner, and an agent built with
+  # -Dsystemd_guard=auto or disabled where libsystemd was absent. Where such agents report, the
+  # Linux rule stays firing, and silencing it also hides real Linux Service failures. A bus or
+  # worker that flaps produces healthy samples that restart the hold, so a flapping fleet may
+  # never fire (SV9 pins this; hysteresis is #9508). A worker that wedges in its idle wait, or a
+  # Windows thread that another component terminates while parked there, is not reported inert; a
+  # failed wait or an exception is (worker_dead).
+  #
+  # YuzuSparkRegistryVerifyLaneSaturated (#7658, cases RV1 to RV17) is a different shape: it reads
+  # ONE MAX gauge, yuzu_fleet_spark_registry_verify_workers_active_max (the largest verification
+  # lane occupancy any one Windows agent reported), and fires when that fleet maximum stays at or
+  # above the lane cap (4) for 15 minutes. It is the ONLY rule over a Registry verification gauge; no rule
+  # reads the counts (tests/test_spark_registry_export_lexical.py, R9, enforces both).
+  #  - Gap policy, the siblings': `last_over_time((...)[5m:1m])` carries the last AGGREGATED fleet
+  #    maximum across missing evaluations for under 5 minutes (RV5, RV9a, RV9c), then `for:`
+  #    requires it at or above the cap for 15 minutes. A gap of about five minutes or more ends
+  #    the carry and restarts the hold (RV9b pins a 7 minute gap; no case pins the exact edge). A
+  #    computed value below 4 replaces the carried one at the next 1 minute step, so recovery is
+  #    not held back by the window (RV13).
+  #  - NOT `max_over_time(...[5m])`: a temporal maximum keeps a peak for the whole window after the
+  #    lane drained, so a lane that touches 4 once every five minutes would read as continuously
+  #    saturated (RV15). NOT `sum`: occupancies of different agents do not add, the cap is per
+  #    agent. NOT a bare threshold with `for:`: one missing evaluation restarts the hold.
+  #  - `max by (job, os)` drops `instance`: two replicas holding the same agent keep one alert
+  #    and one hold (RV7), and the larger replica value decides (RV8).
+  #  - Costs: the 1 minute subquery step can miss a dip below the cap that is shorter than a
+  #    minute. After a server restart the gauge rebuilds as agents report back, so a lower
+  #    maximum computed first can resolve a firing alert or restart the hold (RV14, the siblings'
+  #    SM23a and SM23b limit).
+  #  - It cannot identify one stuck agent: a MAX at the cap on every sample can be one agent whose
+  #    opens are stuck or different agents taking it in turn (RV11).
+  #  - UNCALIBRATED: 4 is the code's lane cap. The 5 minute carry is the siblings' scale; the 15
+  #    minute hold is LONGER than their 10 minutes; neither is derived from fleet data. Nothing
+  #    arms a Registry watch while prefer_spark is false, so today only a forged heartbeat can fire
+  #    it. The threshold and hold MUST be re-derived from measured fleet data (#9603) before the
+  #    Registry path check is enabled at scale (R3 PR-B).
+  #  - STALE HOLD (RV17): the rule reads only the MAX gauge. If the sweep stops publishing and the
+  #    gauge keeps its last value (a throw before the publish, or a wedged sweeper on a replica
+  #    that still serves /metrics), the alert keeps firing. A freshness guard on
+  #    yuzu_fleet_health_sweep_last_success_timestamp_seconds is a follow-up.
   - name: yuzu-fleet-spark-mechanism
     rules:
       - alert: YuzuSparkFileMechanismInert
@@ -7985,6 +8473,96 @@ groups:
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkServiceMechanismInertWindows
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint and no cause are named: check the {{ $labels.os }} agent logs (the
+            runbook lists the log lines and the limits). Legacy Guardian does not enforce through
+            Spark (prefer_spark is off) and its service guard runs its own worker, but it needs the
+            same service manager access: an agent refused that access at start is degraded in both.
+            A resolved alert is not proof of repair: a server restart, even with only one server,
+            can reset the 10 minute hold or resolve the alert, and a worker that flaps can keep
+            restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+      - alert: YuzuSparkServiceMechanismInertLinux
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="linux",mechanism="service"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="linux"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: service
+        annotations:
+          summary: "SparkEngine service mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the service mechanism. That can include a double count or a value carried after reporting
+            stops. Every agent that never lists the service mechanism is counted too: one with no
+            systemd system bus (typically a container), a bus without systemd, or a build without
+            libsystemd. This stays firing while such agents report, and silencing it also hides real
+            Linux Service failures. No endpoint and no cause are named: check the {{ $labels.os }}
+            agent logs (the runbook lists the log lines and the limits). Legacy Guardian does not
+            enforce through Spark (prefer_spark is off), but its Linux service guard uses the same
+            bus and libsystemd, so it cannot watch units on those agents either. A resolved alert is
+            not proof of repair: a server restart, even with only one server, can reset the 10
+            minute hold or resolve the alert, and a worker that flaps can keep restarting the hold.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-dead-bus-less-or-stalled-service-worker-linux-and-windows"
+      - alert: YuzuSparkRegistryVerifyLaneSaturated
+        expr: |
+          last_over_time((
+            max by (job, os) (yuzu_fleet_spark_registry_verify_workers_active_max{os="windows"})
+          )[5m:1m]) >= 4
+        for: 15m
+        labels:
+          severity: warning
+          mechanism: registry
+        annotations:
+          summary: "Registry verification lane at or above its cap on at least one {{ $labels.os }} agent in job {{ $labels.job }} (largest reported occupancy {{ $value }}, last computed)"
+          description: >-
+            Not calibrated: see the runbook before relying on this alert on a fleet where the
+            Registry path check is enabled. The threshold (the lane cap, 4) and the 15 minute hold
+            are not derived from fleet data, and they must be re-derived from measured fleet
+            data before the check is enabled at scale.
+            As last computed, the largest verification-lane occupancy any one {{ $labels.os }} agent
+            reported was {{ $value }} (the cap is 4) and has stayed at or above the cap for 15 minutes. Refusals
+            are routine on a loaded agent, so this is not a fault by itself: read the lane gauge
+            yuzu_fleet_spark_registry_verify_workers_active_max and the verification-refusal rows
+            (yuzu_fleet_agents_spark_registry_verify_admission_rejected, a count of agents since
+            their last restart, not a current rate) against the heartbeat interval, then search the
+            Windows agent logs for the Registry verification warnings. No endpoint is named: this is a
+            fleet MAXIMUM, agent-reported, so neither this expression nor any other form over it
+            identifies one stuck agent. A maximum at the cap can be one agent whose opens are stuck or
+            different agents taking the cap in turn. The 1 minute subquery step can miss a dip below
+            the cap shorter than a minute, a gap of about five minutes or more in the gauge restarts the 15
+            minute hold, and a server restart can resolve the alert or reset the hold. One agent can
+            raise this alert. It is a sample rule and a monitoring signal, not control evidence.
+            Setting the agent option --spark-registry-path-verify-interval to 0 is the only way to
+            remove lane pressure: it turns the periodic check off together with the ancestor event
+            chain. Raising it reduces only the periodic checks, and the number of Registry watches
+            also drives occupancy (an agent restart is needed, it acts per endpoint, and it cannot
+            be targeted from this alert). To interpret a persistent firing, ask the Yuzu maintainers
+            through the project's issue tracker.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#spark-registry-verification-fleet-gauges-7658"
 
   # ── yuzu-guardian-journal - DISABLED, and not only because the journal is inert ──
   #
@@ -8146,15 +8724,16 @@ groups:
   #     #     enable within the first hour after a fleet-wide prefer_spark flip - or
   #     #     widen the threshold / `for:` for that window. Measure the real cold-pass
   #     #     time in the flip validation stage (CH-C) before picking final numbers.
-  #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Windows
-  #     #     counts suspended time, Linux does not), so a morning wake-wave of laptops
-  #     #     can transiently breach the threshold across many endpoints at once with
-  #     #     no worker fault. `for: 10m` absorbs a single machine, not a wave.
+  #     #  2. Suspend/resume: steady_clock behaviour across sleep is per-OS (Linux
+  #     #     does not count suspended time; Windows is not measured here), so a
+  #     #     morning wake-wave of laptops can transiently breach the threshold across many
+  #     #     endpoints at once with no worker fault. `for: 10m` absorbs a single machine,
+  #     #     not a wave.
   #     #  3. Slow-but-alive: a fleet under moderate KV contention (passes ~minutes,
   #     #     phase-staggered) can hold the MAX above threshold continuously while
   #     #     every worker is healthy. Confirm via maint_exceptions (flat = hung or
-  #     #     died-earlier; climbing = throwing) AND agent uptime/restart state before
-  #     #     paging.
+  #     #     loop ended at the last-resort catch; climbing = throwing, ~1/s = a caught
+  #     #     loop fault every cycle) AND agent uptime/restart state before paging.
   #     # FLIP-DAY BOOTSTRAP: this is a hard cutover - the family goes from absent
   #     # everywhere to present everywhere in one release. Pre-provisioned dashboard
   #     # panels referencing these series show "No Data" pre-flip (expected, not an
@@ -8173,9 +8752,10 @@ groups:
   #           The worst endpoint's time since its last replay page pass that made
   #           progress or verified a clean idle backlog exceeds 10x the 30 s cadence
   #           (#2452). The worker there is dead/hung/throwing (climbing maint_exceptions
-  #           means throwing NOW; a flat value means hung, OR the loop died earlier -
-  #           loop death increments that counter once and logs a `critical` line, check
-  #           the agent log) - OR its passes are stalling short of progress:
+  #           means throwing NOW - about 1/s is a caught loop fault every cycle, #2469; a
+  #           flat value means hung, OR the loop ended at its last-resort catch - one
+  #           increment and a `critical` line, check the agent log) - OR its passes are
+  #           stalling short of progress:
   #           token-starved, read-failing, boot-barrier-stalled, window-blocked
   #           (headroom), or quarantining every candidate. Correlate with
   #           page_read_failures / headroom_blocked_seconds / quarantined to tell which;
@@ -8417,6 +8997,35 @@ groups:
             is `no_store`/`pool_acquire_timeout`/`query_error`, never a bad-input
             case). Usually PostgreSQL pool saturation / failover — correlate
             with the pool metrics.
+      # OIDC sign-in refused because the administrator-group record could not be
+      # written to auth.users (#5182). yuzu_auth_sso_admin_fact_write_total is
+      # pre-seeded to 0 for every result, so increase() is meaningful from the first
+      # scrape. A single refusal keeps the 10m increase above zero for the whole
+      # window, so one refused sign-in fires after the 2m hold; that is deliberate:
+      # the user was locked out and the auth store is the cause. A server with no
+      # auth store (config-file mode) writes and counts nothing here.
+      - alert: YuzuOidcSignInAuthStoreWriteFailed
+        expr: |
+          sum by (instance) (
+            increase(yuzu_auth_sso_admin_fact_write_total{result="failed"}[10m])
+          ) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OIDC sign-ins refused on {{ $labels.instance }}: the auth store write failed"
+          description: >-
+            yuzu_auth_sso_admin_fact_write_total{result="failed"} increased on
+            {{ $labels.instance }}: OIDC sign-ins are being refused (the user lands on
+            /login?error=sso_failed, no cookie is set, the session just minted is ended)
+            because the administrator-group record could not be written to auth.users.
+            The identity provider is not the cause. Check the auth database's
+            reachability and connection pool, the `auth.oidc_login_failed` audit rows
+            with reason=identity_fact_write_failed, and
+            yuzu_auth_session_store_degrade_total. A refusal can also be a lock wait
+            (a 2 s wait for that principal's auth.users row expired). Sign-ins
+            succeed again as soon as the write can land.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#oidc-sign-ins-refused-auth-store-write-failed"
       # MFA step-up chokepoint (docs/auth-architecture.md "MFA step-up
       # chokepoint"). `unavailable` is a 503 on a step-up route: the auth store
       # could not be read, an enrolled account's second factor could not be
@@ -8476,9 +9085,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 40 ordinary step-up routes, and also lets SAML sessions through
+      # on the 46 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 40, and the central
+      # 503 still apply; approve and reject are two of the 46, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -8492,11 +9101,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 40 ordinary
+            so the stale-proof requirement is disabled on the 46 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 40:
+            and are recorded. Approval approve and reject are two of the 46:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -9336,9 +9945,10 @@ groups:
             More than 20% of the devices collecting the facet label reported constrained,
             timeout or oversize, with at least 20 collecting devices, for 24h. Read
             GET /api/v1/inventory/software/plugin-health for the per-status split.
-      # The daily component collection (one walk for all kinds, 45 s and 400,000 directory entries
-      # per cycle). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
-      # delta section carries lim=1 (a cycle that ended at a limit); it has no status label, so it
+      # The daily component collection (one pass for all kinds: at most 8 slices of 45 s and 6 minutes
+      # per collection). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
+      # delta section carries lim=1 (a collection that ended unfinished, at its slice or time limit or
+      # at a slice the device refused); it has no status label, so it
       # and the denominator carry the same labels and match one to one. A ratio over on (facet) with
       # a sum by (facet) denominator would be a many-to-one matching error as soon as two replicas
       # report. Every replica exports its own snapshot, so the share and the 20-device floor are
@@ -9348,13 +9958,13 @@ groups:
         expr: |
           max by (job, facet) (
             (
-              yuzu_software_facet_devices_at_limit{facet="component_inventory"}
-              / sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"})
+              yuzu_software_facet_devices_at_limit{facet="components"}
+              / sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"})
               > 0.05
             )
             and
             (
-              sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"}) >= 20
+              sum without (status) (yuzu_software_facet_devices{facet="components",status=~"full|delta"}) >= 20
             )
           )
         for: 24h
@@ -9364,16 +9974,16 @@ groups:
           summary: "More than 5% of the devices that sent component rows ended their last cycle at a limit"
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#the-component-cycle-at-the-limit"
           description: >-
-            More than 5% of the devices that sent component rows ended their last collection at
-            the 45 second or 400,000 directory entry limit of one cycle, with at least 20 such
+            More than 5% of the devices that sent component rows ended their last collection
+            unfinished, at its 8 slice or 6 minute limit or at a slice the device refused, with at least 20 such
             devices, for 24h. This is the kill criterion for the daily component collection. The
             limits are fixed in the agent and change only with an agent release. If the share
             stays above 5%, switch kinds off fleet-wide, native first, with the action-level
-            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            kill switch (PUT /api/v1/plugin-config/components/kill-switch?action=native
             with enabled false in the body). Kinds share one walk, so read each kind's own
             on-demand action on a few at-limit devices to see which walk is largest. List the
             devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
-            read each device's token: lim=1 beside a kind marked part is a walk the budget ended.
+            read each device's token: lim=1 beside a kind marked part is a pass that ended unfinished.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own
@@ -9571,6 +10181,41 @@ groups:
             yuzu_server_revocation_source_resolver_in_flight: a value of 16 means every slot is
             in use.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#registering-a-crl-source"
+  - name: yuzu-token-issuance
+    # Creating or rotating an API token for an oidc: or saml: principal first asks the SCIM
+    # principal-state gate whether the account is still active. When the gate cannot decide (a
+    # SCIM read or pool lease failure, or the gate threw) the issuance is refused with a retryable
+    # 503 and yuzu_server_token_issuance_gate_unavailable_total is incremented once per refusal.
+    # While it keeps rising, token creation and rotation answer 503 for every SSO principal,
+    # so rotation stops and bearer-only automation lapses at its expiry.
+    #
+    # The counter is the server's cumulative count, published about every 15 seconds. The rule
+    # reads the increase over 5 minutes and holds it for 10: the increase must stay above zero
+    # for 10 minutes, so refusals must keep arriving. One refusal, or a burst shorter than about
+    # 8 minutes, clears first and never pages; a longer run of refusals does.
+    #
+    # Known blind spots: a degraded gate while nobody creates or rotates a token raises nothing
+    # (that is not an outage anyone feels); the series is published from the first maintenance
+    # tick, so a counter born above 0 contributes no increase; the count is per replica.
+    rules:
+      - alert: YuzuTokenIssuanceGateUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_server_token_issuance_gate_unavailable_total[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API token creation and rotation are failing for SSO accounts"
+          description: >-
+            yuzu_server_token_issuance_gate_unavailable_total has been increasing on
+            {{ $labels.instance }} for 10 minutes: token creation and rotation for oidc: and
+            saml: principals are answered 503 because the principal-state check could not read
+            the SCIM store or lease a connection. Nothing was issued and nothing was admitted
+            unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
+            Callers retry; rotation and bearer-only automation resume once the check can decide.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no
@@ -9679,3 +10324,148 @@ groups:
             with back-off because the send-time re-authorization cannot read the auth store. They
             are not denied. Check Postgres reachability and the auth store.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+
+  - name: yuzu-live-signals
+    # The per-device "Get live info" read (#2146, #9219, #9221). Both series are pre-seeded at 0 at
+    # boot, one per closed label value, so an increase is measurable from the first event. Neither
+    # counter carries a command, device or session label.
+    rules:
+      - alert: YuzuLiveResultRecordLookupDegraded
+        # The dashboard result poll could not READ the dispatch record (`pool_exhausted`,
+        # `query_failed`, `tracker_unavailable` or `other`), so it failed closed: the card shows no
+        # stored row and times out. A miss, a record naming another plugin or action and a legacy
+        # record are deliberately not counted, so a rise means the record store was unreadable,
+        # never that a command id is unknown. The counter moves once per lookup, and a poll
+        # re-arms every 700 ms for at most 40 attempts while the lookup keeps failing.
+        # SIZING (recorded reasoning, revisit if any input changes): one open "Get live info" page
+        # runs 11 pollers at once, the hidden uptime loader and the 10 eager cards (device_ui.cpp),
+        # and process_tree makes a second lookup per poll, so a failing store adds about 12
+        # lookups per 700 ms round. 240 is about 20 rounds, about 14 seconds of unreadable store
+        # with one full page open; a page that fails its whole 40 attempt budget adds about 480.
+        # A single card opened alone (one lookup per poll, 40 attempts, 80 for process_tree)
+        # cannot reach 240, so a lone card is invisible here by design. The inputs are
+        # kMaxAttempts and the 700 ms delay in device_routes.cpp and the eager card list in
+        # device_ui.cpp; each carries a comment naming this rule.
+        # `increase`, not `rate` over a hold: the poll runs only while somebody has a page open, so
+        # a sustained fault with a page opened every few minutes would keep resetting a `for:` hold
+        # and never fire. The cost is that one fully failed page fires it once and it then stays
+        # true for the 15 minute window. LIMIT: nothing fires while no page is open, which is why
+        # the store-level alerts (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh,
+        # YuzuResponseProvenanceLookupDegraded) stay the primary signals; this one names the
+        # live-card symptom and its `reason`.
+        expr: |
+          sum by (instance) (increase(yuzu_server_live_result_record_lookup_degraded_total[15m])) >= 240
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Live device cards on {{ $labels.instance }} cannot read the dispatch record and are timing out"
+          description: >-
+            yuzu_server_live_result_record_lookup_degraded_total rose by {{ $value | printf "%.0f" }}
+            in 15 minutes on {{ $labels.instance }}: the dashboard "Get live info" result poll
+            could not read the dispatch record, so it failed closed. That is about 14 seconds of
+            unreadable store with one live page open, and it stays true for 15 minutes, so check
+            whether the store is already healthy before escalating. A card shows no stored row and
+            times out; a process_tree card whose connections lookup failed renders the tree without
+            connections. Nothing is stored wrongly and no row is disclosed. Read the series by
+            reason: pool_exhausted or query_failed means check PostgreSQL health and the pool
+            (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh, and YuzuResponseProvenanceLookupDegraded
+            when response traffic flows); tracker_unavailable means the execution tracker is not
+            running, so check the server start-up log; other means read the server log. A card
+            still waiting picks up its answer once the store reads again; a card that has timed
+            out needs a reload.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+      - alert: YuzuLiveCeilingNoVerdict
+        # A service-scoped token's live read was refused because the ceiling reached no verdict:
+        # the ceiling function was never wired (every kind refused), or the kind has no pair in the
+        # table (only that kind refused). Both are build or wiring regressions (the function is
+        # wired unconditionally in a shipped build and the pair table is pinned by tests), so a
+        # healthy server never increments this and any rise is real. The first-decision refusal
+        # happens before any audit row on REST, MCP and the dashboard (a rare re-decision refusal
+        # after the `requested` row writes a failure row), so this counter is the only named trace
+        # of it. increase over 1h with `for: 2m`: one refusal fires two minutes after it happens
+        # and stays visible for an hour, the same shape as YuzuWorkflowFinalizeFailed. Grouped by
+        # surface so the page says which door refused.
+        expr: |
+          sum by (instance, surface) (increase(yuzu_server_live_ceiling_no_verdict_total[1h])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Service-token live reads are refused on {{ $labels.instance }} ({{ $labels.surface }}): the ceiling reached no verdict"
+          description: >-
+            yuzu_server_live_ceiling_no_verdict_total{surface="{{ $labels.surface }}"} moved on
+            {{ $labels.instance }}: a live device read by a service-scoped token was refused because
+            the service-token ceiling reached no verdict (its function was not wired, or the kind has
+            no entry in the ceiling table). This is a build or wiring regression, not load: a
+            service-scoped token cannot use that live read (every kind if the function is unwired,
+            only that kind if the table has no entry) until it is fixed, and the first-decision
+            refusal writes no audit row. Check that the running build matches the intended release
+            and the server start-up log. Tokens that are not service-scoped are not affected.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md"
+  - name: yuzu-four-eyes
+    # Four-eyes (two-person integrity) P1, ADR-1009 (four_eyes_state.hpp). The critical-event
+    # counter is pre-seeded at 0 per event when the state object is built, and the gauges are set at
+    # boot and at every refresh (every 60 s, every 10 s after a failed read).
+    rules:
+      - alert: YuzuFourEyesDisabled
+        # A server was started with --four-eyes-acknowledge-disable and turned the durable state OFF
+        # (the four_eyes.disabled critical audit row committed). The counter moves at boot, before
+        # the first scrape, so `increase` cannot see it: the rule reads the counter itself, which
+        # stays at 1 for the life of that server process. It therefore fires until that server is
+        # restarted (a later start finds the row already off and counts nothing). Deliberate: a
+        # disable is a rare, audited act and should stay visible until someone has looked at it.
+        expr: |
+          max by (instance) (yuzu_four_eyes_critical_events_total{event="four_eyes.disabled"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes was turned off on {{ $labels.instance }}"
+          description: >-
+            {{ $labels.instance }} started with --four-eyes-acknowledge-disable and turned the
+            durable four-eyes state off, so actions that change a device no longer need a second
+            person. The change is recorded as a four_eyes.disabled critical audit row. Check that
+            the change was intended and approved. The alert stays on until that server restarts.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesStateMismatch
+        # The server's own --four-eyes-mandatory flag differs from the durable state it last read:
+        # either the flag is on and turning the row on failed (it enforces anyway and retries at
+        # every refresh), or the flag is off and another server turned the row on (it enforces). A
+        # 5 minute hold covers one boot and a few refresh rounds.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_mismatch) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes flag and durable state disagree on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} the --four-eyes-mandatory flag and the durable four-eyes
+            state have disagreed for 5 minutes. The server enforces four-eyes either way. If its
+            flag is on, writing the state failed: check the database and the audit store. If its
+            flag is off, another server turned four-eyes on: start this one with the flag too, or
+            turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesStateUnknown
+        # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
+        # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
+        # already refuses with second_person_required, so for it this only says the state cannot be
+        # read. The gauge is set by the refresh thread (every 60 s, every 10 s after a failed read),
+        # not at scrape time: the alert can fire later than 180 s after the last good read, and a
+        # read that hangs delays it further.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_stale) > 180
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes state unreadable on {{ $labels.instance }}; every change is refused"
+          description: >-
+            {{ $labels.instance }} has not read the durable four-eyes state for
+            {{ $value | printf "%.0f" }} seconds. With its own --four-eyes-mandatory flag off it refuses
+            every action that changes a device with four_eyes_state_unknown; with the flag on it
+            already refuses them with second_person_required and this alert only says the state cannot
+            be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The
+            server returns to normal on the next successful read, which it retries every 10 seconds.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"

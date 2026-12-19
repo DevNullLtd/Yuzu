@@ -157,7 +157,6 @@ struct RestSessionsHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -365,7 +364,7 @@ TEST_CASE("REST DELETE /api/v1/sessions: 503 when callback unwired",
             return true;
         };
         api2.register_routes(sink2, auth_fn, perm_fn, audit_fn, nullptr, nullptr, nullptr, nullptr,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}, {},
+                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                              /*session_revoke_fn=*/{});
 
@@ -727,7 +726,7 @@ TEST_CASE("REST POST /api/v1/users/<name>/unlock: null callback returns 503",
         return true;
     };
     api.register_routes(sink, auth_fn, perm_fn, audit_fn, nullptr, nullptr, nullptr, nullptr,
-                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}, {},
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                         /*session_revoke_fn=*/{});
     // lockout_clear_fn not passed → empty → the unlock route returns 503.

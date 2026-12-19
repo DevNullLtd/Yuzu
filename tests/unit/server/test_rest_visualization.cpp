@@ -148,7 +148,6 @@ struct VizHarness {
                             /*approval_manager=*/nullptr,
                             /*tag_store=*/nullptr,
                             /*audit_store=*/nullptr,
-                            /*service_group_fn=*/{},
                             /*tag_push_fn=*/{},
                             /*inventory_store=*/nullptr,
                             /*product_pack_store=*/nullptr,
@@ -290,7 +289,7 @@ TEST_CASE("REST visualization: null stores → 503", "[rest][visualization][unav
     api.register_routes(sink, auth_fn, perm_fn, audit_fn, nullptr, nullptr, nullptr, nullptr,
                         /*response_store=*/nullptr,
                         /*instruction_store=*/nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                        {}, {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                        {}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 
     auto res = sink.Get("/api/v1/executions/cmd-001/visualization?definition_id=foo");
     REQUIRE(res);

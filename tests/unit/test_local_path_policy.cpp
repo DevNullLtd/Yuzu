@@ -36,11 +36,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,6 +62,7 @@
 #include <proc_stat.hpp>
 
 #ifdef __linux__
+#include <poll.h>
 #include <sys/prctl.h>
 #endif
 
@@ -198,23 +202,33 @@ TEST_CASE("network_fstype: every listed network FUSE suffix and every known-loca
         INFO(sfx);
         CHECK(yuzu::shared::is_network_fstype(std::string("fuse.") + sfx));
     }
-    // The ten known-local subtypes: never reported by the strict reading, and the lax one never
+    // The eight known-local subtypes: never reported by the strict reading, and the lax one never
     // lists them either.
-    const std::vector<std::string> local = {"portal", "gvfsd-fuse", "lxcfs", "snapfuse", "squashfuse",
-                                            "ntfs-3g", "ntfs3g", "fuseiso", "archivemount", "encfs"};
+    const std::vector<std::string> local = {"portal", "lxcfs", "snapfuse", "squashfuse",
+                                            "ntfs-3g", "ntfs3g", "fuseiso", "archivemount"};
     std::string text;
     int id = 40;
     for (const auto& l : local) {
         CHECK(yuzu::shared::is_known_local_fuse_suffix(l));
         text += std::to_string(id++) + " 22 0:9 / /mnt/" + l + " rw - fuse." + l + " src rw\n";
     }
-    CHECK(yuzu::shared::network_mount_points(text, /*strict=*/true).empty());
-    CHECK(yuzu::shared::network_mount_points(text, /*strict=*/false).empty());
+    const auto table = yuzu::shared::mount_entries(text);
+    CHECK(table.malformed == 0);
+    yuzu::shared::StrictNetworkMounts rule;
+    for (const auto& e : table.entries)
+        rule.add(e);
+    CHECK(rule.finish().empty());
+    CHECK(yuzu::shared::network_mount_points(text).empty());
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix("sshfs"));
+    // a GVFS export and an EncFS layer can sit on a network backing: the strict reading reports them
+    for (const char* t : {"fuse.gvfsd-fuse", "fuse.encfs"}) {
+        CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix(std::string_view{t}.substr(5)));
+        CHECK(yuzu::shared::is_strict_network_fstype(t));
+    }
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix(""));
 }
 
-TEST_CASE("network_fstype: the strict reading adds unlisted FUSE and overlays over network mounts",
+TEST_CASE("network_fstype: the default reading lists the network types and leaves unlisted FUSE and overlays out",
           "[shared][network_fstype]") {
     const std::string text =
         "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n"
@@ -230,16 +244,6 @@ TEST_CASE("network_fstype: the strict reading adds unlisted FUSE and overlays ov
     CHECK(std::find(lax.begin(), lax.end(), "/mnt/gcs") != lax.end());       // listed suffix
     CHECK(std::find(lax.begin(), lax.end(), "/mnt/unknown") == lax.end());   // unchanged for others
     CHECK(std::find(lax.begin(), lax.end(), "/var/lib/ctr") == lax.end());
-    const auto strict = yuzu::shared::network_mount_points(text, /*strict=*/true);
-    const auto has = [&](const char* m) { return std::find(strict.begin(), strict.end(), m) != strict.end(); };
-    CHECK(has("/mnt/nfs"));
-    CHECK(has("/mnt/gcs"));
-    CHECK(has("/mnt/unknown"));   // unlisted FUSE subtype
-    CHECK(has("/mnt/plain"));     // bare fuse
-    CHECK_FALSE(has("/run/portal")); // known-local FUSE
-    CHECK(has("/var/lib/ctr"));   // overlay lowerdir on NFS
-    CHECK(has("/srv/uponfs"));    // overlay upperdir/workdir on NFS
-    CHECK_FALSE(has("/var/lib/ok")); // overlay over local dirs
 }
 
 TEST_CASE("local_path: a leading control character or space is refused rather than guessed at",
@@ -424,85 +428,6 @@ TEST_CASE("local_path: a `..` after a missing component cannot expose un-stat'ed
           lp::Refusal::network_or_device);
 }
 
-TEST_CASE("local_path: the checked open refuses a swapped component and a pseudo filesystem",
-          "[shared][local_path]") {
-    yuzu::test::TempDir tmp{"yuzu_test_lp_"};
-    REQUIRE(fs::create_directory(tmp.path));
-    const auto base = fs::canonical(tmp.path);
-    { std::ofstream(base / "f.txt") << "plain"; }
-    auto ok = lp::posix_open_checked((base / "f.txt").string(), O_RDONLY | O_NONBLOCK);
-    CHECK(ok.opened());
-    CHECK(ok.refusal == lp::Refusal::none);
-
-    // Absent is a definitive answer, distinct from every refusal.
-    auto gone = lp::posix_open_checked((base / "nope.txt").string(), O_RDONLY);
-    CHECK_FALSE(gone.opened());
-    CHECK(gone.absent);
-    CHECK(gone.refusal == lp::Refusal::none);
-    auto gone_dir = lp::posix_open_checked((base / "nodir" / "f").string(), O_RDONLY);
-    CHECK(gone_dir.absent);
-
-    // A symlink in the path (a component swapped in after judging) is refused, never followed.
-    fs::create_directory(base / "real");
-    { std::ofstream(base / "real" / "f.txt") << "real"; }
-    fs::create_directory_symlink(base / "real", base / "swapped");
-    auto via_link = lp::posix_open_checked((base / "swapped" / "f.txt").string(), O_RDONLY);
-    CHECK_FALSE(via_link.opened());
-    CHECK(via_link.refusal == lp::Refusal::unresolvable);
-    fs::create_symlink(base / "f.txt", base / "leaf_link");
-    auto leaf = lp::posix_open_checked((base / "leaf_link").string(), O_RDONLY);
-    CHECK_FALSE(leaf.opened());
-    CHECK(leaf.refusal == lp::Refusal::unresolvable);
-
-#ifdef __linux__
-    // The OPENED file's filesystem decides, not the path text: /proc is pseudo.
-    auto proc = lp::posix_open_checked("/proc/version", O_RDONLY | O_NONBLOCK);
-    CHECK_FALSE(proc.opened());
-    CHECK(proc.refusal == lp::Refusal::pseudo_filesystem);
-#endif
-}
-
-#ifdef __linux__
-TEST_CASE("local_path: a rename-swap race never opens through the swapped-in link",
-          "[shared][local_path]") {
-    // A component is exchanged (renameat2 RENAME_EXCHANGE) between a real directory and a symlink
-    // to ANOTHER directory while the checked open runs. Every open must see the real file or be
-    // refused; none may land on the other directory's file.
-    yuzu::test::TempDir tmp{"yuzu_test_lp_"};
-    REQUIRE(fs::create_directory(tmp.path));
-    const auto base = fs::canonical(tmp.path);
-    fs::create_directory(base / "p");
-    fs::create_directory(base / "other");
-    { std::ofstream(base / "p" / "f") << "real"; }
-    { std::ofstream(base / "other" / "f") << "FORBIDDEN"; }
-    fs::create_directory_symlink(base / "other", base / "q");
-    std::atomic<bool> stop{false};
-    std::thread flipper([&] {
-        const std::string a = (base / "p").string(), b = (base / "q").string();
-        while (!stop.load()) {
-            if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), 2 /*RENAME_EXCHANGE*/) != 0)
-                break;
-        }
-    });
-    int landed_forbidden = 0, opened_real = 0;
-    const std::string target = (base / "p" / "f").string();
-    for (int i = 0; i < 4000; ++i) {
-        auto o = lp::posix_open_checked(target, O_RDONLY | O_NONBLOCK);
-        if (!o.opened())
-            continue;
-        char buf[16]{};
-        const auto n = ::read(o.file.fd(), buf, sizeof(buf));
-        const std::string got(buf, n > 0 ? static_cast<std::size_t>(n) : 0);
-        if (got == "FORBIDDEN") ++landed_forbidden;
-        if (got == "real") ++opened_real;
-    }
-    stop = true;
-    flipper.join();
-    CHECK(landed_forbidden == 0);
-    INFO("opened_real=" << opened_real);
-}
-#endif
-
 namespace {
 std::string file_sha256(const char* path) {
     std::ifstream in(path, std::ios::binary);
@@ -532,66 +457,6 @@ std::string file_sha1(const char* path) {
     return hex;
 }
 } // namespace
-
-namespace {
-// Run `fn` on a thread and fail (instead of wedging the suite) if it does not finish in `ms`.
-template <class Fn>
-bool finishes_within(std::chrono::milliseconds ms, Fn fn) {
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread t([done, fn = std::move(fn)]() mutable { fn(); done->store(true); });
-    const auto limit = std::chrono::steady_clock::now() + ms;
-    while (!done->load() && std::chrono::steady_clock::now() < limit)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if (done->load()) {
-        t.join();
-        return true;
-    }
-    t.detach(); // a regression leaks one blocked thread, never the whole run
-    return false;
-}
-} // namespace
-
-TEST_CASE("local_path: a FIFO or a /dev/zero symlink is refused promptly, on both the O_PATH and the plain O_RDONLY legs",
-          "[shared][local_path]") {
-    yuzu::test::TempDir tmp{"yuzu_test_lpfifo_"};
-    REQUIRE(fs::create_directory(tmp.path));
-    const auto base = fs::canonical(tmp.path);
-    const auto fifo = base / "trap.fifo";
-    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
-    fs::create_symlink("/dev/zero", base / "zero_link");
-    { std::ofstream(base / "ok.txt") << "x"; }
-
-    // path_flag O_RDONLY forces the macOS (no O_PATH) code path on Linux.
-    for (const int path_flag : {lp::kPathFlag, static_cast<int>(O_RDONLY)}) {
-        INFO("path_flag=" << path_flag);
-        // Shared state captured BY VALUE: a hung helper that is detached must never write to a dead
-        // stack frame.
-        struct Seen { std::atomic<bool> fifo_refused{false}, zero_refused{false}, ok_opens{false}; };
-        auto seen = std::make_shared<Seen>();
-        const std::string fifo_s = fifo.string(), zero_s = (base / "zero_link").string(),
-                          ok_s = (base / "ok.txt").string();
-        const bool prompt = finishes_within(std::chrono::seconds(5), [seen, fifo_s, zero_s, ok_s, path_flag] {
-            auto f = lp::posix_open_checked(fifo_s, O_RDONLY, /*require_regular=*/true, path_flag);
-            seen->fifo_refused = !f.opened() && f.not_regular;
-            // /dev/zero behind a symlink: the leaf is a link, refused without being followed.
-            auto z = lp::posix_open_checked(zero_s, O_RDONLY, true, path_flag);
-            seen->zero_refused = !z.opened();
-            auto o = lp::posix_open_checked(ok_s, O_RDONLY, true, path_flag);
-            seen->ok_opens = o.opened();
-        });
-        REQUIRE(prompt); // not hung
-        CHECK(seen->fifo_refused.load());
-        CHECK(seen->zero_refused.load());
-        CHECK(seen->ok_opens.load());
-    }
-    // /dev/zero itself (a device node, not a link) is refused as not regular.
-    auto dev_refused = std::make_shared<std::atomic<bool>>(false);
-    REQUIRE(finishes_within(std::chrono::seconds(5), [dev_refused] {
-        auto d = lp::posix_open_checked("/dev/zero", O_RDONLY, true, O_RDONLY);
-        *dev_refused = !d.opened();
-    }));
-    CHECK(dev_refused->load());
-}
 
 TEST_CASE("local_path: the hop limit and errno handling of the resolving judge", "[shared][local_path]") {
     yuzu::test::TempDir tmp{"yuzu_test_lp_"};
@@ -719,27 +584,59 @@ TEST_CASE("local_path: the open-time filesystem check refuses network, FUSE and 
 TEST_CASE("bounded_wait: a helper slot is released by the worker, completed or timed out",
           "[shared][bounded_wait]") {
     namespace sh = yuzu::shared;
-    const auto settled = [](int want) {
-        for (int i = 0; i < 400; ++i) {
-            if (sh::detail::g_outstanding_bounded_calls.load() == want)
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        return false;
+    using namespace std::chrono_literals;
+    const auto outstanding = [] {
+        return sh::detail::g_outstanding_bounded_calls.load();
     };
-    const int base = sh::detail::g_outstanding_bounded_calls.load();
-    // Completed: the slot is released.
-    auto done = sh::bounded_call_ex(std::chrono::seconds(5), [] { return 7; });
+    // The counter is shared by every bounded_call_ex in this test image, and an earlier case can
+    // return while its abandoned worker still holds a slot (the file_search driver's
+    // blocked-leg-factory case did, until it learned to wait for its worker: #9979). Sampled as a
+    // baseline, such a slot retired DURING this case, so the exact counts here were off by one
+    // (the nightly's `1 == 2`; reproduced on most runs where that case ran first). Wait for
+    // the image to have no call outstanding instead: from zero, only this case's own calls move the
+    // counter. The bound is liveness only (spin_until scales it on sanitizer legs). A failure here
+    // means a slot taken before this case was not released within it, which is reported as that
+    // rather than as a miscount further down.
+    REQUIRE(yuzu::test::spin_until([&] { return outstanding() == 0; }, 10s));
+
+    // Completed: the slot is released. The worker releases it just after handing the value over,
+    // so the caller can briefly still read 1; wait for the release rather than sampling once.
+    auto done = sh::bounded_call_ex(5s, [] { return 7; });
     CHECK(done.status == sh::BoundedCallStatus::Completed);
-    CHECK(settled(base));
+    CHECK(yuzu::test::spin_until([&] { return outstanding() == 0; }, 10s));
+
     // Timed out: the caller returns, the worker still holds the slot, and RELEASES it when it ends.
-    auto slow = sh::bounded_call_ex(std::chrono::milliseconds(30), [] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // The worker parks on a gate this case opens, so it can neither finish inside the caller's wait
+    // nor end before the count is read, however late either thread is scheduled (a fixed 400 ms
+    // sleep left both to the scheduler). The worker shares ownership of the gate, and open_gate
+    // opens it on every exit path (a failed REQUIRE included), so the worker is never left parked.
+    struct Gate {
+        std::mutex m;
+        std::condition_variable cv;
+        bool open = false;
+        void wait() {
+            std::unique_lock lk{m};
+            cv.wait(lk, [&] { return open; });
+        }
+        void release() {
+            {
+                std::lock_guard lk{m};
+                open = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    yuzu::test::ScopeExit open_gate{[&] { gate->release(); }};
+    auto slow = sh::bounded_call_ex(30ms, [gate] {
+        gate->wait();
         return 1;
     });
     CHECK(slow.status == sh::BoundedCallStatus::TimedOut);
-    CHECK(sh::detail::g_outstanding_bounded_calls.load() == base + 1); // still held by the worker
-    CHECK(settled(base));                                               // released by the worker
+    CHECK(outstanding() == 1); // held by the parked worker, not released as the caller returned
+    gate->release();
+    // Released by the worker as it ends.
+    CHECK(yuzu::test::spin_until([&] { return outstanding() == 0; }, 10s));
 }
 
 TEST_CASE("local_path: a symlink loop fails closed", "[shared][local_path]") {
@@ -1412,6 +1309,22 @@ TEST_CASE("ioc plugin: an absent file is a definitive answer and does not make a
     CHECK_FALSE(contains(r2.captured, "NOT examined"));
 }
 
+TEST_CASE("ioc plugin: a path through a regular file is not examined as unresolvable, never absent",
+          "[shared][local_path][ioc]") {
+    auto plugin = load_or_fail("ioc");
+    yuzu::test::TempDir tmp{"yuzu_test_iocnotdir_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const auto regular = tmp.path / "real.txt";
+    { std::ofstream(regular, std::ios::binary) << "hello world"; }
+    const std::string through = (regular / "x").string();
+    std::vector<YuzuParam> params{{"file_paths", through.c_str()}};
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto r = dispatcher.run(plugin.descriptor, "check", params);
+    CHECK(r.rc == 0);
+    CHECK(contains(r.captured, "coverage|" + through + "|not_examined|unresolvable"));
+    CHECK(contains(r.captured, "coverage|*|partial|0 of 1 file path(s) examined"));
+}
+
 TEST_CASE("ioc plugin: an unreadable path is not examined (EACCES), not a clean absence",
           "[shared][local_path][ioc]") {
     if (::getuid() == 0)
@@ -1575,7 +1488,16 @@ constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
 // exits early is a zombie with no exe link (an empty hash). The destructor kills it regardless.
 class SleepChild {
 public:
+    /// How the child's exec ended. `no_permission` is EACCES from execv: a noexec mount.
+    enum class Exec { done, no_permission, failed };
+
     explicit SleepChild(const std::string& exe) {
+        int fds[2] = {-1, -1};
+        if (::pipe2(fds, O_CLOEXEC) != 0)
+            return; // pid() stays -1, which every case requires to be positive
+        exec_pipe_ = yuzu::shared::ScopedFile{fds[0]};
+        // The parent's copy of the write end closes with this owner, so only the child holds it.
+        const yuzu::shared::ScopedFile write_end{fds[1]};
         const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ == 0) {
@@ -1583,10 +1505,14 @@ public:
             // timeout, SIGKILL), so a 3600 s child never lingers on a shared runner. The getppid()
             // check closes the window where the parent died before prctl took effect.
             ::prctl(PR_SET_PDEATHSIG, SIGKILL);
-            if (::getppid() != parent)
-                ::_exit(127);
-            char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("3600"), nullptr};
-            ::execv(exe.c_str(), argv);
+            char why = 0;
+            if (::getppid() == parent) {
+                char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("3600"), nullptr};
+                ::execv(exe.c_str(), argv);
+                why = static_cast<char>(errno);
+            }
+            // Reached only without an exec: the byte says so before the pipe closes.
+            [[maybe_unused]] const auto told = ::write(fds[1], &why, 1);
             ::_exit(127);
         }
     }
@@ -1611,17 +1537,36 @@ public:
             return false;
         return want.st_dev == got.st_dev && want.st_ino == got.st_ino;
     }
-    [[nodiscard]] bool wait_for_exec(const std::string& exe) const {
-        for (int i = 0; i < 500; ++i) {
-            if (exec_done(exe))
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // Waits for the exec itself: the write end is close-on-exec, so a completed exec ends the pipe,
+    // and a child that could not exec writes its errno first. The bound is a failure limit for a
+    // child that does neither, not a window the exec has to fit.
+    [[nodiscard]] Exec wait_for_exec(const std::string& exe) const {
+        using clock = std::chrono::steady_clock;
+        const auto until = clock::now() + std::chrono::seconds(30);
+        for (;;) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(until - clock::now()).count();
+            if (left <= 0)
+                return Exec::failed;
+            pollfd ready{exec_pipe_.fd(), POLLIN, 0};
+            const int n = ::poll(&ready, 1, static_cast<int>(left));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return Exec::failed;
+            char why = 0;
+            const auto got = ::read(exec_pipe_.fd(), &why, 1);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got == 1 && why == EACCES)
+                return Exec::no_permission;
+            return got == 0 && exec_done(exe) ? Exec::done : Exec::failed;
         }
-        return false;
     }
 
 private:
     pid_t pid_{-1};
+    yuzu::shared::ScopedFile exec_pipe_;
 };
 
 std::vector<std::string> split_bar(const std::string& row) {
@@ -1683,8 +1628,8 @@ bool make_oversize_sleep(const fs::path& dest) {
 
 } // namespace
 
-// One dispatch per action (procfetch, list_hashed, list_tree): each is a whole-box hash, so the
-// ordinary and the oversize child share it rather than paying for a second walk.
+// One dispatch: it is a whole-box hash, so the ordinary and the oversize child share it rather than
+// paying for a second walk.
 TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and one over the 512 MiB cap reads hash_unavailable:too_large",
           "[shared][local_path][procfetch]") {
     if (find_plugin("procfetch").empty())
@@ -1693,7 +1638,7 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
     const std::string exe = fs::canonical("/bin/sleep").string();
     SleepChild child{exe};
     REQUIRE(child.pid() > 0);
-    REQUIRE(child.wait_for_exec(exe));
+    REQUIRE(child.wait_for_exec(exe) == SleepChild::Exec::done);
     yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
     REQUIRE(fs::create_directory(tmp.path));
     const auto big = tmp.path / "bigsleep";
@@ -1702,7 +1647,9 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
     if (make_oversize_sleep(big)) {
         big_child.emplace(big.string());
         REQUIRE(big_child->pid() > 0);
-        big_running = big_child->wait_for_exec(big.string());
+        const auto big_exec = big_child->wait_for_exec(big.string());
+        REQUIRE(big_exec != SleepChild::Exec::failed);
+        big_running = big_exec == SleepChild::Exec::done;
     }
     yuzu::agent::LocalDispatcher dispatcher;
     const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
@@ -1724,7 +1671,7 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     const std::string exe = fs::canonical("/bin/sleep").string();
     SleepChild child{exe};
     REQUIRE(child.pid() > 0);
-    REQUIRE(child.wait_for_exec(exe));
+    REQUIRE(child.wait_for_exec(exe) == SleepChild::Exec::done);
     yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
     REQUIRE(fs::create_directory(tmp.path));
     const auto big = tmp.path / "bigsleep";
@@ -1733,28 +1680,44 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     if (make_oversize_sleep(big)) {
         big_child.emplace(big.string());
         REQUIRE(big_child->pid() > 0);
-        big_running = big_child->wait_for_exec(big.string());
+        const auto big_exec = big_child->wait_for_exec(big.string());
+        REQUIRE(big_exec != SleepChild::Exec::failed);
+        big_running = big_exec == SleepChild::Exec::done;
     }
     const std::string want = file_sha256(exe.c_str());
     yuzu::agent::LocalDispatcher dispatcher;
-    const auto hashed = dispatcher.run(plugin.descriptor, "list_hashed");
-    CHECK(hashed.rc == 0);
+    // The value assertions dispatch with the child's pid as the filter: one image is hashed, so the
+    // result does not depend on how many processes the host runs or on the action's hash budget.
+    const auto rows_of = [&](const char* action, pid_t pid) {
+        const std::string value = std::to_string(pid);
+        const std::vector<YuzuParam> params{{"pid", value.c_str()}};
+        auto result = dispatcher.run(plugin.descriptor, action, params);
+        CHECK(result.rc == 0);
+        return std::move(result.captured);
+    };
+    const std::string hashed = rows_of("list_hashed", child.pid());
     // proc|pid|ppid|name|sha256|path
-    const auto tree = dispatcher.run(plugin.descriptor, "list_tree");
-    CHECK(tree.rc == 0);
+    const std::string tree = rows_of("list_tree", child.pid());
     REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
-    const std::string sha256 = processes_sha256_of(hashed.captured, child.pid());
+    const std::string sha256 = processes_sha256_of(hashed, child.pid());
     CHECK(is_lower_hex(sha256, 64));
     // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
     CHECK(sha256 == want);
-    const auto t = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
+    const auto t = split_bar(row_starting(tree, "proc|" + std::to_string(child.pid()) + "|"));
     REQUIRE(t.size() >= 6);
     CHECK(t[4] == want);
+    // Without a filter the child is one row of the whole listing. Only the shape is asserted.
+    const auto all = dispatcher.run(plugin.descriptor, "list_tree");
+    CHECK(all.rc == 0);
+    CHECK(split_bar(row_starting(all.captured, "proc|" + std::to_string(child.pid()) + "|")).size() >=
+          6);
     if (!big_running)
         SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+    const std::string big_hashed = rows_of("list_hashed", big_child->pid());
+    const std::string big_tree = rows_of("list_tree", big_child->pid());
     REQUIRE(big_child->exec_done(big.string()));
-    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == "hash_unavailable:too_large");
-    const auto bt = split_bar(row_starting(tree.captured, "proc|" + std::to_string(big_child->pid()) + "|"));
+    CHECK(processes_sha256_of(big_hashed, big_child->pid()) == "hash_unavailable:too_large");
+    const auto bt = split_bar(row_starting(big_tree, "proc|" + std::to_string(big_child->pid()) + "|"));
     REQUIRE(bt.size() >= 6);
     CHECK(bt[4] == "hash_unavailable:too_large");
 }
@@ -1871,6 +1834,43 @@ TEST_CASE("ioc: a timeout (which includes a throwing helper) and a refused helpe
     CHECK(good.exists);
 }
 
+TEST_CASE("ioc: a failed open is absent for ENOENT only, and every other failure has its one cause",
+          "[shared][ioc]") {
+    using yuzu::shared::fs_read::ReadStatus;
+    using R = lp::Refusal;
+    struct Row {
+        ReadStatus status;
+        R refusal;
+        int err;
+        bool absent;
+        const char* cause;
+    };
+    const Row rows[] = {
+        {ReadStatus::not_found, R::none, ENOENT, true, ""},
+        {ReadStatus::not_found, R::none, ENOTDIR, false, "unresolvable"},
+        {ReadStatus::not_found, R::none, 0, false, "unresolvable"},
+        {ReadStatus::mount_refused, R::network_or_device, 0, false, "network_or_device"},
+        {ReadStatus::mount_refused, R::non_fixed_drive, 0, false, "non_fixed_drive"},
+        {ReadStatus::mount_refused, R::mount_table_unreadable, 0, false, "mount_table_unreadable"},
+        {ReadStatus::mount_refused, R::unresolvable, 0, false, "unresolvable"},
+        {ReadStatus::mount_refused, R::pseudo_filesystem, 0, false, "pseudo_filesystem"},
+        {ReadStatus::link, R::none, 0, false, "unresolvable"},
+        {ReadStatus::invalid, R::none, 0, false, "unresolvable"},
+        {ReadStatus::not_regular, R::none, 0, false, "not_regular"},
+        {ReadStatus::mount_refused, R::none, 0, false, "unreadable"},
+        {ReadStatus::permission_denied, R::none, EACCES, false, "unreadable"},
+        {ReadStatus::busy, R::none, EBUSY, false, "unreadable"},
+        {ReadStatus::io, R::none, EIO, false, "unreadable"},
+    };
+    for (const Row& row : rows) {
+        CAPTURE(static_cast<int>(row.status), static_cast<int>(row.refusal), row.err);
+        const auto answer = yuzu::ioc::answer_of_open_failure(row.status, row.refusal, row.err);
+        CHECK(answer.absent == row.absent);
+        CHECK(answer.cause == row.cause);
+    }
+    CHECK(yuzu::ioc::refusal_cause(R::none) == "unreadable");
+}
+
 // The mountinfo-text constructor is a POSIX-only test seam (local_path_policy.hpp).
 #if defined(__linux__) || defined(__APPLE__)
 TEST_CASE("local_path: a guard built from a mountinfo table refuses a path under a network mount",
@@ -1882,6 +1882,51 @@ TEST_CASE("local_path: a guard built from a mountinfo table refuses a path under
     CHECK(lp::refused(guard.refusal("/mnt/share/deep/file")));
     CHECK_FALSE(lp::refused(guard.refusal("/mnt/sharex")));
     CHECK_FALSE(lp::refused(guard.refusal("/")));
+}
+
+TEST_CASE("local_path: a guard refuses a path under an overlay whose lowerdir is on a network mount, whichever mount "
+          "the table lists first",
+          "[shared][local_path]") {
+    const std::string overlay =
+        "35 22 0:30 / /srv/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/srv/up,workdir=/srv/w\n";
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    const std::string root = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+    for (const std::string& table : {root + overlay + nfs, root + nfs + overlay}) {
+        const lp::LocalPathGuard guard{table};
+        CHECK(lp::refused(guard.refusal("/srv/ctr")));
+        CHECK(lp::refused(guard.refusal("/srv/ctr/merged/f")));
+        CHECK(lp::refused(guard.refusal("/mnt/nfs/x")));
+        CHECK_FALSE(lp::refused(guard.refusal("/srv/other")));
+    }
+    // with no network mount under it the overlay is a local one
+    const lp::LocalPathGuard local{root + overlay};
+    CHECK_FALSE(lp::refused(local.refusal("/srv/ctr/f")));
+}
+
+TEST_CASE("local_path: a guard refuses an unlisted FUSE client and a bare fuse mount, and not a known-local one",
+          "[shared][local_path]") {
+    const lp::LocalPathGuard guard{std::string{
+        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "31 22 0:26 / /mnt/ssh rw - fuse.sshfs me@host:/ rw\n"
+        "32 22 0:27 / /mnt/plain rw - fuse plain rw\n"
+        "33 22 0:28 / /run/portal rw - fuse.portal portal rw\n"}};
+    CHECK(lp::refused(guard.refusal("/mnt/ssh/f")));
+    CHECK(lp::refused(guard.refusal("/mnt/plain/f")));
+    CHECK_FALSE(lp::refused(guard.refusal("/run/portal/doc")));
+}
+
+TEST_CASE("local_path: a guard's table that cannot be had in full, or holds a row it cannot parse, is a refusal",
+          "[shared][local_path]") {
+    // a line over 1 MiB fails the stream: the table is unreadable, and every path is refused
+    const lp::LocalPathGuard unreadable{std::string(1024 * 1024 + 2, 'x') + "\n"};
+    CHECK(unreadable.refusal("/tmp/x") == lp::Refusal::mount_table_unreadable);
+    // a row the entry parser refuses leaves no table to judge against: every path is refused, the mount it names or not
+    const lp::LocalPathGuard odd{std::string{"40 22 8:x / /mnt/nfs rw - nfs4 srv:/e rw\nno separator here\n"}};
+    CHECK(odd.refusal("/mnt/nfs/f") == lp::Refusal::mount_table_unreadable);
+    CHECK(odd.refusal("/tmp/f") == lp::Refusal::mount_table_unreadable);
+    // an unterminated last line is a table cut short, and refuses the same way
+    const lp::LocalPathGuard cut{std::string{"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw"}};
+    CHECK(cut.refusal("/tmp/f") == lp::Refusal::mount_table_unreadable);
 }
 #endif
 

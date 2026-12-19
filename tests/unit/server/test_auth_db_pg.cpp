@@ -1622,7 +1622,7 @@ TEST_CASE("AuthDB migrates v1 -> v2: clean enrollment/pending shape + import_met
     REQUIRE(adb.is_open()); // the v2 and v3 steps applied
 
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "4");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
 
     // v1 dead shapes gone, clean shape present (no `is_used`, has `max_uses`/`token_id`).
     CHECK(scalar(conn.get(), "SELECT count(*) FROM auth.enrollment_tokens") == "0");
@@ -3038,16 +3038,53 @@ TEST_CASE("AuthDB migrates v3 -> v4: the MFA budget columns are added with inert
     PgConn conn = connect(db.dsn());
     // Rewind to the v3 shape and seed a row that predates the columns.
     run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN mfa_failed_count, "
-                        "DROP COLUMN mfa_locked_until, DROP COLUMN mfa_last_attempt_at");
+                        "DROP COLUMN mfa_locked_until, DROP COLUMN mfa_last_attempt_at, "
+                        "DROP COLUMN idp_admin_group, DROP COLUMN idp_admin_asserted_at");
     run_sql(conn.get(), "UPDATE public.schema_meta SET version = 3 WHERE store = 'auth'");
     run_sql(conn.get(), "INSERT INTO auth.users (username) VALUES ('seed_v3')");
-    CHECK(second_store_opens(db.dsn())); // applies v4
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "4");
+    CHECK(second_store_opens(db.dsn())); // applies v4 and v5
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
     CHECK(scalar(conn.get(), "SELECT mfa_failed_count FROM auth.users WHERE username='seed_v3'") ==
           "0");
     CHECK(scalar(conn.get(),
                  "SELECT (mfa_locked_until IS NULL AND mfa_last_attempt_at IS NULL)::text FROM "
                  "auth.users WHERE username='seed_v3'") == "true");
+}
+
+TEST_CASE("AuthDB migrates v4 -> v5: the administrator-group columns are added and existing "
+          "rows start NULL (nothing is attested at upgrade)",
+          "[pg][auth_db][migration][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    {
+        yuzu::test::TempDir keys{"yuzu_test_keys_"};
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgConn conn = connect(db.dsn());
+        REQUIRE(codec.init(conn.get()).has_value());
+        AuthDB first{pool, codec, 0};
+        REQUIRE(first.is_open());
+    }
+    PgConn conn = connect(db.dsn());
+    // Rewind to the v4 shape and seed OIDC and local rows that predate the columns.
+    run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN idp_admin_group, "
+                        "DROP COLUMN idp_admin_asserted_at");
+    run_sql(conn.get(), "UPDATE public.schema_meta SET version = 4 WHERE store = 'auth'");
+    run_sql(conn.get(), "INSERT INTO auth.users (username, role, identity_source) VALUES "
+                        "('oidc:https://idp#seed_v4', 'admin', 'oidc'), ('seed_local_v4', "
+                        "'admin', 'local')");
+    CHECK(second_store_opens(db.dsn())); // applies v5
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(scalar(conn.get(),
+                 "SELECT count(*) FROM auth.users WHERE idp_admin_group IS NULL AND "
+                 "idp_admin_asserted_at IS NULL AND username IN ('oidc:https://idp#seed_v4', "
+                 "'seed_local_v4')") == "2");
+    CHECK(scalar(conn.get(),
+                 "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'auth' AND "
+                 "table_name = 'users' AND column_name IN ('idp_admin_group', "
+                 "'idp_admin_asserted_at')") == "2");
+    CHECK(second_store_opens(db.dsn())); // re-opening is a no-op migration
 }
 
 TEST_CASE(
@@ -3067,20 +3104,22 @@ TEST_CASE(
         REQUIRE(first.is_open());
     }
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "4");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
 
-    // Rewind to the v2 shape (also drop the v4 MFA-budget columns, which a v2 database lacks): no column, no trigger, schema_meta at 2.
+    // Rewind to the v2 shape (also drop the v4 MFA-budget and v5 administrator-group columns,
+    // which a v2 database lacks): no column, no trigger, schema_meta at 2.
     run_sql(conn.get(), "DROP TRIGGER users_mfa_factor_gen ON auth.users");
     run_sql(conn.get(), "DROP FUNCTION auth.users_mfa_factor_gen()");
     run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN mfa_factor_gen");
     run_sql(conn.get(), "ALTER TABLE auth.users DROP COLUMN mfa_failed_count, "
-                        "DROP COLUMN mfa_locked_until, DROP COLUMN mfa_last_attempt_at");
+                        "DROP COLUMN mfa_locked_until, DROP COLUMN mfa_last_attempt_at, "
+                        "DROP COLUMN idp_admin_group, DROP COLUMN idp_admin_asserted_at");
     run_sql(conn.get(), "UPDATE public.schema_meta SET version = 2 WHERE store = 'auth'");
     run_sql(conn.get(), "INSERT INTO auth.users (username, mfa_enrolled_at) VALUES "
                         "('seed_enrolled', now()), ('seed_never', NULL)");
 
-    CHECK(second_store_opens(db.dsn())); // applies v3 then v4
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "4");
+    CHECK(second_store_opens(db.dsn())); // applies v3, v4 and v5
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
     // No seed: a row that was already enrolled when the migration ran reads generation 0, which
     // every gate refuses until the account is re-enrolled (the cutover starts from a fresh
     // database). The next enrolment change assigns it a fresh value.
@@ -4325,4 +4364,241 @@ TEST_CASE("AuthDB consume_and_enroll(require_single_use): a multi-use token is r
     CHECK(s2->kind == CEK::token_rejected);
     CHECK_FALSE(s2->not_single_use);
     CHECK(s2->token_error == EnrollmentTokenError::already_consumed);
+}
+
+// OIDC sign-in administrator-group fact (#5182)
+//
+// `upsert_sso_identity` records, on EVERY sign-in and in BOTH arms, the group the sign-in
+// resolved admin through (with the database clock) or NULL when it resolved user.
+
+namespace {
+
+struct IdpFact {
+    std::string group;       ///< "" when the column is NULL
+    bool group_null{false};
+    bool at_null{false};
+};
+
+IdpFact idp_fact(PGconn* c, const std::string& principal) {
+    const auto col = [&](const char* sql) { return scalar(c, sql, {principal}); };
+    return IdpFact{
+        col("SELECT coalesce(idp_admin_group, '') FROM auth.users WHERE username = $1"),
+        col("SELECT (idp_admin_group IS NULL)::text FROM auth.users WHERE username = $1") == "true",
+        col("SELECT (idp_admin_asserted_at IS NULL)::text FROM auth.users WHERE username = $1") ==
+            "true"};
+}
+
+} // namespace
+
+TEST_CASE("AuthDB upsert_sso_identity writes the administrator-group fact in the INSERT arm",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string admin = "oidc:https://idp.example#adm";
+    const std::string user = "oidc:https://idp.example#usr";
+    REQUIRE(h.db.upsert_sso_identity(admin, "https://idp.example", "adm", "A", "oidc", "grp-admin")
+                .has_value());
+    REQUIRE(h.db.upsert_sso_identity(user, "https://idp.example", "usr", "U", "oidc", "")
+                .has_value());
+    const auto a = idp_fact(h.conn.get(), admin);
+    CHECK(a.group == "grp-admin");
+    CHECK_FALSE(a.group_null);
+    CHECK_FALSE(a.at_null);
+    const auto u = idp_fact(h.conn.get(), user);
+    CHECK(u.group_null);
+    CHECK(u.at_null);
+    // The fact never promotes: role stays 'user' on first insert, whatever the group.
+    CHECK(h.db.get_user(admin)->role == yuzu::server::auth::Role::user);
+}
+
+TEST_CASE("AuthDB upsert_sso_identity asserts, clears and re-asserts the administrator-group fact "
+          "in the conflict arm without touching role, is_active or elevation_eligible",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#sub-9";
+    const auto sign_in = [&](const std::string& group) {
+        REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "sub-9", "N", "oidc", group)
+                    .has_value());
+    };
+    const auto frozen = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT role || '|' || is_active::text || '|' || elevation_eligible::text "
+                      "FROM auth.users WHERE username = $1",
+                      {p});
+    };
+
+    sign_in(""); // INSERT arm, user: nothing attested
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+    // Out-of-band standing grants a re-login must never disturb.
+    run_sql(h.conn.get(), "UPDATE auth.users SET role = 'admin', elevation_eligible = TRUE "
+                          "WHERE username = '" + p + "'");
+    const std::string before = frozen();
+    CHECK(before == "admin|true|true");
+
+    sign_in("grp-admin"); // conflict arm asserts
+    auto f = idp_fact(h.conn.get(), p);
+    CHECK(f.group == "grp-admin");
+    CHECK_FALSE(f.at_null);
+    CHECK(frozen() == before);
+
+    sign_in(""); // a later non-admin sign-in clears both columns
+    f = idp_fact(h.conn.get(), p);
+    CHECK(f.group_null);
+    CHECK(f.at_null);
+    CHECK(frozen() == before);
+
+    sign_in("grp-admin-2"); // re-asserts, through a (reconfigured) group
+    f = idp_fact(h.conn.get(), p);
+    CHECK(f.group == "grp-admin-2");
+    CHECK_FALSE(f.at_null);
+    CHECK(frozen() == before);
+
+    // The five-argument form carries no admin decision and therefore clears.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "sub-9", "N", "oidc").has_value());
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+
+    // A deactivated row stays deactivated (is_active untouched) while the fact is still written.
+    run_sql(h.conn.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'");
+    sign_in("grp-admin");
+    CHECK(scalar(h.conn.get(), "SELECT is_active::text FROM auth.users WHERE username = $1", {p}) ==
+          "false");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+}
+
+TEST_CASE("AuthDB upsert_sso_identity refuses an embedded NUL in the group and leaves the fact",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#nul";
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nul", "N", "oidc", "grp-admin")
+                .has_value());
+    auto bad = h.db.upsert_sso_identity(p, "https://idp.example", "nul", "N", "oidc",
+                                        std::string("grp\0x", 5));
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error() == AuthDBError::WriteFailed);
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+}
+
+TEST_CASE("AuthDB upsert_sso_identity drops an embedded NUL from the display name and still "
+          "writes the fact, while a NUL in the match key or the group is refused",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#nulname";
+    const std::string nul_name("Ev\0e", 4);
+    REQUIRE(nul_name.size() == 4);
+    // INSERT arm, then the conflict arm: both write the fact and the name with the NUL removed.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nulname", nul_name, "oidc",
+                                     "grp-admin")
+                .has_value());
+    const auto name = [&] {
+        return scalar(h.conn.get(), "SELECT display_name FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    CHECK(name() == "Eve");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "nulname",
+                                     std::string("Ann\0a", 5), "oidc", "")
+                .has_value());
+    CHECK(name() == "Anna");
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+
+    // The match key is never stripped: a NUL in `sub` or `iss` is refused and the row stays.
+    const std::string idp = "https://idp.example";
+    for (const auto& [iss, sub] : {std::pair<std::string, std::string>{idp, {"nul\0name", 8}},
+                                   std::pair<std::string, std::string>{{"https://idp\0x", 13},
+                                                                       "nulname"}}) {
+        auto bad = h.db.upsert_sso_identity(p, iss, sub, "Anna", "oidc", "grp-admin");
+        REQUIRE_FALSE(bad.has_value());
+        CHECK(bad.error() == AuthDBError::WriteFailed);
+    }
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+}
+
+// The assertion time is authored in SQL from the DATABASE clock, never by the replica. The test
+// makes the two clocks disagree: a function public.now() placed ahead of pg_catalog on the
+// database's search path answers a fixed instant in 2001, so a statement that reads `now()` gets
+// that instant, while a replica-authored timestamp (the system clock here) would not.
+TEST_CASE("AuthDB upsert_sso_identity authors idp_admin_asserted_at from the database clock",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    {
+        PgConn setup = connect(db.dsn());
+        run_sql(setup.get(), "CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql "
+                             "AS $$ SELECT '2001-02-03 04:05:06+00'::timestamptz $$");
+        PgResult alter{PQexec(setup.get(),
+                              "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = "
+                              "public, pg_catalog', current_database()); END $$")};
+        REQUIRE(alter.ok());
+    }
+    // New sessions (the harness pool) pick the search path up.
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#clock";
+    // The rig works: this session's now() is the planted one, not the real clock.
+    REQUIRE(scalar(h.conn.get(), "SELECT extract(year FROM now())::int::text") == "2001");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "clock", "C", "oidc", "grp-admin")
+                .has_value());
+    const auto asserted = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT to_char(idp_admin_asserted_at AT TIME ZONE 'UTC', "
+                      "'YYYY-MM-DD HH24:MI:SS') FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    CHECK(asserted() == "2001-02-03 04:05:06"); // INSERT arm
+    run_sql(h.conn.get(), "UPDATE auth.users SET idp_admin_asserted_at = NULL WHERE username = '" +
+                              p + "'");
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "clock", "C", "oidc", "grp-admin")
+                .has_value());
+    CHECK(asserted() == "2001-02-03 04:05:06"); // conflict arm
+}
+
+// The upsert's wait on a contended users row is bounded by a transaction-scoped lock_timeout at
+// the write budget (kAuthRecheckLockTimeout, 2 s), not by the pool's longer per-connection
+// lock_timeout and statement_timeout. The expiry reads WriteFailed, leaves the row unchanged and
+// leaks no transaction, so a retry after the lock is released succeeds on the same pool.
+TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a held row",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#locked";
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "locked", "Old", "oidc", "")
+                .has_value());
+    const auto before = [&] {
+        return scalar(h.conn.get(),
+                      "SELECT display_name || '|' || (idp_admin_group IS NULL)::text "
+                      "FROM auth.users WHERE username = $1",
+                      {p});
+    };
+    REQUIRE(before() == "Old|true");
+
+    PgConn locker = connect(db.dsn());
+    run_sql(locker.get(), "BEGIN");
+    run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = '" + p + "' FOR UPDATE");
+    std::optional<std::expected<void, AuthDBError>> res;
+    std::chrono::steady_clock::duration waited{};
+    {
+        std::jthread t([&] {
+            const auto start = std::chrono::steady_clock::now();
+            res = h.db.upsert_sso_identity(p, "https://idp.example", "locked", "New", "oidc",
+                                           "grp-admin");
+            waited = std::chrono::steady_clock::now() - start;
+        });
+        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%INSERT INTO auth.users%"));
+    } // joins once the bounded lock wait expires, with the row lock still held
+    run_sql(locker.get(), "ROLLBACK");
+    REQUIRE(res.has_value());
+    REQUIRE_FALSE(res->has_value());
+    CHECK(res->error() == AuthDBError::WriteFailed);
+    // Lower bound pins "waited the 2 s budget, then expired", not an instant refusal.
+    CHECK(waited >= std::chrono::milliseconds{1500});
+    CHECK(waited < std::chrono::seconds(5)); // below the pool's 10 s lock_timeout
+    CHECK(before() == "Old|true");            // rolled back: no half-written fact
+
+    // The pool is intact: the retry after the release lands both columns.
+    REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "locked", "New", "oidc",
+                                     "grp-admin")
+                .has_value());
+    CHECK(before() == "New|false");
+    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
 }

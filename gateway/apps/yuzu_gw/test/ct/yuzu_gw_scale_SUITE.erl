@@ -1355,10 +1355,19 @@ env_str(Name, Default) ->
         V -> V
     end.
 
-%% The breaker's transitions so far, read from the gateway's own counter.
+%% The breaker's transitions so far, read from the gateway's own counter and summed over
+%% the upstream endpoints (the counter carries an endpoint label and a state label; a series
+%% that does not exist yet counts as 0).
 breaker_transitions(Config) ->
-    maps:from_list([{S, gw_call(Config, prometheus_counter, value,
-                                [yuzu_gw_upstream_circuit_transitions_total, [atom_to_binary(S)]])}
+    Labels = gw_call(Config, yuzu_gw_upstream, endpoint_labels, []),
+    Value = fun(L, S) ->
+                case gw_call(Config, prometheus_counter, value,
+                             [yuzu_gw_upstream_circuit_transitions_total, [L, atom_to_binary(S)]]) of
+                    N when is_number(N) -> N;
+                    _ -> 0
+                end
+            end,
+    maps:from_list([{S, lists:sum([Value(L, S) || L <- Labels])}
                     || S <- [open, half_open, closed]]).
 
 %% CONNECTED notices for a session that already had one.

@@ -24,7 +24,7 @@ inline constexpr std::string_view kStoreNotOpen = "store_not_open";
 inline constexpr std::string_view kPoolAcquireTimeout = "pool_acquire_timeout";
 inline constexpr std::string_view kOutcomeUnknown = "outcome_unknown";
 inline constexpr std::string_view kQueryError = "query_error";
-/// The erasure ran on the slug alone: the linked identities could not be read (R2-1).
+/// The fresh read of an already-inactive user's linked identities failed (R2-1).
 inline constexpr std::string_view kLinkReadFailed = kErasureLinkReadFailed;
 
 /// Every reason, each pre-seeded to 0 at boot.

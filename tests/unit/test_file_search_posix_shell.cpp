@@ -1,5 +1,5 @@
 /**
- * test_file_search_posix_shell.cpp -- the pieces of the file_search plugin that bind the operating system:
+ * test_file_search_posix_shell.cpp -- the pieces of the files plugin that bind the operating system:
  * the thread-capability planner and (Linux, where the capability is permitted) its system calls and the
  * plugin's own worker environment and lookup hook, the macOS name rule and mount-table converter, and the
  * extents of real files. The driver, the volume plan and the rows are pure and are tested beside it
@@ -10,6 +10,12 @@
  * is on. They live under the canonical build root (MESON_BUILD_ROOT, so not under /tmp, which is often tmpfs
  * on Linux and a link on macOS) in a yuzu_test_ directory that is removed afterwards. Where the volume does
  * not report extents the case says so and checks only that the answer is `unsupported`, never `failed`.
+ * The package_files probe cases are real-disk for the same reason, and for one more: the probe's whole job
+ * is what the kernel says to a no-follow open of a hop and a fstatat of a leaf, so a fake could only
+ * restate the code. Each builds a small tree (a file, directories, a file link, a directory link, a FIFO)
+ * in its own salted yuzu_test_ directory and drives os_make_package_probe() directly; no process is
+ * started and nothing waits. Only Linux has a probe: elsewhere the factory is empty and only that is
+ * asserted. The alias accept and reject rule is pure and is pinned in test_file_search_package.cpp.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - planner: dropping the permitted bit along with the effective one, raising a bit that is not permitted,
@@ -22,6 +28,14 @@
  *  - extents: mapping a hole to an allocated extent, losing the compressed flag's role, or reading a
  *    failure as `unsupported` fails the shell cases; reporting `shared` for a file that is not a clone, or
  *    not reporting it for one, fails the clone case.
+ *  - package probe (Linux): following a link, at a hop or at the leaf, answers `file` for the link cases;
+ *    mapping ENOENT, ENOTDIR, EACCES or a FIFO to another kind fails the kind cases (that a FIFO is not
+ *    even opened is not visible from outside: the shared open refuses a non-regular file as well); keeping
+ *    a stale hop for a sibling directory, or not dropping the hops a shorter path does not share, fails the
+ *    stack case through the size of the file reached; dropping the descriptor fstat loses the identity and
+ *    the extents; reading a link for a name outside the six, or a link text that does not equal an
+ *    independent readlink, fails the link-text case. The denied case needs an account the kernel refuses
+ *    (not root, no capability the hook could raise) and says so when it is skipped.
  *  - capability scope (Linux, bit permitted): not dropping the bit, or a raise that outlives its scope,
  *    fails the thread case; dropping it on every thread instead of the caller's fails the other-thread
  *    check. The worker case runs the plugin's own runner and hook (run_on_worker, around_lookup_hook): it
@@ -40,8 +54,12 @@
 #include <linux_thread_caps.hpp>
 #include <macos_network_mounts.hpp>
 #include <network_fstype.hpp>
+#include <sha256.hpp>
+#include <yuzu/agent/scoped_fd.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -49,10 +67,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -442,6 +462,210 @@ TEST_CASE("file_search extents shell: a clone shares all its blocks and a plain 
 }
 #endif
 
+// ---- the package_files probe over a real tree ----
+
+namespace {
+
+#if defined(__linux__)
+constexpr bool kLinuxHost = true;
+#else
+constexpr bool kLinuxHost = false;
+#endif
+
+/// The components of an absolute path below "/", as the probe takes them.
+std::vector<std::string> components_of(const fs::path& p) {
+    std::vector<std::string> out;
+    for (const auto& part : p)
+        if (part != "/")
+            out.push_back(part.string());
+    return out;
+}
+
+ProbeResult look_at_path(const PackageProbe& probe, const fs::path& p) {
+    return probe.look(components_of(p));
+}
+
+/// Restores the owner's rights on a directory the case locked, so the fixture can remove it.
+struct Unlock {
+    fs::path path;
+    ~Unlock() {
+        std::error_code ec;
+        fs::permissions(path, fs::perms::owner_all, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE("file_search package probe: only Linux has a leg",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    CHECK(static_cast<bool>(os_make_package_probe()) == kLinuxHost);
+}
+
+TEST_CASE("file_search package probe: a file, a directory, a link, a missing name and a FIFO each answer what they are",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return; // off Linux, asserted by the case above
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    write_file(fx.root / "reg.bin", 5000);
+    fs::create_directory(fx.root / "dir");
+    fs::create_symlink(fx.root / "reg.bin", fx.root / "leaf_link");
+    REQUIRE(::mkfifo((fx.root / "fifo").c_str(), 0600) == 0);
+    const PackageProbe probe = make();
+
+    // A regular file: the facts are those of the opened descriptor, the identity is the filesystem's own.
+    struct stat st {};
+    REQUIRE(::stat((fx.root / "reg.bin").c_str(), &st) == 0);
+    const ProbeResult reg = look_at_path(probe, fx.root / "reg.bin");
+    CHECK(reg.kind == ProbeKind::file);
+    CHECK(reg.file.facts.opened);
+    CHECK(reg.file.facts.size == 5000);
+    REQUIRE(reg.file.facts.mtime.has_value());
+    CHECK(*reg.file.facts.mtime == static_cast<std::int64_t>(st.st_mtime));
+    CHECK(reg.id.dev == static_cast<std::uint64_t>(st.st_dev));
+    CHECK(reg.id.file_id == static_cast<std::uint64_t>(st.st_ino));
+    // `failed` is what the extents stay when no descriptor fact was read, so ok or unsupported shows they ran.
+    CHECK((reg.file.extents.state == ExtentsState::ok || reg.file.extents.state == ExtentsState::unsupported));
+
+    const ProbeResult dir = look_at_path(probe, fx.root / "dir");
+    CHECK(dir.kind == ProbeKind::directory);
+    CHECK_FALSE(dir.file.facts.opened);
+
+    // A link at the leaf is counted as a link: its target is never looked at.
+    const ProbeResult leaf_link = look_at_path(probe, fx.root / "leaf_link");
+    CHECK(leaf_link.kind == ProbeKind::link);
+    CHECK_FALSE(leaf_link.first_hop_link);
+    CHECK_FALSE(leaf_link.file.facts.opened);
+
+    // Absent names are definitive answers: a missing leaf, a missing hop and a hop that is a file (ENOTDIR).
+    CHECK(look_at_path(probe, fx.root / "nothing.bin").kind == ProbeKind::missing);
+    CHECK(look_at_path(probe, fx.root / "nodir" / "x.bin").kind == ProbeKind::missing);
+    CHECK(look_at_path(probe, fx.root / "reg.bin" / "x").kind == ProbeKind::missing);
+
+    // Neither a regular file nor a directory nor a link: refused.
+    const ProbeResult fifo = look_at_path(probe, fx.root / "fifo");
+    CHECK(fifo.kind == ProbeKind::unreadable);
+    CHECK_FALSE(fifo.file.facts.opened);
+
+    CHECK(probe.look({}).kind == ProbeKind::unreadable); // the probe is told a path has a component
+}
+
+TEST_CASE("file_search package probe: a link on the way is counted and nothing beneath it is opened",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    fs::create_directory(fx.root / "dir");
+    write_file(fx.root / "dir" / "inner.bin", 11);
+    fs::create_directory_symlink(fx.root / "dir", fx.root / "hop_link");
+    const PackageProbe probe = make();
+
+    // The target of the link holds the file, so a followed link would answer `file`.
+    const ProbeResult through = look_at_path(probe, fx.root / "hop_link" / "inner.bin");
+    CHECK(through.kind == ProbeKind::link);
+    CHECK_FALSE(through.first_hop_link); // the link is not the first component of this path
+    CHECK_FALSE(through.file.facts.opened);
+    CHECK(through.file.facts.size == 0);
+
+    // A refused look leaves the probe usable.
+    const ProbeResult direct = look_at_path(probe, fx.root / "dir" / "inner.bin");
+    CHECK(direct.kind == ProbeKind::file);
+    CHECK(direct.file.facts.size == 11);
+
+    // The first component as a link (the merged-usr shape): flagged, on a host whose /bin is a link.
+    std::error_code ec;
+    if (fs::is_symlink("/bin", ec)) {
+        const ProbeResult bin = probe.look({"bin", "sh"});
+        CHECK(bin.kind == ProbeKind::link);
+        CHECK(bin.first_hop_link);
+        CHECK_FALSE(bin.file.facts.opened);
+    }
+}
+
+TEST_CASE("file_search package probe: paths under one directory share its descriptor and a sibling directory does not inherit it",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    fs::create_directory(fx.root / "dir");
+    fs::create_directory(fx.root / "dir2");
+    write_file(fx.root / "reg.bin", 5000);
+    write_file(fx.root / "dir" / "inner.bin", 11);
+    write_file(fx.root / "dir" / "second.bin", 22);
+    write_file(fx.root / "dir2" / "other.bin", 33);
+    const PackageProbe probe = make();
+
+    // Every answer is checked by the size of the file reached, which names the directory it came from.
+    const auto size_of = [&](const fs::path& p) {
+        const ProbeResult r = look_at_path(probe, p);
+        return r.kind == ProbeKind::file ? static_cast<std::int64_t>(r.file.facts.size) : std::int64_t{-1};
+    };
+    CHECK(size_of(fx.root / "dir" / "inner.bin") == 11);
+    CHECK(size_of(fx.root / "dir" / "second.bin") == 22);   // the held directory is reused
+    CHECK(size_of(fx.root / "dir2" / "other.bin") == 33);   // a sibling: the stale hop is dropped
+    CHECK(size_of(fx.root / "dir" / "other.bin") == -1);    // and `dir` is not inherited by the sibling's file
+    CHECK(size_of(fx.root / "dir" / "inner.bin") == 11);    // back again
+    CHECK(size_of(fx.root / "reg.bin") == 5000);            // a shorter path drops every hop it does not share
+    CHECK(look_at_path(probe, fx.root / "dir" / "nothing").kind == ProbeKind::missing);
+    CHECK(size_of(fx.root / "dir2" / "other.bin") == 33);   // a miss does not poison the next look
+}
+
+TEST_CASE("file_search package probe: a directory the account cannot enter is denied, not missing",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    Fixture fx{"yuzu_test_fs_pkgprobe_"};
+    const fs::path locked = fx.root / "locked";
+    fs::create_directory(locked);
+    Unlock restore{locked};
+    fs::permissions(locked, fs::perms::none);
+    // The case holds only where the refusal is real for this account: not root, and no capability the
+    // probe's lookup hook could raise.
+    bool refused = false;
+    {
+        const yuzu::agent::ScopedFd entered{::open(locked.c_str(), O_RDONLY | O_DIRECTORY)};
+        refused = !entered && errno == EACCES; // errno is read while the owner is alive: its destructor may close
+    }
+#if defined(__linux__)
+    const auto own = caps::detail::read_caps();
+    refused = refused && own.has_value() && !own->permitted.has(caps::kCapDacReadSearch);
+#endif
+    if (!refused) {
+        WARN("file_search package probe: this account can enter a directory with no rights, the denied check is skipped");
+        return;
+    }
+    const PackageProbe probe = make();
+    CHECK(look_at_path(probe, locked / "child").kind == ProbeKind::denied);
+}
+
+TEST_CASE("file_search package probe: the alias link text is read as written, never followed, only for the six names",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    const PackageProbeFactory make = os_make_package_probe();
+    if (!make)
+        return;
+    const PackageProbe probe = make();
+    for (const char* name : {"bin", "sbin", "lib", "lib32", "lib64", "libx32"}) {
+        // An independent read of the same link: its text, or nothing when it is no link on this host.
+        std::error_code ec;
+        const fs::path text = fs::read_symlink(fs::path{"/"} / name, ec);
+        const std::string expected = text.string();
+        const auto got = probe.link_text(name);
+        INFO("name: " << name);
+        if (!ec && !expected.empty() && expected.size() < 64)
+            CHECK(got == std::optional<std::string>{expected});
+        else
+            CHECK_FALSE(got.has_value());
+    }
+    // Only the six names are read: /proc/self is a link on every Linux host, and a name outside the six that
+    // names it is refused before any read.
+    std::error_code ec;
+    if (fs::is_symlink("/proc/self", ec))
+        CHECK_FALSE(probe.link_text("proc/self").has_value());
+}
+
 // ---- the name rule of each OS ----
 
 TEST_CASE("file_search names: the rule of this OS is named and compiles a pattern",
@@ -457,6 +681,162 @@ TEST_CASE("file_search names: the rule of this OS is named and compiles a patter
     CHECK(p->evaluate("yuzu-fs-ctl-1") == fsr::Match::yes);
     CHECK(p->evaluate("Yuzu-fs-ctl-1") == fsr::Match::no);
 #endif
+}
+
+// ---- the walk and the plan's network spellings ----
+
+TEST_CASE("file_search walk: no hop looks up a share the plan pruned, however the path spells it",
+          "[file_search][file_search_shell][firmlinks]") {
+    const Fixture fx{"yuzu_test_fs_share"};
+    const std::string top = fx.root.string();
+    fs::create_directories(fx.root / "nas" / "inner");
+    fs::create_directories(fx.root / "keep");
+    const std::string data = "/System/Volumes/Data";
+#if defined(__APPLE__)
+    const std::vector<std::string> shares{"/nas", "/NAS"}; // the second in another case than the directory
+    const std::vector<std::string> forms{"", data};
+#else
+    const std::vector<std::string> shares{"/nas"};
+    const std::vector<std::string> forms{""}; // no Data volume to walk
+#endif
+    for (const std::string& share : shares) {
+        for (const std::string& form : forms) {
+          for (const std::string& listed : {top + share, data + top + share}) {
+            CAPTURE(listed, form);
+            yuzu::file_search_test::Mounts m;
+            m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(data, "apfs", "1:5", "/", "/dev/disk3s5");
+            m.add(listed, "nfs4", "9:9", "/", "server:/share");
+            const VolumePlan plan = build_plan(m.table(), form + top, Os::macos);
+            REQUIRE(plan.units.size() == 1);
+            const Unit& unit = plan.units[0];
+            const std::string hop = unit.walk_root + "/nas";
+            std::vector<std::string> log;
+            auto leg = fsw::make_search_leg(
+                unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network);
+            const auto top_listing = leg.ops.list(unit.walk_root, 100);
+            REQUIRE_FALSE(top_listing.error);
+            // the directory spelled as the share is pruned silently; spelled otherwise it is a gap, never entered
+            REQUIRE(top_listing.entries.size() == (share == "/nas" ? 1u : 2u));
+            CHECK(top_listing.entries[0].name == "keep");
+            if (share != "/nas")
+                CHECK(top_listing.entries[1].gap == fsr::GapCause::network_mount);
+            CHECK(leg.ops.list(hop, 100).error);
+            CHECK(leg.ops.list(hop + "/inner", 100).error);
+            CHECK(leg.root_state(hop) != fsw::RootState::ok);
+            CHECK(std::ranges::none_of(log, [&](const std::string& s) { return s.starts_with(hop); }));
+            CHECK(os_make_leg(unit).ops.list(hop, 100).error); // the shell's own leg is given the same set
+          }
+        }
+    }
+}
+
+TEST_CASE("file_search posix: a directory skipped only through the typed root's spelling is a gap",
+          "[file_search][file_search_shell]") {
+    // The table lists the mount under NAS and the search names nas: on a case-sensitive volume nas/disk is a
+    // directory of its own, so leaving it out has to be said.
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string();
+    fs::create_directories(top + "/nas/disk/inner");
+    fs::create_directories(top + "/nas/keep");
+    for (const std::string fstype : {"exfat", "nfs4"}) {
+        CAPTURE(fstype);
+        yuzu::file_search_test::Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1").add(top + "/NAS/disk", fstype, "9:9", "/", "/dev/disk9s1");
+        const VolumePlan plan = build_plan(m.table(), top + "/nas", Os::macos);
+        REQUIRE(plan.units.size() >= 1);
+        const Unit& unit = plan.units[0];
+        REQUIRE(unit.walk_root == top + "/nas");
+        REQUIRE(unit.respelled == std::vector<std::string>{top + "/nas/disk"});
+        auto leg = fsw::make_search_leg(unit.prune, {}, {}, {}, unit.network, unit.respelled);
+        const auto listing = leg.ops.list(unit.walk_root, 100);
+        REQUIRE_FALSE(listing.error);
+        REQUIRE(listing.entries.size() == 2);
+#if defined(__APPLE__)
+        const auto cause = fstype == "nfs4" ? fsr::GapCause::network_mount : fsr::GapCause::other_device;
+#else
+        const auto cause = fsr::GapCause::other_device; // only Apple builds fold the walk's mount spellings
+#endif
+        for (const auto& e : listing.entries)
+            CHECK(e.gap == (e.name == "disk" ? std::optional{cause} : std::nullopt));
+        CHECK(leg.ops.list(top + "/nas/disk", 100).error); // still never entered
+        CHECK(os_make_leg(unit).ops.list(top + "/nas/disk", 100).error);
+        const auto shell = os_make_leg(unit).ops.list(unit.walk_root, 100); // the shell passes `respelled` on
+        CHECK(std::ranges::count_if(shell.entries, [](const auto& e) { return e.gap.has_value(); }) == 1);
+    }
+}
+
+// ---- the digest hook ----
+
+namespace {
+
+std::atomic<int> g_chunks{0};
+
+/// What agent core's seam serves: a three-byte file, device 7, file 9.
+yuzu::shared::fs_read::Chunk abc_chunk(const std::string&, std::uint64_t offset, std::size_t) {
+    ++g_chunks;
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::ok;
+    c.stamp = {7, 9, 3, 0, 0, 0, 0};
+    c.bytes = yuzu::shared::SecretBytes(std::string_view{"abc"}.substr(std::min<std::uint64_t>(offset, 3)));
+    c.eof = true;
+    return c;
+}
+
+const ReservedCheck kNotReserved = [](const std::string&) { return false; };
+
+fsw::DirEntry named(const char* name) {
+    fsw::DirEntry e;
+    e.name = name;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("file_search digest: the hook refuses the unit's network spellings on its own open",
+          "[file_search][file_search_shell][file_search_digest]") {
+    // Refused on the path, before any open, so nothing need exist and no mount table is read.
+    const std::string top = "/yuzu_test_digest_no_such_dir";
+    Unit unit;
+    unit.walk_root = top;
+    unit.network = {top + "/share", top + "/caf\xC3\xA9"};
+    const auto cause = [](const Unit& u, const std::string& dir) {
+        const DigestFacts d = os_make_leg(u).digest(dir, named("f"), {}, kNotReserved, {});
+        CHECK(d.digest.read.end == yuzu::shared::fs_read::StreamEnd::unreadable);
+        return d.digest.read.cause;
+    };
+    using yuzu::shared::fs_read::ReadStatus;
+    CHECK(cause(unit, top + "/share") == ReadStatus::mount_refused);
+#if defined(__APPLE__)
+    CHECK(cause(unit, top + "/SHARE") == ReadStatus::mount_refused);      // a case twin
+    CHECK(cause(unit, top + "/cafe\xCC\x81") == ReadStatus::mount_refused); // the decomposed spelling
+    CHECK(cause(unit, "/System/Volumes/Data" + top + "/share") == ReadStatus::mount_refused); // the Data volume's
+#endif
+    unit.network.clear(); // the control: with no list the same path is only not found
+    CHECK(cause(unit, top + "/share") == ReadStatus::not_found);
+}
+
+TEST_CASE("file_search digest: the hook hashes agent core's chunks, holds them to the listed identity and reads no "
+          "reserved file",
+          "[file_search][file_search_shell][file_search_digest]") {
+    using yuzu::shared::fs_read::StreamEnd;
+    const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_content_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_content_for_test(&abc_chunk, true);
+    const UnitLeg leg = os_make_leg(Unit{});
+    const DigestFacts read = leg.digest("/d", named("f"), {7, 9}, kNotReserved, {});
+    CHECK_FALSE(read.reserved);
+    REQUIRE(read.digest.read.end == StreamEnd::ok);
+    yuzu::shared::Sha256 abc;
+    abc.update("abc", 3);
+    CHECK(read.digest.sha256 == abc.hex_digest());
+    CHECK(leg.digest("/d", named("f"), {7, 10}, kNotReserved, {}).digest.read.end == StreamEnd::changed);
+    CHECK(leg.digest("/d", named("f"), {7, 9}, kNotReserved, [] { return true; }).digest.read.end ==
+          StreamEnd::stopped);
+
+    g_chunks = 0;
+    CHECK(leg.digest("/d", named("f"), {7, 9}, [](const std::string& p) { return p == "/d/f"; }, {}).reserved);
+    CHECK(leg.digest("/d", named("f"), {7, 9}, ReservedCheck{}, {}).reserved); // no check: refused
+    CHECK(g_chunks.load() == 0);
 }
 
 #if defined(__APPLE__)
@@ -505,8 +885,10 @@ void fill_field(char* field, std::size_t size, const char* text) {
     std::strncpy(field, text, size - 1);
 }
 
-struct statfs entry(const char* on, const char* type, const char* from, std::int32_t fsid0, std::int32_t fsid1) {
+struct statfs entry(const char* on, const char* type, const char* from, std::int32_t fsid0, std::int32_t fsid1,
+                    std::uint32_t flags = 0) {
     struct statfs s {};
+    s.f_flags = flags;
     fill_field(s.f_mntonname, sizeof s.f_mntonname, on);
     fill_field(s.f_fstypename, sizeof s.f_fstypename, type);
     fill_field(s.f_mntfromname, sizeof s.f_mntfromname, from);
@@ -553,15 +935,134 @@ TEST_CASE("file_search macOS mounts: a realistic table plans the system volume a
                           entry("/dev", "devfs", "devfs", 0x1000013, 0x13)};
     const VolumePlan plan = build_plan(yuzu::shared::macos_mount_entries(t, 4), "/", Os::macos);
     REQUIRE(plan.valid);
-    REQUIRE(plan.units.size() == 2);
+    REQUIRE(plan.units.size() == 1); // the system volume and the VM volume are one disk container: one unit
     CHECK(plan.units[0].mount_point == "/");
-    CHECK(plan.units[1].mount_point == "/System/Volumes/VM");
+    REQUIRE(plan.units[0].more.size() == 1);
+    CHECK(plan.units[0].more[0].mount_point == "/System/Volumes/VM");
     REQUIRE(plan.refused.size() == 2);
     for (const auto& r : plan.refused) {
         if (r.mount_point == "/System/Volumes/Data")
             CHECK(r.reason == fsr::Reason::firmlinks_only);
         else
             CHECK(r.reason == fsr::Reason::fstype_not_allowed);
+    }
+}
+
+TEST_CASE("file_search macOS mounts: the removable and do-not-browse flags of the kernel become the entry's two booleans",
+          "[file_search][file_search_shell][file_search_mounts]") {
+    struct statfs t[3] = {entry("/", "apfs", "/dev/disk3s1s1", 1, 1, 0x4480d001),
+                          entry("/System/Volumes/Hardware", "apfs", "/dev/disk1s3", 2, 1, MNT_DONTBROWSE | MNT_LOCAL),
+                          entry("/Volumes/img", "apfs", "/dev/disk6s1", 3, 1, MNT_REMOVABLE | MNT_LOCAL)};
+    const yuzu::shared::MountTable m = yuzu::shared::macos_mount_entries(t, 3);
+    REQUIRE(m.entries.size() == 3);
+    CHECK_FALSE(m.entries[0].removable);
+    CHECK_FALSE(m.entries[0].hidden);
+    CHECK_FALSE(m.entries[1].removable);
+    CHECK(m.entries[1].hidden);
+    CHECK(m.entries[2].removable);
+    CHECK_FALSE(m.entries[2].hidden);
+}
+
+TEST_CASE("file_search macOS mounts: the table measured on a Mac with two APFS containers and two attached disk images "
+          "plans the boot container as one unit and refuses the rest",
+          "[file_search][file_search_shell][file_search_mounts]") {
+    // Every field is as getmntinfo_r_np(MNT_NOWAIT) answered: the mount-from and mount-on names, the type, the id and
+    // the flags. Container 3 holds the sealed system volume and Data; container 1 is the firmware container; the hfs
+    // volume is an installer image and the last apfs volume an image attached with hdiutil.
+    constexpr std::uint32_t kSystem = 0x4480d001, kHiddenVolume = 0x04909000, kHiddenNoExec = 0x14909004,
+                            kData = 0x04909080, kHiddenAuto = 0x04500000, kImageHfs = 0x04309219, kImageApfs = 0x04a09218;
+    struct statfs t[13] = {
+        entry("/", "apfs", "/dev/disk3s1s1", 16777235, 26, kSystem),
+        entry("/dev", "devfs", "devfs", -697486939, 19, 0x04101000),
+        entry("/System/Volumes/VM", "apfs", "/dev/disk3s6", 16777231, 26, kHiddenNoExec),
+        entry("/System/Volumes/Preboot", "apfs", "/dev/disk3s2", 16777230, 26, kHiddenVolume),
+        entry("/System/Volumes/Update", "apfs", "/dev/disk3s4", 16777234, 26, kHiddenVolume),
+        entry("/System/Volumes/xarts", "apfs", "/dev/disk1s2", 16777221, 26, kHiddenNoExec),
+        entry("/System/Volumes/iSCPreboot", "apfs", "/dev/disk1s1", 16777222, 26, kHiddenVolume),
+        entry("/System/Volumes/Hardware", "apfs", "/dev/disk1s3", 16777224, 26, kHiddenVolume),
+        entry("/System/Volumes/Data", "apfs", "/dev/disk3s5", 16777233, 26, kData),
+        entry("/System/Volumes/Data/home", "autofs", "map auto_home", 889192451, 29, kHiddenAuto),
+        entry("/Volumes/Recovery", "apfs", "/dev/disk3s3", 16777232, 26, kHiddenVolume),
+        entry("/private/var/folders/hq/T/com.docker.install/DockerDesktop-1", "hfs", "/dev/disk4s2", 16777238, 25, kImageHfs),
+        entry("/Volumes/YzProbeA", "apfs", "/dev/disk6s1", 16777242, 26, kImageApfs)};
+    yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(t, 13);
+    REQUIRE(table.entries.size() == 13);
+    for (const std::string root : {std::string("/"), std::string(fsr::kAllVolumesRoot)}) {
+        const VolumePlan plan = build_plan(table, root, Os::macos);
+        REQUIRE(plan.valid);
+        REQUIRE(plan.units.size() == 1); // the boot container; no other volume is a unit of its own
+        CHECK(plan.units[0].mount_point == "/");
+        CHECK(plan.units[0].container == "apfs:3");
+        std::vector<std::string> more;
+        for (const Unit& u : plan.units[0].more)
+            more.push_back(u.mount_point);
+        CHECK(more == std::vector<std::string>{"/System/Volumes/Preboot", "/System/Volumes/Update", "/System/Volumes/VM",
+                                               "/Volumes/Recovery"});
+        std::map<std::string, std::pair<fsr::Reason, std::string>> why;
+        for (const auto& r : plan.refused)
+            why[r.mount_point] = {r.reason, r.fstype};
+        // the data volume is refused here only because the fixture carries no verified firmlinks
+        CHECK(why.at("/System/Volumes/Data").first == fsr::Reason::firmlinks_only);
+        CHECK(why.at("/dev").first == fsr::Reason::fstype_not_allowed);
+        CHECK(why.at("/System/Volumes/Data/home").first == fsr::Reason::network_mount);
+        for (const char* other : {"/System/Volumes/xarts", "/System/Volumes/iSCPreboot", "/System/Volumes/Hardware"}) {
+            CHECK(why.at(other).first == fsr::Reason::fstype_not_allowed);
+            CHECK(why.at(other).second == "nobrowse");
+        }
+        for (const char* image : {"/private/var/folders/hq/T/com.docker.install/DockerDesktop-1", "/Volumes/YzProbeA"}) {
+            CHECK(why.at(image).first == fsr::Reason::fstype_not_allowed);
+            CHECK(why.at(image).second == "removable");
+        }
+        CHECK(plan.refused.size() == 8);
+    }
+    // a root the operator names on an image is searched: the mount that holds the root is never refused for what it is
+    const VolumePlan named = build_plan(table, "/Volumes/YzProbeA/work", Os::macos);
+    REQUIRE(named.units.size() == 1);
+    CHECK(named.units[0].mount_point == "/Volumes/YzProbeA");
+    CHECK(named.refused.empty());
+}
+
+namespace {
+
+const auto kNeverStop = [] { return false; };
+
+[[nodiscard]] bool names_users_pair(const yuzu::shared::MountTable& t) {
+    return t.firmlinks && std::ranges::any_of(*t.firmlinks, [](const yuzu::shared::Firmlink& l) {
+               return l.system == "/Users" && l.data == "Users";
+           });
+}
+
+} // namespace
+
+TEST_CASE("file_search macOS mounts: the table of `/` and of every volume carries the verified firmlinks",
+          "[file_search][file_search_shell][file_search_mounts][firmlinks]") {
+    // The bounded read is real (the host's own list and directories). A slow host can time a call out, which leaves
+    // the list absent, so the case asks again until one answers; a call that never answers fails the case.
+    for (const std::string root : {std::string{"/"}, std::string{fsr::kAllVolumesRoot}}) {
+        CAPTURE(root);
+        std::optional<yuzu::shared::MountTable> table;
+        CHECK(yuzu::test::spin_until([&] {
+            table = os_read_mounts(root, kNeverStop, false);
+            return table && table->firmlinks;
+        }));
+        REQUIRE(table);
+        REQUIRE(table->firmlinks);
+        CHECK(names_users_pair(*table));
+        // A verified pair is one the system and the data side agree on: none names a path outside the Data volume.
+        for (const yuzu::shared::Firmlink& l : *table->firmlinks) {
+            CHECK(l.system.starts_with('/'));
+            CHECK_FALSE(l.data.starts_with('/'));
+        }
+    }
+}
+
+TEST_CASE("file_search macOS mounts: a root outside `/`, every volume and the Data volume carries no firmlinks",
+          "[file_search][file_search_shell][file_search_mounts][firmlinks]") {
+    for (const char* root : {"/System", "/Users", "/tmp"}) {
+        CAPTURE(root);
+        const auto table = os_read_mounts(root, kNeverStop, false);
+        REQUIRE(table);
+        CHECK_FALSE(table->firmlinks.has_value());
     }
 }
 #endif // __APPLE__

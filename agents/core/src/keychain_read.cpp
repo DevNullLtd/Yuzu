@@ -6,11 +6,17 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared)
 
+#include "win_bounded_run.hpp" // the single-flight shell the discover reads below use (portable)
+
 #include <spdlog/spdlog.h>
 
 #include <cstddef>
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+#include <sha256.hpp>
+
+#include <set>
+
 #include <Security/Security.h> // SecKeychainOpen/SecItemCopyMatching
 
 #include <yuzu/agent/scoped_cfref.hpp>
@@ -21,6 +27,17 @@ namespace yuzu::agent {
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 
 static_assert(kKeychainReadPermBit == kSecReadPermStatus);
+
+/// kSecMatchLimit as a number, `cap + 1`: a list longer than `cap` is seen to be cut, and the OS never builds an array
+/// of a whole keychain. False: the number could not be made.
+static bool set_match_limit(CFMutableDictionaryRef query, std::size_t cap) {
+    const long long limit = static_cast<long long>(cap) + 1;
+    ScopedCFRef<CFNumberRef> number(CFNumberCreate(nullptr, kCFNumberLongLongType, &limit));
+    if (!number)
+        return false;
+    CFDictionarySetValue(query, kSecMatchLimit, number.get()); // the dictionary holds its own reference
+    return true;
+}
 
 /**
  * test_keychain_read.cpp's injected-read seam cannot exercise this function
@@ -104,7 +121,10 @@ KeychainReadResult secitem_keychain_read(const std::string& keychain_path) {
     }
     CFDictionarySetValue(query.get(), kSecClass, kSecClassCertificate);
     CFDictionarySetValue(query.get(), kSecMatchSearchList, search_list.get());
-    CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitAll);
+    if (!set_match_limit(query.get(), kMaxKeychainReadCerts)) {
+        out.detail = "CFNumberCreate failed";
+        return out;
+    }
     CFDictionarySetValue(query.get(), kSecReturnRef, kCFBooleanTrue);
 
     CFTypeRef raw_result = nullptr;
@@ -122,7 +142,7 @@ KeychainReadResult secitem_keychain_read(const std::string& keychain_path) {
     }
     ScopedCFRef<CFTypeRef> result(raw_result);
 
-    // kSecMatchLimitAll documents a CFArrayRef result; defensively also
+    // A numeric kSecMatchLimit above one documents a CFArrayRef result; defensively also
     // accept a bare (non-array) single-item result, in case a future SDK's
     // behaviour for a one-item match ever differs from what this header was
     // verified against.
@@ -208,6 +228,420 @@ KeychainReadResult secitem_keychain_read(const std::string&) {
 
 #endif
 
+// ---- the reads of the certificates plugin's discover action (ADR-3010) ----------------------------------
+// One exported function each, on detail::bounded_single_flight through win::detail::run_bounded_read, with its
+// own never-destroyed slot: a hung read pins one worker of its own kind and never takes a slot of another
+// read or of the shared bounded_call ceiling.
+
+namespace {
+
+SingleFlightSlot& g_keychain_page_slot = win::detail::new_slot();
+SingleFlightSlot& g_keychain_list_slot = win::detail::new_slot();
+SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
+
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+
+[[nodiscard]] std::string sha256_of(const unsigned char* data, std::size_t len) {
+    return yuzu::shared::sha256_hex(std::string_view(reinterpret_cast<const char*>(data), len));
+}
+
+/// The text of a CFString, whole, or over the field bound (refused whole, never cut inside a character, with its UTF-8
+/// length). The length is asked of CoreFoundation with no buffer, so the size a hostile string asks for is never built.
+[[nodiscard]] detail::FieldText cfstring_text(CFTypeRef value) {
+    detail::FieldText out;
+    if (value == nullptr || CFGetTypeID(value) != CFStringGetTypeID())
+        return out;
+    const auto str = static_cast<CFStringRef>(value);
+    const CFIndex length = CFStringGetLength(str);
+    if (length <= 0)
+        return out;
+    CFIndex octets = 0;
+    if (CFStringGetBytes(str, CFRangeMake(0, length), kCFStringEncodingUTF8, 0, false, nullptr, 0, &octets) != length)
+        return out; // not every character has a UTF-8 form: no text
+    out.length = static_cast<std::uint64_t>(octets);
+    if (!detail::fits_field_bound(out.length)) {
+        out.state = detail::FieldText::State::over_bound;
+        return out;
+    }
+    out.text.resize(static_cast<std::size_t>(octets));
+    CFIndex used = 0;
+    if (CFStringGetBytes(str, CFRangeMake(0, length), kCFStringEncodingUTF8, 0, false,
+                         reinterpret_cast<UInt8*>(out.text.data()), octets, &used) != length || used != octets) {
+        out.text.clear();
+        out.length = 0;
+        return out;
+    }
+    out.state = detail::FieldText::State::whole;
+    return out;
+}
+
+[[nodiscard]] std::optional<std::int64_t> cfdate_epoch(CFTypeRef value) {
+    if (value == nullptr || CFGetTypeID(value) != CFDateGetTypeID())
+        return std::nullopt;
+    return static_cast<std::int64_t>(CFDateGetAbsoluteTime(static_cast<CFDateRef>(value)) +
+                                     kCFAbsoluteTimeIntervalSince1970);
+}
+
+[[nodiscard]] std::string cfdata_hex(CFTypeRef value) {
+    if (value == nullptr || CFGetTypeID(value) != CFDataGetTypeID())
+        return {};
+    static constexpr char kDigits[] = "0123456789abcdef";
+    const auto data = static_cast<CFDataRef>(value);
+    const UInt8* p = CFDataGetBytePtr(data);
+    std::string out;
+    for (CFIndex i = 0; i < CFDataGetLength(data); ++i) {
+        out += kDigits[p[i] >> 4];
+        out += kDigits[p[i] & 0xF];
+    }
+    return out;
+}
+
+[[nodiscard]] std::optional<std::int64_t> cfnumber_i64(CFTypeRef value) {
+    std::int64_t v = 0;
+    if (value == nullptr || CFGetTypeID(value) != CFNumberGetTypeID() ||
+        !CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &v))
+        return std::nullopt;
+    return v;
+}
+
+/// The items of a SecItemCopyMatching result: an array, or (defensively) one item.
+[[nodiscard]] std::vector<CFTypeRef> result_items(CFTypeRef result) {
+    std::vector<CFTypeRef> items;
+    if (CFGetTypeID(result) == CFArrayGetTypeID()) {
+        const auto array = static_cast<CFArrayRef>(result);
+        for (CFIndex i = 0; i < CFArrayGetCount(array); ++i)
+            items.push_back(CFArrayGetValueAtIndex(array, i));
+    } else {
+        items.push_back(result);
+    }
+    return items;
+}
+
+/// A certificate's encoded bytes as the CFData that holds them (one copy, made by Security.framework). The
+/// object is hashed and measured in place; a std::vector is built only for an object within the bound, so an
+/// over-bound object is never copied a second time.
+[[nodiscard]] ScopedCFRef<CFDataRef> certificate_data(CFTypeRef ref) {
+    ScopedCFRef<CFDataRef> data(SecCertificateCopyData(static_cast<SecCertificateRef>(const_cast<void*>(ref))));
+    if (!data || CFDataGetLength(data.get()) <= 0)
+        return ScopedCFRef<CFDataRef>();
+    return data;
+}
+
+[[nodiscard]] std::size_t data_size(const ScopedCFRef<CFDataRef>& data) {
+    return data ? static_cast<std::size_t>(CFDataGetLength(data.get())) : 0;
+}
+
+[[nodiscard]] std::string data_sha256(const ScopedCFRef<CFDataRef>& data) {
+    return sha256_of(CFDataGetBytePtr(data.get()), data_size(data));
+}
+
+[[nodiscard]] std::vector<unsigned char> data_copy(const ScopedCFRef<CFDataRef>& data) {
+    const UInt8* p = CFDataGetBytePtr(data.get());
+    return {p, p + data_size(data)};
+}
+
+/// The public key hashes of the private keys in `keychain`, and how the list answered: read whole, cut at the page bound
+/// (the first kMaxKeychainPageCerts are kept), or not read. Attributes only: kSecReturnAttributes on kSecClassKey,
+/// never a reference or data, so no key is read.
+struct KeyHashes {
+    std::set<std::string> hashes;
+    detail::KeyListAnswer answer = detail::KeyListAnswer::failed;
+};
+
+[[nodiscard]] KeyHashes private_key_hashes(SecKeychainRef keychain) {
+    KeyHashes out;
+    const void* values[] = {keychain};
+    ScopedCFRef<CFArrayRef> list(CFArrayCreate(nullptr, values, 1, &kCFTypeArrayCallBacks));
+    ScopedCFRef<CFMutableDictionaryRef> query(CFDictionaryCreateMutable(
+        nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    if (!list || !query)
+        return out;
+    CFDictionarySetValue(query.get(), kSecClass, kSecClassKey);
+    CFDictionarySetValue(query.get(), kSecAttrKeyClass, kSecAttrKeyClassPrivate);
+    CFDictionarySetValue(query.get(), kSecMatchSearchList, list.get());
+    if (!set_match_limit(query.get(), kMaxKeychainPageCerts))
+        return out;
+    CFDictionarySetValue(query.get(), kSecReturnAttributes, kCFBooleanTrue);
+    CFTypeRef raw = nullptr;
+    const OSStatus rc = SecItemCopyMatching(query.get(), &raw);
+    if (rc == errSecItemNotFound) {
+        out.answer = detail::KeyListAnswer::whole;
+        return out;
+    }
+    if (rc != errSecSuccess || raw == nullptr)
+        return out;
+    ScopedCFRef<CFTypeRef> result(raw);
+    std::vector<CFTypeRef> items = result_items(result.get());
+    const detail::ListCut keys = detail::cut_list(items.size(), kMaxKeychainPageCerts);
+    out.answer = keys.cut ? detail::KeyListAnswer::cut : detail::KeyListAnswer::whole;
+    items.resize(keys.used);
+    for (CFTypeRef item : items)
+        if (CFGetTypeID(item) == CFDictionaryGetTypeID())
+            if (auto h = cfdata_hex(CFDictionaryGetValue(static_cast<CFDictionaryRef>(item), kSecAttrApplicationLabel));
+                !h.empty())
+                out.hashes.insert(std::move(h));
+    return out;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+KeychainPage keychain_page_raw(const std::string& keychain_path, const std::string& floor_id, std::size_t max_items,
+                               std::size_t max_bytes) {
+    KeychainPage page;
+    page.status = BoundedStatus::Completed;
+    page.keychain = KeychainReadStatus::OpenFailed;
+
+    SecKeychainRef raw_keychain = nullptr;
+    OSStatus rc = SecKeychainOpen(keychain_path.c_str(), &raw_keychain);
+    if (rc != errSecSuccess || !raw_keychain) {
+        page.detail = "SecKeychainOpen failed (" + std::to_string(rc) + ")";
+        return page;
+    }
+    ScopedCFRef<SecKeychainRef> keychain(raw_keychain);
+    // SecKeychainOpen does not validate the path (see secitem_keychain_read): the status call does.
+    SecKeychainStatus kstatus = 0;
+    rc = SecKeychainGetStatus(keychain.get(), &kstatus);
+    if (rc != errSecSuccess) {
+        page.detail = "SecKeychainGetStatus failed (" + std::to_string(rc) + ")";
+        return page;
+    }
+    const bool readable = keychain_status_readable(static_cast<std::uint32_t>(kstatus));
+
+    const void* keychain_values[] = {keychain.get()};
+    ScopedCFRef<CFArrayRef> search_list(CFArrayCreate(nullptr, keychain_values, 1, &kCFTypeArrayCallBacks));
+    ScopedCFRef<CFMutableDictionaryRef> query(CFDictionaryCreateMutable(
+        nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    if (!search_list || !query) {
+        page.detail = "CoreFoundation allocation failed";
+        return page;
+    }
+    CFDictionarySetValue(query.get(), kSecClass, kSecClassCertificate);
+    CFDictionarySetValue(query.get(), kSecMatchSearchList, search_list.get());
+    if (!set_match_limit(query.get(), kMaxKeychainPageCerts)) {
+        page.detail = "CoreFoundation allocation failed";
+        return page;
+    }
+    CFDictionarySetValue(query.get(), kSecReturnRef, kCFBooleanTrue);
+    CFDictionarySetValue(query.get(), kSecReturnAttributes, kCFBooleanTrue);
+    CFTypeRef raw_result = nullptr;
+    rc = SecItemCopyMatching(query.get(), &raw_result);
+    if (rc == errSecItemNotFound) {
+        page.keychain = classify_empty_query(readable);
+        return page;
+    }
+    if (rc != errSecSuccess || !raw_result) {
+        page.detail = "SecItemCopyMatching failed (" + std::to_string(rc) + ")";
+        return page;
+    }
+    ScopedCFRef<CFTypeRef> result(raw_result);
+    page.keychain = KeychainReadStatus::Completed;
+
+    // the one result array is a snapshot: ids first, in bounded memory, then the page's items
+    std::vector<CFTypeRef> items = result_items(result.get());
+    const detail::ListCut listed = detail::cut_list(items.size(), kMaxKeychainPageCerts);
+    page.capped = listed.cut;
+    items.resize(listed.used);
+    const auto cert_of = [](CFTypeRef item) -> CFTypeRef {
+        if (CFGetTypeID(item) == CFDictionaryGetTypeID())
+            return CFDictionaryGetValue(static_cast<CFDictionaryRef>(item), kSecValueRef);
+        return item;
+    };
+    std::vector<detail::PageCandidate> candidates;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const CFTypeRef cert = cert_of(items[i]);
+        if (cert == nullptr)
+            continue;
+        const auto der = certificate_data(cert);
+        if (!der)
+            continue;
+        candidates.push_back({data_sha256(der), data_size(der), i});
+    }
+    const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes);
+    page.more = plan.more;
+    if (plan.selected.empty())
+        return page;
+
+    const KeyHashes key_hashes = private_key_hashes(keychain.get());
+    for (std::size_t n = 0; n < plan.selected.size(); ++n) {
+        const CFTypeRef item = items[plan.selected[n]];
+        const CFTypeRef cert = cert_of(item);
+        KeychainItem out;
+        const auto der = certificate_data(cert);
+        if (der) {
+            out.id = data_sha256(der);
+            out.der_len = data_size(der);
+        } else {
+            out.id = sha256_of(nullptr, 0);
+        }
+        out.dup_index = plan.dup[n];
+        if (data_size(der) > kMaxKeychainObjectBytes)
+            out.over_object_bound = true;
+        else if (der)
+            out.der = data_copy(der);
+        if (CFGetTypeID(item) == CFDictionaryGetTypeID()) {
+            const auto dict = static_cast<CFDictionaryRef>(item);
+            detail::FieldText label = cfstring_text(CFDictionaryGetValue(dict, kSecAttrLabel));
+            out.label_length = label.length;
+            out.label_over_bound = label.state == detail::FieldText::State::over_bound;
+            out.label = std::move(label.text);
+            out.created = cfdate_epoch(CFDictionaryGetValue(dict, kSecAttrCreationDate));
+            out.modified = cfdate_epoch(CFDictionaryGetValue(dict, kSecAttrModificationDate));
+            const std::string public_hash = cfdata_hex(CFDictionaryGetValue(dict, kSecAttrPublicKeyHash));
+            out.key_association = detail::key_association_of(key_hashes.answer, !public_hash.empty(),
+                                                             key_hashes.hashes.contains(public_hash));
+        }
+        page.items.push_back(std::move(out));
+    }
+    return page;
+}
+
+KeychainList keychain_list_raw() {
+    KeychainList out;
+    out.status = BoundedStatus::Completed;
+    for (const SecPreferencesDomain domain : {kSecPreferencesDomainSystem, kSecPreferencesDomainCommon}) {
+        CFArrayRef raw = nullptr;
+        const OSStatus rc = SecKeychainCopyDomainSearchList(domain, &raw);
+        if (rc != errSecSuccess || raw == nullptr) {
+            if (out.os_status == 0)
+                out.os_status = rc;
+            continue;
+        }
+        ScopedCFRef<CFArrayRef> list(raw);
+        for (CFIndex i = 0; i < CFArrayGetCount(list.get()); ++i) {
+            const auto keychain = static_cast<SecKeychainRef>(const_cast<void*>(CFArrayGetValueAtIndex(list.get(), i)));
+            char path[PATH_MAX] = {};
+            UInt32 length = sizeof path;
+            if (SecKeychainGetPath(keychain, &length, path) != errSecSuccess || length == 0 || length >= sizeof path)
+                continue;
+            std::string p(path, length);
+            if (std::ranges::find(out.paths, p) != out.paths.end())
+                continue;
+            if (out.paths.size() >= kMaxKeychainListPaths) {
+                out.truncated = true;
+                return out;
+            }
+            out.paths.push_back(std::move(p));
+        }
+    }
+    return out;
+}
+
+/// One trust-settings constraint dictionary as (key, value) texts, by the SDK's own key names.
+/// A policy string or OID over the field bound sets `cut`: that constraint is not whole.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> constraint_pairs(CFDictionaryRef dict, bool& cut) {
+    std::vector<std::pair<std::string, std::string>> kv;
+    const auto number = [&](CFStringRef key, const char* name) {
+        if (const auto v = cfnumber_i64(CFDictionaryGetValue(dict, key)))
+            kv.emplace_back(name, std::to_string(*v));
+    };
+    number(kSecTrustSettingsResult, "result");
+    number(kSecTrustSettingsKeyUsage, "key_usage");
+    number(kSecTrustSettingsAllowedError, "allowed_error");
+    cut = detail::add_constraint_text(kv, "policy_string", cfstring_text(CFDictionaryGetValue(dict, kSecTrustSettingsPolicyString))) || cut;
+    if (CFDictionaryGetValue(dict, kSecTrustSettingsApplication) != nullptr)
+        kv.emplace_back("application", "present");
+    if (const void* policy = CFDictionaryGetValue(dict, kSecTrustSettingsPolicy)) {
+        ScopedCFRef<CFDictionaryRef> props(SecPolicyCopyProperties(static_cast<SecPolicyRef>(const_cast<void*>(policy))));
+        if (props)
+            cut = detail::add_constraint_text(kv, "policy", cfstring_text(CFDictionaryGetValue(props.get(), kSecPolicyOid))) || cut;
+    }
+    return kv;
+}
+
+TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floor_id, std::size_t max_items,
+                                     std::size_t max_bytes) {
+    TrustSettingsRead out;
+    out.status = BoundedStatus::Completed;
+    const SecTrustSettingsDomain sdomain =
+        domain == TrustDomain::System ? kSecTrustSettingsDomainSystem : kSecTrustSettingsDomainAdmin;
+    CFArrayRef raw = nullptr;
+    const OSStatus rc = SecTrustSettingsCopyCertificates(sdomain, &raw);
+    if (rc == errSecNoTrustSettings)
+        return out; // no certificate carries settings in this domain: a complete, empty answer
+    if (rc != errSecSuccess || raw == nullptr) {
+        out.os_status = rc;
+        out.detail = "SecTrustSettingsCopyCertificates failed (" + std::to_string(rc) + ")";
+        return out;
+    }
+    ScopedCFRef<CFArrayRef> certs(raw);
+    const detail::ListCut listed = detail::cut_list(static_cast<std::size_t>(CFArrayGetCount(certs.get())), kMaxKeychainPageCerts);
+    out.capped = listed.cut;
+    const CFIndex count = static_cast<CFIndex>(listed.used);
+    std::vector<detail::PageCandidate> candidates;
+    for (CFIndex i = 0; i < count; ++i) {
+        const auto der = certificate_data(CFArrayGetValueAtIndex(certs.get(), i));
+        if (der)
+            candidates.push_back({data_sha256(der), data_size(der), static_cast<std::size_t>(i)});
+    }
+    const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes);
+    out.more = plan.more;
+    for (std::size_t n = 0; n < plan.selected.size(); ++n) {
+        const CFTypeRef cert = CFArrayGetValueAtIndex(certs.get(), static_cast<CFIndex>(plan.selected[n]));
+        TrustSettingsItem item;
+        const auto der = certificate_data(cert);
+        if (der) {
+            item.id = data_sha256(der);
+            item.der_len = data_size(der);
+        } else {
+            item.id = sha256_of(nullptr, 0);
+        }
+        item.dup_index = plan.dup[n];
+        if (data_size(der) > kMaxKeychainObjectBytes)
+            item.over_object_bound = true;
+        else if (der)
+            item.der = data_copy(der);
+        CFArrayRef raw_settings = nullptr;
+        const OSStatus src = SecTrustSettingsCopyTrustSettings(static_cast<SecCertificateRef>(const_cast<void*>(cert)),
+                                                               sdomain, &raw_settings);
+        if (src != errSecSuccess || raw_settings == nullptr) {
+            item.settings_unreadable = true;
+        } else {
+            ScopedCFRef<CFArrayRef> settings(raw_settings);
+            std::vector<std::vector<std::pair<std::string, std::string>>> dictionaries;
+            for (CFIndex k = 0; k < CFArrayGetCount(settings.get()); ++k) {
+                const CFTypeRef d = CFArrayGetValueAtIndex(settings.get(), k);
+                if (CFGetTypeID(d) == CFDictionaryGetTypeID())
+                    dictionaries.push_back(constraint_pairs(static_cast<CFDictionaryRef>(d), item.constraint_over_bound));
+            }
+            item.constraints = detail::flatten_trust_settings(dictionaries, &item.constraint_over_bound);
+        }
+        out.items.push_back(std::move(item));
+    }
+    return out;
+}
+
+#pragma clang diagnostic pop
+
+#else // no Security framework: the reads exist, and say so
+
+KeychainPage keychain_page_raw(const std::string&, const std::string&, std::size_t, std::size_t) {
+    KeychainPage page;
+    page.status = BoundedStatus::Completed;
+    page.keychain = KeychainReadStatus::OpenFailed;
+    page.detail = "Security framework unavailable in this build";
+    return page;
+}
+
+KeychainList keychain_list_raw() {
+    KeychainList out;
+    out.status = BoundedStatus::Completed;
+    out.os_status = -1;
+    return out;
+}
+
+TrustSettingsRead trust_settings_raw(TrustDomain, const std::string&, std::size_t, std::size_t) {
+    TrustSettingsRead out;
+    out.status = BoundedStatus::Completed;
+    out.os_status = -1;
+    out.detail = "Security framework unavailable in this build";
+    return out;
+}
+
+#endif
+
+} // namespace
+
 // The shared status-mapping logic is detail::bounded_keychain_call
 // (keychain_read.hpp, header-only). Both callers below instantiate it with a
 // TU-local lambda, so every byte the detached thread runs -- the lambda, its
@@ -235,6 +669,48 @@ KeychainReadResult read_keychain_bounded_for_test(const std::string& keychain_pa
     return detail::bounded_keychain_call(timeout, [read, keychain_path]() -> KeychainReadResult {
         return read(keychain_path);
     });
+}
+
+// The driver is instantiated here so every byte a detached thread runs is agent-core text.
+
+KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const std::string& floor_id,
+                                        std::size_t max_items, std::size_t max_bytes,
+                                        std::chrono::milliseconds deadline) {
+    // The worker owns copies of the request: it can outlive this call.
+    return win::detail::run_bounded_read<KeychainPage>(
+        g_keychain_page_slot, deadline, "keychain_page",
+        [path = keychain_path, floor = floor_id, max_items, max_bytes] {
+            return keychain_page_raw(path, floor, max_items, max_bytes);
+        });
+}
+
+KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline) {
+    return win::detail::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list",
+                                                       [] { return keychain_list_raw(); });
+}
+
+TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
+                                                   std::size_t max_items, std::size_t max_bytes,
+                                                   std::chrono::milliseconds deadline) {
+    return win::detail::run_bounded_read<TrustSettingsRead>(
+        g_trust_settings_slot, deadline, "trust_settings_page",
+        [domain, floor = floor_id, max_items, max_bytes] { return trust_settings_raw(domain, floor, max_items, max_bytes); });
+}
+
+KeychainPage read_keychain_page_bounded_for_test(std::chrono::milliseconds deadline,
+                                                 const std::function<KeychainPage()>& reader) {
+    return win::detail::run_bounded_read<KeychainPage>(g_keychain_page_slot, deadline, "keychain_page", reader);
+}
+
+KeychainList read_keychain_search_list_bounded_for_test(std::chrono::milliseconds deadline,
+                                                        const std::function<KeychainList()>& reader) {
+    return win::detail::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list", reader);
+}
+
+TrustSettingsRead read_trust_settings_page_bounded_for_test(std::chrono::milliseconds deadline,
+                                                            const std::function<TrustSettingsRead()>& reader) {
+    return win::detail::run_bounded_read<TrustSettingsRead>(g_trust_settings_slot, deadline, "trust_settings_page",
+                                                            reader);
 }
 
 } // namespace yuzu::agent
