@@ -23,9 +23,9 @@ Four fact actions each answer exactly one `key|value` row and a typed result sta
 - `last_boot` — the boot time in unix seconds: `btime` from `/proc/stat` (Linux), `KERN_BOOTTIME` (macOS, the same helper `uptime` uses), `SystemTimeOfDayInformation` boot time less its bias (Windows). It does not drift between reads.
 - `install_date` — unix seconds: the registry `InstallDate` (Windows), the birth time of `/` through `statx(2)` (Linux) and of `/var/db/.AppleSetupDone` (macOS). The Linux and macOS values are not installer records (see the caveats).
 
-Every Windows registry read goes through agent-core's bounded `read_hklm_values`, so a stalled registry cannot hold a dispatch worker. A registry value is read as present, absent (not found) or failed, and a failed value is never read as absent: a refused `InstallDate` is `-` with a constrained status, not "no install date", and a refused `DisplayVersion` does not fall through to `ReleaseId`. `os_name` and `os_build` keep their literal fallbacks (`Windows`, `unknown`) for an absent or failed value; a read that does not complete writes no row and returns 1.
+Every Windows registry read goes through agent-core's bounded `read_hklm_values`, so a stalled registry cannot hold a dispatch worker. A registry value is read as present, absent (not found) or failed, and a failed value is never read as absent: a refused `InstallDate` is `-` with a constrained status, not "no install date", and a refused `DisplayVersion` does not fall through to `ReleaseId`. `os_name` and `os_build` answer their literal fallbacks (`Windows`, `unknown`) for an absent or failed value; a read that does not complete writes no row and returns 1.
 
-Every leg is native in-process (ADR-3002 rung 1, zero subprocesses). The plugin does not persist OS identity as a typed daily-sync inventory record. `os_name`, `os_version`, `os_build` and `os_arch` are read in process by the `device_ci` daily sync (`sync_source_device_ci.cpp`); the four new actions are not read by it and are on-demand reads only.
+Every leg is native in-process (ADR-3002 rung 1, zero subprocesses). The plugin does not persist OS identity as a typed daily-sync inventory record. `os_name`, `os_version`, `os_build` and `os_arch` are read in process by the `device_ci` daily sync (`sync_source_device_ci.cpp`); `os_display_version`, `timezone`, `last_boot` and `install_date` are not read by it and are on-demand reads only.
 
 ```mermaid
 flowchart LR
@@ -69,7 +69,7 @@ No action takes parameters.
 
 ### Outputs
 
-Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (unlike a multi-row action, each call emits one fixed set of known keys). A key is always present. The five original actions write the literal `unknown` for a value they could not read. A fact action (`os_display_version`, `timezone`, `last_boot`, `install_date`) writes exactly one row and writes `-` for a value it could not read or that the system does not define; its value cannot add a column or a row (a pipe is escaped, a line break is a space). The `last_boot` row key is `last_boot_epoch` and the `install_date` row key is `install_date_epoch`.
+Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (unlike a multi-row action, each call emits one fixed set of known keys). A key is always present. `os_name`, `os_version`, `os_build`, `os_arch` and `uptime` write a literal for a value they could not read (`unknown`, or the bare OS name for `os_name`). A fact action (`os_display_version`, `timezone`, `last_boot`, `install_date`) writes exactly one row and writes `-` for a value it could not read or that the system does not define; its value cannot add a column or a row (a pipe is escaped, a line break is a space). The `last_boot` row key is `last_boot_epoch` and the `install_date` row key is `install_date_epoch`.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 **`device.os_info.os_arch` — `os_arch`**
@@ -107,7 +107,7 @@ Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (
 
 ### Result status
 
-The five original actions set no typed status; the agent records `UNDECLARED`. The four fact actions set one on every call and return 0.
+`os_name`, `os_version`, `os_build`, `os_arch` and `uptime` set no typed status; the agent records `UNDECLARED`. `os_display_version`, `timezone`, `last_boot` and `install_date` set one on every call and return 0.
 
 | Status | Completeness | Provenance | When |
 |---|---|---|---|
