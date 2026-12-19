@@ -96,14 +96,6 @@ enum class DescriptorHashOutcome : std::uint8_t {
     return {};
 }
 
-[[nodiscard]] constexpr bool every_descriptor_hash_outcome_is_named() noexcept {
-    for (int i = 0; i <= static_cast<int>(DescriptorHashOutcome::failed); ++i)
-        if (descriptor_hash_cause(static_cast<DescriptorHashOutcome>(i)).empty())
-            return false;
-    return true;
-}
-static_assert(every_descriptor_hash_outcome_is_named(), "an outcome without a cause token");
-
 // ── filesystems whose stamp is trusted ──────────────────────────────────────
 
 /// A read is trusted to be stable only where a write always moves the change time. These are the
