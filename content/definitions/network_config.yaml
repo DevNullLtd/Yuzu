@@ -69,7 +69,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: kind
         type: string
-        description: "What the OS declares the adapter to be, from its interface type or driver family and never from its name on Windows or Linux. Windows maps the ifType (Ethernet and Wi-Fi: ethernet; loopback; tunnel; ppp; virtual) and never answers vpn, so a VPN client reads as tunnel, ppp or virtual by how its driver registers. Linux maps the rtnetlink driver kind (wireguard, xfrm, ovpn, vti: vpn; tun, gre, ipip, sit, vxlan, geneve and the other encapsulations: tunnel, a tap device virtual; ppp; any other driver kind: virtual) and, with no driver kind, the link type. macOS maps the link-layer type and, for the unnamed IFT_OTHER type, the kernel's unit-name family (utun: tunnel, ipsec: vpn). Values: ethernet, loopback, tunnel, vpn, ppp, virtual, other."
+        description: "What the OS declares the adapter to be, from its interface type or driver family and never from its name on Windows or Linux. Windows maps the ifType (Ethernet and Wi-Fi: ethernet; loopback; tunnel; ppp; virtual) and never answers vpn, so a VPN client reads as tunnel, ppp or virtual by how its driver registers. Linux maps the rtnetlink driver kind (wireguard, xfrm, ovpn, vti: vpn; tun, gre, ipip, sit, vxlan, geneve and the other encapsulations: tunnel, a tap device virtual; ppp; any other driver kind: virtual) and, with no driver kind, the link type. macOS maps the interface type (if_data ifi_type: a bridge, VLAN or link aggregate is virtual) and, for the unnamed IFT_OTHER type, the kernel's unit-name family (utun: tunnel, ipsec: vpn). The two Windows status rows (a failed read and an empty list) carry '-' in this column. Values: ethernet, loopback, tunnel, vpn, ppp, virtual, other."
         example: "tunnel"
         platforms: [windows, linux, darwin]
     aggregation:
@@ -132,7 +132,7 @@ spec:
     columns:
       - name: adapter
         type: string
-        description: "Adapter name the address belongs to (same name as the adapters action's name field). Values: free text."
+        description: "Adapter name the address belongs to (same name as the adapters action's name field). A '|' in the name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: free text."
         example: "en0"
         platforms: [windows, linux, darwin]
       - name: address
@@ -210,7 +210,7 @@ spec:
     columns:
       - name: adapter
         type: string
-        description: "Adapter owning this resolver on Windows; Linux and macOS report the system-wide resolver list under the literal value 'system' (resolv.conf and SCDynamicStore are not per-adapter). Values: adapter name (Windows), or the literal 'system' (Linux, macOS)."
+        description: "Adapter owning this resolver on Windows; Linux and macOS report the system-wide resolver list under the literal value 'system' (resolv.conf and SCDynamicStore are not per-adapter). A '|' in a Windows adapter name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: adapter name (Windows), or the literal 'system' (Linux, macOS)."
         example: "system"
         platforms: [windows, linux, darwin]
       - name: server
@@ -475,7 +475,7 @@ spec:
     columns:
       - name: interface
         type: string
-        description: "Owning network interface name; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no interface field. Values: interface name, or '-' (macOS, always)."
+        description: "Owning network interface name; always '-' on macOS, where the PF_ROUTE RTF_LLINFO dump carries no interface field. A '|' in an interface name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: interface name, or '-' (macOS, always)."
         example: "Ethernet"
         platforms: [windows, linux, darwin]
       - name: ip_address
