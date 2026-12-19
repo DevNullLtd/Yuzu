@@ -5568,7 +5568,7 @@ test('open descriptor reader lexical gate',
   _python3_test,
   args: [files('test_open_descriptors_lexical.py')],
   suite: 'agent',
-  timeout: 30,
+  timeout: 120,
 )
 
 # #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are

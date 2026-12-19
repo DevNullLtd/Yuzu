@@ -41,6 +41,7 @@ source text:
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
 """
+import functools
 import pathlib
 import re
 import sys
@@ -48,6 +49,10 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cpp_lex_helper as lexh  # noqa: E402
+
+
+# The self-checks lex the same few sources thousands of times: one lexing per distinct text and mode.
+lex = functools.lru_cache(maxsize=None)(lexh.lex)
 
 TU = "agents/core/src/open_descriptor_read.cpp"
 WIN_TU = "agents/core/src/open_descriptor_read_win.cpp"
@@ -398,8 +403,8 @@ def snapshot_findings(ident: str) -> list[str]:
 def win_findings(win: str) -> list[str]:
     """The Windows TU's call shapes. The argument is its source text."""
     out = []
-    code = lexh.lex(win)
-    ident = lexh.lex(win, keep_strings=False)
+    code = lex(win)
+    ident = lex(win, keep_strings=False)
 
     def once(pattern, what: str, text: str = ident, jobs: int = 1):
         """`jobs` is how many probe jobs the TU has that make the call: the listing's and the reopen's."""
@@ -800,8 +805,8 @@ HASH_WIN_REMEMBER = re.compile(r"g_action_cache\.remember\s*\(\s*token\s*,\s*sh:
 def hash_findings(hash_tu: str) -> list[str]:
     """The descriptor hash TU's call shapes. The argument is its source text; comments are not matched."""
     out = []
-    code = lexh.lex(hash_tu)
-    ident = lexh.lex(hash_tu, keep_strings=False)
+    code = lex(hash_tu)
+    ident = lex(hash_tu, keep_strings=False)
 
     def once(pattern, what: str, text: str = ident, n: int = 1):
         if len(re.findall(pattern, text)) != n:
@@ -1029,9 +1034,9 @@ def scope_findings(shared: dict[str, str], others: dict[str, str]) -> list[str]:
     """`others` is every source under agents/ that names a duplication, the Windows TU apart."""
     out = []
     for name in PORTABLE:
-        for m in WINDOWS_TEXT.finditer(lexh.lex(shared[name], keep_strings=False)):
+        for m in WINDOWS_TEXT.finditer(lex(shared[name], keep_strings=False)):
             out.append(f"{name}: a portable header names {m.group(0)}")
-    lane = lexh.lex(shared[LANE], keep_strings=False)
+    lane = lex(shared[LANE], keep_strings=False)
     for m in LANE_BANS.finditer(lane):
         out.append(f"{LANE}: names {m.group(0)}")
     if len(LANE_DETACH.findall(lane)) != 1:
@@ -1040,13 +1045,13 @@ def scope_findings(shared: dict[str, str], others: dict[str, str]) -> list[str]:
         out.append(f"{LANE}: a job is made once, only after the lane admitted it")
     if len(LANE_RESERVATION.findall(lane)) != 1:
         out.append(f"{LANE}: the cap counts the parked threads and the asks in flight together")
-    for path in INCLUDE.findall(lexh.lex(shared[LANE])):
+    for path in INCLUDE.findall(lex(shared[LANE])):
         if "." in path or "/" in path:
             out.append(f"{LANE}: includes {path}: the lane is std only")
     for name, src in others.items():
-        for m in FOREIGN_RIGHT.finditer(lexh.lex(src)):
+        for m in FOREIGN_RIGHT.finditer(lex(src)):
             out.append(f"{name}: names {m.group(1)}: only {WIN_TU} reaches another process's handles")
-        if FOREIGN_SOURCE.search(lexh.lex(src, keep_strings=False)):
+        if FOREIGN_SOURCE.search(lex(src, keep_strings=False)):
             out.append(f"{name}: duplicates a handle from another process: only {WIN_TU} may")
     return out
 
@@ -1111,8 +1116,8 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
     out = []
     sources = {TU: tu, PUBLIC: public, **shared}
     for name, src in sources.items():
-        code = lexh.lex(src)
-        ident = lexh.lex(src, keep_strings=False)
+        code = lex(src)
+        ident = lex(src, keep_strings=False)
         for m in BANS.finditer(ident):
             out.append(f"{name}: names {m.group(1)}")
         for m in MACH_INCLUDE.finditer(code):
@@ -1143,9 +1148,9 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
             for m in SEAM.finditer(code):
                 out.append(f"{name}: names the test seam ({m.group(0)})")
 
-    ident = lexh.lex(tu, keep_strings=False)
+    ident = lex(tu, keep_strings=False)
     for src_name, src in ((TU, tu), (PUBLIC, public)):
-        for m in LINUX_BARE.finditer(lexh.lex(src, keep_strings=False)):
+        for m in LINUX_BARE.finditer(lex(src, keep_strings=False)):
             out.append(f"{src_name}: calls {m.group(1)} (a descriptor is described, never opened or read)")
     for m in OWN_WALK.finditer(ident):
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
@@ -1174,7 +1179,7 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: the Windows leg must forward `only, started, deadline` as given, written once")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
-    if len(MOUNTINFO_NAME.findall(lexh.lex(tu))) != 1:
+    if len(MOUNTINFO_NAME.findall(lex(tu))) != 1:
         out.append(f'{TU}: "mountinfo" must be named exactly once, as the input of the hidepid judge')
     if len(NAMED_PID_HIDEPID.findall(ident)) != 1:
         out.append(f"{TU}: an unopened pid must be settled with `only && absent ? own_proc_visibility(...) "
@@ -1183,17 +1188,17 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
 
-    included = set(INCLUDE.findall(lexh.lex(public)))
+    included = set(INCLUDE.findall(lex(public)))
     if included != PUBLIC_INCLUDES:
         out.append(f"{PUBLIC}: includes {sorted(included)}, not exactly {sorted(PUBLIC_INCLUDES)}")
-    public_ident = lexh.lex(public, keep_strings=False)
+    public_ident = lex(public, keep_strings=False)
     for m in HEADER_BANS.finditer(public_ident):
         out.append(f"{PUBLIC}: names {m.group(1)}")
     if DEFAULT_ARGUMENT.search(public_ident):
         out.append(f"{PUBLIC}: read_open_descriptors has a default argument")
 
     for name, src in plugins.items():
-        code = lexh.lex(src)
+        code = lex(src)
         for m in SEAM.finditer(code):
             out.append(f"{name}: a plugin names the test seam ({m.group(0)})")
         if name not in READER_ALLOWED:
