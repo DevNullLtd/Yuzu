@@ -123,6 +123,8 @@ agent_test_() ->
        fun a_row_changed_while_the_rebind_reads_is_read_again/0},
       {"R3 (mirror of G8-4 A): while the registry is silent (owner mid-restart, or the registry down) an OLDER session's entry given up over the LIVE session's row does not turn that row into the older session's: the returning owner still holds it",
        fun a_silent_registry_does_not_let_an_older_entry_take_the_live_row/0},
+      {"R3 (qe8-2): a row that changes under every registry read is read three times, then left as it is (no loop, no overwrite)",
+       fun a_row_that_changes_under_every_read_is_read_three_times_then_left/0},
       {"R3 (G8-4 A): a give-up of an entry whose session the registry does not name (its owner is mid-restart) keeps an older session's row owed for whichever session returns (the row takes no session), so the older session's stale clause cannot delete it with nothing owed",
        fun a_give_up_while_the_owner_restarts_keeps_the_row_owed/0},
       {"plan 3.2: a new session clears the owed row an earlier one of the agent left (a reconnect resends the agent's copy)",
@@ -999,6 +1001,40 @@ a_row_changed_while_the_rebind_reads_is_read_again() ->
             #{hold_id := HoldId} = yuzu_gw_guardian_store:owed(AgentId),
             receive {send_command, #{command_id := HoldId, action := <<"hold">>}} -> ok
             after 1000 -> ?assert(false, no_hold_for_the_live_session) end
+        after
+            catch meck:unload(yuzu_gw_registry),
+            stop_agent(Pid)
+        end
+    end).
+
+%% R3 (qe8-2, the retry bound): a row that changes under every read (the older session raises it each
+%% time the registry is asked) is read again only ?OWE_TRIES (3) times and is then left as it is: the
+%% give-up neither loops nor writes over a row it did not read. Exactly three registry reads.
+a_row_that_changes_under_every_read_is_read_three_times_then_left() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3-8">>, self()),
+        SLive = <<"sess-r3-8">>,
+        SOld = <<"sess-r3-8-old">>,
+        Up = fun(S) -> #{session => S, peer => <<"10.0.0.1">>, from => upstream} end,
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, Up(SOld), 0, undefined),
+        Test = self(),
+        Calls = atomics:new(1, []),
+        meck:new(yuzu_gw_registry, [passthrough, no_link]),
+        try
+            meck:expect(yuzu_gw_registry, lookup_local_session,
+                        fun(A) when A =:= AgentId, self() =:= Test ->
+                                N = atomics:add_get(Calls, 1, 1),
+                                {ok, raised, _} = yuzu_gw_guardian_store:mark(AgentId, Up(SOld), 5 + N,
+                                                                              undefined),
+                                meck:passthrough([A]);
+                           (A) ->
+                                meck:passthrough([A])
+                        end),
+            ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Up(SLive)),
+            ?assertEqual(3, atomics:get(Calls, 1)),
+            %% left as the older session's row, raised once by each of the three reads
+            ?assertMatch(#{session := SOld, state := owed, gen := 4}, yuzu_gw_guardian_store:owed(AgentId))
         after
             catch meck:unload(yuzu_gw_registry),
             stop_agent(Pid)
