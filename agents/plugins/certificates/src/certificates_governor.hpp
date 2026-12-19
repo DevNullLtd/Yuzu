@@ -231,24 +231,19 @@ inline void log_load(std::string_view action, const yuzu::shared::file_search::L
     }
 }
 
-/// The line for a call refused because the load reading did not finish: the refusal's one line, in the form of the load
-/// line (log_load), which a refusal by a busy signal writes.
-inline void log_load_unfinished(std::string_view action) noexcept {
-    try {
-        if (!detail::is_log_token(action))
-            action = "unlisted";
-        spdlog::info("certificates: {} device busy, load reading unfinished, answered busy", action);
-    } catch (...) { // NOLINT(bugprone-empty-catch)
-    }
-}
-
 /// The load check's verdict for one admission: `busy` is the tracker's answer, `watch` says whether the reading it judged
-/// finished. A reading that did not finish refuses the call and writes the refusal's line; a busy device's line is
-/// the caller's (log_load).
+/// finished. A reading that did not finish refuses the call and writes the refusal's one line, in the form of the load
+/// line (log_load); a busy device's line is the caller's (log_load).
 [[nodiscard]] inline bool refused_by_load(std::string_view action, bool busy, const LoadWatch& watch) noexcept {
     const bool refused = busy || watch.unfinished();
-    if (refused && !busy)
-        log_load_unfinished(action);
+    if (refused && !busy) {
+        try {
+            if (!detail::is_log_token(action))
+                action = "unlisted";
+            spdlog::info("certificates: {} device busy, load reading unfinished, answered busy", action);
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
     return refused;
 }
 
