@@ -358,10 +358,10 @@ inline void for_each_overlay_layer(std::string_view options, Fn&& fn) {
 /// It reports (1) every mount of a listed network type (is_network_fstype), (2) every `fuse` / `fuse.<suffix>` mount
 /// whose suffix is not a known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a
 /// reader in D state) and (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount
-/// point (the common container case: an overlay over NFS reports its own local type). The third needs the WHOLE
-/// table: the overlay may be listed before its backing mount, so it is decided in finish(). Only an overlay's layers are
-/// kept, decoded, with one offset each, and no more than the table it is fed holds (the reader's own byte bound is its
-/// bound).
+/// point or an overlay of that kind (the common container case: an overlay over NFS reports its own local type). The
+/// third needs the WHOLE table: an overlay may be listed before its backing mount or before the overlay it rests on, so
+/// it is decided in finish(). Only an overlay's layers are kept, decoded, with one offset each, and no more than the
+/// table it is fed holds (the reader's own byte bound is its bound).
 class StrictNetworkMounts {
 public:
     /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
@@ -378,11 +378,32 @@ public:
         }
     }
 
-    /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
+    /// The mount points in table order, then the overlays over a network mount, in the order they join: an overlay
+    /// resting on a network mount, then one resting on that overlay, to any depth. Each round tests the overlays still
+    /// out against only the mount points the round before added, so a (layer, mount point) pair is compared once; it
+    /// ends when a round adds none (a cycle of overlays on no network mount adds none in the first). Ends the rule:
+    /// call it once.
     [[nodiscard]] std::vector<std::string> finish() {
-        for (const auto& ov : overlays_)
-            if (rests_on(ov, out_))
-                out_.push_back(ov.mount_point);
+        std::size_t tried = 0; // out_[0, tried) has been tried against every overlay still out
+        while (tried < out_.size() && !overlays_.empty()) {
+            const std::size_t end = out_.size();
+            const std::span<const std::string> fresh{out_.data() + tried, end - tried};
+            std::vector<std::string> joined;
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < overlays_.size(); ++i) {
+                if (rests_on(overlays_[i], fresh)) {
+                    joined.push_back(std::move(overlays_[i].mount_point));
+                    continue;
+                }
+                if (kept != i)
+                    overlays_[kept] = std::move(overlays_[i]);
+                ++kept;
+            }
+            overlays_.erase(overlays_.begin() + static_cast<std::ptrdiff_t>(kept), overlays_.end());
+            tried = end;
+            for (auto& m : joined)
+                out_.push_back(std::move(m));
+        }
         overlays_.clear();
         return std::move(out_);
     }

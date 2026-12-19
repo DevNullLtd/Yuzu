@@ -1,0 +1,4 @@
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+36 22 0:31 / /outer rw - overlay overlay rw,lowerdir=/inner/l,upperdir=/u2,workdir=/w2
+35 22 0:30 / /inner rw - overlay overlay rw,lowerdir=/mnt/nfs/l,upperdir=/u1,workdir=/w1
+30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw

@@ -443,6 +443,49 @@ TEST_CASE("StrictNetworkMounts: a lowerdir of two empty entries rests on a netwo
           std::vector<std::string>{"/mnt/nfs"});
 }
 
+TEST_CASE("StrictNetworkMounts: an overlay on an overlay on a network mount is reported in every listing order",
+          "[network_fstype][strict]") {
+    const std::string nfs = "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    const std::string inner = "31 22 0:26 / /inner rw - overlay overlay rw,lowerdir=/mnt/nfs/l,upperdir=/u1,workdir=/w1\n";
+    const std::string outer = "32 22 0:27 / /outer rw - overlay overlay rw,lowerdir=/inner/l,upperdir=/u2,workdir=/w2\n";
+    const std::vector<std::string> want{"/mnt/nfs", "/inner", "/outer"};
+    std::vector<const std::string*> lines{&nfs, &inner, &outer};
+    std::ranges::sort(lines);
+    do {
+        const auto got = strict_of(*lines[0] + *lines[1] + *lines[2]);
+        INFO("order: " << *lines[0] << *lines[1] << *lines[2]);
+        CHECK(std::vector<std::string>(got) == want);
+    } while (std::ranges::next_permutation(lines).found);
+}
+
+TEST_CASE("StrictNetworkMounts: a chain listed outermost first is reported whole, and overlays that rest on each other, or on their own mount point, report nothing",
+          "[network_fstype][strict]") {
+    const auto overlay = [](int id, const std::string& point, const std::string& lower) {
+        return std::to_string(id) + " 22 0:" + std::to_string(id) + " / " + point + " rw - overlay overlay rw,lowerdir=" +
+               lower + "\n";
+    };
+    const std::string chain = overlay(33, "/c", "/b/l") + overlay(32, "/b", "/a/l") + overlay(31, "/a", "/mnt/nfs/l") +
+                              "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n";
+    CHECK(strict_of(chain) == std::vector<std::string>{"/mnt/nfs", "/a", "/b", "/c"});
+    // two overlays resting on each other, and one under its own mount point: no network mount, nothing reported
+    CHECK(strict_of(overlay(31, "/x", "/y/l") + overlay(32, "/y", "/x/l")).empty());
+    CHECK(strict_of(overlay(31, "/x", "/x/l")).empty());
+}
+
+TEST_CASE("StrictNetworkMounts: a chain of 500 overlays listed outermost first reaches the fixed point",
+          "[network_fstype][strict]") {
+    constexpr int kDepth = 500;
+    std::string text;
+    for (int i = kDepth; i >= 1; --i)
+        text += std::to_string(100 + i) + " 22 0:5 / /o" + std::to_string(i) + " rw - overlay overlay rw,lowerdir=/o" +
+                std::to_string(i - 1) + "/l\n";
+    text += "30 22 0:25 / /o0 rw - nfs4 srv:/e rw\n";
+    const auto got = strict_of(text);
+    REQUIRE(got.size() == kDepth + 1);
+    CHECK(got.front() == "/o0");
+    CHECK(got.back() == "/o" + std::to_string(kDepth));
+}
+
 TEST_CASE("StrictNetworkMounts: a bare fuse and an unlisted fuse client are reported, a known-local one is not",
           "[network_fstype][strict]") {
     const std::string text = "30 22 0:26 / /mnt/plain rw - fuse plain rw\n"

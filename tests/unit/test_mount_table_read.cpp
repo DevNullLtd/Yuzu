@@ -221,6 +221,15 @@ TEST_CASE("read_strict_network_mounts_stream: an overlay listed in an earlier ch
     CHECK(none->empty());
 }
 
+TEST_CASE("read_strict_network_mounts_stream: the outer overlay served in an earlier read than the inner one is reported",
+          "[mount_table_read][strict]") {
+    const std::string outer = "36 22 0:31 / /outer rw - overlay overlay rw,lowerdir=/inner/l,upperdir=/u2,workdir=/w2\n";
+    const std::string inner = "35 22 0:30 / /inner rw - overlay overlay rw,lowerdir=/mnt/nfs/l,upperdir=/u1,workdir=/w1\n";
+    const std::vector<std::string> want{"/mnt/nfs", "/inner", "/outer"};
+    CHECK(read_strict_network_mounts_stream(one_line_per_call(kLocal + outer + inner + kNfs)) == want);
+    CHECK(read_strict_network_mounts_stream(serve(kLocal + outer + inner + kNfs, 7)) == want);
+}
+
 TEST_CASE("read_strict_network_mounts_stream: a failed read is nullopt, never the part read so far",
           "[mount_table_read][strict]") {
     // the overlay line was read, then the table failed: the mount it may sit over was not seen
