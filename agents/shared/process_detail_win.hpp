@@ -8,11 +8,12 @@
  * One snapshot entry gives name, pid, parent, session, create time, kernel and user time, working
  * set, private bytes (PrivatePageCount), thread and handle counts and all-transfer I/O bytes. Only
  * integrity, elevation, the owner and architecture need a handle, and they are attached only when
- * that handle's creation time equals the entry's. The owner is the SID of the process token's user,
+ * that handle's creation time equals the entry's. State comes from the entry's thread records (see
+ * `windows_proc_state`). The owner is the SID of the process token's user,
  * as text; no account name is looked up. These four read `exited` when the open answers 87 or the
  * handle's creation time differs from the listed one; any other failed call reports that call's own
  * cause, except a missing or failed `GetProcessInformation` machine-type query, which reads arch `unknown`.
- * Process state, controlling terminal and uids are `unsupported`.
+ * Controlling terminal and uids are `unsupported`.
  * The offsets are the x64 layout. The snapshot is bounded at 64 MiB (`kMaxSystemProcessSnapshotBytes`,
  * less 64 KiB of headroom for processes that start meanwhile): a table the system reports as larger
  * is refused, never read in part.
@@ -21,6 +22,7 @@
 #include <binary_header_pe.hpp> // utf16_to_utf8
 #include <process_detail.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +74,44 @@ inline std::optional<std::size_t> snapshot_capacity_for(std::uint64_t needed) {
     return static_cast<std::size_t>(needed) + kHeadroom;
 }
 
+/// What the snapshot fetch answered. `bytes` holds the snapshot only when `fault` is none.
+struct SnapshotFetch {
+    ListFault fault{ListFault::none};
+    int os_error{0}; ///< with os_error: the Win32 code of the failing query
+    std::vector<unsigned char> bytes;
+};
+
+/// The snapshot, fetched through `query(buffer, size, needed)`: one system call that answers its
+/// NTSTATUS and writes the size it needs into `needed`. `win32_of` is the Win32 code of a failing
+/// NTSTATUS. A table that needs more than `kMaxSystemProcessSnapshotBytes` is over_ceiling.
+template <typename Query, typename Win32Of>
+SnapshotFetch fetch_snapshot_with(Query&& query, Win32Of&& win32_of) {
+    constexpr std::uint32_t kStatusInfoLengthMismatch = 0xC0000004;
+    // Buffer-growth loop: the process list changes between the size probe and the fill, so re-ask
+    // with headroom until it fits (bounded attempts). Only a successful (status 0) fill is returned:
+    // after a STATUS_INFO_LENGTH_MISMATCH the buffer holds partial kernel writes and each resize()
+    // moved storage, so every kernel-written ImageName.Buffer would dangle.
+    std::vector<unsigned char> buf(1 << 18); // 256 KiB start
+    std::int32_t status = 0;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        std::uint64_t needed = 0;
+        status = query(buf.data(), buf.size(), needed);
+        if (static_cast<std::uint32_t>(status) == kStatusInfoLengthMismatch) {
+            const auto capacity = snapshot_capacity_for(needed);
+            if (!capacity)
+                return {ListFault::over_ceiling, 0, {}};
+            buf.resize(*capacity);
+            continue;
+        }
+        if (status != 0)
+            return {ListFault::os_error, win32_of(status), {}};
+        // A move: the storage, and so the name pointers, stay put.
+        return {ListFault::none, 0, std::move(buf)};
+    }
+    // Never successfully filled: the contents are undefined, and the code is the last answer's.
+    return {ListFault::os_error, win32_of(status), {}};
+}
+
 /// x64 SYSTEM_PROCESS_INFORMATION offsets.
 namespace sysproc {
 inline constexpr std::size_t kNextEntryOffset = 0, kNumberOfThreads = 4, kCreateTime = 32,
@@ -82,8 +122,19 @@ inline constexpr std::size_t kNextEntryOffset = 0, kNumberOfThreads = 4, kCreate
                              kWriteTransferCount = 240, kHeaderSize = 256;
 } // namespace sysproc
 
+/// x64 SYSTEM_THREAD_INFORMATION: an entry's header is followed by one for each of its threads.
+/// The values are KTHREAD_STATE's and KWAIT_REASON's.
+namespace systhread {
+inline constexpr std::size_t kSize = 80, kState = 68, kWaitReason = 72;
+inline constexpr std::uint32_t kReady = 1, kRunning = 2, kStandby = 3, kWaiting = 5,
+                               kDeferredReady = 7;
+inline constexpr std::uint32_t kSuspended = 5, kWrSuspended = 12;
+} // namespace systhread
+
 struct SysProcRow {
     std::uint32_t pid{0}, ppid{0}, threads{0}, handles{0}, session{0};
+    /// Of `threads`: ready or on a processor, and waiting because they are suspended.
+    std::uint32_t runnable_threads{0}, suspended_threads{0};
     std::int64_t create_time_100ns{0};
     std::uint64_t cpu_100ns{0}, working_set{0}, private_bytes{0}, io_read_bytes{0},
         io_write_bytes{0};
@@ -138,6 +189,24 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
         row.io_read_bytes = load_at<std::uint64_t>(entry, sysproc::kReadTransferCount);
         row.io_write_bytes = load_at<std::uint64_t>(entry, sysproc::kWriteTransferCount);
 
+        // The thread array lies between the header and the next entry, or the end of the buffer.
+        const std::size_t next = load_at<std::uint32_t>(entry, sysproc::kNextEntryOffset);
+        const std::size_t extent =
+            next >= sysproc::kHeaderSize && next <= entry.size() ? next : entry.size();
+        if (row.threads > (extent - sysproc::kHeaderSize) / systhread::kSize)
+            return out;
+        for (std::size_t i = 0; i < row.threads; ++i) {
+            const std::size_t at = sysproc::kHeaderSize + i * systhread::kSize;
+            const auto state = load_at<std::uint32_t>(entry, at + systhread::kState);
+            const auto reason = load_at<std::uint32_t>(entry, at + systhread::kWaitReason);
+            if (state == systhread::kReady || state == systhread::kRunning ||
+                state == systhread::kStandby || state == systhread::kDeferredReady)
+                ++row.runnable_threads;
+            else if (state == systhread::kWaiting &&
+                     (reason == systhread::kSuspended || reason == systhread::kWrSuspended))
+                ++row.suspended_threads;
+        }
+
         // The name is copied only when its whole (pointer, length) span lies inside the buffer.
         const auto length = load_at<std::uint16_t>(entry, sysproc::kImageNameLength);
         const auto pointer = load_at<std::uint64_t>(entry, sysproc::kImageNameBuffer);
@@ -148,7 +217,6 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
         }
         out.rows.push_back(std::move(row));
 
-        const std::size_t next = load_at<std::uint32_t>(entry, sysproc::kNextEntryOffset);
         if (next == 0) {
             out.end = WalkEnd::end_of_list;
             return out;
@@ -197,7 +265,8 @@ inline std::optional<std::string> format_sid(std::span<const unsigned char> sid)
 // ── handle facts and the list ───────────────────────────────────────────────
 
 /// What the handle reads of one pid answered. Every *_err is that call's own GetLastError
-/// (0 = success).
+/// (0 = success), except that owner_err is kWinInvalidSid when the query answered bytes that do not
+/// hold one SID.
 struct WinHandleFacts {
     std::uint32_t open_err{0};
     std::uint32_t times_err{0};
@@ -228,8 +297,41 @@ inline constexpr int kProcessMachineTypeInfo = 9;
 
 inline constexpr std::uint16_t kMachineUnknown = 0, kMachineI386 = 0x014c, kMachineArmNt = 0x01c4,
                                kMachineAmd64 = 0x8664, kMachineArm64 = 0xAA64;
-inline constexpr std::uint32_t kWinAccessDenied = 5, kWinInvalidParameter = 87;
+inline constexpr std::uint32_t kWinAccessDenied = 5, kWinInvalidParameter = 87,
+                               kWinInvalidSid = 1337;
 inline constexpr int kWinInvalidData = 13;
+
+/// The owner facts of one TokenUser query. `query_ok` and `error` are the call's answer and its
+/// GetLastError, `answer` its whole buffer: a TOKEN_USER, whose first member points at the SID inside
+/// the same buffer. The SID is copied only when it is structurally one (revision 1, at most 15
+/// sub-authorities, all of its 8 + 4n bytes inside the buffer); anything else is kWinInvalidSid.
+inline void owner_sid_from_token_user(bool query_ok, std::uint32_t error,
+                                      std::span<const unsigned char> answer,
+                                      WinHandleFacts& facts) {
+    facts.owner_sid_len = 0;
+    if (!query_ok) {
+        facts.owner_err = error != 0 ? error : kWinInvalidSid;
+        return;
+    }
+    facts.owner_err = kWinInvalidSid;
+    if (answer.size() < sizeof(std::uintptr_t))
+        return;
+    const auto pointer = detail::load_at<std::uintptr_t>(answer, 0);
+    const auto base = reinterpret_cast<std::uintptr_t>(answer.data());
+    if (pointer < base || pointer - base > answer.size())
+        return;
+    const auto sid = answer.subspan(static_cast<std::size_t>(pointer - base));
+    if (sid.size() < 8 || sid[0] != 1 || sid[1] > 15)
+        return;
+    const std::size_t length = 8u + 4u * sid[1];
+    if (length > sid.size() || length > facts.owner_sid.size())
+        return;
+    // Clamped, so the copy stays inside both buffers whatever the check above says.
+    std::memcpy(facts.owner_sid.data(), sid.data(),
+                std::min({length, sid.size(), facts.owner_sid.size()}));
+    facts.owner_sid_len = static_cast<std::uint32_t>(length);
+    facts.owner_err = 0;
+}
 
 constexpr FieldCause win_cause(std::uint32_t err) {
     return err == kWinAccessDenied ? FieldCause::permission_denied : FieldCause::unreadable;
@@ -270,6 +372,16 @@ inline Field<std::int64_t> filetime_to_unix_ms(std::int64_t filetime) {
     return out;
 }
 
+/// The state of a process from its threads: running when one is ready or on a processor, stopped
+/// when every one waits suspended, otherwise sleeping. An entry with no thread records has none.
+inline Field<ProcState> windows_proc_state(const SysProcRow& entry) {
+    if (entry.threads == 0)
+        return std::unexpected(FieldCause::unsupported);
+    if (entry.runnable_threads != 0)
+        return ProcState::running;
+    return entry.suspended_threads == entry.threads ? ProcState::stopped : ProcState::sleeping;
+}
+
 /// One row from a snapshot entry and its handle facts (`facts` is null when none were read).
 inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* facts,
                                ProcessDetail& row, ProcAccessTally& tally) {
@@ -289,7 +401,7 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
     row.io_read_bytes = entry.io_read_bytes;
     row.io_write_bytes = entry.io_write_bytes;
     row.session_id = entry.session;
-    row.state = std::unexpected(FieldCause::unsupported);
+    row.state = windows_proc_state(entry);
     row.controlling_tty = std::unexpected(FieldCause::unsupported);
     row.real_uid = std::unexpected(FieldCause::unsupported);
     row.effective_uid = std::unexpected(FieldCause::unsupported);
@@ -350,13 +462,15 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
         row.arch = windows_arch(facts->process_machine, facts->native_machine, facts->machine_info);
 }
 
-/// The list over a walk: `facts` is called once for each row that has a create time. A malformed
-/// walk answers not listed with NO rows; the row cap keeps its rows and sets `truncated`.
+/// The list over a walk: `facts` is called once for each row that has a create time, and
+/// `out_of_time` is asked before each process. A malformed walk answers not listed with NO rows; the
+/// row cap keeps its rows and sets `truncated`.
 inline ProcessDetailList
-assemble_windows_list(const SysProcWalk& walk,
+assemble_windows_list(const SysProcWalk& walk, const std::function<bool()>& out_of_time,
                       const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
     ProcessDetailList out;
     if (walk.end == WalkEnd::malformed) {
+        out.fault = ListFault::malformed;
         out.list_error = kWinInvalidData;
         return out;
     }
@@ -367,6 +481,10 @@ assemble_windows_list(const SysProcWalk& walk,
     for (const SysProcRow& entry : walk.rows) {
         if (entry.pid == 0)
             continue; // the Idle entry is not a process
+        if (out_of_time()) {
+            out.cut_time_budget = true;
+            break;
+        }
         ProcessDetail row;
         if (entry.create_time_100ns != 0) {
             const WinHandleFacts read = facts(entry.pid);
@@ -376,8 +494,29 @@ assemble_windows_list(const SysProcWalk& walk,
         }
         out.rows.push_back(std::move(row));
     }
+    if (out.rows.empty() && !out.cut_time_budget) { // the Idle entry alone: a real one holds the caller
+        out = {};
+        out.fault = ListFault::empty;
+        return out;
+    }
     out.refused = tally.refused;
     return out;
+}
+
+/// The list over a fetch: a failed fetch is not listed and carries its own fault and code.
+inline ProcessDetailList
+assemble_windows_list(const SnapshotFetch& fetch, const std::function<bool()>& out_of_time,
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+    if (fetch.fault != ListFault::none) {
+        ProcessDetailList out;
+        out.fault = fetch.fault;
+        out.list_error = fetch.os_error;
+        return out;
+    }
+    return assemble_windows_list(
+        parse_system_process_buffer(fetch.bytes, reinterpret_cast<std::uintptr_t>(fetch.bytes.data()),
+                                    kMaxProcessDetailRows),
+        out_of_time, facts);
 }
 
 #if defined(_WIN32)
@@ -394,6 +533,9 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == sysproc::
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, HandleCount) == sysproc::kHandleCount);
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, SessionId) == sysproc::kSessionId);
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, PrivatePageCount) == sysproc::kPrivatePageCount);
+static_assert(sizeof(SYSTEM_THREAD_INFORMATION) == systhread::kSize);
+static_assert(offsetof(SYSTEM_THREAD_INFORMATION, ThreadState) == systhread::kState);
+static_assert(offsetof(SYSTEM_THREAD_INFORMATION, WaitReason) == systhread::kWaitReason);
 #if defined(__MINGW32__) // mingw's winternl.h (the syntax check) names the same members otherwise
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, VirtualMemoryCounters) +
                   offsetof(VM_COUNTERS, WorkingSetSize) ==
@@ -404,12 +546,17 @@ static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, WorkingSetSize) == sysproc::k
 static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved7) == 208); // the I/O counters
 #endif
 
-/// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own; empty on any
-/// failure, and when the table needs more than `kMaxSystemProcessSnapshotBytes`. The name pointers
-/// inside are absolute pointers into the returned buffer.
-inline std::vector<unsigned char> fetch_system_process_snapshot() {
+/// NtQuerySystemInformation(SystemProcessInformation) in a buffer of its own, or why there is none.
+/// The name pointers inside are absolute pointers into the returned buffer.
+inline SnapshotFetch fetch_process_snapshot() {
     using NtQsiFn = NTSTATUS(WINAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-    constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
+    using ToDosErrorFn = ULONG(WINAPI*)(NTSTATUS);
+    static const ToDosErrorFn to_dos_error = []() -> ToDosErrorFn {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<ToDosErrorFn>(
+                           ::GetProcAddress(ntdll, "RtlNtStatusToDosError"))
+                     : nullptr;
+    }();
     static const NtQsiFn nt_qsi = []() -> NtQsiFn {
         HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
         return ntdll ? reinterpret_cast<NtQsiFn>(
@@ -417,29 +564,24 @@ inline std::vector<unsigned char> fetch_system_process_snapshot() {
                      : nullptr;
     }();
     if (!nt_qsi)
-        return {};
+        return {ListFault::os_error, static_cast<int>(ERROR_PROC_NOT_FOUND), {}};
+    return fetch_snapshot_with(
+        [](unsigned char* buf, std::size_t size, std::uint64_t& needed) {
+            ULONG wanted = 0;
+            const NTSTATUS status =
+                nt_qsi(SystemProcessInformation, buf, static_cast<ULONG>(size), &wanted);
+            needed = wanted;
+            return static_cast<std::int32_t>(status);
+        },
+        [](std::int32_t status) {
+            return to_dos_error ? static_cast<int>(to_dos_error(static_cast<NTSTATUS>(status)))
+                                : static_cast<int>(ERROR_GEN_FAILURE);
+        });
+}
 
-    // Buffer-growth loop: the process list changes between the size probe and the fill, so re-ask
-    // with headroom until it fits (bounded attempts). Only a successful (st==0) fill is returned:
-    // after a STATUS_INFO_LENGTH_MISMATCH the buffer holds partial kernel writes and each resize()
-    // moved storage, so every kernel-written ImageName.Buffer would dangle.
-    std::vector<unsigned char> buf(1 << 18); // 256 KiB start
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        ULONG needed = 0;
-        const NTSTATUS st =
-            nt_qsi(SystemProcessInformation, buf.data(), static_cast<ULONG>(buf.size()), &needed);
-        if (st == kStatusInfoLengthMismatch) {
-            const auto capacity = snapshot_capacity_for(needed);
-            if (!capacity)
-                return {};
-            buf.resize(*capacity);
-            continue;
-        }
-        if (st != 0)
-            return {};
-        return buf; // a move: the storage, and so the name pointers, stay put
-    }
-    return {}; // never successfully filled: the contents are undefined
+/// The snapshot bytes alone, empty on any failure: for a caller that names no cause.
+inline std::vector<unsigned char> fetch_system_process_snapshot() {
+    return fetch_process_snapshot().bytes;
 }
 
 #endif // defined(_WIN32)
