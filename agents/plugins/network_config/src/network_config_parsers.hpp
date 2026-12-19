@@ -717,7 +717,37 @@ struct RtLinkRecord {
     // NIC is administratively up (IFF_UP) but operationally down
     // (IF_OPER_LOWERLAYERDOWN), and `ip link` prints the operational one.
     int oper_state = -1;
+    unsigned short arp_type = 0; // ifinfomsg.ifi_type, the ARPHRD_* link-layer type
+    bool lower_up = false;       // IFF_LOWER_UP — the carrier is present
+    // IFLA_LINKINFO / IFLA_INFO_KIND, the kernel's own name for the device's driver family
+    // ("wireguard", "vxlan", "veth", ...). Empty when the device has none or the nested attribute
+    // is malformed.
+    std::string info_kind;
 };
+
+/// The NUL-bounded text of one rtattr payload — bounded by the attribute's own declared payload,
+/// never trusting the kernel to have NUL-terminated within it. Empty for a zero-length payload.
+inline std::string rta_text(const struct rtattr* rta) {
+    const auto payload = static_cast<std::size_t>(RTA_PAYLOAD(rta));
+    const auto* data = static_cast<const char*>(RTA_DATA(rta));
+    std::size_t len = 0;
+    while (len < payload && data[len] != '\0')
+        ++len;
+    return std::string(data, len);
+}
+
+/// IFLA_INFO_KIND inside one IFLA_LINKINFO attribute. The nested walk is bounded by the outer
+/// attribute's payload with the same RTA_OK discipline as every other attribute walk here, so a
+/// short, overlong or zero-length nested attribute ends the walk and leaves the kind empty.
+inline std::string link_info_kind(const struct rtattr* linkinfo) {
+    int len = static_cast<int>(RTA_PAYLOAD(linkinfo));
+    const auto* inner = static_cast<const struct rtattr*>(RTA_DATA(linkinfo));
+    for (; RTA_OK(inner, len); inner = RTA_NEXT(inner, len)) {
+        if (inner->rta_type == IFLA_INFO_KIND)
+            return rta_text(inner);
+    }
+    return {};
+}
 
 /// Map a link record to the `adapter|...|<status>` field exactly as the
 /// pre-migration `ip -o link show` parse did.
@@ -816,6 +846,8 @@ inline RtLinkParse parse_rtnetlink_link_chunk(std::span<const unsigned char> blo
         RtLinkRecord rec;
         rec.index = ifi.ifi_index;
         rec.up = (ifi.ifi_flags & IFF_UP) != 0;
+        rec.lower_up = (ifi.ifi_flags & IFF_LOWER_UP) != 0;
+        rec.arp_type = ifi.ifi_type;
 
         int rta_len =
             static_cast<int>(h->nlmsg_len) - static_cast<int>(NLMSG_LENGTH(sizeof(ifi)));
@@ -823,16 +855,11 @@ inline RtLinkParse parse_rtnetlink_link_chunk(std::span<const unsigned char> blo
             static_cast<const unsigned char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(ifi)));
         for (; RTA_OK(rta, rta_len); rta = RTA_NEXT(rta, rta_len)) {
             if (rta->rta_type == IFLA_IFNAME) {
-                const auto payload = static_cast<std::size_t>(RTA_PAYLOAD(rta));
-                if (payload == 0)
+                if (RTA_PAYLOAD(rta) == 0)
                     continue;
-                const auto* data = static_cast<const char*>(RTA_DATA(rta));
-                // NUL-bounded by the attribute's own declared payload --
-                // never trust the kernel to have NUL-terminated within it.
-                std::size_t name_len = 0;
-                while (name_len < payload && data[name_len] != '\0')
-                    ++name_len;
-                rec.name.assign(data, name_len);
+                rec.name = rta_text(rta);
+            } else if (rta->rta_type == IFLA_LINKINFO) {
+                rec.info_kind = link_info_kind(rta);
             } else if (rta->rta_type == IFLA_ADDRESS) {
                 const auto payload = static_cast<std::size_t>(RTA_PAYLOAD(rta));
                 // EXACTLY 6, never ">= 6 then truncate": a non-Ethernet link

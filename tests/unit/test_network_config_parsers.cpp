@@ -398,7 +398,10 @@ void append_rtattr(std::vector<unsigned char>& buf, unsigned short type, const v
 std::vector<unsigned char> build_link_message(std::uint32_t seq, int index, const char* name,
                                               const unsigned char* mac, bool up,
                                               int oper_state = IF_OPER_UP,
-                                              std::size_t mac_len = 6) {
+                                              std::size_t mac_len = 6,
+                                              const char* info_kind = nullptr,
+                                              unsigned short arp_type = 1, // ARPHRD_ETHER
+                                              bool lower_up = false) {
     std::vector<unsigned char> buf;
     struct nlmsghdr nlh {};
     nlh.nlmsg_type = RTM_NEWLINK;
@@ -408,9 +411,10 @@ std::vector<unsigned char> build_link_message(std::uint32_t seq, int index, cons
 
     struct ifinfomsg ifi {};
     ifi.ifi_family = AF_UNSPEC;
-    ifi.ifi_type = 1; // ARPHRD_ETHER
+    ifi.ifi_type = arp_type;
     ifi.ifi_index = index;
-    ifi.ifi_flags = up ? static_cast<unsigned int>(IFF_UP) : 0u;
+    ifi.ifi_flags = (up ? static_cast<unsigned int>(IFF_UP) : 0u) |
+                    (lower_up ? static_cast<unsigned int>(IFF_LOWER_UP) : 0u);
     append_bytes(buf, &ifi, sizeof(ifi));
 
     append_rtattr(buf, IFLA_IFNAME, name, std::strlen(name) + 1);
@@ -419,6 +423,11 @@ std::vector<unsigned char> build_link_message(std::uint32_t seq, int index, cons
     if (oper_state >= 0) {
         const auto st = static_cast<unsigned char>(oper_state);
         append_rtattr(buf, IFLA_OPERSTATE, &st, 1);
+    }
+    if (info_kind) {
+        std::vector<unsigned char> inner;
+        append_rtattr(inner, IFLA_INFO_KIND, info_kind, std::strlen(info_kind) + 1);
+        append_rtattr(buf, IFLA_LINKINFO, inner.data(), inner.size());
     }
 
     auto* hdr = reinterpret_cast<struct nlmsghdr*>(buf.data());
@@ -549,6 +558,73 @@ TEST_CASE("parse_rtnetlink_link_chunk records IFLA_OPERSTATE separately from IFF
     CHECK(parsed.records[0].oper_state == IF_OPER_LOWERLAYERDOWN); // ... but carrier is down
     // The emitted field must follow the OPERATIONAL state.
     CHECK(std::string{link_status_string(parsed.records[0])} == "down");
+}
+
+// One link message followed by NLMSG_DONE, decoded; the first record.
+namespace {
+RtLinkRecord decode_one_link(std::vector<unsigned char> msg) {
+    const auto done = build_done_message(1);
+    msg.insert(msg.end(), done.begin(), done.end());
+    const auto parsed = parse_rtnetlink_link_chunk(std::span{msg}, 1);
+    REQUIRE(parsed.records.size() == 1);
+    return parsed.records[0];
+}
+} // namespace
+
+TEST_CASE("parse_rtnetlink_link_chunk decodes ifi_type, IFF_LOWER_UP and IFLA_INFO_KIND",
+          "[network_config][rtnetlink]") {
+    const auto wg = decode_one_link(build_link_message(1, 5, "wg0", nullptr, /*up=*/true,
+                                                       IF_OPER_UNKNOWN, 6, "wireguard",
+                                                       /*arp_type=*/65534, /*lower_up=*/true));
+    CHECK(wg.info_kind == "wireguard");
+    CHECK(wg.arp_type == 65534);
+    CHECK(wg.lower_up);
+    const auto plain = decode_one_link(build_link_message(1, 2, "eth0", nullptr, true));
+    CHECK(plain.info_kind.empty());
+    CHECK(plain.arp_type == 1);
+    CHECK_FALSE(plain.lower_up);
+}
+
+TEST_CASE("parse_rtnetlink_link_chunk bounds the nested IFLA_INFO_KIND by its payload",
+          "[network_config][rtnetlink]") {
+    // a kind with no NUL ends at the payload, not past it
+    std::vector<unsigned char> msg = build_link_message(1, 5, "x0", nullptr, true);
+    {
+        std::vector<unsigned char> inner;
+        append_rtattr(inner, IFLA_INFO_KIND, "abc", 3);
+        append_rtattr(msg, IFLA_LINKINFO, inner.data(), inner.size());
+        reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len =
+            static_cast<std::uint32_t>(msg.size());
+    }
+    CHECK(decode_one_link(msg).info_kind == "abc");
+
+    // a zero-length nested attribute leaves the kind empty
+    msg = build_link_message(1, 5, "x0", nullptr, true);
+    append_rtattr(msg, IFLA_LINKINFO, nullptr, 0);
+    reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len = static_cast<std::uint32_t>(msg.size());
+    CHECK(decode_one_link(msg).info_kind.empty());
+
+    // an inner attribute that claims more than the outer payload holds leaves the kind empty
+    msg = build_link_message(1, 5, "x0", nullptr, true);
+    {
+        std::vector<unsigned char> inner;
+        append_rtattr(inner, IFLA_INFO_KIND, "vxlan", 6);
+        reinterpret_cast<struct rtattr*>(inner.data())->rta_len = 64;
+        append_rtattr(msg, IFLA_LINKINFO, inner.data(), inner.size());
+        reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len =
+            static_cast<std::uint32_t>(msg.size());
+    }
+    CHECK(decode_one_link(msg).info_kind.empty());
+
+    // an inner attribute shorter than a header leaves the kind empty
+    msg = build_link_message(1, 5, "x0", nullptr, true);
+    {
+        const unsigned char stub[4] = {2, 0, 0, 0}; // rta_len 2 < sizeof(rtattr)
+        append_rtattr(msg, IFLA_LINKINFO, stub, sizeof(stub));
+        reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len =
+            static_cast<std::uint32_t>(msg.size());
+    }
+    CHECK(decode_one_link(msg).info_kind.empty());
 }
 
 TEST_CASE("link_status_string reports up only for IF_OPER_UP", "[network_config][rtnetlink]") {
