@@ -1296,6 +1296,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.os_arch", "CPU architecture"},
         {"os_info.uptime", "System uptime in seconds and human-readable form"},
         {"os_info.os_display_version", "Release name the vendor shows for the OS (VERSION_ID, ProductVersion, DisplayVersion)"},
+        {"os_info.timezone", "Operating system time zone name (IANA name on Linux and macOS, Windows zone key name on Windows)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},
