@@ -1316,6 +1316,21 @@ TEST_CASE("discover slices: a gap that names a place is a gap row, at most 32 a 
     CHECK(cov[4] == "unreadable_file*40,walk_budget"); // every event counted, whatever was named
 }
 
+TEST_CASE("discover slices: a source id met twice in a slice shares one cap of gap rows and writes one coverage row",
+          "[certificates_discover]") {
+    std::vector<cd::Source> plan = {gapped_source(40), gapped_source(40)}; // both are `file:/r`: each names 40 places
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan));
+    REQUIRE(answers.size() == 1);
+    std::size_t gap_rows = 0, coverage_rows = 0;
+    for (const auto& r : answers[0].rows) {
+        gap_rows += r.starts_with("gap|") ? 1 : 0;
+        coverage_rows += r.starts_with("coverage|") ? 1 : 0;
+    }
+    CHECK(gap_rows == sc::kMaxGapRowsPerSource);
+    CHECK(coverage_rows == 1);
+}
+
 TEST_CASE("discover slices: a full slice leaves a gap row out and the coverage row stays", "[certificates_discover]") {
     std::vector<cd::Source> plan = {gapped_source(3)};
     const auto req = request_of();

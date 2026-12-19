@@ -2302,7 +2302,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
     into.tally.merge(from.tally);
     into.objects += from.objects;
     into.continues = from.continues;
-    into.gap_rows += from.gap_rows;
+    into.gap_rows = from.gap_rows; // it started at the count of `into`: the cap is the source's, not each run's
     count_source(s, into, si);
 }
 
@@ -2433,8 +2433,11 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
                 run.kind = src.kind;
                 run.unit = src.unit;
                 run.counted_before = resumed && cur.source_counted;
+                const auto same = std::ranges::find(s.runs, run.id, &detail::SourceRun::id);
+                if (same != s.runs.end())
+                    run.gap_rows = same->gap_rows; // a source id the slice meets twice writes at most one cap of gap rows
                 detail::read_source(s, src, si, resumed ? &cur : nullptr, run);
-                if (const auto same = std::ranges::find(s.runs, run.id, &detail::SourceRun::id); same != s.runs.end()) {
+                if (same != s.runs.end()) {
                     detail::fold_run(s, *same, std::move(run), si);
                     continue;
                 }
