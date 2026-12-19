@@ -224,7 +224,8 @@ struct Partition {
 
 /// Fill `rep` from the accumulator and the level. Not a lambda: a captured-by-reference return
 /// would copy the Report.
-inline void finalize(Report& rep, const yuzu::shared::ConstraintAccumulator& acc, Level level) {
+inline void finalize(Report& rep, const yuzu::shared::ConstraintAccumulator& acc, Level level,
+                     std::string_view action) {
     rep.level = level;
     rep.reason = acc.reason();
     // The three-word row vocabulary has no "refused": a denied read is `constrained` (the OS can
@@ -234,7 +235,7 @@ inline void finalize(Report& rep, const yuzu::shared::ConstraintAccumulator& acc
                         ? yuzu::shared::StatusLevel::supported
                         : (level == Level::Unavailable ? yuzu::shared::StatusLevel::unsupported
                                                        : yuzu::shared::StatusLevel::constrained);
-    rep.status_row = yuzu::shared::format_status_row("partitions", lv, rep.reason);
+    rep.status_row = yuzu::shared::format_status_row(action, lv, rep.reason);
 }
 
 } // namespace impl
@@ -254,7 +255,8 @@ inline void finalize(Report& rep, const yuzu::shared::ConstraintAccumulator& acc
     if (!parts.error.empty()) {
         // A failed query never keeps rows (wmi_bounded.hpp clears them); the level says why.
         acc.add_failure("windows:partitions:" + parts.error);
-        impl::finalize(rep, acc, impl::classify_error(parts.error, parts.rows_before_error));
+        impl::finalize(rep, acc, impl::classify_error(parts.error, parts.rows_before_error),
+                       "partitions");
         return rep;
     }
 
@@ -415,7 +417,8 @@ inline void finalize(Report& rep, const yuzu::shared::ConstraintAccumulator& acc
         rep.data_rows.push_back(std::move(row));
     }
 
-    impl::finalize(rep, acc, acc.any_failure() || acc.incomplete() ? Level::Constrained : Level::Ok);
+    impl::finalize(rep, acc, acc.any_failure() || acc.incomplete() ? Level::Constrained : Level::Ok,
+                   "partitions");
     return rep;
 }
 

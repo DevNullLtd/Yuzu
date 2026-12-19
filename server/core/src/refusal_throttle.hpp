@@ -3,7 +3,8 @@
 /// @file refusal_throttle.hpp
 /// Per-target rate limit for the warn log and audit row a declined webhook/offload delivery writes
 /// (outbound_destination_guard.hpp): a stored row aimed at a refused address would otherwise write
-/// one of each for EVERY fleet event. Header-light so the store headers can hold one as a member.
+/// one of each for EVERY fleet event. The ClickHouse analytics sink is a third user (constant keys,
+/// a warn log only, no audit row). Header-light so the store headers can hold one as a member.
 
 #include <chrono>
 #include <cstddef>

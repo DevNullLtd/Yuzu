@@ -584,7 +584,6 @@ if build_agent
   subdir('agents/plugins/agent_actions')
   subdir('agents/plugins/processes')
   subdir('agents/plugins/services')
-  subdir('agents/plugins/filesystem')
   subdir('agents/plugins/filesystem_posture')
   subdir('agents/plugins/windows_updates')
   subdir('agents/plugins/disk_actions')
@@ -612,6 +611,7 @@ if build_agent
   subdir('agents/plugins/rdp_control')
   subdir('agents/plugins/wmi')
   subdir('agents/plugins/echo')
+  subdir('agents/plugins/imprint')  # retained file identity index (ADR-3019)
   subdir('agents/plugins/wifi')
   subdir('agents/plugins/wol')
   subdir('agents/plugins/discovery')
@@ -620,6 +620,7 @@ if build_agent
   subdir('agents/plugins/autoruns')  # Wave 7 PR7.1
   subdir('agents/plugins/windows_optional_features')  # Wave 9 PR9.2b
   subdir('agents/plugins/peripherals')  # Wave 9 PR9.1a
+  subdir('agents/plugins/san_inventory')  # Fibre Channel adapters and iSCSI sessions (planned on every OS)
   subdir('agents/plugins/app_usage')  # Wave 7b PR7b.3
   subdir('agents/plugins/execution_artifacts')  # Wave 7b PR7b.1
   subdir('agents/plugins/app_control')  # Wave 8 PR8.6
@@ -634,8 +635,8 @@ if build_agent
   subdir('agents/plugins/remote_access_audit')  # SSH inbound-access audit (Linux + macOS legs; Windows planned)
   subdir('agents/plugins/process_introspect')  # per-process introspection of one pid (Linux, macOS and Windows legs)
   subdir('agents/plugins/runtimes')  # Wave 10 PR10.1-b
-  subdir('agents/plugins/component_inventory')  # SAM-16: Java, Python and Node components found in application trees (Linux, macOS; Windows: Java and native libraries, Python and Node planned)
-  subdir('agents/plugins/file_search')  # on-demand resumable file-name search of the local disks (Linux, macOS and Windows legs)
+  subdir('agents/plugins/components')  # SAM-16: Java, Python and Node components found in application trees (Linux, macOS; Windows: Java and native libraries, Python and Node planned)
+  subdir('agents/plugins/files')  # on-demand resumable file-name search of the local disks (Linux, macOS and Windows legs)
   subdir('agents/plugins/virtualization')  # PR12.1-a: VM / hypervisor / container facts (Linux, macOS and Windows legs)
   subdir('agents/plugins/middleware')  # SAM.2: table-driven middleware inventory (Linux leg; Windows + macOS planned)
   subdir('agents/plugins/browser_inventory')  # Wave 10 P2a

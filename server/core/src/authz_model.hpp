@@ -301,7 +301,7 @@ struct CapabilitySeed {
 }
 
 /// A small, representative seed catalogue — NOT a full mirror of
-/// `RbacStore`'s 39 securables × 8 operations catalogue. It exists so PR1.9 has real
+/// `RbacStore`'s 40 securables × 8 operations catalogue. It exists so PR1.9 has real
 /// rows to migrate and so this header's own tests exercise `is_valid`, not
 /// to be the registry itself (that is explicitly out of scope here). Covers
 /// an ordinary CRUD securable (`Response:Read`), a Tag write (mirrors
@@ -318,7 +318,8 @@ struct CapabilitySeed {
 /// EXISTING `Operation` enumerators, per that PR's explicit "no new
 /// Operation" constraint: `PluginConfig:Write` (a plugin kill-switch flip),
 /// `PluginSecret:Write` (setting/rotating a plugin secret value — `Delete`
-/// removes it, `Read` reveals whether one is set, both role-gated the same
+/// removes it, `Read` authorises the dispatch chokepoint to open the secret for ONE command
+/// that names it (ADR-3011; no route lists or returns one), both role-gated the same
 /// way in `rbac_store.cpp`, only `Write` illustrated here), and
 /// `UploadGrant:Write` (minting an upload grant; `Delete` revokes one). None
 /// of the three needs a `FileRetrieval`-shaped op of its own — actual file

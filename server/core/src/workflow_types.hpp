@@ -59,9 +59,18 @@ struct Workflow {
 /// step failed and applies its `on_failure` policy at once, with no retry and no retry sleep.
 /// Constructible from a string, meaning TRANSIENT, so a callback that returns
 /// `std::unexpected(std::string)` keeps its meaning (the step is retried `retry_count` times).
+///
+/// `stops_run` is set ONLY for a four-eyes refusal (`second_person_required`,
+/// `four_eyes_state_unknown`; `stop_reason` is its token): a run stops at its first refused step,
+/// whatever the step's `on_failure` policy says, and the later steps are recorded skipped with that
+/// token (docs/user-manual/four-eyes.md "Who sees a refusal"). The step's own retries still apply
+/// first: the run stops only when the step is left failed. Default and string-constructed errors
+/// leave it false.
 struct StepDispatchError {
     std::string message;
     bool permanent{false};
+    bool stops_run{false};
+    std::string stop_reason;
 
     StepDispatchError() = default;
     StepDispatchError(std::string m, bool is_permanent = false)

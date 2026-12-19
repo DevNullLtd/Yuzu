@@ -7,17 +7,19 @@ The unit tests drive the pure formatters directly, so a plugin leg reverted to a
 
   * processes_plugin.cpp: exactly one call each of format_query_row (list + query = 2 sites),
     format_hashed_row and format_tree_row, and no raw `std::format("proc|`;
-  * network_config_plugin.cpp: three format_bypass_row sites and no raw `std::format("bypass|`;
+  * network_config_plugin.cpp: two format_bypass_row sites and no raw `std::format("bypass|`;
+    network_config_parsers.hpp's `ie_proxy_rows` (the Windows proxy rows) one format_bypass_row and
+    two format_proxy_address_row sites;
   * installed_apps_plugin.cpp: format_query_row once and format_user_app_row at the three
     list_per_user legs (Windows, Linux, macOS system; the macOS brew leg is removed, WP13/F19), no raw `"user_app|` format;
-  * network_config_plugin.cpp: FOUR format_proxy_address_row sites (the credential chokepoint:
+  * network_config_plugin.cpp: TWO format_proxy_address_row sites (the credential chokepoint:
     a raw `std::format("proxy_address|` would leak proxy credentials) and no raw proxy_address row;
   * procfetch_plugin.cpp: three yuzu::procfetch::format_row sites, no raw `"{}|{}|{}|{}"` row;
   * wmi_plugin.cpp: format_row_line once and format_property_line once, no raw row/property row;
-  * filesystem_plugin.cpp: row_field on list_dir's entry name and the Windows version-info value;
-    filesystem_search_dir.hpp: search_dir's `result|` row is built in one place, format_result_row,
-    which passes the path through row_field, and the walk emits only through it; the plugin calls
-    that walk once and writes each row it is handed unchanged (#6478).
+  * files_actions.cpp: row_field on list_dir's entry name and the Windows version-info value.
+
+  * vuln_scan_plugin.cpp: one yuzu::vuln::finding_row and one yuzu::vuln::inventory_row site (the
+    registry-sourced name, version and finding text), and no escape_pipes helper or raw `"{}|{}"` row.
 
 A tripwire, not proof: it counts spellings in comment-stripped source. Self-checks run in
 memory against deliberately broken copies.
@@ -47,8 +49,11 @@ def check(files: dict) -> list:
     if re.search(r'(?:std|fmt)::format\(\s*"proc\|', proc):
         errs.append('processes_plugin.cpp: raw std::format("proc|...") row')
     nc = files["network_config"]
-    if nc.count("format_bypass_row(") != 3:
-        errs.append(f"network_config_plugin.cpp: expected 3 x format_bypass_row, got {nc.count('format_bypass_row(')}")
+    if nc.count("format_bypass_row(") != 2:
+        errs.append(f"network_config_plugin.cpp: expected 2 x format_bypass_row, got {nc.count('format_bypass_row(')}")
+    ncp = files["network_config_parsers"]
+    if ncp.count("rows.push_back(format_bypass_row(") != 1:
+        errs.append("network_config_parsers.hpp: expected 1 x rows.push_back(format_bypass_row( in ie_proxy_rows")
     if re.search(r'(?:std|fmt)::format\(\s*"bypass\|', nc):
         errs.append('network_config_plugin.cpp: raw std::format("bypass|...") row')
     ia = files["installed_apps"]
@@ -59,9 +64,11 @@ def check(files: dict) -> list:
                     f"{ia.count('parsers::format_user_app_row(')}")
     if re.search(r'"user_app\|', ia):
         errs.append('installed_apps_plugin.cpp: raw "user_app|..." row format')
-    if nc.count("format_proxy_address_row(") != 4:
-        errs.append(f"network_config_plugin.cpp: expected 4 x format_proxy_address_row, got "
+    if nc.count("format_proxy_address_row(") != 2:
+        errs.append(f"network_config_plugin.cpp: expected 2 x format_proxy_address_row, got "
                     f"{nc.count('format_proxy_address_row(')}")
+    if ncp.count("rows.push_back(format_proxy_address_row(") != 2:
+        errs.append("network_config_parsers.hpp: expected 2 x rows.push_back(format_proxy_address_row( in ie_proxy_rows")
     if re.search(r'(?:std|fmt)::format\(\s*"proxy_address\|', nc):
         errs.append('network_config_plugin.cpp: raw std::format("proxy_address|...") row (credential leak)')
     pf = files["procfetch"]
@@ -74,18 +81,16 @@ def check(files: dict) -> list:
         errs.append("wmi_plugin.cpp: expected one format_row_line and one format_property_line")
     if re.search(r'(?:std|fmt)::format\(\s*"(row\{\}|property)\|', wm):
         errs.append("wmi_plugin.cpp: raw row/property format")
-    fsx, sdh = files["filesystem"], files["filesystem_search_dir"]
+    fsx = files["files_actions"]
     for needle in ("row_field(entry_name)", "row_field(val)"):
         if fsx.count("yuzu::filesystem::acl::" + needle) != 1:
-            errs.append(f"filesystem_plugin.cpp: expected yuzu::filesystem::acl::{needle} once")
-    for needle in ("acl::row_field(path_utf8)", "emit(format_result_row("):
-        if sdh.count(needle) != 1:
-            errs.append(f"filesystem_search_dir.hpp: expected {needle} once")
-    if (fsx + sdh).count('"result|') != 1:
-        errs.append('filesystem: a "result|" row is built outside format_result_row')
-    passthrough = r"sd::walk_search_dir\([^;]*\[&\]\(const std::string& row\)\s*\{\s*ctx\.write_output\(row\);\s*\}\);"
-    if fsx.count("sd::walk_search_dir(") != 1 or not re.search(passthrough, fsx):
-        errs.append("filesystem_plugin.cpp: expected one sd::walk_search_dir call that writes each row unchanged")
+            errs.append(f"files_actions.cpp: expected yuzu::filesystem::acl::{needle} once")
+    vs = files["vuln_scan"]
+    for name in ("finding_row(", "inventory_row("):
+        if vs.count("yuzu::vuln::" + name) != 1:
+            errs.append(f"vuln_scan_plugin.cpp: expected 1 x yuzu::vuln::{name}, got {vs.count('yuzu::vuln::' + name)}")
+    if "escape_pipes" in vs or re.search(r'(?:std|fmt)::format\(\s*"\{\}\|\{\}', vs):
+        errs.append("vuln_scan_plugin.cpp: raw or escape_pipes-only row format")
     return errs
 
 
@@ -94,11 +99,12 @@ def load() -> dict:
     return {
         "processes": strip_comments((p / "processes/src/processes_plugin.cpp").read_text(encoding="utf-8")),
         "network_config": strip_comments((p / "network_config/src/network_config_plugin.cpp").read_text(encoding="utf-8")),
+        "network_config_parsers": strip_comments((p / "network_config/src/network_config_parsers.hpp").read_text(encoding="utf-8")),
         "installed_apps": strip_comments((p / "installed_apps/src/installed_apps_plugin.cpp").read_text(encoding="utf-8")),
         "procfetch": strip_comments((p / "procfetch/src/procfetch_plugin.cpp").read_text(encoding="utf-8")),
         "wmi": strip_comments((p / "wmi/src/wmi_plugin.cpp").read_text(encoding="utf-8")),
-        "filesystem": strip_comments((p / "filesystem/src/filesystem_plugin.cpp").read_text(encoding="utf-8")),
-        "filesystem_search_dir": strip_comments((p / "filesystem/src/filesystem_search_dir.hpp").read_text(encoding="utf-8")),
+        "files_actions": strip_comments((p / "files/src/files_actions.cpp").read_text(encoding="utf-8")),
+        "vuln_scan": strip_comments((p / "vuln_scan/src/vuln_scan_plugin.cpp").read_text(encoding="utf-8")),
     }
 
 
@@ -113,6 +119,9 @@ def main() -> int:
     bad["network_config"] = files["network_config"].replace("yuzu::network_config::format_bypass_row(", "std::format(\"bypass|{}\", ", 1)
     assert check(bad), "self-check: reverted bypass site not caught"
     bad = dict(files)
+    bad["network_config_parsers"] = files["network_config_parsers"].replace("rows.push_back(format_proxy_address_row(", "rows.push_back(std::format(", 1)
+    assert check(bad), "self-check: reverted ie_proxy_rows site not caught"
+    bad = dict(files)
     bad["installed_apps"] = files["installed_apps"].replace("parsers::format_user_app_row(", "std::format(\"user_app|{}\", ", 1)
     assert check(bad), "self-check: reverted user_app leg not caught"
     bad = dict(files)
@@ -125,17 +134,14 @@ def main() -> int:
     bad["wmi"] = files["wmi"].replace("yuzu::wmi::format_property_line(", "std::format(\"property|{}|{}\", ", 1)
     assert check(bad), "self-check: reverted wmi site not caught"
     bad = dict(files)
-    bad["filesystem"] = files["filesystem"].replace("yuzu::filesystem::acl::row_field(entry_name)", "entry_name", 1)
+    bad["files_actions"] = files["files_actions"].replace("yuzu::filesystem::acl::row_field(entry_name)", "entry_name", 1)
     assert check(bad), "self-check: reverted filesystem site not caught"
     bad = dict(files)
-    bad["filesystem_search_dir"] = files["filesystem_search_dir"].replace("acl::row_field(path_utf8)", "std::string(path_utf8)", 1)
-    assert check(bad), "self-check: unescaped search_dir row not caught"
+    bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::finding_row(", "std::format(\"{}|{}\", ", 1)
+    assert check(bad), "self-check: reverted vuln_scan finding site not caught"
     bad = dict(files)
-    bad["filesystem"] = files["filesystem"] + 'ctx.write_output(std::format("result|{}|{}", entry_path, type_str));'
-    assert check(bad), "self-check: raw search_dir row in the plugin not caught"
-    bad = dict(files)
-    bad["filesystem"] = files["filesystem"].replace("sd::walk_search_dir(", "walk_by_hand(", 1)
-    assert check(bad), "self-check: search_dir bypassing the walk not caught"
+    bad["vuln_scan"] = files["vuln_scan"].replace("yuzu::vuln::inventory_row(", "escape_pipes(", 1)
+    assert check(bad), "self-check: reverted vuln_scan inventory site not caught"
     # dead code and the fmt:: spelling: a call site in `#if 0` does not count, and a raw
     # fmt::format("proxy_address|...") is as bad as the std:: one
     dead = strip_comments("#if 0\nyuzu::network_config::format_proxy_address_row(x);\n#endif\nint y;")

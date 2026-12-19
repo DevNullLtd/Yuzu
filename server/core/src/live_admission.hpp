@@ -2,10 +2,12 @@
 
 /// @file live_admission.hpp
 /// The ONE admission step of the per-device live read against the shared held-open budget
-/// (`SseSurface::kLiveRead`), used by all three holders of that surface: the REST route
-/// `POST /api/v1/dex/devices/{id}/live`, the MCP tool `get_device_live` and the quarantine
-/// release-confirm wait. The surface cap constant is passed in this one place, so the three cannot
-/// disagree about how many reads may be held.
+/// (`SseSurface::kLiveRead`), used by every holder of that surface: the REST route
+/// `POST /api/v1/dex/devices/{id}/live`, the MCP tool `get_device_live`, the quarantine
+/// release-confirm wait, and the two DEX device reads on each of REST and MCP (`POST
+/// .../perf-live`, `.../procperf-live`, `get_dex_device_perf_live`, `get_dex_device_procperf_live`).
+/// The surface cap constant is passed in this one place, so the holders cannot disagree about how
+/// many reads may be held.
 ///
 /// What it decides, in order:
 ///   1. a server that is draining (or stopping) refuses at once: outcome `shutting_down`, no lease;

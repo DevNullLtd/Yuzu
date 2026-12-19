@@ -1,0 +1,85 @@
+#pragma once
+
+/// @file outbound_connection_routes.hpp
+/// `/api/v1/outbound/connections` (PR 1.4): list, get, create, replace, delete, pause and resume
+/// of outbound connections. MCP has the two reads only (mcp_tools_outbound.cpp). Parsing, views,
+/// the destination check and the error and audit text are outbound_connection_admin.hpp.
+///
+/// GATE, in order, on a mutating route: `auth_fn`; an MCP-tier token is refused (MCP never writes
+/// a connection); `perm_fn` for `OutboundConnection:Write` (delete: `:Delete`); the same-site
+/// check for a cookie session; MFA step-up (`step_up_fn`; kRequired rows in
+/// step_up_policy.hpp); then the store (503 when it is not open). A read is `auth_fn` then
+/// `perm_fn` for `OutboundConnection:Read`. An unwired `auth_fn` or `perm_fn` answers 503.
+///
+/// AUDIT: reads write no row. A mutation writes `outbound.connection.<create|update|delete|
+/// pause|resume>`: an `attempted` row first (no row, no change: 503), then the outcome row
+/// (`success`, `denied` for a caller fault, `failure` otherwise). A request refused for its body,
+/// values, destination or id before that writes one `denied` or `failure` row; the permission,
+/// same-site and step-up gates write their own; a 413 and a store that is not open write none. A
+/// lost success row keeps the 2xx, sets
+/// `Sec-Audit-Failed` and `audit_persisted: false`.
+///
+/// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include <httplib.h>
+#include <yuzu/server/auth.hpp>
+
+#include "audited_write.hpp" // WriteGate
+#include "http_route_sink.hpp"
+#include "outbound_connection_admin.hpp"
+
+namespace yuzu::server {
+
+namespace outbound {
+class OutboundConnectionStore;
+class DefinitionCatalogue;
+} // namespace outbound
+
+class OutboundConnectionRoutes {
+public:
+    using AuthFn =
+        std::function<std::optional<auth::Session>(const httplib::Request&, httplib::Response&)>;
+    using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
+                                       const std::string& result, const std::string& target_type,
+                                       const std::string& target_id, const std::string& detail)>;
+    /// The auditing permission gate (`require_permission`): writes 401/403/503 and returns false.
+    using PermFn =
+        std::function<bool(const httplib::Request&, httplib::Response&,
+                           const std::string& securable_type, const std::string& operation)>;
+    /// The MFA step-up gate: writes 401 and returns false when an enrolled caller's proof is
+    /// stale. Empty = pass-through (a test seam; server.cpp always wires the shared closure).
+    using StepUpFn = std::function<bool(const httplib::Request&, httplib::Response&,
+                                        const auth::Session&, const std::string& action_label)>;
+
+    struct Deps {
+        AuthFn auth_fn;
+        AuditFn audit_fn;
+        PermFn perm_fn;
+        /// Same-site gate of the mutations.
+        WriteGate write_gate;
+        StepUpFn step_up_fn;
+        /// Nullable: a null or closed store, or a null catalogue, answers 503.
+        outbound::OutboundConnectionStore* store{nullptr};
+        const outbound::DefinitionCatalogue* catalogue{nullptr};
+        /// Name lookup of the destination check. Empty = the system resolver.
+        net::LookupFn lookup;
+        /// Null = a pool of kHostLookupPoolSize of the routes' own.
+        std::shared_ptr<net::ResolverPool> resolver_pool;
+    };
+
+    /// Production overload - wraps `httplib::Server&` in an HttplibRouteSink.
+    void register_routes(httplib::Server& svr, Deps deps);
+
+    /// Sink-based overload - used by tests (tests/unit/server/test_route_sink.hpp).
+    void register_routes(HttpRouteSink& sink, Deps deps);
+
+private:
+    Deps deps_;
+};
+
+} // namespace yuzu::server

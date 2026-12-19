@@ -99,12 +99,38 @@ class ContractShapedParameters(unittest.TestCase):
                                       def_id="security.certificates.discover")
         self.assertEqual(params, {"source_kinds": "trust"})
 
+    def test_certificates_protocols_gets_a_family_the_plugin_accepts(self):
+        # parse_protocols_request refuses any family outside empty, all, tls, ssh and ipsec with bad_family; the
+        # synthesised value is the first of the definition's closed set, and the plugin must take it.
+        params = ir.synthesise_params(self.real("security.certificates.protocols").parameters,
+                                      def_id="security.certificates.protocols")
+        self.assertEqual(params, {"family": "all"})
+        action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
+        # every spelling the parser compares against, read from the source with no seed: removing `all` from
+        # parse_protocols_request (the `family == "all"` line) turns this red
+        accepted = set(re.findall(r'family (?:==|!=) "(\w+)"', action))
+        self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
+        self.assertIn(params["family"], accepted)
+
     def test_certificates_scan_gets_its_own_source_kind_and_discover_keeps_its_own(self):
         # scan refuses discover's kinds (bad_source_kinds) and discover refuses scan's: each is synthesised its own
         scan = ir.synthesise_params(self.real("security.certificates.scan").parameters,
                                     def_id="security.certificates.scan")
         self.assertEqual(scan, {"source_kinds": "file"})
         self.assertEqual(ir._contract_string("source_kinds", "security.certificates.discover"), "trust")
+
+    def test_certificates_walk_never_gets_the_disk_kind_so_a_runner_pass_starts_no_disk_stage(self):
+        # the accepted set is read from the header that enforces it, never seeded from the value under test
+        header = (ROOT / "agents" / "plugins" / "certificates" / "src" / "certificates_walk.hpp").read_text(encoding="utf-8")
+        match = re.search(r"kWalkSourceKinds\s*=\s*\{([^}]*)\}", header)
+        self.assertTrue(match, "kWalkSourceKinds not found in certificates_walk.hpp")
+        accepted = re.findall(r'"(\w+)"', match.group(1))
+        self.assertIn("disk", accepted)
+        walk = ir.synthesise_params(self.real("security.certificates.walk").parameters,
+                                    def_id="security.certificates.walk")
+        self.assertEqual(walk, {"source_kinds": "trust"})
+        self.assertIn(walk["source_kinds"], accepted)
+        self.assertNotIn(walk["source_kinds"], ("disk", ""))
 
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
@@ -120,25 +146,27 @@ class ContractShapedParameters(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(ir._contract_string(name))
 
-    def test_list_dir_gets_the_seeded_directory_and_read_the_seeded_text_file(self):
+    def test_list_dir_gets_the_seeded_directory_and_the_file_readers_the_seeded_text_file(self):
         with tempfile.TemporaryDirectory(prefix="yuzu_test_seedcase_") as base, \
                 ir.seeded_directory(base) as seed:
-            list_dir = ir.synthesise_params(self.real("device.filesystem.list_dir").parameters,
-                                            def_id="device.filesystem.list_dir")["path"]
-            read = ir.synthesise_params(self.real("device.filesystem.read").parameters,
-                                        def_id="device.filesystem.read")["path"]
+            list_dir = ir.synthesise_params(self.real("crossplatform.files.list_dir").parameters,
+                                            def_id="crossplatform.files.list_dir")["path"]
             self.assertEqual(list_dir, seed)
             self.assertTrue(os.path.isdir(list_dir))
-            self.assertEqual(read, os.path.join(seed, "a.txt"))
-            self.assertTrue(os.path.isfile(read))
-            self.assertNotIn(b"\0", Path(read).read_bytes())   # text, not the "binary" the plugin refuses
+            for action in ("read", "file_hash", "search_content"):
+                with self.subTest(action=action):
+                    def_id = f"crossplatform.files.{action}"
+                    path = ir.synthesise_params(self.real(def_id).parameters, def_id=def_id)["path"]
+                    self.assertEqual(path, os.path.join(seed, "a.txt"))
+                    self.assertTrue(os.path.isfile(path))
+                    self.assertNotIn(b"\0", Path(path).read_bytes())   # text, not the "binary" read refuses
 
     def test_the_seed_rules_are_per_definition_and_fall_back_without_a_seed(self):
         # Other definitions keep the name-based path default, and with nothing seeded so do these.
         with tempfile.TemporaryDirectory(prefix="yuzu_test_seedcase_") as base, ir.seeded_directory(base):
-            self.assertEqual(ir._synth_string("path", {}, "device.filesystem.exists"),
+            self.assertEqual(ir._synth_string("path", {}, "crossplatform.files.exists"),
                              ir._HOST_PATHS[ir.HOST]["file"])
-        self.assertEqual(ir._synth_string("path", {}, "device.filesystem.list_dir"),
+        self.assertEqual(ir._synth_string("path", {}, "crossplatform.files.list_dir"),
                          ir._HOST_PATHS[ir.HOST]["file"])
 
     def test_an_override_still_wins_over_every_rule(self):
@@ -225,10 +253,10 @@ class SeededDirectory(unittest.TestCase):
 
     def test_find_by_hash_real_schema_yields_the_seeded_directory_and_digest(self):
         d = next(d for d in ir.load_definitions(ROOT / "content" / "definitions", {})
-                 if d.id == "device.filesystem.find_by_hash")
+                 if d.id == "crossplatform.files.find_by_hash")
         with ir.seeded_directory(self.base) as path:
             params = ir.synthesise_params(d.parameters)
-            self.assertEqual(params["directory"], path)
+            self.assertEqual(params["root"], path)
             self.assertEqual(params["sha256"], ir._SEED["sha256"])
             self.assertEqual(
                 hashlib.sha256((Path(path) / "a.txt").read_bytes()).hexdigest(), params["sha256"])

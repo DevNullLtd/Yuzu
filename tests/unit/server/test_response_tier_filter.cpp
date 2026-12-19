@@ -321,11 +321,11 @@ TEST_CASE("the Forensics plugin set is derived from the catalogue, not a hand-ke
     // test_capability_catalogue.cpp, and confirm its stored rows are Forensics-tier on purpose.
     // `~unverified` (kUnverifiedProvenanceLabel, #4990) sorts last: the stored label of a
     // response whose command id has no server dispatch record is Forensics-tier by construction.
-    // `file_search` and `certificates` are the members that are Forensics-tier through the
-    // catalogue's stored-row flag (their dispatch securables are FileRetrieval and Security, not
+    // `interaction` and `certificates` are the members that are Forensics-tier through the
+    // catalogue's stored-row flag (their dispatch securables are Infrastructure and Security, not
     // Forensics).
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
-                                                   "execution_artifacts", "file_search",
+                                                   "execution_artifacts", "interaction",
                                                    "privacy_permissions", "process_introspect",
                                                    "remote_access_audit", "~unverified"});
 }
@@ -578,26 +578,28 @@ TEST_CASE("response.forensics.read detail: rows, plugins and a closed surface to
           "forensics_rows=2 plugins=app_usage,execution_artifacts surface=unknown");
 }
 
-// Option B: file_search's stored rows are Forensics-tier by one catalogue flag, so serving one is a
-// Forensics read -- counted, named and audited on the same verb as every other Forensics plugin. Over
-// the set the server derives from the real catalogue, not a hand-made one. Not a [pg] case: those
-// skip on the lanes and on braga, which would leave CI's pg shard as the first run.
-TEST_CASE("response.forensics.read: a served file_search row is counted and named over the real catalogue",
+// Option B: interaction's stored rows are Forensics-tier by one catalogue flag, so serving one is a
+// Forensics read -- counted, named and audited on the same verb as every other Forensics plugin.
+// Over the set the server derives from the real catalogue, not a hand-made one. Not a [pg] case:
+// those skip without a database, which would leave CI's pg shard as the first run.
+TEST_CASE("response.forensics.read: a served interaction row is counted and named over the real "
+          "catalogue",
           "[server][responses][security][forensics][audit]") {
     const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
     const auto set = derive_forensics_plugin_set(registry);
     REQUIRE(set.has_value());
 
     std::vector<StoredResponse> rows(3);
-    rows[0].plugin = "file_search";
-    rows[1].plugin = "FILE_SEARCH"; // ASCII case folded like the SQL predicate
+    rows[0].plugin = "interaction";
+    rows[1].plugin = "INTERACTION"; // ASCII case folded like the SQL predicate
     rows[2].plugin = "shellexec";   // ordinary plugin: not counted
 
     const auto served = summarize_forensics_served(rows, &*set);
     REQUIRE(served.any());
     CHECK(served.rows == 2);
-    CHECK(served.plugins == std::set<std::string>{"file_search"});
-    CHECK(served.detail(ForensicsSurface::kRest) == "forensics_rows=2 plugins=file_search surface=rest");
+    CHECK(served.plugins == std::set<std::string>{"interaction"});
+    CHECK(served.detail(ForensicsSurface::kRest) ==
+          "forensics_rows=2 plugins=interaction surface=rest");
     CHECK(std::string_view{kForensicsReadVerb} == "response.forensics.read");
 }
 
@@ -643,4 +645,20 @@ TEST_CASE("ResponseTierFilter::refuse_unwired and for_fixed_plugin_poll",
     const auto unwired = ResponseTierFilter::for_fixed_plugin_poll(nullptr);
     CHECK(unwired.restricts());
     CHECK(unwired.refuses_every_row());
+}
+
+TEST_CASE("ResponseTierFilter::policy_verdict_read admits every row when the set is wired (#9402)",
+          "[server][responses][security][forensics]") {
+    const auto set = make_set({"app_usage"});
+    const auto f = ResponseTierFilter::policy_verdict_read(&set);
+    CHECK_FALSE(f.restricts());
+    CHECK(f.admits("app_usage"));
+    CHECK(f.admits("shellexec"));
+}
+
+TEST_CASE("ResponseTierFilter::policy_verdict_read with no set refuses every row (#9402)",
+          "[server][responses][security][forensics]") {
+    const auto f = ResponseTierFilter::policy_verdict_read(nullptr);
+    CHECK(f.refuses_every_row());
+    CHECK_FALSE(f.admits("shellexec"));
 }

@@ -2,16 +2,16 @@
 
 // protocols_parsers_ipsec.hpp -- pure parsers for IPsec, IKE, VPN and 802.1X configuration:
 // swanctl.conf (strongSwan), ipsec.conf (strongSwan and Libreswan), OpenVPN, NetworkManager keyfiles,
-// wpa_supplicant, the Windows WLAN and wired profile XML, and the macOS configuration-profile and
-// managed-preference plists (XML form). Strings in, rows out through the Emitter; no I/O.
+// wpa_supplicant and the Windows WLAN and wired profile XML. Strings in, rows out through the Emitter; no I/O.
 //
 // SECRETS. These files hold pre-shared keys, passwords, private keys and Wi-Fi key material. Every
 // parser copies only the keys of its constexpr allow-list into the model and drops every other line
 // unparsed; a `secrets` block, an inline `<key>` block, a `keyMaterial` element and every private-key
 // or password key are never read into a row, a scope or a value. No key directive is followed.
 //
-// The mac profile and managed-preference parsers are UNVERIFIED (kUnverifiedSources, protocols_legs.hpp): their
-// allow-lists come from Apple's profile documentation and still need a capture on a lab Mac.
+// Four sources have no parser here and are not read at all: win.winrm, win.ipsec, mac.profiles and
+// mac.managed_prefs are `unsupported` coverage rows with closed reasons (protocols_legs.hpp), because no capture
+// proves their format; a parser is added with the capture that proves it.
 
 #include "protocols_model.hpp"
 #include "protocols_parsers_servers.hpp"
@@ -174,12 +174,12 @@ inline void finish_swanctl_conf(const SwanctlState& st, ParseEnd& end) {
 
 inline constexpr std::array<std::string_view, 6> kIpsecConfKeys = {"ike", "esp", "phase2alg", "keyexchange", "ikev2", "rightca"};
 
-/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` as a binding. A Libreswan
-/// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
-/// ipsec.secrets is never opened. A `leftcert` is never split, but one that is cut and holds a comma ends the
-/// source partial (unsupported_layout), as in swanctl.conf: a list may have hidden behind the cut.
-inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc) {
-    std::string scope = "config";
+namespace detail {
+
+/// The lines of one ipsec.conf text. `scope` is the section the lines belong to and is SHARED with every include:
+/// an ipsec.conf `include` is lexical, so a `conn` continued in an included file keeps its lines, and a `conn`
+/// opened in an included file scopes the lines after it in the including file.
+inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc, std::string& scope) {
     return for_each_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#')
@@ -195,13 +195,13 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
                 out.end().partial(reason::include_unsupported);
                 return true;
             }
-            return inc(detail::unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
+            return inc(unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
                 FileCtx child = f;
                 child.path = std::string(path);
-                return parse_ipsec_conf(sub, child, out, inc);
+                return ipsec_conf_lines(sub, child, out, inc, scope);
             });
         }
-        const auto kv = detail::split_kv(line);
+        const auto kv = split_kv(line);
         if (!kv || !scope.starts_with("conn:"))
             return true;
         if (allow_listed(kIpsecConfKeys, kv->key))
@@ -218,6 +218,18 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
         }
         return true;
     });
+}
+
+} // namespace detail
+
+/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` as a binding. A Libreswan
+/// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
+/// ipsec.secrets is never opened. A `leftcert` is never split, but one that is cut and holds a comma ends the
+/// source partial (unsupported_layout), as in swanctl.conf: a list may have hidden behind the cut. The section
+/// in force is shared across an `include` (detail::ipsec_conf_lines).
+inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc) {
+    std::string scope = "config";
+    return detail::ipsec_conf_lines(text, f, out, inc, scope);
 }
 
 // ---------------------------------------------------------------------------
@@ -394,7 +406,7 @@ inline constexpr std::array<std::string_view, 4> kWpaKeys = {"key_mgmt", "eap", 
 inline bool parse_wpa_supplicant(std::string_view text, const FileCtx& f, Emitter& out) {
     std::size_t index = 0;
     bool in_net = false;
-    return for_each_line(text, [&](std::size_t no, std::string_view raw) {
+    const bool ok = for_each_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#')
             return true;
@@ -418,6 +430,9 @@ inline bool parse_wpa_supplicant(std::string_view text, const FileCtx& f, Emitte
                                                  kv->key == "client_cert" ? Use::presented : Use::trust_anchor));
         return true;
     });
+    if (ok && in_net) // a network block still open at the end of the file was cut: never a complete source
+        out.end().partial(reason::malformed_config);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -447,7 +462,7 @@ inline bool eap_walk(xmlNodePtr n, const FileCtx& f, Emitter& out, int depth) {
             }
         } else if (xml_is(c, "TrustedRootCA")) {
             const auto sha1 = normalize_thumbprint(xml_text(c));
-            if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1, Use::trust_anchor)))
+            if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1, Use::trust_anchor, "Root")))
                 return false;
         } else if (!eap_walk(c, f, out, depth + 1)) {
             return false;
@@ -470,105 +485,6 @@ inline bool parse_eap_profile_xml(std::string_view xml, const FileCtx& f, Emitte
         return true;
     }
     return detail::eap_walk(root, f, out, 0);
-}
-
-// ---------------------------------------------------------------------------
-// macOS configuration profiles and managed preferences (XML plist) -- UNVERIFIED
-// ---------------------------------------------------------------------------
-
-/// Keys of a profile payload or managed-preference plist that carry protocol policy.
-inline constexpr std::array<std::string_view, 7> kPlistKeys = {
-    "encryptionalgorithm", "integrityalgorithm", "diffiehellmangroup", "authenticationmethod",
-    "accepteaptypes",      "tlsminimumversion",  "tlsmaximumversion"};
-
-namespace detail {
-
-/// A plist scalar, or an array of scalars joined with `,`; nullopt for a dict or anything else.
-inline std::optional<std::string> plist_scalar(xmlNodePtr v) {
-    if (xml_is(v, "string") || xml_is(v, "integer") || xml_is(v, "real"))
-        return xml_text(v);
-    if (xml_is(v, "true"))
-        return "true";
-    if (xml_is(v, "false"))
-        return "false";
-    if (!xml_is(v, "array"))
-        return std::nullopt;
-    std::string out;
-    for (auto* e = xmlFirstElementChild(v); e != nullptr; e = xmlNextElementSibling(e)) {
-        const auto s = plist_scalar(e);
-        if (!s || xml_is(e, "array"))
-            return std::nullopt;
-        out += (out.empty() ? "" : ",") + *s;
-    }
-    return out;
-}
-
-/// How deep a plist is walked; same rule as kMaxEapDepth.
-inline constexpr int kMaxPlistDepth = 32;
-
-inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitter& out, int depth);
-
-inline bool plist_dict(xmlNodePtr dict, const FileCtx& f, std::string scope, Emitter& out, int depth) {
-    for (auto* k = xmlFirstElementChild(dict); k != nullptr; k = xmlNextElementSibling(k)) // PayloadType first
-        if (xml_is(k, "key") && xml_text(k) == "PayloadType")
-            if (auto* v = xmlNextElementSibling(k); xml_is(v, "string"))
-                scope = xml_text(v);
-    for (auto* k = xmlFirstElementChild(dict); k != nullptr; k = xmlNextElementSibling(k)) {
-        if (!xml_is(k, "key"))
-            continue;
-        auto* v = xmlNextElementSibling(k);
-        if (v == nullptr)
-            break;
-        const auto key = lower_ascii(xml_text(k));
-        if (allow_listed(kPlistKeys, key)) {
-            if (const auto s = plist_scalar(v)) {
-                auto row = make_setting(f, Role::client, Origin::explicit_, static_cast<std::size_t>(xmlGetLineNo(k)),
-                                        scope, key, *s);
-                row.family = key.starts_with("tls") || key == "accepteaptypes" ? Family::tls : Family::ipsec;
-                if (!out.emit(std::move(row)))
-                    return false;
-            }
-        } else if (!plist_walk(v, f, scope, out, depth + 1)) {
-            return false;
-        }
-        k = v;
-    }
-    return true;
-}
-
-inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitter& out, int depth) {
-    if (depth > kMaxPlistDepth) {
-        out.end().partial(reason::config_over_parse_bound);
-        return true;
-    }
-    if (xml_is(n, "dict"))
-        return plist_dict(n, f, std::move(scope), out, depth);
-    if (xml_is(n, "array"))
-        for (auto* e = xmlFirstElementChild(n); e != nullptr; e = xmlNextElementSibling(e))
-            if (!plist_walk(e, f, scope, out, depth + 1))
-                return false;
-    return true;
-}
-
-} // namespace detail
-
-/// An XML plist (`profiles show -output stdout-xml`, or a managed-preference file): the allow-listed
-/// keys wherever they sit, scoped to the enclosing payload's PayloadType (else `default_scope`). A
-/// binary plist is not read here: the leg refuses it first (partial, binary_plist_unsupported). Profile names, identifiers, passwords and
-/// every other key are dropped.
-inline bool parse_plist_tls_keys(std::string_view xml, const FileCtx& f, std::string_view default_scope, Emitter& out) {
-    const auto doc = detail::parse_xml(xml, out.end());
-    if (doc.d == nullptr)
-        return true;
-    auto* root = xmlDocGetRootElement(doc.d);
-    if (!detail::xml_is(root, "plist")) {
-        out.end().partial(reason::malformed_xml);
-        return true;
-    }
-    for (auto* c = xmlFirstElementChild(root); c != nullptr; c = xmlNextElementSibling(c))
-        if (!detail::plist_walk(c, f, std::string(default_scope), out, 0))
-            return false;
-    return true;
 }
 
 } // namespace yuzu::certificates_protocols

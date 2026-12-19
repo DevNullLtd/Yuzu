@@ -1,6 +1,6 @@
 /**
  * licensing_probes.hpp — the extensible ProbeSpec table + engine for the
- * license_scan plugin (SLE roadmap §5 PR1 detection-surface table; ADR-0024
+ * license_scan plugin (SLE roadmap §5 PR1 detection-surface table; ADR-3018
  * Decision 2: "Adding a vendor later is one ProbeSpec row").
  *
  * A ProbeSpec row is {surface name, platform, scope, registry path / file
@@ -13,7 +13,7 @@
  * (unknown-preserving — presence alone never claims a licence state).
  *
  * Absence is ok|0, not an error: a probe that ran and found nothing is a
- * structural success (ADR-0024 D3 empty-vs-error rule). Real failures on the
+ * structural success (ADR-3018 D3 empty-vs-error rule). Real failures on the
  * PRIMARY surfaces (SLP WMI, rpm/dpkg enumeration, cert dirs) are reported by
  * the per-OS TUs, which own those surfaces directly.
  *

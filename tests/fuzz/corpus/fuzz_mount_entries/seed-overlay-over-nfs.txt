@@ -1,0 +1,6 @@
+35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w
+30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw
+31 22 0:26 / /mnt/gcs rw - fuse.gcsfuse bucket rw
+33 22 0:28 / /mnt/plain rw - fuse plain rw
+34 22 0:29 / /run/portal rw - fuse.portal portal rw
+50 22 0:50 / /mnt/t rw - tmpfs  rw,size=1k

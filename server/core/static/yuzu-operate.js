@@ -38,7 +38,9 @@
     var sig = timeoutSignal(FETCH_TIMEOUT_MS);
     if (sig) init.signal = sig;
     return fetch(url, init).then(function (r) {
-      return r.text().then(function (t) { return { status: r.status, html: t }; });
+      return r.text().then(function (t) {
+        return { status: r.status, html: t, redirected: r.redirected };
+      });
     }).catch(function () { return { status: 0, html: '' }; });
   }
 
@@ -182,7 +184,10 @@
       at.textContent = d.age || '';
       at.title = isoUtc(d.at);
 
-      var scope = d.scope || '';
+      // A reduced row (#4654) carries no scope, comment or request: say so rather than reading
+      // as "none recorded", and offer no decision on what the reader cannot see.
+      var redacted = d.redacted === '1';
+      var scope = redacted ? '(redacted - confined view)' : (d.scope || '');
       var scopeEl = field(detail, 'scope');
       scopeEl.textContent = scope;
       scopeEl.hidden = !scope;
@@ -225,6 +230,7 @@
       // root (they may still Reject, which is how a designer withdraws a request), or the
       // stored request could not be read (Reject then clears the row).
       field(detail, 'actions').hidden = !(pending && !mine && canDecide);
+      if (redacted) field(detail, 'actions').hidden = true; // the reader cannot see what would be decided (#4654)
       // A scope the page clipped (only an unbound ticket from a tool without its own bound can
       // exceed the clip) cannot be read in full here: Approve is withheld and the notice says
       // where the full scope is. Reject stays, so the row can still be cleared.
@@ -239,7 +245,11 @@
       var approveBtn = $('button[data-act="approve"]', detail);
       if (approveBtn) approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped;
       field(detail, 'n-mcp').hidden = !mcp;
-      field(detail, 'n-params').hidden = mcp || !!request;
+      // A reduced BOUND row (it keeps its digest) has a stored request the reader cannot see, so
+      // "not stored" would be false for it; say "withheld" instead (#4654 hp-2).
+      var withheld = redacted && !!d.digest;
+      field(detail, 'n-withheld').hidden = !withheld;
+      field(detail, 'n-params').hidden = mcp || !!request || withheld;
       field(detail, 'notes').hidden = !pending;
 
       field(detail, 'empty').hidden = true;
@@ -503,8 +513,10 @@
 
     // ---- Live updates (OpsLive) for the selected running|pending execution ----
     // One EventSource per tab. Started only after a FRESH detail response says the
-    // execution is running|pending; closed by selecting another row, completion, a CLOSED
-    // source, or pagehide. Counters of the Selected panel are not patched from events (a
+    // execution is running|pending; closed by selecting another row, completion,
+    // `stream-closed` for a revoked credential, a refused first connect, or pagehide. A stream
+    // that was open and is then refused (an outage, a stream limit), or closed because the
+    // caller's authority changed, is retried with backoff. Counters of the Selected panel are not patched from events (a
     // confined caller's stream is sanitised); they arrive with the throttled refresh.
     var MIN_GAP_MS = 3000;     // trailing refresh gap; every refresh is an audited read
     var LARGE_GAP_MS = 15000;  // used when the execution targets more than 2000 devices
@@ -514,6 +526,14 @@
     var refreshTimer = 0;
     var lastRefresh = 0;
     var gapMs = MIN_GAP_MS;
+    var RETRY_MIN_MS = 1000, RETRY_MAX_MS = 60000; // doubling; reset only by a successful open
+    var CYCLE_MAX_MS = 300000; // repeated authority closes wait longer
+    var MAX_TRIES = 30;        // without a successful open; a lapsed session looks like an outage
+    var tries = 0;
+    var retryTimer = 0;
+    var retryDelay = 0;
+    var closes = 0, openedAt = 0; // authority closes within a minute of each other back off
+    var watchSeq = 0; // bumped by stopLive: a late retry answer belongs to no watch
     var liveChip = doc.createElement('span');
     liveChip.className = 'ops-live';
     liveChip.setAttribute('role', 'status');
@@ -537,21 +557,56 @@
     }
     function closeStream() {
       if (es) { try { es.close(); } catch (e) { /* already closed */ } es = null; }
-      opened = false;
     }
     function cancelRefresh() {
       if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0; }
     }
+    function cancelRetry() {
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = 0; }
+      retryDelay = 0;
+      tries = 0;
+    }
     function stopLive() {
+      watchSeq++;
       closeStream();
+      cancelRetry();
       cancelRefresh();
       liveId = '';
+      opened = false;
+      closes = 0;
       setChip('');
     }
-    function refreshNow() {
+    // finalRead: the server ended access, so a refusal is shown instead of being retried.
+    function refreshNow(finalRead) {
       cancelRefresh();
       lastRefresh = Date.now();
-      if (liveId) showDetail(liveId, true);
+      if (liveId) return showDetail(liveId, true, finalRead);
+      return Promise.resolve();
+    }
+    // The browser gives up on a refused EventSource, so reconnect here. The audited detail read
+    // goes first: it tells a finished run (stop) from an outage (back off again).
+    // Each wait is shortened by up to a quarter so tabs do not reconnect together.
+    function retryLater(cap) {
+      if (!retryTimer && tries >= MAX_TRIES) { setChip('unavailable'); return; }
+      setChip('reconnecting');
+      if (retryTimer) return;
+      tries++;
+      retryDelay = Math.min(retryDelay ? retryDelay * 2 : RETRY_MIN_MS, cap || RETRY_MAX_MS);
+      retryTimer = setTimeout(retry, retryDelay - Math.floor(Math.random() * retryDelay / 4));
+    }
+    function reattachLater() {
+      if (Date.now() - openedAt >= RETRY_MAX_MS) closes = 0;
+      retryDelay = closes ? Math.min(RETRY_MIN_MS * Math.pow(2, closes - 1), CYCLE_MAX_MS) : 0;
+      closes++;
+      retryLater(CYCLE_MAX_MS);
+    }
+    function retry() {
+      retryTimer = 0;
+      var id = liveId, seq = watchSeq;
+      refreshNow().then(function (r) {
+        if (seq !== watchSeq) return;
+        if (r && r.running) openStream(id); else retryLater();
+      });
     }
     function scheduleRefresh() {
       if (refreshTimer || !liveId) return;
@@ -603,9 +658,20 @@
       liveId = id;
       gapMs = targeted > 2000 ? LARGE_GAP_MS : MIN_GAP_MS;
       lastRefresh = Date.now();
+      openStream(id);
+    }
+    function openStream(id) {
       try { es = new EventSource('/sse/executions/' + encodeURIComponent(id)); } catch (e) { es = null; liveId = ''; return; }
       var mine = es;
-      mine.addEventListener('open', function () { opened = true; setChip('live'); });
+      mine.addEventListener('open', function () {
+        if (mine !== es) return;
+        if (retryDelay) scheduleRefresh(); // a new source has no Last-Event-ID
+        retryDelay = 0;
+        tries = 0;
+        opened = true;
+        openedAt = Date.now();
+        setChip('live');
+      });
       mine.addEventListener('agent-transition', function (ev) {
         if (mine !== es) return;
         try { applyAgentTransition(id, JSON.parse(ev.data)); } catch (e) { /* bad frame */ }
@@ -622,14 +688,25 @@
         refreshNow(); // exactly one final read for the terminal state
       });
       mine.addEventListener('heartbeat', function () {});
+      mine.addEventListener('stream-closed', function (ev) {
+        if (mine !== es) return;
+        var reason = '';
+        try { reason = JSON.parse(ev.data).reason; } catch (e) { /* unknown: stop */ }
+        closeStream();
+        // A changed authority may still admit the caller: read the run, reattach if it does.
+        if (reason === 'authority_changed') { reattachLater(); return; }
+        setChip('unavailable'); // no reconnect: the server ended this caller's access (#7815)
+        refreshNow(true);
+      });
       mine.onerror = function () {
         if (mine !== es) return;
         if (mine.readyState === 2) {
-          // CLOSED: before open it was refused (410 or the stream budget; the browser cannot
-          // read which), after open the server ended it, so read the final state once.
+          // CLOSED: refused (the browser cannot read why). A watch that never opened stops;
+          // one that was open retries, and each retry reads the run first.
           var wasOpen = opened;
-          closeStream();
-          if (wasOpen) { setChip(''); refreshNow(); } else { setChip('unavailable'); }
+          es.close();
+          es = null;
+          if (wasOpen) retryLater(); else setChip('unavailable');
         } else {
           setChip('reconnecting');
         }
@@ -656,7 +733,7 @@
 
     // One audited detail read per call. Never run on load without an explicit ?id=.
     // fromLive: a refresh of the already-selected execution; the stream stays as it is.
-    function showDetail(id, fromLive) {
+    function showDetail(id, fromLive, finalRead) {
       var mine = ++dseq;
       if (!fromLive) {
         stopLive();
@@ -667,6 +744,17 @@
       return fetchFragment('/fragments/executions/' + encodeURIComponent(id) +
                            '/detail?view=page').then(function (res) {
         if (mine !== dseq) return;
+        if (fromLive && liveId && (res.redirected || res.status !== 200)) {
+          // An outage answers a sign-in redirect, 401 or 5xx: do not overwrite the panel with
+          // "session expired" while watching. 403 and 404 are real answers.
+          var code = res.redirected ? 401 : res.status;
+          if (!finalRead && (code === 0 || code === 401 || code >= 500)) {
+            if (!es) retryLater();
+            return;
+          }
+          panelNote(detailCopy(code));
+          return;
+        }
         if (res.status !== 200) { panelNote(detailCopy(res.status)); return; }
         applySlots(res.html); // server-rendered and escaped
         var sel = $('[data-slot="selected"]', panel);
@@ -683,6 +771,7 @@
           startLive(id, Number(sel.getAttribute('data-targeted')) || 0);
         }
         seatChip();
+        return { running: running };
       });
     }
 
@@ -1356,7 +1445,8 @@
       var chooser = deviceChooser();
       body.appendChild(chooser.node);
       var baseline = newestRunId(id);
-      var outcome = '';   // 'ok' (202) or 'timeout' (the request did not finish in time)
+      var outcome = '';   // 'ok' (202), 'aborted' (202: stopped after sending) or 'timeout'
+      var abortedMsg = '';
       YuzuDialog.form({
         title: 'Run workflow',
         body: body,
@@ -1379,15 +1469,33 @@
             return r.text().then(function (t) {
               var data = null;
               try { data = JSON.parse(t); } catch (e) { /* not JSON */ }
-              if (r.ok) { outcome = 'ok'; return null; }
+              // Read the body status, not only the HTTP code: a run that stopped after sending
+              // answers 202 with status 'aborted'.
+              if (r.ok) {
+                if (data && data.status === 'aborted') {
+                  // A four-eyes refusal stopped the run after earlier steps were sent: not a
+                  // started run, and not safe to run again blind.
+                  outcome = 'aborted';
+                  abortedMsg = (sentence(data.message) ||
+                    'The run stopped before it finished. Steps that were sent stay applied.') +
+                    (sentence(data.remediation) ? ' ' + sentence(data.remediation) : '');
+                } else {
+                  outcome = 'ok';
+                }
+                return null;
+              }
+              // A refused run still exists when the error names it: show it in the list.
+              if (data && data.error && typeof data.error.execution_id === 'string') loadRuns();
               if (r.status === 401) return 'Your session has expired. Sign in again.';
               var msg = data && data.error && typeof data.error.message === 'string' ? data.error.message : '';
-              if (r.status === 403) return msg || 'You do not have permission to run this workflow.';
+              var rem = data && data.error && typeof data.error.remediation === 'string' ? data.error.remediation : '';
+              // Whatever the status, the remediation the server sent follows the message.
+              var withRem = function (text) { return sentence(rem) ? sentence(text) + ' ' + sentence(rem) : text; };
+              if (r.status === 403) return withRem(msg || 'You do not have permission to run this workflow.');
               if (r.status === 429 || r.status === 503) {
-                var rem = data && data.error && typeof data.error.remediation === 'string' ? data.error.remediation : '';
                 return runRefusalText(r.status, msg, r.headers.get('Retry-After'), rem);
               }
-              return msg || 'Could not start the run (HTTP ' + r.status + ').';
+              return withRem(msg || 'Could not start the run (HTTP ' + r.status + ').');
             });
           }, function () {
             // Timeout or a dropped connection: the server may still be running it.
@@ -1402,7 +1510,11 @@
           watchRun(id, baseline);
           return;
         }
-        showToast('Workflow run started', 'success');
+        if (outcome === 'aborted') {
+          showToast(abortedMsg, 'warning');
+        } else {
+          showToast('Workflow run started', 'success');
+        }
         loadRuns();
         if (recentDet.open && selectedId === id) loadRecent();
       }, function () { /* another dialog is open: nothing to do */ });

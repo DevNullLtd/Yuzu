@@ -152,4 +152,67 @@ groups:
           severity: warning
         annotations:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
-          description: "The server was started with --mfa-step-up-window-secs 0 (or less), so the stale-proof requirement is disabled on the 40 ordinary step-up routes (approve and reject are two of them: the central check passes them at 0, but the approver gate still refuses a stale proof, a SAML session and an unenrolled account; the two factor-credential routes and the JIT-elevation routes keep their own windows): no stale proof is refused (so none is recorded), and SAML sessions and the authentication-store read are skipped too, while engine denials and unwired-store refusals still apply and are recorded. This is a recovery lever, not a steady state: restore the window (default 300) and restart once the reason it was set is resolved."
+          description: "The server was started with --mfa-step-up-window-secs 0 (or less), so the stale-proof requirement is disabled on the 46 ordinary step-up routes (approve and reject are two of them: the central check passes them at 0, but the approver gate still refuses a stale proof, a SAML session and an unenrolled account; the two factor-credential routes and the JIT-elevation routes keep their own windows): no stale proof is refused (so none is recorded), and SAML sessions and the authentication-store read are skipped too, while engine denials and unwired-store refusals still apply and are recorded. This is a recovery lever, not a steady state: restore the window (default 300) and restart once the reason it was set is resolved."
+
+      # Four-eyes (two-person integrity) P1, ADR-1009: see docs/prometheus/yuzu-alerts.yml for the reasoning.
+      - alert: YuzuFourEyesDisabled
+        # A server was started with --four-eyes-acknowledge-disable and turned the durable state OFF
+        # (the four_eyes.disabled critical audit row committed). The counter moves at boot, before
+        # the first scrape, so `increase` cannot see it: the rule reads the counter itself, which
+        # stays at 1 for the life of that server process. It therefore fires until that server is
+        # restarted (a later start finds the row already off and counts nothing). Deliberate: a
+        # disable is a rare, audited act and should stay visible until someone has looked at it.
+        expr: |
+          max by (instance) (yuzu_four_eyes_critical_events_total{event="four_eyes.disabled"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes was turned off on {{ $labels.instance }}"
+          description: >-
+            {{ $labels.instance }} started with --four-eyes-acknowledge-disable and turned the
+            durable four-eyes state off, so actions that change a device no longer need a second
+            person. The change is recorded as a four_eyes.disabled critical audit row. Check that
+            the change was intended and approved. The alert stays on until that server restarts.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesStateMismatch
+        # The server's own --four-eyes-mandatory flag differs from the durable state it last read:
+        # either the flag is on and turning the row on failed (it enforces anyway and retries at
+        # every refresh), or the flag is off and another server turned the row on (it enforces). A
+        # 5 minute hold covers one boot and a few refresh rounds.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_mismatch) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes flag and durable state disagree on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} the --four-eyes-mandatory flag and the durable four-eyes
+            state have disagreed for 5 minutes. The server enforces four-eyes either way. If its
+            flag is on, writing the state failed: check the database and the audit store. If its
+            flag is off, another server turned four-eyes on: start this one with the flag too, or
+            turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesStateUnknown
+        # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
+        # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
+        # already refuses with second_person_required, so for it this only says the state cannot be
+        # read. The gauge is set by the refresh thread (every 60 s, every 10 s after a failed read),
+        # not at scrape time: the alert can fire later than 180 s after the last good read, and a
+        # read that hangs delays it further.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_stale) > 180
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes state unreadable on {{ $labels.instance }}; every change is refused"
+          description: >-
+            {{ $labels.instance }} has not read the durable four-eyes state for
+            {{ $value | printf "%.0f" }} seconds. With its own --four-eyes-mandatory flag off it refuses
+            every action that changes a device with four_eyes_state_unknown; with the flag on it
+            already refuses them with second_person_required and this alert only says the state cannot
+            be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The
+            server returns to normal on the next successful read, which it retries every 10 seconds.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"

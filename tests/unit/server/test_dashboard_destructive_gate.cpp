@@ -11,7 +11,7 @@
  * `ServerImpl::dispatch_confined` rather than `/api/command`. Every
  * Destructive row that does not additionally carry
  * `ExecuteGate::AdminOrApproval` — `echo.purge_source`, `registry.delete_key`,
- * `filesystem.delete_lines`, `tags.clear`, `storage.clear`, … — was
+ * `files.delete_lines`, `tags.clear`, `storage.clear`, … — was
  * fleet-targetable from it by any holder of the declared securable.
  *
  * WHAT IS BOUND HERE (each case fails if the corresponding guard is deleted):
@@ -340,6 +340,58 @@ TEST_CASE("dashboard execute: a chokepoint denial on the outcome is reported as 
     CHECK(!contains(res->body, "No agents connected"));
     CHECK(h.audits_with("reason=dispatch_denied dispatch_reason=approval_required") == 1);
     CHECK(h.audits_with("no_agents_reached") == 0);
+}
+
+TEST_CASE("dashboard execute: a secret denial says what it is, never 'Not permitted' (#9475, "
+          "ADR-3011)",
+          "[server][dashboard][execute][security][dispatch_secrets]") {
+    using yuzu::server::detail::DispatchDenial;
+    using yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {DispatchDenialReason::SecretNotConfigured,
+                              DispatchDenialReason::SecretUnavailable,
+                              DispatchDenialReason::SecretNotUtf8}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        ExecHarness h;
+        h.resolve_to = {kReadOnly.first, kReadOnly.second};
+        h.deny = DispatchDenial{reason, "PluginSecret", yuzu::server::authz::Operation::Read};
+        auto res = h.post("instruction=version");
+        REQUIRE(h.calls.size() == 1);
+        CHECK(contains(res->body, "data-reason=\"" + token + "\""));
+        CHECK(!contains(res->body, "Not permitted"));
+        CHECK(!contains(res->body, "No agents connected"));
+        CHECK(contains(res->body, "Nothing was sent."));
+        CHECK(h.audits_with("reason=dispatch_denied dispatch_reason=" + token) == 1);
+    }
+    // A permission-class refusal keeps its wording.
+    ExecHarness p;
+    p.resolve_to = {kReadOnly.first, kReadOnly.second};
+    p.deny = DispatchDenial{DispatchDenialReason::Forbidden, "Execution",
+                            yuzu::server::authz::Operation::Execute};
+    auto res = p.post("instruction=version");
+    CHECK(contains(res->body, "Not permitted: forbidden"));
+}
+
+TEST_CASE("dashboard execute: the two four-eyes refusals say what they are, never 'Not permitted' "
+          "(C-1, ADR-1009)",
+          "[server][dashboard][execute][security][four_eyes]") {
+    using yuzu::server::detail::DispatchDenial;
+    using yuzu::server::detail::DispatchDenialReason;
+    for (const auto reason : {DispatchDenialReason::SecondPersonRequired,
+                              DispatchDenialReason::FourEyesStateUnknown}) {
+        const std::string token(yuzu::server::detail::to_string(reason));
+        INFO(token);
+        ExecHarness h;
+        h.resolve_to = {kReadOnly.first, kReadOnly.second};
+        h.deny = DispatchDenial{reason, "Infrastructure", yuzu::server::authz::Operation::Write};
+        auto res = h.post("instruction=version");
+        REQUIRE(h.calls.size() == 1);
+        CHECK(contains(res->body, "data-reason=\"" + token + "\""));
+        CHECK(!contains(res->body, "Not permitted"));
+        CHECK(!contains(res->body, "No agents connected"));
+        CHECK(contains(res->body, "Nothing was sent."));
+        CHECK(h.audits_with("reason=dispatch_denied dispatch_reason=" + token) == 1);
+    }
 }
 
 TEST_CASE("dashboard execute: a Mutating action is unaffected on every fan-out shape",

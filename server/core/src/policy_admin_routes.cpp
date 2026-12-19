@@ -244,8 +244,10 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
     // about the caller or the instruction is `denied` (classify_authority_refusal).
     // C-g8-4: `retry` is false for a 503 that a retry cannot clear (no authoriser wired, or an
     // answer with no pair): A4 asks for an honest hint, so those carry none.
+    // `reason` is the closed machine token the answer carries in `error.reason` (empty: none).
     const auto refuse = [&](int status, const std::string& message, std::string_view result,
-                            const std::string& detail_text, bool retry = true) {
+                            const std::string& detail_text, bool retry = true,
+                            std::string_view reason = {}) {
         audit_fn_(req, audit_verb, std::string(result), "policy_fragment",
                   audit_target.empty() ? PolicyStore::peek_fragment_name(yaml_source) : audit_target,
                   detail_text);
@@ -253,6 +255,7 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
         detail::A4ErrorOpts opts;
         if (status == 503 && retry)
             opts.retry_after_ms = kAuthorizationRetryAfterMs;
+        opts.reason = reason;
         res.set_content(detail::a4_error(res, message, opts), "application/json");
         return false;
     };
@@ -276,7 +279,11 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
             std::string detail_text = "reason=" + std::string(cls.reason) + " role=" + n.role;
             if (!a.denial_reason.empty())
                 detail_text += " dispatch_reason=" + audit_token(a.denial_reason);
-            return refuse(status, a.message, cls.result, detail_text);
+            // error.reason: an outage (an unreadable RBAC, kill-switch or four-eyes state) is
+            // `authorization_unavailable`; a 403 carries the dispatch refusal's own token
+            // (`second_person_required`, `forbidden`, ...) when the dry run gave one.
+            return refuse(status, a.message, cls.result, detail_text, /*retry=*/true,
+                          status == 503 ? cls.reason : std::string_view(a.denial_reason));
         }
         if (a.plugin.empty() || a.action.empty())
             return refuse(503, "instruction authorization returned no plugin and action", "error",
@@ -586,21 +593,62 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 yaml_source = req.body;
             }
 
-            // G01: the same advisory check through the policy's fragment. An unknown or
-            // unreadable fragment is left to the store's own create below.
+            // G01: the same advisory check through the policy's fragment. A fragment that cannot
+            // be read is refused; an unknown one is refused as the store would answer it, never
+            // left to create_policy, which would bind a fragment committed after this lookup
+            // without the Forensics:Read decision having been asked.
             if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
                 !fragment_ref.empty()) {
                 auto frag = policy_store_->get_fragment(fragment_ref);
-                if (frag && *frag) {
-                    std::vector<std::string> ids;
-                    for (const auto* instr : {&(*frag)->check_instruction, &(*frag)->fix_instruction,
-                                              &(*frag)->post_check_instruction})
-                        if (!instr->empty())
-                            ids.push_back(*instr);
-                    if (refuse_unusable_instructions(req, res, ids, "policy.create", "policy",
-                                                     PolicyStore::peek_fragment_name(yaml_source)))
-                        return;
+                const auto target = PolicyStore::peek_fragment_name(yaml_source);
+                // #9402: the creator picks the inputs and the scope of a fragment that checks a
+                // restricted action, so the Forensics:Read decision is asked here. An outage is
+                // never a pass: a failed fragment read or an unwired function refuses.
+                const auto refuse_binding = [&](int status, const std::string& message,
+                                                std::string_view result, const std::string& detail_text,
+                                                bool retry) {
+                    audit_fn_(req, "policy.create", std::string(result), "policy", target, detail_text);
+                    res.status = status;
+                    detail::A4ErrorOpts opts;
+                    if (status == 503 && retry)
+                        opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                    res.set_content(detail::a4_error(res, message, opts), "application/json");
+                };
+                if (!frag) {
+                    refuse_binding(503, "policy fragment could not be read, try again", "error",
+                                   "reason=authorization_unavailable", true);
+                    return;
                 }
+                if (!*frag) {
+                    res.status = 400;
+                    res.set_content(
+                        nlohmann::json({{"error", "fragment '" + fragment_ref + "' not found"}}).dump(),
+                        "application/json");
+                    return;
+                }
+                if (!(*frag)->instruction_pairs.empty()) {
+                    if (!policy_binding_refusal_fn_) {
+                        refuse_binding(503, "policy authorization is not available", "error",
+                                       "reason=authorize_unwired", false);
+                        return;
+                    }
+                    if (const auto refusal = policy_binding_refusal_fn_(req, (*frag)->instruction_pairs)) {
+                        const auto cls = classify_authority_refusal(refusal->status);
+                        std::string detail_text = "reason=" + std::string(cls.reason);
+                        if (!refusal->denial_reason.empty())
+                            detail_text += " dispatch_reason=" + audit_token(refusal->denial_reason);
+                        refuse_binding(refusal->status, refusal->message, cls.result, detail_text, true);
+                        return;
+                    }
+                }
+                std::vector<std::string> ids;
+                for (const auto* instr : {&(*frag)->check_instruction, &(*frag)->fix_instruction,
+                                          &(*frag)->post_check_instruction})
+                    if (!instr->empty())
+                        ids.push_back(*instr);
+                if (refuse_unusable_instructions(req, res, ids, "policy.create", "policy",
+                                                 PolicyStore::peek_fragment_name(yaml_source)))
+                    return;
             }
 
             auto result = policy_store_->create_policy(yaml_source);

@@ -26,8 +26,10 @@ test_outbound_sinks_dispatch.cpp and test_content_dist_actions.cpp. The self-tes
 in-memory copy of the real sources (remove a required call, add an unlisted client, drop
 set_follow_location, add an unlisted icmp_probe consumer) and requires each mutation flagged.
 
-The server-side sinks (ClickHouse sink, webhook, offload, OIDC, NVD, directory sync) are covered
-by the server destination guard and are not scanned here.
+The server side is not scanned here: `tests/test_server_outbound_destination_wiring_lexical.py`
+classifies every outbound construct under server/core/src (webhook, offload and the ClickHouse
+analytics sink are guarded; OIDC has its own policy; NVD, directory sync and the rest are listed with
+the reason they take no caller-named host).
 """
 import pathlib
 import re
@@ -94,6 +96,9 @@ TABLE = {
         "the fixed cloud instance-metadata address by design (it reads this VM's own identity)"),
     "agents/core/src/server_address_resolver.cpp": (I, [], False,
         "resolves the agent's own configured server address for quarantine containment"),
+    "agents/core/src/session_bridge_linux.cpp": (I, [], False,
+        "the session helper's dial to the daemon's own per-start unix socket under "
+        "/run/yuzu-agent-session: a fixed local path, no name resolution, never a caller-named destination"),
 }
 
 # Constructs that open or aim an outbound connection (searched in BLANKED text).

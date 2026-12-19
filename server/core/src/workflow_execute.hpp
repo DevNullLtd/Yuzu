@@ -35,7 +35,8 @@
 ///   3. per step: the instruction exists (unknown -> 400); the shared chokepoint's dry run for its
 ///      (plugin, action) admits THIS caller, once per distinct pair (RBAC, the ExecuteGate against
 ///      the caller's real `approval_provenance`, the all-OS kill switch) -> kDispatchDenied (403,
-///      not retryable); then its approval mode admits this caller (`auto` always; `role-gated` only
+///      not retryable; `second_person_required` under its own token) or, when the four-eyes state
+///      could not be read, kDispatchDeniedRetryable (500, retryable); then its approval mode admits this caller (`auto` always; `role-gated` only
 ///      for `caller.principal_is_admin`, which already mirrors the JIT-elevation-aware
 ///      `effective_role`; `always` and any unknown mode never).
 ///      A consumed MCP approval ticket does NOT relax either check: it is not a stamping site for
@@ -320,18 +321,28 @@ inline constexpr std::string_view kReasonCredentialIndeterminate = "credential_i
 
 /// Every `error.reason` (REST 503) and every `status` (MCP success envelope) a run that started
 /// and reached no agent can carry, pinned against the MCP description, the output schema and the
-/// REST documents by test. The first is the chokepoint denial of `dispatch_zero_reach.hpp` (a
-/// step refused before targeting: the pre-send dry run passed, so the caller's grant or the
-/// action's gate moved between the two), the next four its transient causes, the next three its
-/// permanent ones (`invalid_scope` is not here: a workflow names its agents, so the dispatch never
-/// parses a scope); `late_denied` and `definition_changed` are a step refused at send time;
-/// `deadline_exceeded` is the run budget ending the run first; `run_failed` is the engine closing
-/// the run without a single dispatch attempt.
-inline constexpr std::array<std::string_view, 14> kWorkflowZeroReachStatuses{
+/// REST documents by test. The first is the chokepoint denial of `dispatch_zero_reach.hpp` as a
+/// PERMISSION refusal (a step refused before targeting: the pre-send dry run passed, so the
+/// caller's grant or the action's gate moved between the two), the next four its transient causes,
+/// the next three its permanent ones (`invalid_scope` is not here: a workflow names its agents,
+/// so the dispatch never parses a scope); `late_denied` and `definition_changed` are a step
+/// refused at send time; `deadline_exceeded` is the run budget ending the run first; `run_failed`
+/// is the engine closing the run without a single dispatch attempt. The last seven are the other
+/// chokepoint denials, which carry their OWN reason token (`zero_reach_denial`): the two four-eyes
+/// refusals (`second_person_required`, permanent; `four_eyes_state_unknown`, retried by the
+/// step's retry policy), and a step whose
+/// action takes a secret (ADR-3011) can name one that is not configured (`secret_not_configured`,
+/// permanent), whose store could not be read (`secret_unavailable`, retried by the step's retry
+/// policy) or whose value is not valid UTF-8 (`secret_not_utf8`, permanent), and `unclassified` /
+/// `ambiguous` are a catalogue race.
+inline constexpr std::array<std::string_view, 21> kWorkflowZeroReachStatuses{
     "dispatch_denied",        "containment_unreadable", "route_unreadable", "os_gate_unreadable",
     "no_agents_reached",      "quarantined",            "plugin_not_found", "kill_switched_os",
     "no_targets",             "target_resolution_failed",
-    "late_denied",            "definition_changed",     "deadline_exceeded", "run_failed"};
+    "late_denied",            "definition_changed",     "deadline_exceeded", "run_failed",
+    "unclassified",           "ambiguous",              "secret_not_configured",
+    "secret_unavailable",     "secret_not_utf8",        "second_person_required",
+    "four_eyes_state_unknown"};
 
 /// What a step's absence of a `command_id` does NOT prove. The command id is stored only in the
 /// step result written after the dispatch returns, and that write can be dropped (a lease timeout,
@@ -563,7 +574,8 @@ enum class WorkflowExecuteStatus {
     kInvalidWorkflow,            ///< the workflow has no steps (400)
     kUnknownInstruction,         ///< a step names an instruction that does not exist (400)
     kApprovalRequired,           ///< a step's approval mode does not admit this caller (403)
-    kDispatchDenied,             ///< the chokepoint dry run refuses this caller a step's pair (403, not retryable)
+    kDispatchDenied,             ///< the chokepoint dry run refuses this caller a step's pair (403, not retryable); reason `dispatch_denied`, or `second_person_required` (four-eyes is enforcing; no grant lifts it)
+    kDispatchDeniedRetryable,    ///< the dry run could not decide because a read failed (reason `four_eyes_state_unknown`: the four-eyes state could not be read): 500, retryable
     kUnclassifiedStep,           ///< a step's plugin.action is not in the capability catalogue (400)
     kDestructiveUntargeted,      ///< a Destructive/Forensics step is not explicitly targeted (400)
     kDestructiveNoVisibleTarget, ///< ... or every named agent is outside the caller's view (404)
@@ -590,7 +602,9 @@ enum class WorkflowExecuteStatus {
 /// (`late_denied`), and every step's final attempt reached at least one agent. The others,
 /// tested in this order:
 ///   * `kAborted`     a step was refused at send time (`late_denied`): its definition moved off the
-///                    preflight or off the ticket-bound effect, or it no longer passed admission;
+///                    preflight or off the ticket-bound effect, or it no longer passed admission,
+///                    or the four-eyes check refused it (`four_eyes_stop`: the run stops there, the
+///                    later steps are skipped);
 ///                    OR the run reached its deadline (`kWorkflowSyncBudget`) and the engine
 ///                    stopped it (`deadline_exceeded`); OR the credential check stopped it
 ///                    (`credential_stop`: the caller's credential was revoked, or could not be
@@ -684,6 +698,15 @@ struct WorkflowExecuteOutcome {
     /// `kReasonCredentialIndeterminate`, empty otherwise. Always paired with `run_outcome ==
     /// kAborted` and `status == kRunIncomplete`, even when nothing had been sent.
     std::string credential_stop;
+    /// The token (`second_person_required` or `four_eyes_state_unknown`) of the four-eyes refusal
+    /// the run stopped on, empty otherwise: set when a step's LAST attempt was refused at send time
+    /// and reached nobody (`late_denied` is then true as well). Always paired with `run_outcome ==
+    /// kAborted`. The run's top-level `reason`, the closing row's `reason=` and its
+    /// `yuzu_server_workflow_run_outcome_total` label are this token when something had been sent
+    /// (and no deadline, shutdown or credential stop took precedence), so a four-eyes stop is never
+    /// labelled `late_denied`, which is a definition that changed. It is the LAST refusal of the
+    /// step; the step's own `denied` row names the FIRST.
+    std::string four_eyes_stop;
     /// False only when the closing outcome row failed to persist after the run had started.
     bool audit_persisted{true};
     /// kIdempotentReplay only: the run the key is bound to answered instead of a new one.
@@ -716,20 +739,27 @@ struct WorkflowRunOutcomeSeries {
 ///   succeeded    none
 ///   partial      none
 ///   interrupted  server_shutdown
-///   failed       a zero-reach cause (8), run_failed, dispatch_exception (the run threw)
+///   failed       a zero-reach cause or chokepoint denial (17), run_failed, dispatch_exception
+///                (the run threw)
 ///   aborted      deadline_exceeded, server_shutdown, credential_revoked,
-///                credential_indeterminate, late_denied, definition_changed, or a zero-reach
-///                cause of an earlier step that reached nobody
+///                credential_indeterminate, late_denied, definition_changed, a four-eyes token
+///                (`second_person_required`, `four_eyes_state_unknown`) or a zero-reach cause of
+///                an earlier step that reached nobody
 [[nodiscard]] const std::vector<WorkflowRunOutcomeSeries>& workflow_run_outcome_series();
 
 /// The `reason` label of a run `drive_run` classified (`o.run_outcome` is set): the cause that
-/// cut it short, in the order the closing audit row's `reason=` reads it (the deadline, then the
-/// server stopping, then the credential check), then the dominant zero-reach cause of a run that
-/// reached nobody, then, for an `aborted` run that did send, the first step refused at send time
-/// (`late_denied`, or `definition_changed`), and `none` otherwise. A value outside the closed
-/// vocabulary is folded to `none`, never emitted: the label stays bounded whatever a future
-/// classifier change puts in `o.reason`. The thrown run is not judged here (`kRunFailed` is
-/// `failed` / `dispatch_exception`).
+/// cut it short, in the one order the answer's `reason` and the closing audit row's `reason=` read
+/// it (one function in `workflow_execute.cpp` serves all three): the deadline, then, for a run that
+/// sent something or that the server's stop or the credential check ended, the server stopping,
+/// then the credential check, then the token of a four-eyes stop. A run that reached nobody is
+/// instead labelled by the first step that reached nobody (a four-eyes refusal there is its token),
+/// whatever stopped it after that, the deadline excepted, as the answer and the row say it.
+/// Otherwise, for an `aborted` run, the first step refused at send time (`late_denied`, or
+/// `definition_changed`), and `none` otherwise; the closing row carries no `reason=` for those
+/// two.
+/// A value outside the closed vocabulary is folded to `none`, never emitted: the label stays
+/// bounded whatever a future classifier change puts in `o.reason`. The thrown run is not judged
+/// here (`kRunFailed` is `failed` / `dispatch_exception`).
 [[nodiscard]] std::string_view workflow_run_outcome_reason(const WorkflowExecuteOutcome& o);
 
 /// Creates every series of the workflow-run families at 0, so `absent()` and the first `increase()`

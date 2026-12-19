@@ -85,6 +85,19 @@ struct Loopback {
         svr.Post("/nocontent", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
         svr.Post("/notmodified", [](const httplib::Request&, httplib::Response& res) { res.status = 304; });
         svr.Post("/reset205", [](const httplib::Request&, httplib::Response& res) { res.status = 205; });
+        svr.Post("/errbody", [](const httplib::Request&, httplib::Response& res) {
+            res.status = 500;
+            res.set_content("Code: 60. DB::Exception: no such table", "text/plain");
+        });
+        svr.Post("/errlong", [](const httplib::Request&, httplib::Response& res) {
+            res.status = 500;
+            res.set_content(std::string(4096, 'L'), "text/plain");
+        });
+        svr.Post("/errbr", [](const httplib::Request&, httplib::Response& res) {
+            res.status = 500;
+            res.set_header("Content-Encoding", "br");
+            res.set_content("not-really-brotli", "text/plain");
+        });
         svr.Post("/big", [](const httplib::Request&, httplib::Response& res) {
             res.status = 200;
             res.set_content(std::string((2 * 1024 * 1024), 'D'), "application/octet-stream");
@@ -317,4 +330,58 @@ TEST_CASE("response_is_identity_encoded: every line, every token, case-insensiti
     CHECK_FALSE(response_is_identity_encoded(with_encodings({"identity", "br"})));
     CHECK_FALSE(response_is_identity_encoded(with_encodings({"identityx"})));
     CHECK_FALSE(response_is_identity_encoded(with_encodings({"identit"})));
+}
+
+TEST_CASE("post_status_with_body_prefix: status plus a bounded body prefix",
+          "[outbound_http_client]") {
+    Loopback lb;
+    const auto run = [&](const char* path) {
+        httplib::Client c("127.0.0.1", lb.port);
+        harden_outbound_client(c, OutboundBodyCap::StatusOnly);
+        return post_status_with_body_prefix(c, path, {}, "x", "application/json");
+    };
+
+    const auto err = run("/errbody");
+    CHECK(err.status == 500);
+    CHECK(err.error == httplib::Error::Success);
+    CHECK(err.body_prefix == "Code: 60. DB::Exception: no such table");
+    CHECK(err.body_identity_encoded);
+
+    // A long body keeps only the first kStatusBodyPrefixBytes.
+    const auto longer = run("/errlong");
+    CHECK(longer.status == 500);
+    CHECK(longer.body_prefix == std::string(kStatusBodyPrefixBytes, 'L'));
+
+    // Over the response cap, Content-Length and chunked: the receiver does not rescue the
+    // exchange (the client cap still fails it) but the status is kept, body_discarded is set and
+    // the prefix stays bounded.
+    const auto big = run("/big");
+    CHECK(big.status == 200);
+    CHECK(big.body_discarded);
+    CHECK(big.error != httplib::Error::Success);
+    CHECK(big.body_prefix.size() <= kStatusBodyPrefixBytes);
+    const auto chunked = run("/chunked");
+    CHECK(chunked.status == 201);
+    CHECK(chunked.body_discarded);
+    CHECK(chunked.body_prefix.size() <= kStatusBodyPrefixBytes);
+
+    // Bodiless statuses: empty prefix, status kept, nothing discarded.
+    for (const auto& [path, want] : {std::pair<const char*, int>{"/nocontent", 204},
+                                     std::pair<const char*, int>{"/notmodified", 304}}) {
+        const auto r = run(path);
+        CHECK(r.status == want);
+        CHECK(r.body_prefix.empty());
+        CHECK_FALSE(r.body_discarded);
+    }
+
+    // A non-identity encoding is flagged and no byte of the body is kept.
+    const auto br = run("/errbr");
+    CHECK(br.status == 500);
+    CHECK_FALSE(br.body_identity_encoded);
+    CHECK(br.body_prefix.empty());
+
+    // post_status_only is unchanged by the sibling: same status for the same exchange.
+    httplib::Client c("127.0.0.1", lb.port);
+    harden_outbound_client(c, OutboundBodyCap::StatusOnly);
+    CHECK(post_status_only(c, "/errbody", {}, "x", "application/json").status == 500);
 }

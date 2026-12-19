@@ -86,7 +86,7 @@ These commercial-peer features have functional equivalents in Yuzu that are as g
 | Content staging | `content_dist` plugin (stage + execute) |
 | HTTP client | `http_client` plugin (GET/POST/HEAD + download) |
 | Script execution | `script_exec` plugin (PowerShell + bash) |
-| File operations | `filesystem` plugin (17 actions) |
+| File operations | `files` plugin (18 actions) |
 | Registry | `registry` plugin (CRUD + per-user) |
 | WMI | `wmi` plugin (query + instance) |
 | Policy engine — server-side compliance | PolicyStore + CEL + 6 trigger types (poll-based desired-state evaluation; this is the *server* half of guaranteed state — see "Major Gaps" G14 for the agent-side real-time half delivered by System Guardian) |
@@ -274,13 +274,13 @@ Each connector is a self-contained class implementing the Connector interface:
 
 *Normalized software identification for license management and compliance.*
 
-> **Superseded by ADR-0024 (2026-07-06):** the design of record for this phase is now
-> `docs/adr/0024-software-licensing-entitlements.md` ("Software Licensing &
+> **Superseded by ADR-3018 (2026-07-06):** the design of record for this phase is now <!-- cutover-ok: the doc's own supersession note, not a build -->
+> `docs/adr/3018-software-licensing-entitlements.md` ("Software Licensing &
 > Entitlements", capability §27 — renamed by the same ADR). The sketch below is stale
 > where it conflicts (SQLite `CatalogStore` → born-on-Postgres `ProductRegistryStore`;
 > manual-only entitlements → five-source entitlement plane; `/api/v1/catalog/*` →
 > `/api/v1/sle/*`; usage **collection** becomes opt-in (`--usage-sync-enable`, default
-> off) and machine-scope, not on-by-default launch tracking). Per ADR-0024's "Placement
+> off) and machine-scope, not on-by-default launch tracking). Per ADR-3018's "Placement
 > under ADR-1005", compliance evaluation, the entitlement plane, and usage **reclamation
 > verdicts/categories** are re-scoped to the SAM use-case-engine module (Decision 15);
 > §27 v1 builds only the in-server discovery mechanism.
@@ -410,7 +410,7 @@ Each connector is a self-contained class implementing the Connector interface:
 - Returns: hwnd, title, process_name, pid, visible, minimized
 
 **12.6 — Directory Hash**
-- New action in `filesystem` plugin: `hash_directory`
+- New action in `files` plugin: `hash_directory`
 - Recursive SHA-256 of all file contents, sorted by relative path
 - Returns: directory_hash, file_count, total_bytes, elapsed_ms
 

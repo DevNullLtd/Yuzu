@@ -12,7 +12,7 @@ related: >-
   statement of that relationship). The CVE-matching engine that consumes this ADR's output
   is ADR-0023 (vuln correlation engine), `status: accepted` (merged via PR #1914).
   0018/0019 (server-authoritative vulnerability matching / tri-state findings — downstream
-  consumer, language-ecosystem regime). 0024-software-licensing-entitlements (PR 1920, open —
+  consumer, language-ecosystem regime). 3018-software-licensing-entitlements (PR 1920, open —
   downstream consumer for license/entitlement matching). docs/roadmap.md Issue 18.5 ("SBOM
   Ingest" — companion, import-side of the same capability) and Issue 18.7 (this capability,
   generation-side; added to `docs/roadmap.md` Phase 18, status: Proposed, 2026-07-08).
@@ -26,7 +26,7 @@ related: >-
   (load-bearing for Decision 1 — the reason per-user-directory collection is rejected in favor
   of machine-scope-only: the agent is designed to run unprivileged, and both a broad and a
   narrow cross-user file-read grant were considered and rejected against that model). The
-  filesystem plugin (agents/plugins/filesystem/ — the better precedent for this plugin's internal
+  files plugin (agents/plugins/files/ — the better precedent for this plugin's internal
   bounded-synchronous-walk conventions than installed_apps, per Decision 2; corrected from an
   earlier, false citation to echo's ProcStreamCollector during a fix pass, 2026-07-08 — this
   frontmatter line was the one place that fix pass missed, caught during governance re-review of
@@ -89,7 +89,7 @@ artifact a future feature could project this data into or out of (Decision 6).
 This was originally scoped as one piece of a larger monolithic CVE-matching ADR (0025, retired —
 see `supersedes`). It is split out into its own ADR because:
 
-1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-0024
+1. **It has consumers beyond CVE matching.** License/entitlement tracking (the open ADR-3018
    Software Licensing & Entitlements proposal, PR #1920) needs exactly this per-component data;
    supply-chain/attack-surface visibility is a distinct, independently valuable use.
 2. **It is *mechanism*, not *interpretation*, under ADR-1005's own test**
@@ -356,27 +356,27 @@ actual customer base: enterprise-managed fleets overwhelmingly install software 
 MSI/management tooling, not per-user via individual developers' own package-manager invocations —
 the machine-scope collection in (a)–(d) above covers that case fully.
 
-**Reuse bound-checking primitives from the existing `filesystem` plugin — partial reuse, not full
+**Reuse bound-checking primitives from the existing `files` plugin — partial reuse, not full
 reuse, and not free reuse (sharpened following Gate 3 plugin-architecture review, 2026-07-07).**
-`agents/plugins/filesystem/src/filesystem_plugin.cpp` already implements the kind of
+`agents/plugins/files/src/files_actions.cpp` already implements the kind of
 budget-respecting walk safety this tier needs, but **no shared home for these constants exists
-today, and `filesystem`'s own values are inconsistent between actions** (`max_depth` clamped to 20
+today, and `files`'s own values are inconsistent between actions** (`max_depth` clamped to 20
 in one action, 10 in another — per-action local bounds, plain runtime `int`s clamped by an `if`
 check, not `constexpr` as an earlier draft claimed (corrected following adversarial review,
 2026-07-08) — not a single source of truth).
-"Reuse" therefore requires a prerequisite step: extracting and reconciling `filesystem`'s clamps
+"Reuse" therefore requires a prerequisite step: extracting and reconciling `files`'s clamps
 into one real shared location (`sdk/include/yuzu/` or `agents/shared/`, not a plugin-to-plugin
 `#include`, which would create exactly the awkward coupling this split is meant to avoid) and
-re-testing `filesystem` against the reconciled values, *before* `component_inventory` can depend on
+re-testing `files` against the reconciled values, *before* `component_inventory` can depend on
 it. **What is shared, once that groundwork lands: the bound-checking constants/helpers** (depth
-clamps, entry caps, size ceilings). **What is not shared: the walk's domain logic** — `filesystem`'s
+clamps, entry caps, size ceilings). **What is not shared: the walk's domain logic** — `files`'s
 actions are general-purpose, operator/forensics-facing primitives (`list_dir`, `find_by_hash`,
 content search/replace) individually invoked for ad-hoc investigation; `component_inventory`'s walk
 is a passive, domain-specific loop that decides *what to do* per entry (`*.asar` → Electron;
 `package-lock.json` → parse as an npm lockfile; a `.dll`/`.so`/`.dylib` → read VERSIONINFO/soname/
-Mach-O header) — that interpretation belongs in the new plugin, not composed out of `filesystem`'s
+Mach-O header) — that interpretation belongs in the new plugin, not composed out of `files`'s
 generic actions, for the same reason CVE-matching interpretation doesn't belong in `installed_apps`.
-**Decompression-bomb ceilings are a distinct, additional budget this tier needs that `filesystem`'s
+**Decompression-bomb ceilings are a distinct, additional budget this tier needs that `files`'s
 walk-bound constants don't cover at all** (found during Gate 2 security review): JARs are ZIP
 archives (classic zip-bomb applicable) and a malformed `.asar` header can drive over-allocation even
 though the format is nominally uncompressed — max-decompressed-size, max-entry-count, and a
@@ -432,7 +432,7 @@ ADR follows the same shape at the agent-core/plugin boundary: a new plugin, **`c
 does the actual filesystem walking, binary parsing, and Electron/buildinfo detection from Decision
 1; a new, thin `sync_source_component_inventory.cpp` (agent-core) schedules it and reports results.
 
-**Internal-conventions precedent: model this plugin's bounded-walk safety on `filesystem`, not on
+**Internal-conventions precedent: model this plugin's bounded-walk safety on `files`, not on
 `installed_apps` (corrected following Gate 3 plugin-architecture review, 2026-07-07; the citation
 itself corrected following adversarial review, 2026-07-08, which found the original `echo`
 citation below doesn't actually solve the problem it was cited for).** `installed_apps` is the
@@ -445,8 +445,8 @@ multi-thousand-file walk needs to fit inside whatever command-timeout budget app
 precedent for it: checked directly against `echo_proc_stream.hpp`, it is a persistent, event-driven
 collector that runs continuously and is drained on a tick, never invoked synchronously inside one
 command dispatch — the synchronous-timeout-budget problem this plugin actually faces doesn't arise
-for it by construction. The right precedent is `filesystem_plugin.cpp`
-(`agents/plugins/filesystem/src/`), which already does exactly this: a bounded, synchronous
+for it by construction. The right precedent is `files_actions.cpp`
+(`agents/plugins/files/src/`), which already does exactly this: a bounded, synchronous
 recursive walk returning through `write_output` within depth/size/time budgets (see the
 bound-checking-primitives reuse discussion above) — the shape this plugin's own walk needs, not
 `echo`'s streaming model. Separately, `sync_source_installed_software.cpp`'s existing behavior of
@@ -454,7 +454,7 @@ dropping the **entire cycle** on capture-cap truncation (line ~306 in that file)
 bigger risk here given this tier's higher cardinality and heterogeneity — a truncated
 component-inventory cycle should not silently look like a small, complete one (see Decision 4's
 failure posture, which now names this explicitly). Whoever implements Decision 8 should read
-`filesystem`'s bounded-walk conventions before `installed_apps`'s simpler ones.
+`files`'s bounded-walk conventions before `installed_apps`'s simpler ones.
 
 **Considered and rejected: extend the existing `vuln_scan` plugin instead of creating a new one.**
 Domain proximity makes this the obvious first instinct — this data feeds CVE matching, same as
@@ -1008,7 +1008,7 @@ of this schema — not designed here, and not the at-rest format.
 - **CycloneDX and SPDX serve different downstream consumers Yuzu already has.** CycloneDX is the
   security/VEX-oriented standard (matches this CVE-matching workstream); SPDX 3.0's
   Security/Licensing profiles are the license-compliance-oriented standard (matches the open
-  ADR-0024 SLE proposal). A future export feature likely wants to support **both**, for different
+  ADR-3018 SLE proposal). A future export feature likely wants to support **both**, for different
   audiences — this is a reason to keep the internal schema format-neutral, not a reason to pick one
   external format to store in.
 
@@ -1248,8 +1248,8 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
   work.
 - **Fuzz-harness coverage** for each new binary/archive parser (Decision 2) — named as a ship
   precondition, with the specific harnesses/targets left to implementation.
-- The **prerequisite `filesystem`-plugin bound-checking-constants refactor** (Decision 2) —
-  extracting and reconciling `filesystem`'s currently-inconsistent per-action clamps into one
+- The **prerequisite `files`-plugin bound-checking-constants refactor** (Decision 2) —
+  extracting and reconciling `files`'s currently-inconsistent per-action clamps into one
   shared location before `component_inventory` can depend on them.
 - **RBAC and audit-verb design for the future read surface** — Decision 8 names the store schema as
   deferred; the specific RBAC/audit posture is deferred with it, but per Gate 6 compliance review
@@ -1293,7 +1293,7 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
 non-CVE consumers actually materializing (per architect review, cross-referencing ADR-1005's own
 "a store whose sole consumer is an interpretation layer moves out with that layer" principle).**
 This ADR argues the store stays core-side because it names consumers beyond CVE matching (licensing/
-ADR-0024, supply-chain visibility, Context point 1). If those consumers never materialize and
+ADR-3018, supply-chain visibility, Context point 1). If those consumers never materialize and
 CVE-matching ends up the only real reader, the store's core placement is contingent on that fact,
 not permanently settled by this ADR — worth re-checking if and when ADR-1005 is accepted.
 
@@ -1372,7 +1372,7 @@ retirement PR itself.
   on-demand path alongside the passive schedule, not as a replacement for it.
 - **Build this as a private implementation detail of the CVE-matching engine, no shared schema, no
   roadmap linkage.** Rejected — throws away reusable value already anticipated by ADR-0018 and
-  needed by the open ADR-0024 SLE proposal.
+  needed by the open ADR-3018 SLE proposal.
 - **Wait for roadmap Issue 18.5 (import) and skip first-party generation.** Rejected as
   insufficient on its own — many endpoints have no CI-produced SBOM to import; generation is
   needed for those, and the two are complementary, not substitutes.
@@ -1412,11 +1412,11 @@ retirement PR itself.
 | 0016 (agent daily-sync framework) | Mechanism reused (SyncSource/scheduler/hash-skip); a new, separately-governed source (Decision 3) — independent budget/store even though its floor cadence is daily too, plus an event-linked trigger keyed to `installed_software`'s own change detection. **Open dependency (Decision 1):** `installed_apps`/`sync_source_installed_software` needs a small addition (capture `InstallLocation`/`.app` bundle path) to anchor this ADR's walk roots — must land before or alongside implementation (recommended: a dated ADR-0016 amendment section, matching the `device_ci`/blob-v2 precedent), not after. **Update (2026-09-21): PARTIALLY landed — the binding condition stays OPEN.** The operator `list` action now carries `install_location` + `bundle_id` (definition `crossplatform.software.inventory` 1.1.0); the `sync_source_installed_software`/blob-v3 addition Decision 1 names remains open and is deliberately NOT folded in, so a `component_inventory` PR that anchors on the daily-sync blob must either land that amendment first or amend Decision 1 to bless an in-process consumer of `list`. The columns are display-grade, not walk roots: `safe_output_field` is lossy (`\`→`/`, which on POSIX can synthesise `..` from a filename that contains `\`), REG_EXPAND_SZ is unexpanded, a macOS value can be `/Users/<account>/...` (a per-user root Decision 1 forbids), and the value is as reported by system_profiler/the registry — untrusted and non-canonical, and under a user's home controlled by that user (the text parser cannot exclude a line-injected record; tracked). The walker must canonicalise and validate every path before use. See the binding condition at :1458. |
 | 0029 (CVE source catalog & ingestion) | **Sibling, not a dependency in either direction** (corrected during governance review, 2026-07-07 — an earlier draft of 0029 incorrectly claimed this ADR as its consumer). Neither document depends on the other; the actual consumer of both is ADR-0023's matching engine, routed by regime. |
 | `vuln_scan` plugin (existing, not an ADR) | Considered and rejected as the host for this capability (Decision 2) — carries legacy pre-ADR-0018 code pending an unscheduled retirement; a new `component_inventory` plugin is built instead. **The name survives, the plugin doesn't:** the `security.vuln_scan.scan` instruction definition is kept and re-pointed at `component_inventory`'s action, so the operator-facing command an owner already associates with this capability keeps working through the plugin's retirement (Decision 2). |
-| `filesystem` plugin (existing, not an ADR) | The better precedent for this plugin's *internal* bounded-synchronous-walk conventions (Decision 2, citation corrected following adversarial review, 2026-07-08) — `installed_apps` is the right precedent for the agent-core/plugin boundary shape only; `echo`'s `ProcStreamCollector` was incorrectly cited here in an earlier draft, but it is a persistent async collector, never invoked synchronously inside one command dispatch, so it doesn't address the command-timeout-budget/partial-result problem this plugin's walk actually faces. `filesystem_plugin.cpp`'s own bounded, synchronous walk is the real precedent for that. |
+| `files` plugin (existing, not an ADR) | The better precedent for this plugin's *internal* bounded-synchronous-walk conventions (Decision 2, citation corrected following adversarial review, 2026-07-08) — `installed_apps` is the right precedent for the agent-core/plugin boundary shape only; `echo`'s `ProcStreamCollector` was incorrectly cited here in an earlier draft, but it is a persistent async collector, never invoked synchronously inside one command dispatch, so it doesn't address the command-timeout-budget/partial-result problem this plugin's walk actually faces. The `files` plugin's bounded walk (`agents/plugins/files/src/file_search_driver.hpp`) is the real precedent for that. |
 | 0018 / 0019 (server-authoritative matching / tri-state findings) | Downstream consumer — this ADR's output feeds the language-ecosystem regime of CVE matching. |
 | ADR-0023 (vuln correlation engine, PR #1914, merged 2026-07-07, `status: accepted`) | Downstream consumer of this ADR's schema; that document does not re-specify collection, it assumes this ADR's output as an input. **Open interface contract (Decision 2):** that document still needs an on-demand re-match trigger, keyed off the `component_inventory` action's completion for an agent/scope (not off the `vuln_scan.scan` instruction name specifically) to complete the ad-hoc "refresh a subset, see current vulnerabilities" workflow this ADR's collection half already supports. |
 | 1005 (headless platform / use-case engines, PR #1918/#1926 — merged the proposal text to `dev`; the ADR itself is `status: proposed`, not yet accepted) | This capability is *mechanism* under its Decision-2 test — unaffected by that ADR's outcome. |
-| 0024 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
+| 3018 (SLE, PR #1920, open) | Downstream consumer — license/entitlement matching needs the same per-endpoint component data. |
 | roadmap Issue 18.1 (Vulnerability Lifecycle) | Named future home (Decision 7) for the *findings*-side history (open→remediated→re-opened, SLA tracking) this ADR deliberately excludes from the component inventory itself. |
 | roadmap Issue 18.5 (SBOM Ingest) | Companion, not duplicate — import-side of the same capability; shares one internal schema across generate/ingest/export (Decisions 5–6). |
 | roadmap Issue 18.7 (`docs/roadmap.md` Phase 18, status: Proposed — entry added following adversarial review, 2026-07-08) | Tracks this ADR's deferred *collection/implementation* items only (Decision 8). Does **not** cover the export/import projection feature — Decision 6 explicitly keeps that as unnumbered future work, not part of Issue 18.7's scope. |
@@ -1523,10 +1523,11 @@ without a version; the sole pom is trusted for that reason, and the row says `po
 archive with no pom or manifest, take the file name's word, and a qualifier word the parser does not
 know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`).
 
-**Bounds as built.** 400,000 directory entries and 45 seconds per scan (one deadline covering the walk,
-the archive reads and the parsing, checked between directories and between archives, so one blocked
-read is not interrupted), 32 directory levels, 50,000 entries per directory listing, 3,000 rows per
-application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
+**Bounds as built.** 2,000,000 directory entries and 43 seconds of walking per slice of a scan (one deadline
+covering the walk, the archive reads and the parsing, checked before every listing and before each candidate
+file is opened; a file already open is read to its per-file caps, and `sweep` and `native` also check before
+each read, so one blocked read is not interrupted), 32 directory levels, 50,000 names a page of a directory
+listing, 3,000 rows per application folder, 20,000 rows per scan. Per archive: a 16 MiB central directory, 1,024-byte entry
 names, and the `pom.properties` and `MANIFEST.MF` entries read only up to 64 KiB compressed and 64 KiB
 inflated. ZIP64 archives are not enumerated.
 
@@ -1647,10 +1648,11 @@ Per-user locations are not read. Python and Node components on Windows are a lat
 *Correction, 2026-11-26.* The Windows leg skips no root silently: a root it names but cannot list, or
 one that is a reparse point, answers `constrained` with `dir_unreadable`.
 
-**No reparse point is followed (Decision 4).** Every directory and file is opened relative to its
-volume root in one kernel name resolution that refuses a reparse point at any path component
+**No reparse point is followed (Decision 4).** Every directory and file below a volume root is opened
+relative to it in one kernel name resolution that refuses a reparse point at any path component
 (`NtCreateFile` with `OBJ_DONT_REPARSE`, in `agents/shared/win_no_reparse_open.hpp`, shared with the
-`runtimes` plugin). An entry that is itself a reparse point (a junction, a symbolic link, a mount
+`runtimes` plugin); the shared leg's one other open is a bare root's own checked handle (a directory,
+not a reparse point), which this plugin never requests. An entry that is itself a reparse point (a junction, a symbolic link, a mount
 point, a cloud placeholder) is counted in `link_skipped` and never opened; a file is read through the
 handle that was opened and checked, never by path again.
 
@@ -1675,8 +1677,8 @@ file-name row with `unreadable`. The same rule holds on the other legs: an ELF `
 `ET_DYN`, or a thin Mach-O `filetype` other than `MH_DYLIB`, gives no row once the whole file header has stated
 it; a universal file still gets a file-name row when an unreadable slice is, or may be, a dylib.
 
-**Known limits.** The open, listing and read calls carry no deadline of their own, so the 45 second
-budget is checked between operations and a dead fixed volume can park one call, as it can for the
+**Known limits.** The open, listing and read calls carry no deadline of their own, so the 43 second
+deadline is checked between calls and a dead fixed volume can park one call, as it can for the
 `runtimes` plugin's read of the same primitive.
 
 ## Update (2026-11-26) — one shared walk for all component kinds (`sweep`)
@@ -1702,9 +1704,9 @@ work an operator requests (enforcement on the endpoint is not delivered).
 
 | Bound | Per cycle | Kind of limit |
 |---|---|---|
-| 45 seconds, one deadline taken after the roots are planned | all kinds | Budget: ends the walk; `budget_time` |
-| 400,000 directory entries, one counter | all kinds | Budget, never passed: ends the walk; `budget_entries` |
-| 50,000 entries in one listing | the kinds walking that directory | `dir_truncated`; the walk goes on |
+| 43 seconds of walking in a 45 second slice, one deadline taken before the roots are planned | all kinds | Budget: ends the slice, which carries a cursor (`slice_end`) |
+| 2,000,000 directory entries, one counter | all kinds | Budget, never passed: ends the slice, as time does |
+| 50,000 names a page of one listing | the kinds walking that directory | A larger directory is read page by page; where a leg cannot page it, `dir_truncated` and the walk goes on |
 | Depth from the kind's own root | per kind | `depth`; the other kinds go on |
 | 3,000 rows per application folder | per kind, root and folder | `anchor_rows`; the walk goes on |
 | 20,000 rows (`native` 5,000) | per kind | `section_rows`; the kind closes, the others go on |
@@ -1777,16 +1779,16 @@ protocol change, not built (#9054).
 
 | Bound | Value |
 |---|---|
-| Time, one deadline for all kinds | 45 seconds (`SweepLimits::max_wall`), checked between calls; the caller's hard stop is 60 seconds |
-| Directory entries, one counter | 400,000 (`SweepLimits::max_entries`) |
-| Entries read from one directory | 50,000 (`max_dir_entries`) |
+| Time, one deadline for all kinds | 43 seconds of walking in a 45 second slice (`kWalkWall`, `kSliceWall`), checked before every listing, file open and file read; the caller's hard stop is 60 seconds |
+| Directory entries, one counter | 2,000,000 (`SweepLimits::max_entries`), counted from the call |
+| Names read from one directory page | 50,000 (`max_dir_entries`) |
 | Depth from each kind's own root | 32; 8 for Python; at most 8 nested `node_modules` |
 | Rows per application folder | 3,000 |
 | Rows per kind | 20,000; 5,000 for native |
 | Rows and row text of the cycle | 20,000 rows and 3 MiB, a sixteenth of each budget kept for every walked kind (`SharedBudget`), so with four kinds walked one dense kind gets at most 13/16 |
 | One section | 20,000 rows and the report's byte budget, then cut |
 
-An on-demand action is a separate walk of one kind with its own 45 seconds and 400,000 entries.
+An on-demand action is a separate walk of one kind with its own 43 seconds of walking and 2,000,000 entries per slice.
 
 **Not built.** A count of devices with incomplete coverage on the component search, and the MCP and UI
 legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
@@ -1797,3 +1799,67 @@ the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the sha
 is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
 `YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
 reference is [The Daily Sync](../user-manual/daily-sync.md).
+
+## Update (2026-12-15) — components: the shared ordered walk, an operator root and a resumable pass
+
+**Names.** The plugin is `components` and its Java action is `java`, beside `native`, `python`, `node` and
+`sweep`. The facet is `components`, its switches are `components` and `components_<java|python|node|native>`,
+its status tokens are `<os>:components:<cause>` and its cost tags are `yuzu.plugin.components.*`. The Updates
+above carry the names they were written under.
+
+**The walk (Decision 4).** Every action walks with the ordered walk of `agents/shared/fs_walk.hpp`
+(ADR-3013): depth first, the names of a directory in byte order, each directory listed at most once per call.
+The plugin keeps its four kinds' rules (roots, candidate names, pruned trees, depth, row quotas) and their
+readers outside the walker, and a candidate is read as the walk finds it. What the walk holds is the listing of
+each directory on the path to where it is, at most 48 MiB, so a listing past that is a `memory_cap` gap; a
+directory over 50,000 names is read page by page, with the deadline asked inside a page; a directory on
+another device than an operator root is an `other_device` gap; a directory replaced during a read is
+`dir_changed`; the text of the rows a kind holds is bounded in bytes (`budget_row_bytes`: 8 MiB for an
+on-demand action, a share of 3 MiB for `sweep`). The completeness rule is unchanged in kind: a gap, a cut or
+a refused read is a cause on the status row of each kind that was searching there, and the places are named
+by `gap` rows (1,000 at most in a slice, then `gaps_dropped`).
+
+**Bounds, per slice.** 2,000,000 directory entries, and 43 seconds of walking inside a 45 second slice (the
+last 2 seconds build the answer), counted from the call, with the clock started before the roots are planned.
+The caller's hard stop is 60 seconds. These bounds end a slice, not a pass: the slice answers with the
+position and `slice_end`, and the next call resumes from it. Per slice: the directory entries, the walking
+time, the rows kept, the row text and the gap rows. Per pass, carried by the cursor: each kind's candidates
+against its cap, and the rows of the application folder the position lies inside (a Java archive's nested rows
+count, so over the slices of one pass a folder keeps the rows it would keep in one). A collection's slices are
+joined by the daily sync, which cuts the section at 20,000 rows (`cut=rows`).
+
+**An operator root (Decision 1).** The four on-demand actions take an optional `root`, one absolute directory
+read in place of their machine roots; `sweep` takes none and the daily collection passes none, so Decision 1's
+machine-scope rule holds for the collection and for every call without a `root`. A root is judged as text
+first, then on disk, and a root that is refused is a `constrained` answer with one cause and no rows:
+`root_invalid`, `root_refused` (a network mount or a path under one, a pseudo-filesystem path, a drive that is
+not fixed), `root_link`, `root_not_found`, `root_not_directory` or `root_unreadable`. The read stays on the
+root's device: a mount below it is refused by path when the run-start mount table names it, and otherwise its
+directory is opened, its device read and compared, and the directory is refused before one name of it is
+listed (`other_device`). Owner ruling 2026-12-14: a root adds no gate and no tier; what it reaches is what the
+action already returns (names, versions, paths, sizes and times, never content), under `Inventory` read. The
+root itself reaches any directory the agent can read, per-user installs included, and the answer names the
+directories it could not read (`gap` rows) and shows whether a path exists, is a directory and is readable
+(`root_not_found`, `root_not_directory`, `root_unreadable`). Putting `root` behind a gate or the rows in the
+Forensics tier is a security decision.
+
+**Continuation (ADR-3013 D4, D5 and D9).** A pass is the slices of one read. The cursor is a `cc1`
+token sealed under a key drawn once per agent process, bound to a hash of the plan (OS, action, kinds, roots or
+operator root, the refused mount lists and the limits that change a verdict), kept out of the execution
+record. Its seal and the request it was issued for (OS, action, kinds, operator root, limits) are checked
+before the slot is tried and before any boundary call; the full plan is checked
+after the targets are planned (the mount table is read, the roots are opened and the Python parents are listed first) and before the walk. A token that is not this process's or this request's, or whose plan the
+disk changed between two slices, answers `bad_cursor`. One walk runs at a time: a second call answers
+`walk_in_progress`, and a busy device (the file search's load signals, read before the slice and during it)
+answers `device_busy`; both are answered before the targets are planned, each with one status row and no rows.
+A slice the device's load ends after it began answers `device_busy` beside its rows, its coverage row and a
+cursor row. A pass is not a snapshot: the `coverage` row says `complete` only of a
+finished pass with no unread place in any slice. The daily sync drives the pass, at most 8 slices and 6 minutes
+for a collection, and an unfinished pass is partial (`<kind>=part`, `lim=1`): a later slice refused for
+`walk_in_progress`, `device_busy` or `bad_cursor`, or ended by the device's load, ends the collection that way
+and keeps the rows already gathered.
+
+**Not built.** A Windows directory call that does not return is not interrupted (#8498); the open and fstat of
+a directory on another device still happen before its enumeration is refused, and a refusal before the open
+is #8442; no bound on walk slices running at once spans plugins (ADR-3013 D5); and a slice keeps nothing
+between two calls, so a pass retraces the path to its position with one listing per level.

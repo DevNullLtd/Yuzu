@@ -182,6 +182,8 @@ const char* to_string(ApprovalOrigin origin) {
         return "mcp";
     case ApprovalOrigin::kGuardianDeploy:
         return "guardian_deploy";
+    case ApprovalOrigin::kFileSearchJob:
+        return "file_search_job";
     case ApprovalOrigin::kUnspecified:
     case ApprovalOrigin::kUnrecognised:
         // Neither is written as a surface. kUnrecognised only ever comes OUT of
@@ -207,6 +209,8 @@ ApprovalOrigin approval_origin_from_string(std::string_view text) {
         return ApprovalOrigin::kMcp;
     if (text == "guardian_deploy")
         return ApprovalOrigin::kGuardianDeploy;
+    if (text == "file_search_job")
+        return ApprovalOrigin::kFileSearchJob;
     // Empty is an UNDECLARED MINT. Since #2442's closing half, no production
     // caller writes it any more — the MCP mint now declares kMcp, and
     // `submit()`'s `origin` parameter is no longer defaulted — so this arm now
@@ -272,6 +276,7 @@ static bool names_concrete_surface(ApprovalOrigin origin) {
     case ApprovalOrigin::kSchedule:
     case ApprovalOrigin::kMcp:
     case ApprovalOrigin::kGuardianDeploy:
+    case ApprovalOrigin::kFileSearchJob:
         return true;
     case ApprovalOrigin::kUnrecognised:
     case ApprovalOrigin::kUnspecified:
@@ -308,6 +313,7 @@ bool requires_bound_request(ApprovalOrigin origin) {
     case ApprovalOrigin::kInstruction:
     case ApprovalOrigin::kSchedule:
     case ApprovalOrigin::kMcp:
+    case ApprovalOrigin::kFileSearchJob:
     case ApprovalOrigin::kUnspecified:
     case ApprovalOrigin::kUnrecognised:
         return false;
@@ -611,6 +617,56 @@ const std::vector<pg::PgMigration>& migrations() {
          "UPDATE approvals SET definition_id = replace(definition_id, "
          "'crossplatform.tar.', 'crossplatform.echo.') WHERE definition_id LIKE 'crossplatform.tar.%';"
          "UPDATE approvals SET target_plugin = 'echo' WHERE target_plugin = 'tar';"},
+        // v5 (four-eyes P1, ADR-1009 ruling (c)): the durable four-eyes state. ONE row (id 1),
+        // read and written only by FourEyesState (four_eyes_state.cpp), every write inside one
+        // transaction with its critical audit row. No row reads as off. Additive; nothing in this
+        // file reads or writes the table.
+        {5,
+         "CREATE TABLE IF NOT EXISTS four_eyes_state ("
+         "  id          SMALLINT PRIMARY KEY CHECK (id = 1),"
+         "  enforcing   BOOLEAN  NOT NULL,"
+         "  since_ms    BIGINT   NOT NULL,"
+         "  build       TEXT     NOT NULL DEFAULT '',"
+         "  changed_by  TEXT     NOT NULL DEFAULT ''"
+         ");"},
+        // v6 (four-eyes P1, ADR-1009 owner ruling 2026-12-16): a database guard on that row. A
+        // BEFORE UPDATE OR DELETE row trigger refuses a write that turns an enforcing row off (an
+        // UPDATE with OLD.enforcing and NOT NEW.enforcing) and any DELETE of an enforcing row,
+        // unless the transaction set `yuzu.four_eyes_transition` to 'four_eyes_state', which
+        // FourEyesState::transition does (four_eyes_state.cpp) for its audited turn-off. A BEFORE
+        // TRUNCATE statement trigger always refuses (row triggers do not fire on TRUNCATE). An
+        // INSERT, an off-to-on write and an on-to-on write are allowed. This stops a direct SQL
+        // turn-off or delete that does not go through FourEyesState::transition, so an accidental or
+        // casual edit fails loudly. It is NOT tamper-proof: a database role can set the same
+        // setting, drop or disable the trigger, drop the table, restore an older backup, and an
+        // older server build (which ignores the row and the trigger) can still run. The lock_timeout
+        // bounds CREATE TRIGGER's wait on the table (the ca_store v4 idiom).
+        {6,
+         "SET LOCAL lock_timeout = '30s'; "
+         "CREATE OR REPLACE FUNCTION four_eyes_state_guard() RETURNS trigger LANGUAGE plpgsql AS $$ "
+         "BEGIN "
+         "  IF TG_OP = 'TRUNCATE' THEN "
+         "    RAISE EXCEPTION 'four_eyes_state: the four-eyes state cannot be truncated' "
+         "      USING ERRCODE = 'integrity_constraint_violation'; "
+         "  END IF; "
+         "  IF (TG_OP = 'DELETE' AND OLD.enforcing) "
+         "     OR (TG_OP = 'UPDATE' AND OLD.enforcing AND NOT NEW.enforcing) THEN "
+         "    IF coalesce(current_setting('yuzu.four_eyes_transition', true), '') "
+         "         <> 'four_eyes_state' THEN "
+         "      RAISE EXCEPTION 'four_eyes_state: the four-eyes state cannot be turned off or "
+         "deleted outside a server transition (see docs/user-manual/four-eyes.md, Recovery)' "
+         "        USING ERRCODE = 'integrity_constraint_violation'; "
+         "    END IF; "
+         "  END IF; "
+         "  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; "
+         "  RETURN NEW; "
+         "END $$; "
+         "DROP TRIGGER IF EXISTS four_eyes_state_keep_on ON four_eyes_state; "
+         "CREATE TRIGGER four_eyes_state_keep_on BEFORE UPDATE OR DELETE ON four_eyes_state "
+         "FOR EACH ROW EXECUTE FUNCTION four_eyes_state_guard(); "
+         "DROP TRIGGER IF EXISTS four_eyes_state_no_truncate ON four_eyes_state; "
+         "CREATE TRIGGER four_eyes_state_no_truncate BEFORE TRUNCATE ON four_eyes_state "
+         "FOR EACH STATEMENT EXECUTE FUNCTION four_eyes_state_guard();"},
     };
     return kMigrations;
 }
@@ -1102,6 +1158,37 @@ std::expected<int, StoreReadError> ApprovalManager::pending_count_checked() cons
 }
 
 std::expected<int, StoreReadError>
+ApprovalManager::pending_count_by_submitter_checked(const std::string& submitted_by) const {
+    if (!open_) {
+        spdlog::warn("ApprovalManager::pending_count_by_submitter_checked degraded: store not open");
+        return std::unexpected(StoreReadError{"database not open"});
+    }
+    if (submitted_by.empty())
+        return std::unexpected(
+            StoreReadError{"pending approval count by submitter: empty submitter", ""});
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        spdlog::warn(
+            "ApprovalManager::pending_count_by_submitter_checked degraded: pool exhausted");
+        return std::unexpected(
+            StoreReadError{"approval store temporarily unavailable (pool exhausted)"});
+    }
+
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT COUNT(*) FROM approval_manager.approvals "
+        "WHERE status = 'pending' AND submitted_by = $1",
+        std::vector<std::string>{submitted_by});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::warn("ApprovalManager::pending_count_by_submitter_checked degraded: query failed: {}",
+                     PQresultErrorMessage(res.get()));
+        return std::unexpected(StoreReadError{
+            std::string("read failed: ") + PQresultErrorMessage(res.get()), result_sqlstate(res)});
+    }
+    return static_cast<int>(to_i64(col(res.get(), 0, 0)));
+}
+
+std::expected<int, StoreReadError>
 ApprovalManager::pending_count_for_checked(const std::string& submitted_by) const {
     if (!open_) {
         spdlog::warn("ApprovalManager::pending_count_for_checked degraded: store not open");
@@ -1270,12 +1357,13 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
     // DOES take the transient arm ("retry this call unchanged") if this
     // `kStoreError` ever reaches `approval_store_error_body` — and that's
     // misleading, since these are caller/argument errors, not conditions
-    // that clear on their own. Harmless today: the MCP recall (the sole
-    // production caller) pre-validates a non-empty `supplied_id` before
-    // calling, and `consumed_by` is the session's own username, never empty
-    // for an authenticated caller. A future caller that reaches this
-    // function without that pre-validation should not trust the transient
-    // wording for these two cases.
+    // that clear on their own. Harmless today: both production callers, the
+    // MCP recall and the spend of `POST /api/v1/file-search/jobs`, pre-validate
+    // a non-empty id before calling (the recall its `supplied_id`, the route an
+    // `approval_id` that passed `is_valid_approval_id`), and `consumed_by` is the
+    // session's own username, never empty for an authenticated caller. A future
+    // caller that reaches this function without that pre-validation should not
+    // trust the transient wording for these two cases.
     if (!open_)
         return std::unexpected(ConsumeError{ConsumeFailure::kStoreError, "database not open"});
     if (id.empty())
@@ -1417,8 +1505,8 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
             // foreign-submitter ticket is exactly as likely to be sitting
             // behind this refusal as an innocent one — the forgery signal is
             // masked for the duration of the fault. Flag it and log it here,
-            // at the store, so every consume_ticket caller (today only the
-            // MCP recall) gets the signal without duplicating this check.
+            // at the store, so every consume_ticket caller (the MCP recall and
+            // the file search job route) gets the signal without duplicating this check.
             spdlog::warn("ApprovalManager: binding check for ticket {} could not be evaluated "
                         "(store fault: {}); refusing closed",
                         redact_id(id), row.error().message);
@@ -1494,8 +1582,9 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
                          redact_id(id), consumed_by, ok.error());
             // #6062: a precondition denial is counted and audited AT THE STORE, whichever
             // surface redeems. Only a redeemer that SUPPLIES a precondition can reach
-            // this, and today that is the MCP recall alone (every approval-gated tool, for
-            // the request match; confirm_engine_rotation adds its rotation-state check);
+            // this, and today those are the MCP recall (every approval-gated tool, for
+            // the request match; confirm_engine_rotation adds its rotation-state check)
+            // and the file search job route (its request match);
             // instruction and schedule tickets are never redeemed and the Guardian
             // surface mints nothing yet, so those labels stay at zero until a redeemer
             // exists. The label is the ticket's own origin, already known to be

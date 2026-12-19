@@ -1,12 +1,16 @@
 /**
- * test_win_cert_store_read.cpp -- yuzu::agent::win::read_cert_store_names and read_cert_store_page
- * (agent-core): the property rule, the two-pass paging over an injected store walk, and the driver.
+ * test_win_cert_store_read.cpp -- yuzu::agent::win::read_cert_store_names, read_cert_store_page and
+ * read_cert_store_item_by_sha1 (agent-core): the property rule, the two-pass paging over an injected store
+ * walk, the driver, and the store-name rule.
  *
  * The paging and the property rule are portable and run on every OS; the injected-reader driver cases share
  * the production process-wide slots, so each one that blocks a reader opens its gate with a ScopeExit and
  * waits for the slot to recover. Ordering comes from promises; anything an abandonable reader touches is
  * captured BY VALUE. What only Windows can show -- that the shipped reader opens a store, walks it and reads
- * properties through the SDK -- is the last case, guarded to that OS.
+ * properties through the SDK, and that the shipped FIND opens a store, finds one certificate by its SHA-1
+ * thumbprint and tells a missing certificate, a missing store and a refused name apart -- is the last case,
+ * guarded to that OS. The two find cases above it drive the DRIVER with a fake worker: they say nothing of the
+ * body of find_by_sha1_raw, and no result may cite them as proof of it.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - property rule: an id missing from the refusal table, or `readable` answering true for one, fails the
@@ -18,6 +22,17 @@
  *    for the byte cap fails the large-item case.
  *  - driver: the deadline, the Abandoned answer that starts no worker and the recovery are the ADR-3008
  *    properties of the single-flight slot.
+ *  - store name: a name with a backslash, control byte, DEL, NUL, a byte sequence that is not UTF-8, only dots, or
+ *    one over 255 UTF-16 code units, accepted by valid_cert_store_name; a legal spelling (parentheses, an
+ *    ampersand, a plus, a slash, a colon, letters of any script, 255 units) refused; or a shipped find that opens
+ *    before it checks, fails the store-name cases (the shipped one shows it off Windows: a refused name answers 123,
+ *    a worker that ran answers 120).
+ *  - find body (Windows only, "the shipped reads answer with this OS's answer"): CERT_FIND_SHA1_HASH, the open
+ *    flags, the open and the find errors kept apart, or the id taken from other bytes, fails that case's find
+ *    checks on that OS.
+ *  - store names against the real store API (Windows only, the last case): a spelling valid_cert_store_name admits
+ *    that a LocalMachine store cannot be created or found under, or a refused name that reaches the store API
+ *    (its answer is not kStoreNameRefusedError), fails that case on that OS.
  *
  * TEST-EFFICIENCY JUSTIFICATION: the deadline on a detached worker is the property under test (200 ms waits);
  * the paging runs over vectors, no store, no file, no process.
@@ -31,16 +46,33 @@
 
 #include <sha256.hpp>
 
+#ifdef _WIN32
+#include <openssl/evp.h> // the find case computes a SHA-1 thumbprint
+
+#include "win_str.hpp" // yuzu::win::to_wide (agents/shared): the salted-store case names its stores in UTF-16
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h> // after OpenSSL: wincrypt.h defines names the OpenSSL headers also use
+#endif
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -477,6 +509,205 @@ TEST_CASE("a healthy overlapping page read waits inside its deadline instead of 
     CHECK_FALSE(b.more);
 }
 
+namespace {
+
+/// An injected find over a map of store name -> thumbprint -> encoding: what the worker does, minus the SDK.
+win::CertStoreFind find_in(const std::map<std::string, std::map<std::string, Der>>& stores, const std::string& store,
+                           const std::array<std::uint8_t, 20>& sha1) {
+    win::CertStoreFind out;
+    out.status = BoundedStatus::Completed;
+    const auto s = stores.find(store);
+    if (s == stores.end()) {
+        out.open_error = win::kStoreAbsentError; // the store does not exist
+        return out;
+    }
+    const std::string key(sha1.begin(), sha1.end());
+    const auto it = s->second.find(key);
+    if (it == s->second.end()) {
+        out.find_error = win::kCryptENotFound; // the open worked, the store does not hold the thumbprint
+        return out;
+    }
+    out.found = true;
+    if (it->second.size() > win::kMaxCertObjectBytes)
+        out.over_object_bound = true;
+    else
+        out.id = id_of(it->second);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("the find driver returns its worker's answer unchanged: found, not in the store, no such store (fake worker)",
+          "[bounded_os_call][agent][cert_store]") {
+    const std::array<std::uint8_t, 20> thumb{1, 2, 3};
+    const Der cert = der_of("certificate-bytes");
+    const std::string key(thumb.begin(), thumb.end());
+    const std::map<std::string, std::map<std::string, Der>> stores{{"MY", {{key, cert}}}, {"Root", {}}};
+    const auto run = [&](const std::string& store) {
+        return win::read_cert_store_item_by_sha1_for_test(5000ms, [stores, store, thumb] {
+            return find_in(stores, store, thumb); // the worker owns everything it touches
+        });
+    };
+
+    const auto found = run("MY");
+    REQUIRE(found.status == BoundedStatus::Completed);
+    CHECK(found.found);
+    CHECK(found.id == id_of(cert));
+    CHECK(found.id.size() == 64);
+
+    const auto missing = run("Root"); // an existing store without the thumbprint
+    CHECK(missing.status == BoundedStatus::Completed);
+    CHECK_FALSE(missing.found);
+    CHECK(missing.open_error == 0);
+    CHECK(missing.find_error == win::kCryptENotFound);
+
+    const auto absent = run("Remote Desktop"); // the control: the same thumbprint in an existing store IS found
+    CHECK(absent.status == BoundedStatus::Completed);
+    CHECK_FALSE(absent.found);
+    CHECK(absent.open_error == win::kStoreAbsentError);
+}
+
+TEST_CASE("a store name is any legal local name and nothing that names a computer, a path or a control byte",
+          "[bounded_os_call][agent][cert_store]") {
+    using std::string_literals::operator""s;
+    // refused: a computer prefix, a path (the backslash), a NUL, a control byte, DEL, nothing, only dots, 256 units,
+    // a byte sequence that is not UTF-8 (a lone continuation, an overlong form, a surrogate, a value past U+10FFFF, a
+    // cut sequence)
+    for (const std::string& name :
+         {"\\\\host\\My"s, "My\\.."s, "a\\b"s, "My\0x"s, "My\n"s, "My\x7F"s, ""s, "."s, ".."s, "..."s,
+          std::string(256, 'a'), "caf\xC3"s, "\x80x"s, "\xC0\x80"s, "\xE0\x80\x80"s, "\xED\xA0\x80"s, "\xF4\x90\x80\x80"s,
+          "\xF8\x88\x80\x80\x80"s, std::string(128, 'a') + "\xF0\x9F\x98\x80" + std::string(126, 'a')}) {
+        INFO("name of " << name.size() << " bytes");
+        CHECK_FALSE(win::valid_cert_store_name(name));
+    }
+    // accepted: the stores a configuration names, the legal spellings a store can carry (parentheses, an ampersand, a plus, a
+    // hash, a slash, a colon, letters of any script, leading and trailing dots), and the 255-unit edge (a supplementary
+    // character is two units)
+    for (const std::string& name :
+         {"My"s, "Root"s, "Remote Desktop"s, "WebHosting"s, "a-b_c.d"s, "Intranet (Prod)"s, "R&D"s, "Web+Mail"s, "Team #1"s,
+          "a/b"s, "a:b"s, "caf\xC3\xA9"s, "\xE5\x95\x86\xE5\xBA\x97"s, std::string(255, 'a'),
+          std::string(253, 'a') + "\xF0\x9F\x98\x80", "..a"s, "a.."s, ".a"s}) {
+        INFO(name);
+        CHECK(win::valid_cert_store_name(name));
+    }
+}
+
+TEST_CASE("the shipped find refuses a store name before any worker starts, on every OS",
+          "[bounded_os_call][agent][cert_store]") {
+    // Off Windows a worker that ran would answer open_error 120 (no certificate stores here); a refused name
+    // answers 123 instead, so 123 shows the check came first. A valid name is the control: it reaches the worker.
+    const std::array<std::uint8_t, 20> thumb{1};
+    for (const std::string& name : {std::string("\\\\host\\My"), std::string("My\\.."), std::string("a\nb"), std::string(),
+                                    std::string(".."), std::string(256, 'a'), std::string("My\xC0\x80")}) {
+        const auto r = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb,
+                                                         win::kCertStoreFindDeadline);
+        INFO("name of " << name.size() << " bytes");
+        REQUIRE(r.status == BoundedStatus::Completed);
+        CHECK(r.open_error == win::kStoreNameRefusedError);
+        CHECK_FALSE(r.found);
+    }
+#ifndef _WIN32
+    // the control: a legal name reaches the worker, the plain ASCII ones and the ones with a separator, a bracket or a letter of
+    // another script
+    for (const std::string& name : {std::string("My"), std::string("Intranet (Prod)"), std::string("R&D"), std::string("a/b"),
+                                    std::string("a:b"), std::string("caf\xC3\xA9"), std::string(255, 'a')}) {
+        const auto reached = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb,
+                                                               win::kCertStoreFindDeadline);
+        INFO("name of " << name.size() << " bytes");
+        REQUIRE(reached.status == BoundedStatus::Completed);
+        CHECK(reached.open_error == 120);
+    }
+#endif
+}
+
+TEST_CASE("the find driver returns an over-bound find with no id (fake worker)", "[bounded_os_call][agent][cert_store]") {
+    const std::array<std::uint8_t, 20> thumb{9};
+    const std::string key(thumb.begin(), thumb.end());
+    const std::map<std::string, std::map<std::string, Der>> stores{
+        {"MY", {{key, Der(win::kMaxCertObjectBytes + 1, 0x30)}}}};
+    const auto r =
+        win::read_cert_store_item_by_sha1_for_test(5000ms, [stores, thumb] { return find_in(stores, "MY", thumb); });
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.found);
+    CHECK(r.over_object_bound);
+    CHECK(r.id.empty());
+}
+
+TEST_CASE("a never-returning find times out, and a second find answers on its own slot without waiting on the page slot",
+          "[bounded_os_call][agent][cert_store]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    const std::function<win::CertStorePage()> stalled_page = [opened = gate.get_future().share(), entered] {
+        entered->set_value();
+        opened.wait();
+        return win::CertStorePage{};
+    };
+    const auto parked = win::read_cert_store_page_for_test(200ms, stalled_page);
+    CHECK(parked.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    // the page slot is wedged; the find has a slot of its own and answers at once
+    const auto f = win::read_cert_store_item_by_sha1_for_test(5000ms, [] {
+        win::CertStoreFind out;
+        out.status = BoundedStatus::Completed;
+        out.found = true;
+        return out;
+    });
+    CHECK(f.status == BoundedStatus::Completed);
+    CHECK(f.found);
+
+    // a stalled find itself times out, then answers Abandoned without a second worker
+    std::promise<void> find_gate;
+    bool find_open = false;
+    const auto release_find = [&] {
+        if (!find_open) {
+            find_open = true;
+            find_gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit find_opener{release_find};
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto find_entered = std::make_shared<std::promise<void>>();
+    auto find_entered_f = find_entered->get_future();
+    const std::function<win::CertStoreFind()> stalled_find = [opened = find_gate.get_future().share(), calls,
+                                                              find_entered] {
+        if (++*calls == 1) // a second worker would be a defect; it must not also throw from set_value
+            find_entered->set_value();
+        opened.wait();
+        return win::CertStoreFind{};
+    };
+    CHECK(win::read_cert_store_item_by_sha1_for_test(200ms, stalled_find).status == BoundedStatus::TimedOut);
+    REQUIRE(find_entered_f.wait_for(5s) == std::future_status::ready); // the worker has started: `calls` is settled
+    CHECK(win::read_cert_store_item_by_sha1_for_test(5000ms, stalled_find).status == BoundedStatus::Abandoned);
+    CHECK(calls->load() == 1);
+    release_find();
+    release();
+    // both wedged slots recover, so the next case starts on free slots
+    CHECK(yuzu::test::spin_until([] {
+        return win::read_cert_store_item_by_sha1_for_test(5000ms, [] {
+                   win::CertStoreFind out;
+                   out.status = BoundedStatus::Completed;
+                   return out;
+               }).status == BoundedStatus::Completed;
+    }));
+    CHECK(yuzu::test::spin_until([] {
+        return win::read_cert_store_page_for_test(5000ms, [] {
+                   win::CertStorePage out;
+                   out.status = BoundedStatus::Completed;
+                   return out;
+               }).status == BoundedStatus::Completed;
+    }));
+}
+
 TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][agent][cert_store]") {
     const auto names = win::read_cert_store_names(win::CertStoreLocation::LocalMachine, win::kCertStoreNamesDeadline);
     REQUIRE(names.status == BoundedStatus::Completed);
@@ -493,10 +724,126 @@ TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][a
         for (const auto& p : it.props)
             CHECK(win::cert_prop_readable(p.id)); // a refused id is never returned
     }
+
+    // The find body (find_by_sha1_raw), the one place the SDK's open and find run under test: one certificate of
+    // the Root page found by its SHA-1, then the three answers that are not a find.
+    const auto with_der = std::ranges::find_if(page.items, [](const win::CertStoreItem& it) { return !it.der.empty(); });
+    REQUIRE(with_der != page.items.end());
+    std::array<std::uint8_t, 20> thumb{};
+    unsigned int thumb_len = 0;
+    REQUIRE(EVP_Digest(with_der->der.data(), with_der->der.size(), thumb.data(), &thumb_len, EVP_sha1(), nullptr) == 1);
+    REQUIRE(thumb_len == thumb.size());
+    const auto hit = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "Root", thumb,
+                                                       win::kCertStoreFindDeadline);
+    REQUIRE(hit.status == BoundedStatus::Completed);
+    CHECK(hit.found);
+    CHECK(hit.open_error == 0);
+    CHECK(hit.find_error == 0);
+    CHECK(hit.id == with_der->id); // the same SHA-256 identity the page walk reports
+
+    const auto none = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "Root",
+                                                        std::array<std::uint8_t, 20>{}, win::kCertStoreFindDeadline);
+    REQUIRE(none.status == BoundedStatus::Completed);
+    CHECK_FALSE(none.found); // an existing store without the thumbprint: not a failure
+    CHECK(none.open_error == 0);
+    CHECK(none.find_error == win::kCryptENotFound);
+
+    const auto no_store = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "Yuzu Absent Store", thumb,
+                                                            win::kCertStoreFindDeadline);
+    REQUIRE(no_store.status == BoundedStatus::Completed);
+    CHECK_FALSE(no_store.found);
+    CHECK(no_store.open_error == win::kStoreAbsentError);
+
+    const auto refused = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "\\\\host\\Root", thumb,
+                                                           win::kCertStoreFindDeadline);
+    REQUIRE(refused.status == BoundedStatus::Completed);
+    CHECK_FALSE(refused.found);
+    CHECK(refused.open_error == win::kStoreNameRefusedError);
 #else
     CHECK(names.win_error == 120);
     CHECK(names.names.empty());
     CHECK(page.win_error == 120);
     CHECK(page.items.empty());
+    const auto find =
+        win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "MY", std::array<std::uint8_t, 20>{},
+                                          win::kCertStoreFindDeadline);
+    REQUIRE(find.status == BoundedStatus::Completed);
+    CHECK(find.open_error == 120);
+    CHECK_FALSE(find.found);
 #endif
 }
+
+#ifdef _WIN32
+namespace {
+
+/// The same rule as skip_or_fail in test_registry_win_internals.cpp: CI's Windows job sets YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS,
+/// so a store that cannot be created there is a failure, never a silent skip.
+void skip_or_fail(const std::string& why) {
+    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
+        FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
+    SKIP(why);
+}
+
+/// A LocalMachine store of a salted name, removed when the guard goes out of scope; built before the store is created, so a
+/// store that was only half made is removed too. CertUnregisterSystemStore of a name that does not exist is a no-op.
+struct ScratchStore {
+    std::wstring name;
+    explicit ScratchStore(std::wstring n) : name(std::move(n)) {}
+    ScratchStore(const ScratchStore&) = delete;
+    ScratchStore& operator=(const ScratchStore&) = delete;
+    ~ScratchStore() { CertUnregisterSystemStore(name.c_str(), CERT_SYSTEM_STORE_LOCAL_MACHINE); }
+};
+
+} // namespace
+
+TEST_CASE("a store name the validator admits names a real LocalMachine store, and a refused name never reaches the store API (Windows)",
+          "[bounded_os_call][agent][cert_store][windows]") {
+    // one certificate of the Root store, copied into a salted store of each spelling the validator admits beyond the plain ones
+    const auto page = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20, win::kCertStorePageDeadline);
+    REQUIRE(page.status == BoundedStatus::Completed);
+    const auto with_der = std::ranges::find_if(page.items, [](const win::CertStoreItem& it) { return !it.der.empty(); });
+    REQUIRE(with_der != page.items.end());
+    std::array<std::uint8_t, 20> thumb{};
+    unsigned int thumb_len = 0;
+    REQUIRE(EVP_Digest(with_der->der.data(), with_der->der.size(), thumb.data(), &thumb_len, EVP_sha1(), nullptr) == 1);
+
+    using std::string_literals::operator""s;
+    const std::string salt = "YuzuTest-" + std::to_string(GetCurrentProcessId()) + "-";
+    int index = 0;
+    for (const std::string& spelling : {"a/b"s, "a:b"s, "Intranet (Prod)"s, "R&D"s, "Web+Mail"s, "Team #1"s, "caf\xC3\xA9"s}) {
+        const std::string name = salt + std::to_string(index++) + "-" + spelling;
+        INFO("store name " << name);
+        REQUIRE(win::valid_cert_store_name(name));
+        const ScratchStore guard(yuzu::win::to_wide(name));
+        HCERTSTORE created = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, guard.name.c_str());
+        if (created == nullptr) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_ACCESS_DENIED)
+                skip_or_fail("cannot create a LocalMachine certificate store (not elevated)");
+            // a spelling the store API refuses at creation must be refused by valid_cert_store_name too
+            FAIL("the store API refuses to create this name (error " << error << "): valid_cert_store_name admits it");
+        }
+        const BOOL added = CertAddEncodedCertificateToStore(created, X509_ASN_ENCODING, with_der->der.data(),
+                                                             static_cast<DWORD>(with_der->der.size()), CERT_STORE_ADD_ALWAYS, nullptr);
+        const DWORD add_error = GetLastError();
+        CertCloseStore(created, 0);
+        INFO("add error " << add_error);
+        REQUIRE(added);
+        const auto found = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb, win::kCertStoreFindDeadline);
+        REQUIRE(found.status == BoundedStatus::Completed);
+        CHECK(found.open_error == 0);
+        CHECK(found.find_error == 0);
+        CHECK(found.found);
+        CHECK(found.id == with_der->id);
+    }
+    // a refused name is answered before the store API: kStoreNameRefusedError, never "no such store" or a find
+    for (const std::string& name : {"\\\\host\\My"s, "My\\.."s, "a\\b"s, "a\nb"s, ".."s, ""s}) {
+        INFO("refused name of " << name.size() << " bytes");
+        const auto refused = win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, name, thumb, win::kCertStoreFindDeadline);
+        REQUIRE(refused.status == BoundedStatus::Completed);
+        CHECK(refused.open_error == win::kStoreNameRefusedError);
+        CHECK_FALSE(refused.found);
+    }
+}
+#endif

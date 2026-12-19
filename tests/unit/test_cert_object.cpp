@@ -10,15 +10,37 @@
  *  - occurrence identity: leaving alias, ordinal or a property out of the NON-inputs, or a place field out of
  *    the inputs, fails the stability and difference cases; writing the fields without a length prefix fails
  *    the moved-byte vectors.
+ *  - kinds: a kind added to the enum without its name (or in another place than its name), or a name that does
+ *    not read back to its kind, fails the kind case.
+ *  - relatives: scan_pem_relatives framing a label that relative_pem_kind does not name, missing one it does, or
+ *    decoding a body of another label, fails the relatives case; scan_pem framing anything but its three certificate
+ *    labels fails the same case's control (and the mixed key and certificate case).
+ *  - the base64 text of a PEM body and its decoded body: holding either in a plain string fails the wipe case (a
+ *    block of the wiping type is logged at its death, all zero; a string leaves no record).
+ *  - the decoded PEM bodies of a scan a throw ends: the throw case reads the address and the capacity of each block
+ *    the scan kept, so a decoded body held in a plain string (it leaves no record) or in a buffer that is not
+ *    zeroed when the scan goes fails it. A copy of a body held outside the scan's blocks in a plain string leaves no
+ *    record either, and that case does not see it.
+ *  - the read budget: charging a block ahead of its framing, charging a malformed block, or taking no step for a
+ *    marker whose label the scan skips fails the budget cases; holding a body over the object limit whole, not in
+ *    a window, fails the oversize case's count of wiped blocks.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_object.hpp>
 
+#include "cert_budget_shims.hpp"
 #include "cert_corpus_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
+#include <algorithm>
+#include <array>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cert = yuzu::shared::cert;
@@ -167,7 +189,8 @@ TEST_CASE("cert_object: CRLF line ends, a missing final newline and a 5,000-bloc
         const std::string one = pem("CERTIFICATE", der);
         for (int i = 0; i < 5000; ++i)
             text += one;
-        const auto scan = cert::scan_pem(text);
+        cert::Budget room(cert::BudgetLimits{.objects = 5000}, {}, std::nullopt, {}); // above the one cap: only the framing is under test
+        const auto scan = cert::scan_pem(text, room);
         REQUIRE(scan.blocks.size() == 5000);
         CHECK(scan.blocks[4999].offset == one.size() * 4999);
         CHECK(scan.blocks[4999].der == std::optional<std::string>{der});
@@ -177,7 +200,8 @@ TEST_CASE("cert_object: CRLF line ends, a missing final newline and a 5,000-bloc
         std::string text;
         for (int i = 0; i < 5000; ++i)
             text += "-----BEGIN CERTIFICATE-----\nAAAA\n";
-        const auto scan = cert::scan_pem(text);
+        cert::Budget room(cert::BudgetLimits{.objects = 5000}, {}, std::nullopt, {});
+        const auto scan = cert::scan_pem(text, room);
         CHECK(scan.blocks.size() == 5000);
     }
 }
@@ -188,6 +212,19 @@ TEST_CASE("cert_object: object_id is the SHA-256 of the exact bytes", "[cert_obj
     CHECK(cert::object_id({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     const std::string der = raw_of(corpus::kRsaLeafHex);
     CHECK(cert::object_id(bytes_of(der)) == "e360f747b21dedac7edda67c66106dfd4d4a049a4e1bc2361f8ca32080ce3214");
+}
+
+TEST_CASE("cert_object: the JWK kind is named and read back by name", "[cert_object]") {
+    CHECK(cert::kKindNames.size() == 12);
+    CHECK(cert::kind_name(cert::Kind::x509) == "x509");
+    CHECK(cert::kind_name(cert::Kind::openpgp) == "openpgp");
+    CHECK(cert::kind_name(cert::Kind::jwk) == "jwk");
+    CHECK(static_cast<int>(cert::Kind::jwk) == 11); // the last kind: its name is the form it travels in
+    CHECK(cert::kind_from_name("jwk") == cert::Kind::jwk);
+    CHECK_FALSE(cert::kind_from_name("JWK").has_value());
+    // a JWK object is named like every other: the SHA-256 of its exact (canonical) bytes
+    const std::string canonical = "{\"e\":\"AQAB\",\"kty\":\"RSA\",\"n\":\"sA\"}";
+    CHECK(cert::object_id(bytes_of(canonical)) == "0a002b31593bbd826ef24dc610132427882c4a13bda46101ee00d7975f2d3842");
 }
 
 TEST_CASE("cert_object: der_object_length frames one definite-length SEQUENCE", "[cert_object]") {
@@ -290,4 +327,323 @@ TEST_CASE("cert_object: occ_id length-prefixes every field, so a byte moved betw
     put("c");
     put("0");
     CHECK(cert::occ_id(id, pinned) == yuzu::shared::sha256_hex(expected_input).substr(0, 32));
+}
+
+TEST_CASE("cert_object: the twelve kinds are named in enum order and read back by name", "[cert_object]") {
+    constexpr std::array<std::pair<cert::Kind, std::string_view>, 12> kKinds = {{
+        {cert::Kind::x509, "x509"},
+        {cert::Kind::ssh_cert, "ssh_cert"},
+        {cert::Kind::ssh_key, "ssh_key"},
+        {cert::Kind::openpgp, "openpgp"},
+        {cert::Kind::crl, "crl"},
+        {cert::Kind::ctl, "ctl"},
+        {cert::Kind::csr, "csr"},
+        {cert::Kind::attr_cert, "attr_cert"},
+        {cert::Kind::ocsp_response, "ocsp_response"},
+        {cert::Kind::timestamp_token, "timestamp_token"},
+        {cert::Kind::cvc, "cvc"},
+        {cert::Kind::jwk, "jwk"},
+    }};
+    REQUIRE(cert::kKindNames.size() == kKinds.size());
+    for (std::size_t i = 0; i < kKinds.size(); ++i) {
+        INFO(kKinds[i].second);
+        CHECK(static_cast<std::size_t>(kKinds[i].first) == i); // the name table is indexed by the enum
+        CHECK(cert::kind_name(kKinds[i].first) == kKinds[i].second);
+        CHECK(cert::kind_from_name(kKinds[i].second) == kKinds[i].first);
+    }
+    CHECK_FALSE(cert::kind_from_name("ocsp").has_value());
+    CHECK_FALSE(cert::kind_from_name("CRL").has_value());
+    CHECK_FALSE(cert::kind_from_name("").has_value());
+}
+
+TEST_CASE("cert_object: scan_pem_relatives frames the CRL, request and attribute certificate blocks and counts every other label",
+          "[cert_object]") {
+    const std::string cert_der = raw_of(corpus::kEd25519Hex);
+    const std::string preamble = "# a mixed file\n";
+    const std::string p_cert = pem("CERTIFICATE", cert_der), p_crl = pem("X509 CRL", "crl body"),
+                      p_csr = pem("CERTIFICATE REQUEST", "csr body"), p_new = pem("NEW CERTIFICATE REQUEST", "new body"),
+                      p_ac = pem("ATTRIBUTE CERTIFICATE", "ac body");
+    const std::string key = "-----BEGIN PRIVATE KEY-----\n!!! not base64 at all !!!\n-----END PRIVATE KEY-----\n";
+    const std::string text = preamble + p_cert + p_crl + key + p_csr + p_new + p_ac;
+
+    const auto rel = cert::scan_pem_relatives(text);
+    CHECK(rel.other_blocks == 2); // the certificate and the key: counted, never decoded
+    REQUIRE(rel.blocks.size() == 4);
+    const std::array<std::pair<std::string_view, std::string_view>, 4> expected = {{{"X509 CRL", "crl body"},
+                                                                                    {"CERTIFICATE REQUEST", "csr body"},
+                                                                                    {"NEW CERTIFICATE REQUEST", "new body"},
+                                                                                    {"ATTRIBUTE CERTIFICATE", "ac body"}}};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        INFO(expected[i].first);
+        CHECK(rel.blocks[i].label == expected[i].first);
+        CHECK(rel.blocks[i].der == std::optional<std::string>{std::string(expected[i].second)});
+        CHECK(text.substr(rel.blocks[i].offset, 11) == "-----BEGIN ");
+        CHECK(cert::relative_pem_kind(rel.blocks[i].label).has_value());
+    }
+    CHECK(rel.blocks[0].offset == preamble.size() + p_cert.size());
+    CHECK(cert::relative_pem_kind("X509 CRL") == cert::Kind::crl);
+    CHECK(cert::relative_pem_kind("CERTIFICATE REQUEST") == cert::Kind::csr);
+    CHECK(cert::relative_pem_kind("NEW CERTIFICATE REQUEST") == cert::Kind::csr);
+    CHECK(cert::relative_pem_kind("ATTRIBUTE CERTIFICATE") == cert::Kind::attr_cert);
+    for (const char* label : {"CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE", "PKCS7", "PRIVATE KEY", "x509 crl", "CRL", ""})
+        CHECK_FALSE(cert::relative_pem_kind(label).has_value());
+
+    // the control: the same text through scan_pem frames the certificate block alone and counts the five others
+    const auto certs = cert::scan_pem(text);
+    REQUIRE(certs.blocks.size() == 1);
+    CHECK(certs.other_blocks == 5);
+    CHECK(certs.blocks[0].der == std::optional<std::string>{cert_der});
+
+    // a block of a relative's label whose body is not base64 is framed, without a body
+    const auto bad = cert::scan_pem_relatives("-----BEGIN X509 CRL-----\n@@@@\n-----END X509 CRL-----\n");
+    REQUIRE(bad.blocks.size() == 1);
+    CHECK_FALSE(bad.blocks[0].der.has_value());
+}
+
+TEST_CASE("cert_object: a PEM body's base64 text and its decoded body are each wiped when they go", "[cert_object][wipe]") {
+    const std::string body(48, 'Q');
+    const std::string text = pem("X509 CRL", body);
+    const yuzu::test::WipeProbe probe;
+    const void* decoded = nullptr;
+    std::size_t decoded_cap = 0;
+    {
+        const cert::PemScan scan = cert::scan_pem_relatives(text);
+        REQUIRE(scan.blocks.size() == 1);
+        REQUIRE(scan.blocks[0].der.has_value());
+        CHECK(*scan.blocks[0].der == std::string_view(body)); // the control: it held the body
+        // the base64 text of the body is gone already: its block was wiped before the scan returned
+        CHECK(yuzu::test::WipeProbe::count() == 1);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+        decoded = scan.blocks[0].der->data();
+        decoded_cap = scan.blocks[0].der->capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(decoded, decoded_cap));
+    CHECK(yuzu::test::WipeProbe::count() == 2);
+}
+
+TEST_CASE("cert_object: a throw that ends a PEM scan leaves every body it decoded in a block that is wiped at its original size",
+          "[cert_object][wipe]") {
+    const std::array<std::string, 3> bodies = {std::string(40, 'P'), std::string(90, 'Q'), std::string(200, 'R')};
+    const std::string text = pem("X509 CRL", bodies[0]) + pem("CERTIFICATE REQUEST", bodies[1]) + pem("ATTRIBUTE CERTIFICATE", bodies[2]);
+    // the third argument of the scan throws on its Nth label: the blocks before it are decoded and sit in the scan
+    const auto scan_throwing_at = [&](int throw_at, cert::PemScan& scan) {
+        int calls = 0;
+        auto budget = cert::production_budget({}, {});
+        try {
+            cert::detail::scan_pem_labelled_into(
+                scan, text,
+                [&](std::string_view) {
+                    if (++calls == throw_at)
+                        throw std::bad_alloc();
+                    return true;
+                },
+                budget);
+        } catch (const std::bad_alloc&) {
+            return true;
+        }
+        return false;
+    };
+    for (int throw_at = 1; throw_at <= 3; ++throw_at) {
+        const yuzu::test::WipeProbe probe;
+        std::vector<std::pair<const void*, std::size_t>> held;
+        {
+            cert::PemScan scan;
+            REQUIRE(scan_throwing_at(throw_at, scan));
+            REQUIRE(scan.blocks.size() == static_cast<std::size_t>(throw_at - 1));
+            for (std::size_t i = 0; i < scan.blocks.size(); ++i) {
+                REQUIRE(scan.blocks[i].der.has_value());
+                CHECK(scan.blocks[i].der->size() == bodies[i].size());
+                held.emplace_back(scan.blocks[i].der->data(), scan.blocks[i].der->capacity());
+            }
+        }
+        for (const auto& [block, cap] : held)
+            CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    // the control: a scan that returns hands its bodies to the caller, untouched
+    cert::PemScan kept;
+    REQUIRE_FALSE(scan_throwing_at(4, kept));
+    REQUIRE(kept.blocks.size() == bodies.size());
+    for (std::size_t i = 0; i < bodies.size(); ++i)
+        CHECK(*kept.blocks[i].der == std::string_view(bodies[i]));
+}
+
+TEST_CASE("cert_object: a PEM body the decoder refuses leaves its base64 text and the partial decode wiped",
+          "[cert_object][wipe]") {
+    const yuzu::test::WipeProbe probe;
+    // good characters, then ones the decoder refuses: bytes were decoded before it gave up
+    const auto scan = cert::scan_pem_relatives("-----BEGIN X509 CRL-----\nQUJDREVG@@@@\n-----END X509 CRL-----\n");
+    REQUIRE(scan.blocks.size() == 1);
+    CHECK_FALSE(scan.blocks[0].der.has_value());
+    CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+// ---- the read budget ----
+
+namespace {
+
+/// `n` certificate blocks of a three-octet body.
+std::string small_blocks(const std::string& label, std::size_t n) {
+    std::string out;
+    for (std::size_t i = 0; i < n; ++i)
+        out += pem(label, "abc");
+    return out;
+}
+
+cert::Budget limited(cert::BudgetLimits limits, cert::Budget::StopFn stop = {}) {
+    return cert::Budget(limits, {}, std::nullopt, std::move(stop));
+}
+
+} // namespace
+
+TEST_CASE("cert_object: the PEM framing admits each accepted block to the budget and keeps the blocks framed before a refusal",
+          "[cert_object][budget]") {
+    // the cap is the budget's one cap on objects: cap blocks are framed whole, one more is refused
+    auto exact = cert::production_budget({}, {});
+    const auto at_cap = cert::scan_pem(small_blocks("CERTIFICATE", cert::kMaxCertsPerSource), exact);
+    CHECK(at_cap.blocks.size() == cert::kMaxCertsPerSource);
+    CHECK_FALSE(at_cap.cut);
+    CHECK(exact.ok());
+    auto over = cert::production_budget({}, {});
+    const auto past = cert::scan_pem(small_blocks("CERTIFICATE", cert::kMaxCertsPerSource + 1), over);
+    CHECK(past.blocks.size() == cert::kMaxCertsPerSource);
+    CHECK(past.cut);
+    CHECK(over.stopped() == cert::BudgetStop::objects);
+    CHECK(cert::budget_reason(over.stopped()) == "resource_exhausted");
+    // a block with no END line is held (as a block with no body), so it counts against the cap too
+    auto malformed = limited({.objects = 2});
+    const auto bare = cert::scan_pem("-----BEGIN CERTIFICATE-----\nAAAA\n-----BEGIN CERTIFICATE-----\nAAAA\n"
+                                     "-----BEGIN CERTIFICATE-----\nAAAA\n",
+                                     malformed);
+    CHECK(bare.blocks.size() == 2);
+    CHECK(bare.cut);
+    // the relatives scan spends the same budget
+    auto relatives = limited({.objects = 2});
+    const auto crls = cert::scan_pem_relatives(small_blocks("X509 CRL", 3), relatives);
+    CHECK(crls.blocks.size() == 2);
+    CHECK(crls.cut);
+    CHECK(relatives.stopped() == cert::BudgetStop::objects);
+}
+
+TEST_CASE("cert_object: every BEGIN marker is a step, whatever its label, so a run of blocks the scan skips is bounded",
+          "[cert_object][budget]") {
+    auto steps = limited({.steps = 3});
+    const auto scan = cert::scan_pem(small_blocks("PRIVATE KEY", 6), steps);
+    CHECK(scan.blocks.empty());
+    CHECK(scan.other_blocks == 3); // three markers stepped, the fourth refused
+    CHECK(scan.cut);
+    CHECK(steps.stopped() == cert::BudgetStop::steps);
+    CHECK(steps.steps() == 3);
+    // the control: a budget with room for every marker counts them all and is not cut
+    auto roomy = limited({.steps = 6});
+    const auto whole = cert::scan_pem(small_blocks("PRIVATE KEY", 6), roomy);
+    CHECK(whole.other_blocks == 6);
+    CHECK_FALSE(whole.cut);
+}
+
+TEST_CASE("cert_object: the action's stop ends the PEM framing and a refused body is never held",
+          "[cert_object][budget][wipe]") {
+    const std::string text = small_blocks("CERTIFICATE", 4);
+    int asked = 0;
+    auto stopped = limited({}, [&] { return ++asked > 2; });
+    const auto scan = cert::scan_pem(text, stopped);
+    CHECK(scan.blocks.size() == 2); // the first two markers were stepped before the stop turned true
+    CHECK(scan.cut);
+    CHECK(stopped.stopped() == cert::BudgetStop::stop);
+    CHECK(cert::budget_reason(stopped.stopped()) == "deadline_exceeded");
+    // a body whose octets the budget refuses is asked about before any buffer is made for it
+    const yuzu::test::WipeProbe probe;
+    auto tight = limited({.bytes = 10});
+    const auto refused = cert::scan_pem(pem("CERTIFICATE", std::string(48, 'Q')), tight);
+    CHECK(refused.blocks.empty());
+    CHECK(refused.cut);
+    CHECK(tight.stopped() == cert::BudgetStop::bytes);
+    CHECK(yuzu::test::WipeProbe::count() == 0); // neither the base64 text nor a decode was held
+}
+
+TEST_CASE("cert_object: a body over the object limit is hashed in a window and never held, and one at the limit is decoded",
+          "[cert_object][budget][wipe]") {
+    std::string body(20'000, '\0');
+    for (std::size_t i = 0; i < body.size(); ++i)
+        body[i] = static_cast<char>(i % 251);
+    const std::string expected = cert::object_id(bytes_of(body));
+    const std::string text = pem("CERTIFICATE", body, "\r\n"); // white space is not part of the body
+    {
+        // the limit sits under the body: it is named by its id and length, and no block of its size was allocated
+        const yuzu::test::WipeProbe probe;
+        auto budget = limited({.object = 8'000});
+        const auto scan = cert::scan_pem(text, budget);
+        REQUIRE(scan.blocks.size() == 1);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+        REQUIRE(scan.blocks[0].oversize.has_value());
+        CHECK(scan.blocks[0].oversize->id == expected); // the id the whole body would have
+        CHECK(scan.blocks[0].oversize->octets == body.size());
+        CHECK(scan.blocks[0].length == text.size() - 2); // to the end of the END line, not past its line break
+        // one window of base64 text and one decode per window (26,668 characters, 4,096 to a window): never the body whole
+        CHECK(yuzu::test::WipeProbe::count() == 1 + 7);
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+    }
+    // exactly at the limit: decoded and held; one octet over: only its identity
+    for (const std::size_t extra : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) { // 0, 1 and 2 padding characters
+        const std::string raw = body.substr(0, 19'999 - extra);
+        auto at = limited({.object = raw.size()});
+        const auto held = cert::scan_pem(pem("CERTIFICATE", raw), at);
+        REQUIRE(held.blocks.size() == 1);
+        REQUIRE(held.blocks[0].der.has_value());
+        CHECK(*held.blocks[0].der == std::string_view(raw));
+        CHECK_FALSE(held.blocks[0].oversize.has_value());
+        auto under = limited({.object = raw.size() - 1});
+        const auto named = cert::scan_pem(pem("CERTIFICATE", raw), under);
+        REQUIRE(named.blocks.size() == 1);
+        CHECK_FALSE(named.blocks[0].der.has_value());
+        REQUIRE(named.blocks[0].oversize.has_value());
+        CHECK(named.blocks[0].oversize->id == cert::object_id(bytes_of(raw)));
+        CHECK(named.blocks[0].oversize->octets == raw.size());
+    }
+}
+
+TEST_CASE("cert_object: an oversize body whose base64 text fills whole windows and ends in padding keeps its identity",
+          "[cert_object][budget]") {
+    // 4,096 characters to a window: a body of 3,071 or 3,070 octets is one full window ending in = or ==, and 6,143 or
+    // 6,142 octets are two
+    for (const std::size_t octets : {std::size_t{3'071}, std::size_t{3'070}, std::size_t{6'143}, std::size_t{6'142}}) {
+        INFO(octets);
+        std::string body(octets, '\0');
+        for (std::size_t i = 0; i < body.size(); ++i)
+            body[i] = static_cast<char>(i % 251);
+        const std::string text = pem("CERTIFICATE", body);
+        auto budget = limited({.object = 2'000});
+        const auto scan = cert::scan_pem(text, budget);
+        REQUIRE(scan.blocks.size() == 1);
+        CHECK_FALSE(scan.blocks[0].der.has_value());
+        REQUIRE(scan.blocks[0].oversize.has_value());
+        CHECK(scan.blocks[0].oversize->id == cert::object_id(bytes_of(body)));
+        CHECK(scan.blocks[0].oversize->octets == body.size());
+        CHECK_FALSE(scan.cut);
+    }
+}
+
+TEST_CASE("cert_object: an oversize body that is not strict base64 is a malformed block, not an identity",
+          "[cert_object][budget]") {
+    std::string b64 = yuzu::shared::base64_encode(std::string(20'000, 'x'));
+    const auto framed = [&](const std::string& body_text) {
+        auto budget = limited({.object = 8'000});
+        return cert::scan_pem("-----BEGIN CERTIFICATE-----\n" + body_text + "\n-----END CERTIFICATE-----\n", budget);
+    };
+    const auto good = framed(b64); // the control: the same text, well formed, has an identity
+    REQUIRE(good.blocks.size() == 1);
+    CHECK(good.blocks[0].oversize.has_value());
+    std::string bad_char = b64;
+    bad_char[15'000] = '@'; // in the last window
+    CHECK_FALSE(framed(bad_char).blocks.at(0).oversize.has_value());
+    std::string early_padding = b64;
+    early_padding[4'095] = '='; // the last character of the first window: padding only ends a body
+    const auto early = framed(early_padding);
+    REQUIRE(early.blocks.size() == 1);
+    CHECK_FALSE(early.blocks[0].oversize.has_value());
+    CHECK_FALSE(early.blocks[0].der.has_value());
+    std::string ragged = b64;
+    ragged.pop_back(); // not a whole number of groups
+    CHECK_FALSE(framed(ragged).blocks.at(0).oversize.has_value());
 }

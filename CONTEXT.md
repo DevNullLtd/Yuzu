@@ -22,6 +22,18 @@ A typed unit of endpoint work. Instructions are defined as YAML-backed `Instruct
 
 A packaged set of instruction content that represents a coherent operational capability. Product packs are build-time embedded from `content/packs/*.yaml` and seed the server's instruction store on first boot.
 
+## Outbound pack
+
+A JSON document of request definitions for the outbound REST engine, embedded at build time from `content/packs/*.json` and checked at server start (`docs/outbound-pack-format.md`). Not a product pack, which is YAML instruction content.
+
+## Outbound connection
+
+A stored destination for the outbound REST engine: one public `https` host, how the server authenticates to it, and which request definitions may use it (`docs/outbound-connections.md`).
+
+## Outbound request
+
+One queued call of the outbound REST engine: a request definition, a connection and variable values, held in Postgres with a state, an expiry and an optional caller key that deduplicates it (`docs/outbound-requests.md`). Nothing sends or submits one yet.
+
 ## Scope
 
 The device target expression for an instruction, policy, query, or workflow. Scopes compose filters such as tags, OS, management groups, and prior result sets; they are part of the authorization and audit boundary.

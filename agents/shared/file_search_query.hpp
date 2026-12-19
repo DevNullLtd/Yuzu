@@ -2,10 +2,12 @@
 // name semantics that canonicalise it and the candidate names, and the query hash that binds a
 // result cursor to the query that produced it.
 //
+// A query names its matcher: this Pattern, or the bounded regex of file_search_regex.hpp.
+//
 // Pattern language (deliberately tiny, so the matcher is provably bounded): '*' matches any run of
 // bytes including none; '?' matches one UTF-8 scalar (or one byte where the bytes at that position
-// are not a well-formed scalar); every other byte, '[' and ']' included, is a literal. No classes,
-// no escapes, no regex. Leaf names only: '/' and NUL are refused.
+// are not a well-formed scalar); every other byte, '[' and ']' included, is a literal. No classes
+// and no escapes. Leaf names only: '/' and NUL are refused.
 //
 // The matcher is COMPLETE under exactly those semantics: it accepts a name if and only if SOME
 // way of spending each '*' makes the pattern consume the name. It does not backtrack: it tracks,
@@ -19,6 +21,7 @@
 #pragma once
 
 #include "file_search_position.hpp"
+#include "file_search_regex.hpp"
 #include "sha256.hpp"
 #include "wire_utf8.hpp"
 
@@ -33,59 +36,59 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace yuzu::shared::file_search {
 
 // Limits on the RAW pattern, before a run of '*' collapses to one and before canonicalisation:
 // every '*' counts, a run included.
-inline constexpr std::size_t kMaxPatternBytes = 128;
 inline constexpr std::size_t kMaxStars = 4;
 inline constexpr std::size_t kMinLiteralBytes = 3;
 // A canonical pattern or name longer than this cannot be matched (bounds the matcher's work).
 inline constexpr std::size_t kMaxCanonicalPatternBytes = 4 * kMaxPatternBytes;
-// The assert below proves one thing only: a RAW name at the position bound (kMaxNameBytes, 765)
-// fits the matcher before it is canonicalised. It does not prove the canonical form fits, on any
-// OS: the macOS canonicaliser (normalisation and case folding) can expand a name, and the Windows
-// upper-casing sizes its result separately, with nothing checking that it keeps the length. A name
-// either one pushes past this cap is not_evaluated, which the walk records as a `name_too_long` gap
-// (agents/plugins/file_search/src/file_search_driver.hpp), never as a non-match. That gap is the
-// intended honest answer, pinned in test_file_search_query.cpp ("A canonicaliser that expands a
-// short name past the cap"); raising the cap only moves where the gap starts.
-inline constexpr std::size_t kMaxCanonicalNameBytes = 4 * 255;
-static_assert(kMaxCanonicalNameBytes >= kMaxNameBytes, "a raw name a Position can hold must fit the matcher");
-
 enum class PatternError { empty, too_long, too_many_stars, too_few_literals, forbidden_byte };
 
-/// The answer for one name: not_evaluated is neither a match nor a non-match (see Pattern::evaluate).
-enum class Match { no, yes, not_evaluated };
-
-using Canonicaliser = std::function<std::string(std::string_view)>;
-
-/// How names are compared: the id is bound into the query hash; canon maps both the pattern and
-/// every candidate name to the form that is compared byte for byte.
-/// CONTRACT: canon is pure, its id names exactly one behaviour, and it never writes a '*' or '?'
-/// its input did not hold; compile() checks the star and literal limits again on its output.
-struct NameSemantics {
-    std::string id;
-    Canonicaliser canon;
-};
-
-[[nodiscard]] inline NameSemantics byte_exact() {
-    return {"bytes", [](std::string_view s) { return std::string(s); }};
-}
-
-/// Folds A-Z to a-z and leaves every other byte alone. Full Unicode case folding and
-/// normalisation need OS services (ICU / CharLowerW / CFString), so an OS leg injects those as its
-/// own NameSemantics; this one is the portable floor.
-[[nodiscard]] inline NameSemantics ascii_case_fold() {
-    return {"ascii_fold", [](std::string_view s) {
-                std::string out(s);
-                for (auto& c : out)
-                    if (c >= 'A' && c <= 'Z')
-                        c = static_cast<char>(c - 'A' + 'a');
-                return out;
-            }};
+/// The matcher of the pattern language above, over a canonical pattern and a canonical name. `steps` grows by one per
+/// (pattern byte, name offset) cell visited, at most (pattern bytes) * (name bytes + 1). not_evaluated for a name
+/// over kMaxCanonicalNameBytes (it costs no steps): the caller says so, it is not a non-match. The pattern is the
+/// caller's to bound (Pattern::compile bounds a name pattern, valid_product_filter a product pattern).
+[[nodiscard]] inline Match glob_match_counted(std::string_view pattern, std::string_view name, std::size_t& steps) {
+    if (name.size() > kMaxCanonicalNameBytes)
+        return Match::not_evaluated;
+    // rows[r][n]: the pattern bytes consumed so far can end exactly at name offset n.
+    std::array<std::array<bool, kMaxCanonicalNameBytes + 1>, 2> rows{};
+    auto* cur = &rows[0];
+    auto* nxt = &rows[1];
+    (*cur)[0] = true;
+    const std::size_t cells = name.size() + 1;
+    for (const char pc : pattern) {
+        steps += cells;
+        if (pc == '*') {
+            // Any run of bytes, including none: every offset at or after a reachable one.
+            for (std::size_t n = 1; n < cells; ++n)
+                (*cur)[n] = (*cur)[n] || (*cur)[n - 1];
+            continue;
+        }
+        std::fill_n(nxt->begin(), cells, false);
+        bool any = false;
+        for (std::size_t n = 0; n < name.size(); ++n) {
+            if (!(*cur)[n])
+                continue;
+            if (pc == '?') {
+                const std::size_t len = utf8_scalar_len(name, n);
+                (*nxt)[n + (len == 0 ? 1 : len)] = true;
+                any = true;
+            } else if (pc == name[n]) {
+                (*nxt)[n + 1] = true;
+                any = true;
+            }
+        }
+        if (!any)
+            return Match::no;
+        std::swap(cur, nxt);
+    }
+    return (*cur)[name.size()] ? Match::yes : Match::no;
 }
 
 class Pattern {
@@ -117,6 +120,16 @@ public:
         return p;
     }
 
+    /// Every name, for a search that filters on content and was given no name pattern. compile() refuses
+    /// "*" from a caller.
+    [[nodiscard]] static Pattern any(const NameSemantics& sem) {
+        Pattern p;
+        p.canon_fn_ = sem.canon;
+        p.sem_id_ = sem.id;
+        p.canonical_ = "*";
+        return p;
+    }
+
     /// A plain yes or no; false ALSO when the name could not be evaluated (see evaluate). A caller
     /// that reports what it did not search uses evaluate().
     [[nodiscard]] bool matches(std::string_view raw_name) const {
@@ -141,41 +154,7 @@ public:
     /// evaluate(), also reporting the matcher's work (see matches_counted).
     [[nodiscard]] Match evaluate_counted(std::string_view raw_name, std::size_t& steps) const {
         const std::string name = canon_fn_ ? canon_fn_(raw_name) : std::string(raw_name);
-        if (name.size() > kMaxCanonicalNameBytes)
-            return Match::not_evaluated;
-        // rows[r][n]: the pattern bytes consumed so far can end exactly at name offset n.
-        std::array<std::array<bool, kMaxCanonicalNameBytes + 1>, 2> rows{};
-        auto* cur = &rows[0];
-        auto* nxt = &rows[1];
-        (*cur)[0] = true;
-        const std::size_t cells = name.size() + 1;
-        for (const char pc : canonical_) {
-            steps += cells;
-            if (pc == '*') {
-                // Any run of bytes, including none: every offset at or after a reachable one.
-                for (std::size_t n = 1; n < cells; ++n)
-                    (*cur)[n] = (*cur)[n] || (*cur)[n - 1];
-                continue;
-            }
-            std::fill_n(nxt->begin(), cells, false);
-            bool any = false;
-            for (std::size_t n = 0; n < name.size(); ++n) {
-                if (!(*cur)[n])
-                    continue;
-                if (pc == '?') {
-                    const std::size_t len = utf8_scalar_len(name, n);
-                    (*nxt)[n + (len == 0 ? 1 : len)] = true;
-                    any = true;
-                } else if (pc == name[n]) {
-                    (*nxt)[n + 1] = true;
-                    any = true;
-                }
-            }
-            if (!any)
-                return Match::no;
-            std::swap(cur, nxt);
-        }
-        return (*cur)[name.size()] ? Match::yes : Match::no;
+        return glob_match_counted(canonical_, name, steps);
     }
 
     [[nodiscard]] const std::string& canonical() const noexcept { return canonical_; }
@@ -209,7 +188,9 @@ enum class Kinds { files, directories, both };
 // dot-separated decimal components, each at most 4294967295, and at most kMaxVersionFilterBytes in all. '='
 // compares the components GIVEN (`10.0` matches 10.0.19041.1 and not 10.1); the ordered operators compare after
 // zero-padding both sides to the longer. product: 1 to kMaxProductFilterBytes of well-formed text with no
-// control byte, compared ASCII-case-insensitively for equality with the product name a file declares.
+// control byte and at most kMaxStars stars, matched as the name pattern language (`*`, `?`, every other byte
+// a literal) against the product name a file declares, ASCII-case-insensitively. A pattern with no wildcard
+// matches only a name equal to it.
 inline constexpr std::size_t kMaxVersionFilterBytes = 64;
 inline constexpr std::size_t kMaxVersionFilterComponents = 5;
 inline constexpr std::size_t kMaxProductFilterBytes = 128;
@@ -300,9 +281,11 @@ struct VersionFilter {
 };
 
 /// A product filter the grammar admits: 1 to kMaxProductFilterBytes, every byte part of a well-formed UTF-8
-/// scalar and none a control byte.
+/// scalar, none a control byte, and no more than kMaxStars stars (what bounds the matcher's work).
 [[nodiscard]] inline bool valid_product_filter(std::string_view text) {
     if (text.empty() || text.size() > kMaxProductFilterBytes)
+        return false;
+    if (static_cast<std::size_t>(std::ranges::count(text, '*')) > kMaxStars)
         return false;
     for (std::size_t i = 0; i < text.size();) {
         const std::size_t n = utf8_scalar_len(text, i);
@@ -323,38 +306,76 @@ struct VersionFilter {
     return out;
 }
 
+/// Whether a declared product name matches a product filter already folded by fold_ascii: the matcher of the
+/// name pattern language over the ASCII-folded name. A declared name is at most kMaxProductNameBytes, under the
+/// matcher's name cap, so the answer is always a yes or a no.
+[[nodiscard]] inline bool product_matches(std::string_view folded_pattern, std::string_view name) {
+    std::size_t steps = 0;
+    return glob_match_counted(folded_pattern, fold_ascii(name), steps) == Match::yes;
+}
+
+/// The name matcher of a query: the glob above, or the bounded regex.
+using NameMatcher = std::variant<Pattern, Regex>;
+
+[[nodiscard]] inline Match evaluate(const NameMatcher& m, std::string_view raw_name) {
+    return std::visit([raw_name](const auto& p) { return p.evaluate(raw_name); }, m);
+}
+[[nodiscard]] inline const std::string& canonical(const NameMatcher& m) {
+    return std::visit([](const auto& p) -> const std::string& { return p.canonical(); }, m);
+}
+[[nodiscard]] inline const std::string& semantics_id(const NameMatcher& m) {
+    return std::visit([](const auto& p) -> const std::string& { return p.semantics_id(); }, m);
+}
+
 struct Query {
-    Pattern pattern;
+    NameMatcher pattern;
     Kinds kinds{Kinds::files};
     std::string root;
     std::optional<VersionFilter> version{}; // present: only files whose header declares a matching version
-    std::string product{};                // lower-cased (fold_ascii); non-empty: only files declaring this product
+    std::string product{};                // lower-cased (fold_ascii); non-empty: only files declaring a match
+    std::size_t max_depth{0};             // 0: no depth bound of the query's own
+    std::string base_dir{};               // non-empty: the root was required to lie under it
+    std::string sha256{}; // 64 hex digits; non-empty: only files whose content has this digest
 
     [[nodiscard]] bool has_filter() const noexcept { return version.has_value() || !product.empty(); }
+    /// A regex, a depth, a base directory or a digest: what the third hash tag carries.
+    [[nodiscard]] bool extended() const noexcept {
+        return std::holds_alternative<Regex>(pattern) || max_depth != 0 || !base_dir.empty() ||
+               !sha256.empty();
+    }
 };
 
 /// First 16 bytes of SHA-256 over a domain-separated, length-prefixed serialisation of the query.
 /// It binds a cursor to its query; it is not a secret.
 ///
-/// A query with NO filter hashes exactly as it always has (tag v1, the four fields), so every cursor and pinned
-/// vector of an unfiltered search stands. A query WITH a filter hashes under tag v2: the same four fields, then
-/// the canonical version text and the lower-cased product, each length-prefixed (an absent one is empty). A
-/// cursor replayed under another filter, or with a filter added or removed, is therefore not this query's.
+/// The tag says how many fields follow, so a cursor replayed under another query is not this
+/// query's: v1 is the four fields alone (test vectors pin its bytes); v2 adds the canonical version
+/// text and the lower-cased product (an absent one is empty); v3, for a regex, depth, base
+/// directory or digest, adds after those the matcher kind, the depth, the base directory and the
+/// digest in lower case.
 [[nodiscard]] inline std::array<std::uint8_t, 16> query_hash(const Query& q) {
-    std::string buf = q.has_filter() ? "yuzu.file_search.query.v2" : "yuzu.file_search.query.v1";
+    std::string buf = q.extended()     ? "yuzu.file_search.query.v3"
+                      : q.has_filter() ? "yuzu.file_search.query.v2"
+                                       : "yuzu.file_search.query.v1";
     const auto put_str = [&buf](const std::string& s) {
         const auto n = static_cast<std::uint32_t>(s.size());
         for (int i = 0; i < 4; ++i)
             buf.push_back(static_cast<char>((n >> (8 * i)) & 0xFFu));
         buf += s;
     };
-    put_str(q.pattern.canonical());
-    put_str(q.pattern.semantics_id());
+    put_str(canonical(q.pattern));
+    put_str(semantics_id(q.pattern));
     buf.push_back(static_cast<char>(q.kinds));
     put_str(q.root);
-    if (q.has_filter()) {
+    if (q.has_filter() || q.extended()) {
         put_str(q.version ? q.version->canonical() : std::string{});
         put_str(q.product);
+    }
+    if (q.extended()) {
+        buf.push_back(static_cast<char>(std::holds_alternative<Regex>(q.pattern)));
+        put_str(std::to_string(q.max_depth));
+        put_str(q.base_dir);
+        put_str(fold_ascii(q.sha256));
     }
     Sha256 sha;
     sha.update(buf.data(), buf.size());

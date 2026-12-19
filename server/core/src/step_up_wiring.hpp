@@ -159,7 +159,7 @@ run_post_read_stage(const httplib::Request& req, httplib::Response& res,
 ///      read). The address is not a key; the end-of-request clears, the label match and the
 ///      identity match are what protect against a stale pass or one earned by another principal
 ///      (see `StepUpPassStash`). A pass for a different principal is refused and spent, and
-///      step 2/3 evaluate `session` afresh. The request's principal binding outlives the pass.
+///      step 2/3 evaluate `session` afresh. The request credential pin outlives the pass.
 ///      A consumed pass also hands back what it admitted (`admitted`, see `StepUpAdmission`).
 ///   2. No auth store: fail closed with the 503 (`refuse_step_up_store_unwired`) for EVERY caller
 ///      class, before any decision is made.
@@ -168,7 +168,7 @@ run_post_read_stage(const httplib::Request& req, httplib::Response& res,
 ///      rule and admission here too).
 /// `auth_db` is read per request by the caller, so a store that is nulled answers 503.
 /// `durable_proof` is the stored-proof read a local enrolled caller is judged on (null is
-/// fail-closed 503 for such a caller); `admitted` may be nullptr for the 40 `kRequired` rows.
+/// fail-closed 503 for such a caller); `admitted` may be nullptr for the 46 `kRequired` rows.
 [[nodiscard]] inline bool
 run_in_handler_step_up(const httplib::Request& req, httplib::Response& res,
                        const auth::Session& session, const std::string& action_label,

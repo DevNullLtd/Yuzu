@@ -288,6 +288,10 @@ bool flag_is_true(const nlohmann::json& j, const char* key) {
 
 } // namespace
 
+bool result_schema_has_row_discriminator(const std::string& result_schema_json) {
+    return declares_row_discriminator(result_schema_json);
+}
+
 std::optional<std::string> validate_matcher(std::string_view matcher_json) {
     if (matcher_json.empty())
         return std::nullopt;
@@ -358,8 +362,8 @@ void bind_declared_columns(nlohmann::json& matcher, const std::string& result_sc
     matcher[kPluginKey] = plugin;
     if (declares_row_discriminator(result_schema_json))
         matcher[kRowDiscriminatorKey] = true;
-    // `partialWhenConstrained: true` on the result schema (object form; search_dir): opt-in only,
-    // so a definition without it, a stored one that predates the key included, binds as before.
+    // `partialWhenConstrained: true` on the result schema (object form): opt-in only, so a
+    // definition without the key binds without it.
     if (flag_is_true(nlohmann::json::parse(result_schema_json, nullptr, false),
                      "partialWhenConstrained"))
         matcher[kPartialWhenConstrainedKey] = true;
@@ -375,7 +379,7 @@ int echo_row_count(std::string_view output) {
             tail = tail.substr(0, nl);
         int n = 0;
         auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), n);
-        if (ec == std::errc{})
+        if (ec == std::errc{} && ptr == tail.data() + tail.size() && n >= 0)
             return n;
     }
     // Fallback: count data lines (exclude schema/total/blank).

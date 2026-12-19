@@ -159,7 +159,12 @@ inline constexpr int kV3MaxCanonicalPasses = 8;
 [[nodiscard]] YUZU_EXPORT std::string
 v3_report_hash(std::vector<std::pair<std::string, std::string>> held);
 
-// ── Components (the `component_inventory` facet) ─────────────────────────────────────────
+// ── Components (the `components` facet) ─────────────────────────────────────────
+
+/// The facet name of the component section: the section's facet label on the wire and the source
+/// name of its sync state.
+inline constexpr std::string_view kComponentFacet = "components";
+
 // The records and hashes are pinned to the server recipe. v3_component_record and the hash
 // functions below normalise by the recipe only (clamp_field, the closed version_source set) and
 // apply NO machine-root allowlist to `path` or `anchor_app` (the server stores both as sent, and
@@ -212,7 +217,7 @@ struct SectionPlan {
     std::string expect; ///< delta: the section hash after the delta; empty otherwise
     std::vector<SwEntry> adds;          ///< full: every row; delta: the `+` rows
     std::vector<std::string> deletes;   ///< delta: row hashes of the `-` records
-    std::vector<SwComponent> components; ///< component_inventory only: the wire-form rows (full: every row; delta: the `comp` rows)
+    std::vector<SwComponent> components; ///< components only: the wire-form rows (full: every row; delta: the `comp` rows)
     std::int64_t duration_ms{0};
     std::int64_t bytes_read{0};
     // Planner facts, not on the wire.
@@ -238,7 +243,7 @@ struct SectionPlan {
 
 /// A component section and what the planner dropped to make it.
 struct ComponentPlan {
-    SectionPlan plan; ///< facet `component_inventory`; never `oversize`
+    SectionPlan plan; ///< facet `components`; never `oversize`
     /// Rows dropped for a path the component path rule refused: outside a machine root, or a nested
     /// member name that is not plain.
     std::size_t path_refused{0};
@@ -248,7 +253,7 @@ struct ComponentPlan {
     enum class Cut { none, rows, bytes } cut{Cut::none};
 };
 
-/// Plan the `component_inventory` section from the current rows. Every row goes through
+/// Plan the `components` section from the current rows. Every row goes through
 /// v3_component_wire_form; the rows are sorted in the server's comparator order, whole-record
 /// duplicates are dropped, and the first row of each (kind, path) is kept (the server answers a
 /// repeated pair `mismatch` for ever). The sorted tail is cut to kV3MaxComponents and then until

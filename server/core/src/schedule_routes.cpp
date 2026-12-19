@@ -1,4 +1,6 @@
 #include "schedule_routes.hpp"
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a denial
+#include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check
 #include "dispatch_target_shape.hpp" // count_param_key_invalid / kReasonParamKeyInvalid
 
 #include "http_route_sink.hpp"
@@ -7,6 +9,7 @@
 #include "query_int_parse.hpp"
 #include "rbac_text.hpp" // rbac_text_is_clean: the shared clean-identifier predicate
 #include "schedule_engine.hpp"
+#include "schedule_arming_params.hpp" // decode_arming_parameters: the runner's own conversion
 #include "schedule_params_parsers.hpp"
 #include "utf8_sanitize.hpp" // sanitize_utf8_strict: keeps error bodies serialisable
 
@@ -128,6 +131,36 @@ void send_store_fault(httplib::Response& res) {
 }
 
 } // namespace
+
+ScheduleReferenceDecision decide_schedule_reference(const std::string& parameter_values,
+                                                    const std::string& definition_id,
+                                                    const DefinitionLookupFn& lookup) {
+    using Verdict = ScheduleReferenceDecision::Verdict;
+    using Result = ScheduleDefinitionLookup::Result;
+    if (!lookup)
+        return {Verdict::kUnavailable, std::nullopt, {}, {}};
+    const auto params = decode_arming_parameters(parameter_values);
+    if (!params)
+        return {Verdict::kUnavailable, std::nullopt, {}, {}};
+    if (params->empty())
+        return {Verdict::kAdmit, std::nullopt, {}, {}};
+    const auto found = lookup(definition_id);
+    switch (found.result) {
+    case Result::kStoreFault:
+        return {Verdict::kUnavailable, std::nullopt, {}, {}};
+    case Result::kAbsent:
+        return {Verdict::kRefused, std::nullopt, {}, {}};
+    case Result::kFound:
+        break;
+    }
+    if (!found.capability)
+        return {Verdict::kAdmit, std::nullopt, {}, {}};
+    if (auto refused = detail::secret_reference_refusal(*found.capability, *params))
+        return {Verdict::kRefused, std::move(refused), std::string(found.capability->plugin),
+                std::string(found.capability->action)};
+    return {Verdict::kAdmit, std::nullopt, {}, {}};
+}
+
 
 void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
     // -- Schedule API -----------------------------------------------------
@@ -282,22 +315,50 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
             }
             sched.parameter_values = *canon_params;
 
-            // KNOWN GAP (#4131, pre-existing, not introduced by this extraction —
-            // verified byte-identical against origin/dev's pre-extraction inline
-            // code): this is a SECOND, non-atomic resolve_session call, independent
-            // of the Schedule:Write/Execution:Execute perm_fn gates' own internal
-            // session resolution above. If THIS call returns nullopt (a concurrent
-            // session eviction, or a Postgres session-store brownout past the 30s
-            // stale-serve bound) while the gates above already succeeded,
-            // `created_by` silently stays "" rather than failing the request
-            // closed — and "" can never match a real username, so the schedule
-            // becomes permanently un-deletable/un-disableable via the owner-scoped
-            // API, and (under RBAC legacy-open) still arms and fires unattended
-            // forever with no kill switch. Do not silently fix this here; see
-            // #4131 for the real remedy (reuse the identity the gate already
-            // validated instead of re-resolving).
-            if (auto session = deps.resolve_session_fn(req))
-                sched.created_by = session->username;
+            // A value typed into a secret-reference field is stored nowhere unless it is a
+            // well-formed reference (ADR-3011): judged here, before the schedule row, against the
+            // definition's own row. The refusal names the reason, never the value.
+            const auto reference = decide_schedule_reference(sched.parameter_values,
+                                                             sched.definition_id,
+                                                             deps.secret_ref_lookup_fn);
+            switch (reference.verdict) {
+            case ScheduleReferenceDecision::Verdict::kAdmit:
+                break;
+            case ScheduleReferenceDecision::Verdict::kRefused: {
+                std::string reason = "definition_unknown";
+                std::string message =
+                    "the definition this schedule names does not exist, so its parameters cannot "
+                    "be checked; nothing was stored";
+                if (reference.denial) {
+                    reason = std::string(detail::to_string(reference.denial->reason));
+                    message = describe_dispatch_denial(reference.denial->reason, reference.plugin,
+                                                       reference.action, *reference.denial,
+                                                       DenialSurface::kRest)
+                                  .message;
+                }
+                (void)deps.audit_fn(req, "schedule.create", "denied", "schedule", "",
+                                    "reason=" + reason);
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", message}, {"reason", reason}}).dump(),
+                                "application/json");
+                return;
+            }
+            case ScheduleReferenceDecision::Verdict::kUnavailable:
+                (void)deps.audit_fn(req, "schedule.create", "failure", "schedule", "",
+                                    "reason=parameters_unchecked");
+                send_store_fault(res);
+                return;
+            }
+
+            // A second resolution after the permission gates (#4131). If the gate's credential
+            // no longer resolves, nothing is created: a schedule with an empty `created_by` could
+            // never be deleted or disabled through the owner-scoped API.
+            auto session = deps.resolve_session_fn(req);
+            if (!session) {
+                send_error(res, 503, "unable to resolve caller identity");
+                return;
+            }
+            sched.created_by = session->username;
 
             auto result = deps.schedule_engine->create_schedule(sched);
             if (!result) {
@@ -372,12 +433,14 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
         // deletes only schedules the caller created, not the whole
         // fleet's. deps.resolve_session_fn, not require_permission's
         // session (already consumed) — a SECOND, non-atomic resolution
-        // (#4131), same shape as the create route's own known gap above.
-        // Here the failure mode is benign: a nullopt yields an empty `user`
-        // that matches no real owner, so the delete is a harmless no-op
-        // rather than a wrong deletion.
+        // (#4131). If it yields nothing, refuse: an empty `user` would
+        // match rows whose `created_by` is empty.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : std::string();
+        if (!session) {
+            send_error(res, 503, "unable to resolve caller identity");
+            return;
+        }
+        const std::string user = session->username;
         bool deleted = deps.schedule_engine->delete_schedule(id, user);
         if (deleted) {
             (void)deps.audit_fn(req, "schedule.delete", "success", "schedule", id, "");
@@ -453,7 +516,11 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
 
         // M-01 (#1806): owner-scoped enable/disable, same as delete above.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : std::string();
+        if (!session) {
+            send_error(res, 503, "unable to resolve caller identity");
+            return;
+        }
+        const std::string user = session->username;
         const bool changed = deps.schedule_engine->set_enabled(id, enabled, user);
         if (!changed) {
             // No row changed: answer what actually happened, never the requested state.

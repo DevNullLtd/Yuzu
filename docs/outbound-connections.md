@@ -1,0 +1,103 @@
+# Outbound connections
+
+A connection is one destination the server may send outbound requests to: where it is, how the
+server authenticates, and which request definitions (from the shipped packs,
+[`outbound-pack-format.md`](outbound-pack-format.md)) may use it. The server stores connections in
+Postgres (schema `outbound_connection_store`, [ADR-0077](adr/0077-outbound-connection-store.md)).
+
+Nothing sends a request yet; queued requests are described in
+[`outbound-requests.md`](outbound-requests.md). Connections are administered over REST, and read over MCP
+([user manual](user-manual/outbound-connections.md)); there is no dashboard page.
+
+## Fields
+
+| Field | Rule |
+|---|---|
+| slug | `[a-z][a-z0-9_]{0,63}`; unique; cannot be changed |
+| host | a lower-case DNS name (labels of `a-z 0-9 - _`, no trailing dot) or an IP literal without brackets; at most 253 bytes |
+| port | 1 to 65535 (default 443) |
+| path prefix | empty, `/`, or a canonical path such as `/a/b`, a trailing `/` allowed (the rules of the path encoder); at most 1024 bytes |
+| authentication | `none`, `basic`, `bearer_static` or `api_key_header` |
+| key header | `api_key_header` only: a request header name (letters, digits and `-`) that is not reserved, or `X-Api-Key`; at most 256 bytes |
+| allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
+| paused | a pause flag (stored; nothing reads it yet) |
+
+A key header that equals, ignoring case, a header or the key carrier header of an allowed
+definition is refused. The store holds at most 1000 connections.
+
+Each connection has a revision. An update states the revision it read and is refused as `changed`
+when another update has committed since. Pausing does not move it.
+
+The allowed list and the pause flag are stored data. Nothing in this release checks either when a
+request is sent, because nothing sends a request.
+
+## Destination rules
+
+Every connection is `https`. There is no scheme field and no switch for cleartext.
+
+The destination must be a public address:
+
+- An IP literal is judged when the connection is written. Loopback, private (RFC 1918),
+  carrier-grade NAT, unique-local, link-local, cloud metadata, multicast, reserved and the other
+  non-global addresses are refused, including the IPv4-mapped, NAT64 and 6to4 forms of them.
+- A numeric spelling that the operating system would read as an address (`2852039166`, `127.1`,
+  `0xa9fea9fe`) is refused.
+- The store does not look a DNS name up. The REST surface does when it creates a connection or
+  changes its host, and refuses a name with any non-public answer or none
+  ([user manual](user-manual/outbound-connections.md#the-host-check)). That check is advisory: the
+  tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
+  resolved address under, at send time.
+
+There is no way to approve a private network. There is no proxy support.
+
+Known limit: on a network with its own NAT64 prefix inside `2000::/3`, an address that translates
+to a private IPv4 destination classifies as public, because this guard is not told the prefix.
+
+## Credentials
+
+A connection read returns neither the credential nor its sealed form. A credential is sealed with the server's envelope encryption (ADR-0010) before it
+is stored, under the server's key-encryption key, and key rotation and re-wrap cover it
+([server administration](user-manual/server-admin.md#key-management-secrets-kek)). The user name of
+`basic` is sealed with the secret.
+
+| Authentication | User name | Secret |
+|---|---|---|
+| `none` | none | none |
+| `basic` | may be empty, no `:`, at most 256 bytes | not empty, at most 4096 bytes |
+| `bearer_static`, `api_key_header` | must be empty | visible ASCII (`0x21` to `0x7E`), not empty, at most 4096 bytes |
+
+The header value a credential becomes is at most 4096 bytes (`kMaxHeaderValueBytes`), which limits
+a `bearer_static` secret to 4089 bytes, an `api_key_header` secret to 4096, and a `basic` user, `:`
+and secret to 3066 bytes together.
+
+The sealed value also carries the destination it was stored for: host, port, path prefix,
+authentication and key header, so that a sender can refuse a row that was changed directly in the
+database. This release opens no credential and makes no such check. So that the sealed destination
+is the row's own, **a change to any of those five needs the credential again** (a change to `none`
+drops the credential). A change to the allowed list alone keeps the stored one.
+
+A credential is written under the same database lock a KEK rotation or re-wrap holds. A write that
+starts while one is running is refused at once with `store_unavailable`; nothing is stored, and it
+can be retried when the operation is over. A rotation or re-wrap asked for while a credential is
+being written is answered busy (`409`), and the KEK status shows the lock as held for that moment.
+A credential write that waits for another write (the lock that makes creates take turns, or the
+row it changes) gives up after 2 seconds with `store_unavailable`, so a waiting write cannot keep a
+rotation or re-wrap answered busy. A writer whose transaction goes idle is cut off after 15
+seconds, or after the connection's own idle-in-transaction setting when that is shorter; either
+releases the lock. This covers the server process that runs the rotation; another server process keeps its own view of the
+key versions.
+
+A stored definition that a later server build no longer ships stays in the connection's list. The
+catalogue does not find it (a sender must refuse it), and an update of the connection is refused
+until the entry is dropped from the list (pause and remove still work). It does not stop the server
+from starting.
+
+## Start-up and observability
+
+The server refuses to start if it cannot open the schema, read both of its tables with every column
+it uses, register the credential column or initialise the secret codec. `/health` and `/readyz` report the store as
+`outbound_connection_store`. A failed read is counted in
+`yuzu_server_outbound_connection_read_degrade_total{reason}`. The store's secret codec is wired to
+the same audit event and counter as the other secret stores
+(`yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`); in this release
+only a KEK re-wrap processes these values.

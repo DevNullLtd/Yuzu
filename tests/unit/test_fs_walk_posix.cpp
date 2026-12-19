@@ -9,14 +9,14 @@
  * directory is itself reached through a link on macOS (/var -> /private/var), and a leg that follows
  * no link would otherwise refuse the test's own root.
  *
- * The mount table is driven through read_mountinfo_stream and read_mount_entries_stream with scripted
- * reads, so a read that fails part-way (EIO after a chunk of local mounts) is exercised through the same
- * code the live /proc reader runs.
+ * The mount table is driven through read_mount_entries_stream with scripted reads, so a read that fails
+ * part-way (EIO after a chunk of local mounts) is exercised through the same code the live /proc reader runs
+ * (the strict stream form is tested in test_mount_table_read.cpp).
  *
  * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
- *  - returning what read_mountinfo_stream has accumulated when a read fails (instead of nullopt) fails
- *    the part-way-failure cases: a caller would plan against a table missing the network mounts.
- *  - dropping the total-size guard in read_mountinfo_stream (or checking it with >= instead of >) fails the
+ *  - returning what read_mount_entries_stream has accumulated when a read fails (instead of nullopt) fails
+ *    the part-way-failure case: a caller would plan against a table missing the network mounts.
+ *  - dropping the total-size guard in read_mount_entries_stream (or checking it with >= instead of >) fails the
  *    boundary case: a table of exactly max_total passes, one byte more is nullopt, never the part read.
  *  - length-checking only the unfinished tail of the stream (not each completed line) fails the
  *    over-limit-line case whose newline arrives in the same read as its last bytes.
@@ -32,6 +32,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
 
 #include <file_search_position.hpp>
@@ -41,10 +42,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -53,7 +56,9 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -62,9 +67,13 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+using yuzu::test::WipeProbe;
 using namespace yuzu::shared::fs_walk;
 namespace fs_read = yuzu::shared::fs_read;
 namespace fsr = yuzu::shared::file_search;
@@ -100,8 +109,6 @@ struct Tree {
 }
 
 constexpr std::size_t kMiB = 1024 * 1024;
-const std::string kLocalMount = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
-const std::string kNfsMount = "40 22 0:40 / /opt/share rw,relatime shared:5 - nfs4 srv:/x rw\n";
 
 // A mount table served in reads of at most `slice` bytes, then end of table (err == 0) or a failed
 // read with errno = err.
@@ -140,83 +147,7 @@ struct Fd {
 
 } // namespace
 
-TEST_CASE("component_legs: read_mountinfo_stream finds the network mounts however the table is cut into reads",
-          "[runtime][component_inventory][legs]") {
-    const std::string table = kLocalMount + kNfsMount;
-    const std::vector<std::string> want{"/opt/share"};
-    CHECK(read_mountinfo_stream(serve(table, 4096)) == want);
-    // A line split across reads, one byte at a time.
-    CHECK(read_mountinfo_stream(serve(table, 1)) == want);
-    // No trailing newline on the last line.
-    CHECK(read_mountinfo_stream(serve(kLocalMount + kNfsMount.substr(0, kNfsMount.size() - 1), 7)) == want);
-    // Only local mounts: readable, and nothing to guard.
-    const auto local = read_mountinfo_stream(serve(kLocalMount, 4096));
-    REQUIRE(local.has_value());
-    CHECK(local->empty());
-
-    // An interrupted read is retried, not a failure.
-    auto inner = serve(table, 4096);
-    bool interrupted = false;
-    const auto eintr_once = [&](char* buf, std::size_t len) -> ssize_t {
-        if (!interrupted) {
-            interrupted = true;
-            errno = EINTR;
-            return -1;
-        }
-        return inner(buf, len);
-    };
-    CHECK(read_mountinfo_stream(eintr_once) == want);
-}
-
-TEST_CASE("component_legs: a mount table that fails part-way is unreadable, never the part read so far",
-          "[runtime][component_inventory][legs]") {
-    // MUTATION: returning the accumulated vector on a failed read hands back a table missing the
-    // network mounts that follow, and the scan would walk into them.
-    SECTION("a chunk of local mounts, then EIO, with an NFS mount still unread") {
-        CHECK_FALSE(read_mountinfo_stream(serve(kLocalMount, 4096, EIO)).has_value());
-    }
-    SECTION("a chunk that already named a network mount, then EIO") {
-        CHECK_FALSE(read_mountinfo_stream(serve(kNfsMount + kLocalMount, 4096, EIO)).has_value());
-    }
-    SECTION("a failure on the very first read") {
-        CHECK_FALSE(read_mountinfo_stream(serve("", 4096, EIO)).has_value());
-    }
-}
-
-TEST_CASE("component_legs: a mount-table line over 1 MiB is a failure however it arrives",
-          "[runtime][component_inventory][legs]") {
-    // MUTATION: checking only the unfinished tail accepts the second case (the newline arrives in the
-    // same read as the last bytes, so the line is complete before any tail check sees it).
-    SECTION("exactly 1 MiB is accepted, and a mount after it is still read") {
-        const auto got = read_mountinfo_stream(serve(std::string(kMiB, 'x') + "\n" + kNfsMount, 64 * 1024));
-        REQUIRE(got.has_value());
-        CHECK(*got == std::vector<std::string>{"/opt/share"});
-    }
-    SECTION("1 MiB + 1 completed by a short final read") {
-        CHECK_FALSE(read_mountinfo_stream(serve(std::string(kMiB + 1, 'x') + "\n", 64 * 1024)).has_value());
-    }
-    SECTION("1 MiB + 1 completed in the middle of a read that carries further lines") {
-        CHECK_FALSE(
-            read_mountinfo_stream(serve(std::string(kMiB + 1, 'x') + "\n" + kLocalMount, 64 * 1024)).has_value());
-    }
-    SECTION("1 MiB + 1 with no newline at all") {
-        CHECK_FALSE(read_mountinfo_stream(serve(std::string(kMiB + 1, 'x'), 64 * 1024)).has_value());
-    }
-}
-
-TEST_CASE("component_legs: a mount table past the total ceiling is a failure, never the part read so far",
-          "[runtime][component_inventory][legs]") {
-    // The ceiling is a defaulted parameter so the boundary is tested at the table's own size.
-    const std::string table = kNfsMount + kLocalMount;
-    // The NFS line is parsed before the last read, so a nullopt here also proves the part read so far
-    // is never returned.
-    const auto at = read_mountinfo_stream(serve(table, 7), table.size());
-    REQUIRE(at.has_value());
-    CHECK(*at == std::vector<std::string>{"/opt/share"});
-    CHECK_FALSE(read_mountinfo_stream(serve(table, 7), table.size() - 1).has_value());
-}
-
-TEST_CASE("component_fs_posix: list types every entry from d_type", "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: list types every entry from d_type", "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d" / "sub"));
     write_file(t.root / "d" / "a.jar", "a");
@@ -241,7 +172,7 @@ TEST_CASE("component_fs_posix: list types every entry from d_type", "[runtime][c
     CHECK(cut.truncated);
 }
 
-TEST_CASE("component_fs_posix: list returns entries sorted by name", "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: list returns entries sorted by name", "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d"));
     for (const char* n :
@@ -256,8 +187,8 @@ TEST_CASE("component_fs_posix: list returns entries sorted by name", "[runtime][
     CHECK(std::ranges::is_sorted(r.entries, {}, &DirEntry::name));
 }
 
-TEST_CASE("component_fs_posix: list refuses a path that is missing, relative or holds a NUL",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: list refuses a path that is missing, relative or holds a NUL",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     const auto ops = plain_ops();
     CHECK(ops.list((t.root / "nope").string(), 100).error);
@@ -269,8 +200,8 @@ TEST_CASE("component_fs_posix: list refuses a path that is missing, relative or 
     CHECK_FALSE(ops.open_file((t.root / "nope.jar").string()).has_value());
 }
 
-TEST_CASE("component_fs_posix: a directory swapped for a link after its listing is refused",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: a directory swapped for a link after its listing is refused",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "app" / "sub"));
     REQUIRE(fs::create_directories(t.root / "app" / "inner"));
@@ -301,8 +232,8 @@ TEST_CASE("component_fs_posix: a directory swapped for a link after its listing 
     CHECK(by_name(ops.list((t.root / "app" / "inner").string(), 100)).at("kept.jar") == Type::file);
 }
 
-TEST_CASE("component_fs_posix: a file swapped for a link after its listing is not opened",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: a file swapped for a link after its listing is not opened",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "app"));
     write_file(t.root / "app" / "a.jar", "AAAA");
@@ -331,7 +262,7 @@ TEST_CASE("component_fs_posix: a file swapped for a link after its listing is no
     CHECK(ops.open_file((t.root / "other.jar").string()).has_value());
 }
 
-TEST_CASE("component_fs_posix: read_at serves ranges from one descriptor", "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: read_at serves ranges from one descriptor", "[runtime][fs_walk][fs_posix]") {
     Tree t;
     std::string body(40000, '\0');
     for (std::size_t i = 0; i < body.size(); ++i)
@@ -372,8 +303,127 @@ TEST_CASE("component_fs_posix: read_at serves ranges from one descriptor", "[run
     CHECK(*read(0, 4) == body.substr(0, 4));
 }
 
-TEST_CASE("component_fs_posix: unchanged() detects an in-place change of size or time",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: pread_range through an injected read keeps the bytes it got and loses none to a retry",
+          "[runtime][fs_walk][fs_posix]") {
+    const std::string body = "0123456789abcdefghij";
+    // A fake read that hands out at most `chunk` bytes at a time and fails with EINTR once at call `eintr_at`.
+    const auto fake = [&](std::size_t chunk, int eintr_at, int& calls) {
+        return [&body, chunk, eintr_at, &calls](off_t at, char* buf, std::size_t n) -> ssize_t {
+            if (++calls == eintr_at) {
+                errno = EINTR;
+                return -1;
+            }
+            if (static_cast<std::size_t>(at) >= body.size())
+                return 0;
+            const std::size_t take = (std::min)({chunk, n, body.size() - static_cast<std::size_t>(at)});
+            std::memcpy(buf, body.data() + at, take);
+            return static_cast<ssize_t>(take);
+        };
+    };
+    SECTION("a short read is followed up to the end of the range") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(3, 0, calls), 2, 10);
+        REQUIRE(got.has_value());
+        CHECK(*got == body.substr(2, 10));
+        CHECK(calls == 4); // 3 + 3 + 3 + 1
+    }
+    SECTION("end of file ends the range with the bytes got") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(8, 0, calls), 15, 100);
+        REQUIRE(got.has_value());
+        CHECK(*got == body.substr(15));
+    }
+    SECTION("EINTR before the first byte is retried") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(20, 1, calls), 0, 20);
+        REQUIRE(got.has_value());
+        CHECK(*got == body);
+        CHECK(calls == 2);
+    }
+    SECTION("EINTR after a partial read is retried and no byte is lost or repeated") {
+        int calls = 0;
+        const auto got = pread_range_with(fake(5, 3, calls), 0, 20);
+        REQUIRE(got.has_value());
+        CHECK(*got == body);
+    }
+    SECTION("any other read error answers nullopt") {
+        const auto got = pread_range_with(
+            [](off_t, char*, std::size_t) -> ssize_t {
+                errno = EIO;
+                return -1;
+            },
+            0, 10);
+        CHECK_FALSE(got.has_value());
+    }
+}
+
+TEST_CASE("fs_walk_posix leg: every exit of pread_range_with<SecretBytes> wipes the buffer it filled",
+          "[runtime][fs_walk][fs_posix][wipe]") {
+    using yuzu::shared::SecretBytes;
+    const std::string body = "0123456789abcdefghij";
+    WipeProbe probe;
+    const void* block = nullptr;
+    // Four bytes a call. `fail_at` > 0 fails the read at that offset with EIO, `throw_at` > 0 throws there.
+    const auto read = [&](off_t fail_at, off_t throw_at) {
+        return [&body, &block, fail_at, throw_at](off_t at, char* buf, std::size_t n) -> ssize_t {
+            if (block == nullptr)
+                block = buf; // the first call writes at the start of the block
+            if (throw_at > 0 && at >= throw_at)
+                throw std::runtime_error("read");
+            if (fail_at > 0 && at >= fail_at) {
+                errno = EIO;
+                return -1;
+            }
+            if (static_cast<std::size_t>(at) >= body.size())
+                return 0;
+            const std::size_t take = (std::min)({std::size_t{4}, n, body.size() - static_cast<std::size_t>(at)});
+            std::memcpy(buf, body.data() + at, take);
+            return static_cast<ssize_t>(take);
+        };
+    };
+    SECTION("a full read is wiped when its owner ends") {
+        {
+            const auto got = pread_range_with<SecretBytes>(read(0, 0), 0, 20);
+            REQUIRE(got.has_value());
+            CHECK(*got == body);
+            CHECK(WipeProbe::count() == 0);
+        }
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+    SECTION("a short read at end of file keeps the capacity it asked for and wipes all of it") {
+        {
+            const auto got = pread_range_with<SecretBytes>(read(0, 0), 15, 100);
+            REQUIRE(got.has_value());
+            CHECK(*got == body.substr(15));
+        }
+        CHECK(WipeProbe::wiped_once(block, 100));
+    }
+    SECTION("an error after partial bytes answers nothing and wipes what it held") {
+        const auto got = pread_range_with<SecretBytes>(read(8, 0), 0, 20);
+        CHECK_FALSE(got.has_value());
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+    SECTION("a read that throws wipes what it held") {
+        CHECK_THROWS(pread_range_with<SecretBytes>(read(0, 8), 0, 20));
+        CHECK(WipeProbe::wiped_once(block, 20));
+    }
+}
+
+TEST_CASE("fs_walk_posix leg: content_stamp through an injected stat answers nullopt when the stat fails",
+          "[runtime][fs_walk][fs_posix]") {
+    CHECK_FALSE(content_stamp_with(-1, [](struct stat&) { return -1; }).has_value());
+    const auto ok = content_stamp_with(-1, [](struct stat& st) {
+        st.st_size = 42;
+        st.st_ino = 7;
+        return 0;
+    });
+    REQUIRE(ok.has_value());
+    CHECK(ok->size == 42);
+    CHECK(ok->id == 7);
+}
+
+TEST_CASE("fs_walk_posix leg: unchanged() detects an in-place change of size or time",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     const auto grown = (t.root / "grown.bin").string();
     const auto touched = (t.root / "touched.bin").string();
@@ -399,8 +449,8 @@ TEST_CASE("component_fs_posix: unchanged() detects an in-place change of size or
     CHECK_FALSE(m->unchanged()); // same size, new time
 }
 
-TEST_CASE("component_fs_posix: a network mount point is typed from its path and never stat'ed or opened",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: a network mount point is typed from its path and never stat'ed or opened",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "mnt"));
     REQUIRE(fs::create_directories(t.root / "plain"));
@@ -436,8 +486,8 @@ TEST_CASE("component_fs_posix: a network mount point is typed from its path and 
     CHECK_FALSE(touched_mount());
 }
 
-TEST_CASE("component_fs_posix: classify_dirent never stats a network mount, whatever d_type says",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: classify_dirent never stats a network mount, whatever d_type says",
+          "[runtime][fs_walk][fs_posix]") {
     // MUTATION: moving the mount check below the DT_UNKNOWN fstatat fails the first two checks (the
     // mount point is stat'ed, which can block on a dead server or trigger an automount).
     Tree t;
@@ -455,8 +505,8 @@ TEST_CASE("component_fs_posix: classify_dirent never stats a network mount, what
     CHECK(log.empty()); // nothing stat'ed or recorded
 }
 
-TEST_CASE("component_fs_posix: classify_dirent resolves DT_UNKNOWN with a no-follow stat",
-          "[runtime][component_inventory][fs_posix]") {
+TEST_CASE("fs_walk_posix leg: classify_dirent resolves DT_UNKNOWN with a no-follow stat",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d"));
     write_file(t.root / "f.jar", "x");
@@ -506,6 +556,33 @@ struct ModeGuard {
     ~ModeGuard() { ::chmod(p.c_str(), 0700); }
 };
 
+/// The account a refusal is staged against. A suite that runs as root reads a mode 000 entry anyway, so for the
+/// guard's life the effective uid is an unprivileged one (seteuid; no child process) and the destructor restores
+/// root. A suite that runs as any other user is that user already and changes nothing. `ok()` is false when the
+/// drop was refused. Declare it AFTER the ModeGuard and the Tree of the case: they are undone as root.
+class UnprivilegedAccount {
+public:
+    UnprivilegedAccount() {
+        if (::geteuid() != 0) {
+            ok_ = true;
+            return;
+        }
+        dropped_ = ok_ = ::seteuid(kUnprivilegedUid) == 0;
+    }
+    ~UnprivilegedAccount() {
+        if (dropped_)
+            (void)::seteuid(0);
+    }
+    UnprivilegedAccount(const UnprivilegedAccount&) = delete;
+    UnprivilegedAccount& operator=(const UnprivilegedAccount&) = delete;
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+private:
+    static constexpr uid_t kUnprivilegedUid = 65534; // needs no passwd entry: root may take any uid
+    bool ok_{false};
+    bool dropped_{false};
+};
+
 [[nodiscard]] bool equal_entry(const shared_mount& a, const shared_mount& b) {
     return a.mount_point == b.mount_point && a.root == b.root && a.fstype == b.fstype && a.source == b.source &&
            a.dev_major == b.dev_major && a.dev_minor == b.dev_minor;
@@ -513,8 +590,8 @@ struct ModeGuard {
 
 } // namespace
 
-TEST_CASE("component_fs_posix: list fills the device and inode of the directory and the inode of every entry",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: list fills the device and inode of the directory and the inode of every entry",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d" / "sub"));
     write_file(t.root / "d" / "a.jar", "a");
@@ -542,17 +619,43 @@ TEST_CASE("component_fs_posix: list fills the device and inode of the directory 
     CHECK(missing.file_id == 0);
 }
 
-TEST_CASE("component_fs_posix: a directory the account may not open is a permission_denied listing",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
-    if (::geteuid() == 0) {
-        WARN("running as root: a mode 000 directory is still readable, the refusal cannot be staged here");
-        return;
-    }
+TEST_CASE("fs_walk_posix: a listing reports the owner of the listed directory, whole or paged, and none for a failed one",
+          "[fs_walk][fs_posix]") {
+    // a real directory: the only proof that the uid of the opened directory's own fstat reaches the listing
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "d"));
+    write_file(t.root / "d" / "a.txt", "a");
+    write_file(t.root / "d" / "b.txt", "b");
+    const std::string dir = (t.root / "d").string();
+    struct stat st {};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    const auto whole = plain_ops().list(dir, 100);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.owner == static_cast<std::uint64_t>(st.st_uid));
+    CHECK(whole.owner == static_cast<std::uint64_t>(::geteuid())); // the test made the directory
+    const auto page = plain_ops().list_page(dir, {}, 100, {});
+    REQUIRE_FALSE(page.error);
+    CHECK(page.owner == whole.owner);
+    // a directory that cannot be listed has no owner, and a cut listing still has one
+    CHECK_FALSE(plain_ops().list((t.root / "nope").string(), 100).owner.has_value());
+    const auto cut = plain_ops().list(dir, 1);
+    CHECK(cut.truncated);
+    CHECK(cut.owner == whole.owner);
+}
+
+TEST_CASE("fs_walk_posix leg: a directory the account may not open is a permission_denied listing",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "locked"));
     REQUIRE(fs::create_directories(t.root / "open"));
     const ModeGuard guard{t.root / "locked"};
     REQUIRE(::chmod((t.root / "locked").c_str(), 0000) == 0);
+    const UnprivilegedAccount account;
+    if (!account.ok())
+        SKIP("the effective uid could not be dropped to an unprivileged account");
+    // The control: the account must still reach the tree, or the refusal below proves nothing about the mode.
+    if (plain_ops().list((t.root / "open").string(), 100).error)
+        SKIP("the temp tree cannot be reached by an unprivileged account");
 
     const auto denied = plain_ops().list((t.root / "locked").string(), 100);
     CHECK(denied.error);
@@ -564,8 +667,8 @@ TEST_CASE("component_fs_posix: a directory the account may not open is a permiss
     CHECK(plain_ops().list((t.root / "open").string(), 100).cause == ListError::none);
 }
 
-TEST_CASE("component_fs_posix: with the descriptor stack on, sibling and child listings open only the missing components",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: with the descriptor stack on, sibling and child listings open only the missing components",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "a" / "b" / "c"));
     REQUIRE(fs::create_directories(t.root / "a" / "b" / "d"));
@@ -609,8 +712,8 @@ TEST_CASE("component_fs_posix: with the descriptor stack on, sibling and child l
     CHECK(log == (std::vector<std::string>{p("a/b"), p("a/b/c")}));
 }
 
-TEST_CASE("component_fs_posix: with the stack on, a directory swapped for a link after its parent was cached is refused",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: with the stack on, a directory swapped for a link after its parent was cached is refused",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "app" / "sub"));
     REQUIRE(fs::create_directories(t.root / "app" / "inner"));
@@ -661,9 +764,9 @@ namespace {
 
 } // namespace
 
-TEST_CASE("component_fs_posix: with the stack on, a path deeper than the held stack still lists the right directories "
+TEST_CASE("fs_walk_posix leg: with the stack on, a path deeper than the held stack still lists the right directories "
           "and holds a bounded number of descriptors",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+          "[runtime][fs_walk][fs_posix]") {
     // The stack holds kMaxPositionDepth directories (the root and the first components of the path); every
     // deeper hop rolls through ONE spare slot, so the leg holds at most kMaxPositionDepth + 1 descriptors.
     // The spare branch hands back a different handle than the stack top: a regression there is a wrong
@@ -702,8 +805,8 @@ TEST_CASE("component_fs_posix: with the stack on, a path deeper than the held st
     CHECK(open_fd_count() == before); // destroying the leg closes everything it held
 }
 
-TEST_CASE("component_fs_posix: a pruned mount point is never passed to stat or open, never listed, and costs no gap",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: a pruned mount point is never passed to stat or open, never listed, and costs no gap",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "mnt"));
     REQUIRE(fs::create_directories(t.root / "plain"));
@@ -748,8 +851,8 @@ TEST_CASE("component_fs_posix: a pruned mount point is never passed to stat or o
     CHECK_FALSE(leg.ops.open_file((t.root / "x.jar").string()).has_value());
 }
 
-TEST_CASE("component_fs_posix: a root whose ancestor is a mount point is acquired when the prune set holds only descendants",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: a root whose ancestor is a mount point is acquired when the prune set holds only descendants",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "mnt" / "inner" / "deep"));
     write_file(t.root / "mnt" / "inner" / "f.jar", "F");
@@ -770,8 +873,8 @@ TEST_CASE("component_fs_posix: a root whose ancestor is a mount point is acquire
     CHECK(refused.root_state(inner) != RootState::ok);
 }
 
-TEST_CASE("component_fs_posix: every lookup runs inside around_lookup and nothing else does",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: every lookup runs inside around_lookup and nothing else does",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d" / "sub"));
     write_file(t.root / "d" / "f.bin", "abc");
@@ -833,8 +936,8 @@ TEST_CASE("component_fs_posix: every lookup runs inside around_lookup and nothin
     CHECK(depth == 0);
 }
 
-TEST_CASE("component_fs_posix: root_state tells a link at any component, a missing path and a non-directory apart",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: root_state tells a link at any component, a missing path and a non-directory apart",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d" / "sub"));
     write_file(t.root / "d" / "f.txt", "f");
@@ -856,8 +959,8 @@ TEST_CASE("component_fs_posix: root_state tells a link at any component, a missi
     CHECK(st("relative") == RootState::other);
 }
 
-TEST_CASE("component_fs_posix: facts opens the leaf under the cached parent, follows no link, waits on no FIFO",
-          "[runtime][component_inventory][fs_posix][component_fs_posix]") {
+TEST_CASE("fs_walk_posix leg: facts opens the leaf under the cached parent, follows no link, waits on no FIFO",
+          "[runtime][fs_walk][fs_posix]") {
     Tree t;
     REQUIRE(fs::create_directories(t.root / "d" / "sub"));
     write_file(t.root / "d" / "f.bin", "abc");
@@ -898,8 +1001,8 @@ TEST_CASE("component_fs_posix: facts opens the leaf under the cached parent, fol
     CHECK(seen.size() == 1); // the extent reader saw the one regular file and nothing else
 }
 
-TEST_CASE("component_legs: read_mount_entries_stream equals mount_entries on the whole text however it is read",
-          "[runtime][component_inventory][legs][component_fs_posix]") {
+TEST_CASE("fs_walk_posix mounts: read_mount_entries_stream equals mount_entries on the whole text however it is read",
+          "[runtime][fs_walk][fs_posix][legs]") {
     const std::string text = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
                              "30 22 8:2 /@home /home rw,relatime shared:2 - btrfs /dev/sda2 rw\n"
                              "40 22 0:40 / /mnt/nfs rw shared:5 - nfs4 srv:/x rw\n"
@@ -915,14 +1018,15 @@ TEST_CASE("component_legs: read_mount_entries_stream equals mount_entries on the
             CHECK(equal_entry(got->entries[i], whole.entries[i]));
         CHECK(got->malformed == 0);
     }
-    // no trailing newline on the last line
+    // no trailing newline on the last line: the table was cut short, so that line is malformed and not an entry
     const auto cut = read_mount_entries_stream(serve(text.substr(0, text.size() - 1), 5), {});
     REQUIRE(cut.has_value());
-    CHECK(cut->entries.size() == whole.entries.size());
+    CHECK(cut->entries.size() == whole.entries.size() - 1);
+    CHECK(cut->malformed == 1);
 }
 
-TEST_CASE("component_legs: read_mount_entries_stream keeps what the filter keeps, a later entry covers an earlier, malformed lines add up",
-          "[runtime][component_inventory][legs][component_fs_posix]") {
+TEST_CASE("fs_walk_posix mounts: read_mount_entries_stream keeps what the filter keeps, a later entry covers an earlier, malformed lines add up",
+          "[runtime][fs_walk][fs_posix][legs]") {
     const std::string text = "1 0 8:1 / / rw - ext4 /dev/a rw\n"
                              "2 1 8:2 / /data rw - ext4 /dev/b rw\n"
                              "not a mount line\n"
@@ -942,8 +1046,8 @@ TEST_CASE("component_legs: read_mount_entries_stream keeps what the filter keeps
     }
 }
 
-TEST_CASE("component_legs: read_mount_entries_stream fails closed, never returning the part it had read",
-          "[runtime][component_inventory][legs][component_fs_posix]") {
+TEST_CASE("fs_walk_posix mounts: read_mount_entries_stream fails closed, never returning the part it had read",
+          "[runtime][fs_walk][fs_posix][legs]") {
     const std::string line = "1 0 8:1 / / rw - ext4 /dev/a rw\n";
     const std::string table = line + "2 1 8:2 / /data rw - ext4 /dev/b rw\n" + "3 1 8:3 / /more rw - ext4 /dev/c rw\n";
 
@@ -1026,6 +1130,233 @@ TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_fi
     CHECK_FALSE(fs_mounts.open_file(refused_mount + "/deep.txt").has_value());
 }
 
+TEST_CASE("fs_walk_posix: every errno row of read_status_of answers what the table says, and an unlisted one is io",
+          "[fs_walk][fs_posix]") {
+    using S = fs_read::ReadStatus;
+    namespace pd = yuzu::shared::fs_walk::posix_detail;
+    struct Row {
+        int err;
+        S want;
+    };
+    // Written out here, not read back from the table: dropping or changing a row of kReadStatusRows fails its case.
+    std::vector<Row> rows = {
+        {pd::kMountHopRefused, S::mount_refused},
+        {ENOENT, S::not_found},        {ENOTDIR, S::not_found},
+        {EACCES, S::permission_denied}, {EPERM, S::permission_denied},
+        {EINVAL, S::invalid},          {ENAMETOOLONG, S::invalid},
+        {EMFILE, S::busy},             {ENFILE, S::busy},
+        {ENOMEM, S::busy},             {ESTALE, S::busy},
+        {ETIMEDOUT, S::busy},          {EBUSY, S::busy},
+        {EAGAIN, S::busy},             {EINTR, S::busy},
+        {EIO, S::io},                  {EROFS, S::io}, // not in the table: the default
+        {ELOOP, S::io},                {0, S::io},
+    };
+#if defined(__APPLE__)
+    rows.push_back({EDEADLK, S::placeholder});
+#else
+    rows.push_back({EDEADLK, S::io}); // a dataless read is a macOS answer only
+#endif
+    for (const auto& row : rows) {
+        INFO("errno " << row.err);
+        CHECK(pd::read_status_of(row.err) == row.want);
+    }
+    static_assert(pd::read_status_of(EMFILE) == S::busy); // the lookup is a constant expression
+}
+
+TEST_CASE("fs_walk_posix: every errno row of list_cause_of answers what the table says, and an unlisted one is unreadable",
+          "[fs_walk][fs_posix]") {
+    namespace pd = yuzu::shared::fs_walk::posix_detail;
+    struct Row {
+        int err;
+        ListError want;
+    };
+    std::vector<Row> rows = {
+        {EACCES, ListError::permission_denied},
+        {EPERM, ListError::permission_denied},
+        {ENOENT, ListError::unreadable}, // not in the table: the default
+        {EIO, ListError::unreadable},
+        {EMFILE, ListError::unreadable}, // a transient errno has no retry class in a listing
+        {ETIMEDOUT, ListError::unreadable},
+        {0, ListError::unreadable},
+    };
+#if defined(__APPLE__)
+    rows.push_back({EDEADLK, ListError::dataless});
+#else
+    rows.push_back({EDEADLK, ListError::unreadable});
+#endif
+    for (const auto& row : rows) {
+        INFO("errno " << row.err);
+        CHECK(pd::list_cause_of(row.err) == row.want);
+    }
+}
+
+TEST_CASE("fs_walk_posix: open_checked_detail carries the errno and the descriptor refusal behind each reason",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    namespace lp = yuzu::shared::local_path;
+    Tree t;
+    write_file(t.root / "plain.txt", "plain");
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    const PosixFs fs;
+    const auto failure = [&](const std::string& path) { return fs.open_checked_detail(path).error(); };
+
+    const auto missing = failure((t.root / "nope.txt").string());
+    CHECK(missing.status == ReadStatus::not_found);
+    CHECK(missing.err == ENOENT);
+    CHECK(missing.refusal == lp::Refusal::none);
+    CHECK(failure((t.root / "link_leaf").string()).status == ReadStatus::link);
+    CHECK(failure("relative/path").status == ReadStatus::invalid);
+    CHECK(fs.open_checked_detail((t.root / "plain.txt").string()).has_value());
+#if defined(__linux__)
+    // The OPEN file's filesystem is judged inside open_checked: a pseudo filesystem is mount_refused, once.
+    const auto proc = failure("/proc/version");
+    CHECK(proc.status == ReadStatus::mount_refused);
+    CHECK(proc.refusal == lp::Refusal::pseudo_filesystem);
+    CHECK(PosixFs{}.open_checked("/proc/version").error() == ReadStatus::mount_refused);
+#endif
+}
+
+TEST_CASE("fs_walk_posix: open_checked path-only mode opens any leaf for its size and never reads or waits",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    write_file(t.root / "plain.txt", "12345");
+    REQUIRE(fs::create_directories(t.root / "dir"));
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    fs::create_directory_symlink(t.root / "dir", t.root / "link_dir");
+    write_file(t.root / "dir" / "inner.txt", "xyz");
+    const auto fifo = (t.root / "pipe").string();
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    const PosixFs fs;
+    const OpenMode path_only{.path_only = true};
+    const auto open = [&](const std::string& path) { return fs.open_checked_detail(path, path_only); };
+
+    const auto file = open((t.root / "plain.txt").string());
+    REQUIRE(file.has_value());
+    CHECK(file->size == 5);
+    CHECK(open((t.root / "dir").string()).has_value());   // a directory leaf is a leaf here
+    CHECK(open(fifo).has_value());                        // a FIFO with no writer does not block
+    CHECK(open("/dev/null").has_value());                 // a device node is opened for its existence only
+    CHECK(open((t.root / "link_leaf").string()).error().status == ReadStatus::link);
+    CHECK(open((t.root / "link_dir" / "inner.txt").string()).error().status == ReadStatus::link); // a link hop
+    CHECK(open((t.root / "gone").string()).error().status == ReadStatus::not_found);
+    // The default mode is unchanged: the same leaves are not regular files.
+    CHECK(fs.open_checked_detail((t.root / "dir").string()).error().status == ReadStatus::not_regular);
+    CHECK(fs.open_checked_detail(fifo).error().status == ReadStatus::not_regular);
+}
+
+TEST_CASE("fs_walk_posix: open_checked refuses a dot segment, and a pseudo-filesystem spelling when asked, before any open",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    namespace lp = yuzu::shared::local_path;
+    Tree t;
+    write_file(t.root / "plain.txt", "p");
+    std::vector<std::string> accessed;
+    const PosixFs fs{{}, [&accessed](const std::string& p) { accessed.push_back(p); }};
+    const auto reason = [&](const std::string& path, OpenMode mode) {
+        accessed.clear();
+        return fs.open_checked_detail(path, mode).error();
+    };
+    for (const std::string& dotted : {(t.root / "." / "plain.txt").string(), (t.root / "dir" / ".." / "plain.txt").string(),
+                                     t.root.string() + "/plain.txt/.", t.root.string() + "/plain.txt/.."}) {
+        INFO(dotted);
+        for (const bool path_only : {false, true}) {
+            CHECK(reason(dotted, OpenMode{.path_only = path_only}).status == ReadStatus::invalid);
+            CHECK(accessed.empty());
+        }
+    }
+    for (const char* pseudo : {"/proc/version", "/sys/kernel", "/dev/null", "/dev"}) {
+        INFO(pseudo);
+        const auto refused = reason(pseudo, OpenMode{.path_only = true, .refuse_pseudo_paths = true});
+        CHECK(refused.status == ReadStatus::mount_refused);
+        CHECK(refused.refusal == lp::Refusal::pseudo_filesystem);
+        CHECK(accessed.empty());
+    }
+    // Without the option the spelling is not judged: /dev/null is a device node, refused as not regular.
+    CHECK(reason("/dev/null", OpenMode{}).status == ReadStatus::not_regular);
+    // /devices is not under /dev: the boundary is a path segment.
+    CHECK(reason("/devices/x", OpenMode{.refuse_pseudo_paths = true}).status != ReadStatus::mount_refused);
+}
+
+TEST_CASE("fs_walk_posix: open_checked refuses a component swapped for a link and a leaf link, never following either",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    write_file(t.root / "f.txt", "plain");
+    // Absent is a definitive answer, distinct from every refusal.
+    CHECK(PosixFs{}.open_checked_detail((t.root / "nope.txt").string()).error().status == ReadStatus::not_found);
+    CHECK(PosixFs{}.open_checked_detail((t.root / "nodir" / "f").string()).error().status == ReadStatus::not_found);
+    // A symlink in the path (a component swapped in after judging) is refused, never followed.
+    fs::create_directory(t.root / "real");
+    write_file(t.root / "real" / "f.txt", "real");
+    fs::create_directory_symlink(t.root / "real", t.root / "swapped");
+    CHECK(PosixFs{}.open_checked((t.root / "swapped" / "f.txt").string()).error() == ReadStatus::link);
+    fs::create_symlink(t.root / "f.txt", t.root / "leaf_link");
+    CHECK(PosixFs{}.open_checked((t.root / "leaf_link").string()).error() == ReadStatus::link);
+    CHECK(PosixFs{}.open_checked((t.root / "f.txt").string()).has_value());
+}
+
+#if defined(__linux__)
+TEST_CASE("fs_walk_posix: a rename-swap race never opens through the swapped-in link", "[fs_walk][fs_posix]") {
+    // A component is exchanged (renameat2 RENAME_EXCHANGE) between a real directory and a symlink to ANOTHER
+    // directory while the checked open runs. Every open must see the real file or be refused; none may land on the
+    // other directory's file.
+    Tree t;
+    fs::create_directory(t.root / "p");
+    fs::create_directory(t.root / "other");
+    write_file(t.root / "p" / "f", "real");
+    write_file(t.root / "other" / "f", "FORBIDDEN");
+    fs::create_directory_symlink(t.root / "other", t.root / "q");
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> exchanges{0};
+    std::thread flipper([&] {
+        const std::string a = (t.root / "p").string(), b = (t.root / "q").string();
+        while (!stop.load()) {
+            if (::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), 2 /*RENAME_EXCHANGE*/) != 0)
+                break;
+            exchanges.fetch_add(1);
+        }
+    });
+    int landed_forbidden = 0, opened_real = 0;
+    const std::string target = (t.root / "p" / "f").string();
+    for (int i = 0; i < 4000; ++i) {
+        const auto o = PosixFs{}.open_checked(target);
+        if (!o)
+            continue;
+        char buf[16]{};
+        const auto n = ::read(o->file.fd(), buf, sizeof(buf));
+        const std::string got(buf, n > 0 ? static_cast<std::size_t>(n) : 0);
+        if (got == "FORBIDDEN")
+            ++landed_forbidden;
+        if (got == "real")
+            ++opened_real;
+    }
+    stop = true;
+    flipper.join();
+    // A host whose filesystem refuses RENAME_EXCHANGE never raced the opens: that is a skip, not a pass.
+    if (exchanges.load() == 0)
+        SKIP("RENAME_EXCHANGE is not available on this filesystem");
+    CHECK(landed_forbidden == 0);
+    CHECK(opened_real > 0);
+}
+#endif
+
+TEST_CASE("fs_walk_posix: a FIFO, a /dev/zero link and a device are refused without being opened for a read",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    const auto fifo = (t.root / "trap.fifo").string();
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    fs::create_symlink("/dev/zero", t.root / "zero_link");
+    write_file(t.root / "ok.txt", "x");
+    // The FIFO is typed before it is opened, so a leaf with no writer is never waited on: a hang here is the
+    // failure, and the suite's own timeout reports it.
+    CHECK(PosixFs{}.open_checked(fifo).error() == ReadStatus::not_regular);
+    CHECK(PosixFs{}.open_checked((t.root / "zero_link").string()).error() == ReadStatus::link);
+    CHECK(PosixFs{}.open_checked("/dev/zero").error() == ReadStatus::not_regular);
+    CHECK(PosixFs{}.open_checked((t.root / "ok.txt").string()).has_value());
+}
+
 TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anything is opened (GOV-B1)",
           "[fs_walk][fs_posix]") {
     using fs_read::ReadStatus;
@@ -1091,6 +1422,44 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         CHECK(reason({upper}, deep) == ReadStatus::ok); // a case-sensitive filesystem: a different name
 #endif
     }
+    SECTION("normalisation, non-ASCII case and the Data volume's spelling of a refused mount") {
+        const std::string nfc = "/mnt/caf\xC3\xA9";           // precomposed e-acute
+        const std::string nfd = "/mnt/cafe\xCC\x81";          // e and a combining acute
+        const std::string upper = "/mnt/CAF\xC3\x89";         // the same name in capitals
+        const std::string via_data = "/System/Volumes/Data/home/jsmith";
+#if defined(__APPLE__)
+        CHECK(reason({nfc}, nfd + "/x") == ReadStatus::mount_refused);
+        CHECK(reason({nfd}, nfc + "/x") == ReadStatus::mount_refused);
+        CHECK(reason({nfc}, upper + "/x") == ReadStatus::mount_refused);
+        CHECK(reason({"/home/jsmith"}, via_data + "/f") == ReadStatus::mount_refused);
+        CHECK(reason({via_data}, "/home/jsmith/f") == ReadStatus::mount_refused);
+        CHECK(reason({"/Volumes/NAS"}, "/volumes/nas/f") == ReadStatus::mount_refused);
+        CHECK(accessed.empty()); // every refusal above came before an open
+        CHECK(reason({"/mnt/nas"}, "/mnt/nas2/f") != ReadStatus::mount_refused); // a segment boundary still
+#else
+        // Elsewhere a name is its bytes: another spelling is another name, and /System/Volumes/Data is a path.
+        CHECK(reason({nfc}, nfd + "/x") != ReadStatus::mount_refused);
+        CHECK(reason({nfc}, upper + "/x") != ReadStatus::mount_refused);
+        CHECK(reason({"/home/jsmith"}, via_data + "/f") != ReadStatus::mount_refused);
+#endif
+    }
+    SECTION("a refused entry spelled with \"..\" is judged as written and as the dots resolve") {
+        const std::string dotted = (t.root / "dir" / "outer.txt").string() + "/../inner"; // resolves to the mount
+        for (const std::string& entry : {dotted, (t.root / "dir" / "x" / ".." / "inner").string()}) {
+            INFO(entry);
+            CHECK(reason({entry}, deep) == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+        // A dot segment that resolves back into the same directory refuses what is below that directory.
+        CHECK(reason({(t.root / "dir").string() + "/../dir"}, outer) == ReadStatus::mount_refused);
+        // An entry whose dots climb above the root names no mount: it refuses every path.
+        for (const std::string& entry : {std::string{"/.."}, std::string{"/a/../.."}, std::string{"/../../x"}}) {
+            INFO(entry);
+            CHECK(reason({entry}, outer) == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+        CHECK(reason({(t.root / "dir").string() + "/inner/../nothing"}, deep) == ReadStatus::ok); // resolves above it
+    }
     SECTION("a \"..\" in the middle is refused before anything is opened, whatever it reaches") {
         // /root/dir/outer.txt/../inner/deep.txt names the refused mount's file through a component that is not a
         // directory; /root/dir/../dir/inner/deep.txt names it through a real one. Neither may open a hop.
@@ -1117,23 +1486,50 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         CHECK(accessed.empty());
     }
 #if defined(__linux__)
-    SECTION("the leg itself answers for a pseudo-filesystem file as before; the content read refuses it by descriptor") {
-        CHECK(reason({}, "/proc/version") == ReadStatus::ok);
+    SECTION("a pseudo-filesystem file is refused by its opened descriptor, whatever the refused list says") {
+        CHECK(reason({}, "/proc/version") == ReadStatus::mount_refused);
     }
 #endif
 }
 
 TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the account may not read",
           "[fs_walk][fs_posix]") {
-    if (::geteuid() == 0)
-        SKIP("running as root: a mode 000 file is still readable, the refusal cannot be staged here");
     Tree t;
     write_file(t.root / "locked.txt", "secret");
+    write_file(t.root / "open.txt", "plain");
     REQUIRE(::chmod((t.root / "locked.txt").c_str(), 0000) == 0);
     const ModeGuard guard{t.root / "locked.txt"};
+    const UnprivilegedAccount account;
+    if (!account.ok())
+        SKIP("the effective uid could not be dropped to an unprivileged account");
+    // The control: the account must still read a plain file of the tree, or the refusal proves nothing about the mode.
+    if (!PosixFs{}.open_checked((t.root / "open.txt").string()).has_value())
+        SKIP("the temp tree cannot be reached by an unprivileged account");
     const auto opened = PosixFs{}.open_checked((t.root / "locked.txt").string());
     REQUIRE_FALSE(opened.has_value());
     CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
+}
+
+TEST_CASE("fs_walk_posix: content_stamp reports the owner and the link count of the open file", "[fs_walk][fs_posix]") {
+    // a real file: this is the only proof that the uid and the link count of the descriptor's own fstat reach the stamp
+    Tree t;
+    const fs::path file = t.root / "linked.bin";
+    write_file(file, "abc");
+    const auto first = PosixFs{}.open_checked(file.string());
+    REQUIRE(first.has_value());
+    const auto one = content_stamp(first->file.fd());
+    REQUIRE(one.has_value());
+    CHECK(one->owner == static_cast<std::uint64_t>(::geteuid()));
+    CHECK(one->links == 1);
+    const fs::path second_name = t.root / "linked-again.bin";
+    REQUIRE(::link(file.c_str(), second_name.c_str()) == 0);
+    const auto after = content_stamp(first->file.fd());
+    REQUIRE(after.has_value());
+    CHECK(after->links == 2);
+    CHECK(after->owner == one->owner);
+    const auto again = PosixFs{}.open_checked(second_name.string());
+    REQUIRE(again.has_value());
+    CHECK(content_stamp(again->file.fd())->links == 2); // either name reads the same count
 }
 
 TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that moved during the read (P1)",
@@ -1146,7 +1542,7 @@ TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that mo
     REQUIRE(opened.has_value());
     const int fd = opened->file.fd();
     const auto stamp = [fd] { return content_stamp(fd); };
-    const auto read = [fd](std::size_t asked) { return [fd, asked] { return pread_range(fd, 0, asked); }; };
+    const auto read = [fd](std::size_t asked) { return [fd, asked] { return pread_range<yuzu::shared::SecretBytes>(fd, 0, asked); }; };
 
     SECTION("an untouched file is ok, with eof on a short read") {
         const fs_read::Chunk short_read = fs_read::stamped_chunk(stamp, read(4096), 4096);
@@ -1172,8 +1568,8 @@ TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that mo
     }
     SECTION("a file appended to inside the read is changed with no bytes, also when the read reached the end") {
         for (const std::size_t asked : {std::size_t{100}, std::size_t{4096}}) {
-            const auto append_during_read = [&]() -> std::optional<std::string> {
-                auto bytes = pread_range(fd, 0, asked);
+            const auto append_during_read = [&]() -> std::optional<yuzu::shared::SecretBytes> {
+                auto bytes = pread_range<yuzu::shared::SecretBytes>(fd, 0, asked);
                 std::ofstream(file, std::ios::binary | std::ios::app) << "more";
                 return bytes;
             };
@@ -1248,6 +1644,9 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     make_files(t.root / "small", 30);
     make_files(t.root / "big", 2 * kStopPollNames + 1); // names 0, 1024 and 2048 are asked
     const auto ops = make_fs_ops(std::vector<std::string>{});
+    // A page served from the set the leg kept makes no pass and so asks nothing: a call that needs a pass of the
+    // directory just read goes through a leg that has kept nothing.
+    const auto fresh = [] { return make_fs_ops(std::vector<std::string>{}); };
     const std::string small = (t.root / "small").string();
     const std::string big = (t.root / "big").string();
 
@@ -1258,7 +1657,7 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     };
     // Positive control: a hook that never fires leaves the page whole, and a small directory is asked once.
     const ListResult whole = ops.list_page(small, {}, 100, never);
-    CHECK_FALSE(whole.interrupted);
+    CHECK(whole.cause == ListError::none);
     CHECK_FALSE(whole.error);
     CHECK(whole.entries.size() == 30);
     CHECK(asked == 1);
@@ -1266,10 +1665,11 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(ops.list_page(big, {}, 10, never).entries.size() == 10);
     CHECK(asked == 3);
     CHECK(ops.list_page(small, {}, 100, {}).entries.size() == 30); // an empty hook is never asked
+    CHECK(ops.list_page(small, {}, 100, {}).cause == ListError::none); // so a page it reads is never interrupted
 
-    const ListResult cut = ops.list_page(small, {}, 100, [] { return true; });
-    CHECK(cut.interrupted);
-    CHECK_FALSE(cut.error);
+    const ListResult cut = fresh().list_page(small, {}, 100, [] { return true; });
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(cut.error); // a caller that reads no cause sees a failed listing, never an empty finished one
     CHECK_FALSE(cut.truncated);
     CHECK(cut.entries.empty());
 
@@ -1280,8 +1680,54 @@ TEST_CASE("fs_walk_posix: list_page asks the stop hook on the first name and eve
     CHECK(above.entries.empty());
     CHECK(asked == 3);
     asked = 0;
-    CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).interrupted);
+    CHECK(ops.list_page(big, {}, 10, [&asked] { return ++asked == 2; }).cause == ListError::interrupted);
     CHECK(asked == 2);
+}
+
+TEST_CASE("fs_walk_posix: a page whose floor refuses a name builds no entry for it and makes no lookup for it",
+          "[fs_walk][fs_posix][interrupted]") {
+    // ADR-3010 D8: the page builds no entry for a name it cannot take. Every entry is reported untyped (DT_UNKNOWN), so each
+    // name the page takes costs one logged no-follow stat, and a name it refuses costs none.
+    Tree t;
+    make_files(t.root / "d", 30);
+    const std::string dir = (t.root / "d").string();
+    PosixFsOptions opts;
+    opts.read_dir = [](DIR* d) {
+        struct dirent* e = ::readdir(d);
+        if (e != nullptr)
+            e->d_type = DT_UNKNOWN;
+        return e;
+    };
+    std::vector<std::string> log;
+    // one leg per page: a page served from the set a leg kept looks nothing up, and these checks need the pass
+    const auto page = [&](const ListFloor& floor) {
+        const PosixFs fs{std::vector<std::string>{}, [&log](const std::string& p) { log.push_back(p); }, opts};
+        return fs.list_page(dir, floor, 100, {});
+    };
+    const auto name_lookups = [&] { // the lookups of the page's own names (the directory's hops are logged too)
+        return static_cast<std::size_t>(std::ranges::count_if(log, [&](const std::string& p) { return p.starts_with(dir + "/"); }));
+    };
+
+    // the control: with no floor every name is taken, and each is looked up once
+    const ListResult all = page({});
+    REQUIRE_FALSE(all.error);
+    CHECK(all.entries.size() == 30);
+    CHECK(name_lookups() == 30);
+
+    // a floor at the 20th name: the 20 names at or below it are refused and never looked up, the 10 above it are
+    log.clear();
+    const ListResult above = page({"n000019", false});
+    CHECK(names_of(above).front() == "n000020");
+    CHECK(above.entries.size() == 10);
+    CHECK(name_lookups() == 10);
+    for (const auto& p : log)
+        if (p.starts_with(dir + "/"))
+            CHECK(p > dir + "/n000019");
+
+    // a floor above every name refuses all of them: the directory is read and nothing is looked up
+    log.clear();
+    CHECK(page({"zzz", false}).entries.empty());
+    CHECK(name_lookups() == 0);
 }
 
 TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked once, one more name is asked again, "
@@ -1307,11 +1753,273 @@ TEST_CASE("fs_walk_posix: a directory of exactly kStopPollNames names is asked o
     CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
     CHECK(asked == 1);
 
-    // Name 1,024 is the next one asked: one more file, one more ask.
+    // Name 1,024 is the next one asked: one more file, one more ask (a leg that has kept no set makes the pass).
     write_file(t.root / "d" / "zzz", "");
     asked = 0;
-    CHECK(ops.list_page(dir, {}, 10, never).entries.size() == 10);
+    CHECK(make_fs_ops(std::vector<std::string>{}).list_page(dir, {}, 10, never).entries.size() == 10);
     CHECK(asked == 2);
+}
+
+namespace {
+
+/// The entries of a directory that is not on disk, served through the read_dir seam, with a count of the passes made
+/// over them: a pass is a run of reads that starts at the first name, and the test rewinds `at` before every call
+/// (a call that is served from the set a leg kept never reads, so it counts nothing). The real directory the leg
+/// opens stays empty.
+struct SyntheticDir {
+    std::vector<std::string> names;
+    std::size_t at{0};
+    std::size_t passes{0};
+    struct dirent entry {};
+
+    explicit SyntheticDir(std::size_t n) {
+        for (std::size_t i = 1; i <= n; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "n%05zu", i);
+            names.emplace_back(name);
+        }
+    }
+
+    [[nodiscard]] ReadDirFn reader() {
+        return [this](DIR*) -> struct dirent* {
+            if (at >= names.size())
+                return nullptr;
+            if (at == 0)
+                ++passes;
+            std::memset(&entry, 0, sizeof entry);
+            std::strncpy(entry.d_name, names[at].c_str(), sizeof entry.d_name - 1);
+            entry.d_type = DT_REG;
+            entry.d_ino = static_cast<decltype(entry.d_ino)>(at + 1);
+            ++at;
+            return &entry;
+        };
+    }
+};
+
+/// Pages `dir` to its end with `cap` entries a page, the way the walker does, rewinding the synthetic stream before
+/// every call. Returns the names in the order the pages gave them, and counts the pages.
+[[nodiscard]] std::vector<std::string> page_all(const PosixFs& fs, SyntheticDir& syn, const std::string& dir,
+                                                std::size_t cap, std::size_t& pages) {
+    std::vector<std::string> joined;
+    ListFloor floor;
+    for (pages = 0;; ) {
+        REQUIRE(pages < 1000);
+        ++pages;
+        syn.at = 0;
+        const ListResult page = fs.list_page(dir, floor, cap, {});
+        REQUIRE_FALSE(page.error);
+        const auto names = names_of(page);
+        joined.insert(joined.end(), names.begin(), names.end());
+        if (!page.truncated)
+            return joined;
+        REQUIRE_FALSE(names.empty());
+        floor = {names.back(), false};
+    }
+}
+
+} // namespace
+
+TEST_CASE("fs_walk_posix: the pages of one directory are one pass over it, and a set too small for it takes one "
+          "more pass per refill",
+          "[fs_walk][fs_posix][pageset]") {
+    Tree t;
+    make_files(t.root / "d", 0);
+    const std::string dir = (t.root / "d").string();
+
+    // 50,001 synthetic names, 51 pages of 1,000: one pass in all (no disk holds the names).
+    {
+        SyntheticDir syn(50'001);
+        PosixFsOptions opts;
+        opts.read_dir = syn.reader();
+        const PosixFs fs{std::vector<std::string>{}, {}, opts};
+        std::size_t pages = 0;
+        const auto joined = page_all(fs, syn, dir, 1000, pages);
+        CHECK(pages == 51);
+        CHECK(joined == syn.names);
+        CHECK(syn.passes == 1);
+    }
+
+    // A set that holds 12 of 100 names and pages of 5: a pass yields two pages and ten names (the third page finds 2
+    // names left in the set, fewer than a page, and the leg reads again from its floor), so ten passes in all and no
+    // name lost or repeated.
+    {
+        SyntheticDir syn(100);
+        PosixFsOptions opts;
+        opts.read_dir = syn.reader();
+        opts.page_set_bytes = 12 * (syn.names.front().size() + sizeof(DirEntry));
+        const PosixFs fs{std::vector<std::string>{}, {}, opts};
+        std::size_t pages = 0;
+        const auto joined = page_all(fs, syn, dir, 5, pages);
+        CHECK(joined == syn.names);
+        CHECK(syn.passes == 10);
+        CHECK(pages == 20);
+    }
+
+    // A budget below one entry still holds the smallest: each page costs a pass, and every name still comes once.
+    {
+        SyntheticDir syn(7);
+        PosixFsOptions opts;
+        opts.read_dir = syn.reader();
+        opts.page_set_bytes = 1;
+        const PosixFs fs{std::vector<std::string>{}, {}, opts};
+        std::size_t pages = 0;
+        const auto joined = page_all(fs, syn, dir, 5, pages);
+        CHECK(joined == syn.names);
+        CHECK(syn.passes == pages);
+    }
+}
+
+TEST_CASE("fs_walk_posix: the kept set is dropped for another path, for a stopped pass and for a replaced directory",
+          "[fs_walk][fs_posix][pageset]") {
+    Tree t;
+    make_files(t.root / "a", 0);
+    make_files(t.root / "b", 0);
+    const std::string a = (t.root / "a").string();
+    const std::string b = (t.root / "b").string();
+    SyntheticDir syn(30);
+    PosixFsOptions opts;
+    opts.read_dir = syn.reader();
+    const PosixFs fs{std::vector<std::string>{}, {}, opts};
+    const auto page = [&](const std::string& dir, const ListFloor& floor, const std::function<bool()>& stop = {}) {
+        syn.at = 0;
+        return fs.list_page(dir, floor, 10, stop);
+    };
+
+    CHECK(page(a, {}).entries.size() == 10);
+    CHECK(syn.passes == 1);
+    CHECK(page(a, {"n00010", false}).entries.size() == 10); // served from the set
+    CHECK(syn.passes == 1);
+    CHECK(page(b, {}).entries.size() == 10); // another path
+    CHECK(syn.passes == 2);
+    CHECK(page(a, {"n00010", false}).entries.size() == 10); // b's pass replaced a's set
+    CHECK(syn.passes == 3);
+
+    // A pass the stop hook cuts keeps nothing: the page after it is a whole new pass, not the part that was read.
+    const ListResult cut = page(b, {"n00010", false}, [] { return true; }); // a's set is for another path: a pass
+    CHECK(cut.cause == ListError::interrupted);
+    CHECK(syn.passes == 4);
+    CHECK(page(b, {"n00010", false}).entries.size() == 10);
+    CHECK(syn.passes == 5);
+}
+
+TEST_CASE("fs_walk_posix: a directory replaced by another of the same path is read again, not served from the set",
+          "[fs_walk][fs_posix][pageset]") {
+    Tree t;
+    make_files(t.root / "d", 20);
+    const std::string dir = (t.root / "d").string();
+    const PosixFs fs{std::vector<std::string>{}};
+
+    const ListResult first = fs.list_page(dir, {}, 8, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.truncated);
+    const auto last = names_of(first).back();
+    const ListResult served = fs.list_page(dir, {last, false}, 8, {}); // the same directory: the set answers
+    CHECK(names_of(served).front() == "n000008");
+    CHECK(served.file_id == first.file_id);
+
+    fs::rename(t.root / "d", t.root / "d.old");
+    make_files(t.root / "d", 20, "o"); // sorts above the floor the next page asks for
+    const ListResult replaced = fs.list_page(dir, {last, false}, 8, {});
+    REQUIRE_FALSE(replaced.error);
+    CHECK(replaced.file_id != first.file_id);
+    for (const auto& name : names_of(replaced)) // every name is the new directory's, none the old one's
+        CHECK(name.starts_with("o"));
+    CHECK_FALSE(replaced.entries.empty());
+}
+
+TEST_CASE("fs_walk_posix: a directory made again under the same device and file id is walked from its own names, "
+          "not the kept set's",
+          "[fs_walk][fs_posix][pageset][birth]") {
+    Tree t;
+    make_files(t.root / "d", 0); // the real directory stays empty and keeps its identity; the names are the seam's
+    const std::string root = (t.root / "d").string();
+    SyntheticDir syn(30);
+    std::uint64_t birth = 1'700'000'000'000'000ULL;
+    const ReadDirFn inner = syn.reader();
+    PosixFsOptions opts; // the default set holds the whole directory: it outlives the restart
+    opts.read_dir = [&](DIR* d) {
+        struct dirent* e = inner(d);
+        if (e == nullptr)
+            syn.at = 0; // the next pass starts at the first name
+        return e;
+    };
+    opts.birth = [&birth](const std::string&) { return birth; };
+    const auto fs = std::make_shared<PosixFs>(std::vector<std::string>{}, AccessLog{}, opts);
+    FsOps ops;
+    ops.list = [fs](const std::string& d, std::size_t cap) { return fs->list(d, cap); };
+    ops.list_page = [fs](const std::string& d, const ListFloor& floor, std::size_t cap, const std::function<bool()>& stop) {
+        return fs->list_page(d, floor, cap, stop);
+    };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+
+    std::vector<std::string> visits;
+    bool replaced = false;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        if (e.name == "n00008" && !replaced) { // the last entry of the first page
+            replaced = true;
+            syn.names.clear(); // another directory under the same device and file id: its names all sort below the floor
+            for (std::size_t i = 1; i <= 30; ++i) {
+                char name[16];
+                std::snprintf(name, sizeof name, "a%05zu", i);
+                syn.names.emplace_back(name);
+            }
+            ++birth;
+        }
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 1000;
+    const auto res = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    REQUIRE(replaced);
+    REQUIRE(visits.size() == 8 + 30); // the old page's eight, then every name of the new directory
+    for (std::size_t i = 8; i < visits.size(); ++i) // none of the old directory's names is served after the restart
+        CHECK(visits[i].starts_with(root + "/a"));
+    CHECK(syn.passes == 3); // the first pass, the pass that found the stamp changed, and the restart's own
+}
+
+TEST_CASE("fs_walk_posix: a creation time is whole microseconds, and one that does not fit is unknown",
+          "[fs_walk][fs_posix][birth]") {
+    constexpr std::uint64_t kMax = yuzu::shared::file_search::kBirthMicrosMax;
+    CHECK(birth_micros_of(1'700'000'000, 123'456'789) == 1'700'000'000'123'456ULL); // rounded down to a microsecond
+    CHECK(birth_micros_of(1, 0) == 1'000'000ULL);
+    CHECK(birth_micros_of(1, 999'999'999) == 1'999'999ULL);
+    CHECK(birth_micros_of(0, 500) == 0);  // the epoch or earlier is the OS saying it does not know
+    CHECK(birth_micros_of(-1, 0) == 0);
+    CHECK(birth_micros_of(1, -1) == 0);   // a fraction that is not a count of nanoseconds
+    CHECK(birth_micros_of(1, 1'000'000'000) == 0);
+    constexpr std::int64_t kLastSec = static_cast<std::int64_t>(kMax / 1'000'000);
+    CHECK(birth_micros_of(kLastSec, 0) == static_cast<std::uint64_t>(kLastSec) * 1'000'000);
+    CHECK(birth_micros_of(kLastSec, 927'935'000) == kMax); // the last microsecond that fits
+    CHECK(birth_micros_of(kLastSec, 927'936'000) == 0);    // one more does not
+    CHECK(birth_micros_of(kLastSec + 1, 0) == 0); // past 56 bits: unknown, never clamped
+    CHECK(birth_micros_of((std::numeric_limits<std::int64_t>::max)(), 0) == 0);
+}
+
+TEST_CASE("fs_walk_posix: every page of one unchanged directory reports the identity of the opened directory",
+          "[fs_walk][fs_posix][birth]") {
+    Tree t;
+    make_files(t.root / "d", 20);
+    const std::string dir = (t.root / "d").string();
+    const PosixFs fs{std::vector<std::string>{}};
+    const ListResult first = fs.list_page(dir, {}, 8, {});
+    REQUIRE_FALSE(first.error);
+    REQUIRE(first.truncated);
+    const ListResult second = fs.list_page(dir, {names_of(first).back(), false}, 8, {}); // from the kept set
+    const ListResult whole = fs.list(dir, 100);
+    for (const ListResult* r : {&second, &whole}) {
+        CHECK(r->dev == first.dev);
+        CHECK(r->file_id == first.file_id);
+        CHECK(r->birth == first.birth);
+    }
+#if defined(__APPLE__)
+    CHECK(first.birth != 0); // macOS keeps a creation time on every volume the tests run on
+#endif
+    CHECK(first.birth <= yuzu::shared::file_search::kBirthMicrosMax);
 }
 
 TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
@@ -1378,10 +2086,102 @@ TEST_CASE("fs_walk_posix: a directory replaced between two slices of a paged wal
     CHECK(visits.back() == root + "/a000029");
 }
 
-TEST_CASE("fs_walk_posix: a 50,001-entry directory is walked completely across slices (real host)",
-          "[.fs_walk_bigdir]") {
+TEST_CASE("fs_walk_posix: a directory replaced between two pages of one slice is walked again from its start "
+          "(real tree, a set of one page)",
+          "[fs_walk][fs_posix][birth]") {
     Tree t;
-    make_files(t.root / "big", 50001);
+    make_files(t.root / "d", 30);
+    PosixFsOptions opts;
+    opts.page_set_bytes = 8 * (std::string("n000000").size() + sizeof(DirEntry)); // one page: every page is a pass
+    const auto fs = std::make_shared<PosixFs>(std::vector<std::string>{}, AccessLog{}, opts);
+    FsOps ops;
+    ops.list = [fs](const std::string& d, std::size_t cap) { return fs->list(d, cap); };
+    ops.list_page = [fs](const std::string& d, const ListFloor& floor, std::size_t cap, const std::function<bool()>& stop) {
+        return fs->list_page(d, floor, cap, stop);
+    };
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    const std::string root = (t.root / "d").string();
+    std::vector<std::string> visits;
+    bool replaced = false;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        if (e.name == "n000007" && !replaced) { // the last entry of the first page
+            replaced = true;
+            fs::rename(t.root / "d", t.root / "d_old");
+            make_files(t.root / "d", 30, "a"); // every name of the new directory sorts below the floor
+        }
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 1000;
+    const auto res = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    REQUIRE(replaced);
+    // the new directory is read from its start: every one of its names is visited (the old page's eight come first)
+    const std::set<std::string> seen(visits.begin(), visits.end());
+    for (std::size_t i = 0; i < 30; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "a%06zu", i);
+        CHECK(seen.contains(root + "/" + name));
+    }
+    CHECK(visits.size() == 8 + 30);
+}
+
+TEST_CASE("fs_walk_posix: every page of one unchanged directory reports one identity, each page a pass of its own",
+          "[fs_walk][fs_posix][birth]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    const std::string dir = (t.root / "d").string();
+    PosixFsOptions opts;
+    opts.page_set_bytes = 8 * (std::string("n000000").size() + sizeof(DirEntry));
+    const PosixFs fs{std::vector<std::string>{}, AccessLog{}, opts};
+    std::optional<ListResult> first;
+    ListFloor floor;
+    std::size_t pages = 0;
+    for (;; ++pages) {
+        REQUIRE(pages < 20);
+        const ListResult page = fs.list_page(dir, floor, 8, {});
+        REQUIRE_FALSE(page.error);
+        if (!first)
+            first = page;
+        CHECK(page.dev == first->dev);
+        CHECK(page.file_id == first->file_id);
+        CHECK(page.birth == first->birth);
+        if (!page.truncated)
+            break;
+        floor = {names_of(page).back(), false};
+    }
+    CHECK(pages + 1 == 4); // 30 names, 8 to a page: 8, 8, 8 and 6
+    CHECK(first->file_id != 0);
+    CHECK(first->dev != 0);
+#if defined(__APPLE__)
+    CHECK(first->birth != 0);
+#endif
+}
+
+namespace {
+/// The size of the real-host big-directory run: YUZU_TEST_BIGDIR_ENTRIES, or 50,001 (one past the 50,000 mark the
+/// paged walk is measured against). A value that is not a positive number is the default.
+[[nodiscard]] std::size_t bigdir_entries() {
+    constexpr std::size_t kDefault = 50001;
+    const char* raw = std::getenv("YUZU_TEST_BIGDIR_ENTRIES");
+    if (raw == nullptr || *raw == '\0')
+        return kDefault;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(raw, &end, 10);
+    return (*end == '\0' && n > 0) ? static_cast<std::size_t>(n) : kDefault;
+}
+} // namespace
+
+// The real-host run: `yuzu_agent_tests "[.fs_walk_bigdir]"` on a Linux lane and a Mac host, with the size in
+// YUZU_TEST_BIGDIR_ENTRIES (the #9610 and #9607 measurements read the time it reports).
+TEST_CASE("fs_walk_posix: a big directory is walked completely across slices (real host)", "[.fs_walk_bigdir]") {
+    const std::size_t count = bigdir_entries();
+    Tree t;
+    make_files(t.root / "big", count);
     const auto ops = make_fs_ops(std::vector<std::string>{});
     const std::string root = (t.root / "big").string();
     std::vector<std::string> visits;
@@ -1391,12 +2191,13 @@ TEST_CASE("fs_walk_posix: a 50,001-entry directory is walked completely across s
     };
     WalkLimits lim;
     lim.paged_dirs = true;
-    lim.max_rows = 100000;
+    lim.max_rows = count * 2;
     lim.max_entries = 20000;
     fsr::Position pos;
     std::size_t slices = 0;
+    const auto began = std::chrono::steady_clock::now();
     for (;; ++slices) {
-        REQUIRE(slices < 10);
+        REQUIRE(slices < count / lim.max_entries + 4);
         const auto res = walk_ordered(root, pos, lim, ops, std::chrono::steady_clock::now() + 10min, visit);
         if (res.stop == Stop::complete)
             break;
@@ -1404,9 +2205,215 @@ TEST_CASE("fs_walk_posix: a 50,001-entry directory is walked completely across s
         CHECK_FALSE(res.restarted);
         pos = res.position;
     }
-    CHECK(visits.size() == 50001);
-    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
+    WARN(count << " entries, " << slices + 1 << " slices, "
+                << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()
+                << " ms for the whole walk");
+    CHECK(visits.size() == count);
+    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == count); // every name once
     CHECK(std::ranges::is_sorted(visits));
+}
+
+TEST_CASE("fs_walk_posix: only_device refuses a directory on another device before one name of it is read",
+          "[fs_walk][fs_posix][device]") {
+    Tree t;
+    make_files(t.root / "d", 3);
+    const std::string dir = (t.root / "d").string();
+    std::size_t reads = 0; // every readdir(3) the leg makes: the enumeration the pin must not reach
+    const auto leg = [&reads](std::uint64_t only_device) {
+        PosixFsOptions opts;
+        opts.only_device = only_device;
+        opts.read_dir = [&reads](DIR* d) {
+            ++reads;
+            return ::readdir(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    };
+    const std::uint64_t dev = leg(0).device_of(dir);
+    REQUIRE(dev != 0);
+    CHECK(leg(0).device_of((t.root / "missing").string()) == 0);
+
+    reads = 0;
+    const ListResult equal = leg(dev).list_page(dir, {}, 10, {});
+    CHECK_FALSE(equal.error);
+    CHECK(equal.entries.size() == 3);
+    CHECK(equal.dev == dev);
+    CHECK(reads > 0);
+
+    reads = 0;
+    CHECK(leg(0).list_page(dir, {}, 10, {}).entries.size() == 3); // 0 is off
+    CHECK(leg(0).list(dir, 10).entries.size() == 3);
+
+    // another device: fails closed on both listings, with no entry, no identity and not one name read
+    reads = 0;
+    const PosixFs pinned = leg(dev + 1);
+    for (const ListResult& refused : {pinned.list_page(dir, {}, 10, {}), pinned.list(dir, 10)}) {
+        CHECK(refused.error);
+        CHECK(refused.cause == ListError::other_device);
+        CHECK(refused.entries.empty());
+        CHECK(refused.file_id == 0);
+    }
+    CHECK(reads == 0);
+}
+
+// A kept pass: the stop hook cuts a directory pass, the next call for the same directory, opened directory and floor
+// continues the same stream. The synthetic reader below ignores the DIR* it is given, so the stream's position is
+// `syn.at`; the test leaves it where the cut put it and never rewinds it before a continuing call.
+namespace {
+
+struct CutPass {
+    Tree t;
+    std::string dir;
+    SyntheticDir syn{3000};
+    std::vector<std::size_t> cuts; // names read when the stop hook was asked
+    bool fail_read{false};         // the next readdir fails with EIO
+    bool real{false};              // readdir reads the real directory, not the synthetic stream
+    bool untyped_first{false};     // the first entry is one whose type cannot be learned: DT_UNKNOWN under a regular file
+    struct dirent odd {};
+    PosixFs fs;
+
+    CutPass() : fs(make()) {}
+
+    [[nodiscard]] PosixFs make() {
+        make_files(t.root / "d", 0); // the real directory stays empty: its names come from the seam
+        dir = (t.root / "d").string();
+        PosixFsOptions opts;
+        const ReadDirFn inner = syn.reader();
+        opts.read_dir = [this, inner](DIR* d) -> struct dirent* {
+            if (fail_read) {
+                errno = EIO;
+                return nullptr;
+            }
+            if (real)
+                return ::readdir(d);
+            if (untyped_first && syn.at == 0) { // "f.jar/x": the stat of it fails with ENOTDIR, not ENOENT
+                ++syn.passes;
+                syn.at = 1;
+                std::memset(&odd, 0, sizeof odd);
+                std::strncpy(odd.d_name, "f.jar/x", sizeof odd.d_name - 1);
+                odd.d_type = DT_UNKNOWN;
+                odd.d_ino = 1;
+                return &odd;
+            }
+            return inner(d);
+        };
+        return PosixFs{std::vector<std::string>{}, {}, std::move(opts)};
+    }
+
+    // A stop hook that is true every time it is asked, and records how many names had been read.
+    [[nodiscard]] std::function<bool()> always() {
+        return [this] {
+            cuts.push_back(syn.at);
+            return true;
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("fs_walk_posix: a pass the stop hook cut is continued by the next call and equals one uninterrupted pass",
+          "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    const auto stop = c.always();
+    // The hook is asked on the first name and then every kStopPollNames names, counted over every call that
+    // continues the pass: three cuts, then the end of the stream.
+    for (int call = 0; call < 3; ++call) {
+        const ListResult cut = c.fs.list_page(c.dir, {}, 5000, stop);
+        CHECK(cut.cause == ListError::interrupted);
+        CHECK(cut.entries.empty());
+    }
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1025, 2049});
+    const ListResult done = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK_FALSE(done.error);
+    CHECK(c.cuts.size() == 3);   // the last call never reached another poll
+    CHECK(c.syn.passes == 1);    // one stream, read once from its first name
+
+    CutPass whole;
+    const ListResult once = whole.fs.list_page(whole.dir, {}, 5000, {});
+    CHECK(names_of(done) == names_of(once));
+    CHECK(names_of(done).size() == 3000);
+    CHECK(done.dev == once.dev);
+    CHECK(done.file_id != 0);
+}
+
+TEST_CASE("fs_walk_posix: a floor change, another directory and a new identity each drop a kept pass",
+          "[fs_walk][fs_posix][kept]") {
+    // Each case cuts a pass at the first name, then makes the call that must NOT continue it: a new pass polls its
+    // first name again (one name read), where a continued one would poll 1,024 names later.
+    const auto dropped = [](const std::function<void(CutPass&, const std::function<bool()>&)>& other) {
+        CutPass c;
+        const auto stop = c.always();
+        CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+        REQUIRE(c.cuts == std::vector<std::size_t>{1});
+        other(c, stop);
+        c.syn.at = 0; // the stream a new pass opens starts at its first name
+        CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+        CHECK(c.cuts.back() == 1);
+    };
+    dropped([](CutPass& c, const auto&) { // the same directory above another floor
+        CHECK(c.fs.list_page(c.dir, {"n00100", false}, 5000, [] { return false; }).error == false);
+    });
+    dropped([](CutPass& c, const auto&) { // a page of another directory
+        make_files(c.t.root / "other", 2);
+        CHECK_FALSE(c.fs.list_page((c.t.root / "other").string(), {}, 10, {}).error);
+    });
+    dropped([](CutPass& c, const auto&) { // the directory made again: another identity under the same path
+        fs::rename(c.dir, c.dir + "_old");
+        make_files(c.t.root / "d", 0);
+    });
+}
+
+TEST_CASE("fs_walk_posix: a listing of a directory above a kept pass leaves it, and the next call for the cut directory "
+          "continues it",
+          "[fs_walk][fs_posix][kept]") {
+    // A walk that resumes inside a directory lists every directory above it first.
+    CutPass c;
+    const auto stop = c.always();
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    REQUIRE(c.cuts == std::vector<std::size_t>{1});
+
+    c.real = true;
+    const ListResult above = c.fs.list_page(c.t.root.string(), {}, 10, {});
+    c.real = false;
+    CHECK_FALSE(above.error);
+    CHECK(names_of(above) == std::vector<std::string>{"d"});
+
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1025}); // continued: polled 1,024 names later, not at the first name
+    CHECK(c.syn.passes == 1);
+}
+
+TEST_CASE("fs_walk_posix: a pass that could not type a name answers that error and is never kept, though the stop hook "
+          "cut it at that name",
+          "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    write_file(c.t.root / "d" / "f.jar", "x"); // the real directory holds a file, so "f.jar/x" is ENOTDIR
+    c.untyped_first = true;
+    const auto stop = c.always();
+    const ListResult failed = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK(failed.error);
+    CHECK(failed.cause != ListError::interrupted); // the error, not a cut page
+    CHECK(c.cuts == std::vector<std::size_t>{1});
+
+    // The next call is a new pass: it meets the name again, and polls at its first name, not 1,024 names on.
+    c.syn.at = 0;
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).error);
+    CHECK(c.cuts == std::vector<std::size_t>{1, 1});
+    CHECK(c.syn.passes == 2);
+}
+
+TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing kept", "[fs_walk][fs_posix][kept]") {
+    CutPass c;
+    const auto stop = c.always();
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    c.fail_read = true;
+    const ListResult failed = c.fs.list_page(c.dir, {}, 5000, stop);
+    CHECK(failed.error);
+    CHECK(failed.cause != ListError::interrupted);
+    CHECK(failed.entries.empty());
+    c.fail_read = false;
+    c.syn.at = 0;
+    CHECK(c.fs.list_page(c.dir, {}, 5000, stop).cause == ListError::interrupted);
+    CHECK(c.cuts.back() == 1); // a new pass: polled at its first name
 }
 
 #endif // !_WIN32

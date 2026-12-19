@@ -15,7 +15,8 @@ namespace yuzu::agent {
 
 enum class BoundedStatus {
     Completed, ///< the call returned within the deadline (it may still report an OS error)
-    TimedOut,  ///< deadline hit (or the call threw, or the budget was already spent): no answer
+    TimedOut,  ///< no answer: the deadline was hit, the budget was already spent, or the call threw
+               ///< (BoundedFlight::threw tells the last one apart)
     Busy,      ///< another call is in flight and healthy; none was started by this call
     Abandoned, ///< an earlier call hit its deadline and its worker is still blocked; none started
     Rejected,  ///< the outstanding-call ceiling refused, or setup failed: the worker never ran
@@ -35,6 +36,20 @@ enum class BoundedStatus {
         return "abandoned_call_pending";
     }
     return "deadline_exceeded"; // an unlisted status fails closed
+}
+
+/// True when `provenance` ends in ':' and one of the cause tokens above: what
+/// forward_bounded_failure writes. A bare cause, a cause that is not the last segment and a token
+/// that merely ends in a cause (`wmi_deadline_exceeded`) are not.
+[[nodiscard]] constexpr bool carries_bounded_cause(std::string_view provenance) noexcept {
+    for (const BoundedStatus s :
+         {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned}) {
+        const std::string_view cause = bounded_cause(s);
+        if (provenance.size() > cause.size() && provenance.ends_with(cause) &&
+            provenance[provenance.size() - cause.size() - 1] == ':')
+            return true;
+    }
+    return false;
 }
 
 /// Reports a call that did not complete as CONSTRAINED + PARTIAL, provenance

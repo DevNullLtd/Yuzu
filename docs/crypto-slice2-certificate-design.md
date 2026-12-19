@@ -179,7 +179,7 @@ compile-time assertion or a test checks the list against the catalogue's `ReadOn
 
 **Proposed:**
 - **A new action, `certificates.list_inventory`.** It is not a change to `list`, which is a stable
-  contract with day-granular dates and SHA-1 identity (`certificates_x509.hpp:140-148`, `:187-197`).
+  contract with day-granular dates and SHA-1 identity (`agents/shared/cert_x509.hpp`, the field table and the SHA-1 thumbprint).
   The precedent is `installed_apps.list_inventory`. It has a catalogue row
   (`capability_decls/plugin_action_catalogue_b.hpp:490-499`) but no instruction definition under
   `content/definitions/`, and the sync source calls it through `LocalDispatcher`
@@ -221,7 +221,7 @@ compile-time assertion or a test checks the list against the catalogue's `ReadOn
   reaches no write, delete or key-opening call. That is stricter than D6's wording (the action
   cannot be dispatched at all), and the 2a-2e PR records it as such.
 - **One parser on every OS.** Every leg gets each certificate's DER and parses it with the plugin's
-  libcrypto parser. `certificates_x509.hpp:325` already has `parse_der_cert`, which refuses a
+  libcrypto parser. `agents/shared/cert_x509.hpp` already has `parse_der_cert`, which refuses a
   buffer it did not wholly consume. Today the Windows build does not link OpenSSL
   (`agents/plugins/certificates/meson.build:3-10`) and uses CryptoAPI's simple display name instead
   (`certificates_plugin.cpp:264-271`). Linking OpenSSL there is a build-graph change, owed to
@@ -345,7 +345,7 @@ bit length of the curve's group order n is known (ADR-0070 §D12, "Raw fields D1
 
 Today's plugin collects none of key algorithm, size, signature algorithm, SANs, EKU, basic
 constraints or a SHA-256 fingerprint, and keeps dates as `YYYY-MM-DD`
-(`certificates_x509.hpp:140-148`). That is the D6 field gap (ADR-0070 §D6, "Fields").
+(`agents/shared/cert_x509.hpp`, the field table). That is the D6 field gap (ADR-0070 §D6, "Fields").
 
 **The DER budget (Proposed).** DER is shipped for a certificate that is not self-signed and whose
 DER is at most 16 KiB, up to 1 MiB of DER per blob. A self-signed root is not shipped, because no
@@ -551,7 +551,7 @@ unreported locations therefore still age, and the location-grain prune can fire.
 ### Per-user scope
 
 **Decided (ADR-0070 §D12 "Identity"):** per-user rows have their own replace scope,
-keyed by device and a per-agent keyed pseudonym (`user_ref`, ADR-0024 D11,
+keyed by device and a per-agent keyed pseudonym (`user_ref`, ADR-3018 D11,
 `HMAC-SHA256(k_agent, profile)`), never a raw SID, uid or username. A per-user location is relative
 to the profile. A user not read this run is `not_observed`, never an empty store.
 
@@ -728,7 +728,7 @@ What exists today:
 - The array includes `certificate_inventory` from 2a-1, before the source or its store exists. Its
   only effects then are the gateway skip and the read filter, which is what closes the window for
   servers at 2a-1 or later (see [Phasing](#phasing-and-pr-order)). 2a-2a adds the seam behind it.
-- `InventoryStore::get`, `query`, `list_tables` and `count` exclude every typed source in SQL
+- `InventoryStore::get`, `query` and `list_tables` exclude every typed source in SQL
   (`plugin <> ALL($1)`).
 - **The purge starts at boot but no longer blocks it (PR 2a-1b).** 2a-1 keeps the existing
   synchronous boot purge, iterating the one array; 2a-1b replaces it. The batched background pass (bounded rows
@@ -754,7 +754,7 @@ mixed-version window becomes closed), and ships a changelog fragment and the `up
   (`agent_decommission.hpp:117-125`), following that header's standing rule (`:17-26`): register
   it in `agent_decommission.cpp`, bump `kCascadeStoreCount` in `test_agent_decommission.cpp`, and
   add it to the blast-radius lists in `sle_routes.hpp`/`.cpp`, the `rest_api_v1.cpp` delete block,
-  ADR-0024 Decisions 9/11 and `rest-api.md`. `delete_agent` removes every table's rows for the
+  ADR-3018 Decisions 9/11 and `rest-api.md`. `delete_agent` removes every table's rows for the
   agent in one transaction.
 - Add `{"certificate_inventory_store", ...is_open()}` to the readiness list in `health_routes.cpp`
   (the `app_usage_store` row at `:729` is the template). In 2b-1, add `revocation_source_store`.
@@ -1864,7 +1864,7 @@ posture, and the data-processor obligations an engine takes on.
   retention; the remedy is to re-issue the DELETE. The DPIA screening records this, and whether a per-subject purge is needed.
 - **Engines.** An engine that consumes subjects and SANs becomes a data processor with its own
   retention and deletion duties. ADR-1005 Decision 5's review applies to any bulk transfer of them
-  (the ADR-0024 re-home note is the precedent). The engine-grain read carries `last_seen` and
+  (the ADR-3018 re-home note is the precedent). The engine-grain read carries `last_seen` and
   `observed_at`, so an engine can honour deletion by absence.
 
 ## Dashboard widgets: the data they read

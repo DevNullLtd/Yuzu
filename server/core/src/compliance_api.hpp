@@ -117,13 +117,11 @@ public:
     /// fail-closed. The seam itself is a store-free DATA PROVIDER only; auth,
     /// confinement and audit live in the consumer (route/MCP handler), not
     /// here.
-    /// NOTE: one PRE-EXISTING consumer does not yet fully satisfy this contract
-    /// and is tracked separately (kept byte-identical by this seam, NOT
-    /// introduced here): the legacy `GET /api/compliance/{id}` route serves
-    /// unfiltered rows on `perm_fn_` alone (#4333). The dashboard
-    /// `/fragments/compliance/{id}` fragment conforms since #4042 (fleet-read
-    /// gate, confined tally, `compliance.agent_statuses.view` audit with the
-    /// dashboard's set-and-proceed posture).
+    /// Every route consumer now satisfies this contract: the v1 route, the dashboard
+    /// `/fragments/compliance/{id}` fragment (#4042, fleet-read gate, confined tally,
+    /// set-and-proceed audit) and, since S3 (#4041/#4333), the legacy
+    /// `GET /api/compliance/{id}` route (fleet-read gate, confined tally, fail-closed audit with
+    /// `surface=rest-legacy`).
     [[nodiscard]] virtual std::expected<std::vector<PolicyAgentStatus>, PolicyReadError>
     policy_agent_statuses(const std::string& policy_id) const = 0;
 };

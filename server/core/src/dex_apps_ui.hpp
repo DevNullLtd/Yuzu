@@ -63,6 +63,8 @@ struct DexAppsUsageControls {
     std::string platform; ///< canonical scope token (all|windows|macos|linux) or "" when unrecognised
     DexUsageSlice slice;  ///< the slice in force; a rejected group id or tag key is never placed here
     std::vector<DexGroupOption> groups; ///< the management groups offered in the group select
+    /// The group list could not be read: the select says so instead of "none defined".
+    bool groups_unreadable{false};
 };
 
 /// Render the Usage view for `model`. Every figure comes from the model; every state is words

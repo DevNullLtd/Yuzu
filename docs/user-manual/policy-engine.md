@@ -269,7 +269,7 @@ The policy engine tracks compliance status per agent per policy. Each
 | `status` | Current compliance state |
 | `last_check_at` | Unix timestamp of last check evaluation |
 | `last_fix_at` | Unix timestamp of last fix execution |
-| `check_result` | JSON output from the last check instruction |
+| `check_result` | JSON output from the last check instruction; for a check on a Forensics-tier action, the fixed token `{"reason":"restricted_answer"}` and no check output |
 
 ### Status Values
 
@@ -280,7 +280,7 @@ The policy engine tracks compliance status per agent per policy. Each
 | `unknown` | Not yet evaluated, status invalidated, or the agent did not respond to a check within the grace window |
 | `fixing` | Fix instruction is currently running |
 | `error` | Check or fix instruction failed to execute, **or the policy is misconfigured** (e.g. an empty compliance expression — a policy that checks nothing is reported as `error`, never `compliant`), **or the agent's response could not be evaluated** (output nested past the depth guard, an evaluation that threw, or a compliance expression that fails to evaluate, such as a division by zero; all three are counted in `yuzu_server_policy_unevaluable_responses_total{reason}`; a numeric JSON value is compared as text and is not an error; `reason="expression"` covers an expression that evaluates to no value: a division by zero, a type error, a timeout, or an expression that does not parse or is over-long. A `result.<field>` the response lacks reads as an empty string, which is false: the verdict is `non_compliant`, not `error`, and nothing is counted; only that device is affected) |
-| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` read action (`list`, `details` or `discover`), which has no gate, reads `unknown` instead, while a check on `certificates.scan`, which has one, shows `blocked` (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
+| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` read action (`list`, `details`, `discover` or `protocols`) or on `interaction.survey_result`, which have no gate, is scored instead, while a check on `certificates.scan` or `certificates.walk`, which have one, shows `blocked` (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
 
 ### Action approval and the `blocked` status
 
@@ -293,7 +293,8 @@ dispatches it only when all of these hold:
 - the pair is classified, with exactly one catalogue row;
 - the row is not reserved for the server's own use;
 - the row has no execute gate (no approval requirement);
-- the row is not Destructive;
+- the row is not Destructive, and is not a mutation that cannot be undone (`interaction.survey_cancel`
+  is the one such action with no execute gate: a policy never withdraws a survey);
 - the instruction's own approval mode is `auto`. Policy evaluation has no approval step, so an
   instruction whose approval mode is `role-gated` or `always` is refused, and so is an empty or
   unrecognised mode (the interactive path reads such a value as needing approval too).
@@ -305,7 +306,7 @@ Otherwise nothing is sent, and the policy shows `blocked` for its devices. The d
 | Reason | Meaning |
 |---|---|
 | `gated` | The action has an execute gate: running it interactively needs an administrator or an approval. |
-| `destructive` | The action is Destructive. |
+| `destructive` | The action is Destructive, or it changes an endpoint in a way that cannot be undone and has no execute gate (`interaction.survey_cancel`). |
 | `reserved` | The action is reserved for the server's own dispatch. |
 | `unclassified` | No catalogue row names the pair, or its row has no execute gate recorded. |
 | `ambiguous` | More than one catalogue row names the pair. |
@@ -349,7 +350,9 @@ What this means in use:
   the next manual evaluate; re-approving does not start one.
 - **Who may run the fix.** A manual remediation runs the fix as the server, so it also checks
   the person who asked: they must be authorised for the fix instruction's `plugin.action` as an
-  interactive dispatch would require, and the fix reaches only the devices they may execute on.
+  interactive dispatch would require, and, when that action belongs to a Forensics-tier plugin,
+  they also need global `Forensics:Read` (without it the answer is `403`; if the grant cannot be
+  read, a retryable `503`). The fix reaches only the devices they may execute on.
   Devices the person cannot see are dropped from the request; if none is left the route answers
   `409`. If the person's visible devices cannot be read the route answers `503` (A4 `reason`
   `visibility_unavailable`, retry after 5 seconds), audited as `error`, and nothing is claimed.
@@ -435,8 +438,8 @@ What this means in use:
   `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
   check; a read-only action that carries a gate or is reserved (including every action of seven of
-  the eight Forensics-tier plugins, and `certificates.scan`; the read actions `list`, `details` and `discover` of `certificates` carry
-  no gate, so a check on one is dispatched and reads `unknown`) is refused. A remediation policy that
+  the nine Forensics-tier plugins, `certificates.scan`, `certificates.walk` and `interaction.survey_cancel`, which cannot be undone) is refused. The read actions `list`, `details`, `discover` and `protocols` of `certificates` and the `interaction` action `survey_result` carry
+  no gate, so a check on one is dispatched and scored (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
   shown for a fix that will be refused: it is shown whenever the fragment has a fix.
@@ -483,33 +486,54 @@ enabled policy due immediately (a freshly authored policy evaluates within
 
 Verdict semantics: a plugin failure / timeout / rejection / unevaluable response (nested past the depth guard, a thrown evaluation or a failing compliance expression) → `error` (an unevaluable response never affects another device's verdict; to act on one, check the `yuzu_server_policy_unevaluable_responses_total` reason; for `reason="exception"` the server log has a `could not be evaluated` warning, and for `reason="depth"` a `nested past the depth guard` error; both name the device. `reason="expression"` logs nothing per device; then fix the check expression or the check plugin on that device); a
 non-responder after the grace window → `unknown`; a successful response that
-fails the CEL → `non_compliant`; one that satisfies it → `compliant`.
+fails the CEL → `non_compliant`; one that satisfies it → `compliant`. A check on a Forensics-tier action follows the same rules and stores the fixed token instead of its output (see below).
 
 <a id="forensics-tier-plugins-as-policy-checks"></a>
-**A Forensics-tier plugin is not a suitable policy check.** The Forensics-tier plugins (`app_usage`,
-`browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `privacy_permissions`,
-`process_introspect`, `remote_access_audit`; the set is derived from the capability catalogue) fall into two
-groups for policy evaluation.
+**A policy check on a Forensics-tier action yields a verdict and nothing else.** The Forensics-tier plugins
+(`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `interaction`,
+`privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the capability catalogue)
+fall into two groups for policy evaluation.
 
-- Every action of seven of them carries an execute gate, so policy evaluation refuses such a check before
-  anything is sent (see [Action approval and the `blocked`
-  status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with reason
-  `gated` and no check output; it does not show `unknown`.
-- The read actions of `certificates` `list`, `details` and `discover` have no execute gate (they are on the
-  `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on one of them IS
-  dispatched to the targets. The answer is withheld from the evaluator, and the policy shows `unknown` for every
-  target. `scan` (it opens files nobody named) carries an execute gate like `delete`, so a policy check on it is
-  refused before anything is sent and shows `blocked` with reason `gated`, not `unknown`. Neither group gives a verdict.
+- **A gated action is refused.** An action that carries an execute gate (every action of seven of these plugins,
+  `certificates` `scan`, `walk` and `delete`) is refused before anything is sent (see [Action approval and the
+  `blocked` status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with
+  reason `gated` and no check output. `interaction.survey_cancel` carries no execute gate, but it cannot be undone,
+  so the policy refuses it with reason `destructive` and shows `blocked`.
+- **An ungated action is scored.** The `certificates` actions `list`, `details`, `discover` and `protocols` and the
+  `interaction` action `survey_result` carry no execute gate, so the check is sent to the targets. The evaluator reads
+  each device's response, applies the policy's compliance expression and stores the verdict: `compliant`,
+  `non_compliant`, or `error` when the response cannot be evaluated or the plugin fails, and `unknown` for a device
+  that did not answer within the grace window. The stored `check_result` is the fixed token
+  `{"reason":"restricted_answer"}`; no row, value or excerpt of the response is kept in `policy_status`, shown on a
+  compliance page, written to the audit log or logged. The response row itself stays in the response store under the
+  `polchk-` execution at the Forensics read tier, served only to a caller who holds global `Forensics:Read`.
 
-The evaluator also reads each check's stored response with every Forensics-tier plugin excluded, because the
-verdict and the first bytes of the check output are shown to readers who do not hold `Forensics:Read`; so the
-verdict and a stored copy of Forensics output are never produced for a policy, whichever way a row got there.
+The verdict is one bit per device per evaluation, chosen by the compliance expression the policy's author wrote, so
+an expression that tests one field of the answer tells every reader of the compliance pages whether that field
+matched. That is the whole disclosure: the compliance pages (REST, MCP and the dashboard) serve the status and the
+fixed token only. A `non_compliant` verdict makes the device eligible for an operator-run fix, as for any other
+check.
 
-This release stores no check output for such a policy, so there is nothing to
-clean up for it; deleting a policy (`DELETE /api/policies/{id}`, `Policy:Delete`)
-removes its status rows as before. The deployment assumption behind this is the
-hard-cutover contract in the [upgrade guide](upgrading.md): a fresh database with
-no data imported from earlier builds.
+Two writes need global `Forensics:Read`, because a policy that scores such an action releases the verdict to readers
+who do not hold it:
+
+- Storing a policy fragment whose check, fix or post-fix check runs an action of a Forensics-tier plugin
+  (`POST /api/policy-fragments`, and approving it again).
+- Creating a policy that uses such a fragment, by `POST /api/policies` or a product pack install.
+
+While RBAC is off, only an administrator holds it. A service-scoped token is refused. A caller without it receives
+`403` (audit reason `forensics_read_required`); if the grant cannot be read the answer is a retryable `503`. A policy that
+already uses a fragment is not asked again when that fragment is approved again; the approver reviews the policies
+that use it first.
+
+A manual remediation (`POST /api/policies/{id}/remediate`, `Policy:Execute`) whose fix runs an action of a
+Forensics-tier plugin needs global `Forensics:Read` as well, because the fix is authorised through the same check:
+without it the route answers `403` (`error.reason` `fix_instruction_not_authorized`, the message names the
+permission), and if the grant cannot be read, a retryable `503` (`fix_instruction_authorization_unavailable`).
+
+Retained `policy_status` rows hold only the verdict and the token for such a check, so there is nothing to clean up
+for it; deleting a policy (`DELETE /api/policies/{id}`, `Policy:Delete`) removes its status rows. The deployment
+assumption behind this is the hard-cutover contract in the [upgrade guide](upgrading.md): a fresh database.
 
 Implementation/lifecycle: the thread is `PolicyEvaluator`
 (`policy_evaluator.{hpp,cpp}`), wired in `server.cpp` against a hoisted shared
@@ -601,7 +625,7 @@ when the signed-in role holds the permission (the server re-checks every call).
 | **Evaluate** | `Policy:Execute` | Dispatches a read-only check now. The toast shows the execution id, not a device count. |
 | **Invalidate all** | `Policy:Execute` | Resets every result to unknown; fleet compliance reads 0% until devices check in. Confirmation required. |
 | **New policy** / **New fragment** | `Policy:Write` | Paste YAML (up to 1 MiB); a refused document shows the server's message. Not available in this build: the controls appear only once the shared dialog script (`/static/yuzu-dialog.js`) is shipped, so create policies and fragments with `POST /api/policies` and `POST /api/policy-fragments` until then. |
-| **Remediate** | `Policy:Execute` | Shown only when the policy's fragment has a fix. Runs the fix on whichever devices are non-compliant when you confirm. A fix whose action has an execute gate, is destructive or is reserved for the server, or whose instruction needs approval, is refused, not dispatched, and the devices show `blocked`; the toast names the reason. |
+| **Remediate** | `Policy:Execute` | Shown only when the policy's fragment has a fix. Runs the fix on whichever devices are non-compliant when you confirm. A fix whose action has an execute gate, is destructive (or cannot be undone) or is reserved for the server, or whose instruction needs approval, is refused, not dispatched, and the devices show `blocked`; the toast names the reason. |
 | **Invalidate cache** | `Policy:Execute` | Resets one policy's results and its fix attempt counts. Confirmation required. |
 | **Delete** (policy, fragment) | `Policy:Delete` | Confirmation required. A fragment still used by a policy cannot be deleted. |
 
@@ -719,7 +743,7 @@ Both forms produce a 201 with `{"id": "<fragment-id>", "status": "created"}`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/compliance` | Fleet compliance summary (total, compliant, non_compliant, etc.). Permission: `Policy:Read`. |
-| `GET` | `/api/compliance/{policy_id}` | Per-policy compliance detail with per-agent statuses. Permission: `Policy:Read`. |
+| `GET` | `/api/compliance/{policy_id}` | Per-policy compliance detail with per-agent statuses, limited to the devices in the caller's scope. Permission: `Policy:Read` (fleet-read gate); audited, and refused with 503 if the audit row cannot be stored. A policy id with a control byte or over 256 bytes is refused with 400. |
 
 ### HTMX Fragments
 

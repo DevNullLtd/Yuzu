@@ -148,7 +148,8 @@ std::string render_auto_rail(const std::vector<std::pair<std::string, std::strin
 }
 
 std::string render_auto_config(const std::vector<std::pair<std::string, std::string>>& groups,
-                               const std::vector<std::pair<std::string, std::string>>& recent) {
+                               const std::vector<std::pair<std::string, std::string>>& recent,
+                               bool groups_unreadable) {
     std::string h = kAutoCss;
     h += "<div class=\"af-page\">";
     // Page title block: the subtitle states what the page does, in the order the stages run.
@@ -188,6 +189,8 @@ std::string render_auto_config(const std::vector<std::pair<std::string, std::str
          "<input name=\"name\" placeholder=\"e.g. AcmeVPN 4.2.0 rollout\" style=\"min-width:170px\"></div>";
     h += "<div class=\"af-fld\"><label>Management group</label><select name=\"group\">";
     h += "<option value=\"\">(all visible devices)</option>";
+    if (groups_unreadable)
+        h += "<option value=\"\" disabled>(groups could not be read just now - reload)</option>";
     for (const auto& [id, name] : groups)
         h += "<option value=\"" + esc(id) + "\">" + esc(name) + "</option>";
     h += "</select></div>";

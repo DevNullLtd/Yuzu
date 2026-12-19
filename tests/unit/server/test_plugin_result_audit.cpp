@@ -567,7 +567,7 @@ TEST_CASE("registry audit: only the six mutating actions of the registry plugin 
         }
     }
     SECTION("another plugin with a mutating-looking action mints nothing") {
-        CHECK(events("filesystem", "set_value").empty());
+        CHECK(events("files", "set_value").empty());
         CHECK(events("", "set_value").empty());
         CHECK(events("registry2", "set_value").empty());
     }
@@ -655,7 +655,7 @@ TEST_CASE("registry audit: only an id of the exact shape the server mints can mi
     }
     SECTION("an id that does not name the registry plugin is not this binding's business") {
         CHECK(is_minted_registry_command_id(rid(1)));
-        CHECK_FALSE(is_minted_registry_command_id(rid(1, "filesystem")));
+        CHECK_FALSE(is_minted_registry_command_id(rid(1, "files")));
         CHECK_FALSE(is_minted_registry_command_id(rid(1, "registryx")));
     }
 }
@@ -679,7 +679,7 @@ TEST_CASE("registry audit: the frame verdict flags what was ignored or dropped",
     SECTION("a frame that is not registry-and-mutating is never flagged whatever its id") {
         CHECK_FALSE(frame("registry-9 x", "registry", "get_value", one).unmintable_id);
         CHECK_FALSE(frame("registry-9 x", "registry", "", one).unmintable_id);
-        CHECK_FALSE(frame("filesystem-9 x", "filesystem", "set_value", one).unmintable_id);
+        CHECK_FALSE(frame("files-9 x", "files", "set_value", one).unmintable_id);
     }
     SECTION("a minted id is not flagged and writes its row") {
         const auto f = frame(rid(9), "registry", "set_value", one);
@@ -905,9 +905,9 @@ TEST_CASE("registry audit live ingest: a refused write is a failure row and read
         IngestHarness::frame(rid(6), apb::CommandResponse::RUNNING, "get_value", refused));
     h.svc.process_gateway_response(
         "agent-1", IngestHarness::frame(rid(7), apb::CommandResponse::RUNNING, "", refused));
-    h.svc.process_gateway_response(
-        "agent-1", IngestHarness::frame(rid(8, "filesystem"), apb::CommandResponse::RUNNING,
-                                        "delete_key", refused));
+    h.svc.process_gateway_response("agent-1", IngestHarness::frame(rid(8, "files"),
+                                                                   apb::CommandResponse::RUNNING,
+                                                                   "delete_key", refused));
     CHECK(h.rows().size() == 1);
 }
 
@@ -934,7 +934,7 @@ TEST_CASE("registry audit live ingest: the plugin that gates the rows is the rec
 
     // A record that names ANOTHER plugin for a registry-looking id owes none.
     h.svc.override_command_record_lookup([](const std::string&, std::string*) {
-        return std::optional<yuzu::server::CommandRecord>{{"filesystem", ""}};
+        return std::optional<yuzu::server::CommandRecord>{{"files", ""}};
     });
     h.svc.process_gateway_response(
         "agent-1", IngestHarness::frame(rid(0xf2), apb::CommandResponse::RUNNING, "set_value", line));
@@ -1408,7 +1408,7 @@ TEST_CASE(
     // A minted id is accepted (and writes its row), a non-registry plugin and a read action are
     // not this guard's business: none of the three warns.
     CHECK(warns(rid(10), "set_value").first == 0);
-    CHECK(warns("filesystem-9 x", "delete_key").first == 0);
+    CHECK(warns("files-9 x", "delete_key").first == 0);
     CHECK(warns("registry-9 x", "get_value").first == 0);
     CHECK(h.rows().size() == 1);
     CHECK(h.dropped("unmintable_id") == 2.0);

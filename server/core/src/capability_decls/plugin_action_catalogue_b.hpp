@@ -53,11 +53,12 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 60> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 62> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
-    // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id,
-    // which Windows reads and Linux/macOS still answer as planned placeholders)
+    // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id:
+    // Windows and Linux read all four, macOS reads swap and answers the other three unsupported
+    // (no source))
     // — no host-state write anywhere.
     {
         .plugin = "hardware",
@@ -556,7 +557,7 @@ inline constexpr std::array<CommandCapability, 60> kPluginActionCatalogueB{{
     },
 
     // ── processes (agents/plugins/processes/src/processes_plugin.cpp) ─────
-    // 4 actions, all process-enumeration reads (list/hashed/tree/query) —
+    // 5 actions, all process-enumeration reads (list/hashed/tree/query/detail) —
     // never sends a signal or otherwise touches a process.
     {
         .plugin = "processes",
@@ -594,6 +595,17 @@ inline constexpr std::array<CommandCapability, 60> kPluginActionCatalogueB{{
     {
         .plugin = "processes",
         .action = "query",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "processes",
+        .action = "detail",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",
@@ -755,8 +767,11 @@ inline constexpr std::array<CommandCapability, 60> kPluginActionCatalogueB{{
     },
 
     // ── example (agents/plugins/example/src/example_plugin.cpp) ───────────
-    // 2 actions: "ping"/"echo" — trivial in-process responders, no host
-    // interaction at all.
+    // 3 actions: "ping"/"echo" — trivial in-process responders, no host
+    // interaction at all — and "secret_check", the reference consumer of per-command secret
+    // delivery (ADR-3011): it reads the secret a `secret_ref` parameter names and reports only
+    // whether it arrived and its length. Its secrets are scoped to the `example` plugin, so no
+    // real secret is reachable through it.
     {
         .plugin = "example",
         .action = "ping",
@@ -778,6 +793,24 @@ inline constexpr std::array<CommandCapability, 60> kPluginActionCatalogueB{{
         .risk_tier = authz::RiskTier::Low,
         .system_reserved = false,
         .execute_gate = ExecuteGate::None,
+    },
+    {
+        // ADR-3011: a row that takes a delivered secret declares `secret_param`, the approval
+        // gate and the PluginSecret escalation on that same parameter (`secret_row_well_formed`,
+        // swept by `all_gates_specified` below). A dispatch that names a secret is judged under
+        // PluginSecret:Read; one that does not is an ordinary Inventory:Read.
+        .plugin = "example",
+        .action = "secret_check",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .param_escalation_key = "secret_ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "secret_ref",
     },
 
     // ── chargen (agents/plugins/chargen/src/chargen_plugin.cpp) ───────────

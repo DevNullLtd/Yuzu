@@ -9,7 +9,8 @@
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - file source: reading a block of a key file, following a link, reading below the depth cap, reporting an
  *    absent root as a gap or a link root as clean, or an unreadable directory as clean fails the tree cases;
- *    a resume that re-delivers the blocks already given, or ignores a changed stamp, fails the resume case.
+ *    a resume that re-delivers the blocks already given, or ignores a changed stamp, fails the resume case; a
+ *    page listing that drops the stop it is handed (the forward in make_posix_file_leg) fails the page-stop case.
  *  - parsers: decoding a non-certificate block, keeping a TRUSTED CERTIFICATE's trust record out of the
  *    properties, or taking a DER key file for a certificate fails the parser cases; each p11-kit attribute
  *    and the distrust-after times fail the p11-kit case.
@@ -23,6 +24,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_discover.hpp"
+#include "certificates_file_leg.hpp"
 #include "certificates_win_blob.hpp"
 
 #include <yuzu/agent/file_content_read.hpp>
@@ -30,6 +32,7 @@
 #include <fs_walk_posix.hpp>
 #include <fs_walk_win.hpp> // the pure FILETIME helpers compile on every OS
 
+#include "cert_budget_shims.hpp"
 #include "cert_corpus_fixtures.hpp"
 #include "test_helpers.hpp"
 
@@ -37,9 +40,12 @@
 #include <openssl/x509v3.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -123,14 +129,13 @@ cd::FileLeg real_leg() {
         return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes,
                                                                           yuzu::agent::kFileContentDeadline));
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
     return leg;
 }
 
 cd::FileRoot root_of(const fs::path& path) {
     const std::string p = path.string();
     return cd::FileRoot{"test:" + p, "trust", p, p,
-                        [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+                        [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
 }
 
 struct Walked {
@@ -182,13 +187,13 @@ std::vector<std::string> driver_rows(const fs::path& root, std::size_t slice_byt
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x33);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(b, as_of);
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of, sc::Budget&) {
+        return yuzu::cert_x509::decode_x509(b, as_of);
     };
     env.slice_bytes = slice_bytes;
     std::vector<std::string> rows;
@@ -415,13 +420,13 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x33);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(b, as_of);
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of, sc::Budget&) {
+        return yuzu::cert_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
     const auto result = cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
@@ -576,38 +581,51 @@ TEST_CASE("discover file leg: a record-capped DER certificate file is delivered,
     CHECK(cap_bytes > 0);
 }
 
+TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the stop it is handed, and lists whole without one",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp("yuzu_test_certpagestop_");
+    for (const char* name : {"a.pem", "b.pem", "c.pem"})
+        write_file(tmp.path / "certs" / name, "x");
+    const std::string dir = fs::canonical(tmp.path / "certs").string();
+    const cd::FileLeg leg = cd::make_posix_file_leg({}, {});
+
+    const cd::fsw::ListResult stopped = leg.fs.list_page(dir, {}, 100, [] { return true; });
+    CHECK(stopped.cause == cd::fsw::ListError::interrupted); // the page the walker's deadline cut: nothing of it is used
+    CHECK(stopped.entries.empty());
+    CHECK(stopped.error); // a cut page is a failed listing to a caller that reads no cause, never an empty complete one
+
+    const cd::fsw::ListResult whole = leg.fs.list_page(dir, {}, 100, [] { return false; }); // the control
+    CHECK(whole.cause == cd::fsw::ListError::none);
+    CHECK_FALSE(whole.error);
+    std::vector<std::string> names;
+    for (const auto& e : whole.entries)
+        names.push_back(e.name);
+    std::ranges::sort(names);
+    CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
+}
+
 #endif // !_WIN32
 
-TEST_CASE("discover certificate files: a DER key file is not a certificate and the buffer of every file is wiped",
+TEST_CASE("discover certificate files: a DER key file is not a certificate and a key block among certificates is not an object",
           "[certificates_discover_legs]") {
-    const cd::FileParser parse = [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); };
-    const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
     // a PKCS#8-shaped DER (SEQUENCE { INTEGER 0, SEQUENCE { OID }, OCTET STRING }): it frames as one object, but
     // it does not walk as a certificate
-    std::string key_der = std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
+    const std::string key_der = std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
     REQUIRE(sc::der_object_length({reinterpret_cast<const unsigned char*>(key_der.data()), key_der.size()}) ==
             std::optional<std::size_t>{key_der.size()});
-    CHECK(cd::parse_and_wipe(parse, "key.der", key_der).objects.empty());
-    CHECK(all_zero(key_der)); // a DER key file: no PEM block to count, and still wiped
+    CHECK(cd::parse_cert_file("key.der", key_der).objects.empty());
 
-    // a PEM with a key block: the certificate is found, the buffer that held the key is wiped
+    // a PEM with a key block: the certificate is found, the key block is no object
     const std::string cert_der = raw_of(corpus::kEd25519Hex);
     const std::string secret = "TOPSECRETKEYMATERIAL-TOPSECRETKEYMATERIAL";
-    std::string mixed = "-----BEGIN PRIVATE KEY-----\n" + yuzu::shared::base64_encode(secret) +
-                        "\n-----END PRIVATE KEY-----\n" + pem("CERTIFICATE", cert_der);
-    const auto parsed = cd::parse_and_wipe(parse, "mixed.pem", mixed);
+    const std::string mixed = "-----BEGIN PRIVATE KEY-----\n" + yuzu::shared::base64_encode(secret) +
+                              "\n-----END PRIVATE KEY-----\n" + pem("CERTIFICATE", cert_der);
+    const auto parsed = cd::parse_cert_file("mixed.pem", mixed);
     REQUIRE(parsed.objects.size() == 1);
     CHECK(std::string(parsed.objects[0].der.begin(), parsed.objects[0].der.end()) == cert_der); // a copy, not an alias
-    CHECK(mixed.find(yuzu::shared::base64_encode(secret).substr(0, 20)) == std::string::npos);
-    CHECK(all_zero(mixed)); // the whole buffer, cleansed
 
-    // a buffer that held only certificates, and a p11-kit file, are wiped too: no path leaves content behind
-    std::string certs_only = pem("CERTIFICATE", cert_der);
-    CHECK(cd::parse_and_wipe(parse, "c.pem", certs_only).objects.size() == 1);
-    CHECK(all_zero(certs_only));
-    std::string p11 = "[p11-kit-object-v1]\nclass: certificate\n";
-    (void)cd::parse_and_wipe(parse, "x.p11-kit", p11);
-    CHECK(all_zero(p11));
+    // a buffer that held only certificates is found whole
+    CHECK(cd::parse_cert_file("c.pem", pem("CERTIFICATE", cert_der)).objects.size() == 1);
 
     // a file of keys only has no object and no gap
     std::string keys_only = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n";
@@ -648,16 +666,15 @@ TEST_CASE("discover file leg: file.birth comes from the creation time the read s
         leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
             cd::rd::Chunk c;
             c.status = cd::rd::ReadStatus::ok;
-            c.bytes = text;
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(text));
             c.eof = true;
             c.stamp.size = text.size();
             c.stamp.birth_s = reported;
             return c;
         };
-        leg.now = [] { return std::chrono::steady_clock::now(); };
-        leg.fs.now = leg.now;
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
         const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
-                                [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+                                [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
         const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
         REQUIRE(chunk.items.size() == 1);
         std::vector<std::string> out;
@@ -701,10 +718,9 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
         ++reads;
         return cd::rd::Chunk{};
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.fs.now = leg.now;
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
-                            [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+                            [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
     const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
     CHECK(chunk.ok);
     CHECK(chunk.items.empty());
@@ -715,15 +731,6 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
     CHECK(lists == 1);
     CHECK(pages == 0);
     CHECK(reads == 0);
-}
-
-TEST_CASE("discover certificate files: a parser that throws still leaves the buffer wiped", "[certificates_discover_legs]") {
-    std::string bytes = "-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL\n-----END PRIVATE KEY-----\n";
-    const auto size = bytes.size();
-    const cd::FileParser throws = [](const std::string&, std::string&) -> cd::ParsedFile { throw std::bad_alloc(); };
-    CHECK_THROWS_AS(cd::parse_and_wipe(throws, "k.pem", bytes), std::bad_alloc);
-    CHECK(bytes.size() == size);
-    CHECK(std::ranges::all_of(bytes, [](char c) { return c == '\0'; }));
 }
 
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",
@@ -781,6 +788,54 @@ TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and 
     std::string other = pem("CERTIFICATE", a);
     CHECK(cd::parse_cert_file("other.pem", other, /*p11kit_only=*/true).objects.empty());
     CHECK(cd::parse_cert_file("other.pem", other, /*p11kit_only=*/false).objects.size() == 1);
+}
+
+TEST_CASE("parse_cert_file: a PEM block over the object bound is an object named by its id and length, never held",
+          "[certificates_discover][budget]") {
+    std::string body(sc::kMaxObjectBytes + 1, 'a');
+    std::string text = pem("CERTIFICATE", body);
+    const auto parsed = cd::parse_cert_file("big.pem", text);
+    CHECK(parsed.gaps.empty()); // not an unreadable block: a block over the bound
+    REQUIRE(parsed.objects.size() == 1);
+    CHECK(parsed.objects[0].der.empty());
+    REQUIRE(parsed.objects[0].over_bound.has_value());
+    CHECK(parsed.objects[0].over_bound->octets == body.size());
+    CHECK(parsed.objects[0].over_bound->id == object_id_of(body));
+    // the control: one octet less is held whole, with no identity of its own
+    body.pop_back();
+    text = pem("CERTIFICATE", body);
+    const auto held = cd::parse_cert_file("big.pem", text);
+    REQUIRE(held.objects.size() == 1);
+    CHECK(held.objects[0].der.size() == body.size());
+    CHECK_FALSE(held.objects[0].over_bound.has_value());
+}
+
+TEST_CASE("p11-kit: the stanzas are bounded by the read budget, and the file is partial with the budget's reason",
+          "[certificates_discover][p11kit][budget]") {
+    std::string text;
+    const std::string stanza = "[p11-kit-object-v1]\nlabel: \"x\"\n" + pem("CERTIFICATE", "abc");
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource; ++i)
+        text += stanza;
+    const auto exact = yuzu::certificates_p11kit::parse(text);
+    CHECK(exact.objects.size() == sc::kMaxCertsPerSource);
+    CHECK_FALSE(exact.cut); // the control: exactly the cap is whole
+    text += stanza;
+    const auto past = yuzu::certificates_p11kit::parse(text);
+    CHECK(past.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(past.cut);
+    const auto file = cd::parse_cert_file("big.p11-kit", text);
+    CHECK(file.objects.size() == sc::kMaxCertsPerSource);
+    REQUIRE(file.gaps.size() == 1);
+    CHECK(file.gaps[0].state == "partial");
+    CHECK(file.gaps[0].reason == "resource_exhausted");
+    // the action's stop ends the read between two stanzas and is the deadline's reason: each stanza asks it twice, once
+    // for the stanza and once for its block
+    int asked = 0;
+    auto budget = sc::production_budget({}, [&] { return ++asked > 4; });
+    const auto stopped = yuzu::certificates_p11kit::parse(text, budget);
+    CHECK(stopped.objects.size() == 2);
+    CHECK(stopped.cut);
+    CHECK(budget.stopped() == sc::BudgetStop::stop);
 }
 
 // ---- the Windows shell's decisions, as pure functions over plain data (they run on every OS) ----
@@ -931,13 +986,13 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x44);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(b, as_of);
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of, sc::Budget&) {
+        return yuzu::cert_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
     (void)cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
@@ -984,13 +1039,13 @@ std::vector<std::string> plan_rows(const std::vector<win::ProfileStep>& steps) {
     cd::SliceEnv env;
     env.request = &req;
     env.make_plan = [&] { return plan; };
-    env.key = [] {
+    env.key.value = [] {
         yuzu::shared::sealed_token::Key k{};
         k.fill(0x55);
         return k;
     }();
-    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
-        return yuzu::certificates_x509::decode_x509(b, as_of);
+    env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of, sc::Budget&) {
+        return yuzu::cert_x509::decode_x509(b, as_of);
     };
     std::vector<std::string> rows;
     (void)cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
@@ -1157,15 +1212,22 @@ TEST_CASE("discover macos mapping: a keychain certificate carries its label, dat
     CHECK(none.occ.source_kind == "trust");
     it.key_association = ya::KeychainKeyAssociation::unknown;
     CHECK(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "key.association")->value == "unknown");
-    // a label over the property bound follows the one rule: its real length, no value, over_bound set
-    it.label = std::string(sc::kMaxPropBytes + 1, 'L');
+    // a label the read found over the property bound follows the one rule: its real length, no value, over_bound set. The
+    // read builds no text for it, so the label is empty and the flag and the length are what the mapping sees
+    it.label.clear();
+    it.label_over_bound = true;
+    it.label_length = sc::kMaxPropBytes + 1;
     const auto big = cd::keychain_item(it, "machine", "mac:x", "/x");
     REQUIRE(prop_of(big.occ, "mac.label") != nullptr);
     CHECK(prop_of(big.occ, "mac.label")->over_bound);
     CHECK(prop_of(big.occ, "mac.label")->value.empty());
     CHECK(prop_of(big.occ, "mac.label")->len == sc::kMaxPropBytes + 1);
+    it.label_over_bound = false;
     it.label = std::string(sc::kMaxPropBytes, 'L'); // exactly the bound is still a value
-    CHECK_FALSE(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "mac.label")->over_bound);
+    it.label_length = sc::kMaxPropBytes;
+    const auto whole = cd::keychain_item(it, "machine", "mac:x", "/x");
+    CHECK_FALSE(prop_of(whole.occ, "mac.label")->over_bound);
+    CHECK(prop_of(whole.occ, "mac.label")->value.size() == sc::kMaxPropBytes);
 }
 
 TEST_CASE("discover macos mapping: a trust-settings certificate carries one property per constraint",
@@ -1182,4 +1244,147 @@ TEST_CASE("discover macos mapping: a trust-settings certificate carries one prop
     CHECK(k.occ.store_or_path == "TrustSettings\\admin");
     CHECK(count_props(k.occ, "mac.trust.admin") == 2);
     CHECK(k.occ.props[0].value == "result=trustRoot;policy=ssl");
+}
+
+// ---- the leg `walk` keeps between slices: the rules that release it ----
+
+namespace {
+
+/// The held leg over a fake clock: a leg that tells when it is destroyed (`alive`).
+struct HeldRig {
+    using Clock = cd::HeldLeg::Clock;
+    cd::HeldLeg held{cd::kWalkHeldIdleLimit};
+    Clock::time_point now{Clock::time_point{} + std::chrono::hours(1)};
+    std::weak_ptr<void> leg;
+
+    void take(const std::string& key) {
+        (void)held.take(key, now, [this] {
+            auto made = std::make_shared<int>(1);
+            leg = made;
+            return std::static_pointer_cast<void>(made);
+        });
+    }
+    [[nodiscard]] bool alive() const { return !leg.expired(); }
+    /// What run_walk does before a slice: the entry rule, over the holder's own expiry.
+    void enter(bool slot_busy, bool cursor_empty) {
+        if (cd::release_before_slice(slot_busy, cursor_empty, [this] { return held.expired(now); }))
+            held.drop();
+    }
+};
+
+} // namespace
+
+TEST_CASE("held leg: the entry rule releases a leg for a new pass or an expired one, never for a call refused the slot",
+          "[certificates_discover_legs][held_leg]") {
+    CHECK(cd::release_before_slice(false, true, [] { return false; }));          // no cursor: a new pass
+    CHECK(cd::release_before_slice(false, false, [] { return true; }));          // unused past the idle limit
+    CHECK(cd::release_before_slice(false, true, [] { return true; }));
+    CHECK_FALSE(cd::release_before_slice(false, false, [] { return false; }));   // a slice that continues a pass
+    CHECK_FALSE(cd::release_before_slice(true, true, [] { return true; }));      // refused the slot: it does not own the leg
+    CHECK_FALSE(cd::release_before_slice(true, false, [] { return true; }));
+
+    // A call refused the slot never asks whether the leg expired: the slot's owner is changing it.
+    int asked = 0;
+    CHECK_FALSE(cd::release_before_slice(true, false, [&asked] { ++asked; return true; }));
+    CHECK(asked == 0);
+    CHECK(cd::release_before_slice(false, false, [&asked] { ++asked; return true; }));
+    CHECK(asked == 1);
+
+    HeldRig r;
+    r.take("plan");
+    REQUIRE(r.alive());
+    r.now += std::chrono::minutes(1);
+    r.enter(false, false); // continuing slice, within the idle limit: kept
+    CHECK(r.alive());
+    r.enter(true, true); // busy call: nothing touched
+    CHECK(r.alive());
+    r.enter(false, true); // a new pass
+    CHECK_FALSE(r.alive());
+    CHECK_FALSE(r.held.holds());
+
+    r.take("plan");
+    REQUIRE(r.alive());
+    r.now += cd::kWalkHeldIdleLimit; // exactly the limit: still held
+    r.enter(false, false);
+    CHECK(r.alive());
+    r.now += std::chrono::seconds(1); // past it
+    r.enter(false, false);
+    CHECK_FALSE(r.alive());
+}
+
+TEST_CASE("held leg: a slice that continues a pass keeps the leg and a refused cursor or a failed slice releases it",
+          "[certificates_discover_legs][held_leg]") {
+    for (const char* status : {"complete", "partial", "busy", "walk_in_progress"})
+        CHECK(cd::leaves_pass_to_continue(status));
+    CHECK_FALSE(cd::leaves_pass_to_continue("invalid"));
+    CHECK_FALSE(cd::leaves_pass_to_continue("internal_error"));
+
+    HeldRig r;
+    r.take("plan");
+    REQUIRE(r.alive());
+    {
+        cd::HeldLegRelease release(r.held, true);
+        release.settle("partial"); // a pass to continue
+    }
+    CHECK(r.alive());
+    r.take("plan"); // the next slice takes the same leg, not a new one
+    CHECK(r.alive());
+    {
+        cd::HeldLegRelease release(r.held, true);
+        release.settle("invalid");
+    }
+    CHECK_FALSE(r.alive());
+
+    r.take("plan");
+    {
+        cd::HeldLegRelease release(r.held, true);
+        release.settle("internal_error");
+    }
+    CHECK_FALSE(r.alive());
+
+    r.take("plan");
+    try { // a slice that throws never settles
+        cd::HeldLegRelease release(r.held, true);
+        throw std::runtime_error("slice");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(r.alive());
+
+    r.take("plan"); // shutdown: a holder of the slot that has no slice to settle
+    {
+        const cd::HeldLegRelease release(r.held, true);
+    }
+    CHECK_FALSE(r.alive());
+}
+
+TEST_CASE("held leg: a call that does not own the slot never releases it, whatever its slice answers",
+          "[certificates_discover_legs][held_leg]") {
+    HeldRig r;
+    r.take("plan");
+    for (const char* status : {"invalid", "internal_error", "busy"}) {
+        {
+            cd::HeldLegRelease release(r.held, false);
+            release.settle(status);
+        }
+        CHECK(r.alive());
+    }
+    {
+        const cd::HeldLegRelease release(r.held, false); // shutdown while a walk holds the slot
+    }
+    CHECK(r.alive());
+    CHECK(r.held.holds());
+}
+
+TEST_CASE("held leg: a plan under another key replaces the leg, and the first leg is closed by the time the second is built",
+          "[certificates_discover_legs][held_leg]") {
+    HeldRig r;
+    r.take("root-a");
+    const std::weak_ptr<void> first = r.leg;
+    REQUIRE_FALSE(first.expired());
+    r.now += std::chrono::minutes(1);
+    r.take("root-a"); // the same plan: the same leg
+    CHECK_FALSE(first.expired());
+    r.take("root-b"); // another plan
+    CHECK(first.expired());
+    CHECK(r.alive());
 }

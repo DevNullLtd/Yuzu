@@ -49,14 +49,73 @@ constexpr std::chrono::milliseconds kWriteTimeout{4000};
 // Validated trees never approach it (`create_group` caps hierarchy at 5).
 constexpr int kMaxHierarchyDepth = 10;
 
-// Roles `assign_role` refuses at management-group scope. Add the next one here. This is NOT the
-// delegation allowlist: any other role name still stores, so a caller that must restrict which
-// roles it hands out (the REST and MCP routes allow only Operator and Viewer) applies its own
-// check first. EXACT byte match only: no case folding, no trimming. Every consumer of a stored
-// role name matches it exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never
-// deletes one), so a stored value equals the name only if the input did; a variant
-// ("itserviceowner", a trailing space, an embedded NUL) is an ordinary custom role, not this one.
-constexpr std::array<std::string_view, 1> kRefusedGroupScopedRoles = {"ITServiceOwner"};
+// Roles `assign_role` refuses at management-group scope: every built-in role that rbac_store.cpp
+// seeds except Operator and Viewer (owner ruling, #7858). A new seeded role is added here unless it
+// is meant to be held on a group; test_group_role_authority_filter.cpp fails until one of the two
+// is decided. This is NOT the delegation allowlist: any other role name, a custom role included,
+// still stores, so a caller that must restrict which roles it hands out (the REST and MCP routes
+// allow only Operator and Viewer) applies its own check first. The match is on the name. EXACT byte
+// match only: no case folding, no trimming. Every consumer of a stored role name matches it
+// exactly, and `sanitize_pg_text` only SUBSTITUTES bad bytes (it never deletes one), so a stored
+// value equals a name here only if the input did; a variant ("itserviceowner", a trailing space, an
+// embedded NUL) is an ordinary custom role, not the built-in one. A row of a listed role that is
+// already stored grants nothing, but a deny on its role still applies, and the row stays listed and
+// removable: see authority_role_filter_sql below and role_refused_at_group_scope().
+constexpr std::array<std::string_view, 6> kRefusedGroupScopedRoles = {
+    "Administrator",  "PlatformEngineer", "ApiTokenManager",
+    "ITServiceOwner", "Reviewer",         "ForensicsAnalyst"};
+
+// A refused role's name is embedded in SQL as a literal by authority_role_filter_sql below, so every
+// entry must be a bare identifier ([A-Za-z0-9_]): no quote, no backslash, nothing to escape. Adding
+// a name outside that alphabet to the list is a BUILD error, not a quoting bug.
+constexpr bool all_sql_safe_role_names(const auto& names) {
+    for (const std::string_view name : names) {
+        if (name.empty())
+            return false;
+        for (const char c : name) {
+            const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '_';
+            if (!ok)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(all_sql_safe_role_names(kRefusedGroupScopedRoles),
+              "every kRefusedGroupScopedRoles entry must match [A-Za-z0-9_]: it is embedded in SQL "
+              "as a literal");
+
+// Group role rows that GRANT nothing: a row whose role `assign_role` refuses (#7858). The one
+// allow-only read of management_group_roles (get_visible_agents, the visibility join) appends this
+// to its WHERE. The scoped resolver's input (get_assignments_for_principal) must NOT append it:
+// that read carries denies too, and a deny on a refused role still applies, so it returns every row
+// and RbacStore::resolve_perm_groups asks role_refused_at_group_scope() before it counts an allow.
+// The LISTING reads (get_group_roles_checked, the group delete's grant read, the access review
+// export) and the writes never filter, so a leftover row stays visible and removable. The filter
+// and the predicate are both built from kRefusedGroupScopedRoles: there is no second list, and a
+// role added to it is refused and grants nothing in the same change. `column` is a fixed column
+// name from this file (never caller data). COLLATE "C" makes the comparison byte for byte whatever
+// the database collation is, matching assign_role's exact `==`: a variant ("itserviceowner", a
+// trailing space) is an ordinary custom role in both. role_name is part of the primary key and
+// never NULL; were it NULL, `<> ALL` is unknown and the row is dropped, the closed direction.
+// tests/test_group_role_authority_filter_lexical.py pins the one call site and the resolver's use
+// of the predicate.
+std::string authority_role_filter_sql(std::string_view column) {
+    std::string sql = " AND ";
+    sql += column;
+    sql += " COLLATE \"C\" <> ALL (ARRAY[";
+    bool first = true;
+    for (const std::string_view role : kRefusedGroupScopedRoles) {
+        if (!first)
+            sql += ',';
+        first = false;
+        sql += '\'';
+        sql += role;
+        sql += '\'';
+    }
+    sql += "]::text[])";
+    return sql;
+}
 
 // Read-degrade reason labels (ADR-0037 convention).
 constexpr const char* kReasonStoreClosed = "store_not_open";
@@ -212,6 +271,204 @@ bool is_group_name_conflict(const PGresult* r) {
            std::string_view(constraint) == "management_groups_name_key";
 }
 
+// ── Membership-delete transactions (`delete_agent`, `remove_member`) ─────────
+
+// Index into ManagementGroupStore::kMemberFaultReasons; `kNone` is not a reason.
+enum class MemberFault : std::size_t {
+    kLockTimeout,
+    kDeadlock,
+    kQueryCanceled,
+    kOther,
+    kNoConnection,
+    kCommitUnconfirmed,
+    kNone,
+};
+
+static_assert(ManagementGroupStore::kMemberFaultReasons[static_cast<std::size_t>(
+                  MemberFault::kLockTimeout)] == "lock_timeout");
+static_assert(ManagementGroupStore::kMemberFaultReasons[static_cast<std::size_t>(
+                  MemberFault::kDeadlock)] == "deadlock");
+static_assert(ManagementGroupStore::kMemberFaultReasons[static_cast<std::size_t>(
+                  MemberFault::kQueryCanceled)] == "query_canceled");
+static_assert(ManagementGroupStore::kMemberFaultReasons[static_cast<std::size_t>(
+                  MemberFault::kOther)] == "other");
+static_assert(ManagementGroupStore::kMemberFaultReasons[static_cast<std::size_t>(
+                  MemberFault::kNoConnection)] == "no_connection");
+static_assert(ManagementGroupStore::kMemberFaultReasons[static_cast<std::size_t>(
+                  MemberFault::kCommitUnconfirmed)] == "commit_unconfirmed");
+static_assert(static_cast<std::size_t>(MemberFault::kNone) ==
+              ManagementGroupStore::kMemberFaultReasons.size());
+
+std::string_view member_fault_label(MemberFault f) noexcept {
+    const auto i = static_cast<std::size_t>(f);
+    return i < ManagementGroupStore::kMemberFaultReasons.size()
+               ? ManagementGroupStore::kMemberFaultReasons[i]
+               : std::string_view{"other"};
+}
+
+// SQLSTATE -> reason. A null or unrecognised state (a lost connection has none) is `other`.
+MemberFault classify_member_sqlstate(const char* state) noexcept {
+    if (state == nullptr)
+        return MemberFault::kOther;
+    const std::string_view s{state};
+    if (s == "55P03")
+        return MemberFault::kLockTimeout;
+    if (s == "40P01")
+        return MemberFault::kDeadlock;
+    if (s == "57014")
+        return MemberFault::kQueryCanceled;
+    return MemberFault::kOther;
+}
+
+// What one membership-delete transaction did, written from INSIDE the transaction callback so a
+// fault is classified from the failing statement's own result while it is alive. `entered` is
+// set first, `body_done` last (after every statement succeeded, just before the callback asks to
+// commit), so a false return from `with_txn_for` is read as: not entered -> `no_connection`; a
+// recorded fault -> that fault; body done -> the COMMIT was not acknowledged.
+struct MemberWriteTrace {
+    bool entered{false};
+    bool body_done{false};
+    MemberFault fault{MemberFault::kNone};
+    std::string sqlstate; // validated to [0-9A-Z]{5} or "-"
+    std::string error;    // PQerrorMessage of the failing statement (logged via log_key_token only)
+};
+
+// Record the first failing statement: classify from its SQLSTATE while the result is alive.
+void note_member_failure(MemberWriteTrace& t, PGconn* c, const pg::PgResult& r) {
+    if (t.fault != MemberFault::kNone)
+        return;
+    const char* st = r.get() ? PQresultErrorField(r.get(), PG_DIAG_SQLSTATE) : nullptr;
+    t.fault = classify_member_sqlstate(st);
+    bool valid = st != nullptr && std::string_view(st).size() == 5;
+    if (valid)
+        for (const char ch : std::string_view(st))
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z')))
+                valid = false;
+    t.sqlstate = valid ? std::string(st) : std::string("-");
+    t.error = PQerrorMessage(c);
+}
+
+// Quote a text[] literal for a bound parameter: {"a","b"} with `\` and `"` escaped. A NUL is
+// already refused by pg::exec_params.
+std::string text_array_literal(const std::vector<std::string>& v) {
+    std::string out = "{";
+    bool first = true;
+    for (const auto& e : v) {
+        if (!first)
+            out += ',';
+        first = false;
+        out += '"';
+        for (const char ch : e) {
+            if (ch == '\\' || ch == '"')
+                out += '\\';
+            out += ch;
+        }
+        out += '"';
+    }
+    out += '}';
+    return out;
+}
+
+// Run `body` in ONE transaction under the membership bounds. The first statement of the
+// transaction sets the lock and statement timeouts and the idle-in-transaction bound
+// transaction-locally (`set_config(..., true)`: reset at COMMIT or ROLLBACK, so nothing leaks to
+// the pooled connection). The idle-in-transaction bound is what ends a zombie holder: a client
+// that vanished between this transaction's round trips (a network partition, a frozen process)
+// leaves its backend idle in transaction holding `FOR KEY SHARE` on every group the agent is in,
+// which blocks the group delete's subtree `FOR UPDATE` until the backend dies. A lock WAIT is not
+// idle time (the backend is executing a statement), so a waiter is unaffected. The server then
+// terminates the connection ("terminating connection due to idle-in-transaction timeout"), which
+// a live client sees as a failed statement with no SQLSTATE: usually reason `other` (a cut first
+// met at the COMMIT reads as `commit_unconfirmed`), never a hang. Unlike
+// the precedent (`rbac_admin_authority_owner.cpp`, `ca_store.cpp`), this statement does NOT raise
+// a stricter operator-set value: a lower non-zero current setting is kept. Returns true only for an ACKNOWLEDGED
+// COMMIT; on false `t.fault` says why. `inject` is the test-only commit fault (see
+// `ManagementGroupStore::CommitFaultForTest`): the three it honours here are
+// `kThrowAfterDelete` (a throw after the body), `kRollBackAfterDelete` (the callback asks for a
+// rollback after the body) and `kReportUnconfirmedAfterCommit` (really commit, report false).
+bool run_member_write(pg::PgPool& pool, std::int64_t lock_ms, std::int64_t statement_ms,
+                      std::int64_t idle_ms, ManagementGroupStore::CommitFaultForTest inject,
+                      MemberWriteTrace& t,
+                      const std::function<bool(PGconn*, MemberWriteTrace&)>& body) {
+    using Inject = ManagementGroupStore::CommitFaultForTest;
+    bool committed = false;
+    try {
+        committed = pool.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+            t.entered = true;
+            pg::PgResult cfg = pg::exec_params(
+                c,
+                "SELECT set_config('lock_timeout', $1, true), "
+                "set_config('statement_timeout', $2, true), "
+                "set_config('idle_in_transaction_session_timeout', "
+                "(CASE WHEN cur.v > 0 AND cur.v < $3::bigint THEN cur.v ELSE $3::bigint END)"
+                "::text || 'ms', true) "
+                "FROM (SELECT setting::bigint AS v FROM pg_settings "
+                "WHERE name = 'idle_in_transaction_session_timeout') cur",
+                std::vector<std::string>{std::to_string(lock_ms) + "ms",
+                                         std::to_string(statement_ms) + "ms",
+                                         std::to_string(idle_ms)});
+            if (cfg.status() != PGRES_TUPLES_OK || PQntuples(cfg.get()) != 1) {
+                note_member_failure(t, c, cfg);
+                return false;
+            }
+            if (!body(c, t))
+                return false;
+            if (inject == Inject::kThrowAfterDelete)
+                throw std::runtime_error("test fault: thrown inside the membership transaction");
+            t.body_done = true; // last: every statement succeeded, the callback asks to commit
+            return inject != Inject::kRollBackAfterDelete;
+        });
+    } catch (...) {
+        // The transaction object rolled back while unwinding. A throw before `body_done` is a
+        // plain fault; one after it is the COMMIT itself, read below as unconfirmed.
+        committed = false;
+        if (t.fault == MemberFault::kNone && !t.body_done) {
+            t.fault = MemberFault::kOther;
+            t.sqlstate = "-";
+            t.error = "an exception was thrown inside the membership transaction";
+        }
+    }
+    if (committed && inject == Inject::kReportUnconfirmedAfterCommit)
+        committed = false; // test-only: the rows ARE gone; report the acknowledgement as lost
+    if (committed)
+        return true;
+    if (t.fault == MemberFault::kNone)
+        t.fault = !t.entered      ? MemberFault::kNoConnection
+                  : t.body_done   ? MemberFault::kCommitUnconfirmed
+                                  : MemberFault::kOther;
+    return false;
+}
+
+// Count and log one membership-write fault. Never throws: a metrics or logging fault must not
+// change the answer the caller returns. `subject` is the caller's already-neutralised tokens.
+void report_member_fault(yuzu::MetricsRegistry* metrics, std::string_view method,
+                         const std::string& subject, const MemberWriteTrace& t,
+                         pg::PgPool& pool) noexcept {
+    try {
+        if (metrics)
+            metrics
+                ->counter("yuzu_server_mgmt_group_member_write_fault_total",
+                          {{"method", std::string(method)},
+                           {"reason", std::string(member_fault_label(t.fault))}})
+                .increment();
+    } catch (...) {
+    }
+    try {
+        // `pool.last_error()` copies a string: evaluated here, inside the guard, so an allocation
+        // failure cannot escape this noexcept function.
+        const std::string pool_error =
+            t.fault == MemberFault::kNoConnection ? pool.last_error() : std::string();
+        const std::string detail =
+            t.fault == MemberFault::kNoConnection
+                ? (pool_error.empty() ? std::string() : ": " + ::yuzu::log_key_token(pool_error))
+                : (t.error.empty() ? std::string() : ": " + ::yuzu::log_key_token(t.error));
+        spdlog::warn("ManagementGroupStore::{}: write fault for {}: reason={} sqlstate={}{}", method,
+                     subject, member_fault_label(t.fault), t.sqlstate.empty() ? "-" : t.sqlstate,
+                     detail);
+    } catch (...) {
+    }
+}
+
 } // namespace
 
 // ── Construction / teardown ──────────────────────────────────────────────────
@@ -274,7 +531,11 @@ ManagementGroupStore::validate_new_group(const ManagementGroup& group) const {
             ancestors = get_ancestor_ids(group.parent_id);
         if (!ancestors) // confinement/hierarchy read degraded — refuse rather than mis-validate
             return std::unexpected("failed to resolve ancestor chain (store degraded)");
-        if (ancestors->size() >= 5)
+        // `ancestors` excludes the parent itself, so the chain from the top group down to the new
+        // child is `ancestors->size() + 2` groups long. A chain is at most 5 groups (the top group
+        // and 4 below it): refused from `ancestors->size() >= 4`, the same limit re-parenting
+        // enforces (`chain_size + 1 >= 5`, where `chain_size` also excludes the parent).
+        if (ancestors->size() >= 4)
             return std::unexpected("maximum hierarchy depth (5) exceeded");
     }
     return {};
@@ -436,13 +697,14 @@ ManagementGroupStore::get_children(const std::string& parent_id) const {
     return result;
 }
 
-std::expected<void, std::string> ManagementGroupStore::update_group(const ManagementGroup& group) {
+std::expected<void, std::string>
+ManagementGroupStore::update_group(const ManagementGroup& group, const ManagementGroup* expected) {
     if (!open_)
         return std::unexpected("database not open");
     if (!group.parent_id.empty() && group.parent_id == group.id)
         return std::unexpected("group cannot be its own parent");
 
-    const std::vector<std::optional<std::string>> params{
+    std::vector<std::optional<std::string>> params{
         sanitize_pg_text(group.name),
         sanitize_pg_text(group.description),
         group.parent_id.empty() ? std::nullopt
@@ -453,21 +715,56 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
             : std::optional<std::string>(sanitize_pg_text(group.scope_expression)),
         std::to_string(now_secs()),
         sanitize_pg_text(group.id)};
-    constexpr const char* kUpdateSql =
+    std::string update_sql =
         "UPDATE management_group_store.management_groups SET name = $1, description = $2, "
         "parent_id = $3, membership_type = $4, scope_expression = $5, updated_at = $6::bigint "
         "WHERE id = $7";
+    if (expected != nullptr) {
+        // Compare-and-set on the values the caller read (no version column exists; adding one is a
+        // schema migration in a contested file). The stored parent and scope are NULL when empty,
+        // so those two comparisons are NULL-safe. An unchanged row, or one that changed and
+        // changed back, passes: the comparison is on content, which is what a stale read loses.
+        update_sql += " AND name = $8 AND description = $9 AND parent_id IS NOT DISTINCT FROM "
+                      "$10::text AND membership_type = $11 AND scope_expression IS NOT DISTINCT "
+                      "FROM $12::text";
+        params.emplace_back(sanitize_pg_text(expected->name));
+        params.emplace_back(sanitize_pg_text(expected->description));
+        params.emplace_back(
+            expected->parent_id.empty()
+                ? std::nullopt
+                : std::optional<std::string>(sanitize_pg_text(expected->parent_id)));
+        params.emplace_back(sanitize_pg_text(expected->membership_type));
+        params.emplace_back(expected->scope_expression.empty()
+                                ? std::nullopt
+                                : std::optional<std::string>(
+                                      sanitize_pg_text(expected->scope_expression)));
+    }
+    const char* const update_sql_cstr = update_sql.c_str();
     // The UPDATE and its answers, on the connection `c` (a lease or a transaction): the existing
     // error texts, unchanged.
     const auto run_update = [&](PGconn* c) -> std::expected<void, std::string> {
-        pg::PgResult r = pg::exec_params(c, kUpdateSql, params);
+        pg::PgResult r = pg::exec_params(c, update_sql_cstr, params);
         if (r.status() != PGRES_COMMAND_OK) {
             if (is_group_name_conflict(r.get()))
                 return std::unexpected("a group with that name already exists");
             return std::unexpected(std::string("update failed: ") + PQerrorMessage(c));
         }
-        if (std::string_view(PQcmdTuples(r.get())) == "0")
+        if (std::string_view(PQcmdTuples(r.get())) == "0") {
+            if (expected != nullptr) {
+                // Zero rows is a missing group or a changed one; tell them apart on the same
+                // connection (inside the re-parent transaction the row is locked, so the answer
+                // is the one the UPDATE saw).
+                pg::PgResult exists = pg::exec_params(
+                    c, "SELECT 1 FROM management_group_store.management_groups WHERE id = $1",
+                    std::vector<std::string>{sanitize_pg_text(group.id)});
+                if (exists.status() != PGRES_TUPLES_OK)
+                    return std::unexpected(std::string("update failed: ") + PQerrorMessage(c));
+                if (PQntuples(exists.get()) > 0)
+                    return std::unexpected(
+                        "group changed since it was read; read it again and retry");
+            }
             return std::unexpected("group not found");
+        }
         return {};
     };
 
@@ -972,19 +1269,40 @@ std::expected<bool, std::string> ManagementGroupStore::remove_member(const std::
                                                                      const std::string& agent_id) {
     if (!open_)
         return std::unexpected("database not open");
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected("pool acquire timed out");
-    pg::PgResult r = pg::exec_params(
-        lease.get(),
-        "DELETE FROM management_group_store.management_group_members "
-        "WHERE group_id = $1 AND agent_id = $2 AND source = 'static'",
-        std::vector<std::string>{group_id, agent_id});
-    if (r.status() != PGRES_COMMAND_OK)
-        return std::unexpected(std::string("remove_member failed: ") + PQerrorMessage(lease.get()));
-    // true only when a static member row was deleted: an absent member, an absent group and a
-    // dynamic member (never removed by this call) all match nothing and answer false.
-    return std::string_view(PQcmdTuples(r.get())) != "0";
+    // One short transaction so the bounds apply (SET LOCAL is a no-op in autocommit); the answer
+    // is read from the statement inside it and published only after an acknowledged COMMIT.
+    MemberWriteTrace trace;
+    bool removed = false;
+    const bool committed = run_member_write(
+        pool_, member_lock_timeout_ms_.load(), member_statement_timeout_ms_.load(),
+        member_idle_timeout_ms_.load(), commit_fault_.load(), trace, [&](PGconn* c, MemberWriteTrace& t) -> bool {
+            pg::PgResult r = pg::exec_params(
+                c,
+                "DELETE FROM management_group_store.management_group_members "
+                "WHERE group_id = $1 AND agent_id = $2 AND source = 'static'",
+                std::vector<std::string>{group_id, agent_id});
+            if (r.status() != PGRES_COMMAND_OK) {
+                note_member_failure(t, c, r);
+                return false;
+            }
+            // true only when a static member row was deleted: an absent member, an absent group
+            // and a dynamic member (never removed by this call) all match nothing and answer
+            // false.
+            removed = std::string_view(PQcmdTuples(r.get())) != "0";
+            return true;
+        });
+    if (!committed) {
+        std::string subject;
+        try {
+            subject = "group " + ::yuzu::log_id_token(group_id) + " agent " +
+                      ::yuzu::log_id_token(agent_id);
+        } catch (...) {
+        }
+        report_member_fault(metrics_, "remove_member", subject, trace, pool_);
+        return std::unexpected(std::string("remove_member failed: ") +
+                               std::string(member_fault_label(trace.fault)));
+    }
+    return removed;
 }
 
 bool ManagementGroupStore::delete_agent(std::string_view agent_id,
@@ -996,56 +1314,95 @@ bool ManagementGroupStore::delete_agent(std::string_view agent_id,
         *removed_count = 0;
     if (!open_ || agent_id.empty())
         return false;
-    // An operator request: the write budget, not the heartbeat-path one.
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease) {
-        spdlog::warn("ManagementGroupStore::delete_agent: no connection in time for agent {} ({})",
-                     ::yuzu::log_id_token(agent_id), pool_.last_error());
-        return false;
-    }
-    // A string_view may carry an embedded NUL; pg::exec_params refuses it (SQLSTATE 22021), so it
-    // returns false below rather than truncating onto another agent's id.
-    pg::PgResult r = pg::exec_params(
-        lease.get(),
-        "DELETE FROM management_group_store.management_group_members WHERE agent_id = $1 "
-        "RETURNING group_id",
-        std::vector<std::string>{std::string(agent_id)});
-    if (r.status() != PGRES_TUPLES_OK) {
-        spdlog::warn("ManagementGroupStore::delete_agent: delete failed for agent {}: {}",
-                     ::yuzu::log_id_token(agent_id),
-                     ::yuzu::log_key_token(PQerrorMessage(lease.get())));
-        return false;
-    }
-    // The DELETE has COMMITTED (a bare autocommit statement). Nothing below may turn that into a
-    // failure: the caller would record the store `Failed` ("the delete did not commit") for rows that
-    // are gone, and lose the groups-left evidence. So the count is published first (no allocation)
-    // and the id copy is best effort.
-    const int rows = PQntuples(r.get());
-    if (removed_count)
-        *removed_count = static_cast<std::size_t>(rows);
-    if (removed_group_ids) {
+    // A string_view may carry an embedded NUL; pg::exec_params refuses it (SQLSTATE 22021), which
+    // is a fault below rather than a truncation onto another agent's id.
+    const std::string agent(agent_id);
+    MemberWriteTrace trace;
+    std::vector<std::string> removed; // what the DELETE returned: PROVISIONAL until COMMIT acks
+    const bool committed = run_member_write(
+        pool_, member_lock_timeout_ms_.load(), member_statement_timeout_ms_.load(),
+        member_idle_timeout_ms_.load(), commit_fault_.load(), trace, [&](PGconn* c, MemberWriteTrace& t) -> bool {
+            // Step 1: FOR KEY SHARE on the group rows the agent belongs to, ascending by id, in
+            // ONE statement (see the lock-order paragraph of the header: this orders the locks
+            // within the statement only).
+            pg::PgResult lk = pg::exec_params(
+                c,
+                "SELECT g.id FROM management_group_store.management_groups g "
+                "WHERE g.id IN (SELECT m.group_id FROM "
+                "management_group_store.management_group_members m WHERE m.agent_id = $1) "
+                "ORDER BY g.id FOR KEY SHARE OF g",
+                std::vector<std::string>{agent});
+            if (lk.status() != PGRES_TUPLES_OK) {
+                note_member_failure(t, c, lk);
+                return false;
+            }
+            std::vector<std::string> locked;
+            locked.reserve(static_cast<std::size_t>(PQntuples(lk.get())));
+            for (int i = 0; i < PQntuples(lk.get()); ++i)
+                locked.push_back(text_col(lk.get(), i, 0));
+            if (locked.empty())
+                return true; // the agent is in no group: nothing to delete (idempotent)
+            {
+                std::function<void()> hook; // test-only: hold the transaction idle here
+                {
+                    std::lock_guard hook_lk{commit_fault_mu_};
+                    hook = member_mid_txn_hook_;
+                }
+                if (hook)
+                    hook();
+            }
+            // Step 2: delete only the agent's member rows in the groups just locked.
+            pg::PgResult del = pg::exec_params(
+                c,
+                "DELETE FROM management_group_store.management_group_members "
+                "WHERE agent_id = $1 AND group_id = ANY($2::text[]) RETURNING group_id",
+                std::vector<std::string>{agent, text_array_literal(locked)});
+            if (del.status() != PGRES_TUPLES_OK) {
+                note_member_failure(t, c, del);
+                return false;
+            }
+            removed.clear();
+            removed.reserve(static_cast<std::size_t>(PQntuples(del.get())));
+            for (int i = 0; i < PQntuples(del.get()); ++i)
+                removed.push_back(text_col(del.get(), i, 0));
+            return true;
+        });
+    if (!committed) {
+        std::string subject;
         try {
-            // Built aside and moved in at the end: the caller's vector is either empty or complete.
-            std::vector<std::string> ids;
-            ids.reserve(static_cast<std::size_t>(rows));
-            for (int i = 0; i < rows; ++i)
-                ids.push_back(text_col(r.get(), i, 0));
-            *removed_group_ids = std::move(ids);
+            subject = "agent " + ::yuzu::log_id_token(agent);
         } catch (...) {
-            removed_group_ids->clear();
-            // Logging builds a token string (it can allocate), so it is guarded too: no post-commit
-            // statement in this function may let an exception escape.
+        }
+        report_member_fault(metrics_, "delete_agent", subject, trace, pool_);
+        if (trace.fault == MemberFault::kCommitUnconfirmed) {
+            // The DELETE ran and the COMMIT was not acknowledged: the rows may be gone. Log what
+            // the DELETE returned, labelled PROVISIONAL, so an operator can check those groups.
             try {
-                spdlog::warn("ManagementGroupStore::delete_agent: agent {} removed from {} "
-                             "group(s) but the group ids could not be copied (out of memory)",
-                             ::yuzu::log_id_token(agent_id), rows);
+                constexpr std::size_t kShown = 50;
+                std::string ids;
+                for (std::size_t i = 0; i < removed.size() && i < kShown; ++i) {
+                    if (i)
+                        ids += ',';
+                    ids += ::yuzu::log_id_token(removed[i]);
+                }
+                spdlog::error("ManagementGroupStore::delete_agent: agent {} COMMIT not confirmed; "
+                              "PROVISIONAL group ids the DELETE returned (first {} of {}): {}",
+                              ::yuzu::log_id_token(agent), std::min(removed.size(), kShown),
+                              removed.size(), ids);
             } catch (...) {
             }
         }
+        return false;
     }
+    // Confirmed commit: publish the count first (no allocation), then move the ids in.
+    const std::size_t rows = removed.size();
+    if (removed_count)
+        *removed_count = rows;
+    if (removed_group_ids)
+        *removed_group_ids = std::move(removed);
     try {
         spdlog::info("ManagementGroupStore::delete_agent: agent {} removed from {} group(s)",
-                     ::yuzu::log_id_token(agent_id), rows);
+                     ::yuzu::log_id_token(agent), rows);
     } catch (...) {
     }
     return true;
@@ -1249,6 +1606,13 @@ ManagementGroupStore::get_descendant_ids(const std::string& group_id) const {
 
 // ── Group-scoped role assignments ────────────────────────────────────────────
 
+bool ManagementGroupStore::role_refused_at_group_scope(std::string_view role_name) noexcept {
+    for (const auto refused : kRefusedGroupScopedRoles)
+        if (role_name == refused)
+            return true;
+    return false;
+}
+
 std::expected<void, std::string>
 ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     if (!open_)
@@ -1263,9 +1627,8 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     // echo caller text) and the pool acquire. ONE fixed message: never echo the caller's value
     // (REST and MCP put a non-fault refusal verbatim into the response and the audit detail) and
     // never start it with a fault prefix (mgmt_group_error.hpp), so it is a 400-class refusal.
-    for (const auto refused : kRefusedGroupScopedRoles)
-        if (assignment.role_name == refused)
-            return std::unexpected("this role cannot be assigned at management-group scope");
+    if (role_refused_at_group_scope(assignment.role_name))
+        return std::unexpected("this role cannot be assigned at management-group scope");
     // The three key fields are bounded where they are written: the access review freezes this row
     // and attests it by exactly these fields (kMgmtGroupPrincipalIdMaxBytes), so a longer or empty
     // one could never be reviewed and would make a campaign impossible to open. A fixed message,
@@ -1317,19 +1680,39 @@ ManagementGroupStore::unassign_role(const std::string& group_id, const std::stri
 
 std::vector<GroupRoleAssignment>
 ManagementGroupStore::get_group_roles(const std::string& group_id) const {
-    std::vector<GroupRoleAssignment> result;
-    if (!open_)
-        return result;
+    // Fail-soft by design: a degraded read is an empty list. Operator-facing listings must call
+    // get_group_roles_checked() instead, so a degraded store is not presented as an empty group.
+    return get_group_roles_checked(group_id).value_or(std::vector<GroupRoleAssignment>{});
+}
+
+std::expected<std::vector<GroupRoleAssignment>, std::string>
+ManagementGroupStore::get_group_roles_checked(const std::string& group_id) const {
+    if (!open_) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonStoreClosed, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: store not open");
+        return std::unexpected("management group store not open");
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
-        return result;
+    if (!lease) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: pool acquire timed out");
+        return std::unexpected("management group store: pool acquire timed out");
+    }
     pg::PgResult r = pg::exec_params(
         lease.get(),
         "SELECT group_id, principal_type, principal_id, role_name "
         "FROM management_group_store.management_group_roles WHERE group_id = $1 ORDER BY role_name",
         std::vector<std::string>{group_id});
-    if (r.status() != PGRES_TUPLES_OK)
-        return result;
+    if (r.status() != PGRES_TUPLES_OK) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("ManagementGroupStore::get_group_roles_checked: query failed: {}",
+                         PQerrorMessage(lease.get()));
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(lease.get()));
+    }
+    std::vector<GroupRoleAssignment> result;
     for (int i = 0; i < PQntuples(r.get()); ++i) {
         GroupRoleAssignment a;
         a.group_id = text_col(r.get(), i, 0);
@@ -1359,8 +1742,10 @@ ManagementGroupStore::get_assignments_for_principal(
         return std::unexpected("management group store: pool acquire timed out");
     }
 
-    // (principal_type='user' AND principal_id=$1) OR
-    // (principal_type='group' AND principal_id IN ($2,$3,...))
+    // ((principal_type='user' AND principal_id=$1) OR
+    //  (principal_type='group' AND principal_id IN ($2,$3,...)))
+    // Every row, a refused role's included (#7858): the caller needs its denies. Do NOT add the
+    // authority filter here; RbacStore::resolve_perm_groups decides what an allow counts.
     std::string sql = "SELECT group_id, principal_type, principal_id, role_name "
                       "FROM management_group_store.management_group_roles "
                       "WHERE (principal_type='user' AND principal_id=$1)";
@@ -1480,12 +1865,15 @@ ManagementGroupStore::get_visible_agents(const std::string& username) const {
             spdlog::warn("ManagementGroupStore::get_visible_agents: pool acquire timed out — DENY");
         return std::nullopt;
     }
-    pg::PgResult r = pg::exec_params(
-        lease.get(),
+    // A row of a refused role (#7858) grants no visibility: the filter drops it from the join. This
+    // read is allow-only, so there is no deny to keep.
+    const std::string sql =
         "SELECT DISTINCT m.agent_id FROM management_group_store.management_group_members m "
         "JOIN management_group_store.management_group_roles r ON m.group_id = r.group_id "
-        "WHERE r.principal_type = 'user' AND r.principal_id = $1",
-        std::vector<std::string>{username});
+        "WHERE r.principal_type = 'user' AND r.principal_id = $1" +
+        authority_role_filter_sql("r.role_name");
+    pg::PgResult r =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{username});
     if (r.status() != PGRES_TUPLES_OK) {
         static DegradeSampler sampler;
         if (note_read_degrade(metrics_, kReasonQueryError, sampler))
