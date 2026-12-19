@@ -28,6 +28,7 @@
 %%% | invalid_burst_fraction       | {1, 4}  | and at least a quarter of the agents answered in it   |
 %%% | invalid_returns_per_report   | 3       | the per-report cap: PAUSED while the brake is ON (it sizes the agent cap below) |
 %%% | invalid_returns_per_agent    | 1152    | returns of ALL one agent's reports while ON (3 x tail_entries) |
+%%% | invalid_release_vote_ms       | 300000  | how long one agent's evidence of recovery waits for a second agent's (two distinct agents release the brake) |
 %%% | invalid_return_memory_ms     | 3600000 | how long a return count is kept (30 to 60 minutes after the last return), and how long the brake is ON before it can release for want of a crowd |
 %%% | invalid_tracked_max          | 250000  | the brake's default bound: agents it holds an answer and a count of, and reports it keys |
 %%% | invalid_entry_bytes          | 150     | what one entry of the brake's maps is costed at     |
@@ -49,7 +50,7 @@
          backoff_base_ms/0, backoff_max_ms/0,
          id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
          invalid_burst_agents/0, invalid_burst_ms/0, invalid_burst_fraction/0,
-         invalid_returns_per_report/0, invalid_returns_per_agent/0, invalid_return_memory_ms/0, invalid_tracked_max/0,
+         invalid_returns_per_report/0, invalid_returns_per_agent/0, invalid_return_memory_ms/0, invalid_release_vote_ms/0, invalid_tracked_max/0,
          invalid_entry_bytes/0, invalid_budget_share/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
@@ -165,6 +166,12 @@ invalid_returns_per_agent() -> 3 * tail_entries().
 %% count lives for between 30 and 60 minutes after the last return that wrote it, and a loop that
 %% comes round every few minutes is counted. The brake is also this long ON before it can release
 %% because too few agents were returned (yuzu_gw_guardian_brake, release rule 2).
+%% The release of the brake needs the evidence of two distinct agents; the first one's evidence stands
+%% for this long. Probes go one replay per 30 s, so five minutes is ten of them, and short enough that
+%% a stale vote does not complete a later, different recovery.
+-spec invalid_release_vote_ms() -> pos_integer().
+invalid_release_vote_ms() -> 300000.
+
 -spec invalid_return_memory_ms() -> pos_integer().
 invalid_return_memory_ms() -> 3600000.
 

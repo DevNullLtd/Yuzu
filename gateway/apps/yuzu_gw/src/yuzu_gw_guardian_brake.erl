@@ -16,22 +16,28 @@
 %%% it rejected, and not before, however quiet the window goes. The window is a rate detector and
 %%% a returned report is replayed one agent per 30 s (the replay gate is a probe while ON), too few
 %%% answers to keep three agents in a minute: a window-only brake switched itself off against a
-%%% lasting fault and its reports spent their returns in the flaps. THE RELEASE, at a DELIVERY while ON:
+%%% lasting fault and its reports spent their returns in the flaps. THE RELEASE, at a DELIVERY while ON,
+%%% needs evidence of recovery from TWO DISTINCT agents within `invalid_release_vote_ms' (an agent
+%%% decides what it sends and when, so one agent never releases the brake for the fleet; the first
+%%% agent's evidence is a vote that the second agent's completes). The evidence is either:
 %%%   1. a report the brake itself RETURNED is delivered (its key {agent, fingerprint} is in the
-%%%      report map; a replay sends the frame again unchanged): the server accepts what it rejected,
-%%%      which no unrelated traffic can fake, and it needs no replay clock. Or
+%%%      report map; a replay sends the frame again unchanged, and the fingerprint is a hash the
+%%%      agent cannot make collide): the server accepts what it rejected, which no unrelated traffic
+%%%      can fake, and it needs no replay clock. Or
 %%%   2. the brake has been ON for at least `invalid_return_memory_ms' (an hour), fewer than
 %%%      `invalid_burst_agents' agents have a return count (over the 30 to 60 minutes the counts are
 %%%      kept, too few have been returned to be a crowd) and any report is delivered: nothing is
 %%%      waiting for a verdict. This is what ends a brake whose server was fixed while no agent could
-%%%      replay (no released agent keeps a copy yet) or whose returned reports were all given up;
-%%%      one hostile agent that goes on being rejected cannot hold it. The hour keeps it from firing
-%%%      at the start of a burst, when only the answer that turned it ON has a count.
+%%%      replay (no released agent keeps a copy yet) or whose returned reports were all given up. The
+%%%      hour keeps it from firing at the start of a burst, when only the answer that turned it ON has
+%%%      a count.
 %%% A release clears the window's rejecting answers, so nothing older than the acceptance can turn it
 %%% ON again: only an INVALID_ARGUMENT answered AFTER it, by enough agents, does. The residuals (the
 %%% owner accepted the first; the others are stated in docs/user-manual/gateway.md): a hostile
 %%% quarter of the answering agents can keep it ON, so replays stay paused for the gateway (a delay,
-%%% not a loss: the per-agent cap still ends the loop); a server that accepts a returned report only
+%%% not a loss: the per-agent cap still ends the loop); two agents that are hostile together can
+%%% release it during a fault only with deliveries the server accepts, so a total fault (the server
+%%% rejecting every report) cannot be released by them and a partial one can; a server that accepts a returned report only
 %%% sometimes releases it by chance and loses the reports it rejects until three agents turn it ON
 %%% again; a report returned while the report map was full has no key, so its acceptance releases only
 %%% by rule 2.
@@ -73,10 +79,12 @@
          report_fingerprint/1, returns_tracked/1, agent_returns_tracked/1]).
 -export_type([mem/0]).
 
+-type fingerprint() :: binary() | undefined.
 -type gens() :: {Cur :: #{term() => term()}, Prev :: #{term() => term()}}.
 -type mem() :: #{max := pos_integer(),
                  on := boolean(),                %% the latch: ON until a release (see the module doc)
                  since := undefined | integer(), %% when it last turned ON
+                 vote := undefined | {term(), integer()}, %% the first agent to show recovery, and when
                  gen := undefined | integer(),   %% when the current generation began
                  rej := gens(),                  %% agents whose latest answer is INVALID_ARGUMENT
                  del := gens(),                  %% agents whose latest answer is a delivery
@@ -92,7 +100,7 @@ new() -> new(yuzu_gw_guardian_constants:invalid_tracked_max()).
 %% keys.
 -spec new(pos_integer()) -> mem().
 new(Max) ->
-    #{max => Max, on => false, since => undefined, gen => undefined, rej => {#{}, #{}}, del => {#{}, #{}},
+    #{max => Max, on => false, since => undefined, vote => undefined, gen => undefined, rej => {#{}, #{}}, del => {#{}, #{}},
       rgen => undefined, rets => {#{}, #{}}, acnt => {#{}, #{}}, unrec => #{rejected => 0, delivered => 0}}.
 
 %% @doc The one bound Max of a brake for a hold of HoldEntries entries and HoldBytes frame bytes: the
@@ -109,8 +117,14 @@ bound(HoldEntries, HoldBytes) ->
                HoldBytes div (Share * Bytes))).
 
 %% @doc The fingerprint of a report's frame: what a replay sends again unchanged.
--spec report_fingerprint(term()) -> non_neg_integer().
-report_fingerprint(Frame) -> erlang:phash2(Frame, 4294967296).
+%% A report's identity is what the release below trusts, and the frame is the agent's own bytes, so
+%% it is a cryptographic one: the first 128 bits of SHA-256 over the frame's deterministic external
+%% form. (A 32 bit hash let an agent make two different frames share it; 128 bits of SHA-256 cannot be
+%% made to collide. The truncation keeps a report's key at the 150 bytes `invalid_entry_bytes' allows:
+%% the full 32 bytes measured 166.)
+-spec report_fingerprint(term()) -> binary().
+report_fingerprint(Frame) ->
+    binary:part(crypto:hash(sha256, term_to_binary(Frame, [deterministic])), 0, 16).
 
 %% @doc Whether the brake is ON at Now (monotonic ms): the replay gate is a probe while it is. The
 %% latch is read as it stands; Now only ages the counts.
@@ -140,7 +154,7 @@ unrecorded(#{unrec := Unrec}) -> Unrec.
 
 %% @doc AgentId's forward of the report with fingerprint Fp was answered INVALID_ARGUMENT at Now:
 %% the report is `rejected' (lost) or `server_rejecting' (returned and its agent owed).
--spec answer_invalid(term(), non_neg_integer() | undefined, integer(), mem()) ->
+-spec answer_invalid(term(), fingerprint(), integer(), mem()) ->
           {rejected | server_rejecting, mem()}.
 answer_invalid(AgentId, Fp, Now, Mem0) ->
     Mem1 = latch(Now, record(AgentId, rejected, rotate(Now, Mem0))),
@@ -152,11 +166,11 @@ answer_invalid(AgentId, Fp, Now, Mem0) ->
 %% @doc AgentId's forward of the report with fingerprint Fp was delivered at Now: the agent is no
 %% longer a rejecting one, that report's key is done with, and the brake is released when this is
 %% the server accepting what it rejected (see the module doc).
--spec answer_delivered(term(), non_neg_integer() | undefined, integer(), mem()) -> mem().
+-spec answer_delivered(term(), fingerprint(), integer(), mem()) -> mem().
 answer_delivered(AgentId, Fp, Now, Mem0) ->
     Mem1 = record(AgentId, delivered, rotate(Now, Mem0)),
     WasReturned = was_returned({AgentId, Fp}, Mem1),
-    release(WasReturned, Now, forget_report({AgentId, Fp}, Mem1)).
+    release(AgentId, WasReturned, Now, forget_report({AgentId, Fp}, Mem1)).
 
 %% The window's rule: the rejecting agents are the minimum and the fraction of those that answered.
 rule_holds(#{rej := Rej} = Mem) ->
@@ -169,21 +183,35 @@ latch(_Now, #{on := true} = Mem) ->
     Mem;
 latch(Now, Mem) ->
     case rule_holds(Mem) of
-        true  -> Mem#{on := true, since := Now};
+        true  -> Mem#{on := true, since := Now, vote := undefined};
         false -> Mem
     end.
 
-%% A delivery releases a brake that is ON when it is a report the brake returned (rule 1), or when it
-%% has been ON for an hour and fewer agents than the burst minimum have a return count (rule 2). The
-%% window's rejecting answers go with it: nothing older than the acceptance can turn it ON again.
-release(WasReturned, Now, #{on := true, since := Since, acnt := Acnt} = Mem) ->
+%% A delivery is EVIDENCE of recovery when the brake is ON and it is a report the brake returned
+%% (rule 1) or the brake has been ON for an hour with fewer agents than the burst minimum holding a
+%% return count (rule 2). One agent's evidence never releases it: an agent decides what it sends and
+%% when, so it must not be able to end the brake for the fleet, and the release needs the evidence of
+%% TWO DISTINCT agents within `invalid_release_vote_ms'. The first agent's evidence is kept as a vote
+%% (a vote of the same agent again changes nothing but its time); a different agent's, while the vote
+%% stands, releases. The window's rejecting answers go with the release: nothing older than the
+%% acceptance can turn it ON again. The vote is forgotten when the brake turns ON and when it
+%% releases.
+release(AgentId, WasReturned, Now, #{on := true, since := Since, acnt := Acnt, vote := Vote} = Mem) ->
     Idle = Now - Since >= yuzu_gw_guardian_constants:invalid_return_memory_ms()
            andalso size_gens(Acnt) < yuzu_gw_guardian_constants:invalid_burst_agents(),
     case WasReturned orelse Idle of
-        true  -> Mem#{on := false, since := undefined, rej := {#{}, #{}}};
-        false -> Mem
+        false ->
+            Mem;
+        true ->
+            Span = yuzu_gw_guardian_constants:invalid_release_vote_ms(),
+            case Vote of
+                {Other, At} when Other =/= AgentId, Now - At < Span ->
+                    Mem#{on := false, since := undefined, vote := undefined, rej := {#{}, #{}}};
+                _ ->
+                    Mem#{vote := {AgentId, Now}}
+            end
     end;
-release(_WasReturned, _Now, Mem) ->
+release(_AgentId, _WasReturned, _Now, Mem) ->
     Mem.
 
 %%--------------------------------------------------------------------

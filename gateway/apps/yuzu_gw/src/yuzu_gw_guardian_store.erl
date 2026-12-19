@@ -500,7 +500,7 @@ origin(Seq) ->
 
 %% @doc A fingerprint of the frame of the entry Seq (the same report sent again has the same one),
 %% or `undefined' when the entry is gone. It reads the frame, so it is for the rare paths only.
--spec frame_fingerprint(pos_integer()) -> non_neg_integer() | undefined.
+-spec frame_fingerprint(pos_integer()) -> binary() | undefined.
 frame_fingerprint(Seq) ->
     try ets:lookup_element(?TABLE, Seq, 3) of
         Frame -> yuzu_gw_guardian_brake:report_fingerprint(Frame)

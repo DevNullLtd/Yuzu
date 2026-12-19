@@ -299,7 +299,10 @@ gone_stream_is_not_resurrected() ->
     Id = <<"or-gone">>,
     %% A stand-in stream that ends when its owner dies (no re-attach).
     #{owner := Owner, session := S} = start_with_stream(Id, fun mortal_stream/1),
-    ok = yuzu_gw_guardian_store:mark_owed(Id, erlang:monotonic_time(millisecond)),
+    %% the row names the session that ends (a row naming none is left to the absence reaper:
+    %% a session's end drops only its own row)
+    {ok, created, _} = yuzu_gw_guardian_store:mark(Id, #{session => S, peer => <<"p">>, from => upstream},
+                                                   erlang:monotonic_time(millisecond), undefined),
     exit(Owner, kill),
     ?assertEqual(ok, wait_until(fun() -> notices(S, 'DISCONNECTED') =/= [] end, ?PROMPT_MS)),
     ?assertEqual(ok, wait_until(fun() -> children() =:= [] end, ?PROMPT_MS)),
