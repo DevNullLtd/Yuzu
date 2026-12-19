@@ -931,7 +931,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
             "are freed, not wiped",
             "no secret is fetched", "read-only", "one call is one slice", "a slice is not a snapshot", "coverage row",
             "join on id and occ_id", "on by default", "forensics:read", "personal data", "never opened",
-            "then the disks", "is not followed and is not reported", "is not named", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
+            "then the disks", "is not followed and is not reported", "a gap row names the directory", "a path rule", "one walk runs at a time", "answers busy with the cursor it was given",
             "action_in_progress or device_busy",
         ):
             with self.subTest(phrase=phrase):
@@ -1032,11 +1032,11 @@ class CertificatesWalkReadme(unittest.TestCase):
 
     def test_the_walk_section_makes_none_of_the_claims_the_code_does_not_hold(self):
         section = self._walk_section().lower()
-        for phrase in ("exhaustive", "no entry is skipped", "every file", "snapshot of the device", "complete walk",
-                       "a skipped directory is named"):
+        for phrase in ("exhaustive", "no entry is skipped", "every file", "snapshot of the device", "complete walk"):
             with self.subTest(forbidden=phrase):
                 self.assertNotIn(phrase, section)
-        for phrase in ("first reason wins", "is not a snapshot", "not named", "more than one chunk", "reported by each stage that reads it"):
+        for phrase in ("in the order met", "is not a snapshot", "named in a `gap` row with `no_progress`", "more than one chunk",
+                       "reported by each stage that reads it"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, section)
 
