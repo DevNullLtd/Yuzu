@@ -834,3 +834,51 @@ TEST_CASE("overlay_backing: a layer that its spelling cannot place is unjudged, 
     CHECK(backing("rw,lowerdir=/a::/b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);              // data-only layers
     CHECK(backing("rw,lowerdir=/,upperdir=/u,workdir=/w") == OverlayBacking::unjudged);                   // the root itself
 }
+
+namespace {
+
+/// The answer for /c1 in a table of `n` overlays /c1..cn, each resting on the next and the last on the NFS mount.
+OverlayBacking chain_backing(int n) {
+    std::string text = kNfs;
+    for (int i = 1; i <= n; ++i) {
+        const std::string below = i == n ? std::string{"/mnt/nfs"} : "/c" + std::to_string(i + 1);
+        text += std::to_string(40 + i) + " 22 0:31 / /c" + std::to_string(i) + " rw - overlay overlay rw,lowerdir=" + below +
+                "/l\n";
+    }
+    const MountTable table = mount_entries(text);
+    for (const MountEntry& e : table.entries)
+        if (e.mount_point == "/c1")
+            return overlay_backing(e, table);
+    FAIL("no /c1 in the table");
+    return OverlayBacking::unjudged;
+}
+
+} // namespace
+
+TEST_CASE("overlay_backing: the queried overlay and four below it are judged, a sixth is unjudged",
+          "[network_fstype][overlay]") {
+    CHECK(chain_backing(1) == OverlayBacking::network);
+    CHECK(chain_backing(5) == OverlayBacking::network);
+    CHECK(chain_backing(6) == OverlayBacking::unjudged);
+}
+
+TEST_CASE("overlay_backing: a layer under the overlay's own mount point is local, two overlays on each other are never local",
+          "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/o/l,upperdir=/u,workdir=/w") == OverlayBacking::local);
+    const std::string other = "50 22 0:40 / /p rw - overlay overlay rw,lowerdir=/o/l,upperdir=/u2,workdir=/w2\n";
+    CHECK(backing("rw,lowerdir=/p/l,upperdir=/u,workdir=/w", other) == OverlayBacking::unjudged);
+}
+
+TEST_CASE("overlay_backing: a layer holding a control byte is unjudged, however it got there", "[network_fstype][overlay]") {
+    CHECK(backing("rw,lowerdir=/a\\011b,upperdir=/u,workdir=/w") == OverlayBacking::unjudged); // a decoded TAB
+    using namespace std::string_literals;
+    for (const std::string& options : {"rw,lowerdir=/a\0b,upperdir=/u,workdir=/w"s, "rw,lowerdir=/a\rb,upperdir=/u,workdir=/w"s}) {
+        MountEntry e;
+        e.mount_point = "/o";
+        e.fstype = "overlay";
+        e.super_options = options;
+        MountTable table;
+        table.entries.push_back(e);
+        CHECK(overlay_backing(table.entries[0], table) == OverlayBacking::unjudged);
+    }
+}
