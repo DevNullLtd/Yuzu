@@ -699,19 +699,31 @@ implementation is.
 | network_diag | connections | windows | supported | 1 | GetExtendedTcpTable | - |
 | os_info | os_name | linux | supported | 1 | /etc/os-release | - |
 | os_info | os_name | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
-| os_info | os_name | windows | supported | 1 | Reg*W CurrentVersion\\ProductName + build-number correction | - |
+| os_info | os_name | windows | supported | 1 | bounded registry read: CurrentVersion ProductName + build-number correction | - |
 | os_info | os_version | linux | supported | 1 | uname(2) | - |
 | os_info | os_version | macos | supported | 1 | uname(2) + SystemVersion.plist + sysctlbyname | - |
 | os_info | os_version | windows | supported | 1 | RtlGetVersion (ntdll) | - |
 | os_info | os_build | linux | supported | 1 | /proc/version | - |
 | os_info | os_build | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
-| os_info | os_build | windows | supported | 1 | Reg*W CurrentBuildNumber + UBR | - |
+| os_info | os_build | windows | supported | 1 | bounded registry read: CurrentVersion CurrentBuildNumber + UBR | - |
 | os_info | os_arch | linux | supported | 1 | uname(2) | - |
 | os_info | os_arch | macos | supported | 1 | uname(2) | - |
 | os_info | os_arch | windows | supported | 1 | GetNativeSystemInfo | - |
 | os_info | uptime | linux | supported | 1 | /proc/uptime | - |
 | os_info | uptime | macos | supported | 1 | sysctl(2) KERN_BOOTTIME | - |
 | os_info | uptime | windows | supported | 1 | GetTickCount64 | - |
+| os_info | os_display_version | linux | supported | 1 | /etc/os-release VERSION_ID | - |
+| os_info | os_display_version | macos | supported | 1 | SystemVersion.plist + sysctlbyname | - |
+| os_info | os_display_version | windows | supported | 1 | bounded registry read: CurrentVersion DisplayVersion, else ReleaseId | - |
+| os_info | timezone | linux | supported | 1 | readlink /etc/localtime, else /etc/timezone | the name is the operating system's own |
+| os_info | timezone | macos | supported | 1 | readlink /etc/localtime | the name is the operating system's own |
+| os_info | timezone | windows | supported | 1 | bounded registry read: TimeZoneInformation TimeZoneKeyName | the name is the operating system's own; Windows names are not IANA names |
+| os_info | last_boot | linux | supported | 1 | /proc/stat btime | moves only on a restart or when the system clock is stepped |
+| os_info | last_boot | macos | supported | 1 | sysctl(2) KERN_BOOTTIME | moves only on a restart or when the system clock is stepped |
+| os_info | last_boot | windows | supported | 1 | NtQuerySystemInformation SystemTimeOfDayInformation | moves only on a restart or when the system clock is stepped |
+| os_info | install_date | linux | constrained | 1 | statx(2) birth time of / | root filesystem creation time, not an installer record: an image-deployed host reports when the image filesystem was made and a container when its root layer was made; no value where the filesystem keeps no birth time |
+| os_info | install_date | macos | constrained | 1 | stat(2) birth time of /var/db/.AppleSetupDone | when Setup Assistant last completed (first setup or the last erase); an OS update does not move it |
+| os_info | install_date | windows | supported | 1 | bounded registry read: CurrentVersion InstallDate | Windows rewrites the value at each feature update |
 | peripherals | usb | linux | supported | 1 | /sys/bus/usb/devices sysfs attribute reads | - |
 | peripherals | usb | macos | supported | 1 | IOKit IOServiceMatching(IOUSBHostDevice) | - |
 | peripherals | usb | windows | supported | 1 | SetupAPI SetupDiGetClassDevsW(USB enumerator) + SPDRP_HARDWAREID/COMPATIBLEIDS | - |
@@ -988,10 +1000,10 @@ implementation is.
 | vuln_scan | inventory | linux | supported | 3 | popen(dpkg-query/rpm/pacman/apk) | - |
 | vuln_scan | inventory | macos | constrained | 2 | argv(system_profiler) | Homebrew formulae and casks are not scanned |
 | vuln_scan | inventory | windows | constrained | 1 | win32_registry | per-user installs are read for users whose registry hive is loaded; signed-out profiles are counted and not read |
-| wifi | list_networks | linux | constrained | 1 | NetworkManager D-Bus (sd-bus) | reads NetworkManager's cached AccessPoints and does not itself initiate a scan (falls through to nmcli, which rescans, when NM reports no finished scan); then falls back to nmcli via the argv runner (rung 2), then an iw/iwlist text dump. Not yet exercised against a real Wi-Fi radio |
+| wifi | list_networks | linux | constrained | 2 | nmcli via the argv runner (built without libsystemd) | reads NetworkManager's cached AccessPoints and does not itself initiate a scan (falls through to nmcli, which rescans, when NM reports no finished scan); then falls back to nmcli via the argv runner (rung 2), then an iw/iwlist text dump. Not yet exercised against a real Wi-Fi radio |
 | wifi | list_networks | macos | constrained | 2 | airport -s / system_profiler via argv runner | airport was removed in macOS 14 (Sonoma); the system_profiler SPAirPortDataType fallback needs Location Services authorisation a background daemon may lack, so an unauthorised modern host yields no networks and an honest wifi\|info sentinel |
 | wifi | list_networks | windows | supported | 1 | WlanGetAvailableNetworkList | - |
-| wifi | connected | linux | constrained | 1 | NetworkManager D-Bus (sd-bus) | reports the device interface (e.g. wlan0) in the connection column rather than the NetworkManager profile name; falls back to nmcli via the argv runner (rung 2), then an iwconfig ESSID/Signal blob. Not yet exercised against a real Wi-Fi radio |
+| wifi | connected | linux | constrained | 2 | nmcli via the argv runner (built without libsystemd) | reports the device interface (e.g. wlan0) in the connection column rather than the NetworkManager profile name; falls back to nmcli via the argv runner (rung 2), then an iwconfig ESSID/Signal blob. Not yet exercised against a real Wi-Fi radio |
 | wifi | connected | macos | constrained | 1 | CoreWLAN | Location Services (macOS 14+) may withhold SSID/BSSID from a background daemon |
 | wifi | connected | windows | supported | 1 | WlanQueryInterface | - |
 | windows_optional_features | list | linux | unsupported | - | - | Windows-only: DISM has no Linux/macOS equivalent |
