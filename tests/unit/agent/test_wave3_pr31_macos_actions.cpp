@@ -300,6 +300,37 @@ TEST_CASE("os_info plugin: os_name/os_version/os_build read the real host plist/
     }
 }
 
+namespace {
+
+// A fact action answers with rc 0, exactly one `key|value` row and a typed status (never
+// undeclared). Returns the row's value.
+std::string run_fact_action(std::string_view action, std::string_view key) {
+    auto plugin = load_plugin("os_info");
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin.descriptor, action);
+    CHECK(result.rc == 0);
+    while (!result.captured.empty() && result.captured.back() == '\n')
+        result.captured.pop_back();
+    CHECK(result.captured.find('\n') == std::string::npos);
+    const std::string prefix = std::string(key) + "|";
+    REQUIRE(result.captured.starts_with(prefix));
+    CHECK((result.result_status == YUZU_RESULT_STATUS_OK ||
+           result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
+    return result.captured.substr(prefix.size());
+}
+
+} // namespace
+
+TEST_CASE("os_info plugin: os_display_version reads the real product version",
+          "[agent][os_info][wave3_pr31]") {
+    const auto expected = sysctl_string("kern.osproductversion");
+    if (expected.empty()) {
+        WARN("sysctlbyname(kern.osproductversion) unavailable on this host -- skipping");
+        return;
+    }
+    CHECK(run_fact_action("os_display_version", "os_display_version") == expected);
+}
+
 TEST_CASE("processes plugin: list enumerates this process, skips pid 0, sorts ascending by pid",
           "[agent][processes][wave3_pr31]") {
     auto plugin = load_plugin("processes");

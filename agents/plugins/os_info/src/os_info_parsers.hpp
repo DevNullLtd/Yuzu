@@ -15,6 +15,7 @@
  * constrained status and never treat it as absent.
  */
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -188,6 +189,26 @@ inline std::string field_cause(const RegField& f) {
         return {{}, detail::field_cause(r)};
     if (r.state == RegField::State::value && !r.text.empty())
         return {r.text, {}};
+    return {};
+}
+
+// ---- os-release --------------------------------------------------------------------------------
+
+/// The value of `field` in /etc/os-release text, one pair of surrounding double quotes removed.
+/// Empty when the field is absent.
+[[nodiscard]] inline std::string os_release_field(std::string_view content, std::string_view field) {
+    std::string prefix(field);
+    prefix += '=';
+    while (!content.empty()) {
+        const auto line = content.substr(0, content.find('\n'));
+        content.remove_prefix(std::min(content.size(), line.size() + 1));
+        if (!line.starts_with(prefix))
+            continue;
+        auto val = line.substr(prefix.size());
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"')
+            val = val.substr(1, val.size() - 2);
+        return std::string(val);
+    }
     return {};
 }
 

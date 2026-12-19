@@ -27,7 +27,9 @@
 #endif
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <cerrno>
 #include <fstream>
+#include <posix_secure_read.hpp> // yuzu::shared::read_file: byte-capped, non-blocking open
 #endif
 
 #if defined(__APPLE__)
@@ -141,25 +143,49 @@ std::string format_uptime(long long total_seconds) {
 }
 
 #ifdef __linux__
-std::string read_os_release_field(const char* field) {
-    std::ifstream ifs("/etc/os-release");
-    if (!ifs)
-        return {};
-    std::string prefix = std::string(field) + "=";
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (line.starts_with(prefix)) {
-            auto val = line.substr(prefix.size());
-            // Strip surrounding quotes
-            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
-                val = val.substr(1, val.size() - 2);
-            }
-            return val;
-        }
-    }
-    return {};
+// The token a failed byte-capped read carries: `errno_<n>`. A read over its cap is EFBIG and a
+// target that is not a regular file is EINVAL, so no value is ever guessed from a partial read.
+std::string read_failure_cause(const yuzu::shared::FileRead& r) {
+    int code = r.err;
+    if (r.error == yuzu::shared::ReadError::oversized)
+        code = EFBIG;
+    else if (r.error != yuzu::shared::ReadError::io)
+        code = EINVAL;
+    return "errno_" + std::to_string(code);
 }
 #endif
+
+#ifdef __linux__
+constexpr std::size_t kOsReleaseCap = 64 * 1024;
+
+yuzu::shared::FileRead read_os_release() {
+    return yuzu::shared::read_file("/etc/os-release", kOsReleaseCap, yuzu::shared::Leaf::follow);
+}
+
+std::string read_os_release_field(const char* field) {
+    const auto r = read_os_release();
+    return r.ok() ? yuzu::os_info::os_release_field(r.data, field) : std::string{};
+}
+#endif
+
+// The OS leg named in a constrained status token (`<leg>:os_info:<fact>:<cause>`).
+#if defined(_WIN32)
+constexpr std::string_view kOsLeg = "windows";
+#elif defined(__APPLE__)
+constexpr std::string_view kOsLeg = "macos";
+#else
+constexpr std::string_view kOsLeg = "linux";
+#endif
+
+// A fact action's answer: exactly one key|value row (`-` for no value), then the typed status.
+void emit_fact(yuzu::CommandContext& ctx, std::string_view key, const yuzu::os_info::Fact& f) {
+    ctx.write_output(yuzu::os_info::fact_row(key, f.value));
+    if (f.cause.empty())
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+    else
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              yuzu::os_info::fact_token(kOsLeg, key, f.cause));
+}
 
 // ── os_name action ──────────────────────────────────────────────────────────
 
@@ -338,6 +364,36 @@ int do_uptime(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── os_display_version action ───────────────────────────────────────────────
+// The release name the vendor shows (24.04, 14.5, 23H2). An OS that defines none answers `-`.
+
+int do_os_display_version(yuzu::CommandContext& ctx) {
+    yuzu::os_info::Fact f;
+#ifdef __linux__
+    const auto r = read_os_release();
+    if (r.ok())
+        f.value = yuzu::os_info::os_release_field(r.data, "VERSION_ID");
+    else if (!(r.error == yuzu::shared::ReadError::io && r.err == ENOENT))
+        f.cause = read_failure_cause(r);
+
+#elif defined(__APPLE__)
+    f.value = mac_version_field(mac_read_system_version_plist(), "ProductVersion",
+                                "kern.osproductversion", "");
+    if (f.value.empty())
+        f.cause = "bad_value";
+
+#elif defined(_WIN32)
+    yuzu::os_info::WinCurrentVersion v;
+    if (!read_current_version(ctx, v)) {
+        ctx.write_output(yuzu::os_info::fact_row("os_display_version", ""));
+        return 0;
+    }
+    f = yuzu::os_info::windows_display_version(v);
+#endif
+    emit_fact(ctx, "os_display_version", f);
+    return 0;
+}
+
 // ABI4 capability declarations (#2204). Every leg is now native in-process:
 // Linux and Windows read native kernel/OS surfaces throughout (sysfs/proc
 // reads, uname(2), bounded registry reads, RtlGetVersion, GetNativeSystemInfo,
@@ -384,6 +440,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(2) KERN_BOOTTIME", nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "GetTickCount64", nullptr},
     },
+    {
+        /* .action      = */ "os_display_version",
+        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release VERSION_ID", nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "SystemVersion.plist + sysctlbyname", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "bounded registry read: CurrentVersion DisplayVersion, else ReleaseId", nullptr},
+    },
 };
 
 } // namespace
@@ -398,7 +463,8 @@ public:
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"os_name", "os_version", "os_build",
-                                     "os_arch", "uptime",     nullptr};
+                                     "os_arch", "uptime",     "os_display_version",
+                                     nullptr};
         return acts;
     }
 
@@ -426,6 +492,8 @@ public:
             return do_os_arch(ctx);
         if (action == "uptime")
             return do_uptime(ctx);
+        if (action == "os_display_version")
+            return do_os_display_version(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;

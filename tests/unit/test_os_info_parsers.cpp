@@ -202,3 +202,14 @@ TEST_CASE("fact_row cannot add a column or a row", "[os_info][parsers][agent]") 
     CHECK(row.find('\r') == std::string::npos);
     CHECK(row == "timezone|a\\|b  c");
 }
+
+TEST_CASE("os_release_field", "[os_info][parsers][agent]") {
+    const std::string_view text =
+        "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nFOO_VERSION_ID=9\n";
+    CHECK(os_release_field(text, "VERSION_ID") == "24.04");
+    CHECK(os_release_field(text, "ID") == "ubuntu");
+    CHECK(os_release_field(text, "PRETTY_NAME") == "Ubuntu 24.04 LTS");
+    CHECK(os_release_field(text, "BUILD_ID").empty());
+    CHECK(os_release_field("VERSION_ID=\"\"", "VERSION_ID").empty());
+    CHECK(os_release_field("VERSION_ID=12", "VERSION_ID") == "12"); // no trailing newline
+}
