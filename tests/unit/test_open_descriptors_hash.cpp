@@ -400,23 +400,26 @@ TEST_CASE("stable read: the POSIX binding never gives a digest with another outc
 }
 
 // A real file one byte over the cap, made sparse (ftruncate writes nothing), so the answer is the
-// refusal made before the first read, on the host's own filesystem and OS. A host that cannot make it
-// SKIPs, and FAILs where CI sets YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS.
+// refusal made before the first read, on the host's own OS and, when the temp directory's filesystem is not
+// trusted, on a trusted one (TrustedScratchDir). A host that cannot make it SKIPs, and FAILs where CI sets
+// YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS.
 TEST_CASE("stable read: a real sparse file one byte over the cap is too_large and gives no digest",
           "[open_descriptors][open_descriptors_hash][agent]") {
     constexpr std::uint64_t kCap = 512ull * 1024 * 1024;
-    const yuzu::test::TempDir dir{"yuzu_test_sparse_image_"};
+    const yuzu::test::TrustedScratchDir scratch;
+    const yuzu::test::TempDir temp_dir{"yuzu_test_sparse_image_"}; // used when the scratch directory made none
+    const auto& dir = scratch.path.empty() ? temp_dir.path : scratch.path;
     std::error_code ec;
-    if (!std::filesystem::create_directories(dir.path, ec))
+    if (!std::filesystem::create_directories(dir, ec) && !std::filesystem::is_directory(dir))
         YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("cannot create a scratch directory (" + ec.message() + ")");
-    const auto path = dir.path / "image";
+    const auto path = dir / "image";
     const ScopedFile file{::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
     if (!file.valid() || ::ftruncate(file.fd(), static_cast<off_t>(kCap + 1)) != 0)
         YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("cannot create a sparse file one byte over the cap (errno " +
                                          std::to_string(errno) + ")");
     const auto r = hash_fd_stable(file.fd(), kCap, HashClock::now() + kFar);
     if (r.outcome == unverifiable_filesystem)
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the scratch directory is on a filesystem outside the trusted list");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(scratch.untrusted_reason());
     CHECK(r.outcome == too_large);
     CHECK(r.hex.empty());
     CHECK(r.bytes == 0); // refused before the first read
