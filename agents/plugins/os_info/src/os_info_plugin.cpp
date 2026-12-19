@@ -12,6 +12,9 @@
  *   key|value
  */
 
+#include "os_info_parsers.hpp"
+
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.hpp>
 
 #include <ctime>
@@ -41,7 +44,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #endif
 
 namespace {
@@ -108,48 +110,26 @@ bool get_rtl_version(RTL_OSVERSIONINFOW& vi) {
     return fn(&vi) == 0; // STATUS_SUCCESS
 }
 
-std::string read_registry_string(HKEY root, const char* subkey, const char* value) {
-    // Reg*W so non-ASCII OS identity strings (e.g. a localized edition) survive as
-    // UTF-8 in the stored / fleet-queryable device surface rather than cp1252
-    // mojibake (#1662 / #1682). Widen the names BEFORE opening the key so the only
-    // operation between open and RegCloseKey is the non-allocating RegQueryValueExW;
-    // the allocating reg_sz_to_utf8 runs AFTER the handle is closed, so a
-    // std::bad_alloc cannot leak the HKEY (#1682 Gate-4 R1; vuln_scan's loop uses
-    // HKeyCloser RAII instead).
-    const std::wstring wsubkey = yuzu::win::to_wide(subkey);
-    const std::wstring wvalue = yuzu::win::to_wide(value);
-    HKEY hkey{};
-    if (RegOpenKeyExW(root, wsubkey.c_str(), 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
-        return {};
-    }
-    wchar_t buf[512]{};
-    DWORD size = sizeof(buf); // size in BYTES; buf is written as bytes and read back
-    DWORD type = 0;           // through its declared wchar_t lvalue (LPBYTE is align-1)
-    const LONG rc = RegQueryValueExW(hkey, wvalue.c_str(), nullptr, &type,
-                                     reinterpret_cast<LPBYTE>(buf), &size);
-    RegCloseKey(hkey); // closed before the allocating convert -- no leak window
-    if (rc == ERROR_SUCCESS && type == REG_SZ && size >= sizeof(wchar_t)) {
-        return yuzu::win::reg_sz_to_utf8(buf, size);
-    }
-    return {};
+constexpr const char* kWinNtCurrentVersion = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+
+// One bounded registry read (agent-core). False, with the bounded failure forwarded as the
+// result status, when the call did not complete.
+bool read_registry(yuzu::CommandContext& ctx, const yuzu::agent::win::RegRequest& request,
+                   yuzu::agent::win::RegRead& out) {
+    out = yuzu::agent::win::read_hklm_values(request, yuzu::agent::win::kRegistryReadDeadline);
+    return !yuzu::agent::forward_bounded_failure(ctx, out.status, "os_info:registry");
 }
 
-// Numeric read -- the value is a DWORD, never decoded into a string, so it carries
-// no encoding and stays Reg*A (no cp1252 mojibake risk; #1682 audit).
-DWORD read_registry_dword(HKEY root, const char* subkey, const char* value) {
-    HKEY hkey{};
-    if (RegOpenKeyExA(root, subkey, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
-        return 0;
-    }
-    DWORD data = 0;
-    DWORD size = sizeof(data);
-    DWORD type = 0;
-    if (RegQueryValueExA(hkey, value, nullptr, &type, reinterpret_cast<LPBYTE>(&data), &size) !=
-        ERROR_SUCCESS) {
-        data = 0;
-    }
-    RegCloseKey(hkey);
-    return data;
+bool read_current_version(yuzu::CommandContext& ctx, yuzu::os_info::WinCurrentVersion& out) {
+    yuzu::agent::win::RegRequest request;
+    request.hklm_subkey = kWinNtCurrentVersion;
+    request.value_names = {"ProductName", "CurrentBuildNumber", "UBR",
+                           "DisplayVersion", "ReleaseId", "InstallDate"};
+    yuzu::agent::win::RegRead read;
+    if (!read_registry(ctx, request, read))
+        return false;
+    out = yuzu::os_info::parse_current_version(read);
+    return true;
 }
 #endif
 
@@ -181,8 +161,6 @@ std::string read_os_release_field(const char* field) {
 }
 #endif
 
-constexpr const char* kWinNtCurrentVersion = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
-
 // ── os_name action ──────────────────────────────────────────────────────────
 
 int do_os_name(yuzu::CommandContext& ctx) {
@@ -199,24 +177,10 @@ int do_os_name(yuzu::CommandContext& ctx) {
     ctx.write_output(std::format("os_name|{} {}", product, version));
 
 #elif defined(_WIN32)
-    auto name = read_registry_string(HKEY_LOCAL_MACHINE, kWinNtCurrentVersion, "ProductName");
-    // Windows 11 shipped with build 22000+, but the registry ProductName
-    // still says "Windows 10" on many builds. Correct it using the build number.
-    if (!name.empty()) {
-        auto build_str =
-            read_registry_string(HKEY_LOCAL_MACHINE, kWinNtCurrentVersion, "CurrentBuildNumber");
-        int build = 0;
-        try {
-            build = std::stoi(build_str);
-        } catch (...) {}
-        if (build >= 22000) {
-            auto pos = name.find("Windows 10");
-            if (pos != std::string::npos) {
-                name.replace(pos, 10, "Windows 11");
-            }
-        }
-    }
-    ctx.write_output(std::format("os_name|{}", name.empty() ? "Windows" : name));
+    yuzu::os_info::WinCurrentVersion v;
+    if (!read_current_version(ctx, v))
+        return 1;
+    ctx.write_output(std::format("os_name|{}", yuzu::os_info::windows_os_name(v)));
 
 #else
     ctx.write_output("os_name|unknown");
@@ -291,14 +255,10 @@ int do_os_build(yuzu::CommandContext& ctx) {
     ctx.write_output(std::format("os_build|{}", build));
 
 #elif defined(_WIN32)
-    auto build_num =
-        read_registry_string(HKEY_LOCAL_MACHINE, kWinNtCurrentVersion, "CurrentBuildNumber");
-    auto ubr = read_registry_dword(HKEY_LOCAL_MACHINE, kWinNtCurrentVersion, "UBR");
-    if (!build_num.empty()) {
-        ctx.write_output(std::format("os_build|{}.{}", build_num, ubr));
-    } else {
-        ctx.write_output("os_build|unknown");
-    }
+    yuzu::os_info::WinCurrentVersion v;
+    if (!read_current_version(ctx, v))
+        return 1;
+    ctx.write_output(std::format("os_build|{}", yuzu::os_info::windows_os_build(v)));
 
 #else
     ctx.write_output("os_build|unknown");
@@ -380,7 +340,7 @@ int do_uptime(yuzu::CommandContext& ctx) {
 
 // ABI4 capability declarations (#2204). Every leg is now native in-process:
 // Linux and Windows read native kernel/OS surfaces throughout (sysfs/proc
-// reads, uname(2), the registry, RtlGetVersion, GetNativeSystemInfo,
+// reads, uname(2), bounded registry reads, RtlGetVersion, GetNativeSystemInfo,
 // sysctl(2), GetTickCount64); macOS os_name/os_version/os_build read
 // SystemVersion.plist (mac_read_system_version_plist +
 // os_info_macos.hpp's parse_system_version_plist) with a sysctlbyname
@@ -393,7 +353,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "SystemVersion.plist + sysctlbyname", nullptr},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "Reg*W CurrentVersion\\ProductName + build-number correction",
+        {YUZU_SUPPORT_SUPPORTED, 1, "bounded registry read: CurrentVersion ProductName + build-number correction",
          nullptr},
     },
     {
@@ -409,7 +369,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "SystemVersion.plist + sysctlbyname", nullptr},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "Reg*W CurrentBuildNumber + UBR", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "bounded registry read: CurrentVersion CurrentBuildNumber + UBR", nullptr},
     },
     {
         /* .action      = */ "os_arch",
