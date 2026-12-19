@@ -76,9 +76,8 @@
  * that is on, under or contains a network mount (yuzu::shared::is_network_fstype) is
  * skipped BEFORE any syscall touches it and records `network_fs_skipped`. A healthy
  * network-mounted JDK is skipped too, and a network-typed `/` skips every candidate.
- * When one line of the table cannot be parsed the walk runs guarded by the mounts parsed from the
- * other lines; when the read fails or passes a bound of the shared reader there are no mounts and the
- * walk has no mount guard. Either way it records `mountinfo_unreadable`.
+ * A table that is not read whole (a failed read, a bound of the shared reader, a line that cannot be parsed) is
+ * refused: no root is opened, no row is answered, and the status row records `mountinfo_unreadable`.
  * Residuals a plugin cannot close: a mount that appears after the snapshot, a
  * STACKED filesystem (an overlay, ecryptfs or loop device over a dead network mount
  * reports its own local type), a network or FUSE type the deny-list does not name
@@ -164,9 +163,7 @@ struct WalkLimits {
 
 /// Everything a walk needs besides the root: its bounds and the absolute mount points of the
 /// network filesystems to keep away from (empty: no guard, the unit-suite default).
-/// `mountinfo_unreadable`: the mount table was not read whole. A line that could not be parsed leaves the
-/// mounts parsed from the other lines as the guard; a read that failed or passed a bound leaves no mounts, so
-/// the walk has no mount guard.
+/// `mountinfo_unreadable`: the mount table was not read whole. The walk then opens nothing (action_rows_at).
 struct WalkConfig {
     WalkLimits limits{};
     std::vector<std::string> network_mounts{};
@@ -851,6 +848,10 @@ inline bool home_has_java_binary(DIR* home, ConstraintAccumulator& acc) {
 [[nodiscard]] inline std::vector<std::string> action_rows_at(
     Action a, const std::filesystem::path& root, yuzu::shared::ConstraintAccumulator& acc,
     const WalkConfig& cfg = {}) {
+    if (cfg.mountinfo_unreadable) { // the guard cannot be made whole: no candidate root is opened and no row is answered
+        acc.add_failure(kTokMountinfoUnreadable);
+        return {};
+    }
     switch (a) {
     case Action::dotnet: return dotnet_rows_at(root, acc, cfg);
     case Action::jvm:    return jvm_rows_at(root, acc, cfg);
@@ -860,16 +861,17 @@ inline bool home_has_java_binary(DIR* home, ConstraintAccumulator& acc) {
     return {};
 }
 
-/// Production's WalkConfig: the default bounds plus the network mount points the shared reader found
-/// (`mountinfo_unreadable` when the table was not read whole: a line that could not be parsed leaves the mounts
-/// parsed from the other lines as the guard, a read that failed or passed a bound leaves none). The reader is a
-/// parameter (the live read by default) so a test can feed a failed, a partial or a clean one.
+/// Production's WalkConfig: the default bounds plus the network mount points of a table read whole
+/// (yuzu::shared::fs_walk::whole_mounts); `mountinfo_unreadable` with no mounts when it was not (a failed read, a bound,
+/// a line that could not be parsed). The reader is a parameter (the live read by default) so a test can feed a failed,
+/// a partial or a clean one.
 [[nodiscard]] inline WalkConfig production_config(
     yuzu::shared::fs_walk::NetworkMounts (*read_mounts)() = &yuzu::shared::fs_walk::read_network_mounts) {
-    auto read = read_mounts();
+    auto whole = yuzu::shared::fs_walk::whole_mounts(read_mounts());
     WalkConfig cfg;
-    cfg.network_mounts = std::move(read.mounts);
-    cfg.mountinfo_unreadable = !read.complete;
+    cfg.mountinfo_unreadable = !whole;
+    if (whole)
+        cfg.network_mounts = std::move(*whole);
     return cfg;
 }
 
@@ -883,7 +885,6 @@ inline bool home_has_java_binary(DIR* home, ConstraintAccumulator& acc) {
 inline int run_linux_at(yuzu::CommandContext& ctx, Action a, const std::filesystem::path& root,
                         const WalkConfig& cfg) {
     yuzu::shared::ConstraintAccumulator acc;
-    if (cfg.mountinfo_unreadable) acc.add_failure(kTokMountinfoUnreadable);
     const auto rows = action_rows_at(a, root, acc, cfg);
     emit_read(ctx, a, rows, acc);
     return 0;
