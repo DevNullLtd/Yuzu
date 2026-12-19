@@ -15,7 +15,7 @@
  *   proc|pid|ppid|name|sha256|path (list_tree; ppid 0 = root; sha256/path empty if unresolved)
  */
 
-#include <yuzu/agent/plugin_loader.hpp> // yuzu::agent::sha256_file
+#include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
 
@@ -472,7 +472,7 @@ void report_exe_gaps(yuzu::CommandContext& ctx, const yuzu::shared::ProcAccessTa
 
 // ABI4 capability declarations (#2204). All four actions call the same
 // enumerate_processes() (and, for the hashed/tree variants, resolve_exe_path
-// + sha256_file) — Linux (/proc), Windows (CreateToolhelp32Snapshot +
+// + hash_process_image) — Linux (/proc), Windows (CreateToolhelp32Snapshot +
 // QueryFullProcessImageNameW), and macOS (yuzu::agent::enumerate_processes,
 // sysctl KERN_PROC_ALL) are all native in-process enumerations. Rung 1
 // everywhere.
@@ -576,7 +576,7 @@ private:
     // on-disk image + its resolved path on each node (so the tree is the single
     // process view — no separate flat hashed list). ppid is 0 for a root / unresolved
     // parent; sha256/path are empty when the path can't be resolved or the image is
-    // gone (too large reads `hash_unavailable:too_large` on Linux, empty on Windows and macOS).
+    // gone (too large reads `hash_unavailable:too_large` on Linux, Windows and macOS).
     // Hashing mirrors do_list_hashed (per-action cache, bounded read).
     // The name, the path and the hash of one row are three separate reads of a pid that can be
     // recycled in between. A row is kept only when the process start time read before the name and
@@ -623,7 +623,7 @@ private:
     // bounded (kMaxImageHashBytes) so an oversized image can't turn a live query into a
     // multi-GB read. sha256/path are empty when the path can't be resolved (kernel
     // threads, access-denied) or the file is gone; an image over the cap reads
-    // `hash_unavailable:too_large` on Linux and is empty on Windows and macOS.
+    // `hash_unavailable:too_large` on Linux, Windows and macOS.
     int do_list_hashed(yuzu::CommandContext& ctx) {
         auto procs = enumerate_processes();
         auto hash_cache = make_action_cache(); // one action only
