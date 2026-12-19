@@ -21,6 +21,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <cctype>
 #include <charconv>
@@ -49,7 +50,7 @@ fs::path find_software_actions_plugin() {
     const std::string lib_name = std::string{"software_actions"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "software_actions" /
                                 lib_name);
     }

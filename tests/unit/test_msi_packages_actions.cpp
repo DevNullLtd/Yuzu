@@ -30,6 +30,7 @@
  *   - Bound: two cases, macOS-only, no other spawning tests added here.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #if defined(__APPLE__) || defined(_WIN32)
 
@@ -72,7 +73,7 @@ fs::path find_msi_packages_plugin() {
 #endif
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "msi_packages" /
                                 lib_name);
     }

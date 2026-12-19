@@ -126,6 +126,17 @@ namespace detail {
     return v;
 }
 
+/// Unsigned decimal only: a sign, a space or a value above UINT64_MAX is refused.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_u64(std::string_view s) noexcept {
+    if (s.empty())
+        return std::nullopt;
+    std::uint64_t v = 0;
+    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || p != s.data() + s.size())
+        return std::nullopt;
+    return v;
+}
+
 [[nodiscard]] inline bool is_rfc3339_utc(std::string_view s) noexcept {
     if (s.size() != 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[19] != 'Z')
         return false;

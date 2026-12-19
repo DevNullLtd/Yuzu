@@ -132,6 +132,50 @@ TEST_CASE("imprint volumes: a volume with unstable file ids is named, not indexe
     CHECK(p.units[0].prune == Strs{"/mnt/card"});
 }
 
+TEST_CASE("imprint volumes: every spelling of a FAT volume is named, not indexed", "[imprint][volumes]") {
+    for (const char* spelling : {"FAT", "FAT32", "exFAT", "vfat", "VFAT", "msdos", "MSDOS", "exfat", "Fat32"})
+        CHECK(is_fat_family(spelling));
+    for (const char* other : {"ext4", "ntfs", "apfs", "fuseblk", "", "fat64", "vfat2"})
+        CHECK_FALSE(is_fat_family(other));
+
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/mnt/card", "vfat", "8:17").add("/mnt/disk", "exfat", "8:33");
+    const ImprintPlan p = plan_posix(m.table(), Os::linux_os);
+    REQUIRE(p.ok);
+    CHECK(mount_paths(p) == Strs{"/"});
+    REQUIRE(p.unsupported.size() == 2);
+    for (const auto& entry : p.unsupported)
+        CHECK(entry.reason == "no_stable_file_id");
+    CHECK(p.unsupported[0].volume_key == "vfat\x1f/\x1f/mnt/card");
+    CHECK(p.refusals.empty());
+    // the walk of the volume that contains them still never enters them
+    CHECK(p.units[0].prune == Strs{"/mnt/card", "/mnt/disk"});
+}
+
+TEST_CASE("imprint volumes: a unit the store directory covers is named, not opened", "[imprint][volumes]") {
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/var/lib/yuzu", "ext4", "8:17").add("/var/lib/yuzu/deep", "ext4", "8:33");
+    ImprintPlan p = plan_posix(m.table(), Os::linux_os);
+    REQUIRE(p.ok);
+    REQUIRE(mount_paths(p) == Strs{"/", "/var/lib/yuzu", "/var/lib/yuzu/deep"});
+
+    const ExclusionPolicy policy{{}, {"/var/lib/yuzu"}, fold_for(Os::linux_os)};
+    plan_out_own_store(p, policy);
+    // the volume holding the directory and one below it are covered; the root volume that contains it is walked
+    CHECK(mount_paths(p) == Strs{"/"});
+    REQUIRE(p.unsupported.size() == 2);
+    CHECK(p.unsupported[0].mount_path == "/var/lib/yuzu");
+    CHECK(p.unsupported[0].reason == "own_store");
+    CHECK(p.unsupported[0].volume_key == "ext4\x1f/\x1f/var/lib/yuzu");
+    CHECK(p.unsupported[1].mount_path == "/var/lib/yuzu/deep");
+    CHECK(p.unsupported[1].reason == "own_store");
+    // a plan with no store directory changes nothing
+    ImprintPlan whole = plan_posix(m.table(), Os::linux_os);
+    plan_out_own_store(whole, ExclusionPolicy{{}, {}, fold_for(Os::linux_os)});
+    CHECK(mount_paths(whole) == Strs{"/", "/var/lib/yuzu", "/var/lib/yuzu/deep"});
+    CHECK(whole.unsupported.empty());
+}
+
 TEST_CASE("imprint volumes: a malformed row keeps the rest and says the plan is partial", "[imprint][volumes]") {
     Mounts m;
     m.add("/", "ext4", "8:1").add("/home", "xfs", "8:2");

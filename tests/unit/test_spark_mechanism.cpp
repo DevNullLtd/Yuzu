@@ -14,6 +14,7 @@
 #include "spark_heartbeat.hpp" // emit_spark_heartbeat_tags — the #2833 egress pin
 #include "spark_mechanism.hpp"
 #include "test_helpers.hpp" // process_random_salt - the PR-A watch-establishment harness'
+#include "test_getenv.hpp"
                             // scratch registry keys (#2012/#3840 D-value measurement)
 
 #include <yuzu/agent/agent.hpp> // Config: the operator-facing default of the Registry opt-in
@@ -3849,7 +3850,7 @@ TEST_CASE("Service spark (real mechanism): fd/thread collapse holds across N abs
 //   YUZU_SPARK_LIVE_UNIT=yuzu-spark-probe.service ./yuzu_agent_tests "[spark][linux][live]"
 TEST_CASE("Service spark (real mechanism): live unit transition fires Running then Stopped",
           "[spark][mechanism][linux][live]") {
-    const char* unit = std::getenv("YUZU_SPARK_LIVE_UNIT");
+    const char* unit = yuzu::test::get_env("YUZU_SPARK_LIVE_UNIT");
     if (!unit || !*unit) {
         SUCCEED("YUZU_SPARK_LIVE_UNIT unset — skipping live systemd integration test");
         return;
@@ -3920,11 +3921,11 @@ void deaf_child_report(int fd, const char* token) {
 /// in YUZU_PRIVATE_BUS_REPORT_FD, and a refusal to run against anything but a private daemon (the
 /// parent points DBUS_SYSTEM_BUS_ADDRESS at it; killing a real system bus is not an option).
 int private_bus_child_report_fd() {
-    const char* fd_env = std::getenv("YUZU_PRIVATE_BUS_REPORT_FD");
+    const char* fd_env = yuzu::test::get_env("YUZU_PRIVATE_BUS_REPORT_FD");
     REQUIRE(fd_env != nullptr);
     const int report_fd = std::atoi(fd_env);
     REQUIRE(report_fd > 0);
-    const char* addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    const char* addr = yuzu::test::get_env("DBUS_SYSTEM_BUS_ADDRESS");
     REQUIRE(addr != nullptr);
     REQUIRE(std::string_view{addr}.starts_with("unix:path="));
     return report_fd;
@@ -3988,7 +3989,7 @@ struct SpawnFileActions {
 /// a runner that is meant to have the daemon cannot hide a missing one (the
 /// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS precedent in test_registry_win_internals.cpp).
 void skip_or_fail_dbus(const std::string& why) {
-    const char* req = std::getenv("YUZU_REQUIRE_SPARK_DBUS_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_SPARK_DBUS_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
         FAIL(why << " (YUZU_REQUIRE_SPARK_DBUS_TESTS is set)");
     SKIP(why);
@@ -3996,7 +3997,7 @@ void skip_or_fail_dbus(const std::string& why) {
 
 /// Absolute path of an executable named `name` on PATH, or empty.
 std::string find_on_path(const std::string& name) {
-    const char* path = std::getenv("PATH");
+    const char* path = yuzu::test::get_env("PATH");
     if (path == nullptr)
         return {};
     std::string_view rest{path};
@@ -4409,8 +4410,8 @@ int fake_systemd1_filter(sd_bus_message* m, void* userdata, sd_bus_error* /*ret_
 // its bus connection is lost or its parent is gone (PR_SET_PDEATHSIG plus a parent-pid check on
 // every bounded wait), and the parent kills it on every exit path.
 TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1-child]") {
-    const char* parent_env = std::getenv("YUZU_FAKE_SYSTEMD1_PARENT_PID");
-    const char* bus_addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    const char* parent_env = yuzu::test::get_env("YUZU_FAKE_SYSTEMD1_PARENT_PID");
+    const char* bus_addr = yuzu::test::get_env("DBUS_SYSTEM_BUS_ADDRESS");
     // Never request the name on a real system bus: both the parent-pid and a private address
     // must be set, or a stray manual run of this hidden case does nothing.
     if (parent_env == nullptr || parent_env[0] == '\0' || bus_addr == nullptr ||
@@ -4423,9 +4424,9 @@ TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1
     const int report_fd = private_bus_child_report_fd();
 
     FakeSystemd1State8985 state;
-    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_UNIT_PREFIX"))
+    if (const char* v = yuzu::test::get_env("YUZU_FAKE_SYSTEMD1_UNIT_PREFIX"))
         state.active_prefix = v;
-    if (const char* v = std::getenv("YUZU_FAKE_SYSTEMD1_DROP_UNIT"))
+    if (const char* v = yuzu::test::get_env("YUZU_FAKE_SYSTEMD1_DROP_UNIT"))
         state.drop_unit = v;
     sd_bus* raw = nullptr;
     REQUIRE(sd_bus_open_system(&raw) >= 0);
@@ -5751,7 +5752,7 @@ TEST_CASE(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, "[.][8985-noowner-child]") {
 namespace {
 /// Waits (bounded) for the parent's marker file `name` in the gate directory.
 bool await_gate_8985(const char* name, std::chrono::milliseconds bound) {
-    const char* dir = std::getenv("YUZU_8985_GATE_DIR");
+    const char* dir = yuzu::test::get_env("YUZU_8985_GATE_DIR");
     if (dir == nullptr)
         return false;
     const auto path = std::filesystem::path{dir} / name;
@@ -6307,9 +6308,9 @@ TEST_CASE("Service mechanism (Linux, private bus): the harness's fake systemd1 o
 
 TEST_CASE(YUZU_GUARD_8985_CHILD_CASE_NAME, "[.][8985-guard-child]") {
     const int report_fd = private_bus_child_report_fd();
-    const char* unit = std::getenv("YUZU_GUARD_8985_UNIT");
+    const char* unit = yuzu::test::get_env("YUZU_GUARD_8985_UNIT");
     REQUIRE(unit != nullptr);
-    const char* await_env = std::getenv("YUZU_GUARD_8985_AWAIT_DRIFT");
+    const char* await_env = yuzu::test::get_env("YUZU_GUARD_8985_AWAIT_DRIFT");
     const bool await_drift = await_env != nullptr && std::string_view{await_env} == "1";
 
     std::atomic<int> drifts{0};
@@ -6451,7 +6452,7 @@ TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that vani
 
 #include <cmath> // std::floor / std::log2 - the #4658 pass-count bound
 #include <cstring> // std::memcpy - the NtQueryKey name buffer (#7877 item 31)
-#include <cstdlib> // std::getenv - YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS (#7877 item 31 skips)
+#include <cstdlib> // yuzu::test::get_env - YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS (#7877 item 31 skips)
 #include <cwctype> // std::towlower - the #7877 canonical-name tail compare
 #include <condition_variable>
 #include <filesystem>
@@ -14872,7 +14873,7 @@ TEST_CASE("Service spark (real mechanism): rapid arm/unwatch churn does not UAF 
 //   and toggle it externally (net start / net stop Spooler) while the test waits.
 TEST_CASE("Service spark (real mechanism): live service transition + inline dispatch latency",
           "[spark][mechanism][windows][live][latency]") {
-    const char* env = std::getenv("YUZU_SPARK_LIVE_SERVICE");
+    const char* env = yuzu::test::get_env("YUZU_SPARK_LIVE_SERVICE");
     if (!env || !*env) {
         SUCCEED("YUZU_SPARK_LIVE_SERVICE unset — skipping live service integration test");
         return;
@@ -16144,7 +16145,7 @@ TEST_CASE("File worker (direct): a worker blocked on the mechanism lock held by 
 TEST_CASE("Service mechanism (direct): a live service transition re-reports Notification on "
           "every fired-scan re-arm, not just the first (M3)",
           "[spark][mechanism][windows][live]") {
-    const char* env = std::getenv("YUZU_SPARK_LIVE_SERVICE");
+    const char* env = yuzu::test::get_env("YUZU_SPARK_LIVE_SERVICE");
     if (!env || !*env) {
         SUCCEED("YUZU_SPARK_LIVE_SERVICE unset — skipping live service integration test");
         return;
@@ -16723,7 +16724,7 @@ TEST_CASE("Service spark: same-type disarm() does not deadlock against an in-fli
 namespace {
 
 bool spark_establish_bench_enabled() {
-    const char* env = std::getenv("YUZU_SPARK_ESTABLISH_BENCH");
+    const char* env = yuzu::test::get_env("YUZU_SPARK_ESTABLISH_BENCH");
     return env && *env && std::string_view(env) != "0";
 }
 
@@ -25360,7 +25361,7 @@ namespace {
 /// and chain_inconclusive_skip() (a chain case that could not reach its assertion, a FAILURE when
 /// YUZU_R3_REQUIRE_QUIET is set). docs/ci-architecture.md names each class.
 void skip_or_fail_registry(const std::string& why) {
-    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
         FAIL(why << " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
     SKIP(why);
@@ -29307,7 +29308,7 @@ namespace {
 /// exact HKCU-root notify count is true. A query, never a skip, so a case that has an
 /// unconditional half and an exact-count half (N14) can gate just the second.
 [[nodiscard]] bool root_serial_host() {
-    const char* v = std::getenv("YUZU_REGISTRY_ROOT_SERIAL");
+    const char* v = yuzu::test::get_env("YUZU_REGISTRY_ROOT_SERIAL");
     return v != nullptr && std::string_view{v} == "1";
 }
 
@@ -33653,7 +33654,7 @@ std::atomic<int> g_chain_inconclusive{0};
 /// shared box, noisy by nature): there an inconclusive run is a bare SKIP, counted in the tally.
 /// docs/ci-architecture.md names this exception class.
 [[nodiscard]] bool chain_require_quiet() {
-    const char* v = std::getenv("YUZU_R3_REQUIRE_QUIET");
+    const char* v = yuzu::test::get_env("YUZU_R3_REQUIRE_QUIET");
     return v != nullptr && v[0] != '\0' && std::string_view{v} != "0";
 }
 

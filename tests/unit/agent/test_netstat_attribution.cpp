@@ -33,6 +33,7 @@
                                  // sole consumer (agents/plugins/netstat/src/netstat_plugin.cpp)
 
 #include "local_dispatcher.hpp"
+#include "../test_getenv.hpp"
 
 #include <arpa/inet.h>
 #include <libproc.h>
@@ -59,7 +60,7 @@ fs::path find_plugin(const std::string& plugin_name) {
     const std::string lib_name = plugin_name + ".dylib";
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / plugin_name /
                                 lib_name);
     }

@@ -43,6 +43,7 @@
 
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -85,7 +86,7 @@ using yuzu::registry::Win32Registry;
 /// Same semantics as skip_or_fail() in test_registry_write_local_dispatcher.cpp (kept local: a shared
 /// header for one four-line helper is more surface than it saves).
 void skip_or_fail(const std::string& why) {
-    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
         FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
     WARN(why + " -- skipping");

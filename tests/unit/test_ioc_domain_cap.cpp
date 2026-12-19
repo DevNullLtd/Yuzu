@@ -11,6 +11,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -32,7 +33,7 @@ constexpr const char* kExt = ".so";
 fs::path find_ioc_plugin() {
     const std::string lib = std::string{"ioc"} + kExt;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT")) // NOLINT(concurrency-mt-unsafe)
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT")) // NOLINT(concurrency-mt-unsafe)
         candidates.emplace_back(fs::path{root} / "agents" / "plugins" / "ioc" / lib);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "ioc" / lib);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "ioc" / lib);
@@ -61,7 +62,7 @@ std::string domains(std::size_t n) {
 TEST_CASE("ioc plugin: domains are capped at 100 per command", "[agent][ioc][domain_cap]") {
     const auto path = find_ioc_plugin();
     if (path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr) // NOLINT(concurrency-mt-unsafe)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) // NOLINT(concurrency-mt-unsafe)
             FAIL("ioc plugin library not found under meson test");
         WARN("ioc plugin library not found -- skipping");
         return;

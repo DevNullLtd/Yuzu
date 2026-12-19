@@ -15,6 +15,7 @@
  */
 
 #include <yuzu/plugin.hpp>
+#include <utf8_path.hpp>
 
 #include <atomic_file_write.hpp> // yuzu::shared::write_file_atomic
 
@@ -150,7 +151,7 @@ public:
         yuzu::PluginContext pctx{g_ctx};
         auto data_dir = pctx.get_config("agent.data_dir");
         if (!data_dir.empty()) {
-            g_tags_path = fs::path(std::string{data_dir}) / "tags.json";
+            g_tags_path = yuzu::shared::path_from_utf8(data_dir) / "tags.json";
         }
 
         {

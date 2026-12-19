@@ -11,6 +11,7 @@
  */
 
 #include "echo_schema_registry.hpp"
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -36,7 +37,7 @@ using Row = std::tuple<std::string, std::string, std::string, std::int64_t>; // 
 /// Same lookup order as test_echo_capability_table.cpp's find_repo_file().
 fs::path find_repo_file(const std::string& relative) {
     std::vector<fs::path> candidates;
-    if (auto* src_root = std::getenv("MESON_SOURCE_ROOT"))
+    if (auto* src_root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         candidates.emplace_back(fs::path{src_root} / relative);
     candidates.emplace_back(fs::path{relative});
 

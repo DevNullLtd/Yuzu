@@ -9,5 +9,4 @@ indexing|state|active
 store|data_bytes|86016
 store|physical_bytes|172568
 store|entries|0
-[result_status] OK / FULL / 
-
+[result_status] OK / FULL /

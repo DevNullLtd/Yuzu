@@ -23,6 +23,7 @@
 
 #include "scoped_env.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #ifdef _WIN32
 
@@ -68,7 +69,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 fs::path find_registry_plugin() {
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "registry" / "registry.dll");
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "registry" / "registry.dll");
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "registry" / "registry.dll");
@@ -133,7 +134,7 @@ struct Plugin {
 /// evidence runs (elevated) set the variable and a skip there is red, never silently green.
 /// Callers `return` after calling it; FAIL throws, so that return is only reached on a plain skip.
 void skip_or_fail(const std::string& why) {
-    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0") FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
     WARN(why + " -- skipping");
 }
@@ -1570,7 +1571,7 @@ struct LoadedPlugin {
 std::optional<LoadedPlugin> load_registry_plugin() {
     const fs::path rel = fs::path{"agents"} / "plugins" / "registry" / (std::string{"registry"} + kPluginExt);
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
     for (const char* dir : {".", "..", "build-macos", "build-linux"}) candidates.push_back(fs::path{dir} / rel);
     for (const auto& c : candidates) {
         std::error_code ec;
@@ -1584,7 +1585,7 @@ std::optional<LoadedPlugin> load_registry_plugin() {
 }
 
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("registry plugin library not found under meson test -- the plugin did not build, or "
              "link_depends is not forcing it to build before this test runs");
     WARN("registry plugin library not found -- skipping (run from the build root, or via `meson test`)");

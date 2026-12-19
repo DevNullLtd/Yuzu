@@ -11,6 +11,8 @@
  *  - stamp: reading the id from anything but the opened handle, or opening a file whose listing carries a
  *    recall bit, fails the hard-link and the placeholder cases (the placeholder's name does not exist, so
  *    an open would answer unreadable); judging the handle's attributes again fails the junction case.
+ *  - device: a stamp that spells the device differently from the listing (a 32-bit volume serial against the 64-bit one)
+ *    fails the listing-device case: the row would read volume_mismatch and no file would be hashed.
  *  - scope: not ending background mode on release fails the scope case (a second BEGIN is refused while
  *    the first is in force).
  */
@@ -19,6 +21,8 @@
 #include "imprint_fs.hpp"
 #include "test_helpers.hpp"
 #include "win_junction_test_support.hpp"
+
+#include <win_upcase.hpp>
 
 #include <yuzu/agent/win_file_hash.hpp>
 
@@ -161,8 +165,11 @@ TEST_CASE("imprint fs win: a junction is typed a link and is never stamped", "[i
     const auto it = std::ranges::find(r.entries, "junction", &fsw::DirEntry::name);
     REQUIRE(it != r.entries.end());
     CHECK(it->type == fsw::DirEntry::Type::link);
-    // The listing said "file" (an entry swapped after it): the handle's own tag decides.
-    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("junction")).kind == StampAnswer::Kind::unreadable);
+    // The listing said "file" (an entry swapped after it): the open's own answer decides, and it is a link.
+    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("junction")).kind == StampAnswer::Kind::link);
+    // a plain directory at a file's name is not a regular file and not a link
+    t.write("dir/inner.txt");
+    CHECK(fs.stamp(WinTree::walk(t.root), file_entry("dir")).kind == StampAnswer::Kind::unreadable);
 }
 
 TEST_CASE("imprint fs win: an entry the listing marks recall-on-data-access is a placeholder and is not opened",
@@ -258,6 +265,31 @@ TEST_CASE("imprint fs win: the digest of a file is its SHA-256 and the stamps ar
     CHECK(a.before.id == enumerated.stamp.id);
 }
 
+TEST_CASE("imprint fs win: a file the listing names and the boundary stamps and hashes is on the listing's device",
+          "[imprint][fs][hash]") {
+    WinTree t;
+    t.write("abc", "abc");
+    const UnitFs fs = make_unit_fs(t.unit(), nullptr);
+    const fsw::ListResult listing = fs.ops.list(WinTree::walk(t.root), 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.dev != 0);
+    const StampAnswer enumerated = fs.stamp(WinTree::walk(t.root), file_entry("abc"));
+    REQUIRE(enumerated.kind == StampAnswer::Kind::stamped);
+    const HashAnswer a = fs.hash(WinTree::walk(t.root / "abc"), std::chrono::seconds{10});
+    REQUIRE(a.kind == HashKind::ok);
+    const FileInfo stored = file_info_of(0, enumerated.stamp);
+    PendingFile row;
+    row.file_id = stored.file_id;
+    row.incarnation = stored.incarnation;
+    row.incarnation_known = stored.incarnation_known;
+    row.continuity = stored.continuity;
+    // the baseline judges every stamp and every digest against the device the volume's listing named
+    CHECK_FALSE(judge_before_hash(row, enumerated, listing.dev).has_value());
+    const Verdict v = classify(row, a, listing.dev);
+    CHECK(v.reason != "volume_mismatch");
+    CHECK(v.kind == Verdict::Kind::hashed);
+}
+
 TEST_CASE("imprint fs win: a file another handle holds with no sharing is a sharing violation and stays pending",
           "[imprint][fs][hash]") {
     WinTree t;
@@ -272,7 +304,7 @@ TEST_CASE("imprint fs win: a file another handle holds with no sharing is a shar
     PendingFile row;
     row.file_id = file_id_of(enumerated.stamp.id);
     row.size = static_cast<int64_t>(enumerated.stamp.size);
-    const Verdict v = classify(row, a);
+    const Verdict v = classify(row, a, enumerated.stamp.dev);
     CHECK(v.kind == Verdict::Kind::pending);
     CHECK(v.reason == "sharing_violation");
 }
@@ -293,11 +325,12 @@ TEST_CASE("imprint fs win: a directory junction at a file's name, and a missing 
     t.write("target/inner.txt");
     REQUIRE(yuzu::test::create_junction(t.root / "junction", t.root / "target"));
     const UnitFs fs = make_unit_fs(t.unit(), nullptr);
-    // The one open is attribute-only and refuses a directory reparse point, so the junction is a refused open
-    // (access_denied: the shell does not tell a refused open from a link there) and nothing is read.
+    // The one open is attribute-only and refuses a directory reparse point: the refused open is told apart
+    // from a refused right by opening the name as a directory, so the junction is a link and nothing is read.
     const HashAnswer junction = fs.hash(WinTree::walk(t.root / "junction"), std::chrono::seconds{10});
-    CHECK(junction.kind == HashKind::access_denied);
+    CHECK(junction.kind == HashKind::link);
     CHECK(hex_of(junction.sha256) == std::string(64, '0'));
+    CHECK(fs.hash(WinTree::walk(t.root / "target"), std::chrono::seconds{10}).kind == HashKind::not_regular);
     CHECK(fs.hash(WinTree::walk(t.root / "gone"), std::chrono::seconds{10}).kind == HashKind::read_failure);
 }
 
@@ -312,6 +345,22 @@ TEST_CASE("imprint fs win: a file symbolic link is a link and is never read", "[
     const HashAnswer a = fs.hash(WinTree::walk(t.root / "link"), std::chrono::seconds{10});
     CHECK(a.kind == HashKind::link);
     CHECK(hex_of(a.sha256) == std::string(64, '0'));
+}
+
+TEST_CASE("imprint fs win: the name fold is the shared windows_upcase and folds the same names as the file search",
+          "[imprint][fs]") {
+    // The expected spellings are the ones the file search pins for its own name rule
+    // (test_file_search_win_shell.cpp): the two compare names through one function.
+    const auto fold = fold_for(Os::windows);
+    CHECK(fold("Report.docx") == "REPORT.DOCX");
+    CHECK(fold("caf\xC3\xA9") == "CAF\xC3\x89");
+    CHECK(fold("caf\xC3\x89") == fold("caf\xC3\xA9"));
+    CHECK(fold("\xCE\xB1\xCE\xB2") == "\xCE\x91\xCE\x92");
+    const std::string broken = "a\xC3";
+    CHECK(fold(broken) == broken);
+    CHECK(fold("").empty());
+    for (const std::string_view name : {"Report.docx", "caf\xC3\xA9", "\xCE\xB1\xCE\xB2"})
+        CHECK(fold(name) == yuzu::shared::windows_upcase(name));
 }
 
 #endif // _WIN32

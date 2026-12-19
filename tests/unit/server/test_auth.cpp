@@ -14,6 +14,7 @@
 #include "totp.hpp"
 #include "test_auth_db_pg_helper.hpp"
 #include "../test_log_capture.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -218,7 +219,7 @@ struct ScopedEnv {
 
   private:
     void capture_prev() {
-        if (const char* cur = std::getenv(name.c_str())) {
+        if (const char* cur = yuzu::test::get_env(name.c_str())) {
             had_prev = true;
             prev = cur;
         }

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <expected>
+#include <format>
 #include <functional>
 #include <optional>
 #include <string>
@@ -63,8 +64,9 @@ inline constexpr std::string_view kReasonOwnStore = "own_store";
 using FoldFn = std::function<std::string(std::string_view)>;
 
 #if defined(_WIN32)
-/// The invariant-locale upper-case of a UTF-8 name, as the volume's own upcase table folds it. Defined in
-/// imprint_fs_win.cpp, the one file that calls the Windows string API.
+/// The invariant-locale upper-case of a UTF-8 name, as the volume's own upcase table folds it: the shared
+/// yuzu::shared::windows_upcase (win_upcase.hpp), reached from imprint_fs_win.cpp, the one file of the plugin
+/// that calls the Windows string API.
 [[nodiscard]] std::string windows_upcase(std::string_view name);
 #endif
 
@@ -159,15 +161,20 @@ parse_excluded_dirs(std::string_view json_text, Os os = kHostOs) {
     const auto doc = nlohmann::json::parse(json_text, nullptr, /*allow_exceptions=*/false);
     if (doc.is_discarded() || !doc.is_array())
         return std::unexpected("excluded_dirs must be a JSON array of absolute directory paths");
+    // The cap counts the entries the operator wrote; the macOS aliases added below are not counted.
     if (doc.size() > kMaxExcludedDirs)
-        return std::unexpected("excluded_dirs holds more than 256 directories");
+        return std::unexpected(std::format("excluded_dirs holds more than {} entries (the macOS /private spellings the "
+                                           "agent adds are not counted)",
+                                           kMaxExcludedDirs));
     std::vector<std::string> dirs;
+    std::size_t index = 0;
     for (const auto& item : doc) {
+        ++index;
         if (!item.is_string())
-            return std::unexpected("excluded_dirs must hold strings only");
+            return std::unexpected(std::format("excluded_dirs entry {} is not a string", index));
         auto dir = normalise_dir(item.get_ref<const std::string&>(), os);
         if (!dir)
-            return std::unexpected(std::move(dir.error()));
+            return std::unexpected(std::format("excluded_dirs entry {}: {}", index, dir.error()));
         dirs.push_back(std::move(*dir));
     }
     if (os == Os::macos)

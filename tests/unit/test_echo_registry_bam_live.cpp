@@ -18,6 +18,7 @@
 #include "echo_registry_parsers.hpp"
 #include "echo_registry_source.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -63,7 +64,7 @@ bool is_elevated() {
 // FAILs instead. The one exception is a refused scratch-key create, ACCESS_DENIED (see the create loop below).
 // Both macros throw, so callers need no return.
 void skip_or_fail(const std::string& why) {
-    const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
         FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
     SKIP(why);

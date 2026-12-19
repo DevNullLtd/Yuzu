@@ -37,6 +37,7 @@
 
 #include <cstdlib>
 #include <string>
+#include "test_getenv.hpp"
 
 namespace yuzu::test {
 
@@ -68,7 +69,7 @@ public:
 
 private:
     void capture_prev() {
-        if (const char* cur = std::getenv(name_.c_str())) {
+        if (const char* cur = yuzu::test::get_env(name_.c_str())) {
             had_prev_ = true;
             prev_ = cur;
         }
