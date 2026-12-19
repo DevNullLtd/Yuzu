@@ -192,6 +192,52 @@ mapped_drive_rows(const std::vector<MappedDrive>& drives) {
     return rows;
 }
 
+// ── result-row formatters (every leg, every OS) ──────────────────────────
+//
+// One formatter per row shape, so no site builds a row by hand.
+
+/// `adapter|name|mac|speed_mbps|status`.
+[[nodiscard]] inline std::string format_adapter_row(std::string_view name, std::string_view mac,
+                                                    std::string_view speed_mbps,
+                                                    std::string_view status) {
+    return std::format("adapter|{}|{}|{}|{}", name, mac, speed_mbps, status);
+}
+
+/// `ip|name|address|prefix_len|gateway`.
+[[nodiscard]] inline std::string format_ip_row(std::string_view name, std::string_view address,
+                                               unsigned int prefix_len, std::string_view gateway) {
+    return std::format("ip|{}|{}|{}|{}", name, address, prefix_len, gateway);
+}
+
+/// `dns|name|address|family`; family is `IPv4` or `IPv6`, name is `system` where the OS has no
+/// per-adapter resolver list.
+[[nodiscard]] inline std::string format_dns_row(std::string_view name, std::string_view address,
+                                                std::string_view family) {
+    return std::format("dns|{}|{}|{}", name, address, family);
+}
+
+/// `arp|iface|ip|mac|type`.
+[[nodiscard]] inline std::string format_arp_row(std::string_view iface, std::string_view ip,
+                                                std::string_view mac, std::string_view type) {
+    return std::format("arp|{}|{}|{}|{}", iface, ip, mac, type);
+}
+
+/// `cache_entry|name|type|0|`, the Windows resolver-cache row.
+[[nodiscard]] inline std::string format_cache_entry_row(std::string_view name,
+                                                        std::string_view type) {
+    return std::format("cache_entry|{}|{}|0|", name, type);
+}
+
+/// `cache_entry|line`, one line of `resolvectl cache`.
+[[nodiscard]] inline std::string format_cache_line_row(std::string_view line) {
+    return std::format("cache_entry|{}", line);
+}
+
+/// `dns_stats|line`, one cache-statistics line.
+[[nodiscard]] inline std::string format_dns_stats_row(std::string_view line) {
+    return std::format("dns_stats|{}", line);
+}
+
 // ── Windows adapters / ip_addresses / dns_servers rows ───────────────────
 
 // SDK values, static_asserted against the headers in network_config_plugin.cpp.
@@ -234,10 +280,10 @@ inline WindowsRows windows_adapter_rows(const yuzu::agent::win::AdapterList& lis
     for (const auto& a : list.adapters) {
         if (!is_listed_adapter(a))
             continue;
-        out.rows.push_back(std::format("adapter|{}|{}|{}|{}", a.friendly_name,
-                                       format_windows_mac(a.physical_address),
-                                       a.transmit_link_speed / 1'000'000,
-                                       a.oper_status == kIfOperStatusUp ? "up" : "down"));
+        out.rows.push_back(format_adapter_row(
+            a.friendly_name, format_windows_mac(a.physical_address),
+            std::to_string(a.transmit_link_speed / 1'000'000),
+            a.oper_status == kIfOperStatusUp ? "up" : "down"));
     }
     return out;
 }
@@ -257,8 +303,8 @@ inline WindowsRows windows_ip_rows(const yuzu::agent::win::AdapterList& list) {
         for (const auto& ua : a.unicast) {
             if (ua.address.empty())
                 continue;
-            out.rows.push_back(std::format("ip|{}|{}|{}|{}", a.friendly_name, ua.address,
-                                           ua.prefix_len, gateway));
+            out.rows.push_back(
+                format_ip_row(a.friendly_name, ua.address, ua.prefix_len, gateway));
         }
     }
     return out;
@@ -275,8 +321,8 @@ inline WindowsRows windows_dns_rows(const yuzu::agent::win::AdapterList& list) {
         for (const auto& dns : a.dns_servers) {
             if (dns.address.empty())
                 continue;
-            out.rows.push_back(std::format("dns|{}|{}|{}", a.friendly_name, dns.address,
-                                           dns.family == 6 ? "IPv6" : "IPv4"));
+            out.rows.push_back(format_dns_row(a.friendly_name, dns.address,
+                                              dns.family == 6 ? "IPv6" : "IPv4"));
         }
     }
     return out;

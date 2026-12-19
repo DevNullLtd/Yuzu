@@ -770,8 +770,8 @@ int do_adapters(yuzu::CommandContext& ctx) {
         const std::string mac = rec.mac.empty() ? "-" : rec.mac;
         // OPERATIONAL state, not the IFF_UP administrative flag — see
         // link_status_string()'s contract in network_config_parsers.hpp.
-        ctx.write_output(std::format("adapter|{}|{}|{}|{}", rec.name, mac, speed,
-                                     yuzu::network_config::link_status_string(rec)));
+        ctx.write_output(yuzu::network_config::format_adapter_row(
+            rec.name, mac, speed, yuzu::network_config::link_status_string(rec)));
     }
     if (!links.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -846,8 +846,9 @@ int do_adapters(yuzu::CommandContext& ctx) {
         auto mac_it = mac_by_name.find(name);
         const std::string mac =
             (mac_it != mac_by_name.end() && !mac_it->second.empty()) ? mac_it->second : "-";
-        ctx.write_output(std::format("adapter|{}|{}|{}|{}", name, mac, mac_link_speed_mbps(name),
-                                     up_by_name[name] ? "up" : "down"));
+        ctx.write_output(yuzu::network_config::format_adapter_row(
+            name, mac, std::to_string(mac_link_speed_mbps(name)),
+            up_by_name[name] ? "up" : "down"));
     }
 #endif
     return rc;
@@ -902,8 +903,8 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
             continue;
         if (rec.address == "127.0.0.1" || rec.address == "::1")
             continue;
-        ctx.write_output(std::format("ip|{}|{}|{}|{}", name, rec.address,
-                                     static_cast<unsigned int>(rec.prefix_len), default_gw));
+        ctx.write_output(yuzu::network_config::format_ip_row(
+            name, rec.address, static_cast<unsigned int>(rec.prefix_len), default_gw));
     }
     if (!links.ok || !addrs.ok || !route.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -975,7 +976,8 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
                                      static_cast<std::size_t>(p->ifa_netmask->sa_len)));
                 prefix = yuzu::network_config::ipv4_prefix_length(ntohl(mask.sin_addr.s_addr));
             }
-            ctx.write_output(std::format("ip|{}|{}|{}|{}", name, text_buf, prefix, default_gw));
+            ctx.write_output(
+                yuzu::network_config::format_ip_row(name, text_buf, prefix, default_gw));
         } else if (p->ifa_addr->sa_family == AF_INET6) {
             struct sockaddr_in6 sin6 {};
             std::memcpy(&sin6, p->ifa_addr,
@@ -994,7 +996,8 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
             const auto pct = addr.find('%');
             if (pct != std::string::npos)
                 addr = addr.substr(0, pct);
-            ctx.write_output(std::format("ip|{}|{}|{}|{}", name, addr, prefix, default_gw));
+            ctx.write_output(
+                yuzu::network_config::format_ip_row(name, addr, prefix, default_gw));
         }
     }
 #endif
@@ -1016,7 +1019,7 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
             if (line.starts_with("nameserver ")) {
                 auto server = line.substr(11);
                 auto type = (server.find(':') != std::string::npos) ? "IPv6" : "IPv4";
-                ctx.write_output(std::format("dns|system|{}|{}", server, type));
+                ctx.write_output(yuzu::network_config::format_dns_row("system", server, type));
             }
         }
     } else {
@@ -1080,7 +1083,7 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
         }
         for (const auto& server : yuzu::network_config::union_dns_servers(server_groups)) {
             auto type = (server.find(':') != std::string::npos) ? "IPv6" : "IPv4";
-            ctx.write_output(std::format("dns|system|{}|{}", server, type));
+            ctx.write_output(yuzu::network_config::format_dns_row("system", server, type));
         }
     } else {
         // The store could not be opened — zero rows here would otherwise be
@@ -1661,8 +1664,8 @@ private:
             std::string ip = ip_string(row.Address);
             if (ip.empty())
                 continue; // address failed to format — skip defensively
-            ctx.write_output(std::format(
-                "arp|{}|{}|{}|{}", iface_name(row.InterfaceLuid, row.InterfaceIndex), ip,
+            ctx.write_output(yuzu::network_config::format_arp_row(
+                iface_name(row.InterfaceLuid, row.InterfaceIndex), ip,
                 mac_string(row.PhysicalAddress, row.PhysicalAddressLength),
                 state_to_type(row.State)));
             ++emitted;
@@ -1702,7 +1705,8 @@ private:
         for (const auto& e : entries) {
             if (emitted >= kArpEntryCap)
                 break;
-            ctx.write_output(std::format("arp|{}|{}|{}|{}", e.iface, e.ip, e.mac, e.type));
+            ctx.write_output(
+                yuzu::network_config::format_arp_row(e.iface, e.ip, e.mac, e.type));
             ++emitted;
         }
         if (entries.size() > kArpEntryCap) {
@@ -1743,7 +1747,7 @@ private:
         std::vector<std::string> lines;
         lines.reserve(parsed.records.size());
         for (const auto& rec : parsed.records)
-            lines.push_back(std::format("arp|-|{}|{}|-", rec.ip, rec.mac));
+            lines.push_back(yuzu::network_config::format_arp_row("-", rec.ip, rec.mac, "-"));
         const auto deduped = yuzu::network_config::dedupe_preserve_order(lines);
         std::size_t emitted = 0;
         for (const auto& line : deduped) {
@@ -1821,7 +1825,8 @@ private:
                             type = "SRV";
                             break;
                         }
-                        ctx.write_output(std::format("cache_entry|{}|{}|0|", name, type));
+                        ctx.write_output(
+                            yuzu::network_config::format_cache_entry_row(name, type));
                         ++count;
                     }
                 }
@@ -1850,7 +1855,7 @@ private:
                 int emitted = 0;
                 for (const auto& line :
                     yuzu::network_config::parse_resolvectl_cache_lines(res.output)) {
-                    ctx.write_output(std::format("cache_entry|{}", line));
+                    ctx.write_output(yuzu::network_config::format_cache_line_row(line));
                     ++emitted;
                 }
                 // Only claim the action if something was actually reported.
@@ -1882,7 +1887,7 @@ private:
                 auto lines = yuzu::network_config::parse_systemd_resolve_stats_lines(res.output);
                 if (!lines.empty()) {
                     for (const auto& line : lines)
-                        ctx.write_output(std::format("dns_stats|{}", line));
+                        ctx.write_output(yuzu::network_config::format_dns_stats_row(line));
                     return 0;
                 }
             }
