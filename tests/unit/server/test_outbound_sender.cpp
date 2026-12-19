@@ -618,7 +618,9 @@ namespace {
 
 using C = ContractOutcome;
 using T = SendOutcome;
-const JitterFn kCeiling = [](std::int64_t ceiling) { return ceiling; };
+const JitterFn kCeiling = [](std::int64_t ceiling) {
+    return ceiling;
+};
 
 ResultInput input(C outcome, T transport, int attempt = 1) {
     ResultInput in;
@@ -649,8 +651,8 @@ TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
     check(input(C::Delivered, T::Definite), S::Delivered, "delivered", 0s);
     check(input(C::Rejected, T::Definite), S::Dead, "rejected_by_vendor", 0s);
     // The credential was refused: the request waits, it does not die (and the connection waits).
-    const auto auth = check(input(C::AuthFailed, T::Definite), S::RetryWait, "auth_failed",
-                            kAuthHold);
+    const auto auth =
+        check(input(C::AuthFailed, T::Definite), S::RetryWait, "auth_failed", kAuthHold);
     CHECK(auth.pacer_hold == kAuthHold);
     CHECK_FALSE(auth.throttled);
     // Nothing reached the vendor, or the vendor says nothing happened: backoff.
@@ -922,7 +924,8 @@ TEST_CASE("sender: the reference never reaches an audit row, a log line or a met
     CHECK(rig.metrics.serialize().find("REF-VALUE-XYZ") == std::string::npos);
 }
 
-TEST_CASE("sender: a stale settle changes no retry counter and holds nothing", "[outbound_sender]") {
+TEST_CASE("sender: a stale settle changes no retry counter and holds nothing",
+          "[outbound_sender]") {
     Rig rig;
     rig.backend.settle_result = false;
     rig.transport.result = definite(429, "{}");
@@ -994,8 +997,20 @@ TEST_CASE("sender: run() with no stop function ends at once", "[outbound_sender]
     Rig rig;
     rig.backend.queue.clear();
     // (the Rig always wires a stop function, so build the dependency set by hand)
-    SenderDeps deps{rig.backend, rig.catalogue, rig.transport, rig.authority, {}, {}, {}, {}, {},
-                    {},          nullptr,       {},             0ms,            2};
+    SenderDeps deps{rig.backend,
+                    rig.catalogue,
+                    rig.transport,
+                    rig.authority,
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    nullptr,
+                    {},
+                    0ms,
+                    2};
     OutboundSender sender{std::move(deps)};
     sender.run();
     SUCCEED();

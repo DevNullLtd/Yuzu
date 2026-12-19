@@ -86,16 +86,16 @@ struct Rig {
 
     Rig() {
         store.log = &log;
-        rec = std::make_unique<OutboundAuditReconciler>(ReconcilerDeps{
-            store,
-            [this](const SubmitAuditRow& row) {
-                log.push_back("audit");
-                if (fail_after >= 0 && static_cast<int>(rows.size()) >= fail_after)
-                    return false;
-                rows.push_back(row);
-                return true;
-            },
-            [this] { return stop; }, [this] { return leader; }, &metrics});
+        rec = std::make_unique<OutboundAuditReconciler>(
+            ReconcilerDeps{store,
+                           [this](const SubmitAuditRow& row) {
+                               log.push_back("audit");
+                               if (fail_after >= 0 && static_cast<int>(rows.size()) >= fail_after)
+                                   return false;
+                               rows.push_back(row);
+                               return true;
+                           },
+                           [this] { return stop; }, [this] { return leader; }, &metrics});
         rec->seed_metrics();
     }
     double counter(const char* result) {
@@ -129,8 +129,8 @@ TEST_CASE("reconciler: one outcome row per owed request, from stored columns onl
           "connection=7 pack=example_api definition=create_record attempt=2 state=needs_resolution "
           "reason=ambiguous_send has_ref=false reconciled=true");
     CHECK(rig.rows[2].result == "recorded");
-    CHECK(rig.store.marked == std::vector<std::pair<std::string, std::int32_t>>{
-                                  {"a", 1}, {"b", 2}, {"c", 3}});
+    CHECK(rig.store.marked ==
+          std::vector<std::pair<std::string, std::int32_t>>{{"a", 1}, {"b", 2}, {"c", 3}});
     CHECK(rig.counter("written") == 3);
 }
 
@@ -181,10 +181,10 @@ TEST_CASE("reconciler: an audit write that fails keeps the flag and stops the pa
     const auto counts = rig.rec->pass();
     CHECK(counts.written == 1);
     CHECK(counts.failed == 1);
-    CHECK(rig.store.marked.size() == 1);
+    REQUIRE(rig.store.marked.size() == 1);
     CHECK(rig.store.marked[0].first == "a");
     CHECK(std::ranges::count(rig.log, "audit") == 2); // c was never tried
-    CHECK(rig.store.page.rows.size() == 2);          // b and c still owe
+    CHECK(rig.store.page.rows.size() == 2);           // b and c still owe
     CHECK(rig.counter("failed") == 1);
     // The next pass, with the audit store back, finishes the rest.
     rig.fail_after = -1;
@@ -214,7 +214,8 @@ TEST_CASE("reconciler: a stop between the row and the flag writes the row again,
     CHECK(rig.rows[0].detail == rig.rows[1].detail);
 }
 
-TEST_CASE("reconciler: a flag that was cleared meanwhile is not an error", "[outbound_reconciler]") {
+TEST_CASE("reconciler: a flag that was cleared meanwhile is not an error",
+          "[outbound_reconciler]") {
     // mark_audit_written answers false when the flag is already clear or another attempt's.
     struct Cleared final : ReconcilerBackend {
         AuditOwedPage page;
@@ -341,14 +342,14 @@ TEST_CASE("reconciler: run() passes until the stop flag is set", "[outbound_reco
     Rig rig;
     rig.store.page.rows = {owed("a", S::Dead, "x")};
     // The first pass writes the row; the sink then sets the stop flag, so run() returns.
-    OutboundAuditReconciler rec{ReconcilerDeps{
-        rig.store,
-        [&](const SubmitAuditRow& row) {
-            rig.rows.push_back(row);
-            rig.stop = true;
-            return true;
-        },
-        [&] { return rig.stop; }, [] { return true; }, nullptr}};
+    OutboundAuditReconciler rec{ReconcilerDeps{rig.store,
+                                               [&](const SubmitAuditRow& row) {
+                                                   rig.rows.push_back(row);
+                                                   rig.stop = true;
+                                                   return true;
+                                               },
+                                               [&] { return rig.stop; }, [] { return true; },
+                                               nullptr}};
     rec.run();
     CHECK(rig.rows.size() == 1);
 }

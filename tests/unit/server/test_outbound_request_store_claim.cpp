@@ -640,27 +640,28 @@ struct E2e {
     }
     explicit E2e(std::size_t workers = 1)
         : catalogue(make_catalogue()), backend(*f.store),
-          sender(SenderDeps{backend,
-                            catalogue,
-                            transport,
-                            authority,
-                            [this](const SubmitAuditRow& row) {
-                                if (!audit_up && row.action == "outbound.request.outcome")
-                                    return false;
-                                audits.push_back(row.action);
-                                return true;
-                            },
-                            [this]() -> std::optional<LeaderFence> {
-                                return LeaderFence{kLock, epoch};
-                            },
-                            [] { return true; },
-                            [] { return false; },
-                            [this] { return clock; },
-                            {},
-                            nullptr,
-                            [](std::int64_t ceiling) { return ceiling; },
-                            std::chrono::milliseconds{0}, // no spacing: each case sends again at once
-                            workers}) {
+          sender(
+              SenderDeps{backend,
+                         catalogue,
+                         transport,
+                         authority,
+                         [this](const SubmitAuditRow& row) {
+                             if (!audit_up && row.action == "outbound.request.outcome")
+                                 return false;
+                             audits.push_back(row.action);
+                             return true;
+                         },
+                         [this]() -> std::optional<LeaderFence> {
+                             return LeaderFence{kLock, epoch};
+                         },
+                         [] { return true; },
+                         [] { return false; },
+                         [this] { return clock; },
+                         {},
+                         nullptr,
+                         [](std::int64_t ceiling) { return ceiling; },
+                         std::chrono::milliseconds{0}, // no spacing: each case sends again at once
+                         workers}) {
         transport.result.core.outcome = SendOutcome::Definite;
         transport.result.core.reason = OutcomeReason::Complete;
         transport.result.core.status = 201;
@@ -732,7 +733,7 @@ TEST_CASE("sender over the store[pg]: nothing sent holds the request and it is t
     CHECK(e.sender.tick() == 1);
     CHECK(e.f.column(id, "state") == "retry_wait");
     CHECK(e.f.column(id, "outcome_reason") == "not_sent");
-    CHECK(e.sender.tick() == 0); // held for kRetryHold
+    CHECK(e.sender.tick() == 0); // waits its backoff (5 s in this rig)
     e.f.sql("UPDATE outbound_request_store.request SET next_attempt_at = now() WHERE id = '" + id +
             "'");
     e.transport.result = {};
@@ -811,8 +812,8 @@ namespace {
 /// Delivers `rec` the way the sender would: the intent, then the settle.
 void finish(Fixture& f, const RequestRecord& rec, S to = S::Delivered) {
     REQUIRE(f.store->record_send_intent(rec.id, *rec.attempt_token, fence()).value());
-    REQUIRE(f.store->settle(rec.id, *rec.attempt_token, settle_to(to, "delivered"), fence())
-                .value());
+    REQUIRE(
+        f.store->settle(rec.id, *rec.attempt_token, settle_to(to, "delivered"), fence()).value());
 }
 
 } // namespace
@@ -921,7 +922,8 @@ TEST_CASE("request store[pg]: a claim that waits on the claim lock answers Busy"
     CHECK(f.claim().state == S::Sending);
 }
 
-TEST_CASE("request store[pg]: the claim lock is not the enqueue lock", "[pg][outbound_request][outbound_claim]") {
+TEST_CASE("request store[pg]: the claim lock is not the enqueue lock",
+          "[pg][outbound_request][outbound_claim]") {
     Fixture f;
     f.enqueue("k1");
     PgConn holder{PQconnectdb(f.dsn().c_str())};
@@ -945,8 +947,7 @@ TEST_CASE("request store[pg]: settle keeps the reference and the reason within t
     // Too long a reference is refused before the statement; nothing changed.
     auto too_long = settle_to(S::Delivered, "delivered");
     too_long.external_ref = std::string(kMaxExternalRefBytes + 1, 'x');
-    CHECK(error_of(f.store->settle(rec.id, *rec.attempt_token, too_long, fence())) ==
-          Err::DbError);
+    CHECK(error_of(f.store->settle(rec.id, *rec.attempt_token, too_long, fence())) == Err::DbError);
     CHECK(f.column(rec.id, "state") == "sending");
     // A reference on anything but a delivery is refused too.
     auto wrong_state = settle_to(S::RetryWait, "no_effect", std::chrono::seconds{5});
@@ -1023,13 +1024,14 @@ TEST_CASE("request store[pg]: list_audit_owed is oldest first, bounded, settled 
     CHECK(rec.id == ids[2]);
     const auto during = f.store->list_audit_owed(100, std::chrono::seconds{10});
     REQUIRE(during.has_value());
-    CHECK(std::ranges::none_of(during->rows,
-                               [&](const RequestRecord& r) { return r.id == ids[2]; }));
+    CHECK(
+        std::ranges::none_of(during->rows, [&](const RequestRecord& r) { return r.id == ids[2]; }));
     // A cleared flag is gone from the list.
     REQUIRE(f.store->mark_audit_written(ids[3], 1).value());
     const auto after = f.store->list_audit_owed(100, std::chrono::seconds{10});
     REQUIRE(after.has_value());
-    CHECK(std::ranges::none_of(after->rows, [&](const RequestRecord& r) { return r.id == ids[3]; }));
+    CHECK(
+        std::ranges::none_of(after->rows, [&](const RequestRecord& r) { return r.id == ids[3]; }));
 }
 
 TEST_CASE("request store: list_audit_owed on a store that did not open is refused",
@@ -1254,7 +1256,9 @@ TEST_CASE("sender over the store[pg]: with four workers two connections run side
                     e.transport,
                     e.authority,
                     [](const SubmitAuditRow&) { return true; },
-                    [&]() -> std::optional<LeaderFence> { return LeaderFence{kLock, e.epoch}; },
+                    [&]() -> std::optional<LeaderFence> {
+                        return LeaderFence{kLock, e.epoch};
+                    },
                     [] { return true; },
                     [&] { return stop.load(); },
                     {},
@@ -1264,7 +1268,9 @@ TEST_CASE("sender over the store[pg]: with four workers two connections run side
                     std::chrono::milliseconds{0},
                     4};
     OutboundSender pool{std::move(deps)};
-    std::thread runner{[&] { pool.run(); }};
+    std::thread runner{[&] {
+        pool.run();
+    }};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{90};
     while (std::chrono::steady_clock::now() < deadline &&
            e.f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = "

@@ -15,8 +15,12 @@ using namespace std::chrono_literals;
 namespace {
 
 /// A random source that always answers the lowest value (0) or the highest (the ceiling).
-const JitterFn kLow = [](std::int64_t) { return std::int64_t{0}; };
-const JitterFn kHigh = [](std::int64_t ceiling) { return ceiling; };
+const JitterFn kLow = [](std::int64_t) {
+    return std::int64_t{0};
+};
+const JitterFn kHigh = [](std::int64_t ceiling) {
+    return ceiling;
+};
 
 RetryAfter stated(std::chrono::seconds delay, bool beyond = false) {
     return RetryAfter{delay, 100s, beyond};
@@ -66,9 +70,14 @@ TEST_CASE("backoff: full jitter spans one second to the ceiling", "[outbound_bac
     CHECK(asked == std::vector<std::int64_t>{20});
 }
 
-TEST_CASE("backoff: a random value outside 0..ceiling is held to that range", "[outbound_backoff]") {
-    const JitterFn huge = [](std::int64_t) { return std::int64_t{INT64_MAX}; };
-    const JitterFn negative = [](std::int64_t) { return std::int64_t{-50}; };
+TEST_CASE("backoff: a random value outside 0..ceiling is held to that range",
+          "[outbound_backoff]") {
+    const JitterFn huge = [](std::int64_t) {
+        return std::int64_t{INT64_MAX};
+    };
+    const JitterFn negative = [](std::int64_t) {
+        return std::int64_t{-50};
+    };
     CHECK(next_delay(1, std::nullopt, huge).seconds == kBackoffBase);
     CHECK(next_delay(1, std::nullopt, negative).seconds == 1s);
     CHECK(next_delay(12, std::nullopt, huge).seconds == kBackoffCap);
