@@ -18,9 +18,11 @@ metadata:
   displayName: Network Adapters
   version: 1.0.0
   description: >
-    Lists network adapters with MAC address, link speed, and
-    operational status. On Windows uses GetAdaptersAddresses and skips
-    loopback and tunnel interfaces; on Linux reads rtnetlink
+    Lists network adapters with MAC address, link speed, operational
+    status and kind (ethernet, loopback, tunnel, vpn, ppp, virtual or
+    other, as the OS declares it). On Windows uses GetAdaptersAddresses
+    and skips loopback; tunnel adapters are listed with kind tunnel; on
+    Linux reads rtnetlink
     (RTM_GETLINK) plus sysfs speed and skips loopback; on macOS reads
     getifaddrs and SIOCGIFMEDIA and reports loopback (lo0) as a real
     adapter. The loopback difference between Linux and macOS is
@@ -47,12 +49,12 @@ spec:
     columns:
       - name: name
         type: string
-        description: "Adapter's OS-reported display name (Windows friendly name; Linux/macOS kernel interface name). Values: free text."
+        description: "Adapter's OS-reported display name (Windows friendly name; Linux/macOS kernel interface name). A '|' in the name is written as `\\|` and CR or LF as a space, so the name cannot add a column. Values: free text."
         example: "en0"
         platforms: [windows, linux, darwin]
       - name: mac
         type: string
-        description: "Adapter's MAC address, colon-separated hex, or '-' when the leg could not resolve one (loopback, tunnel/utun interfaces)."
+        description: "Adapter's MAC address, colon-separated hex, or '-' when the leg could not resolve one: loopback and tunnel/utun interfaces, and on Windows any hardware address whose length is not exactly six bytes."
         example: "00:00:5e:00:53:04"
         platforms: [windows, linux, darwin]
       - name: speed_mbps
@@ -62,8 +64,13 @@ spec:
         platforms: [windows, linux, darwin]
       - name: status
         type: string
-        description: "Adapter link state. Windows/Linux report the OS's OPERATIONAL state (IfOperStatus / IFLA_OPERSTATE); macOS reports the ADMINISTRATIVE IFF_UP flag instead, so a cable-unplugged Mac NIC can read 'up' where Windows/Linux would read 'down'. Values: up, down (Windows, macOS); up, down, unknown (Linux, when the kernel omits IFLA_OPERSTATE)."
+        description: "Adapter link state. Windows/Linux report the OS's OPERATIONAL state (IfOperStatus / IFLA_OPERSTATE); macOS reports the ADMINISTRATIVE IFF_UP flag instead, so a cable-unplugged Mac NIC can read 'up' where Windows/Linux would read 'down'. A Linux interface in IF_OPER_UNKNOWN (tun, tap, WireGuard) reads 'up' when both IFF_UP and IFF_LOWER_UP are set and 'down' otherwise. Values: up, down (Windows, macOS); up, down, unknown (Linux, when the kernel omits IFLA_OPERSTATE)."
         example: "up"
+        platforms: [windows, linux, darwin]
+      - name: kind
+        type: string
+        description: "What the OS declares the adapter to be, from its interface type or driver family and never from its name on Windows or Linux. Windows maps the ifType (Ethernet and Wi-Fi: ethernet; loopback; tunnel; ppp; virtual) and never answers vpn, so a VPN client reads as tunnel, ppp or virtual by how its driver registers. Linux maps the rtnetlink driver kind (wireguard, xfrm, ovpn, vti: vpn; tun, gre, ipip, sit, vxlan, geneve and the other encapsulations: tunnel, a tap device virtual; ppp; any other driver kind: virtual) and, with no driver kind, the link type. macOS maps the link-layer type and, for the unnamed IFT_OTHER type, the kernel's unit-name family (utun: tunnel, ipsec: vpn). Values: ethernet, loopback, tunnel, vpn, ppp, virtual, other."
+        example: "tunnel"
         platforms: [windows, linux, darwin]
     aggregation:
       groupBy:
@@ -103,7 +110,7 @@ metadata:
     On Windows uses GetAdaptersAddresses with GAA_FLAG_INCLUDE_GATEWAYS,
     on Linux reads rtnetlink (RTM_GETADDR/RTM_GETROUTE), on macOS reads
     getifaddrs plus a PF_ROUTE sysctl for the default route. Loopback is
-    excluded on Linux and macOS. The Linux default gateway is taken from the
+    excluded on every OS; Windows lists tunnel adapters' addresses. The Linux default gateway is taken from the
     main routing table only, matching ip route show default; policy-routing
     tables installed by VPNs are ignored.
   tags: [network, inventory, addressing]
@@ -178,7 +185,8 @@ metadata:
   description: >
     Lists configured DNS servers per adapter, including address
     family (IPv4/IPv6). On Windows enumerates per-adapter DNS
-    server addresses via GetAdaptersAddresses. On Linux reads
+    server addresses via GetAdaptersAddresses, tunnel adapters included
+    and loopback excluded. On Linux reads
     /etc/resolv.conf nameserver entries. On macOS reads SCDynamicStore,
     unioning the global resolver key with every per-service resolver key
     so supplemental (VPN split-DNS, secondary-interface) resolvers are
@@ -367,7 +375,11 @@ metadata:
     macOS the OS does not expose resolver-cache contents to userspace
     (dscacheutil -cachedump is defunct on modern macOS), so a single
     dns_cache|unsupported sentinel is returned — a permanent capability
-    gap, not a transient failure.
+    gap, not a transient failure. A Windows read that cannot run (dnsapi.dll
+    or DnsGetCacheDataTable missing, the query failing) returns a
+    dns_cache|not_available sentinel and declares the result status
+    UNAVAILABLE with provenance network_config:dns_cache:dnsapi_missing,
+    export_missing or query_failed.
   tags: [network, dns, diagnostics, security]
 
 spec:
@@ -387,7 +399,7 @@ spec:
     columns:
       - name: name
         type: string
-        description: "Resolved DNS name of the cached entry. Populated only on Windows — Linux emits opaque, unparsed resolvectl/systemd-resolve text under a different row shape, and macOS never populates this action at all. See Caveats. Values: free text (FQDN or reverse-lookup name)."
+        description: "Resolved DNS name of the cached entry; a '|' in it is written as `\\|` and CR or LF as a space. Populated only on Windows — Linux emits opaque, unparsed resolvectl/systemd-resolve text under a different row shape, and macOS never populates this action at all. See Caveats. Values: free text (FQDN or reverse-lookup name)."
         example: "windowsupdate.microsoft.com"
         platforms: [windows]
       - name: record_type
