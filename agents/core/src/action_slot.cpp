@@ -63,7 +63,7 @@ bool release_action_slot(ActionSlotId id, std::uint64_t token) noexcept {
     if (family->token != token)
         return false;
     family->token = 0;
-    family->slot.release(); // floor-ok: the hold's destructor is this function's only caller, once, for its own token
+    family->slot.release(); // floor-ok: ActionSlotHold::~ActionSlotHold (deleter body; only production caller)
     return true;
 }
 
