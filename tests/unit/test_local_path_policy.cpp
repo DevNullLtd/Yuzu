@@ -1833,7 +1833,7 @@ TEST_CASE("helper_budget: a stable hash reads as its digest or as the marker of 
     CHECK(field_of(DescriptorHashOutcome::changed) == yuzu::shared::kHashUnavailableChanged);
     CHECK(field_of(DescriptorHashOutcome::unverifiable_filesystem) == yuzu::shared::kHashUnavailableUnverifiable);
     CHECK(yuzu::shared::hash_unavailable("changed") == yuzu::shared::kHashUnavailableChanged);
-    // Every other outcome is an empty field, as an unreadable or non-regular file always was.
+    // Every other outcome is an empty field.
     for (const auto outcome :
          {DescriptorHashOutcome::not_regular, DescriptorHashOutcome::read_failed, DescriptorHashOutcome::failed,
           DescriptorHashOutcome::permission_denied, DescriptorHashOutcome::path_unavailable})
