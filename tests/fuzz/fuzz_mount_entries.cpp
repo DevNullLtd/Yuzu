@@ -178,8 +178,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // empties a non-root overlay's options and the oracle does not follow.
     static_assert(sh::fs_walk::posix_detail::kMaxMountLine <= sh::fs_walk::kMaxOverlayOptionBytes);
     const sh::fs_walk::MountKeep keeps[] = {sh::fs_walk::keeps_network_mount, sh::fs_walk::MountKeep{}};
+    constexpr std::array<std::size_t, 8> bounds = {1, 2, 3, 4, 5, 6, 7, sh::fs_walk::kMaxKeptMounts};
     for (const auto& keep : keeps)
-        for (const std::size_t bound : {std::size_t{1}, 2, 3, 4, 5, 6, 7, sh::fs_walk::kMaxKeptMounts}) {
+        for (const std::size_t bound : bounds) {
             const auto want = expected_kept(whole.entries, keep, bound);
             const auto listed_uncut = sh::fs_walk::read_mount_entries_stream(served_cut_at(text, 0), keep,
                                                                              sh::fs_walk::kMaxMountTable, bound);
