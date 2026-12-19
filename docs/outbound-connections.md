@@ -5,7 +5,8 @@ server authenticates, and which request definitions (from the shipped packs,
 [`outbound-pack-format.md`](outbound-pack-format.md)) may use it. The server stores connections in
 Postgres (schema `outbound_connection_store`, [ADR-0077](adr/0077-outbound-connection-store.md)).
 
-Nothing sends a request yet. Connections are administered over REST, and read over MCP
+Nothing sends a request yet; queued requests are described in
+[`outbound-requests.md`](outbound-requests.md). Connections are administered over REST, and read over MCP
 ([user manual](user-manual/outbound-connections.md)); there is no dashboard page.
 
 ## Fields

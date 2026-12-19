@@ -72,7 +72,10 @@ Result run_bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadli
     case BoundedStatus::Completed:
         break;
     case BoundedStatus::TimedOut:
-        spdlog::warn("{}: no answer (deadline {} ms)", what, deadline.count());
+        if (flight.threw)
+            spdlog::warn("{}: the read threw", what);
+        else
+            spdlog::warn("{}: no answer (deadline {} ms)", what, deadline.count());
         break;
     case BoundedStatus::Busy:
     case BoundedStatus::Abandoned:
