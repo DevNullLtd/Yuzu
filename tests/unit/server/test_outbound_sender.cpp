@@ -77,6 +77,12 @@ public:
     RequestResult<bool> settle_result = true;
     RequestResult<bool> release_result = true;
     RequestResult<ReclaimCounts> reclaim = ReclaimCounts{};
+    std::optional<Err> expire_error;        ///< empty: expire_due answers
+    std::optional<Err> claim_error;         ///< empty: claim_next answers
+    RequestResult<bool> late_result = true; ///< what record_late_result answers
+    RequestResult<bool> mark_result = true; ///< what mark_audit_written answers
+    std::int64_t owed = 0;                  ///< what count_audit_owed answers
+    std::string secret = kSecret;           ///< the credential bytes open_credential gives
     int connection_reads = 0;
     int credential_opens = 0;
     std::optional<std::int64_t> opened_revision;
@@ -94,6 +100,8 @@ public:
     bool open() const override { return is_open; }
     RequestResult<std::vector<std::string>> expire_due(std::size_t) override {
         note("expire");
+        if (expire_error)
+            return std::unexpected(*expire_error);
         return std::vector<std::string>{};
     }
     RequestResult<ReclaimCounts> reclaim_expired(std::size_t, const LeaderFence& f) override {
@@ -105,6 +113,8 @@ public:
                                                            std::chrono::seconds) override {
         note("claim");
         last_fence = f;
+        if (claim_error)
+            return std::unexpected(*claim_error);
         if (queue.empty())
             return std::optional<RequestRecord>{};
         auto r = queue.front();
@@ -136,14 +146,14 @@ public:
                                            std::string_view result) override {
         note("late");
         late.emplace_back(std::string{token}, std::string{result});
-        return true;
+        return late_result;
     }
     RequestResult<bool> mark_audit_written(std::string_view, std::int32_t attempt_no) override {
         note("mark");
         marked.push_back(attempt_no);
-        return true;
+        return mark_result;
     }
-    RequestResult<std::int64_t> count_audit_owed() const override { return 0; }
+    RequestResult<std::int64_t> count_audit_owed() const override { return owed; }
     std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
         ++const_cast<FakeBackend*>(this)->connection_reads;
         return conn;
@@ -156,7 +166,7 @@ public:
         note("open_credential");
         if (credential_error)
             return std::unexpected(*credential_error);
-        const std::string text = kSecret;
+        const std::string text = secret;
         yuzu::server::SecureBuffer buf(text.size());
         std::copy(text.begin(), text.end(), buf.data());
         return OpenedCredential{std::move(buf), 0, 0, 0, text.size()};
@@ -186,9 +196,12 @@ public:
 class FakeAuthority final : public SubmitterAuthority {
 public:
     AuthorityVerdict verdict = AuthorityVerdict::Permitted;
+    bool throws = false;
     mutable std::string asked;
     AuthorityVerdict check(std::string_view submitter) const override {
         asked = std::string{submitter};
+        if (throws)
+            throw std::runtime_error("authority blew up");
         return verdict;
     }
 };
@@ -614,6 +627,12 @@ TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
     check(C::Ambiguous, T::Definite, S::NeedsResolution, "ambiguous_send", 0s);
     check(C::EffectAssumed, T::EffectAssumed, S::NeedsResolution, "effect_assumed", 0s);
     check(C::kCount, T::Definite, S::NeedsResolution, "ambiguous_send", 0s);
+    // The attempt's result names what happened: a read whose send may have landed is not
+    // recorded as "no effect".
+    CHECK(map_result(C::ReadFailed, T::Ambiguous).result == "read_failed");
+    CHECK(map_result(C::ReadFailed, T::EffectAssumed).result == "read_failed");
+    CHECK(map_result(C::ReadFailed, T::NotSent).result == "not_sent");
+    CHECK(map_result(C::NoEffect, T::Definite).result == "no_effect");
 }
 
 TEST_CASE("sender: the table applies end to end for a definite answer", "[outbound_sender]") {
@@ -904,4 +923,163 @@ TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a
     CHECK(text.find(*wire_key) == std::string::npos);
     CHECK(text.find("alice") == std::string::npos);
     CHECK(text.find("status class 5xx") != std::string::npos);
+}
+
+TEST_CASE("sender: an exception before the intent holds the request and sends nothing",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.authority.throws = true;
+    CHECK_NOTHROW(rig.tick());
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("intent"));
+    CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+    CHECK(rig.backend.settles.empty());
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "internal_error");
+    CHECK(rig.counter(kRefused, "reason", "internal_error") == 1.0);
+}
+
+TEST_CASE("sender: a credential the header cannot carry ends the request dead before the intent",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.backend.secret = "bad\tsecret"; // a control byte is not a visible ASCII credential
+    rig.tick();
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("intent"));
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::Dead);
+    CHECK(rig.backend.releases[0].reason == "inject_failed");
+    CHECK(rig.counter(kRefused, "reason", "inject_failed") == 1.0);
+}
+
+TEST_CASE("sender: housekeeping and claim errors are survived and never send",
+          "[outbound_sender]") {
+    SECTION("expire_due fails: the tick still reclaims and claims") {
+        Rig rig;
+        rig.backend.expire_error = Err::DbError;
+        CHECK(rig.tick() == 1);
+        CHECK(rig.logged("reclaim"));
+        CHECK(rig.transport.sends == 1);
+    }
+    SECTION("reclaim_expired fails: the tick still claims, and counts no reclaim") {
+        Rig rig;
+        rig.backend.reclaim = std::unexpected(Err::DbError);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 1);
+        CHECK(rig.counter("yuzu_server_outbound_reclaimed_total", "kind", "unsent") == 0.0);
+    }
+    SECTION("claim_next fails: nothing is attempted and nothing is sent") {
+        Rig rig;
+        rig.backend.claim_error = Err::DbError;
+        CHECK(rig.tick() == 0);
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.releases.empty());
+        CHECK(rig.backend.settles.empty());
+    }
+}
+
+TEST_CASE("sender: a release that fails or is stale writes no audit row and sends nothing",
+          "[outbound_sender]") {
+    SECTION("a hold whose release errors") {
+        Rig rig;
+        rig.backend.conn->paused = true;
+        rig.backend.release_result = std::unexpected(Err::DbError);
+        CHECK_NOTHROW(rig.tick());
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.rows.empty());
+        CHECK(rig.counter(kRefused, "reason", "connection_paused") == 1.0); // the counter is first
+    }
+    SECTION("a denial whose release is stale (false): no audit row, nothing marked") {
+        Rig rig;
+        rig.authority.verdict = AuthorityVerdict::Denied;
+        rig.backend.release_result = false;
+        rig.tick();
+        CHECK(rig.rows.empty());
+        CHECK(rig.backend.marked.empty());
+    }
+    SECTION("a denial whose audit row cannot be stored leaves audit_owed set") {
+        Rig rig;
+        rig.authority.verdict = AuthorityVerdict::Denied;
+        rig.fail_action = "outbound.request.authorization_revoked";
+        rig.tick();
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].audit_owed);
+        CHECK(rig.backend.marked.empty());
+    }
+}
+
+TEST_CASE("sender: leadership lost after the claim writes nothing", "[outbound_sender]") {
+    SECTION("before the intent: no intent, no send, no release") {
+        Rig rig;
+        rig.backend.on_claim = [&rig] {
+            rig.fence = std::nullopt;
+        };
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK_FALSE(rig.logged("intent"));
+        CHECK(rig.backend.releases.empty());
+        CHECK(rig.backend.settles.empty());
+    }
+    SECTION("before a release: the hold is counted but the claim is left to expire") {
+        Rig rig;
+        rig.backend.conn->paused = true;
+        rig.backend.on_claim = [&rig] {
+            rig.fence = std::nullopt;
+        };
+        rig.tick();
+        CHECK(rig.backend.releases.empty());
+        CHECK(rig.rows.empty());
+        CHECK(rig.counter(kRefused, "reason", "connection_paused") == 1.0);
+    }
+}
+
+TEST_CASE("sender: a late result or an audit mark that fails does not throw or change the count",
+          "[outbound_sender]") {
+    SECTION("the late result is not stored after a stale settle: still counted") {
+        Rig rig;
+        rig.backend.settle_result = false;
+        rig.backend.late_result = std::unexpected(Err::DbError);
+        CHECK_NOTHROW(rig.tick());
+        CHECK(rig.backend.late.size() == 1);
+        CHECK(rig.counter("yuzu_server_outbound_stale_settlements_total") == 1.0);
+    }
+    SECTION("mark_audit_written fails after the outcome row: the settle stands, nothing re-sent") {
+        Rig rig;
+        rig.backend.mark_result = std::unexpected(Err::DbError);
+        CHECK_NOTHROW(rig.tick());
+        CHECK(rig.transport.sends == 1);
+        CHECK(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.marked.size() == 1);
+        CHECK(rig.backend.releases.empty());
+    }
+}
+
+TEST_CASE("sender: the metrics are seeded at zero before any tick, and the audit_owed gauge "
+          "follows the store",
+          "[outbound_sender][metrics]") {
+    Rig rig;
+    // Read from the serialised registry, never through counter()/gauge(): a lookup creates a
+    // missing series at 0, so it would pass with the seed loop deleted.
+    const std::string text = rig.metrics.serialize();
+    for (std::size_t i = 0; i < kSendRefusalCount; ++i)
+        CHECK(text.find(std::string{kRefused} + "{reason=\"" +
+                        std::string{send_refusal_name(static_cast<SendRefusal>(i))} + "\"} 0") !=
+              std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_stale_settlements_total 0") != std::string::npos);
+    for (const char* kind : {"unsent", "ambiguous"})
+        CHECK(text.find(std::string{"yuzu_server_outbound_reclaimed_total{kind=\""} + kind +
+                        "\"} 0") != std::string::npos);
+    for (const char* label : {"2xx", "3xx", "4xx", "5xx", "none"})
+        CHECK(text.find(std::string{"yuzu_server_outbound_send_status_class_total{class=\""} +
+                        label + "\"} 0") != std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_audit_owed 0") != std::string::npos);
+
+    rig.backend.queue.clear();
+    rig.backend.owed = 4;
+    rig.tick();
+    CHECK(rig.metrics.serialize().find("yuzu_server_outbound_audit_owed 4") != std::string::npos);
+    rig.backend.owed = 1;
+    rig.tick();
+    CHECK(rig.metrics.serialize().find("yuzu_server_outbound_audit_owed 1") != std::string::npos);
 }

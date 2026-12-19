@@ -4,7 +4,7 @@
 /// The outbound sender, part 1 (PR 1.6): claims a queued request on the leader, repeats every
 /// send-time check on the claimed row, opens the credential, renders, records a durable send
 /// intent, sends once through the transport, classifies the answer and settles it. It recovers a
-/// claim a crash left behind and never sends a request twice.
+/// claim a crash left behind and does not repeat a mutation whose send may already have started.
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; reauthorise on one
 /// snapshot of the connection; re-validate the row; open the credential; render; prepare and
@@ -14,9 +14,10 @@
 /// ambiguous.
 ///
 /// THIS PR'S RESULT TABLE IS CONSERVATIVE (outbound_sender.cpp, `map_result`): one table for every
-/// guarantee class, so nothing is sent twice by this PR alone. Retry-After is not honoured. A
-/// not-sent, no-effect, throttled or read-failed result goes back to retry_wait for every class
-/// and is sent again; only an ambiguous send is never repeated. The per-class handling is PR 1.7.
+/// guarantee class. Retry-After is not honoured. A not-sent, no-effect, throttled or read-failed
+/// result goes back to retry_wait for every class and is sent again (a read whose send was
+/// ambiguous is repeated too: a read is retry-safe); an ambiguous or effect-assumed mutation goes
+/// to needs_resolution and is never repeated. The per-class handling is PR 1.7.
 ///
 /// Vendor response text never reaches an audit row, a log line, a metric label or an error string:
 /// only fixed reason names and the numeric status class. A request's variables, its caller key,
@@ -153,7 +154,8 @@ enum class AuthorityVerdict : std::uint8_t {
 
 /// Is the principal that submitted a request still allowed to have it sent? The securable that
 /// will answer this arrives with the submit surface (PR 1.8); until then server.cpp wires "the
-/// principal still holds the Administrator role" (the first release is administrator-only).
+/// principal still holds the Administrator role on an active account" (the first release is
+/// administrator-only).
 class SubmitterAuthority {
 public:
     virtual ~SubmitterAuthority() = default;

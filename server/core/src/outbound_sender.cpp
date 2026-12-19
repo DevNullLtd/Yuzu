@@ -336,7 +336,8 @@ private:
             return BeforeSend::Stop;
         }
         // A send that cannot finish inside its claim is held before the intent: the claim is
-        // released and the held audit row is written, but no intent audit row and no attempt row. The same check runs again after the intent.
+        // released and the held audit row is written, but no intent audit row and no attempt
+        // row. The same check runs again after the intent.
         if (!claim_has_room())
             return refuse(SendRefusal::ClaimTooShort);
         if (!audit(kIntentAction, "attempted", base_detail()))
@@ -583,6 +584,10 @@ SettleSpec map_result(ContractOutcome outcome, SendOutcome transport) {
     case ContractOutcome::ReadFailed:
         if (transport == SendOutcome::NotSent)
             hold("not_sent", reason::kNotSent);
+        else if (outcome == ContractOutcome::ReadFailed)
+            // A read whose transport answer was ambiguous or effect-assumed: retry-safe for a
+            // read, but the attempt must not say "no effect" about a send that may have landed.
+            hold("read_failed", reason::kNoEffect);
         else
             hold("no_effect", reason::kNoEffect);
         return spec;

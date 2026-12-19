@@ -41,9 +41,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
-    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_connection_store"))
+    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_connection_store",
+    "auth"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
-    "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_connection_store"))
+    "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_connection_store",
+    "test_rbac_account_lifecycle_guard"))
 
 # name, file, [(old, new)]
 MUTANTS = [
@@ -113,20 +115,31 @@ MUTANTS = [
          "            return;\n        }\n        const auto settled")]),
     ("27-pre-intent-claim-room-check-removed", "outbound_sender.cpp", [
         ("        if (!claim_has_room())\n            return refuse(SendRefusal::ClaimTooShort);\n", "")]),
+    ("28-submitter-active-account-check-removed", "auth.cpp", [
+        ('        note_lifecycle_store_failure("grant_read");\n        return std::nullopt;\n    }\n    return *active;',
+         '        note_lifecycle_store_failure("grant_read");\n        return std::nullopt;\n    }\n    return true;')]),
+    ("29-read-whose-send-may-have-landed-labelled-no-effect", "outbound_sender.cpp", [
+        ("else if (outcome == ContractOutcome::ReadFailed)", "else if (false)")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
-    ("15-mismatch-sink-unwired", "outbound_connection_store_->set_binding_mismatch_sink(",
-     "static_cast<void>(", "check14"),
+    ("15-mismatch-sink-unwired", "outbound_connection_store_->set_binding_mismatch_sink(\n",
+     "static_cast<void>(\n", "check14"),
     ("21-join-order-swapped",
      "        if (outbound_sender_thread_.joinable())\n            outbound_sender_thread_.join();\n        outbound_sender_.reset();",
      "        outbound_sender_.reset();\n        if (outbound_sender_thread_.joinable())\n            outbound_sender_thread_.join();",
      "check16"),
+    ("30-sender-thread-started-without-the-recheck",
+     "if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {\n                outbound_sender_thread_",
+     "if (true) {\n                outbound_sender_thread_", "check16"),
+    ("31-mismatch-sink-not-cleared-in-stop",
+     "            outbound_connection_store_->set_binding_mismatch_sink({});\n", "", "check16"),
 ]
 
 
 def hashes():
-    files = [REPO / SRC / "server.cpp"] + sorted((REPO / SRC).glob("outbound_*"))
+    files = [REPO / SRC / "server.cpp", REPO / SRC / "auth.cpp"]
+    files += sorted((REPO / SRC).glob("outbound_*"))
     files += [REPO / t for t in TESTS]
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
