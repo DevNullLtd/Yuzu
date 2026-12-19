@@ -225,23 +225,24 @@ mapped_drive_rows(const std::vector<MappedDrive>& drives) {
 /// `arp|iface|ip|mac|type`.
 [[nodiscard]] inline std::string format_arp_row(std::string_view iface, std::string_view ip,
                                                 std::string_view mac, std::string_view type) {
-    return std::format("arp|{}|{}|{}|{}", iface, ip, mac, type);
+    return std::format("arp|{}|{}|{}|{}", yuzu::shared::row_field(iface),
+                       yuzu::shared::row_field(ip), yuzu::shared::row_field(mac), type);
 }
 
 /// `cache_entry|name|type|0|`, the Windows resolver-cache row.
 [[nodiscard]] inline std::string format_cache_entry_row(std::string_view name,
                                                         std::string_view type) {
-    return std::format("cache_entry|{}|{}|0|", name, type);
+    return std::format("cache_entry|{}|{}|0|", yuzu::shared::row_field(name), type);
 }
 
 /// `cache_entry|line`, one line of `resolvectl cache`.
 [[nodiscard]] inline std::string format_cache_line_row(std::string_view line) {
-    return std::format("cache_entry|{}", line);
+    return std::format("cache_entry|{}", yuzu::shared::row_field(line));
 }
 
 /// `dns_stats|line`, one cache-statistics line.
 [[nodiscard]] inline std::string format_dns_stats_row(std::string_view line) {
-    return std::format("dns_stats|{}", line);
+    return std::format("dns_stats|{}", yuzu::shared::row_field(line));
 }
 
 // ── Windows adapters / ip_addresses / dns_servers rows ───────────────────

@@ -276,6 +276,29 @@ TEST_CASE("network_config adapter, ip and dns rows keep their field count", "[pl
     CHECK(nc::format_dns_row("system", "10.0.0.2", "IPv4") == "dns|system|10.0.0.2|IPv4");
 }
 
+TEST_CASE("network_config arp, cache_entry and dns_stats rows keep their field count",
+          "[plugin][row][8152]") {
+    namespace nc = yuzu::network_config;
+    const auto a = nc::format_arp_row(kHostile, kHostile, kHostile, "dynamic");
+    CHECK(single_line(a));
+    CHECK(delimiters(a) == 4);
+    // Windows shape: name, type, 0 and an empty fifth cell
+    const auto w = nc::format_cache_entry_row(kHostile, "A");
+    CHECK(single_line(w));
+    CHECK(delimiters(w) == 4);
+    CHECK(w.rfind("cache_entry|a\\|b forged\\|row \\|x|A|0|", 0) == 0);
+    // Linux shape: one text cell
+    const auto l = nc::format_cache_line_row(kHostile);
+    CHECK(single_line(l));
+    CHECK(delimiters(l) == 1);
+    const auto st = nc::format_dns_stats_row(kHostile);
+    CHECK(single_line(st));
+    CHECK(delimiters(st) == 1);
+    CHECK(nc::format_cache_line_row("x\\") == "cache_entry|x/");
+    CHECK(nc::format_arp_row("eth0", "10.0.0.1", "aa:bb:cc:dd:ee:ff", "static") ==
+          "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|static");
+}
+
 TEST_CASE("installed_apps user_app row covers the system and brew tags", "[plugin][row][wp11]") {
     namespace ia = yuzu::installed_apps::parsers;
     for (const char* tag : {"system", "brew"}) {
