@@ -6,6 +6,7 @@
  * agent-core. Portable, with no Windows type, so both are tested on every OS.
  */
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,11 @@ namespace yuzu::agent::win::detail {
 /// mutex. For a namespace-scope reference, one per read.
 inline SingleFlightSlot& new_slot() {
     return *new SingleFlightSlot;
+}
+
+/// errno of a call that failed or answered short; EIO when it set none.
+inline int failed_errno() noexcept {
+    return errno != 0 ? errno : EIO;
 }
 
 /// The line a read writes when it returns after its caller gave up on it, so an operator can tell

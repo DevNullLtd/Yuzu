@@ -62,6 +62,7 @@
 #include <span>
 #include <unordered_map>
 
+#include <bounded_wait.hpp>          // time_budget_spent (agents/shared)
 #include <win_thread_error_mode.hpp> // agents/shared
 
 #include "guard_win_handle.hpp"
@@ -429,7 +430,7 @@ FileNames read_names_raw(const std::string& volume, const std::vector<NtfsFileId
     std::vector<BYTE> buf(kNamesBufferBytes);
     ParentCache parents;
     const auto stop_now = [started, deadline] {
-        return detail::names_budget_spent(started, deadline, std::chrono::steady_clock::now());
+        return yuzu::shared::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
     };
     FileNames out = detail::resolve_names(
         ids, stop_now,
