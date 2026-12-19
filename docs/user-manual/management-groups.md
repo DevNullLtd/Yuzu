@@ -48,6 +48,7 @@ When RBAC is enabled, what a user sees in an agent list depends on the permissio
 - That narrowing applies only if the group-scoped role itself carries `Infrastructure:Read`. A user whose only grant is a group-scoped `Operator` role is refused (`403`, `Infrastructure:Read`) and is not shown the group's agents.
 - A leftover row of a built-in role other than `Operator` or `Viewer` shows its holder no agents: no route can create one, and the server grants nothing through one written to the database (see "Leftover rows of other built-in roles" below).
 - `/api/agents` and the dashboard device list require the global `Infrastructure:Read` permission, so they do not narrow by group-scoped role: a caller without that permission is refused (`403`).
+- The tag reads that answer for the whole fleet (`POST /api/v1/tags/query`, `GET /api/v1/tag-compliance` and the MCP tool `search_agents_by_tag`) admit a caller whose `Tag:Read` is held through a group and list only the agents inside that group's subtree. The single-agent tag reads (`GET /api/v1/tags`, `get_tags`) and the **Compliance by tag** dashboard panel still need a global `Tag:Read`.
 
 > **When RBAC is disabled (the default posture):** management-group role
 > assignments are **not** consulted. Every authenticated user sees the full

@@ -62,6 +62,13 @@ call together.
 
 - At most one thread per function is ever abandoned.
 - Recovery is automatic: the worker releases the slot when the OS call returns.
+- Update (2026-12-15): a worker that returns after its caller gave up writes one line. `release()` reports whether
+  the slot was abandoned, read under the slot's own mutex so it cannot race a caller timing out, and the driver
+  takes an optional late-return callable that it calls once on the worker when it was. The shared bounded read
+  (`run_bounded_read`) supplies one that logs `<read>: the abandoned read returned after <n> ms`: the read's name and
+  the elapsed time, owned by value because the worker outlives the caller's frame, and never a path, a handle or an
+  id. An operator can tell a read that stayed blocked from one that recovered. The line is written at information
+  level; a callable that throws does not compile.
 - The agent-core reads in D6 wait behind a healthy call, inside their own deadline. Several callers
   can want the same read (operator dispatch, Echo, daily sync), and an immediate `Busy` would turn
   a healthy overlap into a degraded answer on an unchanged host.
@@ -77,9 +84,11 @@ call together.
   wait behind another file's hash would spend the caller's budget and mark a healthy slot abandoned.
   Reversal: switch the call to `SlotWait::within_deadline`.
 - Update (2026-12-15): a setup that fails on the calling thread (an allocation that throws, or ops that
-  cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
-  `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
-  The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+  cannot be built) is `Rejected` in `hash_file_handle_bounded`, in `read_tag_ea_bounded` and
+  `write_tag_ea_bounded`, and in `write_file_content`: no worker starts, and a handle call's duplicate closes
+  on the calling thread. The tag attribute calls wait behind a healthy call inside their own deadline
+  (`SlotWait::within_deadline`); `write_file_content` answers `Busy` at once, since one write runs for as long
+  as its bytes need.
 - Update (2026-12-16, ADR-3012): `read_open_descriptors` on Windows also uses a probe lane, one thread
   per listing that runs the queries on each duplicated handle. A query that does not answer inside its
   stall wait parks that thread and the listing starts another; at most 32 threads are parked across
@@ -151,8 +160,19 @@ call together.
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp` and the `win_*.hpp` headers only. It does not include
-  `bounded_single_flight.hpp`.
+  `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
+  `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
+  `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
+  action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
+  single-flight slot and never destroyed, so it outlives every plugin image that touches it. Its two exported
+  functions take no default argument and no `std::function`, and an id that names no action is not admitted.
+- The Windows ProfileList and the `HKEY_USERS` subkey names are one read, `read_profile_list`: the walk of the list
+  and a checked listing of the hive names, whose error is empty exactly when two consecutive walks listed the same
+  names. The certificates plugin calls nothing else for them (`tests/test_bounded_os_call_lexical.py` refuses the
+  unbounded helpers there). The plugins that still reach them through `enumerate_profile_list`,
+  `enumerate_hku_subkeys_checked` or `with_user_hive` are `autoruns`, `echo`, `file_search`, `installed_apps`,
+  `license_scan`, `msi_packages`, `privacy_permissions`, `registry`, `virtualization` and `vuln_scan`: each moves to
+  the bounded read in its own change.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -171,10 +191,15 @@ call together.
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
   `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
-  `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
-  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
-  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
-  directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
+  `read_file_content_chunk` in a plugin (its allow-list names three files of the certificates plugin:
+  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, `certificates_scan_win.cpp`,
+  the Windows shell of `scan` (ADR-3010), and `protocols_reader.cpp`, which reads the protocol configuration
+  files and types a directory by one byte; and three files of the `files` plugin: `files_actions.cpp`, and
+  `file_search_posix.cpp` and `file_search_win.cpp`, the two OS shells that take a matched file's digest; a
+  plugin that reads a file's content adds its file to the gate, on purpose).
+- `write_file_content` (`file_content_write.hpp`) is the one write of a file's content. The gate allow-lists one
+  plugin file for it, `files/src/files_actions.cpp`, and refuses in that file a direct write of its own
+  (`ofstream`, `write_file_atomic`, a `std::filesystem` rename, remove, create-directory or copy): gate rule (o).
 - The gate allow-lists no plugin for `hash_file_handle_bounded`, `read_tag_ea_bounded` or
   `write_tag_ea_bounded`: the file that first names one adds itself to the gate, on purpose, in the change
   that adds the consumer. Over `win_file_ea.hpp` and `win_file_ea.cpp` the gate also refuses a privilege or
@@ -211,6 +236,7 @@ call together.
 | `read_volumes` | `win_volumes.hpp` | `kVolumesDeadline` | 15000 ms | `g_volumes_slot` | the whole walk: the volume names (up to 256) and, for each volume, its mount points, filesystem and backing-drive extents (up to 32) |
 | `read_volume_names` | `win_volumes.hpp` | `kVolumeNamesDeadline` | 5000 ms | `g_names_slot` (in `win_volumes.cpp`, apart from `g_volumes_slot`) | the listing of up to 256 volume names and their mount points; it opens no volume, so a dead volume cannot hold it |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
+| `read_profile_list` | `win_profile_list_read.hpp` | `kProfileListDeadline` | 10000 ms | `g_profile_list_slot` | the ProfileList walk up to its record cap and the two walks of the `HKEY_USERS` names |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
@@ -281,6 +307,20 @@ refused. The refused-mount list is a test of spelling (on macOS folded by the NF
 entry judged in both its Data-volume spellings), so the reader keeps the D7 residual for a mount nobody listed and
 for a spelling that fold does not equate: a hang on a mount nothing refused abandons the worker and holds
 `g_content_slot` until the OS returns, and every call in between answers `Abandoned`.
+
+`yuzu::agent::write_file_content` (`agents/core/include/yuzu/agent/file_content_write.hpp`, `g_write_slot`) is
+the one bounded write of a file's content, on every OS: replace, exclusive create, append, or a new temporary file
+or directory. Its deadline is `file_write_deadline(bytes)`: `kFileWriteBaseDeadline` (5000 ms) plus the bytes at
+`kFileWriteFloorBytesPerSecond` (4 MiB/s). One deadline covers the open of the parent directory (no link or
+reparse point followed at any component; no refused mount on Linux and macOS, a fixed local volume on Windows),
+the stamp checks, the writes, the flush and the rename. A second write while one is in flight answers `Busy` at
+once. The worker starts no chunk and no rename at or after its stop point, three quarters of the deadline. Two
+operations read the stop point once instead: an append before its first byte, so its later chunks can be written
+after the caller stopped waiting, and a temporary entry before its create. After `TimedOut`, a replaced target
+holds either the complete old content or the complete new content, and which is not known. A newly created target
+is written at its own name: part of it can be there while the worker is blocked, and it is absent or complete once
+the worker ends. An append may have added some or all of the bytes or may still add them, and a temporary entry
+may remain. `Busy`, `Abandoned` and `Rejected` started no write. The caller's content caps bound the bytes.
 
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
@@ -388,6 +428,13 @@ not measured. Windows: not measured. A cold file and a spinning disk are not mea
 - File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
   refused).
 - The reconnect thread-pool join.
+- Three reads the certificates plugin makes on its action thread, under the action's cooperative deadline and
+  never interrupted, so a call that blocks overshoots the deadline by its own duration: the mount table
+  (`read_mount_table`, shared with the file search; the kernel's table, no path an operator named), the four
+  known-folder lookups of the Windows scan (`SHGetKnownFolderPath` for ProgramData, Program Files, Program Files
+  (x86) and the Windows directory: fixed local folders) and the walker's directory listings (a network mount is refused
+  before a listing opens it, so only a dead filesystem of another kind can block one; the action's stop is asked between
+  entries). ADR-3010 D7 states each.
 - The busy-worker and queue-depth metric.
 - The `disk_actions` `smart` action's `DeviceIoControl` reads.
 - Blocking plugin calls not in the D6 table, for example the firewall plugin's own
@@ -402,8 +449,8 @@ not measured. Windows: not measured. A cold file and a spinning disk are not mea
 | `discovery/src/discovery_plugin.cpp` | 1 |
 | `echo/src/echo_mapdrive_collector.cpp` | 1 |
 | `echo/src/echo_registry_source.cpp` | 2 |
-| `file_search/src/file_search_shell.cpp` | 1 |
-| `file_search/src/file_search_win.cpp` | 1 |
+| `files/src/file_search_shell.cpp` | 1 |
+| `files/src/file_search_win.cpp` | 1 |
 | `installed_apps/src/installed_apps_pkgdb_read.hpp` | 1 |
 | `ioc/src/ioc_plugin.cpp` | 1 |
 | `power_health/src/power_health_plugin.cpp` | 10 |

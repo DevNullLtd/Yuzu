@@ -42,26 +42,28 @@ namespace cd = ::yuzu::certificates_discover;
 
 /// The decode of one object: the decoder of its kind. SHA-1 for an OpenPGP fingerprint is libcrypto's, injected. The
 /// decoders of the relative kinds leave `kind` to the caller: it is stamped here, the one place a kind picks a decoder.
+/// The two signed kinds read their SignedData under `budget`, the caller's: the slice driver's for one delivered object,
+/// the file's for a sniff of its bytes. No decoder builds a budget.
 [[nodiscard]] inline sc::ObjectRecord decode_object(sc::Kind kind, std::span<const unsigned char> bytes,
-                                                    std::optional<std::int64_t> as_of) {
+                                                    std::optional<std::int64_t> as_of, sc::Budget& budget) {
     const auto stamped = [kind](sc::ObjectRecord rec) {
         rec.kind = kind;
         return rec;
     };
     switch (kind) {
     case sc::Kind::x509:
-        return ::yuzu::certificates_x509::decode_x509(bytes, as_of);
+        return ::yuzu::cert_x509::decode_x509(bytes, as_of);
     case sc::Kind::ssh_cert:
     case sc::Kind::ssh_key:
         return sc::decode_ssh(bytes);
     case sc::Kind::openpgp:
         return sc::decode_openpgp(bytes, [](std::span<const unsigned char> d) {
-            return ::yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
+            return ::yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
         });
     case sc::Kind::crl:
         return stamped(sc::decode_crl(bytes));
     case sc::Kind::ctl:
-        return stamped(sc::decode_ctl(bytes));
+        return stamped(sc::decode_ctl(bytes, budget));
     case sc::Kind::csr:
         return stamped(sc::decode_csr(bytes));
     case sc::Kind::attr_cert:
@@ -69,7 +71,7 @@ namespace cd = ::yuzu::certificates_discover;
     case sc::Kind::ocsp_response:
         return stamped(sc::decode_ocsp_response(bytes));
     case sc::Kind::timestamp_token:
-        return stamped(sc::decode_timestamp_token(bytes));
+        return stamped(sc::decode_timestamp_token(bytes, budget));
     case sc::Kind::cvc:
         return stamped(sc::decode_cvc(bytes));
     case sc::Kind::jwk: {
@@ -152,13 +154,14 @@ namespace detail {
     return std::nullopt;
 }
 
-[[nodiscard]] inline cd::ParsedFile parse_ssh_file(const std::string& name, std::string_view bytes, bool by_name) {
+[[nodiscard]] inline cd::ParsedFile parse_ssh_file(const std::string& name, std::string_view bytes, bool by_name,
+                                                   sc::Budget& budget) {
     cd::ParsedFile out;
     const sc::SshGrammar grammar = ssh_grammar_of(detail::ascii_lower(name)).value_or(sc::SshGrammar::bare_keys);
     const std::string_view format = grammar == sc::SshGrammar::authorized_keys ? "ssh_authorized_keys"
                                     : grammar == sc::SshGrammar::known_hosts   ? "ssh_known_hosts"
                                                                                 : "ssh_public_key";
-    auto parsed = sc::parse_ssh_text(bytes, grammar, cd::kMaxCertsPerContainer);
+    auto parsed = sc::parse_ssh_text(bytes, grammar, budget);
     for (auto& o : parsed.objects) {
         cd::FileObject f = detail::object_of(o.blob, o.kind, o.offset, std::nullopt, format, false);
         for (auto& p : o.props)
@@ -169,25 +172,34 @@ namespace detail {
         cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
     if (parsed.unknown_type != 0)
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-    if (parsed.capped)
-        cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+    if (parsed.capped) // the lines read are kept: a text of public keys has no secret to check for
+        cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
     // a key file named for keys that holds prose: said, not skipped (bare keys are the only grammar with other text)
     if (by_name && out.objects.empty() && out.gaps.empty() && parsed.other_lines != 0)
         out.gaps.push_back({"unsupported", "format_unsupported"});
     return out;
 }
 
-/// `scratch` receives the de-armored bytes of the public blocks, in a wiping buffer.
-[[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, yuzu::shared::SecretBytes& scratch) {
+/// `scratch` receives the de-armored bytes of the public blocks, in a wiping buffer. A budget that ends the de-armor
+/// or the framing of any stream leaves the secret check unfinished: no object is delivered from the file and the gap
+/// is the budget's reason, never `unreadable_file` (ADR-3010 D4).
+[[nodiscard]] inline cd::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name, yuzu::shared::SecretBytes& scratch,
+                                                       sc::Budget& budget) {
     cd::ParsedFile out;
+    const auto cut = [&] { cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))}); };
     const bool binary = sc::openpgp_public_magic(bytes);
     std::vector<std::span<const unsigned char>> streams;
     if (binary) {
         streams.push_back(detail::bytes_of(bytes));
     } else {
         std::vector<sc::ArmorBlock> blocks;
-        if (!sc::dearmor_public_blocks(bytes, scratch, blocks))
+        if (!sc::dearmor_public_blocks(bytes, scratch, blocks, budget)) {
+            if (budget.stopped() != sc::BudgetStop::none) {
+                cut();
+                return out;
+            }
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); // a block refused: no object from it
+        }
         for (const auto& b : blocks)
             if (!b.refused)
                 streams.push_back(detail::bytes_of(scratch.view()).subspan(b.begin, b.length));
@@ -195,9 +207,13 @@ namespace detail {
     // every stream is framed BEFORE any object is taken from any of them: a secret packet anywhere is no object at all
     std::vector<bool> whole;
     for (const auto s : streams) {
-        const auto framing = sc::frame_openpgp_stream(s);
+        const auto framing = sc::frame_openpgp_stream(s, budget);
         if (framing.secret_seen) {
             cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+            return out;
+        }
+        if (framing.stopped) {
+            cut();
             return out;
         }
         whole.push_back(framing.whole);
@@ -208,7 +224,7 @@ namespace detail {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
-        const auto split = sc::split_openpgp_keyring(streams[i], cd::kMaxCertsPerContainer - std::min(index, cd::kMaxCertsPerContainer));
+        const auto split = sc::split_openpgp_keyring(streams[i], budget);
         for (const auto& c : split.certs)
             out.objects.push_back(detail::object_of(c.bytes, sc::Kind::openpgp,
                                                     binary ? std::optional<std::uint64_t>(c.offset) : std::nullopt, index++,
@@ -217,17 +233,19 @@ namespace detail {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
         if (split.unsupported != 0)
             cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-        if (split.capped)
-            cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+        if (split.capped) {
+            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            break; // the budget is spent: no further stream is split
+        }
     }
     if (by_name && out.objects.empty() && out.gaps.empty() && detail::has_content(bytes))
         out.gaps.push_back({"unsupported", "format_unsupported"});
     return out;
 }
 
-[[nodiscard]] inline cd::ParsedFile parse_keybox_file(std::string_view bytes) {
+[[nodiscard]] inline cd::ParsedFile parse_keybox_file(std::string_view bytes, sc::Budget& budget) {
     cd::ParsedFile out;
-    const auto split = sc::split_keybox(detail::bytes_of(bytes), cd::kMaxCertsPerContainer);
+    const auto split = sc::split_keybox(detail::bytes_of(bytes), budget);
     if (split.secret_seen) {
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
         return out;
@@ -238,22 +256,25 @@ namespace detail {
         cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
     if (split.unsupported != 0)
         cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-    if (split.capped)
-        cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
+    if (split.capped) // blobs past the blob cap are the only cap that is not the budget's
+        cd::detail::push_unique(out.gaps, {"partial", budget.stopped() == sc::BudgetStop::none
+                                                          ? std::string("walk_budget")
+                                                          : std::string(sc::budget_reason(budget.stopped()))});
     return out;
 }
 
 /// The parser of a key file. The format is the caller's: it is never guessed from the name here.
-[[nodiscard]] inline cd::ParsedFile parse_key_file(const std::string& name, std::string_view bytes, KeyFormat format, bool by_name) {
+[[nodiscard]] inline cd::ParsedFile parse_key_file(const std::string& name, std::string_view bytes, KeyFormat format, bool by_name,
+                                                   sc::Budget& budget) {
     switch (format) {
     case KeyFormat::ssh:
-        return parse_ssh_file(name, bytes, by_name);
+        return parse_ssh_file(name, bytes, by_name, budget);
     case KeyFormat::openpgp: {
         yuzu::shared::SecretBytes scratch;
-        return parse_openpgp_file(bytes, by_name, scratch);
+        return parse_openpgp_file(bytes, by_name, scratch, budget);
     }
     case KeyFormat::keybox:
-        return parse_keybox_file(bytes);
+        return parse_keybox_file(bytes, budget);
     }
     return {};
 }
@@ -283,10 +304,10 @@ namespace detail {
 /// keyring), and a file opened by name that holds no key and is not blank is `unsupported`, except a keybox that frames
 /// whole with no key blob (the file GnuPG writes on its first use), which says nothing.
 [[nodiscard]] inline cd::FileParser key_dir_parser() {
-    return [](const std::string& name, std::string_view bytes) {
+    return [](const std::string& name, std::string_view bytes, ::yuzu::shared::cert::Budget& budget) {
         const std::string lower = detail::ascii_lower(name);
         const KeyFormat format = ssh_grammar_of(lower) ? KeyFormat::ssh : lower.ends_with(".kbx") ? KeyFormat::keybox : KeyFormat::openpgp;
-        return parse_key_file(name, bytes, format, true);
+        return parse_key_file(name, bytes, format, true, budget);
     };
 }
 

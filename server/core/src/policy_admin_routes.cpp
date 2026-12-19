@@ -244,8 +244,10 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
     // about the caller or the instruction is `denied` (classify_authority_refusal).
     // C-g8-4: `retry` is false for a 503 that a retry cannot clear (no authoriser wired, or an
     // answer with no pair): A4 asks for an honest hint, so those carry none.
+    // `reason` is the closed machine token the answer carries in `error.reason` (empty: none).
     const auto refuse = [&](int status, const std::string& message, std::string_view result,
-                            const std::string& detail_text, bool retry = true) {
+                            const std::string& detail_text, bool retry = true,
+                            std::string_view reason = {}) {
         audit_fn_(req, audit_verb, std::string(result), "policy_fragment",
                   audit_target.empty() ? PolicyStore::peek_fragment_name(yaml_source) : audit_target,
                   detail_text);
@@ -253,6 +255,7 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
         detail::A4ErrorOpts opts;
         if (status == 503 && retry)
             opts.retry_after_ms = kAuthorizationRetryAfterMs;
+        opts.reason = reason;
         res.set_content(detail::a4_error(res, message, opts), "application/json");
         return false;
     };
@@ -276,7 +279,11 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
             std::string detail_text = "reason=" + std::string(cls.reason) + " role=" + n.role;
             if (!a.denial_reason.empty())
                 detail_text += " dispatch_reason=" + audit_token(a.denial_reason);
-            return refuse(status, a.message, cls.result, detail_text);
+            // error.reason: an outage (an unreadable RBAC, kill-switch or four-eyes state) is
+            // `authorization_unavailable`; a 403 carries the dispatch refusal's own token
+            // (`second_person_required`, `forbidden`, ...) when the dry run gave one.
+            return refuse(status, a.message, cls.result, detail_text, /*retry=*/true,
+                          status == 503 ? cls.reason : std::string_view(a.denial_reason));
         }
         if (a.plugin.empty() || a.action.empty())
             return refuse(503, "instruction authorization returned no plugin and action", "error",

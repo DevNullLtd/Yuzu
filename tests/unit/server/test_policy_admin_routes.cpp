@@ -2287,6 +2287,8 @@ TEST_CASE("POST /api/policy-fragments (C-1): an authoriser that cannot answer is
     REQUIRE(outage);
     CHECK(outage->status == 503);
     CHECK(nlohmann::json::parse(outage->body).at("error").at("retry_after_ms") == 5000);
+    CHECK(nlohmann::json::parse(outage->body).at("error").value("reason", "") ==
+          "authorization_unavailable"); // CDX-07: the token four-eyes.md publishes
     CHECK(h.audit_calls.back().result == "error");
     CHECK(h.audit_calls.back().detail == "reason=authorization_unavailable role=check");
     CHECK(stored_fragment_count(store) == 0);
@@ -2300,9 +2302,76 @@ TEST_CASE("POST /api/policy-fragments (C-1): an authoriser that cannot answer is
     REQUIRE(refused);
     CHECK(refused->status == 403);
     CHECK(nlohmann::json::parse(refused->body).at("error").at("retry_after_ms").is_null());
+    CHECK(nlohmann::json::parse(refused->body).at("error").value("reason", "") == "kill_switched");
     CHECK(h.audit_calls.back().result == "denied");
     CHECK(h.audit_calls.back().detail ==
           "reason=instruction_not_authorized role=check dispatch_reason=kill_switched");
+}
+
+// CDX-07: docs/user-manual/four-eyes.md "Refusals while you author" publishes the tokens; the
+// refusal now carries them in `error.reason`, not only in the text and the audit detail.
+TEST_CASE("POST /api/policy-fragments (four-eyes): a second-person refusal answers 403 with "
+          "error.reason=second_person_required, an unreadable four-eyes state 503 with "
+          "authorization_unavailable",
+          "[compliance][admin][pg][authoring][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        auto a = authority_refused(403, "instruction x (p.a): second person required");
+        a.denial_reason = "second_person_required";
+        return a;
+    });
+    auto refused = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(refused);
+    CHECK(refused->status == 403);
+    CHECK(nlohmann::json::parse(refused->body).at("error").value("reason", "") ==
+          "second_person_required");
+    CHECK(h.audit_calls.back().result == "denied");
+
+    // The four-eyes state read failed: the authorizer reports an outage (no denial reason), 503.
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return authority_refused(503, "authorization could not be checked, try again");
+    });
+    auto unknown = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(unknown);
+    CHECK(unknown->status == 503);
+    CHECK(nlohmann::json::parse(unknown->body).at("error").value("reason", "") ==
+          "authorization_unavailable");
+    CHECK(stored_fragment_count(store) == 0);
+
+    // The no-pair 503 is a server defect a retry cannot clear: it carries no reason token.
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return authority_ok("p", ""); // no action
+    });
+    auto defect = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(defect);
+    CHECK(defect->status == 503);
+    CHECK_FALSE(nlohmann::json::parse(defect->body).at("error").contains("reason"));
+}
+
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (four-eyes): the same refusal carries "
+          "error.reason=second_person_required",
+          "[pg][policy][admin][snapshot][reapprove][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        auto a = refused_authority(403, "second person required");
+        a.denial_reason = "second_person_required";
+        return a;
+    });
+
+    auto res = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") ==
+          "second_person_required");
+    CHECK(stored_snapshot(r, fid).empty());
 }
 
 TEST_CASE("POST /api/policy-fragments/:id/reapprove (C-1): an authoriser that cannot answer is an "
@@ -2527,6 +2596,11 @@ TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping
     for (const auto reason : {R::Unclassified, R::Ambiguous, R::AnonymousOperator, R::ApprovalRequired,
                               R::SecretNotConfigured, R::SecretUnavailable, R::SecretNotUtf8})
         CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
+    // Four-eyes: an unreadable state is an outage whatever the other reads say (the server
+    // enforces until a read succeeds); a second-person refusal is a definite answer.
+    CHECK(dispatch_denial_is_outage(R::FourEyesStateUnknown, false, false));
+    CHECK(dispatch_denial_is_outage(R::FourEyesStateUnknown, true, true));
+    CHECK_FALSE(dispatch_denial_is_outage(R::SecondPersonRequired, true, true));
 }
 
 TEST_CASE("decide_exec_visible_reads_available (clause 4): availability comes from the reads "
