@@ -2,9 +2,8 @@
 
 /**
  * open_descriptors_linux.hpp -- one Linux process's descriptors over an injected /proc source, and the
- * read of the agent's own /proc/net tables into the socket endpoint join. Split out of
- * open_descriptors.hpp (the umbrella include); the text is unchanged. Portable: the source is fed by
- * fixtures on every host, and only the /proc/net join is POSIX-only.
+ * read of the agent's own /proc/net tables into the socket endpoint join. open_descriptors.hpp includes
+ * it. Portable: the source is fed by fixtures on every host, and only the /proc/net join is POSIX-only.
  */
 
 #include <open_descriptors_model.hpp>

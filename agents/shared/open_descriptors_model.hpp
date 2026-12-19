@@ -2,9 +2,9 @@
 
 /**
  * open_descriptors_model.hpp -- the portable row model of the open descriptor list: kinds, rows,
- * per-process and list outcomes, the budget and the endpoint join. Split out of open_descriptors.hpp
- * (the umbrella include); the text is unchanged. The OS assemblers are open_descriptors_linux.hpp and
- * open_descriptors_macos.hpp, and the Windows one is open_descriptors_win.hpp.
+ * per-process and list outcomes, the budget and the endpoint join. open_descriptors.hpp includes it.
+ * The OS assemblers are open_descriptors_linux.hpp and open_descriptors_macos.hpp, and the Windows one
+ * is open_descriptors_win.hpp.
  */
 
 #include <process_detail.hpp>

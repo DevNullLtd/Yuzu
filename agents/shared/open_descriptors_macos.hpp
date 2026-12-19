@@ -2,8 +2,7 @@
 
 /**
  * open_descriptors_macos.hpp -- one macOS process's descriptors over plain mirrors of the libproc
- * answers. Split out of open_descriptors.hpp (the umbrella include); the text is unchanged. Portable:
- * the source is fed by fixtures on every host.
+ * answers. open_descriptors.hpp includes it. Portable: the source is fed by fixtures on every host.
  */
 
 #include <open_descriptors_model.hpp>
