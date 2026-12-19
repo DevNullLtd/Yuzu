@@ -72,7 +72,7 @@ MUTANTS = [
     ("09-paused-check-removed", "outbound_enqueue_service.cpp", [
         ("if (connection->paused)", "if (false && connection->paused)")]),
     ("10-allowed-check-removed", "outbound_enqueue_service.cpp", [
-        ("if (!allows(*connection, request.pack, request.definition_id))", "if (false)")]),
+        ("if (!connection->allows(request.pack, request.definition_id))", "if (false)")]),
     ("11-schema-probe-removed", "outbound_request_store.cpp", [
         ("if (!schema_sound(lease.get()))", "if (false && !schema_sound(lease.get()))")]),
     ("12-pack-digest-not-bound", "outbound_enqueue_service.cpp", [
