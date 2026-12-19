@@ -138,7 +138,7 @@ call writes its `mcp.<tool>` row.
 - Public HTTPS destinations only; no private-network approval and no proxy.
 - The host check at write time is advisory, as above.
 - No MCP create or replace, and API tokens skip MFA.
-- No test call, and nothing sends a request.
+- No test call, and nothing can submit a request, so nothing is sent.
 - **The plaintext credential stays in memory after a write.** A create or replace body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes

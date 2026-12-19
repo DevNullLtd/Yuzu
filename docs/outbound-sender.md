@@ -196,9 +196,12 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
 - **Restoring a backup or promoting a lagging standby**: the rule that an ambiguous send is never
   repeated lives in the database (the attempt row and the request state). After a restore to a point
   before a send, or a failover to an asynchronous standby that lacks the last commits, a request that
-  was already sent can come back queued and be sent again. Stop the server, or pause the
-  connections, before a restore, expect requests sent after the backup point to be sent again, check
-  the vendor side, and use synchronous commit if a repeat must be impossible. Nothing can submit a
+  was already sent can come back queued and be sent again. Stop every replica before a restore and
+  keep them stopped until the restored queue has been inspected (the pause flag is stored in the
+  database, so a restore reverts it and pausing the connections first does not help). Expect requests
+  sent after the backup point to be sent again and check the vendor side. Synchronous commit applies
+  to failover only: it lowers the chance that a standby lacks the last commits, and does nothing for
+  a restore. Nothing can submit a
   request before PR 1.8, so this matters from that release; it is a prerequisite to settle there.
 - **Upgrading a fleet**: until PR 1.7 and 1.8, upgrade all replicas together or drain the queue
   first. A replica whose pack digest or definition set differs becomes the leader, ends every queued
