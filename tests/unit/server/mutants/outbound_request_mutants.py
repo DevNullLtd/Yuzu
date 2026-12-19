@@ -102,8 +102,8 @@ MUTANTS = [
 ]
 WIRING_MUTANTS = [
     ("21-request-store-not-reset-before-connection-store",
-     "        outbound_request_store_.reset();\n        outbound_connection_store_.reset();", 
-     "        outbound_connection_store_.reset();"),
+     "        outbound_request_store_.reset();\n        // The mismatch sink captures this and the audit throttle: cleared with the store still\n        // alive, as the codec hook is below.\n        if (outbound_connection_store_)\n            outbound_connection_store_->set_binding_mismatch_sink({});\n        outbound_connection_store_.reset();",
+     "        // The mismatch sink captures this and the audit throttle: cleared with the store still\n        // alive, as the codec hook is below.\n        if (outbound_connection_store_)\n            outbound_connection_store_->set_binding_mismatch_sink({});\n        outbound_connection_store_.reset();\n        outbound_request_store_.reset();"),
     ("22-service-reset-after-request-store",
      "        outbound_enqueue_service_.reset();\n        outbound_submit_backend_.reset();\n        outbound_request_store_.reset();",
      "        outbound_request_store_.reset();\n        outbound_enqueue_service_.reset();\n        outbound_submit_backend_.reset();"),

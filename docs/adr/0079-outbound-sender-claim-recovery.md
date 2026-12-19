@@ -2,9 +2,9 @@
 
 - **Status:** Accepted (by merge of the PR that adds it, per `docs/agents/domain.md`, ADR Acceptance
   Convention; no further acceptance gate).
-- **Date:** 2026-12-18
+- **Date:** 2026-12-19
 - **Authors:** jcass931 (platform block `0xxx`; see `docs/adr/README.md`)
-- **Deciders:** the owner. The decisions below were ruled on 2026-12-17 and 2026-12-18.
+- **Deciders:** the owner. The decisions below were ruled between 2026-12-17 and 2026-12-19.
 - **Related:** ADR-0036 (errors are never an empty answer), ADR-0077 (connection store), ADR-0078
   (request store), ADR-2002 (fenced leader election); `docs/outbound-sender.md`,
   `docs/outbound-delivery-contract.md`; issue #9382.
@@ -59,6 +59,9 @@ may already have started to be sent again.
 - An in-flight send is not stopped by a pause, a delete or a shutdown; shutdown can wait about 31
   seconds by design (not asserted on every path; local work such as a CA bundle load can add to it).
 - Vendor text never reaches an audit row, a log or a metric label.
+- Lifetimes: the sender thread is joined first; the binding-mismatch sink and the `SecretCodec`
+  decrypt-failure audit hook (both capture `ServerImpl this` and the audit throttle) are cleared
+  before their store or codec is destroyed. The table is in `docs/outbound-sender.md` (Lifetimes).
 
 ## Accepted limits (owner, 2026-12-19)
 

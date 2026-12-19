@@ -84,11 +84,11 @@ the queue stays empty. What changes on upgrade:
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
   SIEM mapping. Nothing writes them until a request can be submitted. See
   [audit log](audit-log.md).
-- **Shutdown:** stopping the server can wait up to about 31 seconds for a send in flight.
+- **Shutdown:** stopping the server waits for a send in flight; that wait is designed to be about 31 seconds (the 30 second send deadline plus a 500 ms drain wait), not a bound: local work such as a CA bundle load can add to it.
 - **Network:** once requests can be sent, the leader makes outbound HTTPS connections to each
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
-- **Rolling upgrade:** until PR 1.7 and 1.8, upgrade all replicas together or drain the queue first.
+- **Rolling upgrade:** until the releases that add the reconciler and the submit surface (see the outbound sender page), upgrade all replicas together or drain the queue first.
   A changed pack digest or definition ends queued requests `dead`.
 
 See [outbound sender](../outbound-sender.md).

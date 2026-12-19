@@ -191,6 +191,12 @@ enum class RenderFault : std::uint8_t {
 [[nodiscard]] std::expected<std::string, RenderFault>
 canonical_variable_bytes(const RequestDefinition& def, const VariableValues& values);
 
+/// The values `canonical_variable_bytes` wrote into `bytes`, or nullopt when `bytes` is not exactly
+/// a whole number of (name, type name, value) triples, each field a u32 big-endian length and that
+/// many bytes, with names in strictly increasing order (so no name twice). The type names are read
+/// and dropped: `render` checks every value against the definition again. Pure.
+[[nodiscard]] std::optional<VariableValues> decode_canonical_variables(std::string_view bytes);
+
 /// The encoder dispatch render() goes through, public so a test can sweep every position.
 /// PathSegment: one percent-encoded path segment (encode_path_segment). QueryValue: a
 /// percent-encoded query value (encode_query_value). HeaderValue: the text as is, when it holds
@@ -198,12 +204,6 @@ canonical_variable_bytes(const RequestDefinition& def, const VariableValues& val
 /// not to a part). JsonValue: the text as a JSON string literal with its quotes and escapes; text
 /// that is not UTF-8, or holds NUL, is refused. A refusal is `Encode`; a position outside the
 /// enum is `Unimplemented`.
-/// The values `canonical_variable_bytes` wrote into `bytes`, or nullopt when `bytes` is not exactly
-/// a whole number of (name, type name, value) triples, each field a u32 big-endian length and that
-/// many bytes, with names in strictly increasing order (so no name twice). The type names are read
-/// and dropped: `render` checks every value against the definition again. Pure.
-[[nodiscard]] std::optional<VariableValues> decode_canonical_variables(std::string_view bytes);
-
 [[nodiscard]] std::expected<std::string, RenderFault> encode_for(EncoderPosition position,
                                                                  std::string_view text);
 

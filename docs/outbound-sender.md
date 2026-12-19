@@ -71,7 +71,7 @@ active account"; the first release of the engine is administrator-only. A grant 
 deactivation, so the account must also be active (the same active-only account check that sign-in
 sessions use); a federated principal id, which has no local account row, is answered by the grant
 alone. It fails closed: when the grant or the account state cannot be read the request is held, not
-sent. The principal is looked up byte for byte as a `user` principal id. A principal with no
+sent. The check reads the RBAC grant row, not the `role` column of the account, so it gives the same answer whether RBAC enforcement is on or off: a role-column change that leaves the grant row in place does not stop a queued send, so remove the grant. The principal is looked up byte for byte as a `user` principal id. A principal with no
 Administrator grant row is denied, whether or not RBAC enforcement is on: a legacy administrator
 account that has no grant row is denied too. PR 1.8 replaces this check with
 `OutboundRequest:Execute`.
@@ -87,7 +87,7 @@ answer, a throttled answer and a read that failed are sent again after the hold.
 | Delivered | `delivered` | `delivered` |
 | Rejected or authentication failed by the vendor | `dead` | `rejected_by_vendor` |
 | Not sent, a definite no-effect answer, throttled, or a read that failed | `retry_wait`, 60 seconds | `not_sent` or `no_effect`; the attempt's result says `not_sent`, `no_effect`, `throttled` or, for a read whose send may have landed, `read_failed` |
-| Ambiguous, or an effect assumed | `needs_resolution` | `ambiguous_send` or `effect_assumed` |
+| Ambiguous, or an effect assumed | `needs_resolution` | `ambiguous_send` or `effect_assumed`; `sender_exception` when the sender threw after the intent (treated as an ambiguous send) |
 
 ## Recovery
 
@@ -168,6 +168,18 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   success body are covered by the transport tests and the PR 1.7 plan, not by this PR, whose tests
   run the sender over fakes.
 
+## Lifetimes
+
+What the sender and its wiring borrow, and what is cleared or joined before the owner goes
+(`server.cpp`, `stop()`; the seam gate checks 15 and 16 cover the order of the joins and resets).
+
+| Borrower | Borrows | Ended by |
+|---|---|---|
+| The sender thread | the sender, both outbound stores, the audit store, the elector, the transport | joined first, before the sender and the stores are reset |
+| The binding-mismatch sink on the connection store | `ServerImpl this` and the audit throttle | cleared with the store still alive, before the store is reset |
+| The `SecretCodec` decrypt-failure audit hook (set in `server.cpp` for the connection credential) | the audit throttle and `ServerImpl this` | cleared before the codec is destroyed (the hook is set to empty, then the codec is reset) |
+| The submitter authority and the sender backend | the auth manager and the stores | reset after the sender, which uses them |
+
 ## For the operator
 
 - **Network flows**: one outbound HTTPS connection per send, from the server to the connection's
@@ -181,6 +193,13 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   second deadline plus the transport's drain wait). That bound is not asserted on every path, and
   local work such as a CA bundle load can add to it. The transport cannot cancel. The sender thread is
   joined before the request and connection stores are closed.
+- **Restoring a backup or promoting a lagging standby**: the rule that an ambiguous send is never
+  repeated lives in the database (the attempt row and the request state). After a restore to a point
+  before a send, or a failover to an asynchronous standby that lacks the last commits, a request that
+  was already sent can come back queued and be sent again. Stop the server, or pause the
+  connections, before a restore, expect requests sent after the backup point to be sent again, check
+  the vendor side, and use synchronous commit if a repeat must be impossible. Nothing can submit a
+  request before PR 1.8, so this matters from that release; it is a prerequisite to settle there.
 - **Upgrading a fleet**: until PR 1.7 and 1.8, upgrade all replicas together or drain the queue
   first. A replica whose pack digest or definition set differs becomes the leader, ends every queued
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller

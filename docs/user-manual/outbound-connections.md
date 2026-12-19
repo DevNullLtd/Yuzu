@@ -1,8 +1,8 @@
 # Outbound connections
 
 An outbound connection is one HTTPS destination the server may send requests to, with the
-authentication it uses and the request definitions that may be sent through it. **Nothing sends a
-request yet.** This page covers administering connections. There is no dashboard page.
+authentication it uses and the request definitions that may be sent through it. **Nothing can submit a
+request yet, so nothing is sent.** This page covers administering connections. There is no dashboard page.
 
 ## Permissions
 

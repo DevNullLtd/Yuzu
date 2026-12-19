@@ -9548,7 +9548,7 @@ public:
                                      .principal = "system:outbound-connection",
                                      .principal_role = "system",
                                      .action = "outbound_connection.credential.binding_mismatch",
-                                     .target_type = "outbound_connection",
+                                     .target_type = "OutboundConnection",
                                      .target_id = std::to_string(id),
                                      .detail = "credential not sealed for the stored destination",
                                      .result = "denied"});
