@@ -208,8 +208,8 @@ inline std::string field_cause(const RegField& f) {
 
 // ---- os-release --------------------------------------------------------------------------------
 
-/// The value of `field` in /etc/os-release text, one pair of surrounding double quotes removed.
-/// Empty when the field is absent.
+/// The value of `field` in /etc/os-release text, with a trailing CR and one matching pair of
+/// surrounding single or double quotes removed. Empty when the field is absent.
 [[nodiscard]] inline std::string os_release_field(std::string_view content, std::string_view field) {
     std::string prefix(field);
     prefix += '=';
@@ -219,7 +219,9 @@ inline std::string field_cause(const RegField& f) {
         if (!line.starts_with(prefix))
             continue;
         auto val = line.substr(prefix.size());
-        if (val.size() >= 2 && val.front() == '"' && val.back() == '"')
+        if (!val.empty() && val.back() == '\r')
+            val.remove_suffix(1);
+        if (val.size() >= 2 && (val.front() == '"' || val.front() == '\'') && val.back() == val.front())
             val = val.substr(1, val.size() - 2);
         return std::string(val);
     }

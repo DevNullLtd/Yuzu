@@ -224,6 +224,11 @@ TEST_CASE("os_release_field", "[os_info][parsers][agent]") {
     CHECK(os_release_field(text, "BUILD_ID").empty());
     CHECK(os_release_field("VERSION_ID=\"\"", "VERSION_ID").empty());
     CHECK(os_release_field("VERSION_ID=12", "VERSION_ID") == "12"); // no trailing newline
+    // single quotes and CRLF line ends are valid os-release text
+    CHECK(os_release_field("VERSION_ID='24.04'\n", "VERSION_ID") == "24.04");
+    CHECK(os_release_field("VERSION_ID=\"24.04\"\r\nID=ubuntu\r\n", "VERSION_ID") == "24.04");
+    CHECK(os_release_field("ID=ubuntu\r\n", "ID") == "ubuntu");
+    CHECK(os_release_field("VERSION_ID='24.04\"\n", "VERSION_ID") == "'24.04\""); // unmatched pair kept
 }
 
 TEST_CASE("zone_fact", "[os_info][parsers][agent]") {
