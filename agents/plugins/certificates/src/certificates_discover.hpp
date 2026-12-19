@@ -2353,6 +2353,57 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
     count_source(s, into, si);
 }
 
+/// Ends the slice between two stages: the cursor will name stage `sg` with no plan hash to bind, and nothing of a source.
+inline void park_before_stage(SliceRun& s, std::size_t sg) {
+    s.next.stage = static_cast<std::uint8_t>(sg);
+    s.next.plan_set = false;
+    s.next.plan = {};
+    s.next.source_index = 0;
+    s.next.position.clear();
+    s.next.pending_occ = {};
+    s.next.pending_row = 0;
+    s.next.source_counted = false;
+    s.next.missed = false;
+    s.ended = true;
+}
+
+/// Reads the sources of one stage's plan from `first`, until the slice ends. `resumed_stage`: the slice resumes inside this
+/// stage at `first`, with the position `cur` holds. A throw out of a source ends the slice as failed.
+inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std::uint32_t first, bool resumed_stage,
+                               const CursorState& cur) {
+    try {
+        for (std::size_t si = first; si < plan.size() && !s.ended; ++si) {
+            const Source& src = plan[si];
+            const bool resumed = resumed_stage && si == first;
+            if (!s.budget.charge(sc::kCoverageRowBytes, 0)) { // cannot reserve the coverage row: end before it
+                s.next.source_index = static_cast<std::uint32_t>(si);
+                s.next.position = resumed ? cur.position : std::string{};
+                s.next.source_counted = resumed && cur.source_counted;
+                s.next.missed = resumed && cur.missed; // the source was not reached: its owed retry stays owed
+                s.ended = true;
+                break;
+            }
+            SourceRun run;
+            run.id = src.id;
+            run.kind = src.kind;
+            run.unit = src.unit;
+            run.counted_before = resumed && cur.source_counted;
+            const auto same = std::ranges::find(s.runs, run.id, &SourceRun::id);
+            if (same != s.runs.end())
+                run.gap_rows = same->gap_rows; // a source id the slice meets twice writes at most one cap of gap rows
+            read_source(s, src, si, resumed ? &cur : nullptr, run);
+            if (same != s.runs.end()) {
+                fold_run(s, *same, std::move(run), si);
+                continue;
+            }
+            count_source(s, run, si);
+            s.runs.push_back(std::move(run));
+        }
+    } catch (...) {
+        s.failed = true;
+    }
+}
+
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
     ans.result.slice_gap = s.slice_gap;
@@ -2405,21 +2456,8 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
     s.next.missed = false; // a miss is this slice's to set: a source that answered, or one the slice never reached, owes none
     for (std::size_t sg = cur.stage; sg < stages.size() && !s.ended && !s.failed; ++sg) {
         const bool first_stage = sg == cur.stage;
-        // a slice that ends between two stages leaves a cursor at the next one, with no plan hash to bind
-        const auto park = [&] {
-            s.next.stage = static_cast<std::uint8_t>(sg);
-            s.next.plan_set = false;
-            s.next.plan = {};
-            s.next.source_index = 0;
-            s.next.position.clear();
-            s.next.pending_occ = {};
-            s.next.pending_row = 0;
-            s.next.source_counted = false;
-            s.next.missed = false;
-            s.ended = true;
-        };
-        if (!first_stage && env.stop && env.stop()) {
-            park();
+        if (!first_stage && env.stop && env.stop()) { // a slice that ends between two stages leaves a cursor at the next one
+            detail::park_before_stage(s, sg);
             break;
         }
         std::vector<Source> plan;
@@ -2430,7 +2468,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
                 ans.trailer("internal_error", "plan_failed", cur.sequence);
                 return ans.result;
             }
-            park();
+            detail::park_before_stage(s, sg);
             break;
         }
         // taken before the kind filter: a read that did not answer can change any part of the plan
@@ -2461,39 +2499,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
             s.next.source_counted = false;
         }
 
-        // the sources
-        const std::uint32_t first = resumed_stage ? cur.source_index : 0;
-        try {
-            for (std::size_t si = first; si < plan.size() && !s.ended; ++si) {
-                const Source& src = plan[si];
-                const bool resumed = resumed_stage && si == first;
-                if (!s.budget.charge(sc::kCoverageRowBytes, 0)) { // cannot reserve the coverage row: end before it
-                    s.next.source_index = static_cast<std::uint32_t>(si);
-                    s.next.position = resumed ? cur.position : std::string{};
-                    s.next.source_counted = resumed && cur.source_counted;
-                    s.next.missed = resumed && cur.missed; // the source was not reached: its owed retry stays owed
-                    s.ended = true;
-                    break;
-                }
-                detail::SourceRun run;
-                run.id = src.id;
-                run.kind = src.kind;
-                run.unit = src.unit;
-                run.counted_before = resumed && cur.source_counted;
-                const auto same = std::ranges::find(s.runs, run.id, &detail::SourceRun::id);
-                if (same != s.runs.end())
-                    run.gap_rows = same->gap_rows; // a source id the slice meets twice writes at most one cap of gap rows
-                detail::read_source(s, src, si, resumed ? &cur : nullptr, run);
-                if (same != s.runs.end()) {
-                    detail::fold_run(s, *same, std::move(run), si);
-                    continue;
-                }
-                detail::count_source(s, run, si);
-                s.runs.push_back(std::move(run));
-            }
-        } catch (...) {
-            s.failed = true;
-        }
+        detail::read_stage_sources(s, plan, resumed_stage ? cur.source_index : 0, resumed_stage, cur);
     }
     return detail::finish_slice(s, ans, cur);
 }
