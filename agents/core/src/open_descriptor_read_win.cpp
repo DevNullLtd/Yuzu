@@ -583,17 +583,9 @@ ReopenedFile reopen_descriptor_file(std::uint32_t pid, std::uint64_t created, st
     const NtApi* nt = nt_api();
     if (!nt)
         return refused(Outcome::failed, ERROR_PROC_NOT_FOUND);
-    // The handle must be one of the File type that the process holds at the snapshot: an absent value is a closed one.
-    const KernelHandle probe = open_null_device();
-    const HandleSnapshot snapshot = fetch_system_handle_snapshot(*nt);
-    const sh::WinFileHandles files = sh::collect_file_handles(
-        snapshot.bytes(), ::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(probe.get()));
-    if (!files.listed)
-        return refused(Outcome::failed, snapshot.error != 0 ? snapshot.error : sh::kWinInvalidData);
-    const sh::WinPidHandles own = sh::handles_of(files, pid, std::numeric_limits<std::size_t>::max());
-    if (std::ranges::find(own.handles, handle_value, &sh::WinHandleEntry::value) == own.handles.end())
-        return refused(Outcome::descriptor_closed);
-
+    // The process is opened and its identity settled first: the open handle keeps the pid from being given to
+    // another process, so the snapshot below is one of the process the listing named, and a replaced or ended
+    // process is never answered as a closed handle.
     ProcessBinding binding;
     if (const std::uint32_t err = binding.open(pid); err != 0)
         return refused(err == sh::kWinInvalidParameter ? Outcome::exited : sh::windows_call_outcome(err), err);
@@ -604,6 +596,17 @@ ReopenedFile reopen_descriptor_file(std::uint32_t pid, std::uint64_t created, st
         return refused(Outcome::pid_reused);
     if (life.exited != 0)
         return refused(Outcome::exited);
+
+    // The handle must be one of the File type that the process holds at the snapshot: an absent value is a closed one.
+    const KernelHandle probe = open_null_device();
+    const HandleSnapshot snapshot = fetch_system_handle_snapshot(*nt);
+    const sh::WinFileHandles files = sh::collect_file_handles(
+        snapshot.bytes(), ::GetCurrentProcessId(), reinterpret_cast<std::uintptr_t>(probe.get()));
+    if (!files.listed)
+        return refused(Outcome::failed, snapshot.error != 0 ? snapshot.error : sh::kWinInvalidData);
+    const sh::WinPidHandles own = sh::handles_of(files, pid, std::numeric_limits<std::size_t>::max());
+    if (std::ranges::find(own.handles, handle_value, &sh::WinHandleEntry::value) == own.handles.end())
+        return refused(Outcome::descriptor_closed);
 
     // The probe waits for the stall or for the time the call has left, whichever is shorter.
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(

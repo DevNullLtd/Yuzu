@@ -1203,4 +1203,23 @@ TEST_CASE("a process that is another one of the same pid answers pid_reused", "[
     CHECK(hashed.hex.empty());
 }
 
+TEST_CASE("the process is judged before the handle: another one of the pid with an absent value is pid_reused, and a pid that names no process is exited",
+          "[open_descriptors][bounded_os_call][agent]") {
+    // No handle of this process has this value (a handle value is a small multiple of 4), and the stamp is another
+    // process's: the answer is the process's, not a closed handle.
+    DescriptorHashRequest replaced;
+    replaced.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    replaced.start_token = own_start_token() + 1;
+    replaced.descriptor = 0x7FFFFFF0u;
+    const auto other = yuzu::agent::hash_open_descriptor(replaced, 20s);
+    CHECK(other.outcome == DescriptorHashOutcome::pid_reused);
+    CHECK(other.hex.empty());
+
+    DescriptorHashRequest gone = replaced;
+    gone.pid = 0x7FFFFFF0u; // no process has this pid
+    const auto missing = yuzu::agent::hash_open_descriptor(gone, 20s);
+    CHECK(missing.outcome == DescriptorHashOutcome::exited);
+    CHECK(missing.hex.empty());
+}
+
 #endif // _WIN32

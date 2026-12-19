@@ -332,6 +332,20 @@ WIN_REOPEN_RUN = re.compile(
     r"if\s*\(\s*held\s*&&\s*held\s*->\s*same_as_parked\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*same_object\s*\)\s*\)\s*"
     r"return\s*\{\s*\.outcome\s*=\s*sh\s*::\s*DescriptorHashOutcome\s*::\s*stalled\s*\}\s*;\s*"
     r"sh\s*::\s*WinFileFacts\s+facts\s*;\s*query_device_and_standard\s*\(")
+# The order of reopen_descriptor_file (ADR-3012 D8): the process is opened and its identity settled BEFORE the handle
+# snapshot is read, so the held process handle keeps the pid from another process across the snapshot and a replaced
+# or ended process answers pid_reused or exited, never descriptor_closed; then an absent value is a closed one.
+WIN_REOPEN_FN = re.compile(r"\bReopenedFile\s+reopen_descriptor_file\s*\(")
+WIN_REOPEN_STEPS = (
+    ("opens the process", r"\bbinding\s*\.\s*open\s*\(\s*pid\s*\)"),
+    ("reads the process's life", r"\bbinding\s*\.\s*life\s*\(\s*\)"),
+    ("answers a replaced process as pid_reused",
+     r"\bif\s*\(\s*life\s*\.\s*created\s*!=\s*created\s*\)\s*return\s+refused\s*\(\s*Outcome\s*::\s*pid_reused\s*\)\s*;"),
+    ("answers an ended process as exited",
+     r"\bif\s*\(\s*life\s*\.\s*exited\s*!=\s*0\s*\)\s*return\s+refused\s*\(\s*Outcome\s*::\s*exited\s*\)\s*;"),
+    ("takes the handle snapshot", r"\bfetch_system_handle_snapshot\s*\(\s*\*\s*nt\s*\)"),
+    ("answers an absent value as descriptor_closed", r"\brefused\s*\(\s*Outcome\s*::\s*descriptor_closed\s*\)"),
+)
 # A running process leaves its exit time unwritten.
 WIN_ZEROED = re.compile(r"\bFILETIME\s+created\s*\{\s*\}\s*,\s*exited\s*\{\s*\}")
 # The exit code decides whether a process ran at the sample, and the exit time is read, once, only
@@ -402,6 +416,25 @@ def snapshot_findings(ident: str) -> list[str]:
     return out
 
 
+def reopen_order_findings(ident: str) -> list[str]:
+    """The order of reopen_descriptor_file, over the text of its function."""
+    fn = WIN_REOPEN_FN.search(ident)
+    if not fn:
+        return [f"{WIN_TU}: reopen_descriptor_file is not found"]
+    begin, end = braced(ident, fn.start())
+    body = ident[begin:end]
+    out, at = [], []
+    for what, pattern in WIN_REOPEN_STEPS:
+        found = [m.start() for m in re.finditer(pattern, body)]
+        if len(found) != 1:
+            out.append(f"{WIN_TU}: reopen_descriptor_file {what}, written once")
+        at += found
+    if not out and at != sorted(at):
+        out.append(f"{WIN_TU}: reopen_descriptor_file opens the process and settles pid_reused and exited before it "
+                   "reads the handle snapshot, then answers an absent value as descriptor_closed")
+    return out
+
+
 def win_findings(win: str) -> list[str]:
     """The Windows TU's call shapes. The argument is its source text."""
     out = []
@@ -469,6 +502,7 @@ def win_findings(win: str) -> list[str]:
                              "within the stall or the time left")
     once(WIN_REOPEN_STUCK, "a stuck handle reads stalled before the reopen")
     once(WIN_REOPEN_RUN, "the reopen job compares its duplicate with the parked ones before any query")
+    out += reopen_order_findings(ident)
     if len(re.findall(r"\bduplicate_for_probe\s*\(", ident)) != 3:  # its definition and the two factories' calls
         out.append(f"{WIN_TU}: duplicate_for_probe is called by the two factories only")
     if WIN_COMPARISON.search(reopen_factory_body(ident)):
@@ -511,6 +545,17 @@ def win_self_check(win: str) -> list[str]:
 
     dup = "&raw, 0, FALSE, 0)"
     held = "std::unique_ptr<HeldProbeHandle> held;"
+
+    def snapshot_before_process(src: str) -> str:
+        """The reopen's snapshot block moved ahead of its process open: the order the gate refuses."""
+        process = src.index("    ProcessBinding binding;\n    if (const std::uint32_t err = binding.open(pid)")
+        first = src.index("    const KernelHandle probe = open_null_device();\n"
+                          "    const HandleSnapshot snapshot = fetch_system_handle_snapshot(*nt);\n"
+                          "    const sh::WinFileHandles files")
+        closed = "        return refused(Outcome::descriptor_closed);\n"
+        last = src.index(closed, first) + len(closed)
+        return src[:process] + src[first:last] + "\n" + src[process:first] + src[last:]
+
     errs = []
     for name, mutate, expected in (
             ("a second OpenProcess", add("::OpenProcess(0, FALSE, 1);"), "one OpenProcess"),
@@ -721,7 +766,19 @@ def win_self_check(win: str) -> list[str]:
             ("a reopen job with no retired read first",
              lambda src: re.sub(r"(ReopenedFile run\(const std::atomic<bool>& retired\) noexcept \{\s*)if \(retired\)",
                                 r"\1if (false)", src),
-             "reopen job compares")):
+             "reopen job compares"),
+            ("the handle snapshot read before the process is opened", snapshot_before_process,
+             "settles pid_reused and exited before it reads the handle snapshot"),
+            ("a replaced process not answered as pid_reused",
+             swap("return refused(Outcome::pid_reused);", "return refused(Outcome::failed);"),
+             "as pid_reused, written once"),
+            ("an ended process not answered as exited",
+             swap("if (life.exited != 0)\n        return refused(Outcome::exited);",
+                  "if (life.exited != 0)\n        return refused(Outcome::failed);"),
+             "as exited, written once"),
+            ("a second handle snapshot in the reopen",
+             swap("if (std::ranges::find(own.handles", "(void)fetch_system_handle_snapshot(*nt);\n    if (std::ranges::find(own.handles"),
+             "takes the handle snapshot, written once")):
         if not any(expected in f for f in win_findings(mutate(win))):
             errs.append(f"self-check: did not flag the Windows mutant: {name}")
     for _, sample in WIN_BAN_NAMES:  # one mutant per alternative of the ban list (#10230)
