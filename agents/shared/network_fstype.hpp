@@ -326,25 +326,22 @@ struct MountTable {
 
 namespace detail {
 
-/// True when a lowerdir, upperdir or workdir named in an overlay's super-options lies on or under one of `mounts`
-/// (colon-separated list, each path unescaped, compared on a component boundary).
-[[nodiscard]] inline bool overlay_layer_on_mount(std::string_view options, std::span<const std::string> mounts) {
+/// `fn(layer)` for every directory a lowerdir, upperdir or workdir names in an overlay's super-options, each
+/// unescaped (a colon-separated list; an empty entry included), the keys in that order.
+template <typename Fn>
+inline void for_each_overlay_layer(std::string_view options, Fn&& fn) {
     for (const std::string_view key : {"lowerdir", "upperdir", "workdir"}) {
         const auto value = option_value(options, key);
         std::size_t p = 0;
         while (!value.empty() && p <= value.size()) {
             const auto colon = value.find(':', p);
-            const auto dir = unescape_mountinfo(
-                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
-            for (const auto& m : mounts)
-                if (path_on_or_under(dir, m))
-                    return true;
+            fn(std::string_view{unescape_mountinfo(
+                value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p))});
             if (colon == std::string_view::npos)
                 break;
             p = colon + 1;
         }
     }
-    return false;
 }
 
 } // namespace detail
@@ -362,22 +359,29 @@ namespace detail {
 /// whose suffix is not a known-local one (an unlisted FUSE client can be network-backed and a stopped daemon wedges a
 /// reader in D state) and (3) an `overlay` mount whose lowerdir, upperdir or workdir lies on or under a network mount
 /// point (the common container case: an overlay over NFS reports its own local type). The third needs the WHOLE
-/// table: the overlay may be listed before its backing mount, so it is decided in finish(). Only an overlay's options
-/// are kept, and no more than the table it is fed holds (the reader's own byte bound is its bound).
+/// table: the overlay may be listed before its backing mount, so it is decided in finish(). Only an overlay's layers are
+/// kept, decoded, with one offset each, and no more than the table it is fed holds (the reader's own byte bound is its
+/// bound).
 class StrictNetworkMounts {
 public:
     /// One parsed mount, in table order. `m.mount_point` is decoded; `m.super_options` is read only for an overlay.
     void add(const MountEntry& m) {
-        if (is_strict_network_fstype(m.fstype))
+        if (is_strict_network_fstype(m.fstype)) {
             out_.push_back(m.mount_point);
-        else if (m.fstype == "overlay")
-            overlays_.push_back({m.mount_point, m.super_options});
+        } else if (m.fstype == "overlay") {
+            Overlay ov{m.mount_point, {}, {}};
+            detail::for_each_overlay_layer(m.super_options, [&ov](std::string_view layer) {
+                ov.layers += layer;
+                ov.ends.push_back(ov.layers.size());
+            });
+            overlays_.push_back(std::move(ov));
+        }
     }
 
     /// The mount points in table order, then the overlays over a network mount. Ends the rule: call it once.
     [[nodiscard]] std::vector<std::string> finish() {
         for (const auto& ov : overlays_)
-            if (detail::overlay_layer_on_mount(ov.options, out_))
+            if (rests_on(ov, out_))
                 out_.push_back(ov.mount_point);
         overlays_.clear();
         return std::move(out_);
@@ -386,8 +390,23 @@ public:
 private:
     struct Overlay {
         std::string mount_point;
-        std::string options;
+        std::string layers;              ///< every layer, decoded, end to end
+        std::vector<std::size_t> ends;   ///< the end offset in `layers` of each layer
     };
+
+    /// True when a layer of `ov` lies on or under one of `mounts`.
+    [[nodiscard]] static bool rests_on(const Overlay& ov, std::span<const std::string> mounts) {
+        std::size_t begin = 0;
+        for (const std::size_t end : ov.ends) {
+            const std::string_view layer = std::string_view{ov.layers}.substr(begin, end - begin);
+            begin = end;
+            for (const auto& m : mounts)
+                if (detail::path_on_or_under(layer, m))
+                    return true;
+        }
+        return false;
+    }
+
     std::vector<std::string> out_;
     std::vector<Overlay> overlays_;
 };

@@ -434,6 +434,15 @@ TEST_CASE("StrictNetworkMounts: an escaped directory is decoded before it is com
     CHECK(r[1] == "/o");
 }
 
+TEST_CASE("StrictNetworkMounts: a lowerdir of two empty entries rests on a network mount at / and on no other",
+          "[network_fstype][strict]") {
+    const std::string overlay = "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=:\n";
+    const std::vector<std::string> root_and_overlay{"/", "/o"};
+    CHECK(strict_of("30 22 0:25 / / rw - nfs4 srv:/e rw\n" + overlay) == root_and_overlay);
+    CHECK(strict_of("30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n" + overlay) ==
+          std::vector<std::string>{"/mnt/nfs"});
+}
+
 TEST_CASE("StrictNetworkMounts: a bare fuse and an unlisted fuse client are reported, a known-local one is not",
           "[network_fstype][strict]") {
     const std::string text = "30 22 0:26 / /mnt/plain rw - fuse plain rw\n"
