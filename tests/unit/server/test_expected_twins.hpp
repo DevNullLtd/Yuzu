@@ -324,6 +324,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // and this tool's input schema also carries additionalProperties:false, so it passes with or
     // without the entry. The input schema itself is pinned in test_rbac_enforcement_read_mcp.cpp.
     {"get_rbac_enforcement", "Infrastructure", "Read", true},
+    // The outbound connection reads: twins of GET /api/v1/outbound/connections[/{id}]. MCP has
+    // no tool that changes a connection.
+    {"list_outbound_connections", "OutboundConnection", "Read", true},
+    {"get_outbound_connection", "OutboundConnection", "Read", true},
 };
 
 } // namespace yuzu::server::twin_table

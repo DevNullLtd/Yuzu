@@ -844,6 +844,10 @@ std::string ApiTokenStore::sha256_hex(const std::string& input) const {
     return result;
 }
 
+std::string ApiTokenStore::token_id_of(const std::string& raw_token) const {
+    return sha256_hex(raw_token).substr(0, kTokenIdLength);
+}
+
 // ── CRUD ─────────────────────────────────────────────────────────────────────
 
 // `create_token` keeps its original signature and meaning (engine mint, tests and tools): it is
@@ -1009,7 +1013,7 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
             yuzu::secure_zero(raw);
     }};
     auto hash = sha256_hex(raw);
-    auto token_id = hash.substr(0, 24); // Display ID — 24 hex chars (96 bits, collision-resistant)
+    auto token_id = hash.substr(0, kTokenIdLength); // Display ID — 96 bits, collision-resistant
 
     // principal_kind is bound as a parameter ($7): "human" by default, or
     // "engine" once the engine block above has validated the mint (design doc
@@ -1764,7 +1768,7 @@ ApiTokenStore::rotate_engine_credential(const std::string& principal_id, int64_t
         if (raw_result.has_value()) {
             candidate_raw = std::move(*raw_result);
             candidate_hash = sha256_hex(candidate_raw);
-            candidate_token_id = candidate_hash.substr(0, 24);
+            candidate_token_id = candidate_hash.substr(0, kTokenIdLength);
         } else {
             candidate_error = raw_result.error();
         }
@@ -2438,7 +2442,7 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         if (raw_result.has_value()) {
             candidate_raw = std::move(*raw_result);
             candidate_hash = sha256_hex(candidate_raw);
-            candidate_token_id = candidate_hash.substr(0, 24);
+            candidate_token_id = candidate_hash.substr(0, kTokenIdLength);
         } else {
             candidate_error = raw_result.error();
         }

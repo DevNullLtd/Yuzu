@@ -70,6 +70,16 @@ enum class DispatchDenialReason : uint8_t {
                          ///< code would try it as a different password. Its own
                          ///< reason, so an operator is told to set the secret
                          ///< again as text rather than to retry.
+    SecondPersonRequired, ///< Four-eyes P1: four-eyes is enforcing and the row changes a device
+                          ///< (`requires_second_person`, command_capability.hpp), and the caller
+                          ///< carries no provenance in the closed admit set
+                          ///< (`four_eyes_gate.hpp`). No role, elevation, ticket, pipeline or
+                          ///< system caller admits it. Checked AFTER RBAC for an operator caller
+                          ///< and BEFORE the system early return for a system caller.
+    FourEyesStateUnknown, ///< Four-eyes P1: the same refusal, made because this server could not
+                          ///< read the durable four-eyes state for longer than the stale limit
+                          ///< (`four_eyes_state.hpp`) while its own flag is off, so it enforces
+                          ///< (fail closed). A server-side fault, retryable once a read succeeds.
 };
 
 /// A refused dispatch. `securable`/`operation` are populated only once
@@ -112,6 +122,8 @@ struct DispatchDenial {
         case DispatchDenialReason::SecretNotConfigured: return "secret_not_configured";
         case DispatchDenialReason::SecretUnavailable: return "secret_unavailable";
         case DispatchDenialReason::SecretNotUtf8: return "secret_not_utf8";
+        case DispatchDenialReason::SecondPersonRequired: return "second_person_required";
+        case DispatchDenialReason::FourEyesStateUnknown: return "four_eyes_state_unknown";
     }
     return "";
 }
@@ -120,12 +132,13 @@ struct DispatchDenial {
 /// per reason cannot miss a reason added later. The two assertions below fail the build when an
 /// enumerator is added without a row here (its `to_string` is then not empty past the list), or when
 /// the list is reordered or holds a duplicate.
-inline constexpr std::array<DispatchDenialReason, 9> kAllDispatchDenialReasons{
+inline constexpr std::array<DispatchDenialReason, 11> kAllDispatchDenialReasons{
     DispatchDenialReason::Unclassified,       DispatchDenialReason::Ambiguous,
     DispatchDenialReason::AnonymousOperator,  DispatchDenialReason::Forbidden,
     DispatchDenialReason::ApprovalRequired,   DispatchDenialReason::KillSwitched,
     DispatchDenialReason::SecretNotConfigured, DispatchDenialReason::SecretUnavailable,
-    DispatchDenialReason::SecretNotUtf8,
+    DispatchDenialReason::SecretNotUtf8,      DispatchDenialReason::SecondPersonRequired,
+    DispatchDenialReason::FourEyesStateUnknown,
 };
 static_assert(
     [] {
@@ -167,11 +180,21 @@ dispatch_denial_class(detail::DispatchDenialReason reason) noexcept {
     case Reason::Forbidden:
     case Reason::ApprovalRequired:
     case Reason::KillSwitched:
+    case Reason::SecondPersonRequired:
         return DispatchDenialClass::kPermissionDenied;
     case Reason::SecretUnavailable:
+    case Reason::FourEyesStateUnknown:
         return DispatchDenialClass::kInternal;
     }
     return DispatchDenialClass::kInternal;
+}
+
+/// True for the two four-eyes refusals (`second_person_required`, `four_eyes_state_unknown`). The one
+/// test a workflow surface uses to tell a four-eyes refusal from every other chokepoint denial, so
+/// those two are audited and (with `StepDispatchError::stops_run`) stop a run, and no other reason does.
+[[nodiscard]] constexpr bool is_four_eyes_refusal(detail::DispatchDenialReason reason) noexcept {
+    return reason == detail::DispatchDenialReason::SecondPersonRequired ||
+           reason == detail::DispatchDenialReason::FourEyesStateUnknown;
 }
 
 /// The HTTP status a REST surface answers a refusal of this class with (400, 403, 500).

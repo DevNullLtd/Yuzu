@@ -1142,7 +1142,7 @@ public:
         }
 
         // Resolve every credential path the agent will use BEFORE the plugin config map is
-        // published below: the filesystem plugin builds its reserved set once, at init, from
+        // published below: the files plugin builds its reserved set once, at init, from
         // that map, so an auto-discovered client key or install CA resolved later would never
         // be refused (WP06 F55; agent_reserved_path_keys.hpp). Discovery only reads the
         // filesystem and the environment, so running it first changes nothing else.
@@ -1192,7 +1192,7 @@ public:
             std::to_string(cfg_.heartbeat_interval.count());
         plugin_ctx_.config["agent.plugin_dir"] = cfg_.plugin_dir.string();
         plugin_ctx_.config["agent.data_dir"] = cfg_.data_dir.string();
-        // WP06 F55: the agent's own credential/log paths, so the filesystem plugin can refuse
+        // WP06 F55: the agent's own credential/log paths, so the files plugin can refuse
         // them (the agent_logging / status / diagnostics actions are PluginSecret-gated; a
         // FileRetrieval:Read caller must not reach the same bytes through filesystem.read).
         plugin_ctx_.config["agent.log_file"] = cfg_.log_file.string();

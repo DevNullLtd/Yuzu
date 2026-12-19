@@ -38,7 +38,8 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     // The firmware: the Secure Boot variables and the shim's MOK lists, each read through agent core's bounded read of one
     // variable (the only read of one there is: the plugin opens no firmware path itself), then the TPM endorsement
     // certificate, which is not read on any OS (its source says so).
-    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); }))
+    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); },
+                                          ctx.stop))
         plan.push_back(std::move(s));
     plan.push_back(fw::tpm_source());
     return plan;

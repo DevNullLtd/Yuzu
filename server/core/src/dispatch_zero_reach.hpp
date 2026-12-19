@@ -50,7 +50,7 @@
 // (ADR-3011: a secret reference that is not configured, a secret that could not be read)
 // arrive ONLY here. `zero_reach_denial(reason)` maps the refusal's ONE class
 // (`dispatch_denial_class`) to the answer: a permission-class refusal is 403 with the token
-// `dispatch_denied` and is permanent; a caller-mistake refusal is 400 with the denial's own
+// `dispatch_denied` (four-eyes `second_person_required` keeps its own token) and is permanent; a caller-mistake refusal is 400 with the denial's own
 // reason token and is permanent; a server-fault refusal is 500 with its own token and is
 // retryable. Every `Denied` arm reads it, and for the two non-permission classes takes its
 // message and remediation from `describe_dispatch_denial` (`dispatch_denial_text.hpp`).
@@ -90,16 +90,39 @@
 //     a retry hint (5000 ms). command_routes.cpp, server.cpp and
 //     workflow_routes.cpp answer with no `reason`; command_routes.cpp and
 //     server.cpp also carry no `retry_after_ms`; dashboard_routes.cpp keeps a
-//     plain message. The retryable flag below follows the MCP site.
+//     plain message. The retryable flag below follows the MCP site. (The one cause
+//     workflow_routes.cpp's workflow execute route does name is a four-eyes refusal; see
+//     `denied` below.)
 //   - denied (#7114): the classifier reads it first. Of the five legacy cascades,
 //     dashboard_routes.cpp checks `outcome.denied` (the exec console, the Echo re-enable and
 //     purge arms, and the echo-execute and echo.status scan arms) because it runs no pre-send
-//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp (the legacy
-//     execute) read it too, for the refusals the dry run cannot see (ADR-3011); the first runs a
-//     dry run, so any other reason there is only a race. command_routes.cpp (`/api/command`) and
+//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp's instruction
+//     execute route read it too, for the refusals the dry run cannot see (ADR-3011); the first
+//     runs a dry run, so any other reason there is only a race. workflow_routes.cpp's workflow
+//     execute route (`POST /api/workflows/{id}/execute`) reads it for the two four-eyes reasons
+//     ONLY: such a step is audited `denied` and answered with its reason, and the secret
+//     refusals fold into "no agents reached" there. command_routes.cpp (`/api/command`) and
 //     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
 //     its denial from that build step, through the same wording. See
 //     `ConfinedDispatchOutcome::denied`.
+//   - four-eyes refusal then a stop (#6498): only the retryable refusal
+//     (`four_eyes_state_unknown`) meets this, and the answer depends on where the stop lands.
+//     workflow_routes.cpp's workflow execute route answers the refusal in every case, with a
+//     `(run stopped: ...)` note on its `denied` row. The shared REST v1 / MCP sequence
+//     (`workflow_execute.cpp`) judges by the last attempt the engine announced:
+//       * The deadline always lands, and a shutdown can land, as the next attempt starts. The
+//         engine announces that attempt, then refuses it (`stop_before_attempt`), so the refusal
+//         is no longer the last attempt: the answer is the stop, `deadline_exceeded` or
+//         `server_shutdown` (`interrupted`).
+//       * A shutdown can also land DURING the retry wait. The engine records it
+//         (`end_retry`) and announces nothing more, so the refusal is still the last attempt and
+//         the run is `aborted`. With something sent the answer is `aborted` with reason
+//         `server_shutdown` (the shutdown outranks the refusal's token); with nothing sent it is
+//         `no_agents_reached` with the refusal's token as its reason.
+//     REST v1 and MCP write the step's `denied (late)` row, once, in every case; the legacy
+//     route writes one end-of-run `denied` row for the refusal that stands, with the stop note.
+//     The legacy tracker forgets a refusal only when a later attempt reaches the dispatch
+//     callback, so it answers the refusal in both timings.
 
 #include "dispatch_confined_arms.hpp"
 #include "dispatch_denial.hpp" // DispatchDenialClass, dispatch_denial_class, denial_http_status
@@ -220,23 +243,42 @@ enum class ZeroReachCause {
     return false;
 }
 
+/// The retry hint (ms) a retryable chokepoint denial carries on every REST, MCP and workflow
+/// surface: the surface pairs it with `zero_reach_denial(reason).retryable`, so a failed read (a
+/// secret, the four-eyes state) says when to try again and a refusal no retry can lift says
+/// nothing. The same 5 s as every other retryable zero-reach cause above.
+inline constexpr std::int64_t kRetryableDenialRetryAfterMs = 5000;
+
 /// How a `ZeroReachCause::Denied` answers, decided by the refusal's ONE class
-/// (`dispatch_denial_class`). Pure and total: a new `DispatchDenialReason` is a build failure in
+/// (`dispatch_denial_class`), except that `second_person_required` keeps its own token. Pure and total: a new `DispatchDenialReason` is a build failure in
 /// that function, never a silent 403 here.
 struct ZeroReachDenial {
     DispatchDenialClass cls;
     int status;               ///< 403 permission, 400 invalid params, 500 internal
     bool retryable;           ///< true only for the internal class (a failed read can succeed later)
-    std::string_view token;   ///< `dispatch_denied` for the permission class, else the denial's own token
+    std::string_view token;   ///< `dispatch_denied` for the permission class (except `second_person_required`), else the denial's own token
 };
 
 [[nodiscard]] constexpr ZeroReachDenial
 zero_reach_denial(detail::DispatchDenialReason reason) noexcept {
     const DispatchDenialClass cls = dispatch_denial_class(reason);
+    // Four-eyes P1: `second_person_required` is in the permission class (403, permanent) but is
+    // not a grant verdict, so it keeps its own token: a caller told `dispatch_denied` would look
+    // for a missing grant.
     return {cls, denial_http_status(cls), cls == DispatchDenialClass::kInternal,
-            cls == DispatchDenialClass::kPermissionDenied
+            cls == DispatchDenialClass::kPermissionDenied &&
+                    reason != detail::DispatchDenialReason::SecondPersonRequired
                 ? zero_reach_token(ZeroReachCause::Denied)
                 : detail::to_string(reason)};
+}
+
+/// True when a chokepoint denial is a GRANT verdict: worded as "refused for you, check your
+/// permission" under the `dispatch_denied` token. Every other denial (a caller mistake, a failed
+/// read, and `second_person_required`, which no grant lifts) takes the shared wording and its own
+/// token. The one test of "is this a permission verdict" for every surface that words a denial:
+/// testing the class alone would word `second_person_required` as a missing grant.
+[[nodiscard]] constexpr bool is_grant_verdict(detail::DispatchDenialReason reason) noexcept {
+    return zero_reach_denial(reason).token == zero_reach_token(ZeroReachCause::Denied);
 }
 
 } // namespace yuzu::server

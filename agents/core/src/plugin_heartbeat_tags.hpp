@@ -20,8 +20,8 @@
  * unbounded value summed into a double silently annihilates every honest
  * agent's contribution via IEEE-754. A plugin publishing more than
  * kPluginHeartbeatMaxKeys keys has the excess silently dropped (sorted,
- * truncated) with no warning to the plugin author. file_search and components publish exactly
- * the cap, so a ninth key in either would be dropped; every other consumer publishes fewer.
+ * truncated) with no warning to the plugin author. certificates, file_search and components publish
+ * exactly the cap, so a ninth key in any of them would be dropped; every other consumer publishes fewer.
  */
 
 #include <wire_utf8.hpp> // scrub_wire_bytes: heartbeat tag values must be UTF-8
