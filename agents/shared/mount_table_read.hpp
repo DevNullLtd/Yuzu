@@ -207,8 +207,7 @@ read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_t
 
 /// The network mounts one mount-table read found, and whether that is all of them. `mounts` holds every well-formed
 /// network mount that was parsed (empty when the read failed). `complete` is false when the read failed or a line
-/// could not be parsed: a caller that must not miss a mount refuses the table on it, and one that walks anyway keeps
-/// `mounts` as a partial guard beside the token.
+/// could not be parsed: a caller refuses the table on it (whole_mounts), and none keeps `mounts` as a partial guard.
 struct NetworkMounts {
     std::vector<std::string> mounts;
     bool complete{false};
