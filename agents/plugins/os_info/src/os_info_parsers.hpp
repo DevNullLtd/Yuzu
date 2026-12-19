@@ -12,12 +12,14 @@
  * checks only RegRead.win_error reads a refused value as an absent one. parse_current_version
  * is the one place that decides: `value`, `absent` (not present, ERROR_FILE_NOT_FOUND) or `failed`
  * (everything else, with its code). The four fact actions answer a failed field `-` with a
- * constrained status and never treat it as absent.
+ * constrained status and never treat it as absent; os_name and os_build keep their fallback literal
+ * for a failed field and carry the same constrained status.
  */
 
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -172,6 +174,28 @@ inline std::string field_cause(const RegField& f) {
     return f.wrong_type ? "bad_value" : "win32_" + std::to_string(f.win_error);
 }
 } // namespace detail
+
+namespace detail {
+/// The cause of the first failed field. An absent field is not a failure.
+inline std::string first_failed_cause(std::initializer_list<const RegField*> fields) {
+    for (const RegField* f : fields) {
+        if (f->state == RegField::State::failed)
+            return field_cause(*f);
+    }
+    return {};
+}
+} // namespace detail
+
+/// Why an os_name answer is constrained: ProductName or CurrentBuildNumber failed (refused, capped
+/// or of the wrong type). The row still carries the fallback literal; empty when nothing failed.
+[[nodiscard]] inline std::string windows_os_name_cause(const WinCurrentVersion& v) {
+    return detail::first_failed_cause({&v.product_name, &v.build_number});
+}
+
+/// Why an os_build answer is constrained: CurrentBuildNumber or UBR failed. Empty when nothing failed.
+[[nodiscard]] inline std::string windows_os_build_cause(const WinCurrentVersion& v) {
+    return detail::first_failed_cause({&v.build_number, &v.ubr});
+}
 
 /// A string field as a fact: a value, `absent_cause` when not present, its code when failed.
 [[nodiscard]] inline Fact string_field_fact(const RegField& f, std::string_view absent_cause) {

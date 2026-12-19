@@ -105,17 +105,57 @@ TEST_CASE("windows_os_name applies the Windows 11 correction", "[os_info][parser
           "Windows");
 }
 
-TEST_CASE("os_name and os_build answer their literals for absent and failed values",
+TEST_CASE("os_name and os_build answer their literals for absent and failed values, constrained only when failed",
           "[os_info][parsers][agent]") {
     for (const std::uint32_t err : {2u, 5u}) {
-        const auto v = version_of({missing("ProductName", err), missing("CurrentBuildNumber", err)});
+        const auto v = version_of({missing("ProductName", err), missing("CurrentBuildNumber", err),
+                                   missing("UBR", err)});
         CHECK(windows_os_name(v) == "Windows");
         CHECK(windows_os_build(v) == "unknown");
+        // an absent value is not a failure; a refused one is, with its code
+        const std::string cause = err == 2 ? "" : "win32_5";
+        CHECK(windows_os_name_cause(v) == cause);
+        CHECK(windows_os_build_cause(v) == cause);
     }
     CHECK(windows_os_build(version_of({sz("CurrentBuildNumber", "22631"), dword("UBR", 3880)})) ==
           "22631.3880");
     CHECK(windows_os_build(version_of({sz("CurrentBuildNumber", "22631"), missing("UBR", 2)})) ==
           "22631.0");
+}
+
+TEST_CASE("os_name and os_build name the first failed field they read", "[os_info][parsers][agent]") {
+    const auto ok = version_of({sz("ProductName", "Windows 10 Pro"), sz("CurrentBuildNumber", "19045"),
+                                dword("UBR", 4780)});
+    CHECK(windows_os_name_cause(ok).empty());
+    CHECK(windows_os_build_cause(ok).empty());
+
+    // UBR is read by os_build only; a failed UBR leaves the build with a zero revision
+    const auto bad_ubr = version_of({sz("ProductName", "Windows 10 Pro"), sz("CurrentBuildNumber", "19045"),
+                                     missing("UBR", 5)});
+    CHECK(windows_os_name_cause(bad_ubr).empty());
+    CHECK(windows_os_build_cause(bad_ubr) == "win32_5");
+    CHECK(windows_os_build(bad_ubr) == "19045.0");
+
+    // a build number the reader capped (234) fails both actions: os_name could not apply the
+    // Windows 11 correction either
+    auto capped = sz("CurrentBuildNumber", "");
+    capped.win_error = 234;
+    const auto capped_build = version_of({sz("ProductName", "Windows 10 Pro"), capped, dword("UBR", 1)});
+    CHECK(windows_os_name_cause(capped_build) == "win32_234");
+    CHECK(windows_os_build_cause(capped_build) == "win32_234");
+    CHECK(windows_os_name(capped_build) == "Windows 10 Pro");
+    CHECK(windows_os_build(capped_build) == "unknown");
+
+    // the first failed field names the cause: ProductName before CurrentBuildNumber
+    const auto both = version_of({missing("ProductName", 5), missing("CurrentBuildNumber", 13)});
+    CHECK(windows_os_name_cause(both) == "win32_5");
+    CHECK(windows_os_build_cause(both) == "win32_13");
+    // a value of the wrong type is bad_value, and the token pairs with the action name
+    const auto wrong = version_of({sz("ProductName", "Windows 10 Pro"), sz("CurrentBuildNumber", "19045"),
+                                   sz("UBR", "x")});
+    CHECK(windows_os_build_cause(wrong) == "bad_value");
+    CHECK(fact_token("windows", "os_build", windows_os_build_cause(wrong)) ==
+          "windows:os_info:os_build:bad_value");
 }
 
 TEST_CASE("windows_display_version: DisplayVersion, then ReleaseId, never past a failure",
