@@ -987,11 +987,13 @@ TEST_CASE("runtime seam: a data root on a network mount is never stat'd", "[virt
     const Posture u = unreadable.run("");
     CHECK(has_token(u, "mountinfo:unreadable"));
     CHECK(u.status == StatusState::constrained);
-    // with no table the data roots are never stat'd; the sockets are not guarded by the table and still are
+    // with no table the data roots are never stat'd; the sockets and the config files are not guarded by the table
+    // and still are
     // MUTATION: removing the unreadable branch before the data-root stat stats the three roots again.
     for (const char* data_root : {"/var/lib/docker", "/var/lib/containers", "/var/lib/containerd"})
         CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), data_root) == 0);
     CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/run/docker.sock") >= 1);
+    CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/etc/containerd/config.toml") >= 1);
 }
 
 #if !defined(_WIN32)
