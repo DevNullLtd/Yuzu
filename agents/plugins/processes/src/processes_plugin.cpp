@@ -67,6 +67,7 @@
 #endif
 
 #ifdef __APPLE__
+#include <fs_walk_posix.hpp> // PosixFs::open_checked: the one POSIX open of a judged path
 #include <libproc.h> // proc_pidpath
 #include <yuzu/agent/process_enum.hpp> // yuzu::agent::enumerate_processes (sysctl KERN_PROC_ALL)
 #endif
@@ -270,9 +271,9 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 
 // SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (unreadable, not a
 // regular file, or refused by the path guard). An image over the cap reads `hash_unavailable:too_large`
-// on Linux and Windows, and Linux also gives `changed` and `unverifiable_filesystem` for an image it
-// opened and would not vouch for; Windows gives `changed` for one whose stamp moved during the read;
-// macOS gives "" for an image over the cap. `cache` maps an image identity to its hash (many PIDs
+// on Linux, Windows and macOS, and Linux and macOS also give `changed` and `unverifiable_filesystem`
+// for an image they opened and would not vouch for; Windows gives `changed` for one whose stamp moved
+// during the read. `cache` maps an image identity to its hash (many PIDs
 // share one executable).
 //
 // The path came from QueryFullProcessImageNameW / readlink / proc_pidpath for a process ANY user
@@ -287,7 +288,9 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 //             opened handle-relative with no reparse point followed (win_no_reparse_open.hpp), its
 //             stamp taken from that handle, hashed with a byte cap and a deadline, and its stamp taken
 //             again: a moved stamp or a short count is `changed`. No trusted-volume rule applies on
-//             this leg.
+//             this leg. On macOS the judged path is then opened with PosixFs::open_checked (no link
+//             followed at any hop, the opened file's filesystem judged) and hashed by hash_fd_stable,
+//             the Linux leg's rule.
 constexpr std::size_t kMaxImageHashBytes = 512ull * 1024 * 1024; // 512 MiB cap
 using HashCache = std::unordered_map<std::string, std::string>;
 
@@ -424,8 +427,11 @@ std::string hash_judged_image(const std::string& path, const ImageGuard& guard,
         return yuzu::shared::kHashUnavailableChanged;
     return hashed.hex;
 #else
-    (void)deadline;
-    return yuzu::agent::sha256_file(path, kMaxImageHashBytes);
+    const auto opened = yuzu::shared::fs_walk::PosixFs{}.open_checked(path);
+    if (!opened)
+        return {};
+    return yuzu::shared::stable_hash_field(
+        yuzu::shared::hash_fd_stable(opened->file.fd(), kMaxImageHashBytes, deadline));
 #endif
 }
 
