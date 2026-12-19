@@ -966,21 +966,30 @@ WinHandle open_for_read(const std::filesystem::path& path, DWORD share) {
 }
 
 /// Whether the leg believes the stamp of the volume `handle` is on: it refuses every other volume.
-bool volume_trusted(const WinHandle& handle) {
+bool volume_name(const WinHandle& handle, std::string& narrow) {
     wchar_t name[MAX_PATH + 1] = {};
-    REQUIRE(::GetVolumeInformationByHandleW(handle.get(), nullptr, 0, nullptr, nullptr, nullptr, name,
-                                            static_cast<DWORD>(std::size(name))));
-    std::string narrow;
+    if (!::GetVolumeInformationByHandleW(handle.get(), nullptr, 0, nullptr, nullptr, nullptr, name,
+                                         static_cast<DWORD>(std::size(name))))
+        return false;
+    narrow.clear();
     for (const wchar_t* c = name; *c != L'\0'; ++c)
         narrow.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+    return true;
+}
+
+bool volume_trusted(const WinHandle& handle) {
+    std::string narrow;
+    REQUIRE(volume_name(handle, narrow));
     return sh::stamp_trusted_windows_volume(narrow);
 }
 
-/// Whether the leg believes the stamp of the volume that holds the directory `dir`.
+/// Whether the leg believes the stamp of the volume that holds the directory `dir`. A directory that cannot be opened
+/// or asked is untrusted, and nothing throws: a scratch directory's constructor calls this after it made the directory.
 bool directory_volume_trusted(const std::filesystem::path& dir) {
     const WinHandle handle{::CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
                                          FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
-    return handle && volume_trusted(handle);
+    std::string narrow;
+    return handle && volume_name(handle, narrow) && sh::stamp_trusted_windows_volume(narrow);
 }
 
 /// Where a fixture file goes: the temp directory, or a directory under %ProgramData% (the system drive).
