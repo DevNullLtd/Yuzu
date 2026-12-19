@@ -48,6 +48,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <new>
 #include <optional>
 #include <set>
@@ -2988,6 +2989,121 @@ TEST_CASE("discover slice: a read that did not answer and answers at the next sl
     for (const auto& row : next.rows)
         if (row.starts_with("coverage|"))
             CHECK(col(row)[3] == "complete");
+}
+
+namespace {
+
+/// How one read of a scripted source ends: it did not answer (asked again at the same place), the action's stop cut it
+/// (it moves to "p2"), or it finished.
+enum class Read { missed, cut, done };
+
+/// A source that answers from a script, one entry per read in order, the last one repeating. The read count is shared by
+/// the copies of the source the plan hands out, so the script runs on across slices. `done_flag` is set by the first
+/// `done` read.
+cd::Source scripted(const std::string& id, std::vector<Read> script, bool* done_flag = nullptr) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    const auto reads = std::make_shared<std::size_t>(0);
+    s.read = [script = std::move(script), reads, done_flag](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        switch (script[std::min((*reads)++, script.size() - 1)]) {
+        case Read::missed:
+            c.finished = false;
+            c.end_position = position;
+            c.unanswered = "deadline_exceeded";
+            break;
+        case Read::cut:
+            c.finished = false;
+            c.interrupted = true;
+            c.end_position = "p2";
+            break;
+        case Read::done:
+            if (done_flag)
+                *done_flag = true;
+            break;
+        }
+        return c;
+    };
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("discover slice: a recovered miss is not carried to the next source, which keeps its own retry",
+          "[certificates_discover][unanswered]") {
+    // A misses once and recovers; the slice that finishes A ends inside B on an answered read; B then misses twice
+    std::vector<cd::Source> plan = {scripted("a", {Read::missed, Read::done}), scripted("b", {Read::cut, Read::missed})};
+    const auto req = request_of();
+    const auto slices = run_all(env_for(req, &plan));
+    REQUIRE(slices.size() == 4);
+    // slice 2 left the cursor in B with no miss owed: the first miss of B is continuing, not inaccessible
+    const auto in_b = cd::decode_cursor(slices[1].cursor(), test_key());
+    REQUIRE(in_b.has_value());
+    CHECK_FALSE(in_b->missed);
+    CHECK(coverage_by_source(slices[2]).at("b")[1] == "continuing");
+    CHECK(slices[2].trailer().ends_with("|coverage=partial|gaps=0|not_attempted=0"));
+    // the slice after, B's retry did not answer either: B is inaccessible with the cause and the plan is done
+    const auto last = coverage_by_source(slices[3]);
+    CHECK(last.at("b")[1] == "inaccessible");
+    CHECK(last.at("b")[2] == "deadline_exceeded");
+    CHECK(slices[3].trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(slices[3].cursor().empty());
+}
+
+TEST_CASE("discover slice: a recovered miss followed by a stop between two stages issues a cursor the next slice accepts",
+          "[certificates_discover][unanswered][stages]") {
+    const auto req = request_of();
+    bool a_done = false; // set by A's finishing read: the next stop() is between the stages
+    bool park = true;
+    std::vector<cd::Source> unused;
+    auto env = env_for(req, &unused);
+    const cd::Source a = scripted("a", {Read::missed, Read::done}, &a_done); // one read count across the slices
+    env.stages = {{[&] { return std::vector<cd::Source>{a}; }, true},
+                  {[] { return std::vector<cd::Source>{answering("b", std::nullopt)}; }, true}};
+    env.stop = [&] { return park && a_done; };
+    const Answer one = run(env, req);
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(cd::decode_cursor(one.cursor(), test_key())->missed); // the miss is owed to A
+    const Answer two = run(env, request_of({{"cursor", one.cursor()}}));
+    CHECK(two.result.status == "ok"); // never bad_cursor
+    REQUIRE_FALSE(two.cursor().empty());
+    const auto between = cd::decode_cursor(two.cursor(), test_key());
+    REQUIRE(between.has_value());
+    CHECK_FALSE(between->plan_set);
+    CHECK_FALSE(between->missed);
+    park = false;
+    const Answer three = run(env, request_of({{"cursor", two.cursor()}}));
+    CHECK(three.cursor().empty());
+    CHECK(three.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover slice: a slice that makes no read of a missed source keeps the retry the cursor owes",
+          "[certificates_discover][unanswered]") {
+    std::vector<cd::Source> plan = {scripted("a", {Read::missed})};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    const Answer one = run(env, req);
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(coverage_by_source(one).at("a")[1] == "continuing");
+    const auto sent = request_of({{"cursor", one.cursor()}});
+    // the stop fires before the source's first read of the slice, and a slice with no room for its coverage row ends at it:
+    // neither made a read, and both seal the retry again
+    auto stopped = env;
+    stopped.stop = [] { return true; };
+    auto no_room = env;
+    no_room.slice_bytes = no_room.tail_reserve + 1000;
+    for (const cd::SliceEnv& skipped : {stopped, no_room}) {
+        const Answer two = run(skipped, sent);
+        REQUIRE_FALSE(two.cursor().empty());
+        const auto kept = cd::decode_cursor(two.cursor(), test_key());
+        REQUIRE(kept.has_value());
+        CHECK(kept->missed);
+        // so the first read that does not answer afterwards is the second miss
+        const Answer three = run(env, request_of({{"cursor", two.cursor()}}));
+        CHECK(coverage_by_source(three).at("a")[1] == "inaccessible");
+        CHECK(three.cursor().empty());
+    }
 }
 
 TEST_CASE("discover slice: a cursor that stands on a missed read is sealed with it, and no other cursor holds it",

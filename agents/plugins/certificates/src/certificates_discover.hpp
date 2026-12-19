@@ -2208,6 +2208,7 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
     while (!source_done && !s.ended) {
         if (env.stop && env.stop()) { // between two reads: a deadline ends the slice
             end_in_source(s, run, si, at.position, at);
+            s.next.missed = first_read && resume && resume->missed; // no read was made: the retry the cursor owes is still owed
             break;
         }
         Chunk chunk = src.read(at.position, env.chunk_items, env.chunk_bytes);
@@ -2358,6 +2359,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
     s.gaps = cur.prior_gaps;
     s.not_attempted = cur.prior_not_attempted;
     s.next = cur;
+    s.next.missed = false; // a miss is this slice's to set: a source that answered, or one the slice never reached, owes none
     for (std::size_t sg = cur.stage; sg < stages.size() && !s.ended && !s.failed; ++sg) {
         const bool first_stage = sg == cur.stage;
         // a slice that ends between two stages leaves a cursor at the next one, with no plan hash to bind
@@ -2370,6 +2372,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
             s.next.pending_occ = {};
             s.next.pending_row = 0;
             s.next.source_counted = false;
+            s.next.missed = false;
             s.ended = true;
         };
         if (!first_stage && env.stop && env.stop()) {
@@ -2425,6 +2428,7 @@ inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t
                     s.next.source_index = static_cast<std::uint32_t>(si);
                     s.next.position = resumed ? cur.position : std::string{};
                     s.next.source_counted = resumed && cur.source_counted;
+                    s.next.missed = resumed && cur.missed; // the source was not reached: its owed retry stays owed
                     s.ended = true;
                     break;
                 }
