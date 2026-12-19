@@ -63,6 +63,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -628,9 +629,25 @@ std::vector<std::uint64_t> numbers_of(const sh::ProcessDescriptors& process) {
 // The seam's hook is a plain function: the fixture it acts on is named here.
 const PidDirFixture* g_hook_fixture = nullptr;
 
-void remove_the_fd_directory() {
-    std::error_code ec;
-    std::filesystem::remove_all(g_hook_fixture->fd_dir(), ec);
+// A removed directory cannot fail the walk: glibc's readdir reads the ENOENT of getdents on a directory
+// that is gone as its end, on every filesystem. getdents on a descriptor that is not a directory answers
+// ENOTDIR, which readdir passes on, so the hook puts a regular file over the descriptor the reader holds
+// (found by the device and inode of the fixture's fd directory).
+void replace_the_held_fd_directory_with_a_file() {
+    struct stat directory {};
+    if (::stat(g_hook_fixture->fd_dir().c_str(), &directory) != 0)
+        return;
+    yuzu::agent::ScopedFd file(::open((g_hook_fixture->pid_dir() / "stat").c_str(), O_RDONLY | O_CLOEXEC));
+    if (!file.valid())
+        return;
+    for (int fd = 0; fd < 1024; ++fd) {
+        struct stat held {};
+        if (fd != file.get() && ::fstat(fd, &held) == 0 && S_ISDIR(held.st_mode) &&
+            held.st_dev == directory.st_dev && held.st_ino == directory.st_ino) {
+            ::dup2(file.get(), fd);
+            return;
+        }
+    }
 }
 
 void swap_the_fd_directory_for_a_link() {
@@ -657,16 +674,16 @@ TEST_CASE("the real Linux binding lists a directory shaped like /proc/<pid>",
     CHECK(numbers == std::vector<std::uint64_t>{3, 4});
 }
 
-TEST_CASE("a descriptor directory that is gone after its open is a failed walk with its errno (#10231)",
+TEST_CASE("a descriptor directory that stops being a directory after its open is a failed walk with its errno (#10231)",
           "[open_descriptors][open_descriptors_real][agent]") {
     const PidDirFixture fixture;
     g_hook_fixture = &fixture;
     const auto pid_fd = fixture.open_pid_dir();
     REQUIRE(pid_fd.valid());
-    const auto p =
-        yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242, remove_the_fd_directory);
+    const auto p = yuzu::agent::read_linux_descriptors_at_for_test(pid_fd.get(), 4242,
+                                                                   replace_the_held_fd_directory_with_a_file);
     CHECK(p.outcome == sh::ProcessOutcome::partial_enumeration_error);
-    CHECK(p.error == ENOENT);
+    CHECK(p.error == ENOTDIR);
     CHECK(p.rows.empty());
 }
 
