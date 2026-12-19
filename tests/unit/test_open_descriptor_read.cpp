@@ -278,7 +278,11 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     // A first listing, so what its calls open once per process is open before the count. The
     // probe threads left once its own have ended are the host's (objects that never answer): the
     // case is judged against them and assumes none.
+    // The first listing has no stalled handle in it: its time is the healthy one, judged against the
+    // 7,500 ms mark the reader's budget keeps clear of (ADR-3008).
+    const auto healthy_start = std::chrono::steady_clock::now();
     REQUIRE(list_self().status == BoundedStatus::Completed);
+    CHECK(std::chrono::steady_clock::now() - healthy_start < 7500ms);
     const std::size_t baseline = yuzu::agent::parked_descriptor_probes_for_test(2s, 0);
 
     // A synchronous pipe end with a read pending on another thread: a query on it waits.
@@ -339,6 +343,9 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(f != nullptr);
     CHECK(f->kind == sh::DescriptorKind::file);
     CHECK(f->link_state == sh::LinkState::linked);
+    // A disk file carries its NTFS file index: it is what a later hash compares to refuse a reused
+    // descriptor, so a zero here would leave every disk file unproven.
+    CHECK(f->object_id != 0);
     REQUIRE(f->name.has_value());
     CHECK(f->name->ends_with(path.filename().string()));
 
