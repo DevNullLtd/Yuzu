@@ -832,7 +832,7 @@ int do_adapters(yuzu::CommandContext& ctx) {
     std::vector<std::string> order;
     std::map<std::string, std::string> mac_by_name;
     std::map<std::string, bool> up_by_name;
-    std::map<std::string, std::uint8_t> type_by_name; // sdl_type of the link-layer entry
+    std::map<std::string, std::uint8_t> type_by_name; // interface type (ifi_type) per name
     for (auto* p = head; p != nullptr; p = p->ifa_next) {
         if (!p->ifa_name)
             continue;
@@ -858,7 +858,16 @@ int do_adapters(yuzu::CommandContext& ctx) {
             const auto sa_len = static_cast<std::size_t>(p->ifa_addr->sa_len);
             struct sockaddr_dl sdl {};
             std::memcpy(&sdl, raw, std::min(sizeof(sdl), sa_len));
-            type_by_name[name] = sdl.sdl_type;
+            // The interface's own type (IFT_BRIDGE for a bridge) is the first byte of the
+            // entry's if_data. sdl_type is the link-layer address type, which reads IFT_ETHER for
+            // a bridge, so it is the type only when the entry carries no if_data.
+            std::uint8_t if_type = sdl.sdl_type;
+            if (p->ifa_data != nullptr)
+                std::memcpy(&if_type,
+                            static_cast<const unsigned char*>(p->ifa_data) +
+                                offsetof(struct if_data, ifi_type),
+                            sizeof(if_type));
+            type_by_name[name] = if_type;
             const std::size_t needed = offsetof(struct sockaddr_dl, sdl_data) +
                                        static_cast<std::size_t>(sdl.sdl_nlen) +
                                        static_cast<std::size_t>(sdl.sdl_alen);

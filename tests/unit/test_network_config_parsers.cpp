@@ -1424,7 +1424,7 @@ TEST_CASE("linux_adapter_kind reads the driver kind first, the link type second"
     CHECK(linux_adapter_kind(kNone, "") == AdapterKind::other);
 }
 
-TEST_CASE("macos_adapter_kind maps the link-layer type, and the unit-name family for IFT_OTHER",
+TEST_CASE("macos_adapter_kind maps the interface type, and the unit-name family for IFT_OTHER",
           "[network_config][macos]") {
     CHECK(macos_adapter_kind(0x18, "lo0") == AdapterKind::loopback);
     CHECK(macos_adapter_kind(0x17, "ppp0") == AdapterKind::ppp);
