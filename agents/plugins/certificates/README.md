@@ -1033,7 +1033,7 @@ discover|ok|-|seq=1|q=690eaef0|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501 · leg-hash 6523e3b90ae7
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-19 · euid 501 (per-user temp folder name redacted) · leg-hash 6523e3b90ae7
 
 ```
 == action=list
@@ -1074,19 +1074,19 @@ coverage|firmware:tpm_ek|firmware|unsupported|not_supported_here|objects=0
 [result_status] UNDECLARED / UNKNOWN
 
 == action=scan where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
-occ|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||0|0
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|container.format|text|ssh_authorized_keys|19
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|command|7
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|from|4
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.modified|time|2026-12-10T20:39:42Z|20
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.changed|time|2026-12-10T20:39:42Z|20
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.birth|time|2026-12-10T20:39:42Z|20
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.association|text|unknown|7
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.exportable|text|unknown|7
-prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|key.note|text|key_may_since_have_been_deleted|31
-cert|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
-field|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 227 rows shown
+gap|scan:/private/etc|permission_denied|/private/etc/cups/certs
+gap|scan:/private/etc|permission_denied|/private/etc/cups/classes.conf
+gap|scan:/private/etc|permission_denied|/private/etc/cups/printers.conf
+gap|scan:/private/etc|link_not_followed|/private/etc/localtime
+gap|scan:/private/etc|permission_denied|/private/etc/racoon/psk.txt
+gap|scan:/private/etc|link_not_followed|/private/etc/resolv.conf
+gap|scan:/private/etc|permission_denied|/private/etc/security/audit_user
+gap|scan:/private/etc|permission_denied|/private/etc/ssh/ssh_host_ecdsa_key
+gap|scan:/private/etc|permission_denied|/private/etc/ssh/ssh_host_ed25519_key
+gap|scan:/private/etc|permission_denied|/private/etc/ssh/ssh_host_rsa_key
+gap|scan:/private/etc|permission_denied|/private/etc/sudo_lecture
+gap|scan:/private/etc|permission_denied|/private/etc/sudoers
+… 12 of 277 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -1111,13 +1111,19 @@ coverage|mac.managed_prefs|unsupported|unsupported|binary_plist_unsupported|rows
 [result_status] UNDECLARED / UNKNOWN
 
 == action=walk source_kinds=disk fingerprint=17F3DE5E9F0F19E98EF61F32266E20C407AE30EE
-coverage|walk:/System/Volumes/Data|disk|partial|firmlinks_only|objects=0
-coverage|walk:/System/Volumes/Data/home|disk|not_attempted|network_mount|objects=0
-coverage|walk:/dev|disk|not_attempted|fstype_not_allowed|objects=0
-coverage|walk:user_directories|disk|not_attempted|user_dir_unmeasured|objects=0
-coverage|walk:/|disk|partial|permission_denied|objects=0
-cursor|cd1.mewwbb0vE8M0dNjb6I2nfU6scXhebJ8+BWvaUHdrkHUGU+OmCReuS7esQ9UkB02Jjy/hKwXxoMbtpUEJi5IcWlQo2WzNuyEcIlDhvo7A6iFb880XUwlT6TDmhAW9pYW3D3LjySkqJixqwC2MWwgaJM5+BieIq4yegEZ7cY/zYGLOc1PeIUL0Ky7gSfwhwTz83heZW0ICuFaZF398LhcdHtK6/Z6QHDC7pAnHIILlolhmCkfP0U+jzhRyhy2OQoWd5ohLBycaJ16+nkc/GiRMwJ++ZWg3j6wYsIGN5t1XqiKADcDDG3jsJfBXdOYkPGcrmpTokrivGHBh+yhc/CjmreC80Mh+AY+DUXr9uu65y2ISR7yfVfiGevJQknyab0h7eOIzbZjOJW6mzYTAVjuoY7M69/9X402yS4yDU5mNSRKeVkVTVNFIoj+KvqBWt4IMiP0GcvA17nuZrfOyNNaWdgLgpKwfIRL8AF9Qmnk/IIEDZ+DAt2p7jOdLR6YUKoEL5Gu6d19NY1kEr1mM09WvNvBqaLe0lR346Mfg05/XPJTbMEKgk730CFfzRLwNDMFEdAIXPDWsmnhz6kkm+uGfzzBRk4kn36hScrAn5DqWkGEygsBOkg10qHqPHnvCJDZTL83h9Y6aOQ==.cab9f92b28325882c7c660813dec7d34
-discover|ok|-|seq=1|q=ca2929b7|as_of=-|coverage=partial
+gap|walk:/|permission_denied|/.file
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/anglesharp.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.data.mashup.providercommon.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.client.desktop.ui.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.client.excel.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.document.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.documentservices.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.oauth.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.oledbprovider.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashupengine.resources.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/asyncfriendlystacktrace.dll
+gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/cs/microsoft.data.mashup.providercommon.resources.dll
+… 12 of 44 rows shown
 [result_status] UNDECLARED / UNKNOWN
 ```
 

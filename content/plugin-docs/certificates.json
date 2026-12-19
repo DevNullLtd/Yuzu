@@ -2412,13 +2412,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 227,
+          "row_count": 277,
           "rows": [
-            "occ|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file|scan:/opt|/opt|/opt/homebrew/yuzu_test_snrcertssh/.ssh/authorized_keys||||0|0",
-            "prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|container.format|text|ssh_authorized_keys|19",
-            "prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|command|7",
-            "prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|ssh.line.option|text|from|4",
-            "prop|8fd101262fdd05d1d84594320f3c9a1acf4dfbb1e059088158c4160a013f062b|d0a0e488754a0ea15a5e2cef20cd5e73|file.modified|time|2026-12-10T20:39:42Z|20"
+            "gap|scan:/private/etc|permission_denied|/private/etc/cups/certs",
+            "gap|scan:/private/etc|permission_denied|/private/etc/cups/classes.conf",
+            "gap|scan:/private/etc|permission_denied|/private/etc/cups/printers.conf",
+            "gap|scan:/private/etc|link_not_followed|/private/etc/localtime",
+            "gap|scan:/private/etc|permission_denied|/private/etc/racoon/psk.txt"
           ],
           "truncated": false
         },
@@ -2468,24 +2468,24 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 7,
+          "row_count": 44,
           "rows": [
-            "coverage|walk:/System/Volumes/Data|disk|partial|firmlinks_only|objects=0",
-            "coverage|walk:/System/Volumes/Data/home|disk|not_attempted|network_mount|objects=0",
-            "coverage|walk:/dev|disk|not_attempted|fstype_not_allowed|objects=0",
-            "coverage|walk:user_directories|disk|not_attempted|user_dir_unmeasured|objects=0",
-            "coverage|walk:/|disk|partial|permission_denied|objects=0"
+            "gap|walk:/|permission_denied|/.file",
+            "gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/anglesharp.dll",
+            "gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.data.mashup.providercommon.resources.dll",
+            "gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.client.desktop.ui.resources.dll",
+            "gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedSupport/Microsoft.Mashup.Container.app/Contents/SharedSupport/ar/microsoft.mashup.client.excel.resources.dll"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-10",
+        "date": "2026-12-19",
         "host_class": "bare-metal",
         "leg_hash": "6523e3b90ae7",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
-        "privilege": "euid 501"
+        "privilege": "euid 501 (per-user temp folder name redacted)"
       }
     },
     "windows": {
