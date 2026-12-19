@@ -391,7 +391,7 @@ TEST_CASE("files plugin: read/search/file_hash/get_acl refuse the agent's own pa
 // The agent publishes `agent.data_dir` as UTF-8 text. A data directory named outside ASCII must be
 // refused under that name: the narrow path constructor reads those bytes as the active code page on
 // Windows and reserves a different (mojibake) directory, so the key beneath it would stay readable.
-TEST_CASE("filesystem plugin: a data directory named outside ASCII is refused under its own name",
+TEST_CASE("files plugin: a data directory named outside ASCII is refused under its own name",
           "[agent][filesystem_plugin][reserved][utf8]") {
     const auto plugin_path = sup::find_plugin();
     if (plugin_path.empty()) {
@@ -402,7 +402,7 @@ TEST_CASE("filesystem plugin: a data directory named outside ASCII is refused un
         SKIP("filesystem plugin did not load");
     }
 
-    yuzu::test::TempDir root{"yuzu_test_fs_reserved_utf8_"};
+    CanonicalDir root{"yuzu_test_fs_reserved_utf8_"};
     std::error_code ec;
     // e-acute: one character outside ASCII that every Western code page also spells, so the request
     // below can name the directory through the narrow spelling the action parameters use.
@@ -420,7 +420,7 @@ TEST_CASE("filesystem plugin: a data directory named outside ASCII is refused un
     }
 
     yuzu::agent::StandalonePluginContext ctx{
-        "filesystem", {{"agent.data_dir", yuzu::shared::path_to_utf8(data_dir)}}};
+        "files", {{"agent.data_dir", yuzu::shared::path_to_utf8(data_dir)}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
 
     auto dispatch = [&](const char* action, const fs::path& p) {
@@ -429,7 +429,7 @@ TEST_CASE("filesystem plugin: a data directory named outside ASCII is refused un
         yuzu::agent::LocalDispatcher d;
         return d.run(handle->descriptor(), action, params);
     };
-    for (const char* action : {"read", "search", "file_hash"}) {
+    for (const char* action : {"read", "search_content", "file_hash"}) {
         INFO(action);
         auto refused = dispatch(action, key);
         CHECK(refused.rc != 0);
