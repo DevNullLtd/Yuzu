@@ -6904,9 +6904,9 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The four certificate actions run through one pipeline: the removed protocols slice, cursor and trailer
-# spellings are gone, and is_gap, trailer_row and status_source each have one definition in the certificate
-# sources. The self-test plants each forbidden spelling and each second definition and requires it be named.
+# The four certificate actions run through one pipeline: no run_protocols_slice, ProtoCursor, protocols_trailer_row
+# or cp1 spelling exists under agents/, and is_gap, trailer_row and status_source each have one definition in the
+# certificate sources. The self-test plants each forbidden spelling and each second definition and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,
   args: [files('test_certificates_one_pipeline_lexical.py')],

@@ -3,11 +3,10 @@
 
 `discover`, `scan`, `walk` and `protocols` are four callers of one driver (certificates_discover.hpp's run_slice), one
 coverage model (agents/shared/cert_coverage.hpp), one trailer builder (agents/shared/cert_rows.hpp) and one
-status-only source constructor. A second copy of any of them is how the four answers drifted apart before, so
+status-only source constructor. A second copy of any of them lets the four answers differ, so
 this gate pins, over the C++ files under agents/ (comments removed, strings kept, a name built at run time or
 reached by indirection is not caught):
-  1. the spellings of the removed pipeline are gone: run_protocols_slice, ProtoCursor, protocols_trailer_row and
-     the `cp1` cursor prefix;
+  1. no run_protocols_slice, ProtoCursor, protocols_trailer_row or `cp1` cursor prefix spelling exists under agents/;
   2. each of `is_gap`, `trailer_row` and `status_source` has exactly one definition in the certificate sources
      (agents/plugins/certificates/src and agents/shared/cert_*.hpp);
   3. every token of the closed reason table (kReasons in cert_coverage.hpp) has an emit site: a quoted spelling or a
@@ -31,8 +30,8 @@ CERT_SOURCES = [ROOT / "agents/plugins/certificates/src", ROOT / "agents/shared"
 CPP_SUFFIXES = {".hpp", ".cpp", ".h", ".mm"}
 PLAN_REASONS = ROOT / "agents/shared/file_search_coverage.hpp"  # the walk's volume plan names its refusals
 
-# the spellings of the removed pipeline
-REMOVED = [
+# the spellings no certificate source holds
+FORBIDDEN = [
     (re.compile(r"\brun_protocols_slice\b"), "run_protocols_slice: protocols runs through run_slice"),
     (re.compile(r"\bProtoCursor\b"), "ProtoCursor: protocols seals the driver's cursor"),
     (re.compile(r"\bprotocols_trailer_row\b"), "protocols_trailer_row: one trailer builder, trailer_row"),
@@ -77,7 +76,7 @@ def check(files: list[pathlib.Path], cert_files: list[pathlib.Path], read=lambda
     errs: list[str] = []
     for path in files:
         text = lexh.lex(read(path))
-        for pattern, why in REMOVED:
+        for pattern, why in FORBIDDEN:
             if pattern.search(text):
                 errs.append(f"{path.relative_to(ROOT)}: {why}")
     for name in ONE_DEFINITION:
@@ -129,7 +128,7 @@ def self_check() -> list[str]:
     reader = lambda files: (lambda p: files[p])  # noqa: E731
     if check([fake], [fake], reader(base)):
         errs.append("self-check: flagged a clean file with one definition of each name")
-    for pattern, why in REMOVED:
+    for pattern, why in FORBIDDEN:
         word = pattern.pattern.replace("\\b", "")
         for text in (f"int {word}(int);\n", f'const char* k = "{word}";\n'):
             planted = {fake: base[fake] + text}
