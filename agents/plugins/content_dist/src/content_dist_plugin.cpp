@@ -464,7 +464,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         // Spawns the staged binary directly from a pre-split argv via
         // yuzu::agent::run_bounded_subprocess — never a shell (see
         // `do_execute`/content_dist_exec_seam.hpp): rung 2 on every OS,
-        // same token convention as filesystem_plugin.cpp's runner-based legs.
+        // same token convention as files_actions.cpp's runner-based legs.
         //
         // BR-004 (whole-branch review round 2): Linux is CONSTRAINED, not
         // unconditionally SUPPORTED -- the CDX-002 gate in

@@ -1,4 +1,4 @@
-// Portable tests of every pure Windows decision of the file_search plugin (file_search_win_rules.hpp): the
+// Portable tests of every pure Windows decision of the files plugin (file_search_win_rules.hpp): the
 // root normaliser and label, the entry classifier with the MEASURED attribute and tag values, the extents
 // decision and the readings of the two ioctls, the one id policy, the volume tokens and the refusal maps.
 // No OS header, no filesystem: this file runs on every OS.
@@ -581,50 +581,57 @@ TEST_CASE("enum_source_token: every refusal selects the walk, a fixed NTFS root 
     using yuzu::agent::BoundedStatus;
     using yuzu::agent::win::NtfsVolume;
     using yuzu::agent::win::SeekPenalty;
-    CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts()) == kNtfsEnumSource);
-    CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts(11)) == kNtfsEnumSource); // SATA
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, nvme_facts()) == kNtfsEnumSource);
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, nvme_facts(11)) == kNtfsEnumSource); // SATA
 
-    CHECK(enum_source_token(kDriveFixed, "NTFS", false, nvme_facts()).empty()); // not the volume root
+    CHECK(enum_source_token(kDriveFixed, "NTFS", false, false, nvme_facts()).empty()); // not the volume root
     for (const std::uint32_t drive : {kDriveUnknown, kDriveNoRootDir, kDriveRemovable, kDriveRemote, kDriveCdrom,
                                       kDriveRamdisk})
-        CHECK(enum_source_token(drive, "NTFS", true, nvme_facts()).empty());
+        CHECK(enum_source_token(drive, "NTFS", true, false, nvme_facts()).empty());
     for (const char* fs_name : {"", "ReFS", "FAT32", "exFAT", "ntfs"})
-        CHECK(enum_source_token(kDriveFixed, fs_name, true, nvme_facts()).empty());
+        CHECK(enum_source_token(kDriveFixed, fs_name, true, false, nvme_facts()).empty());
     for (const BoundedStatus status :
          {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned, BoundedStatus::Rejected}) {
         NtfsVolume v = nvme_facts();
         v.status = status;
-        CHECK(enum_source_token(kDriveFixed, "NTFS", true, v).empty());
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, v).empty());
     }
     for (const std::uint32_t error : {5u /*not elevated*/, 87u, 1005u}) {
         NtfsVolume v = nvme_facts();
         v.win_error = error;
-        CHECK(enum_source_token(kDriveFixed, "NTFS", true, v).empty());
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, v).empty());
     }
     NtfsVolume not_ntfs = nvme_facts();
     not_ntfs.ntfs = false;
-    CHECK(enum_source_token(kDriveFixed, "NTFS", true, not_ntfs).empty());
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, not_ntfs).empty());
     for (const SeekPenalty penalty : {SeekPenalty::incurs, SeekPenalty::unknown}) {
         NtfsVolume v = nvme_facts();
         v.seek_penalty = penalty;
-        CHECK(enum_source_token(kDriveFixed, "NTFS", true, v).empty());
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, v).empty());
     }
     for (const std::uint32_t bus : {0u /*unknown*/, 4u /*1394*/, 7u /*USB*/, 12u /*SD*/, 13u /*MMC*/}) {
         INFO(bus);
-        CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts(bus)).empty());
+        CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, nvme_facts(bus)).empty());
     }
-    CHECK(enum_source_token(kDriveFixed, "NTFS", true, NtfsVolume{}).empty()); // never asked
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, NtfsVolume{}).empty()); // never asked
 
     // the facts are asked only where they can matter
-    CHECK(ntfs_source_candidate(kDriveFixed, "NTFS", true));
-    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "NTFS", false));
-    CHECK_FALSE(ntfs_source_candidate(kDriveRemovable, "NTFS", true));
-    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "ReFS", true));
+    CHECK(ntfs_source_candidate(kDriveFixed, "NTFS", true, false));
+    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "NTFS", false, false));
+    CHECK_FALSE(ntfs_source_candidate(kDriveRemovable, "NTFS", true, false));
+    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "ReFS", true, false));
 }
 
 TEST_CASE("enum_source_token: a USB disk that reports a fixed drive and no seek penalty is walked",
           "[file_search][win_rules]") {
-    CHECK(enum_source_token(kDriveFixed, "NTFS", true, nvme_facts(7)).empty());
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, nvme_facts(7)).empty());
+}
+
+TEST_CASE("enum_source_token: a depth-limited request answers the walk for a volume the records would serve",
+          "[file_search][win_rules]") {
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, false, nvme_facts()) == kNtfsEnumSource);
+    CHECK(enum_source_token(kDriveFixed, "NTFS", true, true, nvme_facts()).empty());
+    CHECK_FALSE(ntfs_source_candidate(kDriveFixed, "NTFS", true, true)); // so its facts are not read
 }
 
 TEST_CASE("ntfs_volume_name: the reads are bound to the volume GUID name, never a letter", "[file_search][win_rules]") {
@@ -975,4 +982,18 @@ TEST_CASE("windows user profile rule in both label forms", "[file_search][win_ru
     CHECK(is_user_profile_path("/c:/users/ALICE", Os::windows));
     CHECK_FALSE(is_user_profile_path("/Users/alice", Os::windows)); // no volume component: not a label
     CHECK_FALSE(is_user_profile_path("/C:", Os::windows));
+}
+
+TEST_CASE("windows digest identity: a file that is not the listed one is changed", "[file_search][win_rules]") {
+    using yuzu::shared::fs_read::FileStamp;
+    using End = yuzu::shared::fs_read::StreamEnd;
+    FileStamp stamp;
+    stamp.id = 7;
+    CHECK(digest_end(End::ok, true, 7, stamp) == End::ok);
+    CHECK(digest_end(End::ok, true, 8, stamp) == End::changed);
+    CHECK(digest_end(End::ok, true, 0, stamp) == End::ok);  // the listing gave no id
+    CHECK(digest_end(End::ok, false, 8, stamp) == End::ok); // ids that are not stable compare nothing
+    CHECK(digest_end(End::ok, true, 8, std::nullopt) == End::ok);
+    CHECK(digest_end(End::too_large, true, 8, stamp) == End::too_large);
+    CHECK(digest_end(End::busy, true, 8, stamp) == End::busy);
 }

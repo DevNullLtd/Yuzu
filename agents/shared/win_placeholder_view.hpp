@@ -5,7 +5,7 @@
 // ordinary one, and a handle shows no recall bit it must refuse on. A worker that has to judge a file by its
 // attributes shows the placeholders as they are first. THREAD-SCOPED: RtlSetThreadPlaceholderCompatibilityMode
 // (ntdll, Windows 10 1709 on) changes only the calling thread and returns the mode it replaced, which the
-// destructor puts back; the process-wide switch is forbidden to the file_search plugin by its source tripwire.
+// destructor puts back; the process-wide switch is forbidden to the files plugin by its source tripwire.
 // Resolved once the way confined_fs_win.cpp resolves NtCreateFile; where the export is absent, or the call
 // fails (a negative return, which changed nothing), the thread keeps the default view and nothing is restored.
 //

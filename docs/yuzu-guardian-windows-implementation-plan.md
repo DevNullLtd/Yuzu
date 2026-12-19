@@ -147,7 +147,7 @@ docs/yaml-dsl-spec.md             — add `kind: GuaranteedStateRule` (done with
 - **MCP tool registration** (PR 13): `kTools[]` + `kToolSecurity` + the `list_policies` dispatch at `mcp_server.cpp:991–1017`.
 - **ApprovalManager** (PR 11): `approval_manager.{hpp,cpp}` — `definition_id` is a free-form string, Guardian plugs in via `"guaranteed_state_rule_create"` / `"guaranteed_state_rule_update"` — no manager code changes.
 - **COM init** (PR 9): `hardware_plugin.cpp` / `wmi_plugin.cpp` already use `IWbemServices`; the condition-guard thread pool must call `CoInitializeEx(nullptr, COINIT_MULTITHREADED)` per §8.3 — a detail currently implicit in the existing plugins.
-- **Meson `host_machine.system() == 'windows'` conditional**: `agents/plugins/hardware/meson.build:3–7` (WMI libs) and `agents/plugins/filesystem/meson.build:2–5` (version.lib) are the models.
+- **Meson `host_machine.system() == 'windows'` conditional**: `agents/plugins/hardware/meson.build:3–7` (WMI libs) and `agents/plugins/files/meson.build` (version.lib) are the models.
 
 ## Risks / open questions surfaced during exploration
 

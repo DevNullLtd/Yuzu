@@ -1000,6 +1000,38 @@ TEST_CASE("connection store[pg]: a stricter lock_timeout of the connection wins 
     }
 }
 
+TEST_CASE("connection store[pg]: a credential write caps how long one statement may run while it "
+          "holds the KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the statement_timeout of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen_statement (value text);"
+          "CREATE FUNCTION public.note_statement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen_statement VALUES (current_setting('statement_timeout')); "
+          "RETURN NEW; END $$;"
+          "CREATE TRIGGER note_statement BEFORE INSERT ON outbound_connection_store.connection "
+          "FOR EACH ROW EXECUTE FUNCTION public.note_statement()");
+    const CredentialInput cred{as_bytes(""), as_bytes("tok")};
+    // The pool's own 30 s is looser and is replaced by 5 s; 2 s is stricter and is kept; a pool
+    // with no limit (0) gets the 5 s cap.
+    const std::vector<std::pair<int, const char*>> cases{{30000, "5s"}, {2000, "2s"}, {0, "5s"}};
+    for (const auto& [setting, expected] : cases) {
+        INFO(setting);
+        PgPool pool{{.conninfo = f.dsn(), .size = 2, .statement_timeout_ms = setting}};
+        FileKeyProvider provider(f.keys.path);
+        SecretCodec codec(provider);
+        OutboundConnectionStore store{pool, codec, catalogue()};
+        REQUIRE(store.is_open());
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(codec.init(conn.get()).has_value());
+        f.sql("DELETE FROM public.seen_statement");
+        REQUIRE(
+            store.create(spec_for(AuthScheme::BearerStatic, "st_" + std::to_string(setting)), cred)
+                .has_value());
+        CHECK(f.value("SELECT value FROM public.seen_statement") == expected);
+    }
+}
+
 // ── failure posture ────────────────────────────────────────────────────────
 
 TEST_CASE("connection store[pg]: a failing query is an error and is counted",

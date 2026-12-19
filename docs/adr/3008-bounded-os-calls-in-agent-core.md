@@ -84,9 +84,11 @@ call together.
   wait behind another file's hash would spend the caller's budget and mark a healthy slot abandoned.
   Reversal: switch the call to `SlotWait::within_deadline`.
 - Update (2026-12-15): a setup that fails on the calling thread (an allocation that throws, or ops that
-  cannot be built) is `Rejected` in `hash_file_handle_bounded` and in `read_tag_ea_bounded` and
-  `write_tag_ea_bounded`: no worker starts, and the duplicate of the handle closes on the calling thread.
-  The tag attribute calls wait behind a healthy call inside their own deadline (`SlotWait::within_deadline`).
+  cannot be built) is `Rejected` in `hash_file_handle_bounded`, in `read_tag_ea_bounded` and
+  `write_tag_ea_bounded`, and in `write_file_content`: no worker starts, and a handle call's duplicate closes
+  on the calling thread. The tag attribute calls wait behind a healthy call inside their own deadline
+  (`SlotWait::within_deadline`); `write_file_content` answers `Busy` at once, since one write runs for as long
+  as its bytes need.
 - Update (2026-12-16, ADR-3012): `read_open_descriptors` on Windows also uses a probe lane, one thread
   per listing that runs the queries on each duplicated handle. A query that does not answer inside its
   stall wait parks that thread and the listing starts another; at most 32 threads are parked across
@@ -157,8 +159,8 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
@@ -189,10 +191,15 @@ call together.
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_GET_NTFS_VOLUME_DATA` or
   `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, a
   direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
-  `read_file_content_chunk` in a plugin (its allow-list names three files, all in the certificates plugin:
-  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, and
-  `certificates_scan_win.cpp`, the Windows shell of `scan` (ADR-3010, the first consumers), and `protocols_reader.cpp`, which reads the protocol configuration files and types a
-  directory by one byte; a plugin that reads a file's content adds its file to the gate, on purpose).
+  `read_file_content_chunk` in a plugin (its allow-list names three files of the certificates plugin:
+  `certificates_file_leg.hpp`, the POSIX leg the `discover` and `scan` shells share, `certificates_scan_win.cpp`,
+  the Windows shell of `scan` (ADR-3010), and `protocols_reader.cpp`, which reads the protocol configuration
+  files and types a directory by one byte; and three files of the `files` plugin: `files_actions.cpp`, and
+  `file_search_posix.cpp` and `file_search_win.cpp`, the two OS shells that take a matched file's digest; a
+  plugin that reads a file's content adds its file to the gate, on purpose).
+- `write_file_content` (`file_content_write.hpp`) is the one write of a file's content. The gate allow-lists one
+  plugin file for it, `files/src/files_actions.cpp`, and refuses in that file a direct write of its own
+  (`ofstream`, `write_file_atomic`, a `std::filesystem` rename, remove, create-directory or copy): gate rule (o).
 - The gate allow-lists no plugin for `hash_file_handle_bounded`, `read_tag_ea_bounded` or
   `write_tag_ea_bounded`: the file that first names one adds itself to the gate, on purpose, in the change
   that adds the consumer. Over `win_file_ea.hpp` and `win_file_ea.cpp` the gate also refuses a privilege or
@@ -301,6 +308,20 @@ entry judged in both its Data-volume spellings), so the reader keeps the D7 resi
 for a spelling that fold does not equate: a hang on a mount nothing refused abandons the worker and holds
 `g_content_slot` until the OS returns, and every call in between answers `Abandoned`.
 
+`yuzu::agent::write_file_content` (`agents/core/include/yuzu/agent/file_content_write.hpp`, `g_write_slot`) is
+the one bounded write of a file's content, on every OS: replace, exclusive create, append, or a new temporary file
+or directory. Its deadline is `file_write_deadline(bytes)`: `kFileWriteBaseDeadline` (5000 ms) plus the bytes at
+`kFileWriteFloorBytesPerSecond` (4 MiB/s). One deadline covers the open of the parent directory (no link or
+reparse point followed at any component; no refused mount on Linux and macOS, a fixed local volume on Windows),
+the stamp checks, the writes, the flush and the rename. A second write while one is in flight answers `Busy` at
+once. The worker starts no chunk and no rename at or after its stop point, three quarters of the deadline. Two
+operations read the stop point once instead: an append before its first byte, so its later chunks can be written
+after the caller stopped waiting, and a temporary entry before its create. After `TimedOut`, a replaced target
+holds either the complete old content or the complete new content, and which is not known. A newly created target
+is written at its own name: part of it can be there while the worker is blocked, and it is absent or complete once
+the worker ends. An append may have added some or all of the bytes or may still add them, and a temporary entry
+may remain. `Busy`, `Abandoned` and `Rejected` started no write. The caller's content caps bound the bytes.
+
 `yuzu::agent::read_efi_variable` (`agents/core/include/yuzu/agent/efi_variable_read.hpp`, `kEfiVariableDeadline` 5000 ms,
 `g_efi_slot`) bounds one read of one UEFI firmware variable of a closed set of six (`PK`, `KEK`, `db`, `dbx`,
 `MokListRT` and `MokListXRT`), on Linux only: macOS and Windows answer `unsupported` before any worker starts, with no
@@ -322,12 +343,59 @@ returns, and every call in between answers `Abandoned`.
 
 `yuzu::agent::read_process_details` (`agents/core/include/yuzu/agent/process_detail_read.hpp`,
 `kProcessDetailDeadline` 10000 ms, `g_process_detail_slot`) bounds one listing of every process on every OS, up to
-16,384 rows. One deadline covers, on Linux, the `/proc` walk and for each process the directory open, the two `stat`
-reads, `status`, `io` and the descriptor count; on macOS, the one pid listing and for each process the bracketing
-resource-usage reads, the task and BSD info, the descriptor list and the architecture; on Windows, the one system
-snapshot and for each process one limited open, its times, its token queries and its machine query. A listing that
-stops at the row cap is `Completed` with `truncated` set and its rows; a listing whose OS enumeration did not finish
-is `Completed` with `listed` false and no rows. The measured worst healthy time is reported in the pull request.
+16,384 rows. One deadline covers the wait for the slot and, on Linux, the `/proc` walk and for each process the
+directory open, the two `stat` reads, `status`, `io` and the descriptor count (taken through a thread that still runs
+where the first thread is a zombie); on macOS, the one pid listing and for each process the bracketing resource-usage
+reads, the task info, the descriptor list, the architecture and the session id (`getsid`), and the BSD info record
+(`PROC_PIDTBSDINFO`) where the task read or the first resource-usage read is refused or finds no process, with one
+`sysctlbyname("sysctl.proc_translated")` that makes CPU time `unsupported` in a translated agent; on Windows, the one
+system snapshot and for each process one limited open, its times, its token queries and its machine query. The worker
+takes no new process after three quarters of the deadline, so a listing the budget cut is `Completed` with
+`cut_time_budget` and the rows read before the cut. A listing that stops at the row cap is `Completed` with `truncated`
+set and its rows. A listing whose OS enumeration did not finish, or held no process, is `Completed` with `listed`
+false, no rows and a `fault` that says why (`os_error` with its code, `empty`, `malformed`, `over_ceiling` or
+`exception`). One plugin file may name the function, the `processes` plugin's for its `detail` action; that, the
+`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`.
+
+`yuzu::agent::read_account_names` bounds the lookups of the account names behind process owner ids: `getpwuid_r` and
+`LookupAccountSidW` can reach a directory service and have no timeout of their own.
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_account_names` | `account_name_read.hpp` | `kAccountNameDeadline` | 5000 ms | `g_account_name_slot` | the wait for the slot and one batch of up to 1,024 ids, one OS lookup per id: a decimal uid on Linux and macOS, an `S-1-...` SID on Windows |
+
+The worker takes no new id after three quarters of the deadline: an id it did not reach, and an id past the cap, is
+`not_attempted`, and `cut_time_budget` says that the budget stopped it. Only `not_found` says that no account has the
+id: a failed lookup is `lookup_failed` with its OS code and a name over 256 bytes is `oversized`. Text that is not an id
+of this OS is `invalid_id` and reaches no OS call. A call that did not complete returns no names; a lookup that never
+returns holds the slot until it does, and the calls in between answer `Abandoned`. Its test seam is declared in
+`agents/core/src/account_name_read_seam.hpp`. The `processes` plugin's `detail` action is its consumer;
+`tests/test_account_name_read_lexical.py` fails on an account lookup or a seam name in that plugin and on a new
+lookup by id in agent-core outside the files it lists.
+
+Measurement for `read_process_details` and `read_account_names` (2026-12-17, one macOS 27.2.1 arm64 host, a debug
+build of agent-core, a non-root account, 932 processes; a throwaway program with the same calls, not committed): 40
+pairs of calls, each `Completed` with no time-budget cut. A listing took 3.7 ms at the fastest, 4.1 ms at the median
+and 9.1 ms at the slowest, so `kProcessDetailDeadline` is about 1,100 times the slowest. The name read for the owner
+ids of each listing took 0.020 ms at the fastest, 0.029 ms at the median and 1.6 ms at the slowest, the first call, so
+`kAccountNameDeadline` is about 3,000 times the slowest; one distinct owner id was readable by that account, so this is
+the time of one local lookup.
+
+Further figures for the name lookup (2026-12-17, local accounts only):
+
+- Windows, a debug build with an elevated token on a host that was not idle: 40 calls of `read_account_names` over 9
+  distinct owner ids, each `Completed`; the first took 1.083 ms, which was also the slowest, and the median was
+  0.475 ms.
+- Linux, an Ubuntu 26.04 VM at euid 0 with `files systemd` as its name service, `getpwuid_r` called from a throwaway
+  program: the first call in a process took at most 0.119 ms for a uid that exists and 0.623 ms for a uid that no
+  account has (100 processes each), and a warm pass over 29 local uids at most 0.285 ms. The whole `detail` action on
+  that VM, process start included, took at most 53 ms over 30 runs of 13 rows.
+- macOS 27.2.1 arm64, a non-root account, `getpwuid_r` called from a throwaway program: the first call took 1.737 ms
+  for the account's own uid, 0.590 ms for uid 0 and 1.162 ms for a uid that no account has. A whole unfiltered `detail`
+  answer, process start included, took 183 to 285 ms.
+
+Not measured: a directory service or a directory-joined host, root on macOS and a Windows service account. A host that
+measures a healthy listing over 2,500 ms or a healthy batch over 1,250 ms raises the constant.
 
 `yuzu::agent::read_open_descriptors` (`agents/core/include/yuzu/agent/open_descriptor_read.hpp`,
 `kOpenDescriptorsDeadline` 30000 ms, `g_open_descriptor_slot`) bounds one listing of what one process, or every
@@ -449,6 +517,9 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
 - The `disk_actions` `smart` action's `DeviceIoControl` reads.
 - Blocking plugin calls not in the D6 table, for example the firewall plugin's own
   `GetAdaptersAddresses` and Echo's outbound mapped-drive (`WNet*`) enumeration.
+- The account-name lookups of agent-core's process enumerator (`agents/core/src/process_enum.cpp`:
+  `LookupAccountSidW` on Windows, `getpwuid_r` on Linux and macOS). `enumerate_processes()` runs them on its
+  caller's thread with no deadline; `read_account_names` does not bound them.
 - `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
   bounded `domain` read.
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
@@ -459,8 +530,8 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
 | `discovery/src/discovery_plugin.cpp` | 1 |
 | `echo/src/echo_mapdrive_collector.cpp` | 1 |
 | `echo/src/echo_registry_source.cpp` | 2 |
-| `file_search/src/file_search_shell.cpp` | 1 |
-| `file_search/src/file_search_win.cpp` | 1 |
+| `files/src/file_search_shell.cpp` | 1 |
+| `files/src/file_search_win.cpp` | 1 |
 | `installed_apps/src/installed_apps_pkgdb_read.hpp` | 1 |
 | `ioc/src/ioc_plugin.cpp` | 1 |
 | `power_health/src/power_health_plugin.cpp` | 10 |

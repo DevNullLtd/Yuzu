@@ -2777,8 +2777,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        once, and it refuses an engine principal before it starts a job.
      - **The exception relaxes no control.** Each route requires the global
        `Execution:Execute` grant and refuses a service-scoped token and an engine
-       principal. The runner owns the administrator-or-approval rule and the
-       global `Forensics:Read` entitlement, and writes a `requested` audit row
+       principal. The runner owns the administrator-or-approval rule, and writes a `requested`
+       audit row
        before it stores a job, refusing the request when that row cannot be
        stored. The parity ledger carries the matching paragraph
        (`docs/api-parity-ledger.md`, "File search job routes with their MCP twins
@@ -2790,11 +2790,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      /api/v1/file-search/jobs/{id}/results`) is REST only for now; its MCP twin
      is owed, tracked by #10065, and recorded as an exception.** The route
      serves a page of the stored match rows of a job and the verdict of each
-     device. It is the one reader of those rows, and it is audited: a served
-     page writes one `response.forensics.read` row, and a refusal for a missing
-     Forensics grant, a caller who is neither the creator nor an administrator,
-     a check that could not be answered, a service-scoped token, an engine
-     principal or a changed principal writes a `file_search_job.results` row
+     device. It is the one reader of those rows, and it is audited: a served page, and a
+     refusal for a caller who is neither the creator nor an administrator, a check
+     that could not be answered, a service-scoped token, an engine principal or a
+     changed principal, writes a `file_search_job.results` row
      (`docs/user-manual/audit-log.md`). The exception and its revisit date were
      ruled for this change on 2026-12-10, and this entry records that ruling.
      - **A dated exception.** The v1-keyed row
@@ -2804,12 +2803,13 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `STRICT_EXCEPTION_PINS`, and counts untwinned, which is why
        `BASELINE_UNTWINNED` rose by one (197 to 198). The tool is retired from
        this list, and the baseline lowered, when it lands. It calls
-       `FileSearchJobRunner::results`, so the global `Forensics:Read` check and
-       the audit rows are specified once, and it refuses an engine principal.
+       `FileSearchJobRunner::results`, so the authority check and the audit rows are
+       specified once, and it refuses an engine principal.
      - **The exception relaxes no control.** The route requires the global
        `Execution:Execute` grant and refuses a service-scoped token and an engine
-       principal. The runner requires the global `Forensics:Read` grant on every
-       read and answers a caller who is not an administrator the same 404 for
+       principal. The route requires `Response:Read` and returns the rows of the devices that
+       grant covers (the rows are ordinary results, owner ruling 2026-12-15), and
+       the runner answers a caller who is not an administrator the same 404 for
        another creator's job and for an unknown id. The parity ledger carries the
        matching paragraph (`docs/api-parity-ledger.md`, "File search job results
        route with its MCP twin owed"). Wire reference:
@@ -2836,7 +2836,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        too, and no MCP ticket is minted. The operator tier is unchanged. Cancel
        needs no approval at the supervised tier. Status and results need no
        approval at the supervised tier; they take the same permissions as the
-       routes (results `Forensics:Read` too), and `readonly` is refused as on
+       routes (results `Response:Read` too), and `readonly` is refused as on
        the routes.
      - **The gate model.** `kApprovalExemptTools` (`mcp_policy.hpp`) holds
        three names: `cancel_execution`, `create_file_search_job` and
@@ -2910,8 +2910,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
    - **2026-12-13 - the file search start-token retry (#8890) is answered only
      for a first step that MCP `execute_instruction` dispatched under an
      approval; it has no REST twin, and the REST route to an approved search is
-     the file search job.** A first step of `file_search.search` that is `busy`
-     or `failed` answers one start token, which the approved caller sends back
+     the file search job.** A first step of `files.search`, `files.search_dir`
+     or `files.find_by_hash` that is `busy` or `failed` answers one start token, which the approved caller sends back
      with the same `approval_id` and arguments to run the search again under
      the spent approval. The routed invariant is "REST and MCP, or a recorded
      ledger exception", so the absent REST path is recorded here.
@@ -2925,8 +2925,9 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        execute routes redeem no ticket for a raw plugin action
        (`dispatch_caller.hpp`, site 2: "REST has no ticket flow"), so they have
        no spent approval to retry under.
-     - **The REST route to an approved search is the file search job.** Its
-       tick sets no binding (`dispatch_caller.hpp`, site 4), so the device
+     - **The REST route to an approved search is the file search job.** The job
+       runs `files.search` only, so an approved `search_dir` or `find_by_hash`
+       has the MCP path alone. Its tick sets no binding (`dispatch_caller.hpp`, site 4), so the device
        answers it no start token, and the runner retries a first slice itself
        (`file_search_job_rules.hpp`, `next_device_step`): a `busy` answer is not
        a stall and ends a device only after 120 in a row (`busy_limit`); a
@@ -2980,6 +2981,16 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `surface=mcp rows=<n>`, with no correlation id; the route writes
        `REST target list cid=<id> rows=<n>`.
      - Recorded by the change author; ADR-owner acceptance pending.
+
+   - **2026-12-16 (outbound connection writes, REST only, #9381).** `POST /api/v1/outbound/connections`,
+     `PUT` and `DELETE /api/v1/outbound/connections/{id}` and `POST .../{id}/pause` and `.../resume`
+     have no MCP twin, by the owner's ruling of 2026-12-16: MCP never creates, changes, pauses or
+     deletes an outbound connection and never handles its credential. MCP has the two reads,
+     `list_outbound_connections` and `get_outbound_connection`. Ledgered as five v1-keyed
+     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. The same
+     connections surface has no definitions catalogue on REST or MCP yet: an operator names
+     definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
+     engine work on 2026-12-18, recorded on #6700.
 
 ## Interim rules (until the named follow-ups ship)
 

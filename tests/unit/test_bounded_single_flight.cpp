@@ -284,6 +284,38 @@ TEST_CASE("a spent budget releases the slot, starts nothing and answers TimedOut
     CHECK(calls->load() == 0);
 }
 
+TEST_CASE("a call that throws answers TimedOut with threw set; a call that stalls answers it clear",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    BoundedFlight<int> thrown;
+    // An hour of deadline inside a ten-second bound: the answer comes from the exception.
+    yuzu::test::must_return_within(10s, "bounded call that throws", [&] {
+        thrown = bounded_single_flight(slot, 1h, SlotWait::within_deadline,
+                                       []() -> int { throw std::runtime_error("read"); });
+    });
+    CHECK(thrown.status == BoundedStatus::TimedOut);
+    CHECK(thrown.threw);
+    CHECK_FALSE(thrown.value.has_value());
+    // The worker released the slot while it unwound, before the caller was told.
+    CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired);
+    slot.release();
+
+    Gate gate;
+    yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+    BoundedFlight<int> stalled;
+    yuzu::test::must_return_within(10s, "bounded call that stalls", [&] {
+        stalled = bounded_single_flight(slot, 50ms, SlotWait::within_deadline,
+                                        [opened = gate.opened] {
+                                            opened.wait();
+                                            return 1;
+                                        });
+    });
+    CHECK(stalled.status == BoundedStatus::TimedOut);
+    CHECK_FALSE(stalled.threw);
+    gate.open();
+    CHECK(recovers(slot));
+}
+
 TEST_CASE("a never-returning call times out, then the slot answers Abandoned until it returns",
           "[bounded_os_call][agent]") {
     static SingleFlightSlot slot;
