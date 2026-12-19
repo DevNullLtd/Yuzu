@@ -1,0 +1,1 @@
+- **Outbound sender, part 2 (#9382).** The server now retries outbound requests that were not sent, backs off and honours a vendor's Retry-After, keeps one request in flight per connection, and writes any outcome audit row that was missed. Nothing can submit a request yet. See `docs/outbound-sender.md` and `docs/user-manual/upgrading.md`.

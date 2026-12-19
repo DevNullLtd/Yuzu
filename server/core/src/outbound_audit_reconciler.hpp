@@ -53,10 +53,10 @@ inline constexpr std::chrono::seconds kReconcileMinAge{10};
 
 /// What one pass did.
 struct ReconcileCounts {
-    std::size_t written = 0;    ///< audit row stored and flag cleared
-    std::size_t skipped = 0;    ///< could not be built into a row; flag kept
-    std::size_t failed = 0;     ///< audit write failed (the pass stopped), or the flag stayed set
-    bool store_error = false;   ///< the owed list could not be read
+    std::size_t written = 0;  ///< audit row stored and flag cleared
+    std::size_t skipped = 0;  ///< could not be built into a row; flag kept
+    std::size_t failed = 0;   ///< audit write failed (the pass stopped), or the flag stayed set
+    bool store_error = false; ///< the owed list could not be read
 };
 
 /// The store seam, so the reconciler can be tested without a database.
@@ -65,8 +65,8 @@ public:
     template <class T> using RequestResult = std::expected<T, RequestError>;
     virtual ~ReconcilerBackend() = default;
     [[nodiscard]] virtual bool open() const = 0;
-    [[nodiscard]] virtual RequestResult<AuditOwedPage> list_audit_owed(std::size_t limit,
-                                                                       std::chrono::seconds min_age) = 0;
+    [[nodiscard]] virtual RequestResult<AuditOwedPage>
+    list_audit_owed(std::size_t limit, std::chrono::seconds min_age) = 0;
     [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
                                                                  std::int32_t attempt_no) = 0;
 };
@@ -75,8 +75,8 @@ class StoreReconcilerBackend final : public ReconcilerBackend {
 public:
     explicit StoreReconcilerBackend(OutboundRequestStore& requests) : requests_(requests) {}
     [[nodiscard]] bool open() const override;
-    [[nodiscard]] RequestResult<AuditOwedPage> list_audit_owed(std::size_t limit,
-                                                               std::chrono::seconds min_age) override;
+    [[nodiscard]] RequestResult<AuditOwedPage>
+    list_audit_owed(std::size_t limit, std::chrono::seconds min_age) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
                                                          std::int32_t attempt_no) override;
 
