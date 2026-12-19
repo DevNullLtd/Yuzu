@@ -178,7 +178,7 @@ Shipped definitions under `content/definitions/` and `content/packs/` must meet 
 |---|---|---|---|---|
 | `columns` | list of object | Yes | -- | Result column definitions. |
 | `aggregation` | object | No | -- | Server-side aggregation configuration. |
-| `partialWhenConstrained` | boolean | No | `false` | Behavioural (the server reads only a boolean `true`, and only from the object form of the stored schema): when the plugin reports an answer as `CONSTRAINED` (it did only part of what it was asked) and no row of that answer satisfies a result-set column matcher on one of the instruction's declared columns, the device is counted in the set's `agents_failed`, so the set reads `partial`, instead of being left out as a clean non-member. A constrained answer with a matching row is a member either way. Set by `device.filesystem.search_dir` and pinned there by `tests/test_filesystem_definition.py`; a stored definition that predates the key keeps the old behaviour. Not rendered into the plugin docs. |
+| `partialWhenConstrained` | boolean | No | `false` | Behavioural (the server reads only a boolean `true`, and only from the object form of the stored schema): when the plugin reports an answer as `CONSTRAINED` (it did only part of what it was asked) and no row of that answer satisfies a result-set column matcher on one of the instruction's declared columns, the device is counted in the set's `agents_failed`, so the set reads `partial`, instead of being left out as a clean non-member. A constrained answer with a matching row is a member either way. Set by `crossplatform.files.search_dir` and pinned there by `tests/test_files_definition.py`; a stored definition without the key does not do this. Not rendered into the plugin docs. |
 
 Each column object:
 
@@ -1724,15 +1724,15 @@ This section enumerates the stable builtin primitives that content authors targe
 
 | Primitive | Backing Plugin | Win | Linux | macOS | Status |
 |---|---|:---:|:---:|:---:|---|
-| `file.list` | `filesystem` | Y | Y | Y | Verified |
-| `file.search` | `filesystem` | Y | Y | Y | Verified |
-| `file.read` | `filesystem` | Y | Y | Y | Verified |
-| `file.write` | `filesystem` (ext) | Y | Y | Y | Planned |
-| `file.hash` | `filesystem` | Y | Y | Y | Verified |
-| `file.delete` | `filesystem` | Y | Y | Y | Verified |
-| `file.exists` | `filesystem` | Y | Y | Y | Verified |
-| `file.permissions.inspect` | `filesystem` (ext) | Y | Y | Y | Planned |
-| `file.signature.verify` | `filesystem` (ext) | Y | - | Y | Planned |
+| `file.list` | `files` | Y | Y | Y | Verified |
+| `file.search` | `files` | Y | Y | Y | Verified |
+| `file.read` | `files` | Y | Y | Y | Verified |
+| `file.write` | `files` (ext) | Y | Y | Y | Planned |
+| `file.hash` | `files` | Y | Y | Y | Verified |
+| `file.delete` | `files` | Y | Y | Y | Verified |
+| `file.exists` | `files` | Y | Y | Y | Verified |
+| `file.permissions.inspect` | `files` (ext) | Y | Y | Y | Planned |
+| `file.signature.verify` | `files` (ext) | Y | - | Y | Planned |
 | `file.temp.create` | SDK (`yuzu_create_temp_file`) | Y | Y | Y | Verified |
 | `content.download` | `http_client` | Y | Y | Y | Verified |
 | `content.get` | `http_client` | Y | Y | Y | Verified |

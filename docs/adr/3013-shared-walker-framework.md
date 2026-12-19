@@ -2,7 +2,7 @@
 status: accepted
 status-note: >-
   Ratified by the non-author approval of the pull request that added this ADR, as the `deciders` clause
-  provides. Implementation is partial: the `file_search` plugin and the server job meet most of the
+  provides. Implementation is partial: the `files` plugin's searches and the server job meet most of the
   decisions, and the places where shipped code does not meet one are listed under Migration debt.
 date: 2026-12-13
 owner: "@Doomgoose (Alex Young)"
@@ -24,7 +24,7 @@ builds-on: >-
   ADR-3009 (capabilities of the packaged Linux agent), ADR-3010 (on-demand certificate discovery),
   ADR-0033 (access-control spine)
 related: ["3010-on-demand-certificate-discovery", "3012-open-descriptors-of-a-process"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/certificates/README.md", "agents/plugins/filesystem/README.md", "agents/plugins/components/README.md", "agents/shared/fs_walk.hpp", "docs/agent-privilege-model.md", "docs/shared-walker.md"]
+context-refs: ["agents/plugins/files/README.md", "agents/plugins/certificates/README.md", "agents/plugins/components/README.md", "agents/shared/fs_walk.hpp", "docs/agent-privilege-model.md", "docs/shared-walker.md"]
 ---
 
 # ADR-3013: The shared walker: one framework for walking a disk
@@ -33,18 +33,15 @@ context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/certifica
 
 Several questions Yuzu is asked can only be answered by looking through a device's disks: which files carry
 this name, which copies of this component are installed, which certificates and keystores are lying
-around, which file has this content. Four agent plugins answer them today, and they do not walk the same
+around, which file has this content. Three agent plugins answer them today, and they do not walk the same
 way.
 
-- `file_search` walks in a fixed, sorted, resumable order, spends a bounded budget per call, resumes from a
-  cursor, protects the device from its own load, accounts for every directory it could not search, and states
+- The `files` plugin's `search`, `search_dir` and `find_by_hash` walk in a fixed, sorted, resumable order, spend a bounded budget per call, resume from a
+  cursor, protect the device from its own load, account for every directory they could not search, and state
   whether the answer is complete.
 - `certificates` lists directories for `scan` and `walk` through the same ordered walk. `walk` plans volumes
   through the same plan and is paced by the same slice governor and load checks; its cursor and stages, its
   user-directory rule and the absence of an operator-chosen root are its own.
-- `filesystem` has a walk of its own for directory search and for finding a file by content hash. It folds
-  no case and has no resumable position. It reports some bounds and failures, but has no shared coverage
-  statement, and a file beyond its depth limit is absent from the answer without a word.
 - `components` lists directories through the same ordered walk and is paced by the same slice governor and load checks. Its four kinds' per-entry rules, its operator root and its cursor are its own.
 
 A real-host incident-response drill across a Windows, macOS and Linux fleet showed what the difference
@@ -156,7 +153,8 @@ A search across a directory tree discloses the names in it to whoever reads the 
 actions that search across a tree from a caller-chosen root, or across every volume, and return names:
 search by name and search by content hash. For every such action, wherever it is offered, the authority to
 choose the root is decided at the point the caller chooses it, and it is the same: one dispatch gate (an
-administrator or an approval, `AdminOrApproval`) and stored results in the restricted read tier. Every such
+administrator or an approval, `AdminOrApproval`). Its stored results are ordinary rows, read at `Response:Read`
+under the device scope that applies to any response. Every such
 search is audited under the access-control spine (ADR-0033).
 
 Outside D7, each for its own reason:
@@ -226,7 +224,7 @@ step as done before the devices have answered.
 ### D13. Consumers move to the framework wholesale
 
 Every plugin that walks a disk does so on the framework alone. The `components` plugin walks on it and carries
-no walk of its own, and the `filesystem` plugin's disk-search actions are rewritten onto it. The certificate
+no walk of its own, and so does the `files` plugin: its `search`, `search_dir` and `find_by_hash` are one walk. The certificate
 plugin's `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through
 the shared plan and is paced by the shared slice governor and load checks. What is its own (its cursor and
 stages, its user-directory rule and having no operator-chosen root) and what `scan` does not take from the
@@ -237,7 +235,7 @@ Migration debt. Where a
 consumer's behaviour differs from D3, D7 or D9 it changes to meet them; there is no mode that keeps a plugin's
 own rules.
 
-The plugins converge on three names. `files` carries every action of `file_search` and `filesystem`,
+The plugins ship under three names. `files` carries every action on files (search and by path),
 `components` carries the component inventory, and `certificates` carries the certificate discovery. No alias
 is kept for a name that goes.
 
@@ -267,11 +265,11 @@ The framework is layered, so that most of it can be tested without a disk.
 - **The mount table is read through one bounded reader by the consumers named here.** `read_mount_table`
   (`agents/shared/mount_table_read.hpp`) is the bounded read of the host's table per OS for the file search, the
   component inventory, the certificates walk (its volumes) and the runtimes and middleware inventories, the
-  filesystem plugin's `find_by_hash` and `search_dir` and the remote_access_audit plugin on Linux, and the
+  path actions of `files` and the remote_access_audit plugin on Linux, and the
   virtualization plugin's `runtime_posture` (their network mounts, through `read_network_mounts`; each of them takes
   a table it cannot have in full, or has a row it cannot parse, as unreadable, never "no network mounts"). The path guard and the Linux certificates `discover`, `scan` and
   `protocols` reads take its strict form, `read_strict_network_mounts` (a table they cannot take in full or a row
-  they cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, filesystem,
+  they cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, files,
   remote_access_audit, pkg_inventory and privacy_permissions plugins judge a path against the table with the
   matcher of `network_fstype.hpp` (`under_network_mount`, `touches_network_mount`) and keep none of their own.
 - **A walk is planned before it starts.** The plan fixes the volumes and the order; the position names its
@@ -293,7 +291,7 @@ code that does not meet one is listed under Migration debt, and that list only s
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.
 7. Choosing the root of a cross-tree search is an authorised act, gated and audited the same way for every plugin.
-8. No plugin carries a walk of its own. The one that does (`filesystem`) is Migration debt and gains no caller.
+8. No plugin carries a walk of its own.
 
 ## Migration debt
 
@@ -303,14 +301,11 @@ gains a caller of a walk listed here.
 
 | Decision | Shipped behaviour that does not meet it | Where |
 |---|---|---|
-| D1, D2, D3, D4, D9, D13, invariants 1, 2, 3, 8 | `filesystem` walks with its own `walk_bounded` for `search_dir` and `find_by_hash`. Names compare as bytes, there is no resumable position and no shared coverage statement, and in `find_by_hash` a file beyond the depth limit has no row. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`) |
-| D7 | `search_dir` has no dispatch gate, and the stored rows of `search_dir` and `find_by_hash` are not in the restricted read tier (`find_by_hash` already needs an administrator or an approval). | `server/core/src/capability_decls/plugin_action_catalogue_a.hpp` |
-| D8 | The content hasher of `find_by_hash` opens the file it hashes by its path, refusing a link in the path where the operating system offers that as one call and otherwise only in the final component. It does not hold a directory. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (the no-follow open) |
 | D3, D6, D9, D13 | `certificates` `scan` and `walk` list directories through the shared ordered walk, and `walk` plans volumes through the shared plan and paces on the shared slice governor. Their cursor and stages are their own, they take no operator root, their coverage rows use words of their own (`inaccessible`, `not_attempted`), a directory they cannot list is a reason on its source's row and not a named path, a link seen on Linux or macOS is not counted, and `walk` makes no read of the macOS firmlink list, so the data volume under a root of `/` reads `firmlinks_only` and the part of it that no firmlink names is not walked. | `agents/plugins/certificates/src/certificates_discover.hpp`, `certificates_walk.hpp` |
-| D6 | On Linux, `file_search` judges a mount by its filesystem type alone, so a removable volume or disk image whose type is on the allow-list is searched under a root of `/` or `*`. On macOS the kernel's removable and do-not-browse marks refuse such a volume; Windows takes only fixed drives. The word "fixed" of D6 is not met on Linux. | `agents/shared/file_search_volume_plan.hpp` (`build_plan`) |
-| D5, invariant 4 | `filesystem` judges no device load before or during a walk. `certificates` `scan` takes one baselined device-load check (two readings about a second apart) ahead of any plan; it is not paced by the shared slice governor, and load is not judged again during the slice. | `agents/plugins/filesystem/src/filesystem_find_by_hash.hpp` (`walk_bounded`), `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_slice_action`, `device_refuses_call`) |
-| D5 | `file_search` and `components` each keep a slot of their own that admits one walk at a time on a device, and `certificates` keeps one slot per action (`discover`, `scan`, `walk` and `protocols`, agent-core's `action_slot.hpp`); a second call is answered busy (`components` answers `walk_in_progress`). `filesystem` has no such slot. No bound on walk slices running at once spans plugins: a slice of one plugin does not wait for, or count, a slice of another. | `agents/plugins/file_search/src/file_search_driver.hpp` (the atomic slot), `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_walk`, `try_hold_action_slot`), `agents/plugins/components/src/components_plugin.cpp` (`walk_slot`) |
-| D9, invariant 6 | `components` answers in its own words: the first row of an answer is `status\|<action>`, a slice ends with a `coverage` row (and a `cursor` row while work remains), and the sweep status row carries `slice_end` as its cause, a walk a held slot refuses reads `walk_in_progress`, a `comp` row names no volume, and no framework closing status row ends the answer. A network mount attached after the run-start mount table was read is reached by the open and `fstat` of its directory before the device check refuses it (#8442); `file_search` has the same gap. | `agents/plugins/components/src/components_plugin.cpp`, `agents/plugins/components/src/component_scan.hpp`, `docs/adr/0028-agent-component-inventory-collection.md` (the "Not built" paragraph) |
+| D6 | On Linux, `files` `search`, `search_dir` and `find_by_hash` judge a mount by its filesystem type alone, so a removable volume or disk image whose type is on the allow-list is searched under a root of `/` or `*`. On macOS the kernel's removable and do-not-browse marks refuse such a volume; Windows takes only fixed drives. The word "fixed" of D6 is not met on Linux. | `agents/shared/file_search_volume_plan.hpp` (`build_plan`) |
+| D5, invariant 4 | `certificates` `scan` takes one baselined device-load check (two readings about a second apart) ahead of any plan; it is not paced by the shared slice governor, and load is not judged again during the slice. | `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_slice_action`, `device_refuses_call`) |
+| D5 | `files` (`search`, `search_dir` and `find_by_hash` share one slot) and `components` each keep a slot of their own that admits one walk at a time on a device, and `certificates` keeps one slot per action (`discover`, `scan`, `walk` and `protocols`, agent-core's `action_slot.hpp`); a second call is answered busy (`components` answers `walk_in_progress`). No bound on walk slices running at once spans plugins: a slice of one plugin does not wait for, or count, a slice of another. | `agents/plugins/files/src/file_search_driver.hpp` (the atomic slot), `agents/plugins/certificates/src/certificates_plugin.cpp` (`run_walk`, `try_hold_action_slot`), `agents/plugins/components/src/components_plugin.cpp` (`walk_slot`) |
+| D9, invariant 6 | `components` answers in its own words: the first row of an answer is `status\|<action>`, a slice ends with a `coverage` row (and a `cursor` row while work remains), and the sweep status row carries `slice_end` as its cause, a walk a held slot refuses reads `walk_in_progress`, a `comp` row names no volume, and no framework closing status row ends the answer. A network mount attached after the run-start mount table was read is reached by the open and `fstat` of its directory before the device check refuses it (#8442); `files` has the same gap. | `agents/plugins/components/src/components_plugin.cpp`, `agents/plugins/components/src/component_scan.hpp`, `docs/adr/0028-agent-component-inventory-collection.md` (the "Not built" paragraph) |
 | D3, D4 | On a search on any OS, a volume past the plan cap of 64 is reported in `volumes_dropped` and reads `partial`, but the cursor carries only the trees it counted: the dropped volumes are not part of a resumed search's position, so no later slice reaches them (each later slice reads `partial`). | `agents/shared/file_search_volume_plan.hpp` (`kMaxVolumes`, `volumes_dropped`) |
 | D10 | A job takes explicit `agent_ids` only: it has no group, scope or all-devices form. | `docs/user-manual/rest-api.md`, "File Search Jobs" |
 | D10 | A device ends `capped` when a match does not fit the job's retained bound, and its search is not continued past that point. | `server/core/src/file_search_job_store.hpp` (`record_answer`, `kMaxMatchRows`) |
@@ -319,12 +314,12 @@ gains a caller of a walk listed here.
 
 ## Alternatives considered
 
-- **Each plugin keeps its own walk (today's `filesystem`).** Rejected: it is the
+- **Each plugin keeps its own walk.** Rejected: it is the
   source of the differing answers. The rules for case, depth, coverage and device protection are written
   more than once, and every fix has to be made more than once.
 - **Merge the plugins into one as the means of unifying the walk.** Rejected. Plugins differ in what they
   ask, what they read and in authority; the shared part is the walk, and the framework is the unification.
-  Separately, `file_search` and `filesystem` become one plugin (D13), because both answer questions about
+  Separately, every action on files is in one plugin, `files` (D13), because all answer questions about
   files; that is a decision about names and ownership, not the means.
 - **A retained index only.** A retained identity index answers exact-content questions in seconds and is
   complementary (D12); it cannot answer name, pattern, component or version questions, so the walk remains.
@@ -340,15 +335,11 @@ gains a caller of a walk listed here.
 
 - The same question gets the same answer from every plugin. Where two plugins differ (case, depth gaps,
   coverage, the default kind of match), one of them changes.
-- `filesystem`'s disk-search actions are rewritten onto the framework (`components` walks on it), and the
-  actions of `file_search` and `filesystem` are offered by one plugin, `files` (D13); the work lands in
-  separate changes, each one area.
-- A cross-tree search action gains the dispatch gate and the restricted stored-result tier together (D7),
-  wherever it is offered. Through `files`, a caller who is not an administrator needs an approval to run
-  `search_dir`, which runs ungated in this build, and its stored results leave live output and result sets.
-  A one-level listing keeps its gate, and the component and certificate plugins keep their own. The stored
-  tier is derived per plugin in this build, so how `files`, which also holds actions that are not cross-tree
-  searches, carries that tier is an engineering decision of the merge that creates it, not of this ADR.
+- The `files` plugin's `search_dir` and `find_by_hash` walk on the framework, as `components` does; every
+  action on files is offered by one plugin, `files` (D13).
+- A cross-tree search action carries the dispatch gate (D7), wherever it is offered: a caller who is not an
+  administrator needs an approval to run it, `search_dir` included. A
+  one-level listing keeps its gate, and the component and certificate plugins keep their own gates and tiers.
 - A reader meets the property of D8: a directory swapped for a link during the walk cannot redirect it. This
   ADR amends neither ADR-3008 nor ADR-3010. A change that moves a reader to a held-directory model amends
   ADR-3008 D3, D5 and D6 and ADR-3010 D10f, in its own pull request with its own `amends` field.
@@ -383,7 +374,8 @@ The framework is not called complete until, on a real device of each operating s
    at a coverage outcome.
 7. A caller without the authority to choose the root of a cross-tree search is refused by every plugin that
    offers one.
-8. The stored results of a migrated cross-tree search action are readable only in the restricted read tier.
+8. The stored results of a cross-tree search action of `files` are ordinary rows: a caller holding
+   `Response:Read` over the device reads them, and no other grant is asked.
 
 ## Review record
 
@@ -415,3 +407,6 @@ plugin names `files`, `components` and `certificates` (D13); the volume rule, wi
 one unit and the overlay root filesystem of a container searched (D6); the target set and the confirmation
 above 100 devices (D10); and the retained page of matches, with coverage and retained-result completeness
 reported apart (D10).
+
+The owner ruled on 2026-12-15 that D7 is the dispatch gate alone: stored `files` results are ordinary rows, read
+at `Response:Read`. The `certificates` rows keep the restricted read tier.

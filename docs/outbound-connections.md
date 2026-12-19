@@ -5,8 +5,8 @@ server authenticates, and which request definitions (from the shipped packs,
 [`outbound-pack-format.md`](outbound-pack-format.md)) may use it. The server stores connections in
 Postgres (schema `outbound_connection_store`, [ADR-0077](adr/0077-outbound-connection-store.md)).
 
-Nothing sends a request yet, and there is no REST, MCP or dashboard surface to create or read a
-connection yet. The store, its rules and its place in the server start are what exists today.
+Nothing sends a request yet. Connections are administered over REST, and read over MCP
+([user manual](user-manual/outbound-connections.md)); there is no dashboard page.
 
 ## Fields
 
@@ -41,9 +41,11 @@ The destination must be a public address:
   non-global addresses are refused, including the IPv4-mapped, NAT64 and 6to4 forms of them.
 - A numeric spelling that the operating system would read as an address (`2852039166`, `127.1`,
   `0xa9fea9fe`) is refused.
-- A DNS name is not looked up when the connection is written, and nothing vets one yet. The tier of
-  a connection (`DestinationPolicy::public_only`) is the one a sender must vet every resolved
-  address under, refusing a name with any non-public answer.
+- The store does not look a DNS name up. The REST surface does when it creates a connection or
+  changes its host, and refuses a name with any non-public answer or none
+  ([user manual](user-manual/outbound-connections.md#the-host-check)). That check is advisory: the
+  tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
+  resolved address under, at send time.
 
 There is no way to approve a private network. There is no proxy support.
 

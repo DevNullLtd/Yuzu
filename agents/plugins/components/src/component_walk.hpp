@@ -200,9 +200,14 @@ struct GapRule {
     case Cause::name_too_long:
     case Cause::reparse_unknown: return {Where::parent, Stop::dir_unreadable};
     case Cause::network_mount: return {Where::count_only, Stop::complete};
-    // The ordered walk never reports these two; if it ever does, the directory is not fully read.
+    // The ordered walk never reports these; if it ever does, the directory is not fully read.
     case Cause::match_cap:
-    case Cause::version_unreadable: return {Where::directory, Stop::dir_unreadable};
+    case Cause::version_unreadable:
+    case Cause::hash_unreadable:
+    case Cause::hash_too_large:
+    case Cause::hash_timed_out:
+    case Cause::hash_busy:
+    case Cause::reserved: return {Where::directory, Stop::dir_unreadable};
     }
     return {Where::directory, Stop::dir_unreadable}; // unreachable for a valid enumerator
 }

@@ -210,6 +210,13 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"PUT",    R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/crypto/revocation-sources/{id}"},
     {"DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/crypto/revocation-sources/{id}"},
     {"POST",   R"(/api/v1/crypto/revocation-sources/([0-9]+)/reset-high-water)", StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/crypto/revocation-sources/{id}/reset-high-water"},
+    // Outbound connections (outbound_connection_routes.cpp): each route changes where the server
+    // may send, or a stored credential, or the stop switch.
+    {"POST",   R"(/api/v1/outbound/connections)",                                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections"},
+    {"PUT",    R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/outbound/connections/{id}"},
+    {"DELETE", R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/outbound/connections/{id}"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/pause)",                 StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/pause"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/resume)",                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/resume"},
     // Device removals feed epoch bump (hardware_routes.cpp): every removals consumer holding the old epoch
     // is refused and re-baselines, and a bump cannot be undone by the caller alone - admin-only, kRequired.
     {"POST",   R"(/api/v1/inventory/removals/epoch-bump)",                      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/inventory/removals/epoch-bump"},

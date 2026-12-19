@@ -28,7 +28,6 @@
 #include "file_search_job_rules.hpp"
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
-#include "forensics_visibility.hpp"
 #include "key_provider.hpp"
 #include "leader_elector.hpp"
 #include "mcp_file_search_job.hpp"
@@ -83,7 +82,6 @@ using yuzu::server::DispatchCaller;
 using yuzu::server::ExecutionEventBus;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
-using yuzu::server::ForensicsVisibility;
 using yuzu::server::LeaderElector;
 using yuzu::server::PluginConfigStore;
 using yuzu::server::ResponseStore;
@@ -311,14 +309,12 @@ public:
                        const std::string& execution_id, const DispatchCaller& caller) {
                     return dispatch(plugin, action, agent_ids, params, execution_id, caller);
                 },
-            .forensics_for = [](const std::string&) { return ForensicsVisibility{std::in_place, std::nullopt}; },
             .admin_for = [this](const std::string& name) { return admin_for(name); },
             .read_chunks =
-                [this](const std::string& execution_id, const std::string& agent_id,
-                       const authz::VisibleSet& visible) {
+                [this](const std::string& execution_id, const std::string& agent_id) {
                     return yuzu::server::read_slice_chunks(
                         *responses, &yuzu::server::test::forensics_plugin_set(), execution_id,
-                        agent_id, visible);
+                        agent_id);
                 },
             .now_ms = [this] { return now; },
             .fence =
@@ -337,10 +333,9 @@ public:
                     return yuzu::server::file_search_job_approval_covers(approvals.get(),
                                                                          approval_id, creator, subject);
                 },
-            .arming_check =
-                [this](const std::string&, const std::string&, const std::string&,
-                       const std::unordered_map<std::string, std::string>&)
-                    -> std::expected<bool, std::string> { return arming_permits; },
+            .arming_check = [this](const std::string&, const std::string&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&)
+                -> std::expected<bool, std::string> { return arming_permits; },
             .kill_switch_allows =
                 [this](std::string_view plugin, std::string_view action) {
                     return yuzu::server::file_search_job_kill_switch_allows(kill_store, plugin,
@@ -413,20 +408,20 @@ TEST_CASE("an administrator's job slice clears the production chokepoint and rea
     const auto queued = fx.sent();
     REQUIRE(queued.size() == 1);
     CHECK(queued.front().agent_id == kAgent);
-    CHECK(queued.front().cmd.plugin() == "file_search");
+    CHECK(queued.front().cmd.plugin() == "files");
     CHECK(queued.front().cmd.action() == "search");
 
     // The wire id is the production shape; the `fsjob-` id is the EXECUTION id only.
     const std::string command_id = queued.front().cmd.command_id();
-    REQUIRE(command_id.starts_with("file_search-"));
-    CHECK(command_id.size() == std::string("file_search-").size() + 32);
-    CHECK(is_lower_hex(command_id.substr(std::string("file_search-").size())));
+    REQUIRE(command_id.starts_with("files-"));
+    CHECK(command_id.size() == std::string("files-").size() + 32);
+    CHECK(is_lower_hex(command_id.substr(std::string("files-").size())));
     CHECK_FALSE(command_id.starts_with("fsjob-"));
 
     // The dispatch record joins the two: the plugin label and the execution id of the claimed slice.
     const auto record = fx.tracker().lookup_command_record(command_id);
     REQUIRE(record.has_value());
-    CHECK(record->plugin == "file_search");
+    CHECK(record->plugin == "files");
     CHECK(record->action == "search");
     CHECK(record->execution_id == fsj::slice_execution_id(*made, kAgent, 1));
     CHECK(record->execution_id == fx.device(*made).execution_id);
@@ -460,7 +455,7 @@ TEST_CASE("the answer ingested under that command id is stored under the record'
     REQUIRE(rows.has_value());
     REQUIRE_FALSE(rows->empty());
     for (const auto& row : *rows) {
-        CHECK(row.plugin == "file_search");
+        CHECK(row.plugin == "files");
         CHECK(row.execution_id == execution_id);
         CHECK(row.agent_id == kAgent);
     }
@@ -472,13 +467,6 @@ TEST_CASE("the answer ingested under that command id is stored under the record'
     CHECK(settled.state == "done");
     CHECK(settled.matches == 1);
     CHECK(fx.job(*made).status == "complete");
-
-    // A reader without the Forensics grant sees none of it.
-    const auto hidden = yuzu::server::read_slice_chunks(
-        *fx.responses, &yuzu::server::test::forensics_plugin_set(), execution_id, kAgent,
-        authz::deny_all());
-    REQUIRE(hidden.has_value());
-    CHECK(hidden->chunks.empty());
 }
 
 TEST_CASE("an fsjob- execution id creates no execution-tracker row and publishes no agent-transition "
@@ -599,7 +587,7 @@ TEST_CASE("the chokepoint and the confirming read share one kill switch store: s
     SECTION("switched off for the pair") {
         config.emplace(fx.pool(), codec);
         REQUIRE(config->is_open());
-        REQUIRE(config->set_kill_switch("file_search", "search", false, "stop", "ops").has_value());
+        REQUIRE(config->set_kill_switch("files", "search", false, "stop", "ops").has_value());
         switched_off = true;
     }
     SECTION("unopened store") {
@@ -619,7 +607,7 @@ TEST_CASE("the chokepoint and the confirming read share one kill switch store: s
     CHECK(fx.job(*made).reason == (switched_off ? "kill_switched" : ""));
     // No store wired is unanswerable, never a definite "off".
     CHECK_FALSE(
-        yuzu::server::file_search_job_kill_switch_allows(nullptr, "file_search", "search")
+        yuzu::server::file_search_job_kill_switch_allows(nullptr, "files", "search")
             .has_value());
 }
 
@@ -644,7 +632,7 @@ TEST_CASE("a real ticket covers a job: create succeeds for a non-administrator a
     runner.tick();
     const auto queued = fx.sent();
     REQUIRE(queued.size() == 1);
-    CHECK(queued.front().cmd.plugin() == "file_search");
+    CHECK(queued.front().cmd.plugin() == "files");
     REQUIRE_FALSE(fx.callers_seen.empty());
     CHECK_FALSE(fx.callers_seen.back().principal_is_admin);
     CHECK(fx.callers_seen.back().approval_provenance == ApprovalProvenance::Ticket);
@@ -717,8 +705,10 @@ constexpr const char* kJobsPath = "/api/v1/file-search/jobs";
 struct Api {
     Stack& fx;
     yuzu::server::auth::Session session;
-    /// What the Forensics resolver answers for every request: a global grant unless a case says so.
-    ForensicsVisibility forensics{std::in_place, std::nullopt};
+    /// The `Response:Read` gate's answer for every request: admitted, every device unless a case
+    /// says so.
+    bool read_admits = true;
+    authz::VisibleSet read_scope{std::nullopt};
     std::vector<std::pair<std::string, std::string>> route_audit; ///< the route's own rows: action, result
     TestRouteSink sink;
 
@@ -751,7 +741,15 @@ struct Api {
             [this](const httplib::Request&) -> std::optional<yuzu::server::auth::Session> {
             return session;
         };
-        deps.forensics_visibility_fn = [this](const httplib::Request&) { return forensics; };
+        deps.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
+                                    const std::string&,
+                                    const std::string&) -> authz::FleetReadGate {
+            if (!read_admits) {
+                res.status = 403;
+                return {};
+            }
+            return {.admitted = true, .scope = read_scope, .session = session};
+        };
         deps.metrics = &fx.metrics;
         deps.ports = routes::make_ports(&runner, fx.jobs.get(), fx.approvals.get());
         routes::register_file_search_job_routes(sink, std::move(deps));
@@ -1197,14 +1195,15 @@ std::string finished_job(Stack& fx, FileSearchJobRunner& runner,
 }
 
 std::size_t read_rows(const Stack& fx) {
-    return static_cast<std::size_t>(std::ranges::count_if(
-        fx.audit_rows, [](const AuditEvent& e) { return e.action == "response.forensics.read"; }));
+    return static_cast<std::size_t>(std::ranges::count_if(fx.audit_rows, [](const AuditEvent& e) {
+        return e.action == "file_search_job.results" && e.result == "success";
+    }));
 }
 
 } // namespace
 
-TEST_CASE("results route 1: a reader with the global grant is served the stored row and the device's "
-          "verdict, with one read row",
+TEST_CASE("results route 1: a reader of every device is served the stored row and the device's "
+          "verdict, with one results row",
           "[pg][file_search_job]") {
     Stack fx;
     auto runner = fx.make_runner();
@@ -1226,16 +1225,16 @@ TEST_CASE("results route 1: a reader with the global grant is served the stored 
     CHECK(device.at("rows").at(0).get<std::string>().find("/srv/a.log") != std::string::npos);
 
     REQUIRE(fx.audit_rows.size() == 1);
-    CHECK(fx.audit_rows.front().action == "response.forensics.read");
+    CHECK(fx.audit_rows.front().action == "file_search_job.results");
     CHECK(fx.audit_rows.front().result == "success");
     CHECK(fx.audit_rows.front().target_id == job);
-    CHECK(fx.audit_rows.front().detail == "forensics_rows=1 plugins=file_search surface=rest devices=1");
+    CHECK(fx.audit_rows.front().detail == "rows=1 devices=1 surface=rest");
     CHECK(api.route_audit.empty()); // the route writes none of its own
     CHECK(fx.metrics.counter("yuzu_file_search_job_results_total", {{"result", "served"}}).value() == 1.0);
 }
 
-TEST_CASE("results route 2: a denied reader and an unknown resolver are two distinct refusals that carry "
-          "no row text, and neither is an empty page",
+TEST_CASE("results route 2: the reader's device scope bounds the page, and a refused read gate is "
+          "served nothing",
           "[pg][file_search_job]") {
     Stack fx;
     auto runner = fx.make_runner();
@@ -1245,31 +1244,49 @@ TEST_CASE("results route 2: a denied reader and an unknown resolver are two dist
     REQUIRE(served->status == 200);
 
     fx.audit_rows.clear();
-    api.forensics = ForensicsVisibility{std::in_place, authz::deny_all()};
-    const auto denied = api.results(job);
-    CHECK(denied->status == 403);
-    CHECK(reason_of(*denied) == "forensics_read_required");
-    CHECK(denied->body.find("a.log") == std::string::npos);
-    CHECK(denied->body.find(kAgent) == std::string::npos);
+    api.read_scope = authz::deny_all();
+    const auto none = api.results(job);
+    REQUIRE(none->status == 200);
+    CHECK(data_of(*none).at("devices").empty());
+    CHECK(none->body.find("a.log") == std::string::npos);
+    CHECK(none->body.find(kAgent) == std::string::npos);
     REQUIRE(fx.audit_rows.size() == 1);
-    CHECK(fx.audit_rows.front().action == "file_search_job.results");
-    CHECK(fx.audit_rows.front().result == "denied");
-    CHECK(read_rows(fx) == 0);
+    CHECK(fx.audit_rows.front().detail == "rows=0 devices=0 surface=rest");
 
     fx.audit_rows.clear();
-    api.forensics = ForensicsVisibility{std::unexpected(yuzu::server::ForensicsUnknown::RbacUnavailable)};
-    const auto unknown = api.results(job);
-    CHECK(unknown->status == 503);
-    CHECK(reason_of(*unknown) == "unavailable");
-    CHECK(unknown->body.find("a.log") == std::string::npos);
-    CHECK(unknown->body.find(kAgent) == std::string::npos);
-    CHECK(unknown->get_header_value("Retry-After") == "5");
-    REQUIRE(fx.audit_rows.size() == 1);
-    CHECK(fx.audit_rows.front().result == "failure");
-    CHECK(read_rows(fx) == 0);
+    api.read_admits = false;
+    CHECK(api.results(job)->status == 403);
+    CHECK(fx.audit_rows.empty()); // refused before any lookup: the runner wrote nothing
+}
 
-    CHECK(denied->status != unknown->status);
-    CHECK(reason_of(*denied) != reason_of(*unknown));
+/// The path an operator without administrator rights takes, start to served rows.
+TEST_CASE(
+    "results route: a job made under an approval by a non-administrator reaches an outcome for "
+    "every device and serves its creator within the Response:Read scope",
+    "[pg][file_search_job]") {
+    Stack fx;
+    auto runner = fx.make_runner();
+    fx.role = yuzu::server::auth::Role::user;
+    Api api(fx, runner);
+    const std::string ticket = approved_ticket(fx, api, kOneAgent);
+    const auto made = api.create(Api::body_for(kOneAgent, "/srv", "*.log", ticket));
+    REQUIRE(made->status == 202);
+    const std::string job = data_of(*made).at("job_id");
+
+    runner.tick();
+    for (const auto& queued : fx.sent())
+        fx.ingest(queued.cmd.command_id(), ok_answer());
+    fx.now += 1000;
+    runner.tick();
+    REQUIRE(fx.job(job).status == "complete");
+
+    fx.audit_rows.clear();
+    api.read_scope = authz::VisibleSet{{std::string(kAgent)}};
+    const auto res = api.results(job);
+    REQUIRE(res->status == 200);
+    REQUIRE(data_of(*res).at("devices").size() == 1);
+    CHECK(data_of(*res).at("devices").at(0).at("rows").size() == 1);
+    CHECK(read_rows(fx) == 1);
 }
 
 TEST_CASE("results route 3: another creator's job and an unknown id are one 404 for a non-administrator, "
@@ -1364,8 +1381,7 @@ namespace {
 struct Mcp {
     Stack& fx;
     yuzu::server::auth::Session session;
-    /// What the Forensics resolver answers for every request.
-    ForensicsVisibility forensics{std::in_place, std::nullopt};
+    authz::VisibleSet read_scope{std::nullopt}; ///< the Response:Read gate's device scope
     yuzu::server::mcp::McpServer server;
     yuzu::server::mcp::McpServer::HandlerFn handler;
     bool read_only{false};
@@ -1393,8 +1409,11 @@ struct Mcp {
         };
         deps.metrics = &fx.metrics;
         server.set_file_search_job_deps(std::move(deps));
-        server.set_forensics_visibility_fn(
-            [this](const httplib::Request&) { return forensics; });
+        server.set_fleet_read_fn([this](const httplib::Request&, httplib::Response&,
+                                        const std::string&,
+                                        const std::string&) -> authz::FleetReadGate {
+            return {.admitted = true, .scope = read_scope, .session = session};
+        });
         handler = server.build_handler(
             [this](const httplib::Request&, httplib::Response&)
                 -> std::optional<yuzu::server::auth::Session> { return session; },
@@ -1595,13 +1614,14 @@ TEST_CASE("MCP and REST serve one results page field for field, and their cursor
     CHECK(mcp.ok("get_file_search_job_results", {{"job_id", job}, {"cursor", cursor}}) ==
           data_of(*api.results(job, "?cursor=" + cursor)));
 
-    mcp.forensics = ForensicsVisibility{std::in_place, authz::deny_all()};
+    mcp.read_scope = authz::VisibleSet{{std::string("agent-2")}};
     fx.audit_rows.clear();
-    CHECK(mcp.refused("get_file_search_job_results", {{"job_id", job}}) ==
-          "forensics_read_required");
+    const auto scoped = mcp.ok("get_file_search_job_results", {{"job_id", job}});
+    REQUIRE(scoped.at("devices").size() == 1);
+    CHECK(scoped.at("devices").at(0).at("agent_id") == "agent-2");
     REQUIRE(fx.audit_rows.size() == 1);
     CHECK(fx.audit_rows.front().action == "file_search_job.results");
-    CHECK(fx.audit_rows.front().result == "denied");
+    CHECK(fx.audit_rows.front().detail == "rows=1 devices=1 surface=mcp");
 }
 
 TEST_CASE("MCP results: no answer is larger than the documented maximum and the walk serves every "
