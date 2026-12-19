@@ -1208,17 +1208,26 @@ clear_owed_row(AgentId, SessionId) ->
         _                                    -> drop_row_of_session(AgentId, SessionId)
     end.
 
-%% Delete the agent's row only if it is this session's (or names none): the end of a
-%% session owns its own row, not the row an older or a newer session left. The row is read
-%% once and deleted only if it is still that row (plan v3 2.2 row 12).
-drop_row_of_session(AgentId, SessionId) ->
+%% Delete the agent's row only if it is THIS session's: only the end of the session that owns a row
+%% may drop it (UP3-4). A row that names no session (an owner restart or a silent registry made it,
+%% yuzu_gw_guardian_store:adopt_row/3) is any session's, so an unrelated session's end, which can
+%% come late and with no other session registered, must not delete the debt a live session was
+%% just given: it waits for the session that comes back or for the absence reaper (120 s, counted
+%% `absent'). A session with no id owns nothing. A row it deletes that is owed a replay is counted
+%% (`session_ended'); a `settled' or `no_custody' row owes nothing and goes uncounted. The row is
+%% read once and deleted only if it is still that row (plan v3 2.2 row 12).
+drop_row_of_session(AgentId, SessionId) when SessionId =/= undefined ->
     case yuzu_gw_guardian_store:owed(AgentId) of
-        #{session := RowSession} = Row when RowSession =:= undefined; RowSession =:= SessionId ->
-            _ = yuzu_gw_guardian_store:delete_owed(Row),
-            ok;
-        _OtherSessionsOrNone ->
+        #{session := SessionId, state := State} = Row ->
+            case yuzu_gw_guardian_store:delete_owed(Row) of
+                true when State =:= owed; State =:= asked -> owed_dropped(session_ended);
+                _                                         -> ok
+            end;
+        _OtherSessionsNoSessionOrNone ->
             ok
-    end.
+    end;
+drop_row_of_session(_AgentId, undefined) ->
+    ok.
 
 %% The agent's row names a session other than SessionId (both known): it is not this
 %% session's. Deleted as read (a newer mark makes a new row that this does not take).

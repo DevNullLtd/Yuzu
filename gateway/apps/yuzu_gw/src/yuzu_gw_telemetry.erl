@@ -476,8 +476,9 @@ handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Con
 
 %% An owed row the gateway deleted because it no longer belongs to a session: the agent had
 %% no session for 120 s (`absent'), or a signal or a session entering `streaming' found the
-%% row naming an older session (`stale_session'). An agent build that keeps its own copy
-%% resends it on a new session (the agent half of this work), so nothing is owed any more.
+%% row naming an older session (`stale_session'), or the session that owned an `owed' or `asked'
+%% row ended (`session_ended'). An agent build that keeps its own copy resends it on a new
+%% session (the agent half of this work), so nothing is owed any more.
 handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
@@ -901,7 +902,7 @@ guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming].
 guardian_brake_unrecorded_kinds() -> [rejected, delivered].
-guardian_owed_dropped_reasons() -> [absent, stale_session].
+guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
 guardian_replay_answers() -> [done, unclean, busy].
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
@@ -1250,8 +1251,10 @@ metric_specs() ->
                    "by reason: absent (no live session for the agent for 120 seconds, "
                    "unbroken; an owed row, acknowledged or not, or a no_custody row) and "
                    "stale_session (a signal, or a session entering streaming, found the row "
-                   "naming an older session of the agent). An agent build that keeps its own "
-                   "copy resends it on a new session"}]},
+                   "naming an older session of the agent) and session_ended (the session that "
+                   "owned an owed or asked row ended; a row with no session is left to the "
+                   "absent reaper). An agent build that keeps its own copy resends it on a "
+                   "new session"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_unanswered_total},
             {labels, []},

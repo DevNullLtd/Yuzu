@@ -131,6 +131,10 @@ agent_test_() ->
        fun session_end_clears_the_owed_row/0},
       {"plan 3.2: a superseded session ending later does not clear the row of the live session",
        fun superseded_session_end_keeps_the_new_rows/0},
+      {"UP3-4: a session's end leaves a row that names no session; only the owner of a row may drop it",
+       fun a_session_end_leaves_a_row_that_names_no_session/0},
+      {"UP3-4: a row a session end drops is counted owed_dropped{session_ended}, a no_custody row is not",
+       fun a_session_end_counts_the_owed_row_it_drops/0},
       {"plan v3 15a: a signal for another session's row deletes that row and writes nothing",
        fun a_signal_for_another_session_deletes_its_row_and_writes_nothing/0},
       {"plan v3 15a: a row of the live session is never deleted by a stale signal",
@@ -520,7 +524,7 @@ session_end_clears_the_owed_row() ->
     with_store(fun() ->
         [begin
              {Pid, AgentId} = start_agent(Id, self()),
-             ok = yuzu_gw_guardian_store:mark_owed(AgentId, 0),
+             ok = mark_own_row(AgentId),
              ?assertEqual(owed, owed_state(AgentId)),
              End(Pid),
              ok = wait_for_death(Pid, 2000),
@@ -530,7 +534,7 @@ session_end_clears_the_owed_row() ->
                               {<<"own-4">>, fun(P) -> yuzu_gw_agent:disconnect(P) end}]],
         %% a replayed row too
         {Pid5, Id5} = start_agent(<<"own-5">>, self()),
-        ok = yuzu_gw_guardian_store:mark_owed(Id5, 0),
+        ok = mark_own_row(Id5),
         {ok, _} = yuzu_gw_guardian_store:ask(Id5, <<"gwg-test-ask">>, 1),
         Pid5 ! stream_closed,
         ok = wait_for_death(Pid5, 2000),
@@ -1183,7 +1187,7 @@ superseded_session_end_keeps_the_new_rows() ->
         {Old, AgentId} = start_agent(<<"own-6">>, self()),
         {New, AgentId} = start_agent(<<"own-6">>, self()),
         ?assertNotEqual(Old, New),
-        ok = yuzu_gw_guardian_store:mark_owed(AgentId, 0),
+        ok = mark_own_row(AgentId),
         Old ! stream_closed,
         ok = wait_for_death(Old, 2000),
         ?assertEqual(owed, owed_state(AgentId)),
@@ -1192,6 +1196,59 @@ superseded_session_end_keeps_the_new_rows() ->
         ok = wait_for_death(New, 2000),
         ?assertEqual(none, owed_state(AgentId))
     end).
+
+%% UP3-4: a row with NO session (an owner restart or a silent registry made it, adopt_row/3) is any
+%% session's, so no session's end deletes it: only the session that owns a row may drop it. It
+%% waits for the session that comes back, or for the absence reaper (120 s, counted `absent').
+a_session_end_leaves_a_row_that_names_no_session() ->
+    with_store(fun() ->
+        {Old, AgentId} = start_agent(<<"own-11">>, self()),
+        {New, AgentId} = start_agent(<<"own-11">>, self()),
+        ok = yuzu_gw_guardian_store:mark_owed(AgentId, 0),
+        ?assertMatch(#{session := undefined}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% a superseded session ends while the registry names the live one, and then the live
+        %% one ends with nothing registered: neither is the row's owner
+        Old ! stream_closed,
+        ok = wait_for_death(Old, 2000),
+        ?assertMatch(#{session := undefined, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        meck:reset(telemetry),
+        New ! stream_closed,
+        ok = wait_for_death(New, 2000),
+        ?assertMatch(#{session := undefined, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
+        ?assertEqual(1, yuzu_gw_guardian_store:owed_count())
+    end).
+
+%% UP3-4: a row an owed session's end DOES delete is counted, never dropped in silence: `owed' and
+%% `asked' rows are owed a replay; a row that owes nothing (`no_custody') is not a loss.
+a_session_end_counts_the_owed_row_it_drops() ->
+    with_store(fun() ->
+        {Pid, AgentId} = start_agent(<<"own-12">>, self()),
+        ok = mark_own_row(AgentId),
+        meck:reset(telemetry),
+        Pid ! stream_closed,
+        ok = wait_for_death(Pid, 2000),
+        ?assertEqual(none, owed_state(AgentId)),
+        ?assertEqual([session_ended], owed_dropped_reasons()),
+        %% a row that keeps no custody owes nothing: dropped, not counted
+        {Pid2, AgentId2} = start_agent(<<"own-13">>, self()),
+        ok = mark_own_row(AgentId2),
+        true = ets:update_element(yuzu_gw_guardian_hold, {owed, AgentId2}, {2, no_custody}),
+        meck:reset(telemetry),
+        Pid2 ! stream_closed,
+        ok = wait_for_death(Pid2, 2000),
+        ?assertEqual(none, owed_state(AgentId2)),
+        ?assertEqual([], owed_dropped_reasons())
+    end).
+
+%% The row of the session start_agent/2 makes for AgentId.
+mark_own_row(AgentId) ->
+    yuzu_gw_guardian_store:mark_owed(AgentId, #{session => <<"sess-", AgentId/binary>>,
+                                                peer => <<"p">>, from => session}, 0).
+
+owed_dropped_reasons() ->
+    [Reason || {_, {telemetry, execute, [[yuzu, gw, guardian, owed_dropped], _, #{reason := Reason}]}, _}
+                   <- meck:history(telemetry)].
 
 stops_on_close() ->
     {Pid, AgentId} = start_agent(<<"soc-1">>, self()),
