@@ -1,6 +1,58 @@
 {
   "actions": [
     {
+      "action": "install_date",
+      "definition_ids": [
+        "device.os_info.install_date"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "root filesystem creation time, not an installer record: an image-deployed host reports when the image filesystem was made and a container when its root layer was made; no value where the filesystem keeps no birth time",
+          "mechanism": "statx(2) birth time of /",
+          "rung": "1",
+          "support": "constrained"
+        },
+        "macos": {
+          "fallback": "when Setup Assistant last completed (first setup or the last erase); an OS update does not move it",
+          "mechanism": "stat(2) birth time of /var/db/.AppleSetupDone",
+          "rung": "1",
+          "support": "constrained"
+        },
+        "windows": {
+          "fallback": "Windows rewrites the value at each feature update",
+          "mechanism": "bounded registry read: CurrentVersion InstallDate",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    },
+    {
+      "action": "last_boot",
+      "definition_ids": [
+        "device.os_info.last_boot"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "moves only on a restart or when the system clock is stepped",
+          "mechanism": "/proc/stat btime",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "moves only on a restart or when the system clock is stepped",
+          "mechanism": "sysctl(2) KERN_BOOTTIME",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "moves only on a restart or when the system clock is stepped",
+          "mechanism": "NtQuerySystemInformation SystemTimeOfDayInformation",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    },
+    {
       "action": "os_arch",
       "definition_ids": [
         "device.os_info.os_arch"
@@ -46,7 +98,33 @@
         },
         "windows": {
           "fallback": "",
-          "mechanism": "Reg*W CurrentBuildNumber + UBR",
+          "mechanism": "bounded registry read: CurrentVersion CurrentBuildNumber + UBR",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    },
+    {
+      "action": "os_display_version",
+      "definition_ids": [
+        "device.os_info.os_display_version"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "",
+          "mechanism": "/etc/os-release VERSION_ID",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "",
+          "mechanism": "SystemVersion.plist + sysctlbyname",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "",
+          "mechanism": "bounded registry read: CurrentVersion DisplayVersion, else ReleaseId",
           "rung": "1",
           "support": "supported"
         }
@@ -72,7 +150,7 @@
         },
         "windows": {
           "fallback": "",
-          "mechanism": "Reg*W CurrentVersion\\\\ProductName + build-number correction",
+          "mechanism": "bounded registry read: CurrentVersion ProductName + build-number correction",
           "rung": "1",
           "support": "supported"
         }
@@ -99,6 +177,32 @@
         "windows": {
           "fallback": "",
           "mechanism": "RtlGetVersion (ntdll)",
+          "rung": "1",
+          "support": "supported"
+        }
+      }
+    },
+    {
+      "action": "timezone",
+      "definition_ids": [
+        "device.os_info.timezone"
+      ],
+      "legs": {
+        "linux": {
+          "fallback": "the name is the operating system's own",
+          "mechanism": "readlink /etc/localtime, else /etc/timezone",
+          "rung": "1",
+          "support": "supported"
+        },
+        "macos": {
+          "fallback": "the name is the operating system's own",
+          "mechanism": "readlink /etc/localtime",
+          "rung": "1",
+          "support": "supported"
+        },
+        "windows": {
+          "fallback": "the name is the operating system's own; Windows names are not IANA names",
+          "mechanism": "bounded registry read: TimeZoneInformation TimeZoneKeyName",
           "rung": "1",
           "support": "supported"
         }
@@ -132,13 +236,55 @@
     }
   ],
   "caveats": [
-    "**macOS product-name/version reads never shell out today.** Wave 3/PR31 (2026-08-19) moved `os_name`/`os_version`/`os_build` off `sw_vers` onto `SystemVersion.plist` + `sysctlbyname`, reaching ADR-3002 rung 1 with zero spawned processes (`changelog.d/20260819-wave3-pr31-syscall-promotion.changed.md`); the definition YAML's prose describing `sw_vers` for these three fields was stale and is fixed as part of this documentation pass.",
-    "**`uptime_seconds` can emit a non-numeric string despite its declared `int64` type.** When the platform read fails (`/proc/uptime` unreadable on Linux, the `KERN_BOOTTIME` sysctl failing on macOS), the leg writes the literal `unknown` instead of an integer (`os_info_plugin.cpp:371-377`); no sample in this capture set hit that path.",
-    "**`os_product_version` is macOS-only and conditionally emitted.** It rides a second `write_output` call inside `#ifdef __APPLE__` on the `os_version` action (`os_info_plugin.cpp:251-256`); Windows and Linux responses for `os_version` carry only one row.",
-    "**`os_arch` is not normalized on Linux/macOS.** Those legs return the raw `uname().machine` string verbatim (e.g. `aarch64` vs `arm64` — not the same token); only the Windows leg maps to a fixed `x86_64`/`aarch64`/`x86`/`arm`/`unknown` set (`os_info_plugin.cpp:311-343`).",
-    "**The plist parser is deliberately not a general XML parser.** `os_info_macos.hpp` scans for a flat `<dict>` of sibling `<key>/<string>` pairs only, because `SystemVersion.plist` is Apple-authored and not adversarial input; it returns `nullopt` on any nesting or a nearer sibling tag rather than guessing (`os_info_macos.hpp:14-19,48-55`)."
+    "**The Linux and macOS path reads are byte-capped but have no deadline of their own (#4875).** `/etc/os-release` (64 KiB cap), `/etc/timezone` (4 KiB), `/proc/stat` (1 MiB) and the Linux and macOS `readlink` of `/etc/localtime`, `statx` of `/` and `stat` of `/var/db/.AppleSetupDone` are opened non-blocking where they open a file, and a path on a dead hard network mount can still hold the dispatch worker until the kernel returns. A read over its cap is `errno_27`, never a guessed value. The Windows registry reads are bounded.",
+    "**What each fact means, and when it moves.** `timezone` is the operating system's own name, so a Windows zone name and an IANA name for the same place are different strings. `last_boot` moves only on a restart or when the system clock is stepped; on Linux in a container it is the host's boot time. `install_date` on Windows is rewritten by each feature update; on Linux it is the creation time of the root filesystem (an image-deployed host reports when the image filesystem was made, a container when its root layer was made, and a filesystem with no birth time answers `-` with `no_birth_time`); on macOS it is when Setup Assistant last completed (first setup or the last erase) and an OS update does not move it.",
+    "**`uptime_seconds` can emit a non-numeric string despite its declared `int64` type.** When the platform read fails (`/proc/uptime` unreadable on Linux, the `KERN_BOOTTIME` sysctl failing on macOS), the leg writes the literal `unknown` instead of an integer; no sample in this capture set hit that path.",
+    "**`os_arch` is not normalized on Linux/macOS.** Those legs return the raw `uname().machine` string verbatim (e.g. `aarch64` vs `arm64` — not the same token); only the Windows leg maps to a fixed `x86_64`/`aarch64`/`x86`/`arm`/`unknown` set.",
+    "**The plist parser is deliberately not a general XML parser.** `os_info_macos.hpp` scans for a flat `<dict>` of sibling `<key>/<string>` pairs only, because `SystemVersion.plist` is Apple-authored and not adversarial input; it returns `nullopt` on any nesting or a nearer sibling tag rather than guessing."
   ],
   "definitions": [
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Returns an operating system install date as unix seconds. On Windows, the registry InstallDate, which Windows rewrites at each feature update. On Linux, the birth time of the root filesystem: not an installer record (an image-deployed host reports when the image filesystem was made, a container when its root layer was made), and \"-\" where the filesystem keeps no birth time. On macOS, the birth time of /var/db/.AppleSetupDone, which is when Setup Assistant last completed (first setup or the last erase); an OS update does not move it. \"-\" with a constrained result status when no date could be read.",
+      "display_name": "OS Install Date",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {
+        "ttlSeconds": 3600
+      },
+      "id": "device.os_info.install_date",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    },
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Returns the time of the last boot as unix seconds. It is stable between reads and moves only on a restart or when the system clock is stepped. Reads btime from /proc/stat on Linux, the KERN_BOOTTIME sysctl on macOS and SystemTimeOfDayInformation on Windows. \"-\" with a constrained result status when the read failed.",
+      "display_name": "Last Boot Time",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {
+        "ttlSeconds": 3600
+      },
+      "id": "device.os_info.last_boot",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    },
     {
       "approval_mode": "auto",
       "author_roles": [
@@ -175,6 +321,27 @@
         "ttlSeconds": 3600
       },
       "id": "device.os_info.os_build",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    },
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
+      "description": "Returns the release name the vendor shows for the operating system (e.g. \"24.04\", \"14.5\", \"23H2\"). On Windows, reads DisplayVersion, else ReleaseId, from the CurrentVersion registry key through the bounded registry read. On Linux, reads VERSION_ID from /etc/os-release. On macOS, reads ProductVersion from SystemVersion.plist, falling back to the kern.osproductversion sysctl. A system that defines no such field answers \"-\". A value that could not be read answers \"-\" with a constrained result status.",
+      "display_name": "OS Display Version",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {
+        "ttlSeconds": 3600
+      },
+      "id": "device.os_info.os_display_version",
       "platforms": [
         "windows",
         "linux",
@@ -228,6 +395,27 @@
       "author_roles": [
         "content-author"
       ],
+      "description": "Returns the operating system's own time zone name, never an offset or an abbreviation (those change at a clock change on an unchanged host). On Linux and macOS, the IANA name from the /etc/localtime link target (Linux: UTC when the link is absent, /etc/timezone when /etc/localtime is a regular file). On Windows, TimeZoneKeyName from the TimeZoneInformation registry key, which is a Windows zone name and not an IANA name. \"-\" with a constrained result status when no name could be read.",
+      "display_name": "OS Time Zone",
+      "execute_roles": [
+        "endpoint-admin",
+        "endpoint-operator"
+      ],
+      "gather": {
+        "ttlSeconds": 3600
+      },
+      "id": "device.os_info.timezone",
+      "platforms": [
+        "windows",
+        "linux",
+        "darwin"
+      ]
+    },
+    {
+      "approval_mode": "auto",
+      "author_roles": [
+        "content-author"
+      ],
       "description": "Returns the system uptime in seconds and a human-readable display string (e.g. \"12d 5h 23m\"). Uses /proc/uptime on Linux, kern.boottime sysctl on macOS, GetTickCount64 on Windows.",
       "display_name": "System Uptime",
       "execute_roles": [
@@ -245,18 +433,52 @@
       ]
     }
   ],
-  "description": "Reports OS name, version, build, architecture, and system uptime",
-  "how_it_works": "All five actions are single reads, no parameters. `os_name` builds the human-facing product name: Linux reads `PRETTY_NAME` from `/etc/os-release`; macOS reads `ProductName`/`ProductVersion` from `SystemVersion.plist` (sysctl and literal fallbacks); Windows reads the registry `ProductName` and corrects the Windows 10→11 naming lie for builds ≥ 22000. `os_version` reports the kernel/OS version — `uname(2)` release on Linux/macOS, `RtlGetVersion` on Windows (avoids `GetVersionEx`'s manifest-dependent lies) — and on macOS additionally emits a second row, the user-facing `os_product_version`. `os_build` reads `/proc/version` (Linux), `SystemVersion.plist`'s `ProductBuildVersion` (macOS), or `CurrentBuildNumber`+`UBR` from the registry (Windows). `os_arch` reads `uname(2).machine` on Linux/macOS (raw, unnormalized) or maps `GetNativeSystemInfo` to a fixed token set on Windows. `uptime` reads `/proc/uptime`, the `KERN_BOOTTIME` sysctl, or `GetTickCount64`, and always emits both a raw second count and a formatted display string.\n\nEvery leg is native in-process (ADR-3002 rung 1, zero subprocesses) — including macOS, which read `sw_vers` output until the Wave 3/PR31 syscall promotion moved it onto `SystemVersion.plist` + `sysctlbyname`. The plugin deliberately does not persist OS identity as a typed daily-sync inventory record; it is a live/on-demand read surface only, and it never sets a typed result status.",
+  "description": "Reports OS name, version, build, architecture, system uptime, display version, time zone, last boot and install date",
+  "how_it_works": "Nine actions, each a single read with no parameters. `os_name` builds the human-facing product name: Linux reads `PRETTY_NAME` from `/etc/os-release`; macOS reads `ProductName`/`ProductVersion` from `SystemVersion.plist` (sysctl and literal fallbacks); Windows reads the registry `ProductName` and corrects the Windows 10→11 naming lie for builds ≥ 22000. `os_version` reports the kernel/OS version — `uname(2)` release on Linux/macOS, `RtlGetVersion` on Windows (avoids `GetVersionEx`'s manifest-dependent lies) — and on macOS additionally emits a second row, the user-facing `os_product_version`. `os_build` reads `/proc/version` (Linux), `SystemVersion.plist`'s `ProductBuildVersion` (macOS), or `CurrentBuildNumber`+`UBR` from the registry (Windows). `os_arch` reads `uname(2).machine` on Linux/macOS (raw, unnormalized) or maps `GetNativeSystemInfo` to a fixed token set on Windows. `uptime` reads `/proc/uptime`, the `KERN_BOOTTIME` sysctl, or `GetTickCount64`, and always emits both a raw second count and a formatted display string.\n\nFour fact actions each answer exactly one `key|value` row and a typed result status:\n\n- `os_display_version` — the release name the vendor shows: `VERSION_ID` from `/etc/os-release` (Linux), `ProductVersion` (macOS), `DisplayVersion` else `ReleaseId` (Windows). A system that defines no such field answers `-`.\n- `timezone` — the operating system's own zone name, never an offset or an abbreviation (both change at a clock change on an unchanged host): the target of the `/etc/localtime` link after the last `zoneinfo/` on Linux and macOS (Linux answers `UTC` when the link is absent and reads the first line of `/etc/timezone` when `/etc/localtime` is a regular file), `TimeZoneKeyName` on Windows. A Windows name (`GMT Standard Time`) is not an IANA name.\n- `last_boot` — the boot time in unix seconds: `btime` from `/proc/stat` (Linux), `KERN_BOOTTIME` (macOS, the same helper `uptime` uses), `SystemTimeOfDayInformation` boot time less its bias (Windows). It does not drift between reads.\n- `install_date` — unix seconds: the registry `InstallDate` (Windows), the birth time of `/` through `statx(2)` (Linux) and of `/var/db/.AppleSetupDone` (macOS). The Linux and macOS values are not installer records (see the caveats).\n\nEvery Windows registry read goes through agent-core's bounded `read_hklm_values`, so a stalled registry cannot hold a dispatch worker. A registry value is read as present, absent (not found) or failed, and a failed value is never read as absent: a refused `InstallDate` is `-` with a constrained status, not \"no install date\", and a refused `DisplayVersion` does not fall through to `ReleaseId`. `os_name` and `os_build` answer their literal fallbacks (`Windows`, `unknown`) for an absent or failed value, and a failed value (refused, capped at 64 KiB, or of the wrong type) also sets a constrained status, so the fallback row is never read as a measured one; an absent value sets none. `os_name` reads `ProductName` and `CurrentBuildNumber`, `os_build` reads `CurrentBuildNumber` and `UBR`. A read that does not complete writes no row and returns 1.\n\nEvery leg is native in-process (ADR-3002 rung 1, zero subprocesses). The plugin does not persist OS identity as a typed daily-sync inventory record. `os_name`, `os_version`, `os_build` and `os_arch` are read in process by the `device_ci` daily sync (`sync_source_device_ci.cpp`); `os_display_version`, `timezone`, `last_boot` and `install_date` are not read by it and are on-demand reads only.\n\n### What you can decide with it\n\n| Question | Where the answer is | What it does not tell you |\n|---|---|---|\n| Which release is this device on, as the vendor names it? | `os_display_version` row `os_display_version\\|<value>` | The kernel or the build (`os_version`, `os_build`). `-` with status `OK` means the system defines no such field; `-` with `CONSTRAINED` means the read failed |\n| Which time zone is it set to? | `timezone` row `timezone\\|<name>` | A UTC offset or an abbreviation. A Windows name (`GMT Standard Time`) and an IANA name for the same place are different strings |\n| When did it last start? | `last_boot` row `last_boot_epoch\\|<unix seconds>` | Why it started. The value also moves when the system clock is stepped, and on Linux in a container it is the host's boot time |\n| When was the operating system installed? | `install_date` row `install_date_epoch\\|<unix seconds>` | An installer record on Linux or macOS: Linux gives the root filesystem's creation time and macOS the last Setup Assistant completion. Windows rewrites its value at each feature update |\n| Why is a fact `-`? | The result status: `CONSTRAINED` with `<os>:os_info:<fact>:<cause>` names the cause | A `-` the system defines no value for carries no cause and status `OK` |",
   "inputs": [],
   "kind": {
     "collector": true,
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "45e627d9dfa2",
+  "leg_hash": "dcc94fce5269",
   "manifest_version": 1,
   "name": "os_info",
   "outputs": [
+    {
+      "columns": [
+        {
+          "description": "Unix seconds of the install date as each OS keeps it (see the instruction description). \"-\" when none could be read. Values: integer, or \"-\".",
+          "example": "1700000000",
+          "name": "install_date_epoch",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "int64",
+          "values": null
+        }
+      ],
+      "definition_id": "device.os_info.install_date"
+    },
+    {
+      "columns": [
+        {
+          "description": "Unix seconds of the last boot. \"-\" when the read failed. Values: integer, or \"-\".",
+          "example": "1766000000",
+          "name": "last_boot_epoch",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "int64",
+          "values": null
+        }
+      ],
+      "definition_id": "device.os_info.last_boot"
+    },
     {
       "columns": [
         {
@@ -290,6 +512,23 @@
         }
       ],
       "definition_id": "device.os_info.os_build"
+    },
+    {
+      "columns": [
+        {
+          "description": "The vendor release name: DisplayVersion else ReleaseId on Windows, VERSION_ID on Linux, ProductVersion on macOS. \"-\" when the system defines none or the value could not be read. Values: free text, or \"-\".",
+          "example": "23H2",
+          "name": "os_display_version",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "device.os_info.os_display_version"
     },
     {
       "columns": [
@@ -338,6 +577,23 @@
     {
       "columns": [
         {
+          "description": "The zone name the operating system reports: an IANA name on Linux and macOS (Europe/London), a Windows zone key name on Windows (GMT Standard Time). \"-\" when none could be read. Values: free text, or \"-\".",
+          "example": "Europe/London",
+          "name": "timezone",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        }
+      ],
+      "definition_id": "device.os_info.timezone"
+    },
+    {
+      "columns": [
+        {
           "description": "Seconds since boot. Emitted as the literal string \"unknown\" instead of an integer if the platform read fails (/proc/uptime unreadable on Linux, the KERN_BOOTTIME sysctl failing on macOS) -- never observed in this capture set. Values: integer, or the literal \"unknown\".",
           "example": "69193",
           "name": "uptime_seconds",
@@ -365,7 +621,7 @@
       "definition_id": "device.os_info.uptime"
     }
   ],
-  "outputs_note": "Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (unlike a multi-row action, each call emits one fixed set of known keys). A key is always present; when the underlying read fails the value is the literal `unknown` rather than the key being omitted.",
+  "outputs_note": "Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (unlike a multi-row action, each call emits one fixed set of known keys). A key is always present. `os_name`, `os_version`, `os_build`, `os_arch` and `uptime` write a literal for a value they could not read (`unknown`, or the bare OS name for `os_name`). A fact action (`os_display_version`, `timezone`, `last_boot`, `install_date`) writes exactly one row and writes `-` for a value it could not read or that the system does not define; its value cannot add a column or a row (a pipe is escaped, a line break is a space). The `last_boot` row key is `last_boot_epoch` and the `install_date` row key is `install_date_epoch`.",
   "platforms": {
     "linux": "supported",
     "macos": "supported",
@@ -374,28 +630,53 @@
   "privileges": [
     {
       "grant": "None — `os_info.*` row is `default` (`docs/agent-privilege-model.md:84`)",
-      "if_refused": "the affected field falls back to its literal (`unknown`, or the bare `Windows`/`macOS` name); no dedicated denial path — result status stays `UNDECLARED` regardless",
+      "if_refused": "`os_name` and `os_build` fall back to their literals (`Windows`, `unknown`) for a refused value and set a constrained status with `windows:os_info:<action>:win32_<n>`; a fact action answers `-` with a constrained status and `windows:os_info:<fact>:win32_<n>`",
       "measured": "2026-09-07, bare-metal, `SYSTEM` (windows.txt sample stamp)",
       "os": "Windows",
       "runs_as": "agent service account — registered as **LocalSystem** today (#1442; `docs/agent-privilege-model.md` Correction, 2026-07-03)"
     },
     {
       "grant": "None — `os_info.*` row is `default`",
-      "if_refused": "same fallback-to-literal behavior",
-      "measured": "2026-09-07, bare-metal, euid 501 (jsmith) — the capture ran **unprivileged**, not as the deployed root daemon (macos.txt sample stamp)",
+      "if_refused": "the affected field falls back to its literal (`unknown`, or the bare `macOS` name); a fact action answers `-` with a constrained status and `macos:os_info:<fact>:errno_<n>`",
+      "measured": "2026-12-19, bare-metal, euid 501 — the capture ran **unprivileged**, not as the deployed root daemon (macos.txt sample stamp)",
       "os": "macOS",
       "runs_as": "agent LaunchDaemon — runs as **root** today (no `UserName` key; `docs/agent-privilege-model.md` TL;DR)"
     },
     {
       "grant": "None",
-      "if_refused": "same fallback-to-literal behavior",
+      "if_refused": "the affected field falls back to its literal (`unknown`, or the bare `Linux` name); a fact action answers `-` with a constrained status and `linux:os_info:<fact>:errno_<n>`",
       "measured": "2026-09-06, container, euid 0 — the capture ran as **root**, not the intended unprivileged account (linux.txt sample stamp)",
       "os": "Linux",
       "runs_as": "agent daemon — unprivileged `yuzu` account by design (`docs/agent-privilege-model.md` TL;DR); `os_info.*` needs nothing beyond default"
     }
   ],
   "readme": "agents/plugins/os_info/README.md",
-  "result_status": [],
+  "result_status": [
+    {
+      "completeness": "`FULL`",
+      "provenance": "none",
+      "status": "`OK`",
+      "when": "the fact has a value, or the system defines none (`os_display_version` answers `-` on a Linux system with no `VERSION_ID`)"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`<os>:os_info:<fact>:<cause>`",
+      "status": "`CONSTRAINED`",
+      "when": "the row is `-` because the read failed. Causes: `no_zone_name` (no name in the source), `no_birth_time` (the filesystem keeps no birth time), `setup_marker_absent` (macOS marker file missing), `value_absent` (Windows `InstallDate` not present), `win32_<n>` (a registry value failed with that code), `errno_<n>` (a path read failed; `27` is a file over its byte cap), `bad_value` (a value of the wrong type or one that does not parse)"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`windows:os_info:<action>:<cause>`",
+      "status": "`CONSTRAINED`",
+      "when": "Windows `os_name` or `os_build`: a registry value the action reads failed, and the row still carries the fallback literal (`Windows`, `unknown`) or, for a failed `UBR`, the build with revision `0`. Causes: `win32_<n>` (the value was refused, or capped at 64 KiB: `234`) or `bad_value` (a value of the wrong type). A value that is not present sets no status"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`os_info:registry:<cause>`",
+      "status": "`CONSTRAINED`",
+      "when": "the bounded Windows registry read did not complete; `<cause>` is `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`, and the row is `-`"
+    }
+  ],
   "samples": {
     "linux": {
       "actions": [
@@ -411,7 +692,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_name|Debian GNU/Linux 13 (trixie)"
+            "os_name|Ubuntu 26.04.1 LTS"
           ],
           "truncated": false
         },
@@ -427,7 +708,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_version|7.0.12-linuxkit"
+            "os_version|6.18.58.1-microsoft-standard-WSL2"
           ],
           "truncated": false
         },
@@ -443,7 +724,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_build|7.0.12-linuxkit"
+            "os_build|6.18.58.1-microsoft-standard-WSL2"
           ],
           "truncated": false
         },
@@ -459,7 +740,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_arch|aarch64"
+            "os_arch|x86_64"
           ],
           "truncated": false
         },
@@ -475,18 +756,82 @@
           },
           "row_count": 2,
           "rows": [
-            "uptime_seconds|184116",
-            "uptime_display|2d 3h 8m"
+            "uptime_seconds|747181",
+            "uptime_display|8d 15h 33m"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "os_display_version",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "os_display_version|26.04"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "timezone",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "timezone|Europe/London"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "last_boot",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "last_boot_epoch|1796954483"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "install_date",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "install_date_epoch|1795710141"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-06",
-        "host_class": "container",
-        "leg_hash": "45e627d9dfa2",
+        "date": "2026-12-19",
+        "host_class": "vm",
+        "leg_hash": "dcc94fce5269",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
       }
     },
@@ -504,7 +849,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_name|macOS 26.6.2"
+            "os_name|macOS 27.2.1"
           ],
           "truncated": false
         },
@@ -520,8 +865,8 @@
           },
           "row_count": 2,
           "rows": [
-            "os_version|25.6.0",
-            "os_product_version|26.6.2"
+            "os_version|27.2.0",
+            "os_product_version|27.2.1"
           ],
           "truncated": false
         },
@@ -537,7 +882,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_build|25G83"
+            "os_build|26B131"
           ],
           "truncated": false
         },
@@ -569,19 +914,83 @@
           },
           "row_count": 2,
           "rows": [
-            "uptime_seconds|48996",
-            "uptime_display|0d 13h 36m"
+            "uptime_seconds|1982096",
+            "uptime_display|22d 22h 34m"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "os_display_version",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "os_display_version|27.2.1"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "timezone",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "timezone|Europe/London"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "last_boot",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "last_boot_epoch|1795702700"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "install_date",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "install_date_epoch|1787151343"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-19",
         "host_class": "bare-metal",
-        "leg_hash": "45e627d9dfa2",
+        "leg_hash": "dcc94fce5269",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
-        "privilege": "euid 501 (jsmith)"
+        "os_version": "macOS 27.2.1 arm64",
+        "privilege": "euid 501"
       }
     },
     "windows": {
@@ -614,7 +1023,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_version|10.0.26200"
+            "os_version|10.0.26300"
           ],
           "truncated": false
         },
@@ -630,7 +1039,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_build|26200.9278"
+            "os_build|26300.10251"
           ],
           "truncated": false
         },
@@ -662,19 +1071,83 @@
           },
           "row_count": 2,
           "rows": [
-            "uptime_seconds|69193",
-            "uptime_display|0d 19h 13m"
+            "uptime_seconds|747487",
+            "uptime_display|8d 15h 38m"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "os_display_version",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "os_display_version|26H2"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "timezone",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "timezone|GMT Standard Time"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "last_boot",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "last_boot_epoch|1796954448"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "install_date",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 1,
+          "rows": [
+            "install_date_epoch|1777276105"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-19",
         "host_class": "bare-metal",
-        "leg_hash": "45e627d9dfa2",
+        "leg_hash": "dcc94fce5269",
         "os": "windows",
-        "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
-        "privilege": "SYSTEM"
+        "os_version": "Windows 10.0.26300 x86_64",
+        "privilege": "interactive user (elevated)"
       }
     }
   },
@@ -723,6 +1196,42 @@
       "operation": "Read",
       "risk_tier": "Low",
       "securable": "Inventory"
+    },
+    {
+      "action": "os_display_version",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Inventory"
+    },
+    {
+      "action": "timezone",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Inventory"
+    },
+    {
+      "action": "last_boot",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Inventory"
+    },
+    {
+      "action": "install_date",
+      "dispatch_class": "ReadOnly",
+      "execute_gate": "None",
+      "mutability": "None",
+      "operation": "Read",
+      "risk_tier": "Low",
+      "securable": "Inventory"
     }
   ],
   "source": {
@@ -735,11 +1244,13 @@
     ],
     "plugin": [
       "agents/plugins/os_info/src/os_info_macos.hpp",
+      "agents/plugins/os_info/src/os_info_parsers.hpp",
       "agents/plugins/os_info/src/os_info_plugin.cpp"
     ],
     "privilege_row": true,
     "tests": [
-      "tests/unit/test_os_info_macos.cpp"
+      "tests/unit/test_os_info_macos.cpp",
+      "tests/unit/test_os_info_parsers.cpp"
     ]
   },
   "version": "1.0.0",
@@ -747,8 +1258,8 @@
     "**Instruction result.** Rows land in the ResponseStore over the agent's command-response channel; `os_info` is in the `kKeyValuePlugins` set (`server/core/src/result_parsing.hpp:63`), so SSE row rendering, ResponseStore facet extraction, and DashboardRoutes fragment rendering all render it as an `Agent · Key · Value` table.",
     "**Live snapshot / device dashboard.** `uptime` is one of the 22 \"Get live info\" kinds served on the dashboard, REST and MCP (the `uptime` row of the kind table in `server/core/src/live_model.cpp`, `resolve_rest_kind(\"uptime\")` / `resolve_dashboard_kind(\"uptime\")` → a `LiveKind` for `os_info`/`uptime`), dispatched as a real, deliberately **untracked** instruction (no `ExecutionTracker` row: the live run route passes an empty execution id) and rendered as a KPI tile (the `uptime` branch of `render_live_result` in `server/core/src/device_routes.cpp`). Reachable via `POST /api/v1/dex/devices/{id}/live?kind=uptime` (the `postDexDevicesByIdLive` route in `server/core/src/rest_api_v1.cpp`) and over MCP as `get_device_live` with `kind` `uptime`.",
     "**Pre-flight (`/auto`) gate.** `os_version` and `os_arch` are two of the five blocking Slice-1 checks, parsed by raw pipe-field index — bypassing `result.columns` entirely (`server/core/src/preflight_parse.hpp:13-15,51-52`).",
-    "**Not consumed by** daily-sync, the Echo warehouse, or typed inventory: `is_typed_inventory_source` (`server/core/src/typed_inventory_sources.hpp:22-26`) lists only `installed_software`, `app_perf`, `device_ci`, `software_licensing` — `os_info` is absent, so its result never lands in a typed daily-sync store.",
-    "**Sensitivity.** Rows carry only OS name/version/build/architecture and uptime — no device id, MAC, hostname, username, or installed-software identifier appears in any field.",
+    "**Daily sync.** The `device_ci` source reads `os_name`, `os_version`, `os_build` and `os_arch` in process (`sync_source_device_ci.cpp`); a Windows read that does not complete returns 1 and writes no row, so that cycle is skipped. It reads their rows only and does not read their result status: a device whose `os_name` or `os_build` value failed stores the fallback literal like any other value, and the constrained status is on the on-demand result alone. The four fact actions are not read by it. **Not consumed by** the Echo warehouse or any other typed store: `is_typed_inventory_source` (`server/core/src/typed_inventory_sources.hpp:22-26`) lists only `installed_software`, `app_perf`, `device_ci`, `software_licensing`, and `os_info` rows are never stored as typed inventory.",
+    "**Sensitivity.** Rows carry only OS name/version/build/architecture, uptime, display version, time zone, last boot and install date — no device id, MAC, hostname, username, or installed-software identifier appears in any field.",
     "**Siblings:** `device_identity` (the typed `device_ci` daily-sync source), `hardware.*` (also a `kKeyValuePlugins` entry).",
     "**MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition(\"device.os_info.uptime\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}` for an instruction dispatch; `/api/v1/dex/devices/{id}/live?kind=uptime` for the live KPI path."
   ]
