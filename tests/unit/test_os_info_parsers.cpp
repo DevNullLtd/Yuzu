@@ -203,6 +203,18 @@ TEST_CASE("fact_row cannot add a column or a row", "[os_info][parsers][agent]") 
     CHECK(row == "timezone|a\\|b  c");
 }
 
+TEST_CASE("a fact's row key and status token are paired by the fact name",
+          "[os_info][parsers][agent]") {
+    // the two time facts answer under an `_epoch` key while their token names the fact
+    CHECK(fact_row("last_boot", "1700000000") == "last_boot_epoch|1700000000");
+    CHECK(fact_row("install_date", "") == "install_date_epoch|-");
+    CHECK(fact_token("windows", "install_date", "win32_5") == "windows:os_info:install_date:win32_5");
+    CHECK(fact_token("macos", "last_boot", "bad_value") == "macos:os_info:last_boot:bad_value");
+    // every other fact answers under its own name
+    CHECK(fact_row("os_display_version", "23H2") == "os_display_version|23H2");
+    CHECK(fact_row("timezone", "UTC") == "timezone|UTC");
+}
+
 TEST_CASE("os_release_field", "[os_info][parsers][agent]") {
     const std::string_view text =
         "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nFOO_VERSION_ID=9\n";

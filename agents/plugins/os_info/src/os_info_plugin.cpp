@@ -213,13 +213,13 @@ constexpr std::string_view kOsLeg = "linux";
 #endif
 
 // A fact action's answer: exactly one key|value row (`-` for no value), then the typed status.
-void emit_fact(yuzu::CommandContext& ctx, std::string_view key, const yuzu::os_info::Fact& f) {
-    ctx.write_output(yuzu::os_info::fact_row(key, f.value));
+void emit_fact(yuzu::CommandContext& ctx, std::string_view fact, const yuzu::os_info::Fact& f) {
+    ctx.write_output(yuzu::os_info::fact_row(fact, f.value));
     if (f.cause.empty())
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
     else
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              yuzu::os_info::fact_token(kOsLeg, key, f.cause));
+                              yuzu::os_info::fact_token(kOsLeg, fact, f.cause));
 }
 
 // ── os_name action ──────────────────────────────────────────────────────────
@@ -547,7 +547,7 @@ int do_last_boot(yuzu::CommandContext& ctx) {
 #elif defined(_WIN32)
     f = windows_last_boot();
 #endif
-    emit_fact(ctx, "last_boot_epoch", f);
+    emit_fact(ctx, "last_boot", f);
     return 0;
 }
 
@@ -589,12 +589,12 @@ int do_install_date(yuzu::CommandContext& ctx) {
 #elif defined(_WIN32)
     yuzu::os_info::WinCurrentVersion v;
     if (!read_current_version(ctx, v)) {
-        ctx.write_output(yuzu::os_info::fact_row("install_date_epoch", ""));
+        ctx.write_output(yuzu::os_info::fact_row("install_date", ""));
         return 0;
     }
     f = yuzu::os_info::windows_install_date(v);
 #endif
-    emit_fact(ctx, "install_date_epoch", f);
+    emit_fact(ctx, "install_date", f);
     return 0;
 }
 

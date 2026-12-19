@@ -134,9 +134,22 @@ struct Fact {
     std::string cause;
 };
 
-/// `<key>|<value>`, `-` for no value; the value cannot add a column or a row.
-[[nodiscard]] inline std::string fact_row(std::string_view key, std::string_view value) {
-    std::string row(key);
+namespace detail {
+/// The row key a fact answers under: the two time facts carry an `_epoch` suffix, every other fact
+/// answers under its own name.
+inline std::string_view fact_row_key(std::string_view fact) {
+    if (fact == "last_boot")
+        return "last_boot_epoch";
+    if (fact == "install_date")
+        return "install_date_epoch";
+    return fact;
+}
+} // namespace detail
+
+/// `<row key>|<value>` for a fact, `-` for no value; the value cannot add a column or a row.
+/// `fact` is the name `fact_token` takes, so a row and its status token cannot name different facts.
+[[nodiscard]] inline std::string fact_row(std::string_view fact, std::string_view value) {
+    std::string row(detail::fact_row_key(fact));
     row += '|';
     const std::string safe = yuzu::util::safe_output_field(yuzu::util::sanitize_utf8(std::string{value}));
     row += safe.empty() ? std::string("-") : safe;
