@@ -276,7 +276,7 @@ TEST_CASE("certificates plugin: protocols refuses a bad family and a forged curs
     };
     refuse({{"family", "bogus"}}, "bad_family");
     refuse({{"implementation", "no_such_product"}}, "unknown_implementation");
-    refuse({{"cursor", "cp1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
+    refuse({{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
     refuse({{"cursor", "garbage"}}, "bad_cursor");
     plugin->descriptor->shutdown(ctx.get());
 }
@@ -295,8 +295,8 @@ TEST_CASE("certificates plugin: discover, list and details keep their contract b
     const auto no_thumbprint = run(*plugin, "details");
     CHECK(no_thumbprint.rc == 1);
     CHECK(captured_rows(no_thumbprint.captured) == std::vector<std::string>{"error|thumbprint parameter required"});
-    // discover still answers its own trailer, never a protocols one: a protocols cursor is not its cursor
-    const auto cross = run(*plugin, "discover", {{"cursor", "cp1.AAAA.00000000000000000000000000000000"}});
+    // discover answers its own trailer, never a protocols one; a cursor whose seal does not verify is `bad_cursor`
+    const auto cross = run(*plugin, "discover", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}});
     CHECK(cross.rc == 1);
     const auto rows = captured_rows(cross.captured);
     REQUIRE(rows.size() == 1);
