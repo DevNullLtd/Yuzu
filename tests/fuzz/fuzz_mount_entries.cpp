@@ -5,7 +5,8 @@
 // reading a table in two batches cut at a line end answers what reading it whole answers, entry for entry, and counts the
 // same malformed lines; and the strict stream reader, served the table in two reads cut at any byte, answers what it
 // answers served whole, which is the strict rule over the parsed entries (nothing for a table with a row that does not
-// parse).
+// parse). The cut is taken from the input's first two and last two bytes, so a table of any size is cut anywhere in it
+// (the seed over 64 KiB is one whose own cut is past 65,535).
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources.
 
@@ -13,6 +14,7 @@
 #include "../../agents/shared/network_fstype.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -42,6 +44,26 @@ sh::fs_walk::ReadChunk served_cut_at(std::string_view text, std::size_t cut) {
         return static_cast<ssize_t>(n);
     };
 }
+
+/// The byte the strict stream reader's second read starts at, taken from the input so mutations move it: the first two and
+/// the last two bytes make a 32-bit selector (a byte the input does not have reads as 0), so a table past 65,535 bytes
+/// is cut anywhere in it, not only in its first 64 KiB.
+constexpr std::size_t byte_cut_of(const std::uint8_t* data, std::size_t size) {
+    if (size == 0)
+        return 0;
+    const std::uint32_t selector = (std::uint32_t{data[0]} << 24) | (size > 1 ? std::uint32_t{data[1]} << 16 : 0u) |
+                                   (size > 1 ? std::uint32_t{data[size - 2]} << 8 : 0u) | std::uint32_t{data[size - 1]};
+    return selector % (size + 1);
+}
+
+// The width is pinned here: a cut that is the table cut or uncut answers alike, so no run can tell a 16-bit selector
+// from a 32-bit one. 70,000 zero bytes but a one in the second select the cut 65,536, which 16 bits cannot name.
+constexpr std::size_t byte_cut_of_70k() {
+    std::array<std::uint8_t, 70'000> bytes{};
+    bytes[1] = 1;
+    return byte_cut_of(bytes.data(), bytes.size());
+}
+static_assert(byte_cut_of_70k() == 65'536);
 
 } // namespace
 
@@ -97,7 +119,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     for (const auto& e : whole.entries)
         rule.add(e);
     const auto strict = rule.finish();
-    const std::size_t byte_cut = size == 0 ? 0 : ((std::size_t{data[0]} << 8) | data[size - 1]) % (size + 1);
+    const std::size_t byte_cut = byte_cut_of(data, size);
     const auto uncut = sh::fs_walk::read_strict_network_mounts_stream(served_cut_at(text, 0));
     require(sh::fs_walk::read_strict_network_mounts_stream(served_cut_at(text, byte_cut)) == uncut);
     if (size <= sh::fs_walk::posix_detail::kMaxMountLine)
