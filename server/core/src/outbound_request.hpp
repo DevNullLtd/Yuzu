@@ -1,0 +1,392 @@
+#pragma once
+
+/// @file outbound_request.hpp
+/// An outbound request as the queue holds it (PR 1.5): its state and the table of moves between
+/// states, the refusals of a submit, the value types of the request store, and the two digests that
+/// bind a request to its sender and its payload. Pure: no I/O, no store, no clock.
+///
+/// The state table is the gold plan's section 4.8 as data. 1.5 itself makes only two moves, new ->
+/// pending (enqueue) and pending or retry_wait -> expired (expire_due); the rest are owned by later
+/// PRs and are listed so the table is whole and a later PR changes a row, not the shape.
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "outbound_sha256.hpp"
+
+namespace yuzu::server::outbound {
+
+/// Request bounds: limits of what a submitter may ask for.
+inline constexpr std::chrono::seconds kDefaultTtl{24 * 60 * 60};
+inline constexpr std::chrono::seconds kMaxTtl{7 * 24 * 60 * 60};
+inline constexpr std::size_t kMaxSubmitterBytes = 256;
+inline constexpr std::size_t kMaxCallerKeyBytes = 128;
+/// Longest canonical variable bytes a request may hold (the column CHECK says the same).
+inline constexpr std::size_t kMaxVariablesBytes = 262144;
+/// The global queue cap: requests in a queued state, and the rendered body bytes they hold.
+inline constexpr std::int64_t kMaxQueuedRequests = 10000;
+inline constexpr std::int64_t kMaxQueuedBytes = 64 * 1024 * 1024;
+
+enum class RequestState : std::uint8_t {
+    Pending,
+    Sending,
+    RetryWait,
+    NeedsResolution,
+    Delivered,
+    Dead,
+    Cancelled,
+    Expired,
+    Abandoned,
+    kCount,
+};
+
+inline constexpr std::size_t kRequestStateCount = static_cast<std::size_t>(RequestState::kCount);
+
+[[nodiscard]] constexpr std::string_view state_name(RequestState state) noexcept {
+    switch (state) {
+    case RequestState::Pending:
+        return "pending";
+    case RequestState::Sending:
+        return "sending";
+    case RequestState::RetryWait:
+        return "retry_wait";
+    case RequestState::NeedsResolution:
+        return "needs_resolution";
+    case RequestState::Delivered:
+        return "delivered";
+    case RequestState::Dead:
+        return "dead";
+    case RequestState::Cancelled:
+        return "cancelled";
+    case RequestState::Expired:
+        return "expired";
+    case RequestState::Abandoned:
+        return "abandoned";
+    case RequestState::kCount:
+        break;
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr std::optional<RequestState>
+state_from_name(std::string_view text) noexcept {
+    for (std::size_t i = 0; i < kRequestStateCount; ++i) {
+        if (state_name(static_cast<RequestState>(i)) == text)
+            return static_cast<RequestState>(i);
+    }
+    return std::nullopt;
+}
+
+/// A state that ends a request. The table has one move out of them: dead -> pending (replay, a
+/// later PR).
+[[nodiscard]] constexpr bool is_terminal(RequestState state) noexcept {
+    switch (state) {
+    case RequestState::Delivered:
+    case RequestState::Dead:
+    case RequestState::Cancelled:
+    case RequestState::Expired:
+    case RequestState::Abandoned:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// A state whose request counts against the global queue cap.
+[[nodiscard]] constexpr bool counts_toward_queue(RequestState state) noexcept {
+    switch (state) {
+    case RequestState::Pending:
+    case RequestState::Sending:
+    case RequestState::RetryWait:
+    case RequestState::NeedsResolution:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct TransitionRow {
+    RequestState from;
+    std::uint16_t to_mask; ///< bit n set: a move to the state with value n is allowed
+};
+
+namespace detail {
+constexpr std::uint16_t bit(RequestState s) noexcept {
+    return static_cast<std::uint16_t>(1U << static_cast<unsigned>(s));
+}
+} // namespace detail
+
+/// One row per state, in enumerator order. Who makes each move: pending -> sending,
+/// retry_wait -> sending, sending -> delivered/retry_wait/needs_resolution/dead (PR 1.6, 1.7);
+/// pending/retry_wait -> expired (this PR, expire_due); pending/retry_wait -> dead (1.6);
+/// pending/retry_wait -> cancelled (1.9); needs_resolution -> delivered/pending/abandoned and
+/// dead -> pending (1.9). A claimed request never expires: it finishes its attempt first
+/// (sending -> expired is absent on purpose).
+inline constexpr TransitionRow kTransitions[] = {
+    {RequestState::Pending,
+     detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |
+         detail::bit(RequestState::Dead) | detail::bit(RequestState::Cancelled)},
+    {RequestState::Sending,
+     detail::bit(RequestState::Delivered) | detail::bit(RequestState::RetryWait) |
+         detail::bit(RequestState::NeedsResolution) | detail::bit(RequestState::Dead)},
+    {RequestState::RetryWait,
+     detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |
+         detail::bit(RequestState::Dead) | detail::bit(RequestState::Cancelled)},
+    {RequestState::NeedsResolution, detail::bit(RequestState::Delivered) |
+                                        detail::bit(RequestState::Pending) |
+                                        detail::bit(RequestState::Abandoned)},
+    {RequestState::Delivered, 0},
+    {RequestState::Dead, detail::bit(RequestState::Pending)},
+    {RequestState::Cancelled, 0},
+    {RequestState::Expired, 0},
+    {RequestState::Abandoned, 0},
+};
+
+namespace detail {
+constexpr bool transitions_complete() noexcept {
+    if (std::size(kTransitions) != kRequestStateCount)
+        return false;
+    for (std::size_t i = 0; i < kRequestStateCount; ++i) {
+        if (static_cast<std::size_t>(kTransitions[i].from) != i)
+            return false;
+    }
+    return true;
+}
+} // namespace detail
+// Adding a state without its row, or putting a row out of order, does not compile.
+static_assert(detail::transitions_complete());
+
+[[nodiscard]] constexpr bool transition_allowed(RequestState from, RequestState to) noexcept {
+    if (from >= RequestState::kCount || to >= RequestState::kCount)
+        return false;
+    return (kTransitions[static_cast<std::size_t>(from)].to_mask & detail::bit(to)) != 0;
+}
+
+/// Why a submit or a store call was refused. `kCount` is the number of codes, not a code. Every
+/// refusal has a fixed name and a fixed message; neither holds a request value.
+enum class RequestError : std::uint8_t {
+    BadSubmitter,
+    BadCallerKey,
+    BadTtl,
+    BadId,
+    UnknownDefinition,
+    UnknownConnection,
+    ConnectionPaused,
+    DefinitionNotAllowed,
+    BadVariables,
+    BodyTooLarge,
+    KeyConflict,
+    QueueFull,
+    Busy,
+    AuditUnavailable,
+    Unavailable,
+    NotFound,
+    DbError,
+    kCount,
+};
+
+[[nodiscard]] constexpr std::string_view request_error_name(RequestError error) noexcept {
+    switch (error) {
+    case RequestError::BadSubmitter:
+        return "bad_submitter";
+    case RequestError::BadCallerKey:
+        return "bad_caller_key";
+    case RequestError::BadTtl:
+        return "bad_ttl";
+    case RequestError::BadId:
+        return "bad_id";
+    case RequestError::UnknownDefinition:
+        return "unknown_definition";
+    case RequestError::UnknownConnection:
+        return "unknown_connection";
+    case RequestError::ConnectionPaused:
+        return "connection_paused";
+    case RequestError::DefinitionNotAllowed:
+        return "definition_not_allowed";
+    case RequestError::BadVariables:
+        return "bad_variables";
+    case RequestError::BodyTooLarge:
+        return "body_too_large";
+    case RequestError::KeyConflict:
+        return "key_conflict";
+    case RequestError::QueueFull:
+        return "queue_full";
+    case RequestError::Busy:
+        return "busy";
+    case RequestError::AuditUnavailable:
+        return "audit_unavailable";
+    case RequestError::Unavailable:
+        return "unavailable";
+    case RequestError::NotFound:
+        return "not_found";
+    case RequestError::DbError:
+        return "db_error";
+    case RequestError::kCount:
+        break;
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr std::string_view request_error_message(RequestError error) noexcept {
+    switch (error) {
+    case RequestError::BadSubmitter:
+        return "the submitter is empty or too long";
+    case RequestError::BadCallerKey:
+        return "the caller key is not 1 to 128 characters of letters, digits and . _ : -";
+    case RequestError::BadTtl:
+        return "the lifetime is not between one second and the maximum";
+    case RequestError::BadId:
+        return "the request id is not an id";
+    case RequestError::UnknownDefinition:
+        return "no loaded pack has that request definition";
+    case RequestError::UnknownConnection:
+        return "no connection has that id";
+    case RequestError::ConnectionPaused:
+        return "the connection is paused";
+    case RequestError::DefinitionNotAllowed:
+        return "the connection does not allow that request definition";
+    case RequestError::BadVariables:
+        return "the variables are not accepted by the request definition";
+    case RequestError::BodyTooLarge:
+        return "the rendered request is over the size limit";
+    case RequestError::KeyConflict:
+        return "the caller key was used for a different request";
+    case RequestError::QueueFull:
+        return "the request queue is full";
+    case RequestError::Busy:
+        return "the request queue is busy, try again";
+    case RequestError::AuditUnavailable:
+        return "the audit record could not be stored, so nothing was queued";
+    case RequestError::Unavailable:
+        return "the request queue is unavailable";
+    case RequestError::NotFound:
+        return "no request has that id";
+    case RequestError::DbError:
+        return "the request store failed";
+    case RequestError::kCount:
+        break;
+    }
+    return "unknown";
+}
+
+/// Seconds a caller should wait before it retries after `error`; 0 when waiting does not help.
+[[nodiscard]] constexpr std::uint32_t retry_after_seconds(RequestError error) noexcept {
+    switch (error) {
+    case RequestError::QueueFull:
+        return 30;
+    case RequestError::Busy:
+        return 5;
+    default:
+        return 0;
+    }
+}
+
+/// `[A-Za-z0-9._:-]{1,128}`.
+[[nodiscard]] constexpr bool valid_caller_key(std::string_view key) noexcept {
+    if (key.empty() || key.size() > kMaxCallerKeyBytes)
+        return false;
+    for (const char c : key) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+/// SHA-256 over the length-prefixed (u32 big-endian) fields of `fields`. nullopt when a field is
+/// over 4 GiB or the digest provider fails.
+[[nodiscard]] std::optional<Sha256Digest>
+digest_fields(const std::vector<std::string_view>& fields);
+
+/// The dedup namespace of a caller key: submitter, connection id (decimal) and definition id.
+/// Another submitter, connection or definition has another namespace, so keys never collide across
+/// them and one submitter cannot learn that another used a key.
+[[nodiscard]] std::optional<Sha256Digest> namespace_key(std::string_view submitter,
+                                                        std::int64_t connection_id,
+                                                        std::string_view definition_id);
+
+/// What a caller key is bound to: pack name, pack version, pack digest, definition id, connection
+/// id, registry version and the canonical variable bytes (canonical_variable_bytes). The same key
+/// with another payload digest is a conflict.
+[[nodiscard]] std::optional<Sha256Digest>
+payload_digest(std::string_view pack, std::uint32_t pack_version, const Sha256Digest& pack_digest,
+               std::string_view definition_id, std::int64_t connection_id,
+               std::uint32_t registry_version, std::string_view canonical_variables);
+
+/// Lower-case hex of `bytes`.
+[[nodiscard]] std::string to_hex(const Sha256Digest& digest);
+
+/// What the store needs to enqueue one request. The service builds it after every check.
+struct NewRequest {
+    std::int64_t connection_id = 0;
+    std::string pack;
+    std::uint32_t pack_version = 0;
+    Sha256Digest pack_digest{};
+    std::string definition_id;
+    std::string submitter;
+    Sha256Digest namespace_key{};
+    std::optional<std::string> caller_key;
+    Sha256Digest payload_digest{};
+    std::string variables; ///< canonical variable bytes, the bytes payload_digest covers
+    std::int32_t body_bytes = 0;
+    std::chrono::seconds ttl = kDefaultTtl;
+};
+
+struct EnqueueOutcome {
+    std::string id; ///< uuid text
+    RequestState state = RequestState::Pending;
+    bool existing = false; ///< the same caller key and payload had been enqueued before
+};
+
+/// A stored request. Times are milliseconds since the epoch, authored by the database.
+struct RequestRecord {
+    std::string id;
+    std::int64_t connection_id = 0;
+    std::string pack;
+    std::uint32_t pack_version = 0;
+    std::string pack_digest_hex;
+    std::string definition_id;
+    std::string submitter;
+    std::string namespace_key_hex;
+    std::optional<std::string> caller_key;
+    std::string payload_digest_hex;
+    std::optional<std::string> variables; ///< only when the read asked for them
+    std::int32_t body_bytes = 0;
+    RequestState state = RequestState::Pending;
+    std::int32_t generation = 1;
+    std::int32_t attempt_no = 0;
+    std::optional<std::string> attempt_token;
+    std::optional<std::int64_t> claim_expires_at_ms;
+    std::int64_t next_attempt_at_ms = 0;
+    std::int64_t expires_at_ms = 0;
+    std::int64_t created_at_ms = 0;
+    std::int64_t updated_at_ms = 0;
+    std::optional<std::string> outcome;
+    std::optional<std::string> outcome_reason;
+    std::optional<std::string> external_ref;
+    bool audit_owed = false;
+};
+
+/// Requests per state and the rendered bytes of the queued ones.
+struct QueueCounts {
+    std::array<std::int64_t, kRequestStateCount> by_state{};
+    std::int64_t queued_bytes = 0;
+    [[nodiscard]] std::int64_t queued_requests() const noexcept {
+        std::int64_t total = 0;
+        for (std::size_t i = 0; i < kRequestStateCount; ++i) {
+            if (counts_toward_queue(static_cast<RequestState>(i)))
+                total += by_state[i];
+        }
+        return total;
+    }
+};
+
+} // namespace yuzu::server::outbound

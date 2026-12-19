@@ -121,6 +121,7 @@ enum class SlotWait {
 template <typename R> struct BoundedFlight {
     BoundedStatus status = BoundedStatus::Rejected;
     std::optional<R> value; ///< set only when status == Completed
+    bool threw = false;     ///< with TimedOut: the call ended in an exception
 };
 
 namespace detail {
@@ -198,6 +199,7 @@ auto bounded_single_flight(SingleFlightSlot& slot, std::chrono::milliseconds dea
         // running, mark it abandoned so the next call is told so, not just "busy".
         slot.mark_abandoned(ticket.generation);
         out.status = BoundedStatus::TimedOut;
+        out.threw = r.threw;
         break;
     case yuzu::shared::BoundedCallStatus::Rejected:
         // The worker never ran, so no releaser exists: release the slot here.
