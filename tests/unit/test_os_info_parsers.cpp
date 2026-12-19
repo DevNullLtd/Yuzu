@@ -105,7 +105,7 @@ TEST_CASE("windows_os_name applies the Windows 11 correction", "[os_info][parser
           "Windows");
 }
 
-TEST_CASE("os_name and os_build keep their literals for absent and failed values",
+TEST_CASE("os_name and os_build answer their literals for absent and failed values",
           "[os_info][parsers][agent]") {
     for (const std::uint32_t err : {2u, 5u}) {
         const auto v = version_of({missing("ProductName", err), missing("CurrentBuildNumber", err)});

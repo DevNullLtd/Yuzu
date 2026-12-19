@@ -375,7 +375,7 @@ TEST_CASE("os_info plugin: install_date is the birth time of the setup marker",
     CHECK(value == std::to_string(st.st_birthtimespec.tv_sec));
 }
 
-TEST_CASE("os_info plugin: the five existing actions keep their keys",
+TEST_CASE("os_info plugin: os_name, os_version, os_build, os_arch and uptime answer their keys and row counts",
           "[agent][os_info][wave3_pr31]") {
     auto plugin = load_plugin("os_info");
     yuzu::agent::LocalDispatcher dispatcher;
