@@ -109,7 +109,6 @@ using sc::CoverageState;
 using sc::Reason;
 using sc::SourceStatus;
 inline constexpr const auto& kCoverageStates = sc::kCoverageStateTokens;
-inline constexpr const auto& kCoverageReasons = sc::kReasons;
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
     return r.empty() || sc::is_reason(r);
