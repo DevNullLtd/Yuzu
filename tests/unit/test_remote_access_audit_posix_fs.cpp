@@ -591,7 +591,7 @@ TEST_CASE("remote_access_audit posix fs: network mount points come from the shar
         "44 36 0:39 / /srv/localfuse rw - fuse x rw\n";
     CHECK(mounts_read_from(table) ==
           std::vector<std::string>{"/home/remote", "/mnt/with space", "/srv/fuse"});  // personal-data-ok: synthetic fixture account
-    CHECK(mounts_read_from("") == std::vector<std::string>{}); // a table with no lines is empty, not unreadable
+    CHECK_FALSE(mounts_read_from("").has_value()); // a table with no line is a failed read, never "no mounts"
     CHECK(mounts_read_from("36 35 98:0 / /only rw - tmpfs none rw\n") == std::vector<std::string>{});
 
     // A row the parser cannot take is an unreadable table (the guard then reports keys:mounts_unreadable and guards

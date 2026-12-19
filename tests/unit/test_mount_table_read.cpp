@@ -304,8 +304,6 @@ TEST_CASE("read_strict_network_mounts_stream: the rule over the parsed table on 
         // the path guard's own table
         "30 1 0:27 / / rw - ext4 /dev/sda1 rw\n41 30 0:38 / /mnt/share rw - nfs4 srv:/export rw\n",
         kOverlayOverNfs + kNfs,
-        "",
-        "\n\n",
     };
     for (const auto& text : fixtures) {
         INFO(text);
@@ -315,6 +313,30 @@ TEST_CASE("read_strict_network_mounts_stream: the rule over the parsed table on 
         CHECK(read_strict_network_mounts_stream(serve(text, 7)) == want);
         CHECK(read_strict_network_mounts_stream(one_line_per_call(text)) == want);
     }
+}
+
+TEST_CASE("both stream readers: a table that yields no entry is nullopt under every chunking, one local line is a table",
+          "[mount_table_read][strict]") {
+    for (const std::string& text : {std::string{}, std::string{"\n\n"}, std::string{"no separator here\n\n"},
+                                    std::string{"40 22 8:x / /m rw - nfs4 srv:/e rw\n"}}) {
+        INFO(text);
+        // a fresh served table for each reader: a ReadChunk is spent once read
+        for (int shape = 0; shape < 4; ++shape) {
+            const auto fresh = [&] {
+                return shape == 0 ? serve(text, 4096) : shape == 1 ? serve(text, 1) : shape == 2 ? serve(text, 7)
+                                                                                                : one_line_per_call(text);
+            };
+            CHECK_FALSE(read_strict_network_mounts_stream(fresh()).has_value());
+            CHECK_FALSE(read_mount_entries_stream(fresh(), keeps_network_mount).has_value());
+        }
+    }
+    // one well-formed local line is a table: the listed read is complete with no mounts, the strict one has none
+    const auto listed = network_mounts_of(read_mount_entries_stream(serve(kLocal, 4096), keeps_network_mount));
+    CHECK(listed.complete);
+    CHECK(listed.mounts.empty());
+    const auto strict = read_strict_network_mounts_stream(serve(kLocal, 4096));
+    REQUIRE(strict.has_value());
+    CHECK(strict->empty());
 }
 
 TEST_CASE("read_strict_network_mounts_stream: a table with a row the parser refuses is nullopt under every chunking",

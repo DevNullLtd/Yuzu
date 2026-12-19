@@ -92,7 +92,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // the strict stream reader: a table cut at any byte (the cut is taken from the input, so mutations move it, and it may
     // fall inside a line, which the reader carries to the next read) is the table served whole, and below the reader's line
     // bound both are the strict rule over the parsed entries, decided after the whole table, or nothing for a table with a
-    // row the parser cannot take
+    // row the parser cannot take or with no entry at all
     sh::StrictNetworkMounts rule;
     for (const auto& e : whole.entries)
         rule.add(e);
@@ -101,6 +101,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const auto uncut = sh::fs_walk::read_strict_network_mounts_stream(served_cut_at(text, 0));
     require(sh::fs_walk::read_strict_network_mounts_stream(served_cut_at(text, byte_cut)) == uncut);
     if (size <= sh::fs_walk::posix_detail::kMaxMountLine)
-        require(uncut == (whole.malformed != 0 ? std::nullopt : std::optional<std::vector<std::string>>(strict)));
+        require(uncut == (whole.malformed != 0 || whole.entries.empty() ? std::nullopt
+                                                                        : std::optional<std::vector<std::string>>(strict)));
     return 0;
 }

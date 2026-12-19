@@ -7,7 +7,8 @@
  * Linux reads /proc/<pid>/mountinfo hop by hop from "/", streamed, never held whole. macOS reads
  * getmntinfo_r_np(MNT_NOWAIT), the kernel's cache. Every parsed mount goes to a rule before anything is dropped:
  * keep_mounts for a table, StrictNetworkMounts for the strict reading (the path guard's, and the certificates discover,
- * scan and protocols reads on Linux), which refuses a table with a row the parser cannot take.
+ * scan and protocols reads on Linux), which refuses a table with a row the parser cannot take. A table that yields no
+ * entry is a failed read on either OS (the kernel always lists the root).
  *
  * Read-only, no process, no network. Header-only (agents/shared is header-only by rule): every function is inline.
  * The whole body is compiled out on Windows, which has no mount table.
@@ -99,6 +100,21 @@ template <typename Take>
     return take(std::string_view{pending});
 }
 
+// stream_mount_lines with each batch parsed (shared::mount_entries) and handed to `take`, which answers false to abandon
+// the read. false too when the whole table yielded no entry, whatever `take` kept of them: a table with nothing to
+// read in it (no bytes, blank lines, lines the parser refused) is a failed read, never "no mounts" (the kernel always
+// lists the root).
+template <typename Take>
+[[nodiscard]] inline bool stream_mount_tables(const ReadChunk& read_chunk, std::size_t max_total, Take&& take) {
+    bool any_entry = false;
+    const bool ok = stream_mount_lines(read_chunk, max_total, [&](std::string_view lines) {
+        shared::MountTable batch = shared::mount_entries(lines);
+        any_entry = any_entry || !batch.entries.empty();
+        return take(std::move(batch));
+    });
+    return ok && any_entry;
+}
+
 } // namespace posix_detail
 
 /// The entries a mount-table read has kept so far: the table, and the index of each mount point in it.
@@ -152,14 +168,15 @@ struct KeptMounts {
 /// accepts (an empty `keep` accepts all), with the malformed-line count of the whole table. It shares
 /// one chunk and line loop with read_strict_network_mounts_stream and hands every batch of complete lines to
 /// shared::mount_entries(), so the table is never held whole. nullopt when the table cannot be had in full (a failed
-/// read, a table over `max_total`, a line over 1 MiB) and when more than `max_kept` distinct mount points are kept: a
+/// read, a table over `max_total`, a line over 1 MiB), when it yields no entry at all (no bytes, blank lines, lines the
+/// parser refused: the kernel always lists the root) and when more than `max_kept` distinct mount points are kept: a
 /// mount the caller did not see is not "no mount".
 [[nodiscard]] inline std::optional<shared::MountTable>
 read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
                           std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts) {
     KeptMounts kept;
-    const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&](std::string_view lines) {
-        return keep_mounts(kept, shared::mount_entries(lines), keep, max_kept);
+    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&](shared::MountTable batch) {
+        return keep_mounts(kept, std::move(batch), keep, max_kept);
     });
     if (!ok)
         return std::nullopt;
@@ -170,14 +187,13 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
 /// table streamed through `read_chunk`: every batch of complete lines is parsed (shared::mount_entries) and its entries
 /// go to the rule, and the answer is asked for once, after the whole table, so an overlay listed before its backing
 /// mount is decided against it, whatever the chunking. nullopt when the table cannot be had in full (a failed read, a
-/// table over `max_total`, a line over 1 MiB) and when a line yields no entry (mount_entries counts it malformed, an
-/// unterminated last line included): a caller never reads past a row it cannot parse, and never gets the part read so
-/// far.
+/// table over `max_total`, a line over 1 MiB), when a line yields no entry (mount_entries counts it malformed, an
+/// unterminated last line included) and when the table yields no entry at all: a caller never reads past a row it
+/// cannot parse, and never gets the part read so far.
 [[nodiscard]] inline std::optional<std::vector<std::string>>
 read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_total = kMaxMountTable) {
     shared::StrictNetworkMounts rule;
-    const bool ok = posix_detail::stream_mount_lines(read_chunk, max_total, [&rule](std::string_view lines) {
-        const shared::MountTable batch = shared::mount_entries(lines);
+    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&rule](const shared::MountTable& batch) {
         if (batch.malformed != 0)
             return false; // a row the parser cannot take abandons the read
         for (const auto& e : batch.entries)
