@@ -187,9 +187,12 @@ with no outcome, a row the checked parser refuses) is counted as skipped and lef
 deleted and its flag is never cleared. A request that was given back for a denial writes its outcome
 row through the same path, so its row reads `outbound.request.outcome` with the state `dead`.
 
-The flag is one boolean per request. If an attempt settles to `retry_wait`, its audit write fails,
-and the next attempt is claimed before a reconciler pass, the earlier attempt's outcome row is not
-written; the later attempt's row is. The `attempt` rows keep every attempt's result.
+The flag is one boolean per request. If an attempt settles to `retry_wait` and its audit write
+fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a reconciler
+pass runs. The reconciler then writes one row, from the stored columns of the row's current state
+and reason, and that row describes the held claim; the earlier attempt gets no row. Delivered, dead
+and needs-resolution rows are never claimed again, so their rows are exact, and no send and no
+state change follows from the reconciler. The `attempt` rows keep every attempt's result.
 
 ## Recovery
 
@@ -233,7 +236,13 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - **Spacing and holds are memory only.** After a restart or a handover a queued request can get one
   more throttle answer; see "Spacing".
 - **The reconciler can write a second row** (at least once), and a request holds one flag, not one
-  per attempt; see "The audit reconciler".
+  per attempt: the one row it writes describes the request's current state, not an earlier attempt
+  that ended in `retry_wait`; see "The audit reconciler".
+- **The attempt counter counts every claim.** A claim given back for spacing or held by a send-time
+  check counts, so the counter can run ahead of the number of sends; see "Backoff and Retry-After".
+- **A long queue behind one held connection is claimed and given back repeatedly.** Each claim is
+  returned unsent (`paced`) until the hold ends; no vendor traffic results, but the store does the
+  work each time.
 - **Transient causes end a request `dead`.** A changed pack digest, a definition the pack no longer
   ships, a definition the connection no longer allows, a removed connection and a connection row
   that fails the write-time rules end the request `dead`, even when the cause is brief (for

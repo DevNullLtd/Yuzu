@@ -99,7 +99,7 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     end `delivered`; a definite refusal ends `dead`; a refused credential (401) waits 15 minutes in
     `retry_wait` and holds the connection for the same time (a rotated credential is an operator's
     fix, and ending the request `dead` would burn every request queued behind one bad credential;
-    the gold plan says `dead` for a definite rejection, so this departs from it for 401 only); a
+    the delivery contract's original table says `dead` for a definite rejection, so this departs from it for 401 only); a
     throttle, a not-sent and a no-effect answer wait the larger of a capped exponential backoff with
     full jitter and the vendor's `Retry-After`; every ambiguous answer waits for an operator. A
     class A request with an ambiguous answer is handled as class D: there is no re-send in the
@@ -117,9 +117,12 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     own thread. It writes the outcome row from stored columns only and clears the flag; it never
     changes a request and holds no transport, so no path from an audit failure leads to a second
     send. It is at least once: a stop between the row and the flag writes the row again, marked
-    `reconciled=true`. Decision 5's one-flag-per-request limit stands: the reconciler works from the
-    request's current row, and an earlier attempt's missing row is not written once a later attempt
-    has been claimed.
+    `reconciled=true`. Decision 5's one-flag-per-request limit stands: if an earlier attempt ended
+    `retry_wait` and its audit write failed, the next claim can be held (`paced`,
+    `audit_unavailable`, claim lost) before a pass runs; the reconciler then writes one row from the
+    stored columns of the row's current state and reason, which describes the held claim, and the
+    earlier attempt gets no row. Delivered, dead and needs-resolution rows are never claimed again,
+    so their rows are exact, and no send and no state change follows.
 14. **The settle stores the vendor's reference** (`external_ref`, at most 256 bytes) on a delivery.
     The audit row says whether a reference is held, never its value.
 
