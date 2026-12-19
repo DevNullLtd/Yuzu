@@ -948,7 +948,7 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-10 · interactive user (elevated, machine SID redacted) · leg-hash 6523e3b90ae7
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated, machine SID redacted) · leg-hash 6523e3b90ae7
 
 ```
 == action=list
@@ -964,7 +964,7 @@ Microsoft ECC TS Root Certificate Authority 2018|Microsoft ECC TS Root Certifica
 Copyright (c) 1997 Microsoft Corp.|Copyright (c) 1997 Microsoft Corp.|245C97DF7514E7CF2DF8BE72AE957B9E04741E85|1997-05-13|1999-12-30|01|ROOT|(none)
 NO LIABILITY ACCEPTED, (c)97 VeriSign, Inc.|NO LIABILITY ACCEPTED, (c)97 VeriSign, Inc.|18F7C1FCC3090203FD5BAA2F861A754976C8DD25|1997-05-12|2004-01-07|4A19D2388C82591CA55D735F155DDCA3|ROOT|(none)
 Microsoft ECC Product Root Certificate Authority 2018|Microsoft ECC Product Root Certificate Authority 2018|06F1AA330B927B753A40E68CDF22E34BCBEF3352|2018-02-27|2043-02-27|14982666DC7CCD8F4053677BB999EC85|ROOT|Digital Signature, Certificate Signing, CRL Signing
-… 12 of 40 rows shown
+… 12 of 41 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=details thumbprint=8F43288AD272F3103B6FB1428485EA3014C0BCFE
@@ -985,23 +985,23 @@ coverage|win:LocalMachine\ClientAuthIssuer|machine|complete|-|objects=0
 coverage|win:LocalMachine\FlightRoot|machine|complete|-|objects=0
 coverage|win:LocalMachine\TestSignRoot|machine|complete|-|objects=0
 coverage|win:LocalMachine\AAD Token Issuer|machine|complete|-|objects=0
-… 12 of 165 rows shown
+… 12 of 184 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=scan where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
-occ|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file|scan:C:/ProgramData|C:/ProgramData|C:/ProgramData/yuzu_test_snrcertssh/authorized_keys||||0|0
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|container.format|text|ssh_authorized_keys|19
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|ssh.line.option|text|command|7
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|ssh.line.option|text|from|4
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.modified|time|2026-12-10T20:29:03Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.changed|time|2026-12-10T20:29:03Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|file.birth|time|2026-12-10T20:29:04Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|key.association|text|unknown|7
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|key.exportable|text|unknown|7
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|f90a871c469c85d793fc83f0857413e8|key.note|text|key_may_since_have_been_deleted|31
-cert|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
-field|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 196 rows shown
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/IBM/MQ/exits/Installation1/symbols
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/IBM/MQ/exits64/Installation1/symbols
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/IBM/MQ/qmgrs/@SYSTEM/errors
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/IBM/MQ/sockets/@SYSTEM/qmgrlocl
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/IBM/MQ/swidtag/installations/Installation1
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/IBM/MQ/web/installations/Installation1
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/Logi/DownloadAssistant/analytics/batch/69acf323a1bda72ec1c30a7a5c6a3ffe842bbf96f4c811ff781638f29c93c65a
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/Logi/DownloadAssistant/downloader/resources/eb020_1.0.00
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/Logi/DownloadAssistant/sentry/sentry_db_logi_download_assistant/79c8400c-ee21-481e-7626-a35c77b1215d.run
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/Logi/DownloadAssistant/sentry/sentry_db_logi_download_assistant/attachments
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/Logi/DownloadAssistant/sentry/sentry_db_logi_download_assistant/reports
+gap|scan:C:/ProgramData|walk_budget|C:/ProgramData/Microsoft/Crypto/PCPKSP/WindowsAIK/23152e9c4b867344083eefb96f47e30f5202b95c
+… 12 of 87 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -1026,10 +1026,19 @@ proto|tls|schannel|both|default|win.schannel.hashes|SYSTEM\CurrentControlSet\Con
 [result_status] UNDECLARED / UNKNOWN
 
 == action=walk source_kinds=disk where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
-coverage|walk:user_directories|disk|not_attempted|user_dir_unmeasured|objects=0
-coverage|walk:C:/|disk|partial|reparse_point_not_read|objects=0
-cursor|cd1.WPXgeCZNcxh3N3jeiqAeT7pNN06EOewviIM5/Tzj6a6dIY9H3MlCkvTwcM+4/sgYUNNwNryzNn/hgM6HUpOyhcp7kX5o2OVTjsDPOcvsHN8Dmn2vXDbrlgUvoz6w6M3oKn4kinbUrLTpeh0B21hRtQji17fi5CoMDIQZh09oegcfMs8oI9jtVP1glJ98tR3/WHcM8YUcu8lq2n4HqautBLRyZhR2W9OYCVWQqu2JcxpadnQAu+lsMIhOi0hWUglOp9ODpLqMNFHmbo0ezx33ZiYndpfvnvv8DmcqUFZcNMwEs2QZ/N+RmzzwNWDb3wZNqryIBC8UPmQCz2mCFFlHndkSECZK/j9gRprVFsKisZCbwJtIKz/FoMc4Ucqpfz0Lbwaq4dxSThHyj+zEnp5rI3383X8kyh7uyU0xGtIIa1k76t+VTuUwoWqMGbSJtAkqgZ0utj9ziI7oEDYOdKIkGhc/grgtxOY=.02c0661847a8de42e86a373cba8100bf
-discover|ok|-|seq=1|q=690eaef0|as_of=-|coverage=partial
+gap|walk:C:/|format_unsupported|C:/Program Files/AMD/CNext/CNext/msvcp140.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/AMD/CNext/CNext/vcruntime140.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Application Verifier/vrfauto.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/MSEnv/VSCryptoInfo.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/MSI Tools/MergeMod.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS/CodeMarkersEtwRc.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS7Debug/1028/pdmui.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS7Debug/1029/pdmui.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS7Debug/1031/pdmui.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS7Debug/1033/pdmui.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS7Debug/1036/pdmui.dll
+gap|walk:C:/|format_unsupported|C:/Program Files/Common Files/microsoft shared/VS7Debug/1040/pdmui.dll
+… 12 of 36 rows shown
 [result_status] UNDECLARED / UNKNOWN
 ```
 
