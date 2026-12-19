@@ -708,6 +708,8 @@ TEST_CASE("a descriptor number that was closed or names another file is refused"
     // A number from a floor above those is not taken by the call, so closing it is a closed descriptor.
     yuzu::agent::ScopedFd high{::fcntl(second.fd.get(), F_DUPFD_CLOEXEC, 100)};
     REQUIRE(high.valid());
+    // The hash's own opens take the lowest free numbers; they reach 100 only with 3..99 all in use.
+    REQUIRE(high.get() >= 100);
     const std::uint64_t number = static_cast<std::uint64_t>(high.get());
     const Listed high_listed = list_own_descriptor(number);
     REQUIRE(high_listed.found);
@@ -749,6 +751,7 @@ TEST_CASE("a hash call leaves no descriptor of its own open, on an answer or on 
     // A number from a floor above the call's own opens, closed before the baseline.
     yuzu::agent::ScopedFd high{::fcntl(another_file.fd.get(), F_DUPFD_CLOEXEC, 100)};
     REQUIRE(high.valid());
+    REQUIRE(high.get() >= 100); // above the call's own opens, which take the lowest free numbers
     const std::uint64_t closed_number = static_cast<std::uint64_t>(high.get());
     const Listed closed_listed = list_own_descriptor(closed_number);
     REQUIRE(closed_listed.found);
@@ -771,7 +774,7 @@ TEST_CASE("a hash call leaves no descriptor of its own open, on an answer or on 
     CHECK(open_fd_count() == baseline);
     auto over_limit = request_for(hashed_file.number(), hashed_listed);
     over_limit.max_bytes = hashed_file.bytes.size() - 1;
-    (void)hash(over_limit);
+    CHECK(hash(over_limit) == DescriptorHashOutcome::too_large);
     CHECK(open_fd_count() == baseline);
     CHECK(hash(request_for(static_cast<std::uint64_t>(read_end.get()), pipe_listed)) == DescriptorHashOutcome::not_regular);
     CHECK(open_fd_count() == baseline);
@@ -1092,10 +1095,15 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
         REQUIRE(hashed.outcome == DescriptorHashOutcome::ok);
         REQUIRE(hashed.hex == first.digest());
     }
-    const WinHandle reused = open_for_read(second.file.path, kShareAll);
+    // The table hands out a freed value first, but another thread's open can take it: a few attempts to land on it.
+    WinHandle reused = open_for_read(second.file.path, kShareAll);
+    for (int attempt = 0; attempt < 4 && reused && value_of(reused) != value; ++attempt) {
+        reused = WinHandle{};
+        reused = open_for_read(second.file.path, kShareAll);
+    }
     REQUIRE(reused);
     if (value_of(reused) != value)
-        SKIP("the OS gave the second file another handle value");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the OS gave the second file another handle value in every attempt");
     // The listing saw the first file at this value: the second is refused, before the cache and before any data open.
     auto stale = handle_request(reused, token);
     stale.expected_object_id = first_index;
