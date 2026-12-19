@@ -1136,7 +1136,7 @@ gap|walk:/|format_unsupported|/Applications/Microsoft Excel.app/Contents/SharedS
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-10 · euid 0, host name redacted · leg-hash 6523e3b90ae7
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0, host name redacted · leg-hash 6523e3b90ae7
 
 ```
 == action=list
@@ -1177,19 +1177,19 @@ coverage|linux:/usr/share/pki/trust/anchors|trust|complete|absent|objects=0
 [result_status] UNDECLARED / UNKNOWN
 
 == action=scan where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
-occ|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file|scan:/opt|/opt|/opt/yuzu_test_snrcertssh/authorized_keys||||0|0
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|container.format|text|ssh_authorized_keys|19
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|ssh.line.option|text|command|7
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|ssh.line.option|text|from|4
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.modified|time|2026-12-10T22:01:46Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.changed|time|2026-12-10T22:01:46Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.birth|time|2026-12-10T22:01:46Z|20
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|key.association|text|unknown|7
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|key.exportable|text|unknown|7
-prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|key.note|text|key_may_since_have_been_deleted|31
-cert|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh_key|ok|-|-|-|-|ssh-rsa|3072|-|-
-field|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|ssh.key.type|text|ssh-rsa|4|7
-… 12 of 189 rows shown
+gap|scan:/etc|link_not_followed|/etc/alternatives/ABORT.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_AGGREGATE.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_COLLATION.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_CONVERSION.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_DATABASE.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_DEFAULT_PRIVILEGES.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_DOMAIN.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_EVENT_TRIGGER.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_EXTENSION.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_FOREIGN_DATA_WRAPPER.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_FOREIGN_TABLE.7.gz
+gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_FUNCTION.7.gz
+… 12 of 235 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=delete
@@ -1202,7 +1202,7 @@ proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:2|gnutls.override
 proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:3|gnutls.overrides|disabled-version|tls1.1
 proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:4|gnutls.overrides|disabled-version|dtls0.9
 proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:5|gnutls.overrides|disabled-version|dtls1.0
-coverage|linux.openssl|file|partial|named_file_absent|rows=0
+coverage|linux.openssl|file|partial|named_file_absent*2|rows=0
 coverage|linux.crypto_policies|file|unsupported|no_system_policy_file|rows=0
 coverage|linux.crypto_policies_ssh|file|unsupported|no_system_policy_file|rows=0
 coverage|linux.crypto_policies_ipsec|file|unsupported|no_system_policy_file|rows=0
@@ -1214,6 +1214,8 @@ coverage|linux.java|file|complete|absent|rows=0
 [result_status] UNDECLARED / UNKNOWN
 
 == action=walk source_kinds=disk subject="ISRG Root X1"
+gap|walk:/|format_unsupported|/etc/postgresql-common/root.crt
+gap|walk:/|unreadable_file|/etc/sgml/xml-core.cat
 occ|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|disk|walk:/|/|/etc/ssl/certs/ca-certificates.crt||||54|80313
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|container.format|text|pem|3
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|file.modified|time|2026-12-02T06:33:22Z|20
@@ -1224,9 +1226,7 @@ prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b79
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|key.note|text|key_may_since_have_been_deleted|31
 cert|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509|ok|CN=ISRG Root X1,O=Internet Security Research Group,C=US|CN=ISRG Root X1,O=Internet Security Research Group,C=US|2015-06-04T11:04:38Z|2035-06-04T11:04:38Z|rsaEncryption|4096|sha256WithRSAEncryption|-
 field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.version|int|3|12|1
-field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.serial|text|8210CFB0D240E3594463E0BB63828B00|15|17
-field|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|x509.serial.raw|bytes|008210cfb0d240e3594463e0bb63828b00|15|17
-… 12 of 127 rows shown
+… 12 of 161 rows shown
 [result_status] UNDECLARED / UNKNOWN
 ```
 <!-- END GENERATED -->

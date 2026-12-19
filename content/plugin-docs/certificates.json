@@ -2267,13 +2267,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 189,
+          "row_count": 235,
           "rows": [
-            "occ|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file|scan:/opt|/opt|/opt/yuzu_test_snrcertssh/authorized_keys||||0|0",
-            "prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|container.format|text|ssh_authorized_keys|19",
-            "prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|ssh.line.option|text|command|7",
-            "prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|ssh.line.option|text|from|4",
-            "prop|6fbb299309cd80ab10338d337005c23227fee6f6ae09b199a9ea99c2abfbbf10|1f32b105d991ca7481c4ceee1f31966f|file.modified|time|2026-12-10T22:01:46Z|20"
+            "gap|scan:/etc|link_not_followed|/etc/alternatives/ABORT.7.gz",
+            "gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_AGGREGATE.7.gz",
+            "gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_COLLATION.7.gz",
+            "gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_CONVERSION.7.gz",
+            "gap|scan:/etc|link_not_followed|/etc/alternatives/ALTER_DATABASE.7.gz"
           ],
           "truncated": false
         },
@@ -2309,7 +2309,7 @@
             "proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:3|gnutls.overrides|disabled-version|tls1.1",
             "proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:4|gnutls.overrides|disabled-version|dtls0.9",
             "proto|tls|gnutls|both|explicit|linux.gnutls|/etc/gnutls/config:5|gnutls.overrides|disabled-version|dtls1.0",
-            "coverage|linux.openssl|file|partial|named_file_absent|rows=0"
+            "coverage|linux.openssl|file|partial|named_file_absent*2|rows=0"
           ],
           "truncated": false
         },
@@ -2323,19 +2323,19 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 127,
+          "row_count": 161,
           "rows": [
+            "gap|walk:/|format_unsupported|/etc/postgresql-common/root.crt",
+            "gap|walk:/|unreadable_file|/etc/sgml/xml-core.cat",
             "occ|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|disk|walk:/|/|/etc/ssl/certs/ca-certificates.crt||||54|80313",
             "prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|container.format|text|pem|3",
-            "prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|file.modified|time|2026-12-02T06:33:22Z|20",
-            "prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|file.changed|time|2026-12-02T06:33:22Z|20",
-            "prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|file.birth|time|2026-12-02T06:33:21Z|20"
+            "prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|5e9d4c5b7975475fc5e9f55074f96d00|file.modified|time|2026-12-02T06:33:22Z|20"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-10",
+        "date": "2026-12-19",
         "host_class": "vm",
         "leg_hash": "6523e3b90ae7",
         "os": "linux",
