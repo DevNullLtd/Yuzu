@@ -26,11 +26,12 @@
 %%% | invalid_burst_agents         | 3       | agents whose latest answer is INVALID_ARGUMENT: a server fault, at least |
 %%% | invalid_burst_ms             | 60000   | the window the latest answers are taken over          |
 %%% | invalid_burst_fraction       | {1, 4}  | and at least a quarter of the agents answered in it   |
-%%% | invalid_returns_per_report   | 3       | returns of ONE report while the brake is ON           |
+%%% | invalid_returns_per_report   | 3       | the per-report cap: PAUSED while the brake is ON (it sizes the agent cap below) |
 %%% | invalid_returns_per_agent    | 1152    | returns of ALL one agent's reports while ON (3 x tail_entries) |
-%%% | invalid_return_memory_ms     | 3600000 | how long a report's return count is kept              |
-%%% | invalid_tracked_max          | 250000  | agents the brake holds an answer of (and agent counts) |
-%%% | invalid_returns_tracked_factor | 4     | report counts held = this x invalid_tracked_max (1000000); past it the agent cap alone bounds |
+%%% | invalid_return_memory_ms     | 3600000 | how long a return count is kept (30 to 60 minutes after the last return), and how long the brake is ON before it can release for want of a crowd |
+%%% | invalid_tracked_max          | 250000  | the brake's default bound: agents it holds an answer and a count of, and reports it keys |
+%%% | invalid_entry_bytes          | 150     | what one entry of the brake's maps is costed at     |
+%%% | invalid_budget_share         | 8       | one map may cost at most 1/8 of the hold's bytes (brake:bound/2) |
 %%%
 %%% A FAILURE reply to a signal proves the agent keeps no copy only when its output starts with
 %%% one of `no_copy_failure_prefixes': the texts the agent writes when it does not know the
@@ -49,7 +50,7 @@
          id_prefix/0, reply_words/0, signal_actions/0, no_copy_failure_prefixes/0,
          invalid_burst_agents/0, invalid_burst_ms/0, invalid_burst_fraction/0,
          invalid_returns_per_report/0, invalid_returns_per_agent/0, invalid_return_memory_ms/0, invalid_tracked_max/0,
-         invalid_returns_tracked_factor/0]).
+         invalid_entry_bytes/0, invalid_budget_share/0]).
 
 %% @doc The largest payload of one report (128 KiB). Above it a report is refused as too_large.
 -spec report_cap_bytes() -> pos_integer().
@@ -139,55 +140,56 @@ invalid_burst_ms() -> 60000.
 -spec invalid_burst_fraction() -> {pos_integer(), pos_integer()}.
 invalid_burst_fraction() -> {1, 4}.
 
-%% @doc While the brake is ON, one REPORT (an agent and a fingerprint of its frame, which the
-%% agent's replay sends again unchanged) comes back as server_rejecting at most this many times; the
-%% next is lost{rejected}, so a report the server keeps rejecting cannot loop for ever. The count is
-%% kept apart from the answer window: no answer resets it, only that report being delivered, or
-%% invalid_return_memory_ms without it.
+%% @doc The per-REPORT cap of the first brake: one report (an agent and a fingerprint of its frame)
+%% came back as server_rejecting at most this many times. The owner's ruling of 2026-12-19 PAUSES it
+%% while the brake is ON (the brake is a latch now, so there is no flapping to spend the returns on),
+%% and the brake no longer reads this number: the per-agent cap (invalid_returns_per_agent/0, which
+%% is this times tail_entries/0) alone bounds a loop.
 -spec invalid_returns_per_report() -> pos_integer().
 invalid_returns_per_report() -> 3.
 
 %% @doc While the brake is ON, ONE AGENT's reports come back as server_rejecting at most this many
-%% times in an hour (invalid_return_memory_ms), whatever their frames; past it the report is
-%% lost{rejected}. The per-report cap alone is keyed on a hash of the frame, which is the agent's own
+%% times until the agent has had no return for 30 to 60 minutes (invalid_return_memory_ms; every
+%% return rewrites the count, so it holds for as long as the agent is returned), whatever their
+%% frames; past it the report is lost{rejected}. The per-report cap alone is keyed on a hash of the frame, which is the agent's own
 %% bytes: an agent that varies them on every replay gets a fresh key each time and loops without
 %% bound. The value is what an honest agent can need: the replay tail it reserves is
 %% tail_entries/0 (384) reports, and each may come back invalid_returns_per_report/0 (3) times, so
 %% 3 x 384 = 1152; an agent that is returned more than its whole tail three times over in an hour is
-%% not replaying its tail. Only time ages the count out: no delivery, of any report, resets it.
+%% not replaying its tail. Only time ages the count out: no delivery, of any report, resets it. It is
+%% the loop bound of the brake, and the only one.
 -spec invalid_returns_per_agent() -> pos_integer().
 invalid_returns_per_agent() -> 3 * tail_entries().
 
-%% @doc How long a report's return count is kept (monotonic ms): an hour, so a loop that comes round
-%% every few minutes is counted and a report the server rejected long ago starts afresh.
+%% @doc How long a return count is kept (monotonic ms): an hour in two generations of half, so a
+%% count lives for between 30 and 60 minutes after the last return that wrote it, and a loop that
+%% comes round every few minutes is counted. The brake is also this long ON before it can release
+%% because too few agents were returned (yuzu_gw_guardian_brake, release rule 2).
 -spec invalid_return_memory_ms() -> pos_integer().
 invalid_return_memory_ms() -> 3600000.
 
-%% @doc How many agents the brake holds an answer of at most, and how many agents it counts
-%% returns of: 250000, the default of the hold's own entry cap, so a real fleet (at most one agent
-%% per held entry) does not reach it; the upstream process raises it to the hold's configured cap
-%% when that is larger (up to 1000000). Measured at about 120 bytes per entry, key binary included
-%% (a 48-byte agent id), so about 30 MB when full at the default and 120 MB at the most. When it is
-%% full a new answer evicts only an entry of its own kind (rejected or delivered), or is not recorded.
-%% The per-REPORT counts are sized separately, by invalid_returns_tracked_factor/0, because their
-%% keys are reports, not agents.
+%% @doc The brake's DEFAULT bound Max: how many agents it holds an answer of, how many agents it
+%% counts returns of, and how many reports it keys, 250000 each. It is the default of the hold's own
+%% entry cap, so a real fleet (at most one agent per held entry) does not reach it. The bound a node
+%% runs with is yuzu_gw_guardian_brake:bound/2: the larger of this and the hold's entry cap, clamped
+%% to the hold's byte budget (invalid_entry_bytes/0, invalid_budget_share/0), so 223696 at the
+%% default 256 MiB hold. When the window is full a new answer evicts only an entry of its own kind
+%% (rejected or delivered), or is not recorded; when the agent counts are full a new agent is lost; a
+%% report that finds the report map full is returned all the same (its agent's count bounds the loop)
+%% and has no key.
 -spec invalid_tracked_max() -> pos_integer().
 invalid_tracked_max() -> 250000.
 
-%% @doc The per-report return counts are held for at most this many times the brake's agent bound
-%% (1000000 reports at the default). The keys are reports, and one honest agent can have a tail of
-%% tail_entries/0 (384) of them, so a fleet-wide fault of 20000 agents can return 7.7 million
-%% reports in an hour: a bound sized in agents would be full within minutes (the first form was, at
-%% 250000, and lost every later report, the very loss the brake exists to prevent). Neither bound is
-%% the loss bound: when the map is full a report of an agent still below its own cap
-%% (invalid_returns_per_agent/0, 1152 an hour, held per agent) is returned all the same and only
-%% loses its own per-report count, so the loop is still bounded by the agent cap and the memory by
-%% this constant. 20000 agents with full tails would need 7.7 million entries, 31 times the agent
-%% bound and about 1.1 GB, which is not held: that is what the fallback is for. Measured at about 150
-%% bytes per entry (1000000 entries of a 46-byte agent id and an integer fingerprint, each with its own
-%% id), so about 150 MB when full at the default; the cap scales with the bound the upstream process
-%% passes (the hold's own entry cap when that is larger), so 4000000 entries, about 600 MB, at the most
-%% (a hold cap of 1000000), which only a fault that returns reports of a million agents in an hour
-%% reaches. The map is empty until the brake is ON.
--spec invalid_returns_tracked_factor() -> pos_integer().
-invalid_returns_tracked_factor() -> 4.
+%% @doc What one entry of any of the brake's three maps (the window, the agents' counts and the
+%% reports' keys) is costed at, in bytes: 150. Measured at 82 to 120 bytes for the window and the agent
+%% counts (a 48-byte agent id) and about 105 to 150 for a report key (a 46-byte agent id and an
+%% integer fingerprint), so 150 is the larger.
+-spec invalid_entry_bytes() -> pos_integer().
+invalid_entry_bytes() -> 150.
+
+%% @doc The share of the hold's byte budget ONE of the brake's maps may cost at most, as 1/N: an
+%% eighth (yuzu_gw_guardian_brake:bound/2: hold bytes div (8 * invalid_entry_bytes/0)). All three
+%% full cost three eighths of the hold's byte budget, 101 MB flat at the default 256 MiB hold; the
+%% maps fill only in a fault that rejects that many distinct agents and reports.
+-spec invalid_budget_share() -> pos_integer().
+invalid_budget_share() -> 8.

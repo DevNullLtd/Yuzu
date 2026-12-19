@@ -696,7 +696,9 @@ code_change_reads_the_configured_slow_phase() ->
     %% and the replay signal state starts empty
     ?assertEqual(yuzu_gw_guardian_signal:new(), element(field_index(gsig), Up1)),
     %% and the brake on INVALID_ARGUMENT starts empty and OFF
-    ?assertEqual(yuzu_gw_guardian_brake:new(), element(field_index(ginval), Up1)),
+    #{max := HoldMax, max_bytes := HoldBytes} = yuzu_gw_guardian_store:limits(),
+    ?assertEqual(yuzu_gw_guardian_brake:new(yuzu_gw_guardian_brake:bound(HoldMax, HoldBytes)),
+                 element(field_index(ginval), Up1)),
     ?assertNot(yuzu_gw_guardian_brake:active(0, element(field_index(ginval), Up1))),
     ?assertEqual(1000, element(field_index(unacked_slow_after_ms), Up1)),
     ?assertEqual(900, element(field_index(unacked_slow_max_ms), Up1)),

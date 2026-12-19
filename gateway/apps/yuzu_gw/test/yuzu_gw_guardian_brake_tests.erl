@@ -1,7 +1,9 @@
-%%% @doc The brake on INVALID_ARGUMENT, pure (yuzu_gw_guardian_brake): one symmetric sliding window,
-%%% no latch. It is ON while, over the agents that answered in the window, those whose LATEST answer
-%%% is INVALID_ARGUMENT are at least the minimum and at least the fraction of all of them. Every
-%%% time is an argument.
+%%% @doc The brake on INVALID_ARGUMENT, pure (yuzu_gw_guardian_brake): turned ON by one symmetric
+%%% sliding window (the rejecting agents are at least the minimum and at least the fraction of the
+%%% agents that answered), then a LATCH that stays ON until a delivery shows the server accepts what it
+%%% rejected (a report the brake returned is delivered), or the brake has been ON an hour with fewer
+%%% than the minimum of agents returned. The per-report cap is paused while ON; the per-agent cap
+%%% bounds a loop. Every time is an argument.
 -module(yuzu_gw_guardian_brake_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -39,7 +41,28 @@ constants_test() ->
     ?assertEqual(3 * yuzu_gw_guardian_constants:tail_entries(),
                  yuzu_gw_guardian_constants:invalid_returns_per_agent()),
     ?assertEqual(250000, yuzu_gw_guardian_constants:invalid_tracked_max()),
-    ?assertEqual(4, yuzu_gw_guardian_constants:invalid_returns_tracked_factor()).
+    ?assertEqual(150, yuzu_gw_guardian_constants:invalid_entry_bytes()),
+    ?assertEqual(8, yuzu_gw_guardian_constants:invalid_budget_share()),
+    ?assertNot(erlang:function_exported(yuzu_gw_guardian_constants, invalid_returns_tracked_factor, 0)).
+
+%% ONE bound for the three maps, from the hold's own limits: the larger of the default and the hold's
+%% entry cap, clamped so that one map costs at most an eighth of the hold's bytes at 150 B an entry.
+the_bound_follows_the_hold_and_is_clamped_to_its_bytes_test() ->
+    MiB = 1048576,
+    B = fun(Entries, Bytes) -> yuzu_gw_guardian_brake:bound(Entries, Bytes) end,
+    %% the defaults (250000 entries, 256 MiB): the byte clamp decides, 223,696, not 250,000
+    ?assertEqual(223696, B(250000, 256 * MiB)),
+    ?assertEqual(256 * MiB div 1200, B(250000, 256 * MiB)),
+    %% the three maps full cost three eighths of the hold's bytes, never more
+    ?assert(3 * 150 * B(250000, 256 * MiB) =< 256 * MiB * 3 div 8),
+    %% a hold larger than the default (1,000,000 entries, 1 GiB) holds an answer of more agents
+    ?assertEqual(894784, B(1000000, 1024 * MiB)),
+    ?assert(B(1000000, 1024 * MiB) > yuzu_gw_guardian_constants:invalid_tracked_max()),
+    %% the entry cap decides while the bytes allow it: 400,000 entries in 1 GiB
+    ?assertEqual(400000, B(400000, 1024 * MiB)),
+    %% a small byte budget (the 8 MiB floor) clamps below the default
+    ?assertEqual(8 * MiB div 1200, B(1000, 8 * MiB)),
+    ?assertEqual(1, B(1, 1)).
 
 %% Nothing answered: OFF.
 a_new_brake_is_off_test() ->
@@ -71,34 +94,45 @@ a_few_among_many_never_turn_it_on_test() ->
     ?assertEqual(lists:duplicate(9, rejected), V),
     ?assertNot(on(1000, M1)).
 
-%% Hostile agents that reject continuously while 20 healthy agents deliver: OFF, in every window,
-%% and a brake that was ON before the healthy ones delivered goes OFF once enough of them have.
-hostile_agents_cannot_hold_it_while_the_healthy_deliver_test() ->
-    %% all 23 rejected at first: ON
-    {_, M0} = inval(ids(g, 1, 20) ++ ids(b, 1, 3), 0, new()),
-    ?assert(on(0, M0)),
-    %% healthy agents deliver: from the 18th, rejecting is under a quarter of the 23 answered
-    M17 = deliver(ids(g, 1, 17), 100, M0),
-    ?assert(on(100, M17)),
-    M18 = deliver(ids(g, 18, 18), 100, M17),
-    ?assertNot(on(100, M18)),
-    %% the three go on rejecting every 10 s and the 20 deliver every 10 s, for five windows
-    Final = lists:foldl(fun(T, M) ->
-                            {_, Ma} = inval(ids(b, 1, 3), T, M),
-                            Mb = deliver(ids(g, 1, 20), T, Ma),
-                            ?assertNot(on(T, Mb)),
-                            Mb
-                        end, M18, [10000 * I || I <- lists:seq(1, 30)]),
-    ?assertNot(on(300000, Final)).
+%% The turn-on fraction at its boundary: exactly a quarter of the agents answered (3 of 12) is ON, one
+%% below (3 of 13) is not.
+the_fraction_boundary_test() ->
+    {_, On} = inval(ids(r, 1, 3), 1, deliver(ids(g, 1, 9), 0, new())),
+    ?assertEqual(12, yuzu_gw_guardian_brake:tracked(On)),
+    ?assert(on(1, On)),
+    {V, Off} = inval(ids(r, 1, 3), 1, deliver(ids(g, 1, 10), 0, new())),
+    ?assertEqual(13, yuzu_gw_guardian_brake:tracked(Off)),
+    ?assertEqual([rejected, rejected, rejected], V),
+    ?assertNot(on(1, Off)).
 
-%% A real burst across most agents: 20 deliver, then 10 reject: the seventh rejecting agent is the
-%% first at a quarter of the 27 answered, and it stays ON while the rejections go on.
+%% A hostile QUARTER of the agents that answer can turn it ON and keep it ON, whatever the healthy
+%% ones deliver: the accepted residual (replays stay paused for the gateway, a delay and not a loss).
+%% Nothing here is lost: when a real fault then rejects honest reports they are returned, and no
+%% report is lost until an agent reaches its own cap.
+a_hostile_quarter_can_hold_it_on_but_loses_no_honest_report_test() ->
+    %% 3 hostile among 9 healthy: exactly a quarter
+    M0 = deliver(ids(g, 1, 9), 0, new()),
+    {_, M1} = inval(ids(h, 1, 3), 1, M0),
+    ?assert(on(1, M1)),
+    %% the hostile go on being returned every 10 s for two hours while every healthy agent delivers
+    %% report after report: none of those deliveries is a returned report, so none releases it
+    Final = lists:foldl(fun(T, M) ->
+                            {_, Ma} = inval(ids(h, 1, 3), T, M),
+                            Mb = deliver(ids(g, 1, 9), T, Ma),
+                            ?assert(on(T, Mb)),
+                            Mb
+                        end, M1, [10000 * I || I <- lists:seq(1, 720)]),
+    ?assert(on(7200000, Final)),
+    %% a server fault now rejects honest reports: all are returned, none lost
+    {V, _} = inval(ids(g, 1, 9), 7200001, Final),
+    ?assertEqual(lists:duplicate(9, server_rejecting), V).
+
+%% A burst across most agents stays ON while the rejections go on (and the healthy deliver).
 a_burst_across_many_stays_on_while_it_lasts_test() ->
     M0 = deliver(ids(g, 1, 20), 0, new()),
     {V, M1} = inval(ids(r, 1, 10), 1000, M0),
     ?assertEqual(lists:duplicate(6, rejected) ++ lists:duplicate(4, server_rejecting), V),
     ?assert(on(1000, M1)),
-    %% it goes on for four windows: the rejected agents answer again every 10 s, the others too
     Final = lists:foldl(fun(T, M) ->
                             {_, Ma} = inval(ids(r, 1, 10), T, M),
                             Mb = deliver(ids(g, 1, 20), T, Ma),
@@ -108,56 +142,188 @@ a_burst_across_many_stays_on_while_it_lasts_test() ->
                         end, M1, [1000 + 10000 * I || I <- lists:seq(1, 24)]),
     ?assert(on(250000, Final)).
 
-%% The server recovers: the rejected agents deliver, and it is OFF at once (the latest answer wins) ...
-recovery_by_delivery_turns_it_off_test() ->
+%% PARTIAL FAULT: other reports still deliver (a quarter of the agents rejected, the rest healthy).
+%% Their deliveries are not a returned report, so they cannot release it and it cannot flap: every
+%% rejected report, for as long as it lasts, is returned and not one is lost.
+a_partial_fault_with_healthy_deliveries_does_not_flap_test() ->
+    M0 = deliver(ids(g, 1, 20), 0, new()),
+    {V0, M1} = inval(ids(r, 1, 10), 1, M0),
+    ?assertEqual(4, length([x || server_rejecting <- V0])),
+    ?assert(on(1, M1)),
+    {Lost, Final} = lists:foldl(
+        fun(T, {L, M}) ->
+            Mb = deliver(ids(g, 1, 20), T, M),
+            {V, Mc} = inval(ids(r, 1, 10), T + 1, Mb),
+            ?assert(on(T + 1, Mc)),
+            {L + length([x || rejected <- V]), Mc}
+        end, {0, M1}, [20000 * I || I <- lists:seq(1, 200)]),
+    ?assertEqual(0, Lost),
+    ?assert(on(4100000, Final)).
+
+%% UP3-1 (the probe p3d): a LASTING fault with only the replay gate's probe traffic (one agent per
+%% 30 s, a different one each time, a different report each time) after the answers that turned it
+%% ON have left the window. The old window-only brake switched itself off a minute later. It stays
+%% ON for six hours and loses nothing: 720 probes, every one returned.
+a_lasting_fault_with_only_probe_traffic_stays_on_and_loses_nothing_test() ->
+    {_, M0} = inval(ids(h, 1, 30), 1000, new()),
+    ?assert(on(1000, M0)),
+    {Verdicts, Final} = lists:foldl(
+        fun(K, {Acc, M}) ->
+            T = 1000 + K * 30000,
+            {[V], M1} = inval([{probe, K}], T, M),
+            ?assert(on(T, M1)),
+            {[V | Acc], M1}
+        end, {[], M0}, lists:seq(1, 720)),
+    ?assertEqual(lists:duplicate(720, server_rejecting), Verdicts),
+    ?assert(on(1000 + 720 * 30000, Final)).
+
+%% The probe is one agent when only one agent is owed: that agent's own cap ends the loop (1152
+%% returns), and nothing before it. A hostile agent cannot loop for ever, and the cap is the only
+%% thing that ends it.
+the_per_agent_cap_still_ends_a_hostile_loop_while_on_test() ->
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
+    {_, M0} = inval(ids(h, 1, 3), 0, new()),
+    {Verdicts, M1} = lists:mapfoldl(fun(K, M) -> inval_report({lone, 1}, K, 30000 * K, M) end, M0,
+                                    lists:seq(1, Cap + 20)),
+    ?assertEqual(Cap, length([x || server_rejecting <- Verdicts])),
+    ?assertEqual(lists:duplicate(20, rejected), lists:nthtail(Cap, Verdicts)),
+    %% still ON, and an honest agent is returned as ever
+    ?assert(on(30000 * (Cap + 20), M1)),
+    {V, _} = inval_report({honest, 1}, 1, 30000 * (Cap + 21), M1),
+    ?assertEqual(server_rejecting, V).
+
+%% The per-REPORT cap of three is PAUSED while ON: one report is returned again and again, as the
+%% replay gate's probe asks for it, and is lost only through its agent's cap.
+the_per_report_cap_is_paused_while_on_test() ->
+    {_, M0} = inval(ids(a, 1, 3), 0, new()),
+    {V, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, lists:seq(100, 1000, 100)),
+    ?assertEqual(lists:duplicate(10, server_rejecting), V),
+    %% every return is counted against the AGENT, none against the report: the keys are the report
+    %% that turned it ON and this one
+    ?assertEqual(2, yuzu_gw_guardian_brake:returns_tracked(M1)),
+    ?assertEqual(2, yuzu_gw_guardian_brake:agent_returns_tracked(M1)).
+
+%% THE RELEASE, rule 1: ONE accepted replay turns it OFF: the delivery of a report the brake had
+%% returned. At once, with a whole crowd still in the window, and nothing older than that delivery can
+%% turn it ON again: it takes three agents rejecting AFTER it.
+one_accepted_replay_turns_it_off_even_in_a_crowd_test() ->
     {_, M0} = inval(ids(r, 1, 10), 0, new()),
     ?assert(on(0, M0)),
-    M1 = deliver(ids(r, 1, 8), 100, M0),
-    %% 2 rejecting of 10 answered: under the minimum
-    ?assertNot(on(100, M1)).
+    {server_rejecting, M1} = inval_report({r, 1}, 777, 100, M0),
+    %% the same frame, delivered by the replay
+    M2 = deliver_report({r, 1}, 777, 200, M1),
+    ?assertNot(on(200, M2)),
+    %% the other nine rejected a few seconds ago, and a new rejection finds the window empty of them
+    {V1, M3} = inval([{s, 1}], 300, M2),
+    ?assertEqual([rejected], V1),
+    ?assertNot(on(300, M3)),
+    %% it takes three agents AFTER the release to turn it ON again
+    {V2, M4} = inval([{s, 2}, {s, 3}], 400, M3),
+    ?assertEqual([rejected, server_rejecting], V2),
+    ?assert(on(400, M4)).
 
-%% ... and if they fall silent instead it is OFF within a window: an answer is never counted past
-%% W, and is counted for at least half of it.
-recovery_by_silence_turns_it_off_within_a_window_test() ->
+%% A delivery of a report the brake did NOT return releases nothing while the crowd is held: not
+%% another agent's frame (the key is the agent and the frame), not the same frame of another agent,
+%% not a report with no fingerprint.
+only_a_returned_report_delivered_releases_it_test() ->
+    {_, M0} = inval(ids(r, 1, 10), 0, new()),
+    {server_rejecting, M1} = inval_report({r, 1}, 777, 100, M0),
+    [?assert(on(200, deliver_report(A, F, 200, M1))) || {A, F} <- [{{r, 1}, 778}, {{r, 2}, 777},
+                                                                     {{r, 1}, undefined},
+                                                                     {{q, 1}, 777}]],
+    ?assertNot(on(200, deliver_report({r, 1}, 777, 200, M1))).
+
+%% THE RELEASE, rule 2: a brake whose server was fixed while NO agent could replay (no released agent
+%% keeps a copy yet) holds nothing it can see delivered. After an hour ON, with fewer than three agents
+%% having a return count, any delivery releases it; before the hour, or with a crowd of agents still
+%% returned, or ... it does not.
+a_quiet_brake_releases_on_any_delivery_after_an_hour_test() ->
+    Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
+    {_, M0} = inval(ids(r, 1, 3), 0, new()),
+    ?assert(on(0, M0)),
+    %% one agent has a count (the third), and a delivery of an unrelated report a second later is
+    %% NOT a release: the burst has only just begun
+    ?assert(on(1000, deliver_report({g, 1}, 1, 1000, M0))),
+    %% the counts have aged out an hour and a half later: the next delivery releases it
+    ?assert(on(Hour + Hour div 2, M0)),
+    ?assertNot(on(Hour + Hour div 2, deliver_report({g, 1}, 1, Hour + Hour div 2, M0))).
+
+%% The hour is counted from when the brake last turned ON, not from the first answer the brake saw.
+the_hour_counts_from_when_it_turned_on_test() ->
+    Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
+    {_, M0} = inval(ids(r, 1, 3), 3 * Hour, new()),
+    ?assert(on(3 * Hour, M0)),
+    ?assert(on(3 * Hour + 1000, deliver_report({g, 1}, 1, 3 * Hour + 1000, M0))),
+    %% and it is released an hour after that one
+    T = 4 * Hour + 1000,
+    ?assertNot(on(T, deliver_report({g, 1}, 2, T, M0))).
+
+a_crowd_of_returned_agents_keeps_it_on_past_the_hour_test() ->
+    Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
+    {_, M0} = inval(ids(r, 1, 3), 0, new()),
+    %% three agents are returned (each a count) every ten minutes for three hours; deliveries of
+    %% unrelated reports come all along, and none of them releases it
+    Final = lists:foldl(fun(T, M) ->
+                            {_, Ma} = inval(ids(r, 1, 3), T, M),
+                            Mb = deliver_report({g, 1}, T, T + 1, Ma),
+                            ?assert(on(T + 1, Mb)),
+                            Mb
+                        end, M0, [600000 * I || I <- lists:seq(1, 18)]),
+    ?assert(on(18 * 600000 + 2, Final)),
+    ?assertEqual(3, yuzu_gw_guardian_brake:agent_returns_tracked(Final)),
+    %% but once they are no longer returned, the counts age and the next delivery releases it
+    T1 = 18 * 600000 + 2 * Hour,
+    ?assertNot(on(T1, deliver_report({g, 1}, 9, T1, Final))).
+
+%% One hostile agent that goes on being rejected, an agent a minute, cannot hold it past the hour once
+%% the crowd is gone: fewer than three agents have a count.
+one_hostile_agent_cannot_hold_it_past_the_hour_test() ->
+    Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
+    {_, M0} = inval(ids(r, 1, 3), 0, new()),
+    Final = lists:foldl(fun(T, M) -> element(2, inval_report({lone, 1}, T, T, M)) end,
+                        M0, [60000 * I || I <- lists:seq(1, 130)]),
+    ?assertEqual(1, yuzu_gw_guardian_brake:agent_returns_tracked(Final)),
+    T = 130 * 60000,
+    ?assert(T > Hour),
+    ?assert(on(T, Final)),
+    ?assertNot(on(T + 1, deliver_report({g, 1}, 5, T + 1, Final))).
+
+%% Quiet does not release it: nothing but a delivery does, whatever time passes.
+silence_does_not_turn_it_off_test() ->
     {_, M0} = inval(ids(r, 1, 10), 0, new()),
     ?assert(on(0, M0)),
     ?assert(on(?W div 2 - 1, M0)),
-    ?assertNot(on(?W, M0)),
-    ?assertNot(on(10 * ?W, M0)).
+    ?assert(on(?W, M0)),
+    ?assert(on(10 * ?W, M0)),
+    ?assert(on(100 * 3600000, M0)).
 
-%% The latest answer of an agent wins in both directions.
-the_latest_answer_wins_test() ->
-    {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    ?assert(on(0, M0)),
+%% A server that rejects again after a release turns it back ON only by the rule: the latest answer
+%% of each agent counts (a1 rejected, a1 delivered, a1 rejected again is one rejecting agent).
+the_latest_answer_wins_when_it_turns_on_test() ->
+    {_, M0} = inval([{a, 1}, {a, 2}], 0, new()),
     M1 = deliver([{a, 1}], 10, M0),
-    ?assertNot(on(10, M1)),
-    {V, M2} = inval([{a, 1}], 20, M1),
-    ?assertEqual([server_rejecting], V),
-    ?assert(on(20, M2)).
+    {V, M2} = inval([{a, 3}], 20, M1),
+    ?assertEqual([rejected], V),
+    ?assertNot(on(20, M2)),
+    {V2, M3} = inval([{a, 1}], 30, M2),
+    ?assertEqual([server_rejecting], V2),
+    ?assert(on(30, M3)).
 
-%% The per-REPORT cap: while ON one report is returned three times and the fourth is lost; another
-%% report of the same agent, and the same fingerprint of another agent, are counted apart.
-the_per_report_cap_test() ->
+%% Deliveries of other reports, alternating with the rejected one, cannot loop it past the agent's cap
+%% and cannot reset the agent's count; they do not release the brake either (their keys were not
+%% returned).
+alternating_answers_cannot_loop_a_report_past_the_agent_cap_test() ->
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
     {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    {V, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, [100, 200, 300, 400, 500]),
-    ?assertEqual([server_rejecting, server_rejecting, server_rejecting, rejected, rejected], V),
-    %% another report of a4, and report 7 of another agent: their own counts
-    {V2, _} = lists:mapfoldl(fun({A, F}, M) -> inval_report(A, F, 600, M) end, M1, [{{a, 4}, 8}, {{a, 5}, 7}]),
-    ?assertEqual([server_rejecting, server_rejecting], V2).
-
-%% Nothing in the answer window resets a report's count: one agent alternating a delivery of other
-%% reports with the rejected one cannot loop it past the cap, and neither can its rejection answers
-%% flipping the agent in and out of the window.
-alternating_answers_cannot_loop_a_report_test() ->
-    {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    Step = fun(T, {Acc, M}) ->
-               {V, M1} = inval_report({a, 4}, 7, T, M),
-               M2 = deliver_report({a, 4}, 1000 + T, T + 1, M1),   %% another report delivered
-               {Acc ++ [V], M2}
+    Step = fun(I, {Acc, M}) ->
+               {V, M1} = inval_report({a, 4}, 7, 100 * I, M),
+               M2 = deliver_report({a, 4}, 1000000 + I, 100 * I + 1, M1),   %% another report delivered
+               {[V | Acc], M2}
            end,
-    {Verdicts, _} = lists:foldl(Step, {[], M0}, [100, 200, 300, 400, 500, 600]),
-    ?assertEqual([server_rejecting, server_rejecting, server_rejecting, rejected, rejected, rejected],
-                 Verdicts).
+    {Verdicts, M3} = lists:foldl(Step, {[], M0}, lists:seq(1, Cap + 5)),
+    ?assertEqual(Cap, length([x || server_rejecting <- Verdicts])),
+    ?assertEqual(5, length([x || rejected <- Verdicts])),
+    ?assert(on(100 * (Cap + 6), M3)).
 
 %% The per-AGENT cap: the frame is the agent's own bytes, so an agent that varies them on every
 %% replay gets a fresh report key each time and the per-report cap never bites. While ON, one agent
@@ -197,19 +363,32 @@ a_delivery_does_not_reset_the_per_agent_count_test() ->
     ?assertEqual(rejected, V3).
 
 %% Time ages the per-agent count out, between half an hour and an hour after the last return.
+%% (qe8-1: with the brake ON throughout, so the verdict observes the COUNT: at the cap the agent is
+%% `rejected' while a fresh agent, compared at the same instant, is `server_rejecting'; with the brake
+%% OFF both would read `rejected' whether the count was kept or cleared.)
 the_per_agent_count_ages_out_test() ->
     Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
     Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
     {_, M0} = inval(ids(a, 1, 3), 0, new()),
     {_, M1} = lists:mapfoldl(fun(I, M) -> inval_report({a, 4}, I, 100 + I, M) end, M0,
                              lists:seq(1, Cap)),
-    {V1, _} = inval_report({a, 4}, Cap + 1, Hour div 2 - 1, M1),
+    %% a minute short of half the memory: the count is kept
+    T1 = Hour div 2 - 1,
+    ?assert(on(T1, M1)),
+    {V1, _} = inval_report({a, 4}, Cap + 1, T1, M1),
     ?assertEqual(rejected, V1),
-    %% two hours on, with the burst on again
-    T = 2 * Hour,
-    {_, M2} = inval(ids(a, 1, 3), T, M1),
-    {V2, _} = inval_report({a, 4}, Cap + 2, T + 1, M2),
-    ?assertEqual(server_rejecting, V2).
+    {F1, _} = inval_report({fresh, 1}, 1, T1, M1),
+    ?assertEqual(server_rejecting, F1),
+    %% past half the memory the first generation is the previous one and still counts: written at
+    %% about t = 100 .. 1252, it is read at the first half step plus 2 s
+    T2 = Hour div 2 + 2000,
+    {V2, _} = inval_report({a, 4}, Cap + 2, T2, M1),
+    ?assertEqual(rejected, V2),
+    %% two hours on it is gone, and the brake is still ON by its latch
+    T3 = 2 * Hour,
+    ?assert(on(T3, M1)),
+    {V3, _} = inval_report({a, 4}, Cap + 3, T3, M1),
+    ?assertEqual(server_rejecting, V3).
 
 %% The per-agent counts are bounded like the window: a new agent that finds the map full is lost,
 %% never returned without a count; an agent already counted goes on. (Max 4; the reports' own
@@ -223,8 +402,8 @@ the_per_agent_counts_are_bounded_test() ->
     ?assertEqual([server_rejecting, server_rejecting, server_rejecting], Vs),
     ?assertEqual(4, yuzu_gw_guardian_brake:agent_returns_tracked(M1)),
     M2 = lists:foldl(fun({A, F}, M) -> deliver_report(A, F, 20, M) end, M1,
-                     [{{a, 3}, 1}, {{a, 1}, 5}, {{a, 2}, 6}, {{a, 4}, 7}]),
-    ?assertEqual(0, yuzu_gw_guardian_brake:returns_tracked(M2)),
+                     [{{a, 1}, 5}, {{a, 2}, 6}, {{a, 4}, 7}]),
+    ?assertEqual(1, yuzu_gw_guardian_brake:returns_tracked(M2)),
     {_, M3} = inval(ids(a, 1, 3), 30, M2),
     {V, M4} = inval_report({a, 9}, 1, 31, M3),
     ?assertEqual(rejected, V),
@@ -232,27 +411,43 @@ the_per_agent_counts_are_bounded_test() ->
     {V2, _} = inval_report({a, 1}, 3, 32, M4),
     ?assertEqual(server_rejecting, V2).
 
-%% Only that report being delivered clears its count.
-the_report_delivered_clears_its_count_test() ->
+%% The delivery of a returned report clears its key, and only that report's. (The AGENT's count is
+%% not touched: it is the loop bound and only time ages it.)
+the_report_delivered_clears_its_key_but_not_the_agents_count_test() ->
     {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    {_, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, [100, 200, 300]),
-    {V1, M2} = inval_report({a, 4}, 7, 400, M1),
-    ?assertEqual(rejected, V1),
-    M3 = deliver_report({a, 4}, 7, 500, M2),
-    {V2, _} = inval_report({a, 4}, 7, 600, M3),
-    ?assertEqual(server_rejecting, V2).
+    {_, M1} = lists:mapfoldl(fun({F, T}, M) -> inval_report({a, 4}, F, T, M) end, M0,
+                             [{7, 100}, {8, 200}]),
+    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M1)),
+    M2 = deliver_report({a, 4}, 7, 500, M1),
+    ?assertEqual(2, yuzu_gw_guardian_brake:returns_tracked(M2)),
+    ?assertEqual(2, yuzu_gw_guardian_brake:agent_returns_tracked(M2)),
+    %% the agent's own count survives it (two returns so far)
+    Cap = yuzu_gw_guardian_constants:invalid_returns_per_agent(),
+    {_, M3} = inval(ids(a, 1, 3), 600, M2),
+    {Vs, _} = lists:mapfoldl(fun(F, M) -> inval_report({a, 4}, 100 + F, 700, M) end, M3,
+                             lists:seq(1, Cap)),
+    ?assertEqual(Cap - 2, length([x || server_rejecting <- Vs])).
 
-%% A count is kept for an hour without the report: then it starts again, so a report is returned
-%% at most three times an hour.
-a_count_ages_out_test() ->
+%% A key is kept between half an hour and an hour after the report was last returned, and then it is
+%% gone (qe8-1: the previous generation is observed through returns_tracked and through the release
+%% it makes: the delivery of a key still in the previous generation releases the brake). The brake
+%% stays ON the whole time, by its latch.
+a_key_ages_out_test() ->
+    Hour = yuzu_gw_guardian_constants:invalid_return_memory_ms(),
     {_, M0} = inval(ids(a, 1, 3), 0, new()),
-    {_, M1} = lists:mapfoldl(fun(T, M) -> inval_report({a, 4}, 7, T, M) end, M0, [100, 200, 300]),
-    {V, _} = inval_report({a, 4}, 7, 2 * 3600000, M1),
-    %% an hour or two on, the window has forgotten the burst too: one rejection alone is lost
-    ?assertEqual(rejected, V),
-    {_, M2} = inval(ids(b, 1, 3), 2 * 3600000 + 1, M1),
-    {V2, _} = inval_report({a, 4}, 7, 2 * 3600000 + 2, M2),
-    ?assertEqual(server_rejecting, V2).
+    {server_rejecting, M1} = inval_report({a, 4}, 7, 100, M0),
+    %% the keys at Now: an unrelated delivery ages them and removes none
+    Keys = fun(Now) -> yuzu_gw_guardian_brake:returns_tracked(deliver_report({z, 0}, 1, Now, M1)) end,
+    ?assertEqual(2, Keys(100)),
+    %% a little over half the memory: its generation has become the previous one, and it is kept,
+    %% and the delivery of that report releases the brake
+    T2 = Hour div 2 + 2000,
+    ?assertEqual(2, Keys(T2)),
+    ?assertNot(on(T2, deliver_report({a, 4}, 7, T2, M1))),
+    %% two hours on it is gone, and the brake is still ON by its latch
+    T3 = 2 * Hour,
+    ?assertEqual(0, Keys(T3)),
+    ?assert(on(T3, M1)).
 
 %% A report with no fingerprint (its entry was gone) cannot be counted at all: lost.
 an_unfingerprinted_report_is_lost_test() ->
@@ -260,30 +455,30 @@ an_unfingerprinted_report_is_lost_test() ->
     {V0, _} = yuzu_gw_guardian_brake:answer_invalid({a, 1}, undefined, 10, M0),
     ?assertEqual(rejected, V0).
 
-%% The report map is sized for REPORTS, a multiple of the agent bound (factor 4: Max 3 holds the
-%% counts of 12 reports). When it is FULL a new report is still returned while its AGENT is below
-%% its own cap (the per-agent count bounds the loop and is bounded in agents), never lost for the
-%% map's sake; a report already counted keeps its own cap. (sec3-1 / G8-5)
+%% The report keys are bounded by the same Max as the agents (Max 3 holds 3 keys). When the map is FULL
+%% a new report is still returned while its AGENT is below its own cap (the per-agent count bounds the
+%% loop and is bounded in agents), never lost for the map's sake, and it has no key; a report that
+%% already has a key keeps it. (sec3-1 / G8-5)
 a_full_report_map_does_not_lose_a_report_whose_agent_is_below_its_cap_test() ->
     {_, M0} = inval(ids(a, 1, 3), 0, new(3)),
-    %% the trip counted one report; fill the map to its 12 with fresh reports of agent {a,1}
-    {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10 + F, M) end, M0, lists:seq(1, 11)),
-    ?assertEqual(lists:duplicate(11, server_rejecting), Vs),
-    ?assertEqual(12, yuzu_gw_guardian_brake:returns_tracked(M1)),
-    %% the map is full: a NEW report of the same agent, and of another, is returned, uncounted
+    %% the trip keyed one report; fill the map to its 3 with fresh reports of agent {a,1}
+    {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10 + F, M) end, M0, lists:seq(1, 2)),
+    ?assertEqual(lists:duplicate(2, server_rejecting), Vs),
+    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M1)),
+    %% the map is full: a NEW report of the same agent, and of another, is returned, with no key
     {V1, M2} = inval_report({a, 1}, 1000, 30, M1),
     ?assertEqual(server_rejecting, V1),
     {V2, M3} = inval_report({a, 2}, 1001, 31, M2),
     ?assertEqual(server_rejecting, V2),
-    ?assertEqual(12, yuzu_gw_guardian_brake:returns_tracked(M3)),
+    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M3)),
     ?assertEqual(3, yuzu_gw_guardian_brake:agent_returns_tracked(M3)),
-    %% a report that IS counted keeps its cap of three (it has been returned once in the fill)
+    %% a report that IS keyed stays keyed (returned again), and its delivery releases the brake;
+    %% the report that had no key does not
     {V4, M4} = inval_report({a, 1}, 1, 40, M3),
     ?assertEqual(server_rejecting, V4),
-    {V5, M5} = inval_report({a, 1}, 1, 41, M4),
-    ?assertEqual(server_rejecting, V5),
-    {V6, _} = inval_report({a, 1}, 1, 42, M5),
-    ?assertEqual(rejected, V6).
+    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M4)),
+    ?assert(on(50, deliver_report({a, 1}, 1000, 50, M4))),
+    ?assertNot(on(50, deliver_report({a, 1}, 1, 50, M4))).
 
 %% While the report map is full the per-AGENT cap still ends a loop: an agent that varies its frame
 %% on every replay is returned at most 1152 times in all and then lost, full map or not.
@@ -295,12 +490,12 @@ the_agent_cap_still_bounds_a_loop_when_the_report_map_is_full_test() ->
     {Vs, M1} = lists:mapfoldl(fun(F, M) -> inval_report({a, 1}, F, 10, M) end, M0,
                               lists:seq(1, Cap)),
     ?assertEqual(lists:duplicate(Cap, server_rejecting), Vs),
-    ?assertEqual(12, yuzu_gw_guardian_brake:returns_tracked(M1)),
+    ?assertEqual(3, yuzu_gw_guardian_brake:returns_tracked(M1)),
     {V, _} = inval_report({a, 1}, Cap + 1, 11, M1),
     ?assertEqual(rejected, V).
 
 %% THE PROBE (g8sec/probe2): a real fleet-wide fault at the default size. 20000 honest agents, 14
-%% reports each (280000 distinct reports, more than the agent bound of 250000), every one answered
+%% reports each (280000 distinct reports, more than the brake's bound of 223,696), every one answered
 %% INVALID_ARGUMENT within a half hour. Nothing is lost until an agent reaches its own cap (1152, so
 %% never here) except the two answers that came before the burst was ON.
 a_fleet_wide_fault_loses_no_report_until_an_agent_reaches_its_cap_test_() ->
@@ -310,9 +505,11 @@ a_fleet_wide_fault_loses_no_report_until_an_agent_reaches_its_cap_test_() ->
             fun({A, F}, {Cnt, Acc}) ->
                 {R, Acc2} = yuzu_gw_guardian_brake:answer_invalid({a, A}, F, 1000 + (A rem 50), Acc),
                 {maps:update_with(R, fun(X) -> X + 1 end, 1, Cnt), Acc2}
-            end, {#{}, new()}, Answers),
+            end, {#{}, new(223696)}, Answers),
         ?assertEqual(#{rejected => 2, server_rejecting => 279998}, Counts),
-        ?assertEqual(279998, yuzu_gw_guardian_brake:returns_tracked(M)),
+        %% the keys stop at the bound (the map was full for the last 56,304 of them, which were
+        %% returned all the same)
+        ?assertEqual(223696, yuzu_gw_guardian_brake:returns_tracked(M)),
         ?assertEqual(20000, yuzu_gw_guardian_brake:agent_returns_tracked(M)),
         ?assert(on(2000, M))
     end}.

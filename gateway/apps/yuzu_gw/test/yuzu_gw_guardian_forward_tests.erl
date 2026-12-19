@@ -81,14 +81,18 @@ guardian_forward_test_() ->
        {timeout, 30, fun request_fault_is_rejected/0}},
       {"a local encode error is retired as rejected",
        {timeout, 30, fun local_error_is_rejected/0}},
-      {"R4 (UP2-2, CH2-2; owner ruling: a brake): INVALID_ARGUMENT from fewer than three distinct agents is lost{rejected}; from three or more in a minute it is a server fault: returned{server_rejecting}, the agent owed, the replay gate a probe (one replay in 30 s) until a Guardian forward is delivered",
+      {"R4 (UP2-2, CH2-2; owner ruling: a brake): INVALID_ARGUMENT from fewer than three distinct agents is lost{rejected}; from three or more in a minute it is a server fault: returned{server_rejecting}, the agent owed, the replay gate a probe (one replay in 30 s) until the server accepts a report it had rejected",
        {timeout, 60, fun mass_invalid_argument_is_a_server_fault/0}},
       {"R4 hardening (a): a few agents with bad reports among many active ones never trip the brake: 3 hostile agents among 20 delivering ones are each lost{rejected}, the gate stays open",
        {timeout, 60, fun a_few_bad_agents_among_many_do_not_trip_the_brake/0}},
-      {"R4 symmetric window (b): an unrelated delivery does not turn the brake OFF, the rejecting agents delivering does, and the server rejecting them again turns it ON again",
-       {timeout, 60, fun a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it/0}},
-      {"R4 per-report cap: one report is returned as server_rejecting at most three times while the brake holds, then lost{rejected}",
-       {timeout, 60, fun a_report_is_returned_at_most_three_times/0}},
+      {"R4 latch (UP3-1): no delivery of an unrelated report turns the brake OFF, not even the rejecting agents' next reports delivered; the delivery of a report it RETURNED does (the server accepts what it rejected), and the server rejecting again turns it ON again at the third agent",
+       {timeout, 60, fun a_returned_report_delivered_releases_the_brake_and_no_other_delivery_does/0}},
+      {"R4 per-report cap paused: while the brake holds one report is returned again and again (no cap of three); only the agent's own cap ends a loop. The delivery of that report clears its key on the real process",
+       {timeout, 60, fun a_report_is_returned_past_three_times_while_on/0}},
+      {"R4 (c8-1, qe8-2): a local encode error stays lost{rejected} while the brake is ON and is no answer of the brake: the window is untouched",
+       {timeout, 60, fun a_local_error_while_on_is_lost_and_feeds_nothing/0}},
+      {"R4 (arch8-3, qe8-2): the brake's bound is the hold's entry cap (above 250000) clamped to an eighth of the hold's bytes per map: default 223696; a larger hold gives a larger brake",
+       {timeout, 60, fun the_brake_bound_follows_the_holds_limits/0}},
       {"R4 window bound: an answer the full brake window cannot record (no entry of its own kind to replace) is counted, never evicts an entry of the other kind",
        {timeout, 60, fun an_unrecorded_answer_is_counted/0}},
       {"transport failures are held with no attempt limit, even while others deliver",
@@ -963,9 +967,15 @@ mass_invalid_argument_is_a_server_fault() ->
             fwd(agent(5), 6),
             await(fun() -> c(forward_delivered) =:= 1 end),
             ?assertEqual(true, yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval))),
-            %% the rejecting agents are delivered (three of the four): the server accepts again
+            %% the rejecting agents' next, different reports are delivered too (3 of the 4): still
+            %% a probe, the latch holds
             [fwd(agent(I), 60 + I) || I <- [1, 2, 3]],
             await(fun() -> c(forward_delivered) =:= 4 end),
+            ?assertEqual(true, yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval))),
+            %% a report the brake returned is delivered (the replay of agent 3's own frame): the
+            %% server accepts again
+            fwd(agent(3), 3),
+            await(fun() -> c(forward_delivered) =:= 5 end),
             up_set(glast_ok_ms, now_ms()),
             _ = drain_gate_reasons(),
             Replays2 = [A || {A, replay, _} <- tick_signals()],
@@ -1002,29 +1012,40 @@ a_few_bad_agents_among_many_do_not_trip_the_brake() ->
         assert_balanced()
     end).
 
-%% R4 hardening (b), the symmetric window: three agents rejected with nothing else answering turn it
-%% ON; one agent delivering does not turn it OFF (3 of 4 are still rejecting); the three recovering
-%% does (the latest answer wins); and the same three rejected again turn it ON once more, because the
-%% server is rejecting again, nothing remembered.
-a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it() ->
+%% R4 latch (UP3-1, the owner's ruling of 2026-12-19): three agents rejected with nothing else
+%% answering turn it ON; it stays ON until the server accepts a report it had rejected. An unrelated
+%% agent delivering, and the rejecting agents delivering OTHER reports, release nothing (a partial
+%% fault cannot flap it); the delivery of a report the brake returned does, at once; and the same
+%% three agents rejected again turn it ON once more at the third (the first two are lost).
+a_returned_report_delivered_releases_the_brake_and_no_other_delivery_does() ->
     Agents = [agent(I) || I <- lists:seq(1, 8)],
     with_spy_sessions(Agents, fun() ->
         On = fun() -> yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval)) end,
         Invalid = fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end,
         behave(Invalid),
-        [fwd(agent(I), I) || I <- [1, 2, 3]],
+        %% one at a time: which agent's report is the third (and returned) must not depend on
+        %% which forward finishes first
+        fwd(agent(1), 1),
+        await(fun() -> c(forward_lost, rejected) =:= 1 end),
+        fwd(agent(2), 2),
+        await(fun() -> c(forward_lost, rejected) =:= 2 end),
+        fwd(agent(3), 3),
         await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
         ?assertEqual(true, On()),
-        %% an unrelated agent delivers: 3 of the 4 answered are still rejecting
+        %% an unrelated agent delivers
         behave(fun(_, _, _) -> acked() end),
         fwd(agent(8), 8),
         await(fun() -> c(forward_delivered) =:= 1 end),
         ?assertEqual(true, On()),
-        %% the rejecting agents recover: their latest answer is a delivery
+        %% the rejecting agents deliver other reports: the old window-only brake went OFF here
         [fwd(agent(I), 30 + I) || I <- [1, 2, 3]],
         await(fun() -> c(forward_delivered) =:= 4 end),
+        ?assertEqual(true, On()),
+        %% the report it returned (agent 3's frame, replayed) is accepted: OFF
+        fwd(agent(3), 3),
+        await(fun() -> c(forward_delivered) =:= 5 end),
         ?assertEqual(false, On()),
-        %% the server rejects them again: ON again at the third, the first two are lost
+        %% the server rejects again: ON again at the third agent, the first two are lost
         behave(Invalid),
         Lost0 = c(forward_lost, rejected),
         [fwd(agent(I), 10 + I) || I <- [1, 2, 3]],
@@ -1033,37 +1054,72 @@ a_delivery_releases_the_brake_and_the_same_agents_do_not_relatch_it() ->
         ?assertEqual(true, On())
     end).
 
-%% R4 per-report cap: while the brake is ON one REPORT (the same frame, which a replay sends again)
-%% comes back as server_rejecting three times and the fourth is lost{rejected}, even when its agent
-%% delivers other reports in between (nothing in the answer window resets the count). Another
-%% report of the same agent is counted on its own.
-a_report_is_returned_at_most_three_times() ->
+%% R4 per-report cap PAUSED: while the brake is ON one REPORT (the same frame, which a replay sends
+%% again) comes back as server_rejecting every time it is rejected, even a fifth time, and none of
+%% it is lost: the agent's own cap (1152) is the only bound. The delivery of that report, on the real
+%% process, clears its key (and with it the brake).
+a_report_is_returned_past_three_times_while_on() ->
     Agents = [agent(I) || I <- lists:seq(1, 4)],
     with_spy_sessions(Agents, fun() ->
-        Bad = frame(44),
-        behave(fun(_, _, F) -> case F of Bad -> {error, {<<"3">>, <<"bad request">>}, #{}};
-                                           _ -> {error, {<<"3">>, <<"other">>}, #{}} end end),
+        Invalid = fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end,
+        behave(Invalid),
         [fwd(agent(I), I) || I <- [1, 2, 3]],
         await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
         Lost0 = c(forward_lost, rejected),
-        %% the same report four times, a delivered report of the same agent between each pair
-        Round = fun(N) ->
-                    behave(fun(_, _, F) -> case F of Bad -> {error, {<<"3">>, <<"bad request">>}, #{}};
-                                                      _ -> acked() end end),
-                    fwd(agent(4), 44),
-                    await(fun() -> c(forward_returned, server_rejecting) + c(forward_lost, rejected)
-                                       =:= 1 + Lost0 + N end),
-                    fwd(agent(4), 100 + N),
-                    await(fun() -> c(forward_delivered) =:= N end)
-                end,
-        [Round(N) || N <- [1, 2, 3, 4, 5]],
-        ?assertEqual(4, c(forward_returned, server_rejecting)),
-        ?assertEqual(Lost0 + 2, c(forward_lost, rejected)),
-        %% a different report of that agent is still returned: its own count
-        behave(fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end),
-        fwd(agent(4), 45),
-        await(fun() -> c(forward_returned, server_rejecting) =:= 5 end)
+        [begin
+             fwd(agent(4), 44),
+             await(fun() -> c(forward_returned, server_rejecting) =:= 1 + N end)
+         end || N <- [1, 2, 3, 4, 5]],
+        ?assertEqual(Lost0, c(forward_lost, rejected)),
+        %% two keys: the report that turned it ON and this one
+        Mem = up_get(ginval),
+        ?assertEqual(2, yuzu_gw_guardian_brake:returns_tracked(Mem)),
+        ?assertEqual(2, yuzu_gw_guardian_brake:agent_returns_tracked(Mem)),
+        ?assertEqual(true, yuzu_gw_guardian_brake:active(now_ms(), Mem)),
+        %% the server accepts it: its key goes and the brake is OFF
+        behave(fun(_, _, _) -> acked() end),
+        fwd(agent(4), 44),
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        Mem1 = up_get(ginval),
+        ?assertEqual(1, yuzu_gw_guardian_brake:returns_tracked(Mem1)),
+        ?assertEqual(false, yuzu_gw_guardian_brake:active(now_ms(), Mem1))
     end).
+
+%% A local encode error is the report's own (lost{rejected}) and never the brake's: while the brake
+%% is ON it is still lost, not returned, and the window does not record the agent that sent it.
+a_local_error_while_on_is_lost_and_feeds_nothing() ->
+    Agents = [agent(I) || I <- lists:seq(1, 5)],
+    with_spy_sessions(Agents, fun() ->
+        behave(fun(_, _, _) -> {error, {<<"3">>, <<"bad request">>}, #{}} end),
+        [fwd(agent(I), I) || I <- [1, 2, 3]],
+        await(fun() -> c(forward_returned, server_rejecting) =:= 1 end),
+        ?assertEqual(true, yuzu_gw_guardian_brake:active(now_ms(), up_get(ginval))),
+        Tracked = yuzu_gw_guardian_brake:tracked(up_get(ginval)),
+        Returned = c(forward_returned, server_rejecting),
+        Lost0 = c(forward_lost, rejected),
+        behave(fun(_, _, _) -> erlang:error({yuzu_gw_local_encode_failed, error, request_too_large}) end),
+        fwd(agent(5), 5),
+        await(fun() -> c(forward_lost, rejected) =:= Lost0 + 1 end),
+        ?assertEqual(Returned, c(forward_returned, server_rejecting)),
+        ?assertEqual(none, owed(agent(5))),
+        ?assertEqual(Tracked, yuzu_gw_guardian_brake:tracked(up_get(ginval))),
+        ?assertEqual(1, yuzu_gw_guardian_brake:returns_tracked(up_get(ginval)))
+    end).
+
+%% The brake's one bound follows the hold (arch8-3): at the defaults (250000 entries, 256 MiB) the byte
+%% clamp gives 223,696, an eighth of the hold's bytes at 150 B an entry; a hold of a million entries
+%% in a GiB gives 894,784, above the 250,000 default.
+the_brake_bound_follows_the_holds_limits() ->
+    Max = fun() -> maps:get(max, up_get(ginval)) end,
+    ?assertEqual(223696, Max()),
+    stop_upstream(),
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max, 1000000),
+    application:set_env(yuzu_gw, guardian_hold_max_bytes, 1073741824),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    _ = start_upstream(),
+    ?assertEqual(894784, Max()),
+    ?assert(Max() > yuzu_gw_guardian_constants:invalid_tracked_max()).
 
 %% The brake's window was full of delivered answers (a tiny one, set directly) and a new rejecting
 %% identity could not be recorded: counted on the closed-label counter's event, never evicting.
@@ -2669,16 +2725,21 @@ the_gate_reason_is_reported_from_the_same_reading() ->
                      {no_recent_success, [hold], fun() ->
                           up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
                      %% R4: a server fault seen in INVALID_ARGUMENT answers is a probe, ahead of a
-                     %% shared failure, until a delivery after it
+                     %% shared failure, until the server accepts a report the brake returned
                      {server_rejecting, [replay], fun() -> Healthy(),
                           up_set(ginval, latched_mem()) end},
                      {server_rejecting, [replay], fun() -> Healthy(),
                           up_set(ginval, latched_mem()),
                           up_set(gdeliv, [{now_ms() - 6000, agent(7)}]),
                           up_set(gfirst, #{1 => {agent(8), now_ms()}, 2 => {agent(9), now_ms()}}) end},
-                     {open, [replay], fun() -> Healthy(),
+                     %% the other agents delivering other reports is no release (the latch) ...
+                     {server_rejecting, [replay], fun() -> Healthy(),
                           up_set(ginval, lists:foldl(fun(A, M) -> yuzu_gw_guardian_brake:answer_delivered(A, make_ref(), now_ms(), M) end,
                                                       latched_mem(), [agent(91), agent(92), agent(93)])),
+                          up_set(gdeliv, [{now_ms() - 1000, agent(7)}]) end},
+                     %% ... the delivery of the report it returned (agent 93's, fingerprint 93) is
+                     {open, [replay], fun() -> Healthy(),
+                          up_set(ginval, yuzu_gw_guardian_brake:answer_delivered(agent(93), 93, now_ms(), latched_mem())),
                           up_set(gdeliv, [{now_ms() - 1000, agent(7)}]) end},
                      {breaker, [hold], fun() -> Healthy(), up_set(cb_state, open),
                           up_set(ginval, latched_mem()) end}],
@@ -2693,8 +2754,8 @@ the_gate_reason_is_reported_from_the_same_reading() ->
 
 %% A brake that is ON (three agents answered INVALID_ARGUMENT, nothing else answered).
 latched_mem() ->
-    lists:foldl(fun(A, M) -> element(2, yuzu_gw_guardian_brake:answer_invalid(A, make_ref(), now_ms(), M)) end,
-                yuzu_gw_guardian_brake:new(), [agent(91), agent(92), agent(93)]).
+    lists:foldl(fun({A, Fp}, M) -> element(2, yuzu_gw_guardian_brake:answer_invalid(A, Fp, now_ms(), M)) end,
+                yuzu_gw_guardian_brake:new(), [{agent(91), 91}, {agent(92), 92}, {agent(93), 93}]).
 
 drain_gate_reasons() ->
     receive {gate_reason, R} -> [R | drain_gate_reasons()] after 0 -> [] end.
