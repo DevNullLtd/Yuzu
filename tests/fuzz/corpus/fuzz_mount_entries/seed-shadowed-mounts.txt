@@ -11,3 +11,9 @@
 30 20 0:34 / / rw,relatime - overlay overlay rw,lowerdir=/mnt/c/root,upperdir=/u4,workdir=/w4
 31 20 0:35 / /mnt/b rw - tmpfs tmpfs rw,size=1k
 32 20 0:36 / /mnt/d rw - nfs4 srv:/d rw
+33 20 0:37 / /mnt/e rw - nfs4 srv:/e rw
+34 20 0:38 / /mnt/f rw - nfs srv:/f rw
+35 20 0:39 / /mnt/g rw - cifs //srv/g rw
+36 20 0:40 / /mnt/h rw - nfs4 srv:/h rw
+37 20 0:41 / /mnt/i rw - nfs4 srv:/i rw
+38 20 0:42 / /mnt/a rw - nfs4 srv:/a2 rw
