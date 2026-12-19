@@ -1017,7 +1017,7 @@ inline FileParse crypto_policies_parse() {
 }
 
 /// One crypto-policies source. Where crypto-policies is not installed there is no system policy file to read:
-/// the absent source is `not_attempted`, `no_system_policy_file`, not `complete`.
+/// the absent source is `unsupported`, `no_system_policy_file`, not `complete`.
 [[nodiscard]] inline SourceSpec crypto_policies_source(std::string_view id, Family f, std::string_view impl,
                                                        std::vector<std::string> patterns, FileParse parse) {
     auto s = file_source(id, f, impl, std::move(patterns), std::move(parse));
