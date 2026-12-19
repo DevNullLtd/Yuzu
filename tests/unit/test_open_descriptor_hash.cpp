@@ -777,6 +777,30 @@ TEST_CASE("a hash call leaves no descriptor of its own open, on an answer or on 
     CHECK(open_fd_count() == baseline);
 }
 
+TEST_CASE("a file the account cannot open is permission_denied with no digest, and the holder's descriptor is untouched",
+          "[open_descriptors][bounded_os_call][agent]") {
+    if (::geteuid() == 0)
+        SKIP("run as root: a file with no mode is opened all the same");
+    HeldFile held;
+    if (!sh::posix_fs_trusted(held.fd.get()))
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp filesystem is not on the trusted list: its refusal comes before the open");
+    REQUIRE(::lseek(held.fd.get(), 77, SEEK_SET) == 77);
+    const Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    REQUIRE(::fchmod(held.fd.get(), 0) == 0);
+
+    const auto hashed = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed), 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    if (hashed.outcome == DescriptorHashOutcome::changed)
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the filesystem stamps whole seconds: a fresh file reads as changed before its open");
+    CHECK(hashed.outcome == DescriptorHashOutcome::permission_denied);
+    CHECK(hashed.hex.empty());
+    CHECK(hashed.bytes == 0);
+    CHECK(::lseek(held.fd.get(), 0, SEEK_CUR) == 77); // the holder's file position was not moved
+    unsigned char first = 0;
+    CHECK(::pread(held.fd.get(), &first, 1, 0) == 1); // and the holder's descriptor still reads
+}
+
 TEST_CASE("a process that is another one now, or gone, answers by its own cause",
           "[open_descriptors][bounded_os_call][agent]") {
     HeldFile held;
