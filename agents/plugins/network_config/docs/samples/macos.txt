@@ -13,7 +13,7 @@ adapter|en7|00:00:5e:00:53:07|0|up|ethernet
 adapter|en2|00:00:5e:00:53:08|0|up|ethernet
 adapter|en3|00:00:5e:00:53:09|0|up|ethernet
 adapter|en4|00:00:5e:00:53:0a|0|up|ethernet
-adapter|bridge0|00:00:5e:00:53:0b|0|up|ethernet
+adapter|bridge0|00:00:5e:00:53:0b|0|up|virtual
 adapter|ap1|00:00:5e:00:53:0c|0|up|ethernet
 adapter|en1|00:00:5e:00:53:0d|0|up|ethernet
 adapter|awdl0|00:00:5e:00:53:0e|0|down|ethernet
@@ -24,9 +24,9 @@ adapter|utun2|-|0|up|tunnel
 adapter|utun3|-|0|up|tunnel
 adapter|nan0|00:00:5e:00:53:10|0|down|ethernet
 adapter|vmenet0|00:00:5e:00:53:11|0|up|ethernet
-adapter|bridge100|00:00:5e:00:53:12|0|up|ethernet
+adapter|bridge100|00:00:5e:00:53:12|0|up|virtual
 adapter|vmenet1|00:00:5e:00:53:13|0|up|ethernet
-adapter|bridge101|00:00:5e:00:53:14|0|up|ethernet
+adapter|bridge101|00:00:5e:00:53:14|0|up|virtual
 adapter|utun5|-|0|up|tunnel
 adapter|utun6|-|0|up|tunnel
 adapter|utun4|-|0|up|tunnel
