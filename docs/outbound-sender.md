@@ -135,8 +135,9 @@ request is not touched and never sent again: `audit_owed` stays set.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
   `ca_cert_path` is empty).
 - **Headers**: the transport sets no `User-Agent`.
-- **Shutdown**: stopping the server can wait up to about 31 seconds for a send in flight (the 30 second
-  deadline plus the transport's drain wait), because the transport cannot cancel. The sender thread is
+- **Shutdown**: stopping the server can wait for a send in flight, designed to be about 31 seconds (the 30
+  second deadline plus the transport's drain wait). That bound is not asserted on every path, and
+  local work such as a CA bundle load can add to it. The transport cannot cancel. The sender thread is
   joined before the request and connection stores are closed.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every
   minute until they expire) and writes one audit row per connection every 5 minutes. A stored key

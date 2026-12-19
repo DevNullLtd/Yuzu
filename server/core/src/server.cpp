@@ -13216,8 +13216,10 @@ public:
 
         // The outbound sender (ADR-0079) borrows both outbound stores, the audit store, the
         // elector and the transport, and a send in flight cannot be cancelled: the join waits for
-        // it (at most the 30 s send deadline plus the transport's 500 ms drain wait). Joined here,
-        // after the flag is set and before the sender, the stores and the elector go.
+        // it (designed to return by the 30 s send deadline plus the transport's 500 ms drain wait;
+        // that bound is not asserted on every path, and local work such as a CA bundle load can
+        // add to it). Joined here, after the flag is set and before the sender, the stores and the
+        // elector go.
         if (outbound_sender_thread_.joinable())
             outbound_sender_thread_.join();
         outbound_sender_.reset();

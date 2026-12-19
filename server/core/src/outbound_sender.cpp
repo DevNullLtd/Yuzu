@@ -201,7 +201,10 @@ private:
     void finish_unsent_quietly(SendRefusal r) noexcept {
         try {
             finish_unsent(r, std::string{send_refusal_name(r)});
-        } catch (...) {}
+        } catch (...) {
+            // Best effort: this runs on an error path and is noexcept; the claim then expires and
+            // the request is reclaimed, so there is nothing more to do here.
+        }
     }
 
     /// What steps 3 to 8 of the attempt came to: Stop ends the attempt (a refusal was written, or
@@ -409,8 +412,9 @@ private:
     }
 
     /// 13 and 14: settle, or when the settle cannot run or is stale record the late result; then
-    /// the outcome audit. A result the sender knows is never dropped: the request itself is left
-    /// to expire and be reclaimed as ambiguous.
+    /// the outcome audit. When the settle is stale the sender tries to store the late result; if
+    /// that store itself fails the result is only logged. Either way the request is left to expire
+    /// and be reclaimed as ambiguous.
     void settle_with(const SettleSpec& spec) {
         const auto f = fence();
         if (!f) {

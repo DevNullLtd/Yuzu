@@ -19,7 +19,7 @@ The store cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
-usage: outbound_request_mutants.py --build DIR [--source DIR] [--only SUBSTR] [--jobs N]
+usage: outbound_sender_mutants.py --build DIR [--source DIR] [--only SUBSTR] [--jobs N]
                                       [--report FILE]
 --build is a configured and built meson directory whose source tree is at the commit under test.
 Exit 0 only when the baseline passes and every selected mutant is killed.

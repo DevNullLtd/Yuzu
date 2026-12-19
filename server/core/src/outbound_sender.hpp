@@ -14,8 +14,9 @@
 /// ambiguous.
 ///
 /// THIS PR'S RESULT TABLE IS CONSERVATIVE (outbound_sender.cpp, `map_result`): one table for every
-/// guarantee class, so nothing is sent twice by this PR alone. Retry-After is not honoured and no
-/// class A request is sent again; the per-class handling is PR 1.7.
+/// guarantee class, so nothing is sent twice by this PR alone. Retry-After is not honoured. A
+/// not-sent, no-effect, throttled or read-failed result goes back to retry_wait for every class
+/// and is sent again; only an ambiguous send is never repeated. The per-class handling is PR 1.7.
 ///
 /// Vendor response text never reaches an audit row, a log line, a metric label or an error string:
 /// only fixed reason names and the numeric status class. A request's variables, its caller key,

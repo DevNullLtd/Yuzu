@@ -50,5 +50,5 @@ once and record what came back, and a crash or a paused leader must never cause 
 - A delayed former leader can still finish an HTTP request it already began; the fence and token stop
   it changing database state, not the network.
 - An in-flight send is not stopped by a pause, a delete or a shutdown; shutdown can wait about 31
-  seconds.
+  seconds by design (not asserted on every path; local work such as a CA bundle load can add to it).
 - Vendor text never reaches an audit row, a log or a metric label.
