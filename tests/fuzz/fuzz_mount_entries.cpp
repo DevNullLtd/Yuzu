@@ -172,15 +172,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                                                                         : std::optional<std::vector<std::string>>(strict)));
 
     // the kept table of a read (read_mount_entries_stream, and keep_mounts under it) against expected_kept, for the
-    // network keep rule and for none, at a bound of one to seven mounts and at the production bound. Each entry's options
+    // network keep rule and for none, at every bound from one to seven mounts and at the production bound. Each entry's options
     // are a separate piece of the input, so on an input no larger than kMaxOverlayOptionBytes the running total of the
     // options kept cannot pass it and every overlay keeps its options, as the oracle has it; past the budget keep_mounts
     // empties a non-root overlay's options and the oracle does not follow.
     static_assert(sh::fs_walk::posix_detail::kMaxMountLine <= sh::fs_walk::kMaxOverlayOptionBytes);
-    const std::size_t small_bound = size == 0 ? 1 : 1 + data[size / 2] % 7;
     const sh::fs_walk::MountKeep keeps[] = {sh::fs_walk::keeps_network_mount, sh::fs_walk::MountKeep{}};
     for (const auto& keep : keeps)
-        for (const std::size_t bound : {small_bound, sh::fs_walk::kMaxKeptMounts}) {
+        for (const std::size_t bound : {1, 2, 3, 4, 5, 6, 7, sh::fs_walk::kMaxKeptMounts}) {
             const auto want = expected_kept(whole.entries, keep, bound);
             const auto listed_uncut = sh::fs_walk::read_mount_entries_stream(served_cut_at(text, 0), keep,
                                                                              sh::fs_walk::kMaxMountTable, bound);
