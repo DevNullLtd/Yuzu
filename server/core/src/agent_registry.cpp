@@ -1272,6 +1272,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // processes
         {"processes.list", "Enumerate all running processes (PID and name)"},
         {"processes.query", "Filter processes by case-insensitive name match"},
+        {"processes.detail", "Running processes with owner, times, memory, I/O and state, one row "
+                             "each, filtered by pid, name, user or minimum age"},
         // hardware
         {"hardware.manufacturer", "System manufacturer string"},
         {"hardware.model", "System model / product name"},

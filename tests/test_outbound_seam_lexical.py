@@ -154,6 +154,11 @@ ONE_ONE_FILES = (
     "server/core/src/outbound_connection.cpp",
     "tests/unit/server/outbound_connection_support.hpp",
     "tests/unit/server/test_outbound_connection.cpp",
+    "server/core/src/outbound_sha256.hpp",
+    "server/core/src/outbound_request.hpp",
+    "server/core/src/outbound_request.cpp",
+    "tests/unit/server/outbound_request_support.hpp",
+    "tests/unit/server/test_outbound_request.cpp",
 )
 
 # The only two 1.1 files that may include outbound_transport.hpp (checks 1 and 2).
@@ -404,6 +409,42 @@ def check14(server_text):
     return problems
 
 
+# --- the request store's wiring and teardown order (check 15) --------------------------------
+def check15(server_text):
+    """Problems with the request store and enqueue service in server.cpp: the service not made
+    after the request store, the members not declared after the connection store, or the
+    teardown not in the order service, backend, request store, connection store. A source scan:
+    it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    made_store = first(r"make_unique\s*<\s*outbound::OutboundRequestStore\s*>")
+    made_service = first(r"make_unique\s*<\s*outbound::OutboundEnqueueService\s*>")
+    if made_store is None or made_service is None or made_service < made_store:
+        problems.append("the enqueue service is not made after the request store")
+    declared = [
+        first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+        for name, member in (
+            ("OutboundConnectionStore", "outbound_connection_store_"),
+            ("OutboundRequestStore", "outbound_request_store_"),
+            ("StoreSubmitBackend", "outbound_submit_backend_"),
+            ("OutboundEnqueueService", "outbound_enqueue_service_"),
+        )
+    ]
+    if None in declared or declared != sorted(declared):
+        problems.append("the request members are not declared after the connection store")
+    resets = [first(r"\b" + m + r"\.reset\s*\(\s*\)") for m in (
+        "outbound_enqueue_service_", "outbound_submit_backend_", "outbound_request_store_",
+        "outbound_connection_store_")]
+    if None in resets or resets != sorted(resets):
+        problems.append("the request stores are not reset before the connection store")
+    return problems
+
+
 # --- the live run ----------------------------------------------------------------------------
 def real_check7_hits(root=ROOT):
     return check7(read_scope(root, CHECK7_SCOPE))
@@ -494,6 +535,44 @@ class Check14Mutants(unittest.TestCase):
                  "    auth_key_provider_.reset();\n    outbound_secret_codec_.reset();")):
             self.assertIn(old, self.GOOD)
             self.assertTrue(check14(self.GOOD.replace(old, new)), old)
+
+
+class Check15(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
+    std::unique_ptr<outbound::StoreSubmitBackend> outbound_submit_backend_;
+    std::unique_ptr<outbound::OutboundEnqueueService> outbound_enqueue_service_;
+    a = std::make_unique<outbound::OutboundRequestStore>(*p);
+    b = std::make_unique<outbound::OutboundEnqueueService>(*x);
+    outbound_enqueue_service_.reset();
+    outbound_submit_backend_.reset();
+    outbound_request_store_.reset();
+    outbound_connection_store_.reset();
+"""
+
+    def test_the_request_wiring_is_in_order_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check15(text))
+
+    def test_check15_mutants(self):
+        self.assertEqual([], check15(self.GOOD))
+        swap = lambda a, b: self.GOOD.replace(a, "@@").replace(b, a).replace("@@", b)
+        service_before_store = self.GOOD.replace(
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);\n    "
+            "b = std::make_unique<outbound::OutboundEnqueueService>(*x);",
+            "b = std::make_unique<outbound::OutboundEnqueueService>(*x);\n    "
+            "a = std::make_unique<outbound::OutboundRequestStore>(*p);")
+        self.assertTrue(check15(service_before_store))
+        self.assertTrue(check15(swap("outbound_request_store_.reset();",
+                                     "outbound_connection_store_.reset();")))
+        self.assertTrue(check15(swap("outbound_enqueue_service_.reset();",
+                                     "outbound_submit_backend_.reset();")))
+        self.assertTrue(check15(self.GOOD.replace("    outbound_request_store_.reset();\n", "")))
+        self.assertTrue(check15(swap(
+            "std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;",
+            "std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;")))
+        self.assertTrue(check15(""))
 
 
 class Check6RealTree(unittest.TestCase):

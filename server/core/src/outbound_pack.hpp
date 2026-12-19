@@ -25,6 +25,7 @@
 
 #include "outbound_registry.hpp"
 #include "outbound_request_definition.hpp"
+#include "outbound_sha256.hpp"
 #include "outbound_strict_json.hpp"
 
 namespace yuzu::server::outbound {
@@ -132,6 +133,10 @@ public:
     [[nodiscard]] const std::optional<EvidenceNote>& receiver_dedup_evidence() const noexcept {
         return receiver_dedup_evidence_;
     }
+    /// SHA-256 of the pack document's bytes exactly as parse_pack was given them. A request binds
+    /// to it, so a pack edited without a version bump is not mistaken for the one a request was
+    /// made against.
+    [[nodiscard]] const Sha256Digest& digest() const noexcept { return digest_; }
 
 private:
     Pack() = default;
@@ -141,6 +146,7 @@ private:
     std::uint32_t version_ = 0;
     std::vector<RequestDefinition> definitions_;
     std::optional<EvidenceNote> receiver_dedup_evidence_;
+    Sha256Digest digest_{};
 };
 
 /// One pack document to a Pack, or the first fault. A std::exception raised while doing so (an
@@ -156,6 +162,8 @@ public:
     /// The definition `id` of the pack named `pack`, or nullptr. It borrows from this object.
     [[nodiscard]] const RequestDefinition* find(std::string_view pack,
                                                 std::string_view id) const noexcept;
+    /// The pack named `name`, or nullptr. It borrows from this object.
+    [[nodiscard]] const Pack* find_pack(std::string_view name) const noexcept;
 
 private:
     std::vector<Pack> packs_;
