@@ -1643,6 +1643,23 @@ adopting_a_row_keeps_it_owed_for_any_session_test() ->
         ?assertEqual(owed_rows_counted(), yuzu_gw_guardian_store:owed_count())
     end).
 
+%% UP3-3: a hold the agent acknowledged on ONE session says nothing of the next. adopt_row/3 moves
+%% the row to no session (any session may take it), so the acknowledgement is cleared and the session
+%% that comes back is sent a hold of its own on entry; a row that was never acknowledged stays so.
+adopting_a_row_clears_the_hold_acknowledgement_test() ->
+    with_store([], fun() ->
+        Up = fun(S) -> #{session => S, peer => <<"p">>, from => upstream} end,
+        {ok, created, _} = yuzu_gw_guardian_store:mark(a, Up(<<"s-1">>), 100, <<"h0">>),
+        {ok, _} = yuzu_gw_guardian_store:ack_hold(a, <<"h0">>),
+        ?assertMatch(#{hold_acked := true}, yuzu_gw_guardian_store:owed(a)),
+        {ok, other_session, Row} = yuzu_gw_guardian_store:mark(a, Up(<<"s-2">>), 200, undefined),
+        {ok, raised, New} = yuzu_gw_guardian_store:adopt_row(Row, 300, <<"h1">>),
+        ?assertMatch(#{session := undefined, hold_acked := false}, New),
+        ?assertEqual(New, yuzu_gw_guardian_store:owed(a)),
+        %% the returning session is sent its hold at once on entry
+        ?assertMatch({send, _, _}, yuzu_gw_guardian_signal:hold_on_entry(a, <<"s-2">>))
+    end).
+
 %% A row that keeps no custody is not touched by an upstream give-up of its own session, and is
 %% replaced by a live session's own refusal of another one (the new session may hold custody).
 a_no_custody_row_is_replaced_only_by_a_newer_session_test() ->

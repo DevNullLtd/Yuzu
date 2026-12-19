@@ -597,7 +597,10 @@ replace_row(#{agent := AgentId} = Stale, Origin, NowMs, HoldId) when is_binary(H
 %% session fence treats as matching any) and counting one more report on it exactly as a mark of
 %% its own session would (marked/3: an `owed' or `asked' row's Gen + 1, a `settled' one back to `owed'
 %% with HoldId). Like replace_row/4 it is a compare-and-swap on the exact row that was read: `stale'
-%% when it has changed. `no_custody' for a row that keeps no custody (left as it is). Without it the
+%% when it has changed. `no_custody' for a row that keeps no custody (left as it is). The row's hold
+%% is no longer acknowledged (an `owed' or `asked' row's `hold_acked' goes back to false): the
+%% acknowledgement was the old session's, so the session that takes the row is sent a hold on entry
+%% (yuzu_gw_guardian_signal:hold_on_entry/2). Without it the
 %% returning owner's stale-session clause would delete a live session's row that an older session's
 %% late give-up had renamed, or an older session's row that the live session's give-up had left,
 %% with nothing owed.
@@ -608,7 +611,9 @@ adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
         no_custody ->
             no_custody;
         {New0, Event} ->
-            New = New0#{session := undefined},
+            %% No session now: a hold the agent acknowledged on the row's old session says nothing
+            %% of whichever session takes it, which is sent a hold of its own on entry.
+            New = New0#{session := undefined, hold_acked := false},
             try cas_owed(map_row(Stale), map_row(New)) of
                 true  -> {ok, Event, New};
                 false -> stale
