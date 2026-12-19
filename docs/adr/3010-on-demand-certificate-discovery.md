@@ -268,7 +268,11 @@ kind of gap row and one trailer, from one model (`agents/shared/cert_coverage.hp
 - **An object this build recognises and cannot decode.** A `cert` row whose decode column is `unsupported` is
   delivered with its exact bytes and no decoded field, and is no gap: nothing in its source is unread. The contract is
   stated for the kinds this build recognises (the `kind` column of D9); a certificate of a kind it does not recognise
-  (WTLS and V2X certificates are two) is no object, has no row and no gap.
+  (WTLS and V2X certificates are two) is no object, has no row and no bytes, and the source that read it reports the gap
+  (`partial` with `unreadable_file` or `format_unsupported`). Three reads give no object and no gap: a name the scan does
+  not take as a candidate (never opened), a PEM block whose label is not a certificate label (counted, never decoded),
+  and a file of a trust directory with no PEM marker whose bytes do not frame as one DER object that opens as a
+  certificate.
 
 ### D6. Windows certificate properties
 
@@ -981,7 +985,7 @@ volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespac
 `X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
 reached by two drive letters is one unit: it is walked from its first letter, each later letter is a note with
 `duplicate_mount`, and a fixed letter that no listed volume names is a note with `volume_unidentified` and is not walked
-(a letter the system's volume listing does not report, such as a substituted one, is that residual). A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
+(a substituted letter is one such: the system's volume listing does not report it). A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
 `.gnupg`, compared without regard to case, or a directory inside one, the unit's root included when it is or lies in such a
 directory, where it opens only the names D4 admits there, by file name and never by the candidate rule
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
