@@ -213,3 +213,10 @@ TEST_CASE("os_release_field", "[os_info][parsers][agent]") {
     CHECK(os_release_field("VERSION_ID=\"\"", "VERSION_ID").empty());
     CHECK(os_release_field("VERSION_ID=12", "VERSION_ID") == "12"); // no trailing newline
 }
+
+TEST_CASE("zone_fact", "[os_info][parsers][agent]") {
+    CHECK(zone_fact("Europe/London").value == "Europe/London");
+    CHECK(zone_fact("Europe/London").cause.empty());
+    CHECK(zone_fact("").cause == "no_zone_name");
+    CHECK(fact_token("linux", "timezone", zone_fact("").cause) == "linux:os_info:timezone:no_zone_name");
+}

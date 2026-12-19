@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <yuzu/agent/win_registry_read.hpp>
 #include <yuzu/string_utils.hpp>
@@ -238,6 +239,13 @@ inline std::string field_cause(const RegField& f) {
     if (trimmed.find_first_of(std::string_view(" \t\0", 3)) != std::string_view::npos)
         return {};
     return std::string(trimmed);
+}
+
+/// A zone name as a fact: the name, or `no_zone_name` when the source held none.
+[[nodiscard]] inline Fact zone_fact(std::string zone) {
+    if (zone.empty())
+        return {{}, "no_zone_name"};
+    return {std::move(zone), {}};
 }
 
 // ---- last boot ---------------------------------------------------------------------------------

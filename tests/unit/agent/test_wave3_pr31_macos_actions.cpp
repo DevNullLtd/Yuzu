@@ -58,6 +58,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include <os_info_parsers.hpp>
 #include "../plugin_pin.hpp"
 
 #include <arpa/inet.h>
@@ -67,10 +68,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -329,6 +332,20 @@ TEST_CASE("os_info plugin: os_display_version reads the real product version",
         return;
     }
     CHECK(run_fact_action("os_display_version", "os_display_version") == expected);
+}
+
+TEST_CASE("os_info plugin: timezone reads the /etc/localtime link target",
+          "[agent][os_info][wave3_pr31]") {
+    char buf[PATH_MAX];
+    const auto n = ::readlink("/etc/localtime", buf, sizeof(buf));
+    if (n <= 0) {
+        WARN("/etc/localtime is not a link on this host -- skipping content cross-check");
+        return;
+    }
+    const auto expected =
+        yuzu::os_info::zone_from_localtime_target(std::string_view(buf, static_cast<std::size_t>(n)));
+    REQUIRE_FALSE(expected.empty());
+    CHECK(run_fact_action("timezone", "timezone") == expected);
 }
 
 TEST_CASE("processes plugin: list enumerates this process, skips pid 0, sorts ascending by pid",

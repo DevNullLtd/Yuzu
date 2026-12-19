@@ -28,6 +28,7 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <cerrno>
+#include <climits>
 #include <fstream>
 #include <posix_secure_read.hpp> // yuzu::shared::read_file: byte-capped, non-blocking open
 #endif
@@ -152,6 +153,25 @@ std::string read_failure_cause(const yuzu::shared::FileRead& r) {
     else if (r.error != yuzu::shared::ReadError::io)
         code = EINVAL;
     return "errno_" + std::to_string(code);
+}
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+// The target of the /etc/localtime link, or the errno that stopped the read. The link text is
+// the whole answer, so a target that fills the buffer is a failure, never a cut name.
+struct LocaltimeLink {
+    std::string target;
+    int err = 0;
+};
+
+LocaltimeLink read_localtime_link() {
+    char buf[PATH_MAX];
+    const ssize_t n = ::readlink("/etc/localtime", buf, sizeof(buf));
+    if (n < 0)
+        return {{}, errno};
+    if (static_cast<std::size_t>(n) == sizeof(buf))
+        return {{}, ENAMETOOLONG};
+    return {std::string(buf, static_cast<std::size_t>(n)), 0};
 }
 #endif
 
@@ -394,6 +414,67 @@ int do_os_display_version(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── timezone action ─────────────────────────────────────────────────────────
+// The operating system's own zone name (Europe/London on Linux and macOS, GMT Standard Time on
+// Windows), never an offset or an abbreviation: those change at a clock change on an unchanged host.
+
+#ifdef __linux__
+constexpr std::size_t kEtcTimezoneCap = 4 * 1024;
+
+// /etc/localtime is a link into the zoneinfo tree. Absent, it is UTC (localtime(5)); a regular
+// file is not a name, so /etc/timezone is the other source.
+yuzu::os_info::Fact linux_time_zone() {
+    const auto link = read_localtime_link();
+    if (link.err == 0) {
+        return yuzu::os_info::zone_fact(yuzu::os_info::zone_from_localtime_target(link.target));
+    }
+    if (link.err == ENOENT)
+        return {"UTC", {}};
+    if (link.err != EINVAL)
+        return {{}, "errno_" + std::to_string(link.err)};
+    const auto r = yuzu::shared::read_file("/etc/timezone", kEtcTimezoneCap, yuzu::shared::Leaf::follow);
+    if (!r.ok())
+        return {{}, r.error == yuzu::shared::ReadError::io && r.err == ENOENT ? "no_zone_name"
+                                                                               : read_failure_cause(r)};
+    return yuzu::os_info::zone_fact(yuzu::os_info::zone_from_etc_timezone(r.data));
+}
+#endif
+
+#ifdef __APPLE__
+yuzu::os_info::Fact mac_time_zone() {
+    const auto link = read_localtime_link();
+    if (link.err == ENOENT)
+        return {{}, "no_zone_name"};
+    if (link.err != 0)
+        return {{}, "errno_" + std::to_string(link.err)};
+    return yuzu::os_info::zone_fact(yuzu::os_info::zone_from_localtime_target(link.target));
+}
+#endif
+
+int do_timezone(yuzu::CommandContext& ctx) {
+    yuzu::os_info::Fact f;
+#ifdef __linux__
+    f = linux_time_zone();
+
+#elif defined(__APPLE__)
+    f = mac_time_zone();
+
+#elif defined(_WIN32)
+    yuzu::agent::win::RegRequest request;
+    request.hklm_subkey = "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation";
+    request.value_names = {"TimeZoneKeyName"};
+    yuzu::agent::win::RegRead read;
+    if (!read_registry(ctx, request, read)) {
+        ctx.write_output(yuzu::os_info::fact_row("timezone", ""));
+        return 0;
+    }
+    f = yuzu::os_info::string_field_fact(yuzu::os_info::parse_time_zone_key_name(read),
+                                         "no_zone_name");
+#endif
+    emit_fact(ctx, "timezone", f);
+    return 0;
+}
+
 // ABI4 capability declarations (#2204). Every leg is now native in-process:
 // Linux and Windows read native kernel/OS surfaces throughout (sysfs/proc
 // reads, uname(2), bounded registry reads, RtlGetVersion, GetNativeSystemInfo,
@@ -449,6 +530,18 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1,
          "bounded registry read: CurrentVersion DisplayVersion, else ReleaseId", nullptr},
     },
+    {
+        /* .action      = */ "timezone",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "readlink /etc/localtime, else /etc/timezone",
+         "the name is the operating system's own"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "readlink /etc/localtime",
+         "the name is the operating system's own"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "bounded registry read: TimeZoneInformation TimeZoneKeyName",
+         "the name is the operating system's own; Windows names are not IANA names"},
+    },
 };
 
 } // namespace
@@ -463,7 +556,7 @@ public:
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"os_name", "os_version", "os_build",
-                                     "os_arch", "uptime",     "os_display_version",
+                                     "os_arch", "uptime",     "os_display_version", "timezone",
                                      nullptr};
         return acts;
     }
@@ -494,6 +587,8 @@ public:
             return do_uptime(ctx);
         if (action == "os_display_version")
             return do_os_display_version(ctx);
+        if (action == "timezone")
+            return do_timezone(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
