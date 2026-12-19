@@ -64,13 +64,18 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
       DUPLICATE_SAME_ACCESS);
   (m) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
-      file_search/src/file_search_win.cpp (the listing of every Windows volume for the all-volumes root) and
+      files/src/file_search_win.cpp (the listing of every Windows volume for the all-volumes root) and
       certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units), which a
       plugin reaches only through the bounded agent-core function;
   (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
-      except file_search/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
+      except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
       bounded agent-core function;
+  (o) no spelling of `write_file_content` (agents/core/include/yuzu/agent/file_content_write.hpp) in a plugin except
+      files/src/files_actions.cpp, the one caller: the bounded write behind the six write actions of the files plugin;
+      and that file spells no direct write of its own (`ofstream`, `write_file_atomic`, a std::filesystem rename,
+      remove, create_directory or copy).
+
   (o) over the Imprint plugin (imprint/**): no shared atomic made in plugin text (make_shared,
       allocate_shared or `new` of a std::atomic): the cancel flag a bounded agent-core call holds comes
       from yuzu::agent::win::make_hash_cancel_flag(), so the code that destroys it is agent-core's: the
@@ -103,7 +108,9 @@ include, not a transitive one; (e) does not see `->detach(`; (f) sees the two pu
 not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and (i) see the one public name each;
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
-(k) sees the two public names only; (q) sees the three public names in the plugin's own files, not a helper that
+(k) sees the two public names only;
+(o) sees the one public name;
+(q) sees the three public names in the plugin's own files, not a helper that
 calls them from another plugin's header.
 Lexical only; the
 self-test plants each violation in memory and requires it flagged.
@@ -138,10 +145,17 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
            # the two consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, and the
            # Windows facts of the certificates walk (the volume behind each drive letter)
-           ("file_search/src/file_search_win.cpp", "read_volume_names"),
+           ("files/src/file_search_win.cpp", "read_volume_names"),
            ("certificates/src/certificates_scan_win.cpp", "read_volume_names"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
-           ("file_search/src/file_search_posix.cpp", "read_macos_firmlinks")}
+           ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
+           # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
+           ("files/src/file_search_posix.cpp", "read_file_content_chunk"),
+           ("files/src/file_search_win.cpp", "read_file_content_chunk"),
+           # the digest file_hash takes of the caller's file
+           ("files/src/files_actions.cpp", "read_file_content_chunk"),
+           # the one consumer of the bounded file write: the six write actions of the files plugin
+           ("files/src/files_actions.cpp", "write_file_content")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -151,8 +165,8 @@ GRANDFATHERED = {
     "discovery/src/discovery_plugin.cpp": 1,
     "echo/src/echo_mapdrive_collector.cpp": 1,
     "echo/src/echo_registry_source.cpp": 2,
-    "file_search/src/file_search_shell.cpp": 1,
-    "file_search/src/file_search_win.cpp": 1,
+    "files/src/file_search_shell.cpp": 1,
+    "files/src/file_search_win.cpp": 1,
     "installed_apps/src/installed_apps_pkgdb_read.hpp": 1,
     "ioc/src/ioc_plugin.cpp": 1,
     "power_health/src/power_health_plugin.cpp": 10,
@@ -246,6 +260,11 @@ BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
+CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
+# (o): the one file that writes, and the spellings of a write that would bypass the bounded function.
+WRITE_ACTIONS = "files/src/files_actions.cpp"
+DIRECT_WRITE = re.compile(
+    r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
@@ -351,6 +370,7 @@ def seams():
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       headers / "walk_read.hpp",
                       core / "src" / "device_load_read.hpp")
@@ -382,6 +402,13 @@ def scan(name, raw, seam):
             found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
                          "here may (today the certificates file legs of `discover` and `scan`, and the protocols report); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
+    for m in CONTENT_WRITE.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the bounded file write: its one plugin caller is "
+                         "files/src/files_actions.cpp (ADR-3008)")
+    for m in DIRECT_WRITE.finditer(code if name == WRITE_ACTIONS else ""):
+        found.append(f"{name}: spells {m[1]}, a direct write: the write actions write only through "
+                     "write_file_content (ADR-3008)")
     for m in ONE_CALLER_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
@@ -586,6 +613,8 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("read_package_files_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
+        self.assertIn("set_file_write_for_test", self.seams)
+        self.assertIn("set_file_write_setup_for_test", self.seams)
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("read_macos_firmlinks_for_test", self.seams)
@@ -630,6 +659,9 @@ class BoundedOsCall(unittest.TestCase):
              "names read_host_packages"),
             (new, "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4096, d);",
              "names read_file_content_chunk"),
+            (new, "auto r = yuzu::agent::write_file_content(std::move(q), d);",
+             "names write_file_content"),
+            (new, "yuzu::agent::detail::set_file_write_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_os_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_efi_syscalls_for_test(&t, true);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::win::hash_file_handle_for_test(s, o, 1, d, c);",
@@ -668,6 +700,24 @@ class BoundedOsCall(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 self.assert_flagged(name, needle, edits=self.append(name, line))
+
+    def test_selftest_the_write_actions_file_spells_no_direct_write(self):
+        actions = "files/src/files_actions.cpp"
+        for line, needle in (
+            ("std::ofstream out(p, std::ios::binary);", "spells ofstream"),
+            ("auto r = yuzu::shared::write_file_atomic(p, c);", "spells write_file_atomic"),
+            ("auto r = yuzu::shared::write_file_atomic_at(d, n, c);", "spells write_file_atomic_at"),
+            ("fs::rename(a, b);", "spells fs::rename"),
+            ("std::filesystem::remove_all(p, ec);", "spells std::filesystem::remove_all"),
+            ("fs::create_directories(p, ec);", "spells fs::create_directories"),
+            ("fs::copy_file(a, b, ec);", "spells fs::copy_file"),
+        ):
+            with self.subTest(line=line):
+                self.assert_flagged(actions, needle, edits=self.append(actions, line))
+        # the rule is that file's alone, and neither a comment nor a literal is a spelling
+        other = "shares/src/planted.cpp"
+        self.assertEqual(self.run_gate(edits=self.append(other, "std::ofstream out(p);")), [])
+        self.assertEqual(self.run_gate(edits=self.append(actions, '// std::ofstream\nauto s = "fs::rename";')), [])
 
     def test_selftest_dropped_wiring_is_caught(self):
         shares, users = "shares/src/shares_win.cpp", "users/src/users_plugin.cpp"
@@ -754,7 +804,7 @@ class BoundedOsCall(unittest.TestCase):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
     def test_selftest_the_volume_names_read_has_two_allowed_callers(self):
-        win = "file_search/src/file_search_win.cpp"
+        win = "files/src/file_search_win.cpp"
         facts = "certificates/src/certificates_scan_win.cpp"
         for allowed in (win, facts):
             self.assertIn(allowed, self.srcs)  # else the allowance below is vacuous
@@ -762,7 +812,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
         self.assertEqual(self.run_gate(edits=self.append(facts, line)), [])
         # the same line anywhere else in the plugin tree is the planted extra caller
-        for other in ("file_search/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp",
+        for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp",
                       "certificates/src/certificates_walk_win.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
@@ -772,12 +822,12 @@ class BoundedOsCall(unittest.TestCase):
                                     edits=self.append(allowed, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
 
     def test_selftest_the_firmlinks_read_has_one_allowed_caller(self):
-        posix = "file_search/src/file_search_posix.cpp"
+        posix = "files/src/file_search_posix.cpp"
         self.assertIn(posix, self.srcs)  # else the allowance below is vacuous
         line = "auto r = yuzu::agent::read_macos_firmlinks(m, d);"
         self.assertEqual(self.run_gate(edits=self.append(posix, line)), [])
         # the same line anywhere else in the plugin tree is the planted second caller
-        for other in ("file_search/src/file_search_win.cpp", "certificates/src/certificates_walk_macos.cpp"):
+        for other in ("files/src/file_search_win.cpp", "certificates/src/certificates_walk_macos.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_macos_firmlinks", edits=self.append(other, line))
         self.assert_flagged(posix, "seam for test binaries",

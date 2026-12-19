@@ -742,6 +742,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
+    'src/outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): connection administration shared by REST and MCP (body, views, destination check, audit detail)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -874,6 +875,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_containment.cpp',
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
+    'src/mcp_tools_outbound.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
     'src/compliance_api.cpp', # ADR-0031 WS-A4: the third per-family in-process API seam
@@ -1121,6 +1123,7 @@ yuzu_server_routes_lib = static_library(
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner
     'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
+    'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
     'src/preflight_routes.cpp',
     'src/preflight_ui.cpp',
     'src/verify_routes.cpp',

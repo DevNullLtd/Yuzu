@@ -31,6 +31,11 @@
 // NtCreateFile, or STATUS_INVALID_PARAMETER), refused (everything else: a reparse point
 // encountered, access denied, a bad name, a root that cannot be verified).
 //
+// RELATIVE TO A HELD DIRECTORY. `open_in_dir` is step 2 of the mechanism alone, from a directory
+// handle the caller already holds, with a disposition the caller chooses, so it can create; the name
+// is ONE component. `rename_in_dir` renames an open file to a name in that same directory, replacing
+// what is there, by handle. No path is resolved by either.
+//
 // The header never logs (agents/shared headers do not pull spdlog into consumers); a consumer
 // that wants the `unsupported` cause in its log reads the status.
 //
@@ -115,7 +120,11 @@ namespace yuzu::win {
 
 #include <winternl.h> // UNICODE_STRING, OBJECT_ATTRIBUTES, IO_STATUS_BLOCK, NTSTATUS (after windows.h)
 
+#include <cstring>
 #include <limits>
+#include <new>
+#include <string_view>
+#include <vector>
 
 namespace yuzu::win {
 
@@ -189,6 +198,9 @@ constexpr ULONG kFileNonDirectoryFile = 0x00000040UL;
 constexpr ULONG kFileOpenReparsePoint = 0x00200000UL;
 constexpr ULONG kFileDirectoryFile = 0x00000001UL;
 constexpr ULONG kFileSynchronousIoNonalert = 0x00000020UL;
+constexpr ULONG kFileCreate = 0x00000002UL;
+constexpr NTSTATUS kStatusNotSupported = static_cast<NTSTATUS>(0xC00000BBL);
+constexpr NTSTATUS kStatusInvalidInfoClass = static_cast<NTSTATUS>(0xC0000003L);
 constexpr DWORD kFileTraverse = 0x00000020UL;
 constexpr NTSTATUS kStatusObjectNameNotFound = static_cast<NTSTATUS>(0xC0000034L);
 constexpr NTSTATUS kStatusObjectPathNotFound = static_cast<NTSTATUS>(0xC000003AL);
@@ -221,20 +233,13 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     return owned;
 }
 
-/// The one NtCreateFile open behind open_file_no_reparse, open_dir_no_reparse and
-/// open_file_for_delete_no_reparse: `path` (`X:\...` or `X:/...`) is resolved relative to the verified
-/// volume-root handle with OBJ_DONT_REPARSE. `access`, `share_access` and
-/// `create_options` are NtCreateFile's DesiredAccess, ShareAccess and CreateOptions; the
-/// disposition is always FILE_OPEN, so nothing is ever created. The status mapping is the file
-/// banner's.
-[[nodiscard]] inline NoReparseOpenResult open_below_root(const std::wstring& path,
-                                                         ACCESS_MASK access, ULONG share_access,
-                                                         ULONG create_options) {
+/// The one NtCreateFile call: `relative` resolved from the held directory `root` with
+/// OBJ_DONT_REPARSE. `access`, `share_access`, `disposition` and `create_options` are NtCreateFile's.
+/// The status mapping is the file banner's.
+[[nodiscard]] inline NoReparseOpenResult
+open_relative(HANDLE root, const std::wstring& relative, ACCESS_MASK access, ULONG share_access,
+              ULONG disposition, ULONG create_options, PSECURITY_DESCRIPTOR security = nullptr) {
     NoReparseOpenResult result;
-
-    const auto relative = drive_relative_name(path);
-    if (!relative)
-        return result; // refused: a name the NT open would resolve differently
 
     const NtCreateFileFn nt_create_file = resolve_ntcreatefile();
     if (nt_create_file == nullptr) {
@@ -243,32 +248,29 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     }
 
     // UNICODE_STRING::Length is a USHORT byte count.
-    const std::size_t bytes = relative->size() * sizeof(wchar_t);
+    const std::size_t bytes = relative.size() * sizeof(wchar_t);
     if (bytes > (std::numeric_limits<USHORT>::max)())
-        return result;
-
-    const NoReparseHandle root = open_volume_root(path[0]);
-    if (root.get() == INVALID_HANDLE_VALUE)
         return result;
 
     UNICODE_STRING name{};
     name.Length = static_cast<USHORT>(bytes);
     name.MaximumLength = name.Length;
     // const_cast proof (confined_fs_win.cpp make_unicode_string): as OBJECT_ATTRIBUTES::ObjectName
-    // the Buffer is an INPUT NtCreateFile never writes through; it BORROWS `*relative`, a local that
+    // the Buffer is an INPUT NtCreateFile never writes through; it BORROWS `relative`, which
     // outlives the call below.
-    name.Buffer = const_cast<PWSTR>(relative->c_str());
+    name.Buffer = const_cast<PWSTR>(relative.c_str());
 
     OBJECT_ATTRIBUTES attrs{};
     attrs.Length = sizeof(attrs);
-    attrs.RootDirectory = root.get();
+    attrs.RootDirectory = root;
     attrs.ObjectName = &name;
     attrs.Attributes = kObjCaseInsensitive | kObjDontReparse;
+    attrs.SecurityDescriptor = security; // used by a create only
 
     HANDLE raw = INVALID_HANDLE_VALUE;
     IO_STATUS_BLOCK iosb{};
     const NTSTATUS status = nt_create_file(&raw, access, &attrs, &iosb, /*AllocationSize=*/nullptr,
-                                           /*FileAttributes=*/0, share_access, kFileOpen,
+                                           /*FileAttributes=*/0, share_access, disposition,
                                            create_options, /*EaBuffer=*/nullptr, /*EaLength=*/0);
     result.nt_status = status;
     if (status >= 0) {
@@ -280,6 +282,22 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
         result.status = NoReparseOpen::unsupported;
     } // else refused (STATUS_REPARSE_POINT_ENCOUNTERED, access denied, ...)
     return result;
+}
+
+/// The one open behind open_file_no_reparse, open_dir_no_reparse and open_file_for_delete_no_reparse:
+/// `path` (`X:\...` or `X:/...`) is resolved relative to the verified volume-root handle. `access`,
+/// `share_access` and `create_options` are NtCreateFile's DesiredAccess, ShareAccess and
+/// CreateOptions; the disposition is always FILE_OPEN, so nothing is ever created.
+[[nodiscard]] inline NoReparseOpenResult open_below_root(const std::wstring& path,
+                                                         ACCESS_MASK access, ULONG share_access,
+                                                         ULONG create_options) {
+    const auto relative = drive_relative_name(path);
+    if (!relative)
+        return {}; // refused: a name the NT open would resolve differently
+    const NoReparseHandle root = open_volume_root(path[0]);
+    if (root.get() == INVALID_HANDLE_VALUE)
+        return {};
+    return open_relative(root.get(), *relative, access, share_access, kFileOpen, create_options);
 }
 
 } // namespace no_reparse_detail
@@ -368,6 +386,64 @@ open_file_no_reparse(const std::wstring& path,
     // No SYNCHRONIZE, and so no kFileSynchronousIoNonalert (which would need it).
     return open_below_root(path, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            kFileNonDirectoryFile | kFileOpenReparsePoint);
+}
+
+/// ONE component to create or open inside a held directory: no separator, no stream colon, no
+/// embedded NUL, not `.` or `..`, no trailing '.' or ' ' (the Win32 layer strips those, the NT open
+/// does not).
+[[nodiscard]] inline bool is_single_name(const std::wstring& name) noexcept {
+    return !name.empty() && name.back() != L'.' && name.back() != L' ' &&
+           name.find_first_of(std::wstring_view(L"\\/:\0", 4)) == std::wstring::npos;
+}
+
+/// Open or create (`disposition`: kFileOpen, kFileCreate) the single name `leaf` inside the held
+/// directory `dir`, no reparse point followed. A leaf reparse point opens as itself when
+/// `create_options` has FILE_OPEN_REPARSE_POINT. A name that is not one component is `refused`.
+[[nodiscard]] inline NoReparseOpenResult
+open_in_dir(HANDLE dir, const std::wstring& leaf, ACCESS_MASK access, ULONG share_access,
+            ULONG disposition, ULONG create_options, PSECURITY_DESCRIPTOR security = nullptr) {
+    if (!is_single_name(leaf))
+        return {};
+    return no_reparse_detail::open_relative(dir, leaf, access, share_access, disposition,
+                                            create_options, security);
+}
+
+/// Rename the open `file` (DELETE access) to `leaf` inside the held directory `dir`, replacing a
+/// file already there. POSIX semantics first, so a reader holding the old file keeps it; a volume
+/// that has none (FAT, exFAT) gets the plain replace. Returns NtSetInformationFile's status.
+[[nodiscard]] inline NTSTATUS rename_in_dir(HANDLE file, HANDLE dir, const std::wstring& leaf) {
+    using namespace no_reparse_detail;
+    using SetFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, int);
+    static const SetFn set = []() -> SetFn {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll == nullptr ? nullptr
+                                : reinterpret_cast<SetFn>(reinterpret_cast<void*>(
+                                      GetProcAddress(ntdll, "NtSetInformationFile")));
+    }();
+    if (set == nullptr || !is_single_name(leaf))
+        return kStatusNotSupported;
+    // FILE_RENAME_INFORMATION has FILE_RENAME_INFO's layout: flags, root, length in bytes, name.
+    const std::size_t name_bytes = leaf.size() * sizeof(wchar_t);
+    // The buffer comes from operator new, so it is aligned for any type no stricter than the default new
+    // alignment, and FILE_RENAME_INFO is an implicit-lifetime aggregate: the vector's storage holds one.
+    static_assert(alignof(FILE_RENAME_INFO) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+    std::vector<std::byte> buf(sizeof(FILE_RENAME_INFO) + name_bytes);
+    auto* info = std::launder(reinterpret_cast<FILE_RENAME_INFO*>(buf.data()));
+    info->RootDirectory = dir;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(info->FileName, leaf.data(), name_bytes);
+    constexpr int kRenameInformation = 10, kRenameInformationEx = 65;
+    constexpr DWORD kReplaceIfExists = 0x1, kPosixSemantics = 0x2;
+    IO_STATUS_BLOCK iosb{};
+    info->Flags = kReplaceIfExists | kPosixSemantics;
+    const NTSTATUS status =
+        set(file, &iosb, buf.data(), static_cast<ULONG>(buf.size()), kRenameInformationEx);
+    if (status != kStatusInvalidParameter && status != kStatusNotSupported &&
+        status != kStatusInvalidInfoClass)
+        return status;
+    info->Flags = 0;
+    info->ReplaceIfExists = TRUE;
+    return set(file, &iosb, buf.data(), static_cast<ULONG>(buf.size()), kRenameInformation);
 }
 
 } // namespace yuzu::win

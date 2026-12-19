@@ -8,7 +8,7 @@
 //   mount the walk refuses, a user directory it leaves, a disk list it could not read), 4. one `disk` unit per local
 //   mount, or per fixed drive on Windows (bound). A stage's plan is built when a slice reaches it.
 //
-// GUARDRAILS, each by reuse of what `file_search` already has:
+// GUARDRAILS, each by reuse of what the files search already has:
 //   - the volume allow-list, the network and pseudo mount refusals and the prune sets are agents/shared/
 //     file_search_volume_plan.hpp's build_plan (volumes_of reads its answer, never repeats its rules);
 //   - ADR-3010 D10a: Windows and macOS user profile directories are not walked (a note says so); Linux homes are.

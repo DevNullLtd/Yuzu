@@ -427,8 +427,8 @@ Linux/macOS, not yet wired. `echo` carries zero raw spawn tokens now and is
 removed from `scripts/ci/check-plugin-spawn-lexical.sh`'s GRANDFATHERED
 allowlist.
 
-**Direct exec via private helpers:** script_exec, content_dist, filesystem
-(filesystem is fully migrated onto the runner on the #2321 branch;
+**Direct exec via private helpers:** script_exec, content_dist, files
+(every `files` subprocess, macOS `codesign` and `plutil`, goes through the runner;
 content_dist's own `do_execute` site is now transcribed above as
 `content_dist/do_execute#1`, BR-007 whole-branch review round 2).
 

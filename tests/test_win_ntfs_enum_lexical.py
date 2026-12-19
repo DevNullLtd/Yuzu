@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lexical pin: what agents/core/src/win_ntfs_enum.cpp may ask of an NTFS volume.
 
-The NTFS volume reads are agent-core code, and the file_search plugin calls them on Windows. Their
+The NTFS volume reads are agent-core code, and the files plugin calls them on Windows. Their
 bodies sit outside that plugin's source tripwire (tests/test_file_search_source_tripwire.py), which
 pins only the plugin's calls to them. The privileged
 calls live in this one TU, so this gate keeps its contract reviewable. Over the TU with backslash-

@@ -108,6 +108,8 @@ MUTANTS = [
     ("22-lock-wait-not-mapped-in-statement-helper", "outbound_connection_store.cpp", [
         ("    if (lock_wait_expired(res)) {\n        spdlog::warn(\"outbound_connection_store: connection {}: gave up",
          "    if (false && lock_wait_expired(res)) {\n        spdlog::warn(\"outbound_connection_store: connection {}: gave up")]),
+    ("24-statement-bound-removed", "outbound_connection_store.cpp", [
+        ("std::to_string(kStatementInWriteTimeout.count())", 'std::string{"0"}')]),
     ("23-stricter-lock-timeout-replaced", "outbound_connection_store.cpp", [
         ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
          "(CASE WHEN s.name <> 'lock_timeout' AND s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ")]),

@@ -28,7 +28,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: replace
     concurrency: per-device
 
@@ -117,7 +117,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -238,7 +238,7 @@ metadata:
     Designed to be chained with inventory evaluation: the get_version_info
     result populates inventory data, then a PolicyFragment with a
     version_gte condition triggers remediation if the version is below
-    the threshold. On non-Windows platforms, uses the filesystem.exists
+    the threshold. On non-Windows platforms, uses the files.exists
     action as a fallback check.
   tags: [workflow, filesystem, compliance, inventory, version, chaining]
 
@@ -247,7 +247,7 @@ spec:
   platforms: [windows]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: get_version_info
     concurrency: per-device
 
@@ -308,7 +308,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -320,8 +320,8 @@ status:
 ## multi-step workflow engine. To chain them:
 ##
 ## 1. Config Search + Replace:
-##    Step 1: device.filesystem.search (pattern=search, path=path)
-##    Step 2: device.filesystem.replace (search=search, replacement=replacement)
+##    Step 1: crossplatform.files.search_content (pattern=search, path=path)
+##    Step 2: crossplatform.files.replace (search=search, replacement=replacement)
 ##    Condition: step1.total_matches > 0
 ##
 ## 2. Patch Connectivity + Upload:
@@ -330,8 +330,8 @@ status:
 ##    Condition: always (evidence collection regardless of result)
 ##
 ## 3. Version Info + Inventory Evaluation:
-##    Step 1: device.filesystem.get_version_info (path=path)
-##    PolicyFragment check: inventory.filesystem.product_version version_gte minimum_version
+##    Step 1: crossplatform.files.get_version_info (path=path)
+##    PolicyFragment check: inventory.files.product_version version_gte minimum_version
 ##    Fix: software deployment (a policy fix may not use an action that has an execute gate, so
 ##    content_dist.stage and content_dist.execute_staged are not usable as a policy fix: policy
 ##    evaluation does not dispatch them and the policy shows `blocked`)

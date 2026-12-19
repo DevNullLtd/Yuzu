@@ -1,5 +1,5 @@
 # Certificates plugin: the list/details/delete actions and the `discover`, `scan` and `walk` actions (ADR-3010). Multi-TU shape
-# follows agents/plugins/file_search/meson.build: one plugin TU and one shell per OS, each #if-gated inside (empty
+# follows agents/plugins/files/meson.build: one plugin TU and one shell per OS, each #if-gated inside (empty
 # elsewhere), so every one is listed unconditionally. The extractor (cert_*.hpp, sealed_token.hpp) and the
 # shared walker are headers in agents/shared.
 cert_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
