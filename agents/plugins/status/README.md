@@ -362,6 +362,6 @@ verbose_logging|
 - Plugin: `agents/plugins/status/src/status_plugin.cpp`
 - Definitions: `content/definitions/status.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: none found by name
+- Tests: `tests/test_status_tag_classes_complete.py` · `tests/unit/server/test_status_tag_classes_server_pins.cpp` · `tests/unit/test_status_tag_digest.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
 <!-- END GENERATED -->
