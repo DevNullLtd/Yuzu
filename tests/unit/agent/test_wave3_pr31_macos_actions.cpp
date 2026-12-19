@@ -329,17 +329,19 @@ std::string run_fact_action(std::string_view action, std::string_view key) {
 TEST_CASE("os_info plugin: os_display_version reads the real product version",
           "[agent][os_info][wave3_pr31]") {
     const auto expected = sysctl_string("kern.osproductversion");
+    const auto value = run_fact_action("os_display_version", "os_display_version");
     if (expected.empty()) {
-        WARN("sysctlbyname(kern.osproductversion) unavailable on this host -- skipping");
+        WARN("sysctlbyname(kern.osproductversion) unavailable on this host -- skipping content cross-check");
         return;
     }
-    CHECK(run_fact_action("os_display_version", "os_display_version") == expected);
+    CHECK(value == expected);
 }
 
 TEST_CASE("os_info plugin: timezone reads the /etc/localtime link target",
           "[agent][os_info][wave3_pr31]") {
     char buf[PATH_MAX];
     const auto n = ::readlink("/etc/localtime", buf, sizeof(buf));
+    const auto value = run_fact_action("timezone", "timezone");
     if (n <= 0) {
         WARN("/etc/localtime is not a link on this host -- skipping content cross-check");
         return;
@@ -347,7 +349,7 @@ TEST_CASE("os_info plugin: timezone reads the /etc/localtime link target",
     const auto expected =
         yuzu::os_info::zone_from_localtime_target(std::string_view(buf, static_cast<std::size_t>(n)));
     REQUIRE_FALSE(expected.empty());
-    CHECK(run_fact_action("timezone", "timezone") == expected);
+    CHECK(value == expected);
 }
 
 TEST_CASE("os_info plugin: last_boot is the kernel boot time and does not move between calls",
@@ -364,12 +366,13 @@ TEST_CASE("os_info plugin: last_boot is the kernel boot time and does not move b
 TEST_CASE("os_info plugin: install_date is the birth time of the setup marker",
           "[agent][os_info][wave3_pr31]") {
     struct stat st{};
-    if (::stat("/var/db/.AppleSetupDone", &st) != 0) {
+    const bool marker_present = ::stat("/var/db/.AppleSetupDone", &st) == 0;
+    const auto value = run_fact_action("install_date", "install_date_epoch");
+    if (!marker_present) {
         WARN("/var/db/.AppleSetupDone is absent on this host -- skipping content cross-check");
         return;
     }
-    CHECK(run_fact_action("install_date", "install_date_epoch") ==
-          std::to_string(st.st_birthtimespec.tv_sec));
+    CHECK(value == std::to_string(st.st_birthtimespec.tv_sec));
 }
 
 TEST_CASE("os_info plugin: the five existing actions keep their keys",
