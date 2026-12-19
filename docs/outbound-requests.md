@@ -17,14 +17,16 @@ and the rules the queue keeps.
 |---|---|
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
-| `retry_wait` | not sent or not delivered; waits to be tried again (later release) |
-| `needs_resolution` | the outcome is unknown; waits for an operator (later release) |
-| `delivered`, `dead`, `cancelled`, `abandoned` | finished (later release) |
+| `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
+| `needs_resolution` | the outcome is unknown; the sender puts a request here, and no operator action to resolve it ships before a later release |
+| `delivered`, `dead` | finished (the sender settles a request into one of these) |
+| `cancelled`, `abandoned` | finished (later release: nothing moves a request here yet) |
 | `expired` | finished unsent: it was not sent before its expiry |
 
-This release makes two moves: a new request is `pending`, and a `pending` or `retry_wait` request
-whose expiry has passed becomes `expired` with the reason `expired_unsent`. A request that is
-`sending` never expires: its attempt finishes first. The full table of allowed moves is in
+A new request is `pending`, and a `pending` or `retry_wait` request whose expiry has passed becomes
+`expired` with the reason `expired_unsent`. A request that is `sending` never expires: its attempt
+finishes first. The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
+request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
 `outbound_request.hpp` and is checked by a test over every pair of states.
 
 ## What a submit checks

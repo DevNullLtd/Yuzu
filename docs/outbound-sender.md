@@ -5,7 +5,8 @@ The sender takes one request at a time off that queue on the leader, repeats eve
 only advisory at submit time, opens the credential, renders the request, writes a durable record
 that it is about to send, sends it once through the outbound transport, and records what came
 back. If the server stops or loses leadership partway, the next leader recovers the request without
-ever sending it twice.
+repeating a mutation whose send may already have started (an ambiguous send is never repeated; a
+read that failed, a not-sent or a throttled answer is sent again, see "What a result does").
 
 **Nothing can submit a request yet.** The submit surface arrives with a later release, so a running
 server has an empty queue and sends nothing. This page describes the code that will run once it
@@ -21,7 +22,7 @@ step 8 leaves no `attempt` row.
 
 | Step | What happens |
 |---|---|
-| 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread). Each tick expires requests past their time, reclaims expired claims, then claims until none is due. |
+| 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread). Each tick expires requests past their time, reclaims expired claims, then claims, each step handling at most 20 requests per tick. |
 | 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
 | 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
@@ -46,7 +47,7 @@ request back to `retry_wait` for 60 seconds and tries again until it expires. A 
 
 | Check | Outcome |
 |---|---|
-| The submitter is no longer permitted | denial `submitter_not_permitted` |
+| The submitter is no longer permitted (it no longer holds the Administrator role, or its account is deactivated) | denial `submitter_not_permitted` |
 | The submitter check could not be answered | hold `authority_unavailable` |
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
@@ -59,27 +60,33 @@ request back to `retry_wait` for 60 seconds and tries again until it expires. A 
 | The credential was sealed for another destination (tamper) | denial `credential_mismatch` |
 | No sealed credential on a scheme that needs one | denial `credential_missing` |
 | The credential cannot be decrypted (the key may recover) | hold `credential_unavailable` |
-| The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>` |
+| The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
 | The request cannot be prepared, or the credential does not fit its header | denial `prepare_failed`, `inject_failed` |
 | The claim has no room left for a whole send (checked before the intent) | hold `claim_too_short` |
 | The intent audit row could not be stored | hold `audit_unavailable` |
+| An exception before the intent (nothing was sent) | hold `internal_error` |
 
-The submitter check in this release is "the principal still holds the Administrator role"; the
-first release of the engine is administrator-only. It fails closed: when the grant cannot be read
-the request is held, not sent. The principal is looked up byte for byte as a `user` principal id.
-A principal with no Administrator grant row is denied, whether or not RBAC enforcement is on: a
-legacy administrator account that has no grant row is denied too. PR 1.8 replaces this check with
+The submitter check in this release is "the principal still holds the Administrator role on an
+active account"; the first release of the engine is administrator-only. A grant row survives a
+deactivation, so the account must also be active (the same active-only account check that sign-in
+sessions use); a federated principal id, which has no local account row, is answered by the grant
+alone. It fails closed: when the grant or the account state cannot be read the request is held, not
+sent. The principal is looked up byte for byte as a `user` principal id. A principal with no
+Administrator grant row is denied, whether or not RBAC enforcement is on: a legacy administrator
+account that has no grant row is denied too. PR 1.8 replaces this check with
 `OutboundRequest:Execute`.
 
 ## What a result does
 
-This release uses one conservative table for every guarantee class, so nothing is sent twice by it.
+This release uses one conservative table for every guarantee class. A mutation whose send may have
+taken effect (`ambiguous` or `effect_assumed`) is never repeated. A not-sent or definite no-effect
+answer, a throttled answer and a read that failed are sent again after the hold.
 
 | Result | New state | Reason |
 |---|---|---|
 | Delivered | `delivered` | `delivered` |
 | Rejected or authentication failed by the vendor | `dead` | `rejected_by_vendor` |
-| Not sent, a definite no-effect answer, throttled, or a read that failed | `retry_wait`, 60 seconds | `not_sent` or `no_effect` |
+| Not sent, a definite no-effect answer, throttled, or a read that failed | `retry_wait`, 60 seconds | `not_sent` or `no_effect`; the attempt's result says `not_sent`, `no_effect`, `throttled` or, for a read whose send may have landed, `read_failed` |
 | Ambiguous, or an effect assumed | `needs_resolution` | `ambiguous_send` or `effect_assumed` |
 
 ## Recovery
@@ -88,7 +95,8 @@ A claim lasts two minutes. When it expires, the request is taken back:
 
 - **An `attempt` row exists** (the intent was written, so the request may have been sent): the
   request goes to `needs_resolution` with the reason `claim_lost_after_intent` and `audit_owed` set.
-  It waits for an operator. The attempt's result stays empty, so a late result can still be stored.
+  It waits for an operator, but no operator action to resolve it ships before PR 1.9 (see the known
+  limits). The attempt's result stays empty, so a late result can still be stored.
 - **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
   `claim_lost_before_intent`. Nothing was sent.
 
@@ -110,10 +118,41 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 The principal of the first three rows is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
 number and fixed reason names. They never hold a variable value, a caller key, a credential, the
 wire key or any text the vendor sent. If the outcome audit row cannot be stored after a settle, the
-request is not touched and never sent again: `audit_owed` stays set.
+request keeps the state the settle gave it (an ambiguous send is never repeated; a request that
+settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 
 ## Known limits
 
+- **`audit_owed` is advisory in this release.** It is one flag per request, not one per attempt: a
+  later attempt's outcome audit row clears the flag even when an earlier attempt's row was never
+  stored. The flag is set by a settle, by a denial release and by a reclaim to `needs_resolution`.
+  The `attempt` rows keep every outcome (the `result` column), and the PR 1.7 reconciler must work
+  from the attempt rows, not from the flag.
+- **Nothing drains `audit_owed` yet.** The gauge never falls on its own: only a stored outcome row
+  or denial row clears the flag for a request. The reconciler that pays the debt arrives with
+  PR 1.7. An outcome row that is lost (the settle committed, then the response or the audit store
+  failed) leaves the flag set until then. A sender audit row does not name the submitter: join it
+  to the request record by request id.
+- **Transient causes end a request dead.** A changed pack digest, a definition the pack no longer
+  ships, a definition the connection no longer allows, a removed connection and a connection row
+  that fails the write-time rules end the request `dead`, even when the cause is brief (for
+  example a connection edited and edited back). This is the ruled table (spec Q1) and is kept in
+  this release.
+- **The checks and the send are not one step.** A pause, a role removal or a connection edit that
+  lands after the pre-send checks and before the send does not stop that one send, which runs on
+  the snapshot read before it.
+- **A lost response to the intent insert ends `needs_resolution`.** If the attempt row commits but
+  the answer is lost, the sender stops, nothing was sent, and the reclaim ends the request
+  `needs_resolution` with `claim_lost_after_intent` (conservative: an attempt row means a send may
+  have started).
+- **Audit rows per attempt are not throttled.** Each send writes a `send_intent` and an outcome
+  row. Only the pre-send holds are throttled. A vendor that keeps throttling (429), or keeps failing a read, therefore
+  gets two audit rows and an `attempt` row per request for each 60 second retry, until the
+  request expires. No retention applies to attempt rows until PR 1.10.
+- **No alert rule and no operator action or inspection query ship with this release.** The
+  metrics and the audit rows are the only signals. The cancel and resolve actions for a stuck or
+  `needs_resolution` request are planned for PR 1.9. Nothing can submit a request yet, so the
+  series stay 0.
 - **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,
   not the current one (up to 30 seconds). The transport has no cancel.
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
@@ -121,7 +160,9 @@ request is not touched and never sent again: `audit_owed` stays set.
 - **`Retry-After` is not honoured** and an ambiguous send is never repeated, whatever its class.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
   key.
-- Request variables are kept in plain text in the queue until retention arrives.
+- Request variables are kept in plain text in the queue until retention arrives. The `attempt`
+  rows (one per send, including each retry of a not-sent answer) are kept too: they have no
+  retention until PR 1.10.
 - One request at a time on one thread, so a send in flight delays every request behind it.
 - **Real-socket cases are not tested here.** A 503, a reset before the first byte and an oversized
   success body are covered by the transport tests and the PR 1.7 plan, not by this PR, whose tests
@@ -140,6 +181,10 @@ request is not touched and never sent again: `audit_owed` stays set.
   second deadline plus the transport's drain wait). That bound is not asserted on every path, and
   local work such as a CA bundle load can add to it. The transport cannot cancel. The sender thread is
   joined before the request and connection stores are closed.
+- **Upgrading a fleet**: until PR 1.7 and 1.8, upgrade all replicas together or drain the queue
+  first. A replica whose pack digest or definition set differs becomes the leader, ends every queued
+  request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
+  key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every
   minute until they expire) and writes one audit row per connection every 5 minutes. A stored key
   that no longer matches its connection (tamper) ends the request `dead`.
