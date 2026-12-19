@@ -716,6 +716,67 @@ TEST_CASE("a descriptor number that was closed or names another file is refused"
     CHECK(closed.outcome == DescriptorHashOutcome::descriptor_closed);
 }
 
+namespace {
+
+/// The descriptors this process holds, by number: only a difference of two counts is asserted.
+std::size_t open_fd_count() {
+    std::size_t n = 0;
+    for (int fd = 0; fd < 1024; ++fd)
+        if (::fcntl(fd, F_GETFD) != -1)
+            ++n;
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("a hash call leaves no descriptor of its own open, on an answer or on any refusal",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile hashed_file;
+    HeldFile reused_file;
+    HeldFile another_file;
+    int ends[2];
+    REQUIRE(::pipe(ends) == 0);
+    yuzu::agent::ScopedFd read_end{ends[0]};
+    yuzu::agent::ScopedFd write_end{ends[1]};
+    REQUIRE(::fcntl(read_end.get(), F_SETFD, FD_CLOEXEC) == 0);
+    REQUIRE(::fcntl(write_end.get(), F_SETFD, FD_CLOEXEC) == 0);
+
+    const Listed hashed_listed = list_own_descriptor(hashed_file.number());
+    const Listed reused_listed = list_own_descriptor(reused_file.number());
+    const Listed pipe_listed = list_own_descriptor(static_cast<std::uint64_t>(read_end.get()));
+    REQUIRE((hashed_listed.found && reused_listed.found && pipe_listed.found));
+    REQUIRE(::dup2(another_file.fd.get(), reused_file.fd.get()) == reused_file.fd.get()); // the same number, another file
+    // A number from a floor above the call's own opens, closed before the baseline.
+    yuzu::agent::ScopedFd high{::fcntl(another_file.fd.get(), F_DUPFD_CLOEXEC, 100)};
+    REQUIRE(high.valid());
+    const std::uint64_t closed_number = static_cast<std::uint64_t>(high.get());
+    const Listed closed_listed = list_own_descriptor(closed_number);
+    REQUIRE(closed_listed.found);
+    high.reset();
+
+    (void)yuzu::agent::hash_open_descriptor(request_for(hashed_file.number(), hashed_listed), 20s); // warm-up
+    const std::size_t baseline = open_fd_count();
+    const auto hash = [&](const DescriptorHashRequest& request) {
+        const auto answered = yuzu::agent::hash_open_descriptor(request, 20s);
+        REQUIRE(answered.status == BoundedStatus::Completed);
+        return answered.outcome;
+    };
+
+    const auto answer = hash(request_for(hashed_file.number(), hashed_listed));
+    INFO("the answer is " << static_cast<int>(answer));
+    CHECK(open_fd_count() == baseline);
+    auto over_limit = request_for(hashed_file.number(), hashed_listed);
+    over_limit.max_bytes = hashed_file.bytes.size() - 1;
+    (void)hash(over_limit);
+    CHECK(open_fd_count() == baseline);
+    CHECK(hash(request_for(static_cast<std::uint64_t>(read_end.get()), pipe_listed)) == DescriptorHashOutcome::not_regular);
+    CHECK(open_fd_count() == baseline);
+    CHECK(hash(request_for(reused_file.number(), reused_listed)) == DescriptorHashOutcome::descriptor_reused);
+    CHECK(open_fd_count() == baseline);
+    CHECK(hash(request_for(closed_number, closed_listed)) == DescriptorHashOutcome::descriptor_closed);
+    CHECK(open_fd_count() == baseline);
+}
+
 TEST_CASE("a process that is another one now, or gone, answers by its own cause",
           "[open_descriptors][bounded_os_call][agent]") {
     HeldFile held;
