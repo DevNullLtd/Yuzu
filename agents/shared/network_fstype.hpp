@@ -191,7 +191,8 @@ inline void add_macos_data_volume_aliases(std::vector<std::string>& mounts) {
 }
 
 /// Decodes the octal escapes /proc/self/mountinfo uses inside a field (\040 space, \011 tab,
-/// \012 newline, \134 backslash). A malformed escape is kept verbatim.
+/// \012 newline, \134 backslash). A malformed escape is kept verbatim. The escapes of a NUL (\000) and of a
+/// carriage return (\015) decode too; mount_entries refuses a line that holds either spelling of them.
 [[nodiscard]] inline std::string unescape_mountinfo(std::string_view s) {
     std::string out;
     for (std::size_t i = 0; i < s.size(); ++i) {
@@ -413,6 +414,13 @@ namespace detail {
     return r.ec == std::errc{} && r.ptr == end;
 }
 
+/// True when `line` holds a NUL or a carriage return, raw or as the escape unescape_mountinfo decodes to one (\000,
+/// \015): no field of a real table holds either, and one that did could not be told from the end of its string.
+[[nodiscard]] constexpr bool holds_nul_or_cr(std::string_view line) noexcept {
+    return line.find_first_of(std::string_view{"\0\r", 2}) != std::string_view::npos ||
+           line.find("\\000") != std::string_view::npos || line.find("\\015") != std::string_view::npos;
+}
+
 /// The kernel writes the read-only flag first in the super-options, `ro` or `rw`, alone or before a comma.
 [[nodiscard]] inline bool starts_with_ro_or_rw(std::string_view options) noexcept {
     return options.size() >= 2 && (options.starts_with("ro") || options.starts_with("rw")) &&
@@ -425,7 +433,8 @@ namespace detail {
 /// `maj:min` that is not digits:digits, no fstype, a tail that ends before the super-options, super-options
 /// that do not start with `ro` or `rw` (the kernel writes one of them first), or no newline at its end
 /// (the kernel ends every line with one, so an unterminated last line is a table cut short) is
-/// counted in `malformed` and yields no entry. The source may be empty (the kernel writes it as it
+/// counted in `malformed` and yields no entry, as is a line that holds a NUL or a carriage return (raw or as the
+/// escape \000 or \015, in any field and in any overlay layer). The source may be empty (the kernel writes it as it
 /// was given to mount: ` - tmpfs  rw`).
 [[nodiscard]] inline MountTable mount_entries(std::string_view mountinfo) {
     MountTable table;
@@ -437,7 +446,7 @@ namespace detail {
         pos = nl == std::string_view::npos ? mountinfo.size() : nl + 1;
         if (line.empty()) continue;
         const auto sep = line.find(" - ");
-        if (sep == std::string_view::npos || nl == std::string_view::npos) {
+        if (sep == std::string_view::npos || nl == std::string_view::npos || detail::holds_nul_or_cr(line)) {
             ++table.malformed;
             continue;
         }

@@ -148,6 +148,56 @@ TEST_CASE("mount_entries: each malformed shape counts once and adds no entry", "
     CHECK(unnamed.entries[0].source.empty());
 }
 
+TEST_CASE("mount_entries: a raw NUL in any field counts once and adds no entry", "[network_fstype]") {
+    using namespace std::string_literals;
+    for (const std::string& line : {
+             "22 1 8:2 / /m\0x rw - ext4 /dev/sda rw\n"s,                          // mount point
+             "22 1 8:2 / /m rw - ext\0 /dev/sda rw\n"s,                            // fstype
+             "22 1 8:2 / /m rw - ext4 /dev/s\0da rw\n"s,                           // source
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a\0b:/c\n"s,              // an overlay layer
+             "22 1 8:2 / /m rw - ext4 /dev/sda rw,x\0\n"s,                         // super-options
+         }) {
+        const auto t = mount_entries(line);
+        CHECK(t.malformed == 1);
+        CHECK(t.entries.empty());
+    }
+}
+
+TEST_CASE("mount_entries: a carriage return, a CRLF line end or a CR in a layer is malformed", "[network_fstype]") {
+    for (const char* line : {
+             "22 1 8:2 / /m rw - ext4 /dev/sda rw\r\n",
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a\r/b:/c\n",
+             "22 1 8:2 / /m\r rw - ext4 /dev/sda rw\n",
+         }) {
+        const auto t = mount_entries(line);
+        CHECK(t.malformed == 1);
+        CHECK(t.entries.empty());
+    }
+}
+
+TEST_CASE("mount_entries: the escapes of a NUL and a CR are malformed, other escapes still parse", "[network_fstype]") {
+    for (const char* line : {
+             "22 1 8:2 / /m\\000x rw - ext4 /dev/sda rw\n",
+             "22 1 8:2 / /m\\015 rw - ext4 /dev/sda rw\n",
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a\\000b:/c\n",
+             "22 1 8:2 / /m rw - overlay ov rw,lowerdir=/a:/c\\015\n",
+         }) {
+        INFO("line: " << line);
+        const auto t = mount_entries(line);
+        CHECK(t.malformed == 1);
+        CHECK(t.entries.empty());
+    }
+    // \011 (tab), \012 (newline) and \134 (backslash) still decode; \134000 is a backslash then 000, not a NUL.
+    const auto ok = mount_entries("22 1 8:2 / /a\\011b rw - ext4 /dev/sda rw\n"
+                                  "23 1 8:2 / /a\\012b rw - ext4 /dev/sda rw\n"
+                                  "24 1 8:2 / /a\\134000 rw - ext4 /dev/sda rw\n");
+    CHECK(ok.malformed == 0);
+    REQUIRE(ok.entries.size() == 3);
+    CHECK(ok.entries[0].mount_point == "/a\tb");
+    CHECK(ok.entries[1].mount_point == "/a\nb");
+    CHECK(ok.entries[2].mount_point == "/a\\000");
+}
+
 TEST_CASE("mount_entries: differential with network_mount_points on well-formed input",
           "[network_fstype]") {
     for (const std::string_view text :
