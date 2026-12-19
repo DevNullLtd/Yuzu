@@ -397,11 +397,11 @@ TEST_CASE("request store[pg]: reclaim ends a lost claim by whether an attempt ro
     CHECK(f.column(before.id, "outcome_reason") == "claim_lost_before_intent");
     CHECK(f.column(before.id, "next_attempt_at <= now()") == "true");
     CHECK(f.column(before.id, "attempt_token IS NULL") == "true");
-    CHECK(f.column(before.id, "audit_owed") == "false"); // owner ruling 2026-12-18: not set here
+    CHECK(f.column(before.id, "audit_owed") == "false"); // by design: not set here
 
     CHECK(f.column(after.id, "state") == "needs_resolution");
     CHECK(f.column(after.id, "outcome_reason") == "claim_lost_after_intent");
-    CHECK(f.column(after.id, "audit_owed") == "true");      // owner ruling 2026-12-18: set here
+    CHECK(f.column(after.id, "audit_owed") == "true");      // by design: set here
     CHECK(f.attempt(after.id, "result IS NULL") == "true"); // a late result can still arrive
 
     CHECK(f.column(live.id, "state") == "sending");
