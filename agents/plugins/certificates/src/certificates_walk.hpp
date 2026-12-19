@@ -347,6 +347,7 @@ inline void retype_pruned(const std::string& dir, std::vector<fsw::DirEntry>& en
     fr.root = unit.walk_root;
     fr.store_id = unit.walk_root;
     fr.parse = scan::scan_parser(nullptr); // the walk names no secret (only `scan` declares keystore_secret_ref)
+    fr.reader = cd::Reader::scan;
     fr.depth = kWalkDiskDepth;
     fr.admit = scan::candidate;
     // a `.ssh` or `.gnupg` directory on a disk, the unit's root included (a disk mounted in or below one), is read by

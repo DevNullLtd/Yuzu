@@ -352,8 +352,9 @@ inline constexpr std::size_t kKeyDirDepth = 1;
 
 /// The source of one machine key directory: a walk over the shared file source, read by name, with no owner rule (a
 /// machine root) and the presence answer for an SSH directory's `.pub` files. A key file that is a link or a special file
-/// is a `link_not_followed` gap, unless a root of its kind in `read_roots` (the reading roots of the plan) reads the file its
-/// text names. The source adds its own root to `read_roots`, so a root that walks is always on the list its links are judged by.
+/// is a `link_not_followed` gap, unless a root of its kind that also reads with the key directory parser (cd::Reader::keys)
+/// in `read_roots` (the reading roots of the plan) reads the file its text names. The source adds its own root to
+/// `read_roots`, so a root that walks is always on the list its links are judged by.
 [[nodiscard]] inline cd::Source key_dir_source(std::string id, std::string kind, std::string root, std::size_t depth,
                                                std::function<cd::Admit(const std::string&)> admit, bool ssh,
                                                const cd::FileLeg& leg,
@@ -368,6 +369,7 @@ inline constexpr std::size_t kKeyDirDepth = 1;
     fr.admit = std::move(admit);
     fr.verify_multi_chunk = true;
     fr.judge_key_names = true;
+    fr.reader = cd::Reader::keys;
     if (ssh)
         fr.key_sibling = ssh_key_sibling;
     if (read_roots) {

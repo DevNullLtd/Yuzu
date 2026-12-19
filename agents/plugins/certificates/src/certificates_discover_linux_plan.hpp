@@ -57,8 +57,8 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
     const bool table_ok = network_mounts.has_value();
     const FileLeg leg = make_leg(table_ok ? *network_mounts : std::vector<std::string>{});
 
-    // Every root of the plan that reads, in one list: a link is left unreported only when a root of its own kind reads the
-    // file it names. Each root registers itself as it is built, before its reader is made, so the list is whole by the time
+    // Every root of the plan that reads, in one list: a link is left unreported only when a root of its own kind and decoder
+    // family reads the file it names (a keyring root shares the trust kind but reads OpenPGP, not X.509). Each root registers itself as it is built, before its reader is made, so the list is whole by the time
     // any source reads.
     auto read_roots = std::make_shared<std::vector<ReadRoot>>();
 
@@ -77,6 +77,7 @@ linux_store_plan(const std::optional<std::vector<std::string>>& network_mounts,
                     }};
         if (p11kit_only) // the parser takes only these, so only these are read; the rest of the directory is never opened
             fr.admit = [](const std::string& name) { return name.ends_with(".p11-kit") ? Admit::read : Admit::skip; };
+        fr.reader = Reader::x509;
         fr.read_roots = read_roots;
         read_roots->push_back(read_root_of(fr));
         s.read = file_reader(std::move(fr), leg);

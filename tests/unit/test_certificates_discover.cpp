@@ -3455,6 +3455,16 @@ TEST_CASE("linux store plan: a link is read only by a root of its own kind that 
     trust.text["/etc/ssl/certs/mozilla.pem"] = "/usr/share/ca-certificates/mozilla/a.crt";      // a trust root reads it
     trust.text["/etc/ssl/certs/source.pem"] = "/usr/share/pki/ca-trust-source/legacy.p11-kit"; // the p11-kit root reads it
     CHECK(store_plan_link_gaps(trust) == Gaps{{"linux:/etc/ssl/certs", {"/etc/ssl/certs/legacy.pem"}}});
+
+    // a keyring root and a trust root share the trust kind but not a decoder: a keyring link into a trust root that reads
+    // every name, and a trust link to a keyring file, are each read by no decoder of their own family, so both are gaps
+    LinkedDirs cross;
+    cross.dirs["/etc/apt"] = {"k.gpg"};
+    cross.dirs["/etc/ssl/certs"] = {"r.pem"};
+    cross.text["/etc/apt/k.gpg"] = "/etc/ssl/certs/k.gpg";
+    cross.text["/etc/ssl/certs/r.pem"] = "/usr/share/keyrings/r.gpg";
+    CHECK(store_plan_link_gaps(cross) ==
+          Gaps{{"linux:openpgp:/etc/apt", {"/etc/apt/k.gpg"}}, {"linux:/etc/ssl/certs", {"/etc/ssl/certs/r.pem"}}});
 }
 
 #if !defined(_WIN32)

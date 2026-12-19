@@ -819,12 +819,22 @@ struct DirRule {
     bool dir_owner = false;
 };
 
-/// One file root of a plan as another root's link judgement sees it: where it walks, the kind of source that walks it, and
-/// whether it reads the file at an absolute path (read_root_of). It holds copies of the rules, never the root, so a root
-/// that lists the plan's ReadRoots forms no cycle.
+/// The decoder family a file root hands its files to. Two roots of one source kind can read with different families (a
+/// Linux trust root reads X.509, a keyring root of the same kind reads OpenPGP), so a link is judged by the family that
+/// reads its target, not by the kind alone (link_gap).
+enum class Reader : std::uint8_t {
+    x509, ///< parse_cert_file: PEM, DER and p11-kit certificate files
+    keys, ///< the key directory parser: SSH, OpenPGP and keybox files, by name
+    scan, ///< the scan's rules: the scan parser, and the key directory parser in a key directory it names
+};
+
+/// One file root of a plan as another root's link judgement sees it: where it walks, the kind of source that walks it, the
+/// decoder family that reads it, and whether it reads the file at an absolute path (read_root_of). It holds copies of the
+/// rules, never the root, so a root that lists the plan's ReadRoots forms no cycle.
 struct ReadRoot {
     std::string path; ///< absolute, no `..`
     std::string kind;
+    Reader reader = Reader::x509;
     std::function<bool(std::string_view file_path)> reads{};
 };
 
@@ -868,8 +878,8 @@ struct FileRoot {
     /// before `admit` judges a file's name. A null answer is the root's own rule; the pointer is valid while this root is.
     std::function<const DirRule*(std::string_view dir)> dir_rule{};
     /// Every file root of the plan this root belongs to, itself included. Set (and the leg answers link text): each link the
-    /// walk skips is judged by link_gap, and one is left unreported only when a root of this root's own kind in the list
-    /// reads the file its text names. Any other link is a `link_not_followed` gap naming the link, because nothing in the
+    /// walk skips is judged by link_gap, and one is left unreported only when a root of this root's own kind and decoder
+    /// family (`reader`) in the list reads the file its text names. Any other link is a `link_not_followed` gap naming the link, because nothing in the
     /// plan reads what it points at. Unset or empty: a skipped link is not looked at (a Windows root reports links through
     /// `links_are_gaps`).
     std::shared_ptr<const std::vector<ReadRoot>> read_roots{};
@@ -877,6 +887,9 @@ struct FileRoot {
     /// accepts is judged like a link of a read root (link_gap, against `read_roots`, none when unset) whether or not the
     /// leg answers link text, so a key file the scan cannot open is never mistaken for no key. Other names are left alone.
     bool judge_key_names = false;
+    /// The decoder family `parse` belongs to: a skipped link of this root is left unreported only where a root of the same
+    /// kind AND this family reads its target (link_gap). Set by whoever builds the root beside `parse`.
+    Reader reader = Reader::x509;
 };
 
 namespace detail {
@@ -907,7 +920,7 @@ namespace detail {
     std::string base = root.root;
     while (base.size() > 1 && base.back() == '/')
         base.pop_back();
-    return {root.root, root.kind,
+    return {root.root, root.kind, root.reader,
             [base = std::move(base), depth = (std::min)(root.depth, fsr::kMaxPositionDepth), admit = root.admit,
              dir_rule = root.dir_rule](std::string_view file) {
                 if (file.size() <= base.size() || !detail::inside_root(file, base))
@@ -964,15 +977,18 @@ namespace detail {
     return out.empty() ? std::string("/") : out;
 }
 
-/// The gap a skipped link makes, for a link of a root of source kind `kind`: none when its text names a file that a root of
-/// that kind reads (some source of the plan reads what it points at); a `link_not_followed` gap naming the LINK (never its
-/// target) when it names a file no such root reads (a root of another kind, a name the root skips, a place below the
-/// depth it walks), climbs above `/`, its text was not read or is over the bound, or it is a special entry (no text).
-[[nodiscard]] inline std::optional<SourceStatus> link_gap(const fsw::SkippedLink& link, std::string_view kind,
+/// The gap a skipped link makes, for a link of a root of source kind `kind` read by decoder family `reader`: none when its
+/// text names a file that a root of that kind and that family reads (some source of the plan decodes what it points at as
+/// the link's own root would); a `link_not_followed` gap naming the LINK (never its target) when it names a file no such
+/// root reads (a root of another kind or another family, a name the root skips, a place below the depth it walks), climbs
+/// above `/`, its text was not read or is over the bound, or it is a special entry (no text).
+[[nodiscard]] inline std::optional<SourceStatus> link_gap(const fsw::SkippedLink& link, std::string_view kind, Reader reader,
                                                           const std::vector<ReadRoot>& roots) {
     if (link.text)
         if (const auto target = link_target(link.path, *link.text))
-            if (std::ranges::any_of(roots, [&](const ReadRoot& r) { return r.kind == kind && r.reads && r.reads(*target); }))
+            if (std::ranges::any_of(roots, [&](const ReadRoot& r) {
+                    return r.kind == kind && r.reader == reader && r.reads && r.reads(*target);
+                }))
                 return std::nullopt;
     return SourceStatus{CoverageState::partial, "link_not_followed", link.path};
 }
@@ -1694,7 +1710,7 @@ struct Located {
                     if ((rule != nullptr && rule->skip) || admit_in(rule, link.path.substr(slash + 1)) == Admit::skip)
                         continue;
                 }
-                if (auto gap = detail::link_gap(link, root.kind, root.read_roots ? *root.read_roots : no_roots))
+                if (auto gap = detail::link_gap(link, root.kind, root.reader, root.read_roots ? *root.read_roots : no_roots))
                     chunk.gaps.push_back(std::move(*gap));
             }
             if (res.links_dropped != 0)

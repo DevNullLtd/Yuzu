@@ -1309,6 +1309,7 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
     fr.verify_multi_chunk = true;
     fr.read_roots = std::move(read_roots);
     fr.judge_key_names = static_cast<bool>(root.admit); // a dedicated root: a key file it cannot open is a gap, not no key
+    fr.reader = cd::Reader::scan; // every scan root reads by the scan's rules, a dedicated key root included
     return fr;
 }
 
@@ -1847,7 +1848,7 @@ struct ScanInputs {
 inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots,
                               const std::optional<cd::SourceStatus>& refusal, const cd::FileLeg& leg, const char* operator_password,
                               const std::shared_ptr<const Accounts>& accounts) {
-    auto read_roots = std::make_shared<std::vector<cd::ReadRoot>>(); // each walked root adds itself: a link is read in a root of its kind that reads its target
+    auto read_roots = std::make_shared<std::vector<cd::ReadRoot>>(); // each walked root adds itself: a link is read in a root of its kind and reader that reads its target
     for (const ScanRoot& root : roots)
         plan.push_back(refusal ? cd::status_source("scan:" + root.path, kScanKind, *refusal)
                                : scan_source(root, leg, operator_password, accounts, read_roots));
