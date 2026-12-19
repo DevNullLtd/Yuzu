@@ -159,12 +159,14 @@ TEST_CASE("live kind table: the 22 pinned tokens resolve and listed neighbours d
     }
 }
 
-TEST_CASE("live kind table: escaped_rows is exactly the six kinds whose writers escape",
+TEST_CASE("live kind table: escaped_rows is exactly the ten kinds whose writers escape",
           "[live][model]") {
     // hw_memory and hw_processors (#7040: the hardware cpu and dimm rows), smart and volumes
     // (disk_actions' format_*_row) and thermal (power_health's format_thermal_line) write every
     // free-text field through safe_output_field, which escapes a pipe as `\|`; so does wifi (every
-    // free cell of the connected row goes through `sof` on all three legs, wifi_plugin.cpp). hw_disks and
+    // free cell of the connected row goes through `sof` on all three legs, wifi_plugin.cpp). The
+    // network_config adapters, ip_addresses, arp and dns_cache rows write every text field through
+    // yuzu::shared::row_field (#8152), which escapes a pipe the same way. hw_disks and
     // hw_drivers write raw text (a Windows model or driver name is not escaped) and battery has
     // no free text. Any kind on the escape-aware split whose writer does not escape would let a
     // trailing backslash swallow the next separator, so the set is pinned exactly, in both
@@ -176,13 +178,15 @@ TEST_CASE("live kind table: escaped_rows is exactly the six kinds whose writers 
         if (d->escaped_rows)
             escaped.insert(k);
     }
-    // adapters, users, netconfig, arp, dns_cache, listening and connections write raw text (an
-    // interface, account, host or alias name is not escaped), so they stay on the plain split.
+    // users, listening and connections write raw text (an account, host or alias name is not
+    // escaped), so they stay on the plain split.
     CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors", "thermal", "smart",
-                                           "volumes", "wifi"});
+                                           "volumes", "wifi", "adapters", "netconfig", "arp",
+                                           "dns_cache"});
     // The escape flag is independent of REST eligibility: the kinds that carry it are served
     // and their rows are split on an unescaped pipe by the shared parser.
-    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes", "wifi"})
+    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes", "wifi",
+                          "adapters", "netconfig", "arp", "dns_cache"})
         CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
@@ -1538,6 +1542,35 @@ TEST_CASE("adapters rows: the Windows all-ones speed sentinel reads 0, any other
         CAPTURE(k);
         CHECK((d->unknown_speed_column == live::kNoAbsorb) == (std::string_view(k) != "adapters"));
     }
+}
+
+TEST_CASE("network_config rows: an escaped pipe stays in its cell (#8152)", "[live][model][generic]") {
+    // adapters: a name with a pipe keeps the MAC, speed and status columns, and the sixth field the
+    // agent writes (the adapter kind) is cut by the four declared columns.
+    const auto adapters = live::resolve_rest_kind("adapters");
+    REQUIRE(adapters);
+    const auto g = live::parse_generic_rows(
+        *adapters, "adapter|Eth\\|1|AA:BB:CC:DD:EE:FF|1000|up|ethernet\n");
+    REQUIRE(g.rows.size() == 1);
+    REQUIRE(g.rows[0].size() == 4);
+    CHECK(g.rows[0][0] == "Eth|1");
+    CHECK(g.rows[0][1] == "AA:BB:CC:DD:EE:FF");
+    CHECK(g.rows[0][2] == "1000");
+    CHECK(g.rows[0][3] == "up");
+    // the typed parsers behind the dashboard decode the same way
+    const auto nets = live::parse_netconfig("ip|Eth\\|1|10.0.0.5|24|10.0.0.1\n");
+    REQUIRE(nets.size() == 1);
+    CHECK(nets[0].adapter == "Eth|1");
+    CHECK(nets[0].prefix == 24);
+    CHECK(nets[0].gateway == "10.0.0.1");
+    const auto arp = live::parse_arp("arp|Eth\\|1|10.0.0.2|aa:bb|dynamic\n");
+    REQUIRE(arp.size() == 1);
+    CHECK(arp[0].iface == "Eth|1");
+    CHECK(arp[0].mac == "aa:bb");
+    const auto dns = live::parse_dns_cache("cache_entry|a\\|b.example|A|0|\n");
+    REQUIRE(dns.size() == 1);
+    CHECK(dns[0].name == "a|b.example");
+    CHECK(dns[0].record_type == "A");
 }
 
 TEST_CASE("process tree parsers: a line of pipes builds at most the cells they read",
