@@ -352,7 +352,7 @@ No grant is added on any OS.
   for the agent's account is `refused`.
 - **Windows:** `OpenProcess` with `PROCESS_DUP_HANDLE` and `PROCESS_QUERY_LIMITED_INFORMATION` only,
   not inheritable, and no privilege is enabled. `DuplicateHandle` with no access and not inheritable;
-  the queries are `NtQueryVolumeInformationFile`, `NtQueryInformationFile` (the name and, for a disk file, the
+  the queries are `NtQueryVolumeInformationFile`, `NtQueryInformationFile` (the standard information and, for a disk file, the
   file index) and `NtQueryObject`. The
   duplicate right is strong (its holder can duplicate the target's own process handle and so gain full
   access to the process), so one translation unit takes it and the source gate holds it there. A
