@@ -55,9 +55,10 @@ namespace yuzu::agent::win::detail {
 /// one data-right open is a new file object of the call's own, closed before this returns. Every refusal, the
 /// one reopen, the same-file check and the stamps before and after are those of hash_file_handle_bounded;
 /// `cache` is null for no cache. No privilege is enabled and nothing is logged.
-[[nodiscard]] HandleHashResult hash_held_file_on_worker(HANDLE held, std::uint64_t max_bytes,
-                                                        std::chrono::steady_clock::time_point stop_at,
-                                                        const std::atomic<bool>* cancel, const HeldHashCache* cache);
+[[nodiscard]] YUZU_EXPORT HandleHashResult hash_held_file_on_worker(HANDLE held, std::uint64_t max_bytes,
+                                                                    std::chrono::steady_clock::time_point stop_at,
+                                                                    const std::atomic<bool>* cancel,
+                                                                    const HeldHashCache* cache);
 
 /// A duplicate of the caller's handle, made on the calling thread (the only thread on which the caller's handle
 /// is known to be open): null or INVALID_HANDLE_VALUE is ERROR_INVALID_HANDLE, a failed DuplicateHandle is its

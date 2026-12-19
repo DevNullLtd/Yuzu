@@ -17,6 +17,8 @@
 
 #include <open_descriptors_hash.hpp>
 
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
 #include <chrono>
 #include <cstdint>
 
@@ -37,9 +39,9 @@ struct ReopenedFile {
 /// still the one created at `created` (the listing's start token). Every refusal is an outcome with no file:
 /// a handle that is not open, a process that is gone or replaced, a file that is not a regular local one, an
 /// object a stuck probe holds (`stalled`), no answer by `stop_at` (`timeout`).
-[[nodiscard]] ReopenedFile reopen_descriptor_file(std::uint32_t pid, std::uint64_t created,
-                                                  std::uint64_t handle_value,
-                                                  std::chrono::steady_clock::time_point stop_at);
+[[nodiscard]] YUZU_EXPORT ReopenedFile reopen_descriptor_file(std::uint32_t pid, std::uint64_t created,
+                                                              std::uint64_t handle_value,
+                                                              std::chrono::steady_clock::time_point stop_at);
 
 } // namespace yuzu::agent::detail
 
