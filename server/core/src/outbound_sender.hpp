@@ -75,6 +75,7 @@ enum class SendRefusal : std::uint8_t {
     InjectFailed,          ///< denial: the credential does not fit its header
     AuditUnavailable,      ///< hold: the intent audit row could not be stored
     InternalError,         ///< hold: an exception before the intent insert
+    ClaimTooShort,         ///< hold: the claim has no room left for a whole send
     kCount,
 };
 
@@ -118,6 +119,8 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
         return "audit_unavailable";
     case SendRefusal::InternalError:
         return "internal_error";
+    case SendRefusal::ClaimTooShort:
+        return "claim_too_short";
     case SendRefusal::kCount:
         break;
     }
@@ -134,6 +137,7 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
     case SendRefusal::CredentialUnavailable:
     case SendRefusal::AuditUnavailable:
     case SendRefusal::InternalError:
+    case SendRefusal::ClaimTooShort:
         return true;
     default:
         return false;

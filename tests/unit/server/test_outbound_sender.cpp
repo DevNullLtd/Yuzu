@@ -68,6 +68,7 @@ class FakeBackend final : public SenderBackend {
 public:
     std::vector<std::string>* log = nullptr; ///< shared event log
     std::function<void()> on_intent;         ///< runs inside record_send_intent
+    std::function<void()> on_claim;          ///< runs inside claim_next, after the claim
     bool is_open = true;
     std::vector<RequestRecord> queue;
     std::expected<Connection, ConnectionError> conn;
@@ -108,6 +109,8 @@ public:
             return std::optional<RequestRecord>{};
         auto r = queue.front();
         queue.erase(queue.begin());
+        if (on_claim)
+            on_claim();
         return std::optional<RequestRecord>{std::move(r)};
     }
     RequestResult<bool> record_send_intent(std::string_view, std::string_view,
@@ -538,6 +541,43 @@ TEST_CASE("sender: the pre-send recheck refuses a send and leaves the claim to e
     }
 }
 
+TEST_CASE("sender: a claim with no room for a whole send is held before the intent",
+          "[outbound_sender]") {
+    SECTION("the room is short before the intent: held, nothing written, nothing sent") {
+        Rig rig;
+        // the claim time is read before the claim; the clock then moves past the latest start
+        // (120 s - 5 s margin - 30 s deadline - 0.5 s drain = 84.5 s)
+        rig.backend.on_claim = [&] {
+            rig.clock += 85s;
+        };
+        rig.tick();
+        CHECK_FALSE(rig.logged("intent"));
+        CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.settles.empty());
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].to == S::RetryWait);
+        CHECK(rig.backend.releases[0].reason == "claim_too_short");
+        CHECK(rig.backend.releases[0].delay == kHeldCheckDelay);
+        CHECK_FALSE(rig.backend.releases[0].audit_owed);
+        CHECK(rig.counter(kRefused, "reason", "claim_too_short") == 1.0);
+        REQUIRE(rig.rows.size() == 1);
+        CHECK(rig.rows[0].action == "outbound.request.authorization_revoked");
+        CHECK(rig.rows[0].result == "held");
+    }
+    SECTION("just inside the limit still sends") {
+        Rig rig;
+        rig.backend.on_claim = [&] {
+            rig.clock += 84s;
+        };
+        rig.tick();
+        CHECK(rig.logged("intent"));
+        CHECK(rig.transport.sends == 1);
+        CHECK(rig.backend.releases.empty());
+        CHECK(rig.counter(kRefused, "reason", "claim_too_short") == 0.0);
+    }
+}
+
 TEST_CASE("sender: an exception after the intent is ambiguous, never not-sent",
           "[outbound_sender]") {
     Rig rig;
@@ -797,6 +837,8 @@ TEST_CASE("sender: refusal names are unique and the hold/denial split is the rul
     CHECK(send_refusal_name(SendRefusal::kCount) == "unknown");
     CHECK(send_refusal_is_hold(SendRefusal::ConnectionPaused));
     CHECK(send_refusal_is_hold(SendRefusal::CredentialUnavailable));
+    CHECK(send_refusal_is_hold(SendRefusal::ClaimTooShort));
+    CHECK(send_refusal_name(SendRefusal::ClaimTooShort) == "claim_too_short");
     CHECK_FALSE(send_refusal_is_hold(SendRefusal::CredentialMismatch));
     CHECK_FALSE(send_refusal_is_hold(SendRefusal::CredentialMissing));
     CHECK_FALSE(send_refusal_is_hold(SendRefusal::PackChanged));

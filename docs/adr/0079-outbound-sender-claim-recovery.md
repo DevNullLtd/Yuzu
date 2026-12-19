@@ -34,7 +34,7 @@ once and record what came back, and a crash or a paused leader must never cause 
    and a store or credential-decrypt trouble hold the request; the other refusals end it `dead`. This
    departs from the gold plan for pause only (it says `dead`); with replay deferred, a dead request
    cannot be sent again under its key. The pre-send recheck is also stricter than the spec: the whole
-   send must fit in the claim, so a request that starts late is held, not sent.
+   send must fit in the claim. This is checked before the send intent is written, so a request that starts late is held (`claim_too_short`, back to `retry_wait`, no attempt row), not sent. The same check runs again after the intent because the clock moves between the two; if it fails then, the attempt row already exists and the request ends `needs_resolution` through reclaim (the narrow case).
 5. **`audit_owed` is set by the settle statement and cleared after the outcome audit row is stored.**
    An audit failure after an effect never causes a second send.
 6. **One thread, one request at a time.** The sender has its own job thread

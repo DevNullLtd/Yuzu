@@ -207,6 +207,13 @@ private:
         }
     }
 
+    /// True when the whole send (its deadline, the transport's drain wait and the margin) still
+    /// fits before the local claim deadline. Used before and after the send intent.
+    [[nodiscard]] bool claim_has_room() const {
+        return now() + kSendDeadline + kTransportDrainAllowance + kClaimMargin <=
+               claimed_at_ + kClaimTtl;
+    }
+
     /// What steps 3 to 8 of the attempt came to: Stop ends the attempt (a refusal was written, or
     /// no send is possible).
     enum class BeforeSend { Proceed, Stop };
@@ -328,6 +335,10 @@ private:
             spdlog::warn("outbound_sender: request {}: leadership lost before the intent", rec_.id);
             return BeforeSend::Stop;
         }
+        // A send that cannot finish inside its claim is held before anything is written: no
+        // intent audit row, no attempt row. The same check runs again after the intent.
+        if (!claim_has_room())
+            return refuse(SendRefusal::ClaimTooShort);
         if (!audit(kIntentAction, "attempted", base_detail()))
             return refuse(SendRefusal::AuditUnavailable);
         const auto f = fence();
@@ -349,13 +360,13 @@ private:
 
     /// Steps 9 to 14.
     void send_and_settle() {
-        // 9. Pre-send recheck. The claim must still cover the whole send, its drain wait and the
-        // margin; a failure leaves an attempt row with no byte sent, and the claim expires into
-        // needs_resolution (conservative, documented).
+        // 9. Pre-send recheck, the second look at the claim (the first is before the intent). The
+        // claim must still cover the whole send, its drain wait and the margin; a failure leaves
+        // an attempt row with no byte sent, and the claim expires into needs_resolution
+        // (conservative, documented).
         const bool leading = deps_.leader_ok && deps_.leader_ok();
         const bool stopping = deps_.stop_requested && deps_.stop_requested();
-        const bool room = now() + kSendDeadline + kTransportDrainAllowance + kClaimMargin <=
-                          claimed_at_ + kClaimTtl;
+        const bool room = claim_has_room();
         if (!leading || stopping || !room) {
             spdlog::warn("outbound_sender: request {}: not sent after the intent (leader={} "
                          "stop={} claim_room={})",

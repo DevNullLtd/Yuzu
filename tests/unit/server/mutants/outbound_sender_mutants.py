@@ -111,6 +111,8 @@ MUTANTS = [
     ("26-late-result-skipped-without-a-fence", "outbound_sender.cpp", [
         ("            count_stale();\n            record_late(spec);\n            return;\n        }\n        const auto settled",
          "            return;\n        }\n        const auto settled")]),
+    ("27-pre-intent-claim-room-check-removed", "outbound_sender.cpp", [
+        ("        if (!claim_has_room())\n            return refuse(SendRefusal::ClaimTooShort);\n", "")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
