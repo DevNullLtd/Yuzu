@@ -52,7 +52,7 @@ TEST_CASE("cert coverage: a run-time token the table does not hold gives no Reas
     CHECK_FALSE(sc::reason_from("because"));
     CHECK_FALSE(sc::reason_from("Absent"));
     CHECK_FALSE(sc::reason_from("more_reasons"));
-    const sc::Reason lit = "permission_denied"; // a literal is checked when it compiles
+    const sc::Reason lit = "permission_denied"; // checked when this runs (not a constant evaluation); a table token
     CHECK(lit == *sc::reason_from(std::string("permission_denied")));
 }
 

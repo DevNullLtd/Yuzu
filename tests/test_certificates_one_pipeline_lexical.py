@@ -12,7 +12,15 @@ reached by indirection is not caught):
   3. every token of the closed reason table (kReasons in cert_coverage.hpp) has an emit site: a quoted spelling or a
      use of its `reason::` constant outside the table and the constant's own definition, or a refusal token the
      walk takes from the shared volume plan (`to_token(r.reason)`). The README's list is the table element for
-     element (tests/test_certificates_definition.py), so a token cannot be listed there and emitted nowhere.
+     element (tests/test_certificates_definition.py), so a token cannot be listed there and emitted nowhere;
+  4. the other way: every quoted token at a place a Reason is built from a literal, in the certificate sources and the
+     certificate unit tests (tests/unit/test_cert*.cpp), is a token of kReasons. `Reason`'s constructor is constexpr, so
+     only a constant evaluation of an unknown literal fails to compile; any other one compiles and stops the process at
+     its first use. This check is the build-time net for those. It is BEST EFFORT and lexical: it knows the shapes
+     REASON_SITES lists (a `CoverageState::x, "tok"` pair, `Reason{"tok"}` / `Reason("tok")`, `Reason x = "tok"`, a
+     `Reason x[] = {...}` list, `ended_in(s, "tok")`, `.partial("tok")` / `.note("tok")`, `.reason = "tok"`, and a
+     ternary of two literals after a `CoverageState::x,`); a literal reaching a Reason parameter in any other shape, or
+     a token built at run time, is not seen (a run-time token goes through reason_from, which refuses an unknown one).
 A definition is a function named so whose parameter list is followed by a body.
 The self-test plants each forbidden spelling, each second definition and a table token with no emit site and
 requires each be named.
@@ -113,10 +121,45 @@ def unemitted_reasons(texts: dict[str, str], plan_text: str) -> list[str]:
     ]
 
 
+# the places a Reason is built from a literal (check 4); each group holds one token or a list of quoted tokens
+REASON_SITES = [
+    re.compile(r'CoverageState::\w+\s*,\s*"(\w*)"'),
+    re.compile(r'CoverageState::\w+\s*,\s*[^,;{}]*?\?\s*[^,;{}]*?"(\w*)"\s*:\s*[^,;{}]*?"(\w*)"'),
+    re.compile(r'\bReason\s*[{(]\s*"(\w*)"'),
+    re.compile(r'\bReason\s+\w+\s*(?:=|\{)\s*"(\w*)"'),
+    re.compile(r'\bReason\s+\w+\[\]\s*=\s*\{([^}]*)\}'),
+    re.compile(r'\bended_in\([^,()]+,\s*"(\w*)"'),
+    re.compile(r'\.(?:partial|note)\(\s*(?:[\w:]+\s*,\s*)?"(\w*)"'),
+    re.compile(r'\.reason\s*=\s*"(\w*)"'),
+]
+
+
+def unlisted_reasons(texts: dict[str, str], table_text: str) -> list[str]:
+    """The quoted tokens at a Reason construction site (REASON_SITES) that are not in kReasons. `texts` maps a file
+    name to its lexed text (comments removed, strings kept); `table_text` is cert_coverage.hpp's."""
+    table = _TABLE.search(table_text)
+    if not table:
+        return ["cert_coverage.hpp: no kReasons table found"]
+    listed = set(re.findall(r'"(\w+)"', table.group(1))) | {""}
+    errs: set[str] = set()  # one site can match two shapes
+    for name, text in sorted(texts.items()):
+        flat = re.sub(r"\s+", " ", text)
+        for pattern in REASON_SITES:
+            for m in pattern.finditer(flat):
+                for group in m.groups():
+                    for tok in re.findall(r'"([^"]*)"', group) if '"' in group else [group]:
+                        if tok not in listed:
+                            errs.add(f"{name}: reason {tok!r} is built from a literal but is not in kReasons "
+                                        "(add it to the table and the README, or use a token of the table)")
+    return sorted(errs)
+
+
 def scan() -> list[str]:
     texts = {p.name: lexh.lex(p.read_text(errors="replace")) for p in _cert_sources()}
     plan = lexh.lex(PLAN_REASONS.read_text(errors="replace"))
-    return check(_paths([AGENTS]), _cert_sources()) + unemitted_reasons(texts, plan)
+    tests = {p.name: lexh.lex(p.read_text(errors="replace")) for p in sorted((ROOT / "tests/unit").glob("test_cert*.cpp"))}
+    return (check(_paths([AGENTS]), _cert_sources()) + unemitted_reasons(texts, plan)
+            + unlisted_reasons({**texts, **tests}, texts["cert_coverage.hpp"]))
 
 
 def self_check() -> list[str]:
@@ -158,6 +201,26 @@ def self_check() -> list[str]:
     commented = {"cert_coverage.hpp": table, "user.hpp": lexh.lex('emit("seen"); // "named" "planned"\n')}
     if len(unemitted_reasons(commented, "")) != 2:
         errs.append("self-check: counted a token named only in a comment")
+    # check 4: each site shape with a token outside the table is named; the same shapes with table tokens are not
+    shapes = [
+        'SourceStatus{CoverageState::partial, "{t}"}',
+        'f(cd::CoverageState::inaccessible, ok ? "seen" : "{t}");',
+        'x = Reason{"{t}"};',
+        'Reason("{t}")',
+        'inline constexpr Reason r = "{t}";',
+        'const sc::Reason all[] = {"seen", "{t}"};',
+        'return ended_in(CoverageState::partial, "{t}");',
+        'tally.partial("{t}");',
+        'g.reason = "{t}";',
+    ]
+    for shape in shapes:
+        if unlisted_reasons({"user.hpp": shape.replace("{t}", "seen")}, table):
+            errs.append(f"self-check: named a table token in {shape!r}")
+        got = unlisted_reasons({"user.hpp": shape.replace("{t}", "bogus_token")}, table)
+        if len(got) != 1 or "'bogus_token'" not in got[0]:
+            errs.append(f"self-check: did not name an unlisted token in {shape!r}: {got}")
+    if unlisted_reasons({"user.hpp": lexh.lex('// Reason{"bogus_token"}\nint x;\n')}, table):
+        errs.append("self-check: named a token in a comment")
     return errs
 
 

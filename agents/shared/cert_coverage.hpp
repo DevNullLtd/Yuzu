@@ -7,10 +7,12 @@
  * `not_attempted` (a source the action chose not to read: a gap) and `continuing` (a source the slice cut with
  * nothing unread: not a gap). `is_gap` is a total function of the state alone; there is no reason exception.
  *
- * REASONS. One closed table. `Reason` is a token of it: built from a literal it is checked when the literal is
- * evaluated at compile time (a table or static_assert with an unknown token does not compile; elsewhere an unknown
- * literal stops the process at its first use, never an empty or invented reason); a run-time token goes through `reason_from`, which answers nothing for a token
- * the table does not hold, so the caller states its fallback.
+ * REASONS. One closed table. `Reason` is a token of it. Its literal constructor is constexpr: an unknown literal in a
+ * constant evaluation (a constexpr table, a static_assert) does not compile, and an unknown literal anywhere else
+ * compiles and stops the process at its first use, before any row carries it, never an empty or invented reason. The
+ * build-time net for those is lexical and best effort: check 4 of tests/test_certificates_one_pipeline_lexical.py
+ * holds every quoted token at a known Reason construction shape to this table. A run-time token goes through
+ * `reason_from`, which answers nothing for a token the table does not hold, so the caller states its fallback.
  *
  * TALLY. A source reports every distinct reason it met, in first-met order, each with its count when it met it more
  * than once, up to kMaxTallyReasons distinct ones, a further one standing for itself as `more_reasons`.
@@ -91,9 +93,10 @@ inline constexpr std::array<std::string_view, 73> kReasons = {
 /// Reached only by a literal that is not in kReasons: add it to the table.
 [[noreturn]] inline void unknown_reason_token() noexcept { std::abort(); }
 
-/// A token of the closed table, or empty (no reason). A literal not in the table stops the process (or the compile,
-/// when evaluated at compile time): the constructor is constexpr, not consteval, because MSVC refuses a consteval
-/// converting constructor in a braced initializer of a non-constexpr function (C7595).
+/// A token of the closed table, or empty (no reason). A literal not in the table fails the compile only when the
+/// constructor is constant-evaluated; any other call compiles and stops the process when it runs (the lexical gate's
+/// check 4 is the build-time net for those). The constructor is constexpr, not consteval, because MSVC refuses a
+/// consteval converting constructor in a braced initializer of a non-constexpr function (C7595).
 class Reason {
 public:
     constexpr Reason() noexcept = default;
