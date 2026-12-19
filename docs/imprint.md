@@ -322,8 +322,9 @@ batches, a `volume_replaced` gap row recorded and its walk begun again as the ba
   warm (deadline 60,000 ms); a stamp, worst of 20, 0.61 ms (deadline 10,000 ms); a 1 GiB hash at duty 50 33.3 s
   and 33.6 s; a directory of 100,000 names 1.17 s raw listing, and 604.7 s for the baseline's enumeration of the
   tree holding it (103,609 entries over 260 steps, duty-paced); `ImprintDb::open` of a 3.5 GB store of
-  10,700,000 files 362.8 s against the 515 s deadline computed for that size (a ratio of 1.42, below four times),
-  and the slowest store call, `evict_coldest` of 1,000 names, 4.93 s against its 30 s deadline. Linux (one WSL2
+  10,700,000 files 362.8 s against the 515 s deadline computed for that size (a ratio of 1.42, below four times;
+  owner ruling 2026-12-19: the ratio stays recorded as measured, the constant is unchanged and the integrity check
+  alone was not timed), and the slowest store call, `evict_coldest` of 1,000 names, 4.93 s against its 30 s deadline. Linux (one WSL2
   host, ext4 on a virtual disk, root): a page of 50,000 names, worst of 10, 178 ms warm and 228 ms cold; a
   directory of 100,000 names 584 ms warm and 616 ms cold in three pages; a stamp, worst of 50,000, 13.3 ms warm
   and 2.1 ms cold; a 1 GiB hash at duty 50, worst of 3, 27.4 s warm and 27.5 s cold, and 27.3 s under a cgroup

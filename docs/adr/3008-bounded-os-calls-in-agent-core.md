@@ -410,8 +410,9 @@ at duty 50, a 1 GiB file, 33.3 s and 33.6 s in two runs; a directory of 100,000 
 two pages of 50,000, and 604.7 s for the baseline's enumeration of the tree holding it (real boundary, duty-paced
 with real naps, 103,609 entries over 260 steps). Store calls at the default 4 GiB budget, on a store filled to
 10,700,000 files (a 3.5 GB file): `ImprintDb::open`, integrity check included, 362.8 s against the 515 s deadline
-computed for that file size (a ratio of 1.42, below four times); the slowest store call, `evict_coldest` of a batch
-of 1,000, 4.93 s against its 30 s deadline.
+computed for that file size (a ratio of 1.42, below four times). Owner ruling 2026-12-19: the ratio stays recorded as
+measured and the constant is unchanged; the integrity check alone was not timed. The slowest store call, `evict_coldest`
+of a batch of 1,000, 4.93 s against its 30 s deadline.
 
 Measurement on Linux (2026-12-18, one Linux host: WSL2, ext4 on a virtual disk, root, debug build, load average 0.4 at
 the start and the Windows run above going on beside it; a probe program, not committed; "cold" is the guest's page
