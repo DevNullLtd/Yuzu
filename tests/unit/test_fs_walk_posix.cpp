@@ -2417,3 +2417,69 @@ TEST_CASE("fs_walk_posix: an error while a kept pass continues leaves nothing ke
 }
 
 #endif // !_WIN32
+
+TEST_CASE("fs_walk_posix: a refused mount given with a trailing or a doubled slash is refused as the collapsed one is",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    for (const char* n : {"a", "b", "plain"}) {
+        REQUIRE(fs::create_directories(t.root / n));
+        write_file(t.root / n / "z.jar", "Z");
+    }
+    const std::string root = t.root.string();
+    for (const bool doubled : {false, true}) {
+        const auto spelled = [&](const char* name) { return doubled ? root + "//" + name : root + "/" + name + "/"; };
+        CAPTURE(doubled);
+        PosixFsOptions opts;
+        opts.respelled = {spelled("b")}; // `b` is also a respelled mount, in the spelling it is refused in
+        std::vector<std::string> log;
+        const PosixFs fs({spelled("a"), spelled("b")}, [&log](const std::string& p) { log.push_back(p); }, opts);
+        const auto touched = [&](const std::string& mount) {
+            return std::ranges::any_of(
+                log, [&](const std::string& p) { return p == mount || p.starts_with(mount + "/"); });
+        };
+
+        // the parent's listing types `a` a network mount with no gap, `b` as the gap other_device; neither is stat'ed
+        const auto listing = fs.list(root, 100);
+        REQUIRE_FALSE(listing.error);
+        for (const auto& e : listing.entries) {
+            CAPTURE(e.name);
+            if (e.name == "a") {
+                CHECK(e.type == Type::network_mount);
+                CHECK_FALSE(e.gap.has_value());
+            } else if (e.name == "b") {
+                CHECK(e.gap == std::optional{fsr::GapCause::other_device});
+            } else {
+                CHECK(e.type == Type::dir);
+            }
+        }
+        // entering either is the hop refusal, and nothing under either is opened
+        CHECK(fs.list(root + "/a", 100).error);
+        CHECK(fs.list(root + "/b", 100).error);
+        CHECK_FALSE(fs.open_file(root + "/a/z.jar").has_value());
+        CHECK_FALSE(touched(root + "/a"));
+        CHECK_FALSE(touched(root + "/b"));
+        // control: the plain directory lists and is recorded
+        CHECK_FALSE(fs.list(root + "/plain", 100).error);
+        CHECK(std::ranges::find(log, root + "/plain") != log.end());
+    }
+}
+
+TEST_CASE("fs_walk_posix: a folded mount given with a trailing slash is the hop refusal and a network_mount gap",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    for (const char* n : {"c", "plain"}) {
+        REQUIRE(fs::create_directories(t.root / n));
+        write_file(t.root / n / "z.jar", "Z");
+    }
+    const std::string root = t.root.string();
+    PosixFsOptions opts;
+    opts.folded_mounts = {root + "/c/"};
+    std::vector<std::string> log;
+    const PosixFs fs({}, [&log](const std::string& p) { log.push_back(p); }, opts);
+    const auto listing = fs.list(root, 100);
+    REQUIRE_FALSE(listing.error);
+    for (const auto& e : listing.entries)
+        CHECK(e.gap == (e.name == "c" ? std::optional{fsr::GapCause::network_mount} : std::nullopt));
+    CHECK(fs.list(root + "/c", 100).error);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == root + "/c" || p.starts_with(root + "/c/"); }));
+}

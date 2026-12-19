@@ -315,6 +315,13 @@ static_assert(errno_rows_unique(kReadStatusRows));
                : std::nullopt;
 }
 
+// One refused mount in the spelling a path is compared in: collapsed (`//` and `.` go, a trailing slash goes, "/" stays).
+// A relative entry can match no absolute path and is kept as given. The hop sets of PosixFs and judged_mounts store it.
+[[nodiscard]] inline std::string kept_spelling(const std::string& mount) {
+    const std::string spelled = local_path::posix_spelling(mount, {}, /*resolve_dotdot=*/false);
+    return spelled.empty() ? mount : spelled;
+}
+
 // The refused mounts as open_checked judges them: each absolute entry in the same collapsed spelling as the path
 // it is compared with (`//` and `.` collapse, a trailing slash goes, "/" stays), then folded as above, with the
 // spelling its ".." resolve to (dotdot_resolved) and, on macOS, the Data volume's other spelling of each. A relative
@@ -336,10 +343,11 @@ static_assert(errno_rows_unique(kReadStatusRows));
 #endif
     };
     for (const auto& m : mounts) {
-        const std::string spelled = local_path::posix_spelling(m, {}, /*resolve_dotdot=*/false);
-        add(spelled.empty() ? m : spelled);
-        if (const auto resolved = spelled.empty() ? std::nullopt : dotdot_resolved(spelled))
-            add(*resolved);
+        const std::string kept = kept_spelling(m);
+        add(kept);
+        if (kept.starts_with('/')) // a relative entry names no mount
+            if (const auto resolved = dotdot_resolved(kept))
+                add(*resolved);
     }
     return out;
 }
@@ -439,9 +447,10 @@ struct PosixFsOptions {
     // network, FUSE or pseudo one before a name is read: a mount that appeared after the caller's mount list.
     bool judge_listed_fs{false};
     // Mount spellings no hop, listed entry or match may name, compared in the judged spelling (NFC and case folded on
-    // macOS), on top of the exact `network_mounts`.
+    // macOS), on top of the `network_mounts`, which are compared in their collapsed spelling.
     std::vector<std::string> folded_mounts;
-    // Entries of `network_mounts` (file_search::Unit::respelled) a listing names as a gap instead of as the mount.
+    // Entries of `network_mounts` (file_search::Unit::respelled) a listing names as a gap instead of as the mount, in
+    // the same collapsed spelling.
     std::vector<std::string> respelled;
 };
 
@@ -540,13 +549,16 @@ class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
                      PosixFsOptions opts = {})
-        : mounts_(network_mounts.begin(), network_mounts.end()), judged_(posix_detail::judged_mounts(network_mounts)),
-          log_(std::move(log)), opts_(std::move(opts)) {
+        : judged_(posix_detail::judged_mounts(network_mounts)), log_(std::move(log)), opts_(std::move(opts)) {
         if (!opts_.read_dir)
             opts_.read_dir = [](DIR* d) { return ::readdir(d); };
+        // The three sets keep their own input ranges; each stores the one collapsed spelling a path is compared in.
+        for (const auto& m : network_mounts)
+            mounts_.insert(posix_detail::kept_spelling(m));
         for (const auto& m : opts_.folded_mounts)
-            folded_.insert(posix_detail::judged_spelling(m));
-        respelled_.insert(opts_.respelled.begin(), opts_.respelled.end());
+            folded_.insert(posix_detail::judged_spelling(posix_detail::kept_spelling(m)));
+        for (const auto& m : opts_.respelled)
+            respelled_.insert(posix_detail::kept_spelling(m));
     }
 
     // Opens `path` (absolute) one component at a time from "/". Never a path-string open below "/".
@@ -1076,7 +1088,7 @@ private:
     // kMaxPositionDepth + 1 in all (a Position names at most kMaxPositionDepth directories).
     static constexpr std::size_t kMaxHeld = yuzu::shared::file_search::kMaxPositionDepth;
 
-    std::unordered_set<std::string> mounts_; // exact, as given: the hop and entry tests of the walk
+    std::unordered_set<std::string> mounts_; // the network mounts, collapsed (kept_spelling): the hop and entry tests of the walk
     std::vector<std::string> judged_;        // the same, in the spelling open_checked judges a path in
     std::unordered_set<std::string> folded_; // options.folded_mounts, judged: the hop and entry tests of the walk
     std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (in mounts_)
