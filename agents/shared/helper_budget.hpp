@@ -8,13 +8,13 @@
 // the action budget does (4 x 30 s already equals a 120 s action budget); the plugins use 2.
 //
 // A hash that was skipped or timed out is NEVER reported as an empty string (which also means
-// "unreadable", "not a regular file", and on the processes macOS leg "over the cap"):
+// "unreadable" and "not a regular file"):
 // it carries `hash_unavailable:timeout` (a helper was started and did not finish, or was refused)
 // or `hash_unavailable:skipped` (not started: the cap or the action budget was already reached). An
 // image over the byte cap carries `hash_unavailable:too_large` on procfetch (Linux and macOS) and
-// processes (Linux and Windows). An image that changed while it was read carries `hash_unavailable:changed`, and one
-// on a filesystem whose stamp does not move with every write carries
-// `hash_unavailable:unverifiable_filesystem` (stable_hash_field). Pure; no OS calls.
+// processes (Linux, macOS and Windows). An image that changed while it was read carries
+// `hash_unavailable:changed`, and one on a filesystem whose stamp does not move with every write carries
+// `hash_unavailable:unverifiable_filesystem` (stable_hash_field: processes on Linux and macOS). Pure; no OS calls.
 #pragma once
 
 #include "bounded_wait.hpp"
@@ -34,9 +34,9 @@ inline constexpr const char* kHashUnavailableUnverifiable = "hash_unavailable:un
 
 /// The causes a row may carry after `hash_unavailable:`: `timeout` and `skipped` come from a bounded
 /// helper, and the Windows `procfetch` leg adds `not_examined` (a policy refusal), `not_regular`
-/// and `unreadable` (the open or read failed). `procfetch` (Linux and macOS) and `processes` (Linux and
-/// Windows) emit `too_large` (an image over the 512 MiB cap: refused, never truncated); `processes` on
-/// macOS gives an empty hash for it. No leg emits `access_denied` today.
+/// and `unreadable` (the open or read failed). `procfetch` (Linux and macOS) and `processes` (Linux,
+/// macOS and Windows) emit `too_large` (an image over the 512 MiB cap: refused, never truncated).
+/// No leg emits `access_denied` today.
 /// The Linux `processes` leg also emits `pid_reused`, `pid_unverified` and `pid_exited` (a pid recycled, unverifiable or gone between
 /// the name read and the end of the hash; Linux only, Windows and macOS have no such guard).
 /// A leg emits only the causes it can tell apart (its README).
@@ -64,7 +64,7 @@ private:
 
 /// The `hash` field of a row whose image was hashed by hash_fd_stable: the digest for `ok`; a marker for the four
 /// causes a reader of the row can act on (`too_large`, `changed`, `unverifiable_filesystem`, `timeout`); and an
-/// empty string for every other outcome, which is what a failed open or read has always read.
+/// empty string for every other outcome (an open or read that failed, a file that is not regular).
 [[nodiscard]] inline std::string stable_hash_field(const StableHash& hashed) {
     using enum DescriptorHashOutcome;
     switch (hashed.outcome) {
