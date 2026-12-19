@@ -2,3 +2,5 @@
 36 22 0:31 / /outer rw - overlay overlay rw,lowerdir=/inner/l,upperdir=/u2,workdir=/w2
 35 22 0:30 / /inner rw - overlay overlay rw,lowerdir=/mnt/nfs/l,upperdir=/u1,workdir=/w1
 30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw
+37 22 0:32 / /cycle-a rw - overlay overlay rw,lowerdir=/cycle-b/l,upperdir=/u3,workdir=/w3
+38 22 0:33 / /cycle-b rw - overlay overlay rw,lowerdir=/cycle-a/l,upperdir=/u4,workdir=/w4
