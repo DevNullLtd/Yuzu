@@ -25416,7 +25416,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     yuzu::server::ApprovalManager& appr = *appr_bundle;
 
     static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
-    REQUIRE(registry.classify("file_search", "search").has_value());
+    REQUIRE(registry.classify("files", "search").has_value());
     const auto has_permission = [](std::string_view, std::string_view,
                                    yuzu::server::authz::Operation) { return true; };
 
@@ -25467,7 +25467,7 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
     const auto arguments = [](const std::string& root, const std::string& cursor,
                               const std::string& approval_id,
                               const std::string& agent = "dev-1") {
-        nlohmann::json a = {{"plugin", "file_search"},
+        nlohmann::json a = {{"plugin", "files"},
                             {"action", "search"},
                             {"agent_ids", nlohmann::json::array({agent})},
                             {"params", {{"root", root}, {"pattern", "*.bin"}}}};
@@ -25690,7 +25690,8 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
 
 // #8891: a covered read whose stored rows are Forensics-tier is refused up front, before any ticket
 // exists, when the caller cannot read those rows (the approval would be spent on results they
-// cannot see). Keyed on the catalogue row, so it covers file_search.search and certificates.walk.
+// cannot see). Keyed on the catalogue row, so it covers certificates.walk; files.search
+// stores ordinary rows and is not refused here.
 TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before any ticket for a "
           "caller without Forensics:Read",
           "[mcp][pg][integration][execute][security][approval][continuation]") {
@@ -25750,9 +25751,17 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
         return body.contains("error") && body["error"]["code"] == code &&
                body["error"]["data"].value("reason", "") == reason;
     };
-    const std::pair<const char*, const char*> kCovered[] = {{"file_search", "search"},
-                                                            {"certificates", "walk"}};
+    const std::pair<const char*, const char*> kCovered[] = {{"certificates", "walk"}};
 
+    SECTION("an ordinary covered read mints a ticket for a caller the Forensics resolver denies") {
+        ts.forensics_for_test.viewer();
+        const auto body = call("files", "search");
+        INFO(body.dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"].contains("approval_id"));
+        CHECK(appr.pending_count() == 1);
+        CHECK(dispatched == 0);
+    }
     SECTION("a caller the Forensics resolver denies mints nothing, for every covered row") {
         ts.forensics_for_test.viewer();
         for (const auto& [plugin, action] : kCovered) {
@@ -25765,13 +25774,13 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
     SECTION("an approved, unspent ticket recalled after the grant is gone is refused and not consumed") {
         ts.forensics_for_test.admin();
-        const auto minted = call("file_search", "search");
+        const auto minted = call("certificates", "walk");
         REQUIRE(minted.contains("error"));
         const std::string approval_id = minted["error"]["data"]["approval_id"].get<std::string>();
         REQUIRE(appr.approve(approval_id, "reviewer-bob", "").has_value());
 
         ts.forensics_for_test.viewer();
-        CHECK(refused_with(call("file_search", "search", approval_id),
+        CHECK(refused_with(call("certificates", "walk", approval_id),
                            yuzu::server::mcp::kPermissionDenied, "forensics_read_required"));
         const auto row = appr.get(approval_id);
         REQUIRE(row.has_value());
@@ -25780,22 +25789,24 @@ TEST_CASE("MCP C8 continuation: a covered Forensics-tier read is refused before 
     }
     SECTION("an Unknown resolver answer is a retryable internal error and mints nothing") {
         ts.forensics_for_test.unknown();
-        const auto body = call("file_search", "search");
+        const auto body = call("certificates", "walk");
         INFO(body.dump());
         CHECK(refused_with(body, yuzu::server::mcp::kInternalError, "forensics_tier_unresolved"));
         CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
         CHECK(appr.pending_count() == 0);
     }
-    SECTION("a row with no continuation still mints for the same caller, and a reader mints for both") {
+    SECTION(
+        "a row with no continuation still mints for the same caller, and a reader mints for the "
+        "covered row") {
         ts.forensics_for_test.viewer();
-        CHECK(call("file_search", "package_files")["error"]["code"] ==
+        CHECK(call("files", "package_files")["error"]["code"] ==
               yuzu::server::mcp::kApprovalRequired);
         CHECK(appr.pending_count() == 1);
 
         ts.forensics_for_test.admin();
         for (const auto& [plugin, action] : kCovered)
             CHECK(call(plugin, action)["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
-        CHECK(appr.pending_count() == 3);
+        CHECK(appr.pending_count() == 2);
     }
 }
 
@@ -25842,7 +25853,7 @@ TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when
         },
         "supervised");
 
-    const nlohmann::json args = {{"plugin", "file_search"},
+    const nlohmann::json args = {{"plugin", "files"},
                                  {"action", "search"},
                                  {"agent_ids", nlohmann::json::array({"dev-1"})},
                                  {"params", {{"root", "/data"}}}};
@@ -31817,6 +31828,29 @@ TEST_CASE("MCP operator surface: set_plugin_secret seals a REAL row (proven by d
         CHECK(d.find(plaintext) == std::string::npos);
 }
 
+TEST_CASE("MCP operator surface: set_plugin_kill_switch refuses a plugin or action no capability "
+          "row names, as the REST route does",
+          "[pg][mcp][integration][operator_surface]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, operator_surface_plugincfg_tpl);
+    PluginConfigPgWired w{db.dsn()};
+    McpTestServer ts;
+    ts.plugin_config_store_for_test = &w.store;
+    ts.start();
+
+    for (const char* arguments : {R"({"plugin":"file_search","enabled":false})",
+                                  R"({"plugin":"files","action":"no_such","enabled":false})"}) {
+        CAPTURE(arguments);
+        auto res = ts.call(std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":)") +
+                           R"({"name":"set_plugin_kill_switch","arguments":)" + arguments + "}}");
+        REQUIRE(res);
+        CHECK(res->body.find("no capability row names this plugin or action") != std::string::npos);
+    }
+    for (const auto& row : ts.audit_log) // refused before the attempted row
+        CHECK_FALSE(row.starts_with("plugin_config.kill_switch.set|"));
+    CHECK(w.store.action_allowed("file_search", "search"));
+    CHECK(w.store.action_allowed("files", "no_such"));
+}
+
 TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginConfigStore::"
           "action_allowed() — the real dispatch-gate decision, not just the echoed response",
           "[pg][mcp][integration][operator_surface]") {
@@ -31827,12 +31861,12 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
     ts.start();
 
     // Baseline: no row yet -> the fail-closed dispatch gate reads "not killed".
-    CHECK(w.store.action_allowed("firewall", "block"));
+    CHECK(w.store.action_allowed("firewall", "rules"));
 
     yuzu::test::LogCapture logs;
     auto off_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"set_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block","enabled":false,"reason":"incident 99"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules","enabled":false,"reason":"incident 99"}}})");
     logs.stop();
     REQUIRE(off_res);
     CHECK(logs.text().find("covers a protective action") == std::string::npos); // ordinary pair: no warning
@@ -31847,14 +31881,14 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
 
     // The proof: the REAL fail-closed chokepoint every dispatch caller
     // shares — not a re-read through get_plugin_kill_switch — now says no.
-    CHECK_FALSE(w.store.action_allowed("firewall", "block"));
+    CHECK_FALSE(w.store.action_allowed("firewall", "rules"));
     // A different action under the same plugin is unaffected (action-level
     // scoping, not a plugin-wide side effect).
     CHECK(w.store.action_allowed("firewall", "quarantine"));
 
     auto get_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules"}}})");
     REQUIRE(get_res);
     auto get_payload = operator_surface_payload(get_res);
     CHECK(get_payload["enabled"] == false);
@@ -31862,11 +31896,11 @@ TEST_CASE("MCP operator surface: set_plugin_kill_switch actually flips PluginCon
 
     auto on_res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"set_plugin_kill_switch",)"
-        R"("arguments":{"plugin":"firewall","action":"block","enabled":true,"reason":"resolved"}}})");
+        R"("arguments":{"plugin":"firewall","action":"rules","enabled":true,"reason":"resolved"}}})");
     REQUIRE(on_res);
     // Flipped back — proven directly against the same chokepoint again, not
     // by trusting the tool's own success response.
-    CHECK(w.store.action_allowed("firewall", "block"));
+    CHECK(w.store.action_allowed("firewall", "rules"));
 
     REQUIRE(ts.audit_log.size() == 7);
     CHECK(ts.audit_log[0] == "plugin_config.kill_switch.set|attempted");
@@ -62575,7 +62609,7 @@ std::int64_t wf_epoch_now() {
 // refuse the gated pair from a given call index on.
 struct WfMcpFx {
     std::string ro_id;    // os_info.os_version, approval_mode auto
-    std::string gated_id; // filesystem.create_temp (ExecuteGate::AdminOrApproval), approval_mode auto
+    std::string gated_id; // files.create_temp (ExecuteGate::AdminOrApproval), approval_mode auto
     std::vector<std::string> step_ids;
     int run_calls{0};
     int dispatches{0};
@@ -62630,7 +62664,7 @@ struct WfMcpFx {
             return *id;
         };
         ro_id = make("wf-ro", "os_info", "os_version");
-        gated_id = make("wf-gated", "filesystem", "create_temp");
+        gated_id = make("wf-gated", "files", "create_temp");
         step_ids = {ro_id, gated_id};
         api = std::make_shared<yuzu::server::test::FnWorkflowApi>(
             yuzu::server::test::FnWorkflowApi::ListFn{},
@@ -62752,7 +62786,7 @@ struct WfMcpFx {
             const int n = authorize_calls++;
             if (on_authorize)
                 on_authorize(n);
-            if (deny_gated_from && n >= *deny_gated_from && plugin == "filesystem")
+            if (deny_gated_from && n >= *deny_gated_from && plugin == "files")
                 return std::unexpected(yuzu::server::detail::DispatchDenial{
                     deny_reason.value_or(
                         yuzu::server::detail::DispatchDenialReason::ApprovalRequired),
@@ -62975,7 +63009,7 @@ TEST_CASE("MCP execute_workflow: the ticket binds the ordered step effects; a st
     const auto minted = appr.get(approval_id);
     REQUIRE(minted.has_value());
     CHECK(minted->scope_expression.starts_with(
-        R"(effect=["workflow",2,["os_info.os_version","filesystem.create_temp"],")"));
+        R"(effect=["workflow",2,["os_info.os_version","files.create_temp"],")"));
     CHECK(minted->scope_expression.find("\n{") != std::string::npos);
 
     // An editor repoints step 1 at another pair (same plugin, so the caller may run either).
@@ -63087,7 +63121,7 @@ TEST_CASE("MCP execute_workflow: a step repointed after the ticket check but bef
     REQUIRE(fx.authorize_calls == 2);
     fx.on_authorize = [&](int n) {
         if (n == 4)
-            WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+            WfMcpFx::repoint(store, fx.gated_id, "files", "list");
     };
     auto recall = ts.call(wf_exec_call(wf_recall_args(approval_id), 2));
     REQUIRE(recall);
@@ -63122,7 +63156,7 @@ TEST_CASE("MCP execute_workflow: a step repointed mid-run is not sent, is audite
         -> std::expected<std::string, std::string> {
         ++fx.run_calls;
         (void)fn(fx.step_ids[0], "[]", "{}");
-        WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+        WfMcpFx::repoint(store, fx.gated_id, "files", "list");
         const auto late = fn(fx.step_ids[1], "[]", "{}");
         // The refusal is PERMANENT: the engine must not retry it with sleeps.
         REQUIRE_FALSE(late.has_value());
@@ -64585,7 +64619,7 @@ TEST_CASE("MCP execute_workflow: publishes the legacy workflow.executed once for
             -> std::expected<std::string, std::string> {
             ++fx.run_calls;
             (void)fn(fx.step_ids[0], "[]", "{}");
-            WfMcpFx::repoint(store, fx.gated_id, "filesystem", "list");
+            WfMcpFx::repoint(store, fx.gated_id, "files", "list");
             (void)fn(fx.step_ids[1], "[]", "{}");
             return std::string{"exec-1"};
         };
@@ -74367,11 +74401,10 @@ struct FileSearchJobFakes {
             calls.push_back("cancel");
             return Runner::CancelResult{"cancelled", "cancelled", cancel_changes};
         };
-        d.ports.results = [this](const std::string&, const std::string&,
-                                 const yuzu::server::ForensicsVisibility&,
-                                 const yuzu::server::ResultsRequest&, yuzu::server::ForensicsSurface,
-                                 const Runner::Origin&)
-            -> std::expected<Store::ResultsPage, std::string> {
+        d.ports.results =
+            [this](const std::string&, const std::string&, const yuzu::server::authz::VisibleSet&,
+                   const yuzu::server::ResultsRequest&, std::string_view,
+                   const Runner::Origin&) -> std::expected<Store::ResultsPage, std::string> {
             calls.push_back("results");
             return page;
         };

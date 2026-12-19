@@ -99,6 +99,11 @@ MUTANTS = [
     ("20-store-error-read-as-no-connection", "outbound_enqueue_service.cpp", [
         ("connection.error() == ConnectionError::NotFound ? E::UnknownConnection\n                                                                      : E::Unavailable",
          "E::UnknownConnection")]),
+    ("23-read-degrade-never-counted", "outbound_request_store.cpp", [
+        ("metrics->counter(kDegradeMetric, {{\"reason\", reason}}).increment();", "(void)reason;")]),
+    ("24-get-query-error-not-counted", "outbound_request_store.cpp", [
+        ("failure(res, \"read failed\"));\n        count_degrade(metrics_, kReasonQueryError);",
+         "failure(res, \"read failed\"));")]),
 ]
 WIRING_MUTANTS = [
     ("21-request-store-not-reset-before-connection-store",

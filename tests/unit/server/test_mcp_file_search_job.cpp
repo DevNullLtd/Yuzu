@@ -3,7 +3,6 @@
 
 #include "file_search_job_api.hpp"
 #include "file_search_job_rules.hpp"
-#include "forensics_read_audit.hpp"
 #include "instruction_execute.hpp"
 #include "mcp_file_search_job.hpp"
 #include "mcp_jsonrpc.hpp"
@@ -42,8 +41,6 @@ using yuzu::server::ConsumeFailure;
 using yuzu::server::ConsumePrecondition;
 using yuzu::server::FileSearchJobRunner;
 using yuzu::server::FileSearchJobStore;
-using yuzu::server::ForensicsSurface;
-using yuzu::server::ForensicsVisibility;
 using yuzu::server::ResultsRequest;
 using yuzu::server::StoreReadError;
 using yuzu::server::SubmitError;
@@ -80,7 +77,8 @@ struct Rig {
     std::optional<auth::Session> second; ///< the second resolution; unset = the same session
     bool resolves = true;                ///< false: the second resolution answers nothing
     bool perm_admits = true;
-    int visibility_asks = 0;
+    int gate_asks = 0;       ///< how many times the Response:Read gate was asked
+    bool read_admits = true; ///< its answer
     std::vector<Row> rows;
     bool audit_ok = true;
     std::string audit_fails_on; ///< a row of this result does not persist (empty: none)
@@ -98,7 +96,7 @@ struct Rig {
     std::expected<FileSearchJobStore::JobView, std::string> view_answer{FileSearchJobStore::JobView{}};
     std::expected<FileSearchJobStore::ResultsPage, std::string> results_answer{
         FileSearchJobStore::ResultsPage{}};
-    ForensicsVisibility visibility{authz::VisibleSet{}};
+    authz::VisibleSet read_scope{std::nullopt}; ///< the gate's device scope; nullopt = all
 
     std::vector<std::string> calls; ///< port names, in call order
     struct CreateCall {
@@ -115,7 +113,8 @@ struct Rig {
         std::string job_id;
         std::string actor;
         ResultsRequest request;
-        ForensicsSurface surface;
+        authz::VisibleSet devices;
+        std::string surface;
     };
     std::vector<ResultsCall> results_calls;
 
@@ -178,10 +177,10 @@ struct Rig {
             return cancel_answer;
         };
         d.ports.results = [this](const std::string& id, const std::string& actor,
-                                 const ForensicsVisibility&, const ResultsRequest& rq,
-                                 ForensicsSurface surface, const FileSearchJobRunner::Origin&) {
+                                 const authz::VisibleSet& devices, const ResultsRequest& rq,
+                                 std::string_view surface, const FileSearchJobRunner::Origin&) {
             calls.push_back("results");
-            results_calls.push_back({id, actor, rq, surface});
+            results_calls.push_back({id, actor, rq, devices, std::string(surface)});
             return results_answer;
         };
         return d;
@@ -197,9 +196,11 @@ struct Rig {
                         return std::nullopt;
                     return second ? *second : session;
                 },
-                .forensics = [this] {
-                    ++visibility_asks;
-                    return visibility;
+                .response_scope = [this]() -> authz::FleetReadGate {
+                    ++gate_asks;
+                    if (!read_admits)
+                        return {};
+                    return {.admitted = true, .scope = read_scope, .session = session};
                 }};
     }
 
@@ -479,7 +480,7 @@ TEST_CASE("mcp file search job: an unwired dependency is an internal error with 
          {"mint", [](tools::Deps& d, tools::Caller&) { d.ports.mint = nullptr; }}},
         {{"view", [](tools::Deps& d, tools::Caller&) { d.ports.view = nullptr; }}},
         {{"results", [](tools::Deps& d, tools::Caller&) { d.ports.results = nullptr; }},
-         {"forensics", [](tools::Deps&, tools::Caller& c) { c.forensics = nullptr; }}},
+         {"read gate", [](tools::Deps&, tools::Caller& c) { c.response_scope = nullptr; }}},
         {{"cancel", [](tools::Deps& d, tools::Caller&) { d.ports.cancel = nullptr; }}}};
     const auto tool_list = all_tools();
     for (std::size_t i = 0; i < tool_list.size(); ++i) {
@@ -646,18 +647,21 @@ TEST_CASE("mcp file search job: status and cancel ask as the session and answer 
                              {"changed", true}});
 }
 
-TEST_CASE("mcp file search job: results asks the resolver once and reads the MCP page",
-          "[mcp][file_search_job]") {
+TEST_CASE(
+    "mcp file search job: results asks Response:Read once and reads the MCP page in its scope",
+    "[mcp][file_search_job]") {
     Rig rig;
     // Device text is data: a bidirectional override, a NUL and bytes that are not UTF-8.
     const std::string text = std::string("a\xe2\x80\xae") + '\0' + "\xff";
     rig.results_answer = FileSearchJobStore::ResultsPage{{entry("a1", text, text, 0)}, true};
+    rig.read_scope = authz::VisibleSet{{std::string("a1")}};
     const auto out = rig.run(&tools::results, job_args());
     REQUIRE(out.has_value());
     CHECK(out->ok);
-    CHECK(rig.visibility_asks == 1);
+    CHECK(rig.gate_asks == 1);
     REQUIRE(rig.results_calls.size() == 1);
-    CHECK(rig.results_calls.front().surface == ForensicsSurface::kMcp);
+    CHECK(rig.results_calls.front().surface == "mcp");
+    CHECK(rig.results_calls.front().devices == rig.read_scope);
     CHECK(rig.results_calls.front().request.page_bytes == fsj::kMcpResultsPageBytes);
     CHECK(rig.results_calls.front().request.limit == fsj::kResultsDefaultRows);
     CHECK(rig.results_calls.front().actor == "alice");
@@ -670,9 +674,16 @@ TEST_CASE("mcp file search job: results asks the resolver once and reads the MCP
 
     CHECK_FALSE(rig.run(&tools::results, json{{"job_id", "job-1"}, {"limit", 0}})->ok);
     CHECK(rig.counted("invalid_request") == 1.0);
-    rig.results_answer = std::unexpected(std::string("forensics_read_required"));
-    CHECK(rig.run(&tools::results, job_args())->reason == "forensics_read_required");
-    CHECK(rig.counted("forensics_read_required") == 1.0);
+    rig.results_answer = std::unexpected(std::string("not_found"));
+    CHECK(rig.run(&tools::results, job_args())->reason == "not_found");
+    CHECK(rig.counted("not_found") == 1.0);
+
+    // A refused gate has written its answer: no port is called, so no job is looked up.
+    Rig refused;
+    refused.read_admits = false;
+    CHECK_FALSE(refused.run(&tools::results, job_args()).has_value());
+    CHECK(refused.gate_asks == 1);
+    CHECK(refused.calls.empty());
 }
 
 TEST_CASE("mcp file search job: a port that throws leaves a failure row and an internal error",
@@ -700,9 +711,9 @@ TEST_CASE("mcp file search job: a port that throws leaves a failure row and an i
             boom();
             return {};
         };
-        deps.ports.results = [boom](const std::string&, const std::string&, const ForensicsVisibility&,
-                                    const ResultsRequest&, ForensicsSurface,
-                                    const FileSearchJobRunner::Origin&)
+        deps.ports.results = [boom](const std::string&, const std::string&,
+                                    const authz::VisibleSet&, const ResultsRequest&,
+                                    std::string_view, const FileSearchJobRunner::Origin&)
             -> std::expected<FileSearchJobStore::ResultsPage, std::string> {
             boom();
             return {};

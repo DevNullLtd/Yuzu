@@ -23,8 +23,8 @@ and the rules the queue keeps.
 | `cancelled`, `abandoned` | finished (later release: nothing moves a request here yet) |
 | `expired` | finished unsent: it was not sent before its expiry |
 
-A new request is `pending`, and a `pending` or `retry_wait` request whose expiry has passed becomes
-`expired` with the reason `expired_unsent`. A request that is `sending` never expires: its attempt
+A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
+expiry has passed into `expired` with the reason `expired_unsent`; the sender's tick calls it. A request that is `sending` never expires: its attempt
 finishes first. The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
 request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
 `outbound_request.hpp` and is checked by a test over every pair of states.
@@ -55,8 +55,11 @@ submitters can use the same key, and one cannot learn that another used it. A re
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
 the connection, the registry version and the canonical variable bytes.
 
-- The same key and the same payload returns the first request, with `existing`, whatever its state,
-  and even when the queue is full.
+- The submit checks above run first. If they pass, the same key and the same payload returns the
+  first request, with `existing`, whatever its state, and even when the queue is full. A replay is
+  therefore refused, like any new submit, when its connection has been paused or deleted, or when
+  its definition has been removed from the connection's list or from the build, since the request
+  was accepted.
 - The same key and another payload is refused as `key_conflict`.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
