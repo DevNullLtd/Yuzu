@@ -36,7 +36,9 @@ source text:
     descriptor, stats only the pin and the data descriptor, and calls no write, seek, map, duplicate or
     process call; on Windows the order is the reopen, the volume, the name, the named-stream test and
     then the shared hash body, with the cache asked on the identity of the data stamp alone. The
-    plugin rule for it (`hash_open_descriptor`) is in tests/test_bounded_os_call_lexical.py.
+    plugin rule for it (`hash_open_descriptor`) is in tests/test_bounded_os_call_lexical.py. Its pure header
+    (open_descriptors_hash.hpp) is scanned with the same lists and holds ::read, ::fstat and ::fstatfs once each;
+    both ban every call of the reader's list but the ones they pin by count.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -734,12 +736,19 @@ def win_self_check(win: str) -> list[str]:
 # through /proc/self/fd/<pin>; macOS: ONE checked open of the vnode path), one reader of the data descriptor per
 # leg, a stat only of the pin and the data descriptor, no write, seek, map, duplicate or process call, and on
 # Windows the order: reopen, the volume, the name, the named-stream test, then the shared hash body.
-HASH_POSIX_BANS = (
+# Every call the reader's list (LINUX_SYSCALLS) bans is banned here too, but the four this TU pins by count (the
+# one open, the one openat, the one readlink of the pin's name, the stat helpers' fstat), and the two copy calls
+# neither list held.
+_HASH_OWN_BANS = (
     ("pread", "pread"), ("preadv", "preadv"), ("mmap", "mmap"), ("lseek", "lseek"), ("write", "write"),
     ("ftruncate", "ftruncate"), ("dup", "dup"), ("dup2", "dup2"), ("dup3", "dup3"), ("fcntl", "fcntl"),
     ("pidfd_getfd", "pidfd_getfd"), ("recvmsg", "recvmsg"), ("ptrace", "ptrace"),
     ("process_vm_readv", "process_vm_readv"), ("task_for_pid", "task_for_pid"), ("read", "read"),
 )
+HASH_PINNED_SYSCALLS = {"open", "openat", "readlink", "fstat"}
+HASH_POSIX_BANS = _HASH_OWN_BANS + tuple(
+    entry for entry in (*LINUX_SYSCALLS, ("sendfile", "sendfile"), ("copy_file_range", "copy_file_range"))
+    if entry[0] not in HASH_PINNED_SYSCALLS and entry not in _HASH_OWN_BANS)
 HASH_WORD_BANS = (
     (r"ReadFile\w*", "ReadFile"), (r"SetFilePointer\w*", "SetFilePointerEx"),
     (r"MapViewOfFile\w*", "MapViewOfFileEx"), (r"CreateFileMapping\w*", "CreateFileMappingW"),
@@ -774,6 +783,8 @@ HASH_OPEN_DATA = re.compile(r"::\s*open\s*\(\s*own_path\s*\(\s*\)\s*\.\s*c_str\s
 HASH_OPEN_CHECKED = re.compile(r"\bopen_checked_detail\s*\(")
 HASH_OPEN_CHECKED_PATH = re.compile(r"\bopen_checked_detail\s*\(\s*path_\s*\)")
 HASH_OWN_PATH = re.compile(r'"/proc/self/fd/"')
+HASH_READLINK = re.compile(r"(?<![\w.>])readlink\s*\(")
+HASH_READLINK_PIN = re.compile(r"::\s*readlink\s*\(\s*own_path\s*\(\s*\)\s*\.\s*c_str\s*\(\s*\)\s*,")
 HASH_PROC_PID_ALLOWED = {"PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE", "PROC_PIDFDVNODEPATHINFO"}
 HASH_RUSAGE_ALLOWED = {"RUSAGE_INFO_V0"}
 HASH_LIBPROC_CALL = {
@@ -800,6 +811,22 @@ HASH_WIN_HASH = re.compile(r"win::detail::hash_held_file_on_worker\s*\(\s*own\s*
 HASH_WIN_LOOKUP = re.compile(r"g_action_cache\.lookup\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)\s*\)")
 HASH_WIN_REMEMBER = re.compile(r"g_action_cache\.remember\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)"
                                r"\s*,\s*hex\s*\)")
+
+# The hash's pure header (agents/shared/open_descriptors_hash.hpp) holds the three OS calls the TU's shared flow
+# needs, each written once: the retrying read, the stat and the filesystem-magic read. It is not a member of
+# SHARED (the reader's rules would ban them); it is scanned with the hash TU's lists instead, and its own
+# allowance is pinned by count. `read(buf, len)` is its caller's reader, a template parameter and no OS call.
+HASH_SHARED = "agents/shared/open_descriptors_hash.hpp"
+HASH_SHARED_HELD = ("read", "fstat", "fstatfs")
+HASH_SHARED_BANS = tuple(
+    entry for entry in (*HASH_POSIX_BANS, *(e for e in LINUX_SYSCALLS if e[0] in HASH_PINNED_SYSCALLS))
+    if entry[0] not in HASH_SHARED_HELD)
+HASH_SHARED_CALLS = re.compile(rf"(?<![\w.>])({alternatives(HASH_SHARED_BANS)})\s*\(")
+HASH_SHARED_STATS = re.compile(
+    rf"(?<![\w.>])({alternatives(tuple(e for e in HASH_STAT_NAMES if e[0] not in HASH_SHARED_HELD))})\s*\(")
+HASH_SHARED_ANY = {name: re.compile(rf"(?<![\w.>]){name}\s*\(") for name in HASH_SHARED_HELD}
+HASH_SHARED_QUALIFIED = {name: re.compile(rf"(?<![\w.>])::\s*{name}\s*\(") for name in HASH_SHARED_HELD}
+HASH_SHARED_READER = re.compile(r"(?<![\w.>:])read\s*\(\s*buf\s*,\s*len\s*\)")
 
 
 def hash_findings(hash_tu: str) -> list[str]:
@@ -853,6 +880,8 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(HASH_OPEN_PIN, "the pin is an O_PATH open of the held fd entry")
     once(HASH_OPEN_DATA, "the data open is a non-blocking read-only open through the pin's /proc/self/fd name")
     once(HASH_OWN_PATH, "the data open's name is /proc/self/fd/<pin>", code)
+    once(HASH_READLINK, "one readlink call, the memfd test's")
+    once(HASH_READLINK_PIN, "the one readlink reads the link text of the pin's /proc/self/fd name")
     once(HASH_OPEN_CHECKED, "one checked open of the macOS vnode path")
     once(HASH_OPEN_CHECKED_PATH, "the macOS data open is the checked open of the vnode path the pin named")
 
@@ -924,6 +953,9 @@ def hash_self_check(hash_tu: str) -> list[str]:
          "non-blocking read-only open"),
         ("a data open that can block", swap("O_RDONLY | O_NONBLOCK", "O_RDONLY"), "non-blocking read-only open"),
         ("another own path", swap('"/proc/self/fd/"', '"/proc/self/cwd/"'), "/proc/self/fd/<pin>"),
+        ("a second readlink", add("::readlink(p, b, n);"), "one readlink call"),
+        ("a readlink of another path", swap("::readlink(own_path().c_str()", "::readlink(path_.c_str()"),
+         "link text of the pin's"),
         ("a second checked open", add("sh::fs_walk::PosixFs{}.open_checked_detail(other);"), "one checked open"),
         ("a checked open of another path", swap("open_checked_detail(path_)", "open_checked_detail(other_)"),
          "vnode path the pin named"),
@@ -992,6 +1024,100 @@ def hash_self_check(hash_tu: str) -> list[str]:
             'const char* x = "write( ptrace( OpenProcess";\n'
     if hash_findings(hash_tu + quiet) != hash_findings(hash_tu):
         errs.append("self-check: flagged a comment or a literal in the hash TU")
+    return errs
+
+
+def hash_shared_findings(header: str) -> list[str]:
+    """The hash header's call shapes. The argument is its source text; comments are not matched."""
+    out = []
+    code = lex(header)
+    ident = lex(header, keep_strings=False)
+    for pattern in (BANS, HASH_WORDS, HASH_FLAGS):
+        for m in pattern.finditer(ident):
+            out.append(f"{HASH_SHARED}: names {m.group(1)}")
+    for m in HASH_SHARED_CALLS.finditer(ident):
+        out.append(f"{HASH_SHARED}: calls {m.group(1)} (the header holds ::read, ::fstat and ::fstatfs once each)")
+    for m in HASH_SHARED_STATS.finditer(ident):
+        out.append(f"{HASH_SHARED}: stats a descriptor itself ({m.group(1)}): only ::fstat and ::fstatfs, once each")
+    for m in MACH_INCLUDE.finditer(code):
+        out.append(f"{HASH_SHARED}: includes <{m.group(1)}>")
+    for m in PROC_PID.finditer(ident):
+        out.append(f"{HASH_SHARED}: names the libproc flavour {m.group(0)}: libproc is the TU's")
+    for m in RUSAGE.finditer(ident):
+        out.append(f"{HASH_SHARED}: names the rusage flavour {m.group(0)}: libproc is the TU's")
+    for m in LIBPROC_NAME.finditer(ident):
+        out.append(f"{HASH_SHARED}: names {m.group(1)}: libproc is the TU's")
+    for m in FOREIGN_RIGHT.finditer(code):
+        out.append(f"{HASH_SHARED}: names {m.group(1)}: only {WIN_TU} reaches another process's handles")
+    if FOREIGN_SOURCE.search(ident):
+        out.append(f"{HASH_SHARED}: duplicates a handle from another process: only {WIN_TU} may")
+    # Its own allowance, pinned by count: ::read once (and read(buf, len), its caller's reader, once), ::fstat once,
+    # ::fstatfs once.
+    for name in HASH_SHARED_HELD:
+        total = len(HASH_SHARED_ANY[name].findall(ident))
+        want = 2 if name == "read" else 1
+        if total != want:
+            out.append(f"{HASH_SHARED}: calls {name} {total} times (the header holds ::read, ::fstat and "
+                       f"::fstatfs once each, and read(buf, len) is its caller's reader)")
+        if len(HASH_SHARED_QUALIFIED[name].findall(ident)) != 1:
+            out.append(f"{HASH_SHARED}: ::{name} must be written once, qualified")
+    if len(HASH_SHARED_READER.findall(ident)) != 1:
+        out.append(f"{HASH_SHARED}: read(buf, len) must be written once, the reader its caller passed")
+    return out
+
+
+def hash_shared_self_check(header: str) -> list[str]:
+    """Every planted mutant of the hash header must be flagged."""
+    def add(text: str):
+        return lambda src: src + "\n" + text + "\n"
+
+    def swap(old: str, new: str):
+        def apply(src: str) -> str:
+            if old not in src:
+                raise AssertionError(f"self-check anchor {old!r} not found")
+            return src.replace(old, new, 1)
+        return apply
+
+    mutants = [
+        ("a second ::read", add("::read(fd, b, n);"), "calls read 3 times"),
+        ("a bare read of a descriptor", add("read(fd, b, n);"), "calls read 3 times"),
+        ("the read made unqualified", swap("::read(fd, buf, len)", "read(fd, buf, len)"), "::read must be written once"),
+        ("no read of a descriptor", swap("::read(fd, buf, len)", "0"), "calls read 1 times"),
+        ("another reader of the caller's", swap("const long long n = read(buf, len);", "const long long n = read(buf, len + 1);"), "the reader its caller passed"),
+        ("a second ::fstat", add("::fstat(fd, &st);"), "calls fstat 2 times"),
+        ("no ::fstat", swap("::fstat(fd, &st)", "0"), "calls fstat 0 times"),
+        ("a second ::fstatfs", add("::fstatfs(fd, &sf);"), "calls fstatfs 2 times"),
+        ("no ::fstatfs", swap("::fstatfs(fd, &sf)", "0"), "calls fstatfs 0 times"),
+        ("a Mach include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("a libproc flavour", add("int f = PROC_PIDLISTFDS;"), "libproc flavour PROC_PIDLISTFDS"),
+        ("a rusage flavour", add("int f = RUSAGE_INFO_V0;"), "rusage flavour RUSAGE_INFO_V0"),
+        ("a libproc call", add("proc_pidinfo(1, PROC_PIDLISTFDS, 0, 0, 0);"), "names proc_pidinfo"),
+        ("a duplication from another process",
+         add("::DuplicateHandle(process, h, GetCurrentProcess(), &d, 0, FALSE, 0);"), "from another process"),
+    ]
+    mutants += [(f"the right {right}", add(f"auto r = {right};"), f"{right}: only") for right in FOREIGN_RIGHTS]
+    mutants += [(f"the banned name {sample}", add(f"auto x = {sample};"), f"names {sample}") for _, sample in BAN_NAMES]
+    mutants += [(f"the banned name {sample}", add(f"auto x = {sample};"), f"names {sample}")
+                for _, sample in HASH_WORD_BANS]
+    mutants += [(f"a qualified call of {sample}", add(f"::{sample}(fd, b, n);"), f"calls {sample} (")
+                for _, sample in HASH_SHARED_BANS]
+    mutants += [(f"a bare call of {sample}", add(f"{sample}(fd, b, n);"), f"calls {sample} (")
+                for _, sample in HASH_SHARED_BANS]
+    mutants += [(f"a qualified call of {sample}", add(f"::{sample}(fd, &st);"), f"stats a descriptor itself ({sample})")
+                for sample, _ in HASH_STAT_NAMES if sample not in HASH_SHARED_HELD]
+    mutants += [(f"the write flag {sample}", add(f"int f = {sample};"), f"names {sample}")
+                for _, sample in HASH_FLAG_NAMES]
+    errs = []
+    got = hash_shared_findings(header)
+    if got:
+        errs.append(f"self-check: the real hash header is not clean: {got}")
+    for name, mutate, expected in mutants:
+        if not any(expected in f for f in hash_shared_findings(mutate(header))):
+            errs.append(f"self-check: did not flag the hash header mutant: {name}")
+    quiet = "// ::open(fd); pread(fd); mmap(0); CreateFileW(p); O_RDWR; ::read(fd, b, n);\n" \
+            'const char* x = "write( ptrace( OpenProcess ::fstat(";\n'
+    if hash_shared_findings(header + quiet) != hash_shared_findings(header):
+        errs.append("self-check: flagged a comment or a literal in the hash header")
     return errs
 
 
@@ -1413,7 +1539,7 @@ def plugin_texts() -> dict[str, str]:
 
 
 def main() -> int:
-    missing = [p for p in (TU, WIN_TU, HASH_TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    missing = [p for p in (TU, WIN_TU, HASH_TU, HASH_SHARED, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
     if missing:
         print(f"FAIL: not found, the gate would pass vacuously: {missing}")
         return 1
@@ -1425,14 +1551,15 @@ def main() -> int:
     shared = {p: read(p) for p in SHARED}
     win = read(WIN_TU)
     hash_tu = read(HASH_TU)
+    hash_header = read(HASH_SHARED)
     others = agent_texts()
     if not others:
         print("FAIL: no agent source duplicates a handle: the repo-wide rule would pass vacuously")
         return 1
     errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win) + hash_findings(hash_tu)
-            + scope_findings(shared, others)
+            + hash_shared_findings(hash_header) + scope_findings(shared, others)
             or self_check(tu, public, shared) + win_self_check(win) + hash_self_check(hash_tu)
-            + scope_self_check(shared))
+            + hash_shared_self_check(hash_header) + scope_self_check(shared))
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0
