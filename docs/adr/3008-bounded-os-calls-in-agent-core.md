@@ -93,9 +93,22 @@ call together.
   listings, each counted until its duplicate is closed. A parked thread is never joined, holds only its
   own state and its duplicate, ends when the OS answers, and nothing waits for it at process exit. A
   handle is duplicated only once a probe thread can take it, and that thread, not the slot's worker,
-  closes the duplicate (D3): closing one can block for as long as the query could. The listing's worker
+  closes the duplicate (D3): closing one can block for as long as the operation that holds the object
+  (a pipe or a socket with a read pending, a file another process locked), which the agent cannot bound.
+  That was measured on duplicates of a probe program's own handles, with the longest wait ending when the
+  owning process ended; it was not measured on a duplicate the reader made. The listing's worker
   releases the slot as usual. This is an exception to "at most one thread per function is ever
   abandoned" for this function only.
+- Update (2026-12-18, ADR-3012): `hash_open_descriptor` on Windows runs one more kind of job on that
+  lane, the reopen of a handle: one duplicate of another process's File handle, one attribute-only
+  `ReOpenFile` of it (`FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`, no data right), then the duplicate is closed
+  on the probe thread. The lane's registry is the listing's, so the cap of 32 parked threads and the
+  same-object comparison cover both, and an ask takes its place from the registry before any job exists:
+  the parked threads and the asks in flight are counted together under the registry's lock, so two lanes
+  cannot park past the cap. The stall wait `kDescriptorReopenStall` is 1000 ms and is held under
+  `kDescriptorHashBaseDeadline` by a `static_assert`, so a reopen that does not answer reads `stalled`, not a
+  driver timeout; it has not yet been measured alone (D6). A handle of an object a parked probe holds is not
+  duplicated again: it reads `stalled`. The exception above covers this function too.
 
 ### D3. The worker owns every resource
 
@@ -112,6 +125,12 @@ call together.
   handles on Windows are owned by the probe thread that queries each, never by the slot's worker or the
   caller: every duplicate is closed on a probe thread, so a close that blocks holds that thread, counted
   against the cap of D2, and not the slot.
+- Update (2026-12-18, ADR-3012): the duplicate `hash_open_descriptor` makes of another process's handle
+  on Windows is owned by the probe thread of the reopen and closed there before the answer is posted. What
+  the answer carries is the agent's own file object, opened with attribute rights only: the worker owns it
+  from then on, every later handle of the hash (the data reopen made from it) is the worker's, and each is
+  closed on the worker's thread inside its body before the slot is freed. A reopen whose answer comes too
+  late is closed where it was made. No handle of another process is held once the reopen has answered.
 
 ### D4. Reporting
 
@@ -208,6 +227,16 @@ call together.
   and open spellings in `win_held_file.hpp`, which makes the duplicate and opens nothing of its own. The gate is
   a best-effort lexical pin on the spellings it lists: a numeric mask, or a right reached through a macro or a
   variable, is not seen.
+- The gate allow-lists no plugin for `hash_open_descriptor`: the file that first names it adds itself to the
+  gate, on purpose, in the change that adds the consumer. A plugin that spells one of its test seams
+  (`open_descriptor_hash_seam.hpp`, `hash_open_descriptor_for_test`, `hash_pinned_source_for_test`) is refused,
+  and over `open_descriptor_hash.hpp` and `open_descriptor_hash.cpp` the gate refuses a default argument or a
+  `std::function` on the exported function and on `hash_held_file_on_worker`, the body it shares with
+  `hash_file_handle_bounded`. Over
+  `open_descriptor_hash.cpp` it also pins the calls the POSIX legs make (one `open`, one `openat`, one
+  `O_PATH`, one `O_RDONLY`, the two reads on the data descriptor and no other read, write, seek, map, lock or
+  control call) and the order of the Windows leg's steps (volume, trusted volume, name, stream, reopen, own
+  handle, refusal, hash, with the cache passed only for a non-zero action token).
 
 ### D6. Deadline sizing
 
@@ -352,6 +381,109 @@ administrator with the debug privilege and 5,859 ms as LocalSystem, of which 5,5
 22 stuck objects, and later listings by the administrator's process took 104 to 439 ms. The 30,000 ms deadline is
 5.1 times the worst first listing at that wait. With a 1,000 ms stall wait the first listing took 21,318 and
 22,358 ms. A host that measures a healthy listing over 7,500 ms raises the constant.
+
+`yuzu::agent::hash_open_descriptor` (`agents/core/include/yuzu/agent/open_descriptor_hash.hpp`, ADR-3012) is the
+SHA-256 of the regular file behind one descriptor of another process, on Linux, macOS and Windows. It has a slot
+of its own and runs under D1 to D4.
+
+| Function (`yuzu::agent`) | Header | Constants | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `hash_open_descriptor` | `open_descriptor_hash.hpp` | `kDescriptorHashBaseDeadline`, `kDescriptorHashFloorBytesPerSecond`, `kDescriptorHashDeadlineCeiling`, `kDescriptorHashByteCeiling`, through `descriptor_hash_deadline(size)` | 2000 ms plus the file size at 4 MiB/s, at most 130,000 ms; a request's byte limit is clamped to 512 MiB | `g_descriptor_hash_slot` | the wait for the slot and the whole hash of one file (below) |
+
+The deadline is read before the driver is asked, so a call queued behind another hash spends its own deadline, and it
+is clamped to the ceiling before it becomes a time point; a zero or negative one starts no body and answers
+`TimedOut`. The byte ceiling is the image-hash cap already in use (512 MiB), and a `static_assert` ties the longest
+deadline to it at the floor rate (2000 ms plus 128,000 ms is under 130,000 ms), so one hash holds the slot for at most the
+longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`.
+
+One deadline covers, on Linux, the held `/proc/<pid>` directory, the start stamp of the process, the `O_PATH` pin of
+the descriptor (which grants no right to read it) with its `fstat`, `fstatfs` and link text, the one data open of
+`/proc/self/fd/<pin>` (`O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, a new open file description, so the target's file
+position and flags are untouched), the cache lookup and the 64 KiB reads with a stat before and one after; on macOS, the
+start stamp, the one libproc vnode record of the descriptor, the one data open of the record's path by the checked
+opener (`PosixFs::open_checked_detail`: no link followed at any hop, the opened file's filesystem judged on the descriptor)
+and the same reads and stats, with dataless materialisation switched off for the worker's thread from before the first
+libproc call to after the last read (a switch that fails is `failed` before anything is asked); on Windows, the system
+handle snapshot, the process binding, the one duplicate and the one attribute-only reopen on a probe thread (D2 update),
+the checks of the agent's own handle (the volume is NTFS, the name is the file's default data stream), then the held-file
+hash body, which makes its own data reopen from that handle (`FILE_READ_DATA`, full sharing), takes the stamp, asks the
+cache, reads in 64 KiB chunks and takes the stamp again.
+
+The worker owns every descriptor and handle it opens (D3) and the caller gets copied values: an outcome, the digest, the
+bytes read, the stamp of the file as it was hashed and whether the digest came from the cache. A call that did not
+complete is never an empty success.
+
+What is refused before the first byte is read, in this order: a process that is not the one listed (`pid_reused`; the
+start stamp is checked first, and nothing else is asked), a descriptor that is not open (`descriptor_closed`), anonymous
+memory (`memfd`), a named stream or a named fork of a file (`named_stream`: on Windows the agent's own handle's name
+carries a `:stream` part, and on macOS the path carries a named-fork component), anything that is not a regular file
+(`not_regular`: a directory, pipe, socket or device is never opened for its data), a descriptor that names another object
+than the listing saw (`descriptor_reused`, from the listing's inode; Windows handle values name no inode, so the listing's
+`expected_object_id` is not checked there), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file
+over the request's limit (`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
+cloud placeholder is `placeholder` and is never read, and on Windows a file another holder opened without read sharing is
+`sharing_violation`, refused at the data reopen with `ERROR_SHARING_VIOLATION` and no digest. The data open's stat must equal
+the pin's: a swap between the two is `changed`. After the read the stat is taken again, and a digest is given only when it
+equals the stat before and the bytes read are the size the file had; otherwise the answer is `changed` and no digest.
+
+The filesystems whose stamp is trusted to move with every write, and the basis of each:
+
+| OS | Trusted | Basis |
+|---|---|---|
+| Linux | ext2, ext3 and ext4 (statfs magic `0xEF53`), xfs, btrfs, f2fs, zfs | the filesystem's documented sub-second inode times; ext2, ext3 and an ext4 with small inodes keep whole seconds, which the whole-second rule covers |
+| macOS | `apfs` (the filesystem type name) | APFS keeps nanosecond times |
+| Windows | `NTFS` (the volume's own file system name) | NTFS keeps 100 ns times; a same-size write through the owner's handle was seen to move both times (Residuals) |
+
+Overlayfs, tmpfs, FAT, ReFS, HFS+ and every network and FUSE filesystem are off the list and read
+`unverifiable_filesystem`: none has been measured, and one is added only when a measurement shows that its stamp moves with
+every write. A hash of a file on an excluded filesystem is the refusal, never a digest of unproven stability. The whole-second
+rule: a stamp whose modification and change times both have no sub-second part is believed only when its change time is at
+least `kWholeSecondSettle` (2 s) behind the wall clock; a fresher stamp, or one dated after the clock, is `changed` with no
+read, because a second write inside the same second would leave an equal stamp. Once the change time is two seconds old, every
+later write is stamped in a later second and the check after the read sees it.
+
+The cache is keyed on the identity of the file the data open returned (device, id, size, modification and change time),
+never on a descriptor number or a path, and belongs to one action: a request carries an action token, a different token empties
+it before it is asked, and a request with token 0 neither reads nor writes it. It is asked at one point only, after every
+refusal above and the data open's own checks and before the first read, so a hit never skips an answer a read would have
+given; a hit is `ok` with no byte read and `from_cache` set. It stores only `ok`. On Windows it is asked inside the held-file
+hash body, after the admission and the data reopen.
+
+Residuals, stated as they are:
+
+- A same-size rewrite that lands inside one timestamp tick of the volume, between the stamp before the read and the stamp
+  after it, leaves an equal stamp and is not seen. The owner accepts this residual. The tick is the stamp resolution of the
+  filesystem (D6 measurement below).
+- A write through a shared mapping of the file need not move its times until the pages are flushed, so a mapped writer can
+  change bytes the hash reads without moving the stamp.
+- On Windows a holder with the right to write attributes can set the file's times, the change time included, back to an
+  earlier value, and the stamp then equals the earlier one.
+- A same-size in-place write through the owner's own open handle moved both the last-write time and the change time at
+  once on the Windows host measured (2026-12-18, one Windows host, OS build 26300, NTFS, an elevated administrator
+  token). The measurement says nothing of a host or a filesystem it did not cover, and LocalSystem was not measured.
+- The data open and the reads can move the file's access time where the filesystem records it; they never move the
+  modification or change time.
+- On Windows a parked duplicate of the owner's handle did not block the owner's delete or rename of the file, except where
+  the owner had opened the file with `FILE_SHARE_NONE`, where it held them until the duplicate was released (measured on the
+  same host and token; ADR-3012 D4). The attribute-only reopen of the agent's own handle asks no data right, so it does not
+  block another holder.
+- One slot serves the whole process: a hash blocked on one volume answers `Abandoned` to every other hash until the OS
+  returns.
+
+Measurement for `hash_open_descriptor`: the hidden case `[open_descriptor_hash_measure]` in
+`tests/unit/test_open_descriptor_hash.cpp` (it runs only when `YUZU_TEST_DESCRIPTOR_HASH_DIR` names a directory) prints, per
+size, the worst healthy call over five runs of 1 MiB and 64 MiB files and three of a 512 MiB file, the stamp resolution of
+the directory's filesystem over 20 writes one millisecond apart, whether a rewrite within one second of the previous one is
+`changed` on a whole-second stamp, and on Windows the time of the reopen alone. The figures are filled in from one lab run per OS and
+stay marked until it is made: Linux [LAB-PENDING: host class, kernel, filesystem, build type, worst healthy 1 MiB, 64 MiB and 512 MiB call],
+macOS [LAB-PENDING: host class, macOS version, build type, worst healthy 1 MiB, 64 MiB and 512 MiB call],
+Windows [LAB-PENDING: host class, OS build, build type, user token and LocalSystem, worst healthy 1 MiB, 64 MiB and 512 MiB call, worst healthy reopen alone].
+Stamp resolution: [LAB-PENDING: filesystem and distinct stamps out of 20, for each of ext4, APFS and NTFS]. Whole-second rule on ext3
+or an ext4 with small inodes: [LAB-PENDING: whether the rewrite within one second read `changed`]. D6 needs
+`kDescriptorHashBaseDeadline` to be at least four times the slowest healthy 1 MiB call, the floor rate at most a quarter of the slowest healthy rate, the
+longest deadline at least four times the slowest healthy 512 MiB call and `kDescriptorReopenStall` at least four times the
+slowest healthy reopen; a constant under that margin is raised in its own commit. Not covered by any figure: a cold file, a spinning disk,
+a loaded volume, a network or FUSE filesystem (refused), and on Windows a non-administrator service account.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
