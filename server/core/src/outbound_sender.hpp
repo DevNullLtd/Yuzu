@@ -1,10 +1,12 @@
 #pragma once
 
 /// @file outbound_sender.hpp
-/// The outbound sender, part 1 (PR 1.6): claims a queued request on the leader, repeats every
-/// send-time check on the claimed row, opens the credential, renders, records a durable send
-/// intent, sends once through the transport, classifies the answer and settles it. It recovers a
-/// claim a crash left behind and does not repeat a mutation whose send may already have started.
+/// The outbound sender (PR 1.6, completed by PR 1.7): claims a queued request on the leader,
+/// repeats every send-time check on the claimed row, opens the credential, renders, records a
+/// durable send intent, sends once through the transport, classifies the answer and settles it. It
+/// recovers a claim a crash left behind and does not repeat a mutation whose send may already have
+/// started. Up to kSenderWorkers workers run at once, but the store hands a connection to one
+/// worker at a time (at most one request `sending` per connection).
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; reauthorise on one
 /// snapshot of the connection; re-validate the row; open the credential; render; prepare and
@@ -13,20 +15,24 @@
 /// and a refusal before it leaves no attempt row. An exception after the intent insert is
 /// ambiguous.
 ///
-/// THIS PR'S RESULT TABLE IS CONSERVATIVE (outbound_sender.cpp, `map_result`): one table for every
-/// guarantee class. Retry-After is not honoured. A not-sent, no-effect, throttled or read-failed
-/// result goes back to retry_wait for every class and is sent again (a read whose send was
-/// ambiguous is repeated too: a read is retry-safe); an ambiguous or effect-assumed mutation goes
-/// to needs_resolution and is never repeated. The per-class handling is PR 1.7.
+/// THE RESULT TABLE (outbound_sender.cpp, `map_result`; docs/outbound-sender.md has it row by
+/// row): delivered and a success whose reference could not be read end `delivered`; a definite
+/// refusal ends `dead`; a refused credential, a throttle, a send that did not reach the vendor and
+/// a vendor answer of no effect wait in retry_wait (backoff, a vendor's Retry-After as a floor);
+/// every ambiguous answer waits in needs_resolution for an operator and is never repeated. There
+/// is no re-send of a class A request in this release: an ambiguous answer is handled as for every
+/// other class.
 ///
 /// Vendor response text never reaches an audit row, a log line, a metric label or an error string:
 /// only fixed reason names and the numeric status class. A request's variables, its caller key,
 /// the credential and the wire key are never logged either.
 ///
-/// The sender does not own its thread: server.cpp runs `tick()` from the `outbound_request.deliver`
-/// job (background_jobs.hpp, FencedLeaderOnly). The leader gate there is the attempt gate; the
-/// correctness fence is in each store write.
+/// The sender does not own the thread it starts on: server.cpp runs `run()` from the
+/// `outbound_request.deliver` job (background_jobs.hpp, FencedLeaderOnly). `run()` starts the other
+/// workers and joins every one of them before it returns. The leader gate there is the attempt
+/// gate; the correctness fence is in each store write.
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -38,11 +44,13 @@
 #include <string>
 #include <string_view>
 
+#include "outbound_backoff.hpp"
 #include "outbound_connection.hpp"
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
 #include "outbound_prepare.hpp"
 #include "outbound_request.hpp"
+#include "outbound_send_pacer.hpp"
 #include "outbound_transport.hpp"
 
 namespace yuzu {
@@ -53,6 +61,10 @@ namespace yuzu::server::outbound {
 
 class DefinitionCatalogue;
 class OutboundRequestStore;
+
+/// Workers `run()` starts by default. A connection holds at most one of them (the claim), so one
+/// backlog cannot take every worker.
+inline constexpr std::size_t kSenderWorkers = 4;
 
 /// Why an attempt ended before a send. Each has a fixed name (the `reason` label of
 /// `yuzu_server_outbound_authorization_refused_total`) and is either a hold (the request goes back
@@ -280,6 +292,12 @@ struct SenderDeps {
     /// value was zeroed and before the request is destroyed, on every path that built one.
     std::function<void(const PreparedRequest&)> wipe_observer;
     yuzu::MetricsRegistry* metrics = nullptr;
+    /// The random source of the backoff jitter. Empty means a process-local generator.
+    JitterFn jitter;
+    /// The least time between two sends to one connection. A test passes zero.
+    std::chrono::milliseconds min_send_interval = kMinSendInterval;
+    /// How many workers `run()` starts (at least one).
+    std::size_t workers = kSenderWorkers;
 };
 
 class OutboundSender {
@@ -301,20 +319,52 @@ public:
     /// die on an exception wraps it.
     std::size_t tick();
 
+    /// The claiming half of tick(): no housekeeping. What the other workers run.
+    std::size_t work();
+
+    /// Runs `deps.workers` workers until the stop flag is set: the calling thread runs the one
+    /// that also does the housekeeping (tick), the others are started here and joined here, so
+    /// no worker outlives this call. A worker idles one second when nothing is due and loops at
+    /// once after a pass that attempted something. A pass that throws is logged and the worker
+    /// carries on.
+    void run();
+
 private:
+    void worker_loop(bool housekeeping);
+    void housekeeping(const LeaderFence& fence);
+    std::size_t claim_loop();
+    [[nodiscard]] bool stopping() const;
     void attempt_one(const RequestRecord& record, std::chrono::steady_clock::time_point claimed);
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
 
     SenderDeps deps_;
     AuditThrottle hold_throttle_; ///< rows for held requests: one per connection and reason
+    JitterFn jitter_fn_; ///< the backoff's random source (deps.jitter, or a process-local one)
+    OutboundSendPacer pacer_;
+    std::atomic<std::int64_t> in_flight_{0};
 };
 
-/// What a classified result does to the request in this PR (the conservative table, one for every
-/// guarantee class). `transport` is what the transport knew: NotSent separates "not_sent" from a
-/// vendor's definite "no_effect". Delivered ends `delivered`; Rejected and AuthFailed end `dead`;
-/// NoEffect, Throttled and ReadFailed wait kRetryHold in retry_wait; Ambiguous and EffectAssumed
-/// wait for an operator in needs_resolution. A value outside the enum is Ambiguous.
-[[nodiscard]] SettleSpec map_result(ContractOutcome outcome, SendOutcome transport);
+/// Everything the result table reads about one answer.
+struct ResultInput {
+    ContractOutcome outcome = ContractOutcome::Ambiguous;
+    SendOutcome transport = SendOutcome::Ambiguous; ///< separates "not sent" from a vendor's "no effect"
+    std::optional<RetryAfter> retry_after;          ///< the vendor's stated wait, when it gave one
+    std::optional<std::string> reference;           ///< the reference the evaluator extracted
+    bool expired = false;                           ///< the request is at or past its own expiry
+    int attempt_no = 1;                             ///< this attempt (1 is the first)
+};
+
+/// What the table decides: how to settle, how long the connection is held in the pacer, and
+/// whether the answer was a throttle (for the counters).
+struct MappedResult {
+    SettleSpec spec;
+    std::chrono::seconds pacer_hold{0};
+    bool throttled = false;
+};
+
+/// The result table (one table for every guarantee class; class A is handled as D). `jitter` is
+/// the backoff's random source. A value outside the enum is Ambiguous.
+[[nodiscard]] MappedResult map_result(const ResultInput& in, const JitterFn& jitter);
 
 /// The status class label of an HTTP status: "2xx", "3xx", "4xx", "5xx" or "none" (no response).
 [[nodiscard]] constexpr std::string_view status_class(int status) noexcept {

@@ -1134,4 +1134,9 @@ OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owe
     return *n;
 }
 
+OutboundRequestStore::Result<AuditOwedPage>
+OutboundRequestStore::list_audit_owed(std::size_t, std::chrono::seconds) const {
+    return AuditOwedPage{}; // red: not implemented
+}
+
 } // namespace yuzu::server::outbound

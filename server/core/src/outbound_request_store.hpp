@@ -126,6 +126,11 @@ public:
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
     /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
     [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
+    /// Up to `limit` (at most kMaxRequestPage) requests whose outcome audit row is owed, oldest
+    /// first: not `sending`, and last changed at least `min_age` ago by the database's clock.
+    /// Never with variables. A row the checked parser refuses is counted, not returned.
+    [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
+                                                        std::chrono::seconds min_age) const;
 
 private:
     void refresh_gauges() const;
