@@ -30,18 +30,76 @@
 # The default pin is DEFAULT_OTP_VERSION in scripts/erlang_toolchain.py; see
 # "Changing the Erlang/OTP pin" in docs/erlang-gateway-build.md.
 #
-# Supported environments: Linux, macOS, WSL2, MSYS2 bash on Windows.
+# Supported environments: Linux, macOS, WSL2, MSYS2 bash on Windows; also
+# sourced from zsh 5.3+ (the macOS login shell) on Linux and macOS.
 # Native cmd.exe / PowerShell are NOT supported — use MSYS2 (CLAUDE.md).
 
+# zsh: the body below is bash/POSIX-sh code (BASH_SOURCE, word-split command
+# substitutions, globs that may match nothing). So when sourced from zsh, this
+# file re-sources itself under `emulate -R sh -c`, which runs it with sh
+# options and restores the caller's zsh options afterwards; PATH changes
+# persist. zsh's $0 is the script path when sourced, so the bash guard below
+# would mistake a zsh `source` for a subprocess run and `exit` the caller's
+# shell: zsh asks $zsh_eval_context instead ("file" = being sourced). The
+# zsh-only syntax is inside eval strings so bash never parses it.
+# The re-entry is recognised only when $_yz_zsh_self names the file zsh is
+# sourcing right now AND sh emulation is active, so a value inherited from the
+# environment can never pick the directory whose erlang_toolchain.py runs;
+# under any other shell the variable is discarded before it is read.
+if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
+    # :P is the real path (symlinks resolved, never `..` stripped as text, which
+    # `:a`/`:A` do first): the inner `.` searches only $path, so a bare name
+    # would not be found again, and `link/../scripts` would name another file.
+    # zsh < 5.3 has no :P; the path is then empty and refused below.
+    eval '_yz_zsh_here=${${(%):-%x}:P}' 2>/dev/null || _yz_zsh_here=
+    if [ -z "$_yz_zsh_here" ] || [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] ||
+       [ "$(builtin emulate)" != sh ]; then
+        case " ${zsh_eval_context[*]:-} " in
+            *" file "*) ;;
+            *)
+                echo "ensure-erlang.sh must be sourced: source scripts/ensure-erlang.sh" >&2
+                exit 1
+                ;;
+        esac
+        # The re-entry re-reads the file, so it must be a readable regular file
+        # (not `source <(...)`) whose real path zsh can resolve (zsh 5.3+, every
+        # parent directory searchable): otherwise say so and leave PATH alone.
+        if [ -z "$_yz_zsh_here" ] || [ ! -f "$_yz_zsh_here" ] || [ ! -r "$_yz_zsh_here" ]; then
+            printf '[ensure-erlang] cannot re-read %s from zsh (it needs zsh 5.3+ and a readable regular file whose real path resolves); PATH is unchanged.\n' "${_yz_zsh_here:-the sourced file}" >&2
+            unset _yz_zsh_here
+            return 0
+        fi
+        unset _yz_zsh_self
+        _yz_zsh_self=$_yz_zsh_here
+        unset _yz_zsh_here
+        # `command .` so a failed re-read (the file vanished mid-source) is not
+        # fatal under sh's special-builtin rules, and `|| true` so it cannot
+        # trip a caller's err_exit/err_return either; +o posix_traps so the
+        # caller's top-level EXIT trap survives; `builtin` skips aliases and
+        # functions named emulate.
+        # Known residual: the file is opened twice, so if a checkout swaps in an
+        # older copy of this script between the two opens, that copy's own
+        # guards run (a pre-zsh-support copy exits the caller).
+        eval 'builtin emulate -R sh +o posix_traps -c "command . \"\$_yz_zsh_self\""' || true
+        unset _yz_zsh_self
+        return 0
+    fi
+    unset _yz_zsh_here
+else
+    unset _yz_zsh_self
+fi
+
 # Refuse to run as a subprocess: PATH mutations would be discarded.
-if [ "${BASH_SOURCE[0]:-$0}" = "${0}" ]; then
+# (Skipped on the zsh re-entry above, where $0 is not the script.)
+if [ -z "${_yz_zsh_self:-}" ] && [ "${BASH_SOURCE[0]:-$0}" = "${0}" ]; then
     echo "ensure-erlang.sh must be sourced: source scripts/ensure-erlang.sh" >&2
     exit 1
 fi
 
-# Bash-only: BASH_SOURCE, shopt, etc. dash/zsh are unsupported.
-if [ -z "${BASH_VERSION:-}" ]; then
-    echo "ensure-erlang.sh requires bash (got: ${SHELL:-unknown})" >&2
+# dash and other shells are unsupported: the body needs bash (BASH_SOURCE,
+# shopt) or the zsh re-entry above.
+if [ -z "${BASH_VERSION:-}" ] && [ -z "${_yz_zsh_self:-}" ]; then
+    echo "ensure-erlang.sh requires bash or zsh (got: ${SHELL:-unknown})" >&2
     return 0 2>/dev/null || true
 fi
 
@@ -51,7 +109,7 @@ fi
 # Every command substitution below ends in `|| true` or `|| var=...`: this
 # file is sourced into callers running `set -euo pipefail`, and a failing
 # substitution in an assignment would kill the caller silently.
-_yz_script_dir=$(dirname "${BASH_SOURCE[0]}")
+_yz_script_dir=$(dirname "${_yz_zsh_self:-${BASH_SOURCE[0]}}")
 _yz_pin_default=$( { sed -n 's/^DEFAULT_OTP_VERSION = "\([^"]*\)".*/\1/p' \
     "$_yz_script_dir/erlang_toolchain.py" 2>/dev/null || true; } | head -n1)
 if [ -z "$_yz_pin_default" ]; then
