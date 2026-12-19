@@ -1521,12 +1521,12 @@ TEST_CASE("adapters rows: the Windows all-ones speed sentinel reads 0, any other
     CHECK(adapters->unknown_speed_column == 2);
     const auto g = live::parse_generic_rows(
         *adapters,
-        "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up\n"
-        "adapter|Wi-Fi 2|-|18446744073709|down\n"
-        "adapter|Odd|-|18446744073710|down\n"
-        "adapter|Odd2|-|184467440737090|down\n"
-        "adapter|tun0|-|0|unknown\n"
-        "adapter|18446744073709|18446744073709|5|up\n");
+        "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up|ethernet\n"
+        "adapter|Wi-Fi 2|-|18446744073709|down|ethernet\n"
+        "adapter|Odd|-|18446744073710|down|other\n"
+        "adapter|Odd2|-|184467440737090|down|other\n"
+        "adapter|tun0|-|0|unknown|tunnel\n"
+        "adapter|18446744073709|18446744073709|5|up|other\n");
     REQUIRE(g.rows.size() == 6);
     CHECK(g.rows[0][2] == "1000");
     CHECK(g.rows[1][2] == "0");              // the sentinel

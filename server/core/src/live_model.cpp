@@ -339,10 +339,12 @@ const std::vector<KindEntry>& kind_table() {
         volumes.rest_v1 = true;
         volumes.slow = true; // see RETRY CLASS above
         add("volumes", std::move(volumes));
-        // Adapters: `adapter|name|mac|speed_mbps|status` on every OS (the name is written through
-        // row_field, so `escaped_rows` is true and a pipe in it stays in the name cell). Windows writes two status rows, matched on the NAME alone because
+        // Adapters: `adapter|name|mac|speed_mbps|status|kind` on every OS. The name is written
+        // through row_field, so `escaped_rows` is true and a pipe in it stays in the name cell. The
+        // declared columns are the first four: the kind (the last cell) is not shown on this card, so
+        // the generic parser cuts it. Windows writes two status rows, matched on the NAME alone because
         // a Linux tun or wireguard device legitimately reads `-|0|unknown` after its name:
-        // `adapter|No adapters found|-|0|unknown` (rc 0) and `adapter|Error enumerating adapters|-|0|unknown`
+        // `adapter|No adapters found|-|0|unknown|-` (rc 0) and `adapter|Error enumerating adapters|-|0|unknown|-`
         // (rc 1, so a device_failed before parsing). Every reachable device has an adapter, so no data
         // row stays a device_error (this also covers a macOS getifaddrs failure, which writes nothing
         // with rc 0, and a Linux network namespace with only loopback). mcp_max_rows 256: a container

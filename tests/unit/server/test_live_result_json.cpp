@@ -537,16 +537,17 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
     }
     SECTION("adapters: rows are data; the Windows status rows are notes and leave no data row") {
         const auto [r, j] = render("adapters",
-                                   "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up\n"
-                                   "adapter|tun0|-|0|unknown\n"); // a tunnel reads `-|0|unknown`: data
+                                   "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up|ethernet\n"
+                                   "adapter|tun0|-|0|unknown|tunnel\n"); // a tunnel reads `-|0|unknown`: data
         CHECK(r.count == 2);
         CHECK(j["columns"] == json::array({"name", "mac", "speed_mbps", "status"}));
         CHECK(j["rows"][1] == json::array({"tun0", "-", "0", "unknown"}));
-        const auto [rn, jn] = render("adapters", "adapter|No adapters found|-|0|unknown\n");
+        const auto [rn, jn] = render("adapters", "adapter|No adapters found|-|0|unknown|-\n");
         CHECK(rn.count == 0);
         CHECK(rn.empty); // every reachable device has an adapter: device_error, not an empty answer
+        // the note is the row cut to the declared columns: the kind cell is not carried
         CHECK(jn["notes"] == json::array({"adapter|No adapters found|-|0|unknown"}));
-        const auto [re, je] = render("adapters", "adapter|Error enumerating adapters|-|0|unknown\n");
+        const auto [re, je] = render("adapters", "adapter|Error enumerating adapters|-|0|unknown|-\n");
         CHECK(re.empty);
         CHECK(je["notes"].size() == 1);
         // A macOS getifaddrs failure writes nothing with rc 0: device_error, never an empty answer.
@@ -556,9 +557,9 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
         // The Windows agent writes UINT64_MAX / 10^6 for an adapter with no link (X1); Linux and macOS
         // write 0 for unknown. The server maps that exact value, golden below, and nothing else.
         const auto [r, j] = render("adapters",
-                                   "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up\n"
-                                   "adapter|Wi-Fi|-|18446744073709|down\n"
-                                   "adapter|Other|-|18446744073710|down\n");
+                                   "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up|ethernet\n"
+                                   "adapter|Wi-Fi|-|18446744073709|down|ethernet\n"
+                                   "adapter|Other|-|18446744073710|down|other\n");
         CHECK(r.count == 3);
         CHECK(j["rows"][0] == json::array({"Ethernet", "AA:BB:CC:DD:EE:FF", "1000", "up"}));
         CHECK(j["rows"][1] == json::array({"Wi-Fi", "-", "0", "down"}));

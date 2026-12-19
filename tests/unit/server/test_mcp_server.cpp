@@ -15045,8 +15045,8 @@ const McpLiveKindCase kMcpLiveKindCases[] = {
      "warning|nothing listening", true},
     {"connections", "network_diag", "connections", "conn|tcp|10.0.0.5|51234|93.184.216.34|443|4321",
      "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
-    {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up", "/rows/0/0",
-     "eth0", "adapter|No adapters found|-|0|unknown", false},
+    {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up|ethernet", "/rows/0/0",
+     "eth0", "adapter|No adapters found|-|0|unknown|-", false},
     {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
      "Home", "connected|none|Not connected|0|none|none", true},
 };
