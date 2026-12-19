@@ -24,7 +24,8 @@
  * description, so the target's file position and descriptor flags are untouched. A descriptor that is not a
  * regular file, names another stream or fork of its file, lives on a filesystem whose stamp does not move with
  * every write, is over the request's limit, or was swapped for another object since the listing is a refusal
- * before any byte is read. A file that changes while it is read is `changed` and has no digest: the stamp is
+ * before any byte is read; the object the listing saw is its object_id (an inode, or on Windows a file index),
+ * and a request that carries none (0) is not checked for a swap. A file that changes while it is read is `changed` and has no digest: the stamp is
  * taken before and after the read and the bytes read must be the size it had.
  *
  * RESIDUALS. The stamp is the file's device, id, size, modification and change time: a same-size rewrite inside
@@ -80,7 +81,7 @@ struct DescriptorHashRequest {
     std::uint32_t pid = 0;
     std::uint64_t start_token = 0;        ///< the listing's ProcessDescriptors::start_token: a different one is pid_reused
     std::uint64_t descriptor = 0;         ///< the descriptor number (Windows: the handle value)
-    std::uint64_t expected_object_id = 0; ///< the listing's object_id (the inode); 0 = not checked
+    std::uint64_t expected_object_id = 0; ///< the listing's object_id (the inode, on Windows the file index); 0 = not checked
     std::uint64_t max_bytes = kDescriptorHashByteCeiling; ///< clamped to kDescriptorHashByteCeiling
     std::uint64_t action_token = 0; ///< scopes the digest cache to one action; 0 = no cache
 };

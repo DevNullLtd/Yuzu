@@ -921,7 +921,17 @@ HASH_WIN_REOPEN = re.compile(r"detail::reopen_descriptor_file\s*\(\s*request\.pi
 HASH_WIN_REOPEN_OK = re.compile(r"if\s*\(\s*reopened\.outcome\s*!=\s*sh::DescriptorHashOutcome::ok\s*\)\s*"
                                 r"return\s+refusal\s*\(\s*reopened\.outcome\s*,")
 HASH_WIN_OWN = re.compile(r"const\s+HANDLE\s+own\s*=\s*reopened\.file\.get\s*\(\s*\)\s*;")
-HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*\)\s*\)\s*return\s+\*refused\s*;")
+HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*\)\s*\)"
+                              r"\s*return\s+\*refused\s*;")
+# The object id the listing saw (0 is not checked) is compared with the file index of the agent's OWN attribute handle,
+# after the volume, name and stream refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
+HASH_WIN_ID = re.compile(
+    r"if\s*\(\s*expected_object_id\s*!=\s*0\s*\)\s*\{\s*BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
+    r"if\s*\(\s*!\s*::\s*GetFileInformationByHandle\s*\(\s*own\s*,\s*&file\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
+    r"sh::DescriptorHashOutcome::failed\s*,\s*static_cast\s*<\s*int\s*>\s*\(\s*::\s*GetLastError\s*\(\s*\)\s*\)\s*\)\s*;\s*"
+    r"const\s+std::uint64_t\s+index\s*=\s*\(\s*std::uint64_t\s*\{\s*file\.nFileIndexHigh\s*\}\s*<<\s*32\s*\)\s*\|\s*"
+    r"file\.nFileIndexLow\s*;\s*if\s*\(\s*index\s*!=\s*expected_object_id\s*\)\s*return\s+refusal\s*\(\s*"
+    r"sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*\}")
 HASH_WIN_HASH = re.compile(r"win::detail::hash_held_file_on_worker\s*\(\s*own\s*,\s*request\.max_bytes\s*,\s*stop_at\s*,"
                            r"\s*nullptr\s*,\s*token\s*!=\s*0\s*\?\s*&cache\s*:\s*nullptr\s*\)")
 HASH_WIN_LOOKUP = re.compile(r"g_action_cache\.lookup\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)\s*\)")
@@ -1011,6 +1021,9 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(HASH_WIN_TRUSTED, "a volume that is not NTFS is unverifiable_filesystem")
     once(HASH_WIN_NAME, "the name of the agent's own handle is asked with FileNameInfo into the fixed buffer")
     once(HASH_WIN_STREAM, "a name that is not the default data stream is named_stream")
+    once(HASH_WIN_ID, "the listing's object id is compared with the file index of the agent's own handle, "
+                      "and a mismatch is descriptor_reused")
+    once(r"\bGetFileInformationByHandle\b", "one file index query")
     once(HASH_WIN_REOPEN, "the reopen is asked with the listing's pid, start token and handle value")
     once(HASH_WIN_REOPEN_OK, "the reopen's answer is judged before its handle is used")
     once(HASH_WIN_OWN, "the agent's own handle is the reopened file's")
@@ -1024,11 +1037,11 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(r"\breopen_descriptor_file\b", "one reopen")
     once(r"\bnames_default_stream\b", "one named-stream test")
     at = [m.start() for m in (HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident), HASH_WIN_NAME.search(ident),
-                              HASH_WIN_STREAM.search(ident), HASH_WIN_REOPEN.search(ident),
+                              HASH_WIN_STREAM.search(ident), HASH_WIN_ID.search(ident), HASH_WIN_REOPEN.search(ident),
                               HASH_WIN_REOPEN_OK.search(ident), HASH_WIN_OWN.search(ident),
                               HASH_WIN_REFUSAL.search(ident), HASH_WIN_HASH.search(ident)) if m]
-    if len(at) == 9 and at != sorted(at):
-        out.append(f"{HASH_TU}: the Windows leg's order is volume, name, named-stream test, then the reopen, its "
+    if len(at) == 10 and at != sorted(at):
+        out.append(f"{HASH_TU}: the Windows leg's order is volume, name, named-stream test, file index, then the reopen, its "
                    "judgment, the own handle's refusals and last the hash body: a named stream is refused before "
                    "the cache and before any data-right open")
     return out
@@ -1046,13 +1059,22 @@ def hash_self_check(hash_tu: str) -> list[str]:
             return src.replace(old, new, count)
         return apply
 
-    refusal = "if (auto refused = refuse_own_handle(own))\n        return *refused;\n"
+    refusal = "if (auto refused = refuse_own_handle(own, request.expected_object_id))\n        return *refused;\n"
 
     def refuse_after_the_hash(src: str) -> str:
         if refusal not in src:
             raise AssertionError("self-check anchor: the own handle's refusals not found")
         return src.replace(refusal, "", 1).replace("DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of",
                                                    refusal + "DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of", 1)
+
+    def id_before_volume(src: str) -> str:
+        """The index compare moved ahead of the volume query: the order the gate refuses."""
+        block = HASH_WIN_ID.search(src)
+        if not block:
+            raise AssertionError("self-check anchor: the file index compare not found")
+        moved = src[:block.start()] + src[block.end():]
+        volume = moved.index("wchar_t volume[MAX_PATH + 1] = {};")
+        return moved[:volume] + block.group(0) + "\n    " + moved[volume:]
 
     mutants = [
         ("a second reader", add("sh::posix_read_retrying(data_.get(), b, n);"), "exactly the two legs' readers"),
@@ -1119,6 +1141,19 @@ def hash_self_check(hash_tu: str) -> list[str]:
          "judged before its handle is used"),
         ("a second reopen", add("detail::reopen_descriptor_file(1, 2, 3, stop_at);"), "one reopen"),
         ("the own handle's refusals not returned", swap(refusal, ""), "refusals are returned"),
+        ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id)", "refuse_own_handle(own, 0)"),
+         "refusals are returned"),
+        ("an object id never compared", swap("if (expected_object_id != 0) {", "if (false) {"), "file index of the agent's own handle"),
+        ("an object id compared when 0", swap("if (expected_object_id != 0) {", "if (true) {"), "file index of the agent's own handle"),
+        ("an index asked of another handle", swap("::GetFileInformationByHandle(own, &file)", "::GetFileInformationByHandle(other, &file)"),
+         "file index of the agent's own handle"),
+        ("an index that must differ", swap("if (index != expected_object_id)", "if (index == expected_object_id)"),
+         "file index of the agent's own handle"),
+        ("a mismatch refused as another cause",
+         swap("return refusal(sh::DescriptorHashOutcome::descriptor_reused);", "return refusal(sh::DescriptorHashOutcome::changed);"),
+         "file index of the agent's own handle"),
+        ("a second index query", add("::GetFileInformationByHandle(own, &file);"), "one file index query"),
+        ("the index compared before the volume", id_before_volume, "order is volume"),
         ("the own handle's refusals after the hash", refuse_after_the_hash, "order is volume"),
         ("a second hash body", add("win::detail::hash_held_file_on_worker(own, 1, stop_at, nullptr, nullptr);"),
          "one hash body"),

@@ -931,8 +931,8 @@ std::uint64_t own_start_token() {
     return token;
 }
 
-/// The handle's value in this process, the process's stamp and the action's token. The listing of a Windows handle
-/// carries no file id, so none is expected.
+/// The handle's value in this process, the process's stamp and the action's token. No file index is expected (0 is
+/// not checked): a case that asks for the check sets `expected_object_id` itself.
 DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t action_token = 0) {
     DescriptorHashRequest request;
     request.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
@@ -940,6 +940,17 @@ DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t acti
     request.descriptor = value_of(handle);
     request.action_token = action_token;
     return request;
+}
+
+/// The file index the listing of this process gives `handle`: its row's object id, 0 when the row has none.
+std::uint64_t listed_file_index(const WinHandle& handle) {
+    const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    for (const auto& row : read.list.processes[0].rows)
+        if (row.number == value_of(handle))
+            return row.object_id;
+    return 0;
 }
 
 WinHandle open_for_read(const std::filesystem::path& path, DWORD share) {
@@ -1028,19 +1039,52 @@ TEST_CASE("a file its holder keeps from readers is sharing_violation with its co
     CHECK(::DeleteFileW(file.file.path.c_str()));
 }
 
-TEST_CASE("a handle value reused for another file hashes the new file and misses the cache",
+TEST_CASE("a file index that is not the handle's is descriptor_reused, and 0 is not checked",
+          "[open_descriptors][bounded_os_call][agent]") {
+    WinFile file;
+    const WinHandle holder = open_for_read(file.file.path, kShareAll);
+    REQUIRE(holder);
+    if (!volume_trusted(holder))
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp volume's stamp is not trusted: its refusal comes before the index check");
+    const std::uint64_t index = listed_file_index(holder);
+    REQUIRE(index != 0); // the listing gives a disk file its index
+
+    auto wrong = handle_request(holder);
+    wrong.expected_object_id = index + 1;
+    const auto refused = yuzu::agent::hash_open_descriptor(wrong, 20s);
+    REQUIRE(refused.status == BoundedStatus::Completed);
+    CHECK(refused.outcome == DescriptorHashOutcome::descriptor_reused);
+    CHECK(refused.hex.empty());
+    CHECK(refused.bytes == 0);
+
+    auto right = handle_request(holder);
+    right.expected_object_id = index;
+    const auto checked = yuzu::agent::hash_open_descriptor(right, 20s);
+    CHECK(checked.outcome == DescriptorHashOutcome::ok);
+    CHECK(checked.hex == file.digest());
+    const auto unchecked = yuzu::agent::hash_open_descriptor(handle_request(holder), 20s); // 0: not checked
+    CHECK(unchecked.outcome == DescriptorHashOutcome::ok);
+    CHECK(unchecked.hex == file.digest());
+}
+
+TEST_CASE("a handle value reused for another file is descriptor_reused, then hashes the new file and misses the cache",
           "[open_descriptors][bounded_os_call][agent]") {
     WinFile first(0);
     WinFile second(1); // the same size, other bytes
     const auto token = fresh_token();
     std::uint64_t value = 0;
+    std::uint64_t first_index = 0;
     {
         const WinHandle holder = open_for_read(first.file.path, kShareAll);
         REQUIRE(holder);
         if (!volume_trusted(holder))
             SKIP("the temp volume's stamp is not trusted: no digest is given on it");
         value = value_of(holder);
-        const auto hashed = yuzu::agent::hash_open_descriptor(handle_request(holder, token), 20s);
+        first_index = listed_file_index(holder);
+        REQUIRE(first_index != 0);
+        auto request = handle_request(holder, token);
+        request.expected_object_id = first_index;
+        const auto hashed = yuzu::agent::hash_open_descriptor(request, 20s);
         REQUIRE(hashed.outcome == DescriptorHashOutcome::ok);
         REQUIRE(hashed.hex == first.digest());
     }
@@ -1048,7 +1092,18 @@ TEST_CASE("a handle value reused for another file hashes the new file and misses
     REQUIRE(reused);
     if (value_of(reused) != value)
         SKIP("the OS gave the second file another handle value");
-    const auto again = yuzu::agent::hash_open_descriptor(handle_request(reused, token), 20s);
+    // The listing saw the first file at this value: the second is refused, before the cache and before any data open.
+    auto stale = handle_request(reused, token);
+    stale.expected_object_id = first_index;
+    const auto refused = yuzu::agent::hash_open_descriptor(stale, 20s);
+    CHECK(refused.outcome == DescriptorHashOutcome::descriptor_reused);
+    CHECK_FALSE(refused.from_cache);
+    CHECK(refused.hex.empty());
+    // Asked with what a listing of the new file says, the new file is hashed and the first file's digest is not served.
+    auto fresh = handle_request(reused, token);
+    fresh.expected_object_id = listed_file_index(reused);
+    REQUIRE(fresh.expected_object_id != first_index);
+    const auto again = yuzu::agent::hash_open_descriptor(fresh, 20s);
     CHECK(again.outcome == DescriptorHashOutcome::ok);
     CHECK_FALSE(again.from_cache);
     CHECK(again.hex == second.digest());
