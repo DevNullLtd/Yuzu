@@ -1165,8 +1165,9 @@ metric_specs() ->
                    "that keeps no copy it is as gone as any returned report), server_rejecting "
                    "(the server answered INVALID_ARGUMENT to at least three agents and a quarter of "
                    "those that answered in the last minute, which is read as a fault of the server "
-                   "and not of the reports; while that lasts such an answer is returned, at most "
-                   "three times for one report of one agent, and then lost as rejected) and crashed (the send's worker died, or "
+                   "and not of the reports; while that lasts such an answer is returned, and one "
+                   "agent's reports at most 1152 times until it has had no return for 30 to 60 "
+                   "minutes, and then lost as rejected) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
                    "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
                    "(one agent's entries or its share of the bytes; one source address's share "
@@ -1295,7 +1296,7 @@ metric_specs() ->
                    "the last 30 s), shared_failure (several agents fail with no delivery "
                    "after them: one probe replay every 30 s), server_rejecting (at least three agents and a quarter of those that "
                    "answered in the last minute were answered INVALID_ARGUMENT: one probe replay "
-                   "every 30 s while that lasts), no_table (no hold table). "
+                   "every 30 s until two agents have a report the gateway returned accepted), no_table (no hold table). "
                    "Sampled once a second"}]},
         {gauge, [
             {name, yuzu_gw_guardian_sessions_without_peer_key},

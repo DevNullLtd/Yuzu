@@ -2670,8 +2670,8 @@ read "What can still be lost" below before you rely on it.
   **`no_custody` is kept off a page on purpose.** While no released agent keeps a copy, every agent
   that answers a signal answers with a failure, so `no_custody` and `no_custody_refused` rise for
   every agent of the fleet that gives up a report. They are lost in the sense that nothing can bring
-  the report back, and they stay out of the paging alerts only for that reason (commit `c26b58bd3d`
-  made them lost; the gateway reads no agent build's capability, only the answer).
+  the report back, and they stay out of the paging alerts only for that reason (owner decision, 2026-12-17: they are
+  lost, not returned; commit `c26b58bd3d` made them so; the gateway reads no agent build's capability, only the answer).
   The exemption ends when the agent build that keeps a copy ships: from then a `no_custody` increase
   means an agent that should keep a copy answered that it does not, and it is to be paged on.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
@@ -2701,8 +2701,12 @@ read "What can still be lost" below before you rely on it.
   replay was confirmed complete (state `settled`) is kept as that backoff memory and deleted 30 minutes
   after the replay; a row of an agent with a live session is never deleted for being old or for
   silence. A row also ends with the
-  agent's session: when its own session ends, or the agent registers again on a new connection (an agent
-  build that keeps its own copy sends it then, so there is nothing left to ask), the row is deleted. A row whose agent
+  agent's session: when the session the row names ends, an `owed` or `asked` row is deleted and
+  counted in `yuzu_gw_guardian_owed_dropped_total{reason="session_ended"}` (a `settled` or `no_custody`
+  row goes uncounted: it owes nothing). A row that names no session (it was kept for whichever
+  session returns, see above) is not deleted by the end of any session: it is left to the 120 second rule below.
+  The row also goes when the agent registers again on a new connection (an agent
+  build that keeps its own copy sends it then, so there is nothing left to ask), and that deletion is not counted. A row whose agent
   has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
   counted in `yuzu_gw_guardian_owed_dropped_total{reason="absent"}`, whatever its state: owed,
   with a replay out (after its replay timed out), acknowledged, or `no_custody`. The tick checks
@@ -2739,9 +2743,10 @@ read "What can still be lost" below before you rely on it.
     replay gate is shut (the server cannot be reached, which is when reports are given up) none is sent
     for as long as it stays shut. In a test with the gate shut, no signal was sent in 300 s; that is the
     length of the test, not a limit. What keeps the later reports in the agent's copy is the freeze the
-    one hold started. How long that freeze lasts is a decision the agent half has still to make (see
-    the design document, section 7.3, "What `held` covers"): until it is, treat a long outage as a
-    risk of losing the reports given up late in it, not as covered.
+    one hold started. The agent half (PR 4, not built) is bound to keep every report frozen until the
+    agent answers the replay round with `done`, including the reports given up after `held` (the
+    design document, section 7.3, "What `held` covers"), but no released agent does: until one
+    does, treat a long outage as a risk of losing the reports given up late in it, not as covered.
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
     upstream client is running, the circuit breaker is closed (or half open with a Guardian report
     delivered in the last 30 s), a call to the server succeeded in the last 30 s (an answered
@@ -2836,62 +2841,94 @@ read "What can still be lost" below before you rely on it.
 - **The INVALID_ARGUMENT brake.** An `INVALID_ARGUMENT` answer is the server saying one report can
   never be stored, and the gateway ends that report as `lost{rejected}`. A server that says it of most
   agents is wrong, not they, and must not retire a fleet's reports one at a time, so the gateway
-  watches for it. **The rule:** each agent's LATEST answer is kept, as `rejected` or as `delivered`,
-  and the brake is ON while at least 3 agents (`invalid_burst_agents`) have `rejected` as their latest
-  answer AND those agents are at least a quarter of all the agents that answered. An answer counts for
-  between 30 and 60 seconds (the window is 60 seconds, kept as two halves; `invalid_burst_ms`), so the
-  brake is not remembered: it goes OFF when the agents deliver or fall silent. **While it is ON** an
-  `INVALID_ARGUMENT` report is not lost but returned, as `returned{reason="server_rejecting"}`, and its
-  agent is owed a replay; one report (an agent and its frame, as the agent's replay sends it again
-  unchanged) is returned at most 3 times (`invalid_returns_per_report`), and the fourth is
-  `lost{rejected}`, so one report cannot come round forever. The frame is the agent's own bytes, so a
-  count per report alone would not stop an agent that changes them on every replay: while the brake
-  is ON each agent is also returned at most 1,152 times in all (`invalid_returns_per_agent`, 3
-  returns of each of the 384 reports of its replay tail), and the next report of that agent is
-  `lost{rejected}` whatever its frame. The count of returns of a report is forgotten when that report is
-  delivered; the agent's count is forgotten only by time, never by a delivery. Both are forgotten
-  between 30 and 60 minutes after the last return they counted (`invalid_return_memory_ms`, 1 hour). A request the gateway cannot encode never enters the brake and
-  is `lost{rejected}`. **The replay gate:** while the brake is ON the gate reads `server_rejecting`
-  (`yuzu_gw_guardian_replay_gate`), ahead of `shared_failure`, and one probe replay goes every 30 s, so
-  the replays that would fail again are not sent in a crowd. The warning `guardian_invalid_argument_burst`
-  is logged, at a limited rate, whenever a report is returned because of it. The brake lives in the upstream client process and in
+  watches for it. **Turning ON:** each agent's LATEST answer is kept, as `rejected` or as `delivered`,
+  and the brake turns ON when at least 3 agents (`invalid_burst_agents`) have `rejected` as their
+  latest answer AND those agents are at least a quarter of all the agents that answered. An answer
+  counts for between 30 and 60 seconds (the window is 60 seconds, kept as two halves;
+  `invalid_burst_ms`). **Staying ON:** once ON it is a latch. It does not go OFF because the window
+  goes quiet (a lasting fault with one probe replay every 30 s never has three agents answering in a
+  minute, and a window-only brake switched itself off and let the reports spend their returns). It
+  goes OFF when the server **accepts a report the brake returned, from two distinct agents within 5
+  minutes** (`invalid_release_vote_ms`): the report, replayed unchanged, is delivered, which no other
+  traffic can fake, and the first agent's delivery is only a vote that a second agent's completes, so
+  one agent never ends the brake for the fleet however often it delivers. It also goes OFF when it
+  has been ON for an hour, fewer than 3 agents still have a return count and any two distinct agents
+  deliver a report (the case of a server fixed while no agent could replay, since no released agent
+  keeps a copy yet). A report is identified by the first 128 bits of the SHA-256 of its frame, not by a
+  short hash an agent could make collide. Recovery therefore takes the replays of two owed agents, one
+  probe every 30 s, so about a minute at best. A release forgets the rejecting
+  answers in the window, so only an `INVALID_ARGUMENT` answered after it turns it ON again. There
+  is no off switch: fix the server. **While it is ON** an `INVALID_ARGUMENT` report is not lost but
+  returned, as `returned{reason="server_rejecting"}`, and its agent is owed a replay. **The count of
+  three returns per report is paused while it is ON** (nothing counts against it, so a report can be
+  returned again and again); the one bound on a loop is the agent's own: each agent is returned at
+  most 1,152 times in all (`invalid_returns_per_agent`, 3 returns of each of the 384 reports of its
+  replay tail), and the next report of that agent is `lost{rejected}` whatever its frame. The
+  agent's count is forgotten only by time, never by a delivery: until it has had no return for 30 to
+  60 minutes (`invalid_return_memory_ms`, 1 hour), so an agent that keeps being returned keeps its
+  count, and one quiet for that long gets a fresh allowance. A request the gateway cannot
+  encode never enters the brake and is `lost{rejected}`, ON or OFF. **The replay gate:** while the
+  brake is ON the gate reads `server_rejecting` (`yuzu_gw_guardian_replay_gate`), ahead of
+  `shared_failure`, and one probe replay goes every 30 s, so the replays that would fail again are
+  not sent in a crowd. The warning `guardian_invalid_argument_burst` is logged, at a limited rate,
+  whenever a report is returned because of it. The brake lives in the upstream client process and in
   memory only: a restart of that process (not of the gateway as a whole, which loses far more) forgets
-  it, and an agent's earlier answers with it.
-  - *Size.* The window holds the answers of at most the larger of 250,000 agents (`invalid_tracked_max`)
-    and the hold's entry cap (`guardian_hold_max`, up to 1,000,000); the same number bounds the
-    per-agent return counts. At about 120 bytes an entry that is about 30 MB at the default and up
-    to 120 MB (the design's own figure, measured with 48-byte agent ids; the per-agent return counts have
-    the same bound and are not in it). The per-REPORT return counts are sized for reports, not agents:
-    4 times that bound (`invalid_returns_tracked_factor`), 1,000,000 reports at the default, at about
-    150 bytes an entry (measured with 46-byte agent ids), so about 150 MB when full, and 4 times that
-    (about 600 MB) at the largest hold cap. A fault across 20,000 agents with full 384-report tails would need
-    7.7 million entries (about 1.1 GB), which is not held; what happens at the bound is stated below.
-    They are empty while the brake is OFF. When the window is full a new agent's answer evicts only an entry of its
+  it, the latch and every count with it. **Until the agent build that keeps a copy (PR 4) is
+  released, a report the brake returned for an agent recorded as keeping no copy ends as
+  `lost{no_custody}`** (the agent is owed, signalled, answers with a failure, and the later give-ups
+  of that agent are `no_custody`), so for a fleet without that build the brake does not keep a
+  report: it moves the loss from `rejected` to `no_custody`. The brake does end reports: those of
+  an agent past its 1,152 cap, those of an agent with no copy, and those lost before it turned ON.
+  - *Size.* ONE bound `Max` serves the window (answers), the agents' return counts and the reports'
+    keys: the larger of 250,000 (`invalid_tracked_max`) and the hold's entry cap
+    (`guardian_hold_max`, up to 1,000,000), clamped to an eighth of the hold's byte budget a map at
+    150 bytes an entry (`invalid_entry_bytes`, `invalid_budget_share`, measured with 46 to 48 byte
+    agent ids). At the default hold (250,000 entries, 256 MiB) that is 223,696 (not 250,000), about 34 MB
+    a map and **about 100 MB for the three when full, flat**, which is 3/8 of the hold's byte budget;
+    a 1 GiB hold with 1,000,000 entries gives 894,784, about 134 MB a map. The maps are empty while
+    the brake is OFF and no answer is yet recorded. When the window is full a new agent's answer
+    evicts only an entry of its
     own kind (the older half first): a `rejected` answer a `rejected` entry, a `delivered` answer a
     `delivered` one. Evicting the other kind would let a flood of new identities move the rule: delivered
-    ones evicting `rejected` entries would turn the brake OFF during a real fault, rejected ones evicting
+    ones evicting `rejected` entries would stop a real fault turning the brake ON, rejected ones evicting
     `delivered` entries would lower the count of agents answered and turn it ON. With no entry of its own
     kind to evict the answer is not recorded and is counted in
     `yuzu_gw_guardian_brake_unrecorded_total{kind}` (`rejected` or `delivered`, both created at 0); an
     eviction itself is not counted. An agent already held is updated in place. A full map of per-AGENT return
-    counts means a new agent's report is lost, never returned with no count at all, and no count is ever evicted. A full map
-    of per-REPORT counts costs nothing: a report with no count of its own is still returned while its
-    agent is below its own 1,152, and loses only its own cap of three (the agent's count still ends any loop).
-  - *Residuals.* (1) **A hostile quarter can turn it on.** Three enrolled agents that are at least a
-    quarter of the agents that answered in the minute can send reports the server rejects and keep the
-    brake ON, which makes their own reports `server_rejecting` (returned, three times each, at most 1,152
-    per agent per hour) and slows the
-    gate to a probe a half-minute for everyone. It bounds the effect to each agent's 1,152 returns an hour
-    (a single report's three returns while the report-count map has room, as it has for a million
-    reports), and it is a change of when a report is retired, not a loss of one the server would have stored. (2) **A
-    fleet bigger than the bound loses coverage**: above the window size, new answers replace older
-    ones of their own kind or go unrecorded, so the brake sees only a part of the fleet; a rise of
-    `brake_unrecorded_total` shows only the answers that found no entry of their own kind to replace. (3) Reports
-    lost before the brake turns ON stay lost: three agents must answer first. (4) The fingerprint is a
-    32 bit hash of the frame, so two different reports of one agent that collide share a count; an
-    agent that varies its frames to avoid it is held by the per-agent count instead.
-    (5) The current server never answers `INVALID_ARGUMENT` on this call, so the brake cannot turn on
-    until the server change that does (see "Delivered means" below).
+    counts means a new agent's report is lost, never returned with no count at all, and no count is ever evicted
+    (about 6,990 agents at the smallest clamp, a hold of 8 MiB; 223,696 at the default). A full map
+    of report keys costs only the release by that report: a report with no key of its own is still returned
+    while its agent is below its own 1,152, and only a release by the hour rule then ends the brake.
+  - *Residuals.* (1) **A hostile quarter can hold it ON** (accepted by the owner, 2026-12-19). Three
+    enrolled agents that are at least a quarter of the agents that answered in the minute can send
+    reports the server rejects and turn it ON, and while they keep being rejected and at least 3 agents
+    stay returned, nothing releases it: replays for the whole gateway are a probe of one in 30 s, and
+    the loop of each agent is ended by its own 1,152 returns, which it gets again after 30 to 60 minutes
+    without a return. It is a delay of everyone's replays, not a loss of a report the server would have
+    stored, and honest agents' reports are never lost by it. (2) **A fleet bigger than the bound loses
+    coverage**: above the window size, new answers replace older ones of their own kind or go
+    unrecorded, so the brake sees only a part of the fleet; a rise of `brake_unrecorded_total` shows
+    only the answers that found no entry of their own kind to replace. (3) Reports lost before the
+    brake turns ON stay lost: three agents must answer first. (4) The fingerprint is a 32 bit hash of
+    the frame, so two different reports of one agent that collide share a key; an agent that varies
+    its frames to avoid it is held by the per-agent count instead. (5) A server that accepts a
+    returned report only some of the time releases the brake by chance and then rejects again: each
+    such round loses the reports rejected before three agents turn it ON again. Two agents that are
+    hostile together can release it only with deliveries the server accepts: against a server that
+    rejects every report they cannot, against a partly faulty one they can. (6) The current server
+    never answers `INVALID_ARGUMENT` on this call, so the brake cannot turn on until the server change
+    that does (see "Delivered means" below).
+  - *If the brake is ON* (`replay_gate{reason="server_rejecting"}` is 1, or the WARN above is in the
+    log). The server is rejecting reports it should store: look at the server's log and its Guardian
+    store before anything on the gateway, and fix the cause. There is no switch to turn the brake off.
+    A restart of the gateway forgets it, with every count, but also discards every held report and
+    owed row (see "What can still be lost"), so do not restart for this; a server that is still
+    rejecting turns it on again at the third agent. Watch `returned{reason="server_rejecting"}`
+    (it should stop rising), `lost{reason="rejected"}` (a rise while the brake is ON is an agent past its
+    1,152 cap or a request the gateway could not encode) and `replay_gate` going back to `open` once the
+    server accepts a returned report. A brake that stays ON after the server is fixed is waiting for the
+    returned reports of two agents to be replayed and accepted, or for the hour above; with agents that
+    keep no copy nothing is replayed, so expect up to an hour after the first two deliveries.
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT`, `UNAVAILABLE` and
@@ -3023,7 +3060,11 @@ written by the VM, and whether it contains the held frames has not been checked.
 - The byte budget bounds the encoded size of the held frames, not the memory they occupy. Each
   entry adds about 454 bytes of table overhead beyond its frame, and the retry index adds a
   little more. At the default 250,000 events and 256 MiB the hold can reach roughly 390 MB
-  resident. That is an upper bound estimated from a benchmark, not measured on a fleet.
+  resident. That is an upper bound estimated from a benchmark, not measured on a fleet. The
+  INVALID_ARGUMENT brake adds to that only while it holds answers: its three maps are each bounded
+  at 223,696 entries of at most 150 bytes (the bound is an eighth of the hold's byte budget a map, see
+  "The INVALID_ARGUMENT brake"), so about 100 MB flat in the worst case, 3/8 of the byte budget, and
+  nothing when the fleet has had no INVALID_ARGUMENT answer.
 - The hold counts toward the memory shedder's limit. The shedder reads the VM's total memory, so
   held frames bring the node nearer to the point where it suspends the agent listeners (0.75 of the
   memory limit by default; see "Node-wide memory load shedding"). Shedding does not free the
@@ -3040,7 +3081,7 @@ written by the VM, and whether it contains the held frames has not been checked.
   "Idle memory and CPU"); the held stream-status notifications are about 0.9 KB each, so about 160 MB
   at the 180,000 that `sys.config.prod` ships for 60,000 connections (the built-in default is three per
   connection); the heartbeat buffer is 64 MiB; and the Guardian hold is about 390 MB. Those add up to
-  about 950 MB before the fleet's own base, which leaves about 550 MB of the 1.5 GiB (my arithmetic:
+  about 950 MB (the brake's worst case, about 100 MB, is not in it) before the fleet's own base, which leaves about 550 MB of the 1.5 GiB (my arithmetic:
   5,000 agents x 42 KiB is about 210 MB). For a fleet of 20,000 or more, the headline is not derived:
   add the idle figure per agent to the 950 MB, size for the storm peak, and measure. If your limit is
   much lower, lower `guardian_hold_max` and `guardian_hold_max_bytes` too (the byte budget cannot go
@@ -3143,7 +3184,15 @@ agent answers with no delay):
 
 From those measured rates, 20,000 agents at the 256 MiB default take about 2 minutes with 20-frame
 tails (4 minutes on one address), and with full tails about 16 minutes at 5 ms and about 54 minutes
-at 20 ms (the review's arithmetic on its own rates, not a further measurement). **So the rate is
+at 20 ms (the review's arithmetic on its own rates, not a further measurement). **Against the 300 s
+margin by which the agent's trim age outlives the hold's TTL (900 s against 600 s), a full-tail drain
+of 20,000 agents (16 to 54 minutes) is far longer: only about 6,400 agents finish inside 300 s at the
+measured full-tail rates (21.4 a second at best), so a full-tail fleet above that is not drained
+inside that margin** (it is the design's own figure of what the agent's trim age leaves over the
+hold's TTL; the `hold` freeze is the other protection, and neither is exercised against a released
+agent yet).
+
+**So the rate is
 slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than the
 first version of this table said, and a full tail through a server that takes 20 ms a forward is far
 slower than it said. A silent agent holds its reservation for 60 to 180 s before the replay times out,
@@ -3217,8 +3266,10 @@ What the first deployment of the hold and replay should expect, stated plainly:
 - **Old agents are `no_custody`.** Every released agent answers a signal with a failure, so every
   give-up for them is lost (`no_custody`), and is the expected state of a fleet until an agent that
   keeps a copy is released.
-- **The brake can be turned on by a hostile quarter, and a fleet above its bound loses coverage** (see
-  "The INVALID_ARGUMENT brake"); neither is observable until the server answers `INVALID_ARGUMENT`.
+- **The brake can be held ON by a hostile quarter, and a fleet above its bound loses coverage** (see
+  "The INVALID_ARGUMENT brake"): the first delays every replay of the gateway to one in 30 s for as long
+  as that quarter keeps being rejected, the second leaves the brake blind to part of the fleet; neither is
+  observable until the server answers `INVALID_ARGUMENT`.
 
 ### TLS posture (M1)
 
@@ -6715,7 +6766,7 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
-| `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `server_rejecting`, `crashed`, `queue_full`, `bytes_full`, `agent_full`, `peer_full`; all created at 0). The first five end a forward the gateway had accepted, the last four refuse one at arrival (never accepted). `server_rejecting`: the server answered INVALID_ARGUMENT while the brake was on. Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
+| `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `server_rejecting`, `crashed`, `queue_full`, `bytes_full`, `agent_full`, `peer_full`; all created at 0). The first five end a forward the gateway had accepted, the last four refuse one at arrival (never accepted). `server_rejecting`: the server answered INVALID_ARGUMENT while the brake was on (one agent's reports at most 1,152 times until it has had no return for 30 to 60 minutes). Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`, `no_custody`, `no_custody_refused`; all created at 0). `rejected` and `no_custody` end a forward the gateway had accepted; `too_large`, `unavailable` and `no_custody_refused` are refusals at admission (never accepted). The two `no_custody` reasons are the give-ups for an agent that answered a gateway signal with a failure and so keeps no copy (every agent before the agent resend build); keep them off a page until your agents carry it. Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |

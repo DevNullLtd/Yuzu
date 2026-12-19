@@ -4681,7 +4681,7 @@ note_brake_unrecorded(Before, After) ->
 %% never part of the brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake is ON
 %% (yuzu_gw_guardian_brake: turned ON when, among the agents that answered in the last minute, at
 %% least three and a quarter of them have INVALID_ARGUMENT as their latest answer, and then kept ON
-%% until the server accepts a report it had rejected): then the report is returned and its agent
+%% until two agents have a report the brake returned accepted): then the report is returned and its agent
 %% owed (reason `server_rejecting'). Only the per-agent cap bounds the loop: one agent is returned at
 %% most 1152 times until it has had no return for 30 to 60 minutes, and then its reports are lost.
 %% The replay gate is a probe (one replay per 30 s) while it stays ON. The reports lost before it
@@ -4702,7 +4702,7 @@ guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}},
                 "The server answered INVALID_ARGUMENT to Guardian forwards of ~b or more agents "
                 "and of at least a quarter of those that answered within ~b s: read as a server fault; "
                 "the reports are returned and their agents owed, and one replay is probed every 30 s "
-                "until the server accepts a report it had rejected",
+                "until the server accepts reports it had rejected, from two agents",
                 [yuzu_gw_guardian_constants:invalid_burst_agents(),
                  yuzu_gw_guardian_constants:invalid_burst_ms() div 1000]),
             guardian_lost(AgentId, Seq, server_rejecting, State1);
@@ -5085,7 +5085,7 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
 %%   5. the server is not rejecting reports as invalid for several agents (the brake,
 %%      guardian_rejecting/2): turned ON when, among the agents that answered in the last minute,
 %%      at least three and a quarter of them were answered INVALID_ARGUMENT as their latest answer,
-%%      and kept ON until the server accepts a report it had rejected.
+%%      and kept ON until two agents have a report the brake returned accepted.
 %% When only condition 4 or 5 fails the gate is `probe': one replay in 30 s, so two failing agents on
 %% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
 %% strong) and a server that rejects every report is asked by one agent at a time. A rejecting

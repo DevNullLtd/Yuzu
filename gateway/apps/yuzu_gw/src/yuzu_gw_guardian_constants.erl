@@ -156,8 +156,8 @@ invalid_returns_per_report() -> 3.
 %% bytes: an agent that varies them on every replay gets a fresh key each time and loops without
 %% bound. The value is what an honest agent can need: the replay tail it reserves is
 %% tail_entries/0 (384) reports, and each may come back invalid_returns_per_report/0 (3) times, so
-%% 3 x 384 = 1152; an agent that is returned more than its whole tail three times over in an hour is
-%% not replaying its tail. Only time ages the count out: no delivery, of any report, resets it. It is
+%% 3 x 384 = 1152; an agent that has been returned more than its whole tail three times over, with no
+%% return-free stretch of 30 to 60 minutes between, is not replaying its tail. Only time ages the count out: no delivery, of any report, resets it. It is
 %% the loop bound of the brake, and the only one.
 -spec invalid_returns_per_agent() -> pos_integer().
 invalid_returns_per_agent() -> 3 * tail_entries().

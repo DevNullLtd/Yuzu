@@ -1160,9 +1160,9 @@ releases only the holds it started with and a hold that arrives during a resend 
 drops the current verdict of a rule for being replayed, counting entries replayed eight or more times
 in a gauge instead.
 
-**What `held` covers: not settled, a PR 4 decision.** What the gateway does, exactly (read in the
-store and the signal tick; the second point was also probed at module level, with the replay gate
-shut):
+**What `held` covers (owner ruling, 2026-12-19; binds PR 4).** What the gateway does, exactly (read
+in the store and the signal tick; the second point was also probed at module level, with the replay
+gate shut):
 
 1. A hold is sent by the call that marks the row owed, and again every 60 s until the agent answers
    `held` to the row's current hold id. After that no hold goes to that row until a replay is asked
@@ -1179,15 +1179,31 @@ shut):
 3. A `done` whose round began before a later give-up leaves the row `owed` again and a hold goes at
    once.
 
-So for a report given up after `held`, the only thing that keeps it in the agent's copy until the
-replay is what the one acknowledged hold did. The gateway relies on that: every report given up since
-the `held` must still be in the agent's copy when the replay round runs. Whether a hold's freeze
-covers reports given up after it was acknowledged, and how long it lasts without another hold, is NOT
-settled by this contract or by the intended agent design (which states the freeze counters, not
-their duration), and a copy the agent frees while the gateway still owes it is a silent loss. It must be decided and
-written here before PR 4 is built. The sentence the governance review proposed, not adopted: "a
-freeze lasts until the replay round is answered, whatever is given up meanwhile". Tracked for the PR 4
-gate as CH2-4 / UP2-12.
+So the only thing that keeps a report given up after `held` in the agent's copy until the replay is
+the freeze the one acknowledged hold started, and the gateway relies on it. **The contract: a device
+that answered `held` keeps EVERY report frozen until it answers the replay round with `done`,
+including reports the gateway gives up after the `held` answer.** The freeze lasts until the
+replay round is answered, whatever is given up meanwhile; it does not end with a timer, with the
+trim age or with the hold's TTL. The cap of the replay tail (384 entries and 768 KiB) still applies
+under the freeze: an entry it pushes out is gone, and each one is counted (the `replay_stuck`
+gauge below, and the `evicted_current` heartbeat tag when it was a current verdict), never dropped
+silently.
+
+**What else PR 4 must meet** (moved here from the delivery plan, section 9, so that this is the one
+place; none of it is built):
+
+| Item | PR 4 must |
+|---|---|
+| Reply to `hold` | one `CommandResponse`: the command's id, `SUCCESS`, exit code 0, output `held`, no payload |
+| Reply to `replay` | at the end of the round `done`; if the last honoured replay was under 30 s ago `busy` and nothing resent; if a write fails mid-round no reply (the stream is ending) |
+| Freeze | two counters: holds received, and the count taken at the START of a resend (replay round or reconnect drip). A resend that completes releases only the holds it started with, so a hold that arrives during a drip is kept |
+| Replay cap | no drop of a current verdict for being replayed: an entry replayed eight or more times is counted in the `replay_stuck` gauge (which replaces `replay_exhausted`), and only an entry that is no longer the current verdict of its rule may be dropped after eight replays. A report that is truly bad then cycles, one replay of the tail every 11 minutes, until the server refuses it as permanent (7.4), a newer verdict supersedes it, or an operator acts |
+| Heartbeat tags | four: `resent`, `evicted_current`, `replay_stuck`, `frozen` |
+| Freeze-exception wording | the agent's no-reply-while-frozen rule is amended to "writing exactly one fixed reply per signal, with the signal's own command id and no payload" |
+| Open at the PR 4 gate | UP-27 (a resend on the command-reading thread can delay other commands) and CH-23 |
+
+The replies are safe from any sender: a fixed word, the caller's id, no parameter read. A non-empty
+id keeps them out of the Guardian event path.
 
 **Old agents.** An agent that answers a signal with one of the two no-copy failures is recorded
 `no_custody` for the session; what the gateway gives up on for it afterwards is counted lost
@@ -1195,6 +1211,9 @@ gate as CH2-4 / UP2-12.
 out of the paging alerts only while no released agent keeps a copy (every released agent answers this
 way today); the exemption ends when the agent build that keeps one is released, see
 `docs/user-manual/gateway.md` "Returned and lost".
+Until PR 4 that includes a report the INVALID_ARGUMENT brake returned for such an agent: it is
+returned and the agent is owed, the agent answers the signal with a failure, and the report ends as
+`lost{no_custody}` (owner decision, 2026-12-17: these two reasons are lost, not returned).
 
 ### 7.4 ForwardGuardianMessage: the server contract (PR 3)
 
@@ -1218,26 +1237,25 @@ banner of `yuzu_gw_upstream.erl`.
 `GatewayUpstreamServiceImpl::ForwardGuardianMessage`, `gateway_service_impl.cpp`, and in
 `ingest_guardian_response`, `guardian_ingest.cpp`, which returns nothing, so whatever it does the RPC
 is acknowledged). Nothing on this path answers `INVALID_ARGUMENT`, so `lost{rejected}` and the brake
-stay at 0 until PR 3. PR 3 must give each case an answer:
+stay at 0 until PR 3. **PR 3 must give each case this answer (owner ruling, 2026-12-19):**
 
-| Case at the server today | Stored? | Rule (section 7.4, 1 to 4) | PR 3 answer |
-|---|---|---|---|
-| New event | yes | | `acknowledged = true` (correct) |
-| Same event id, identical fields (a redelivery) | already | 3 | `acknowledged = true` (correct) |
-| The payload cannot be parsed | no | 2 | `INVALID_ARGUMENT` |
-| Empty rule id (counted on `yuzu_server_guardian_events_rejected_total{reason="empty_rule_id"}`) | no | 2 | `INVALID_ARGUMENT` |
-| A `__guard__` frame whose action is not `event` | no | not named; rule 2 by its wording (it can never be stored) | PR 3 decides; reading: `INVALID_ARGUMENT` |
-| A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | not named; rule 2 by its wording | PR 3 decides; the gateway never sends one, so reaching this is a gateway bug |
-| A store error | no | 1 | `acknowledged = false` |
-| Same event id, DIFFERENT fields (a collision) | no | not named: rule 3 covers only an identical duplicate | PR 3 decides; rules 1 to 4 assign it no answer |
-| No guaranteed-state store wired | no | not named | PR 3 decides (a deployment state, not a property of the report) |
-| The detail field is too large | yes, with the field cleared | | `acknowledged = true` (correct) |
+| Case at the server today | Stored? | PR 3 answer |
+|---|---|---|
+| New event | yes | `acknowledged = true` (correct) |
+| Same event id, identical fields (a redelivery) | already | `acknowledged = true` (correct; rule 3) |
+| The payload cannot be parsed | no | `INVALID_ARGUMENT` (rule 2) |
+| Empty rule id (counted on `yuzu_server_guardian_events_rejected_total{reason="empty_rule_id"}`) | no | `INVALID_ARGUMENT` (rule 2) |
+| A `__guard__` frame whose action is not `event` | no | `INVALID_ARGUMENT` (it can never be stored) |
+| A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | `INVALID_ARGUMENT` (the gateway never sends one, so reaching this is a gateway bug the server counts) |
+| A store error | no | `acknowledged = false` (rule 1) |
+| Same event id, DIFFERENT fields (a collision) | no | `INVALID_ARGUMENT`, and a server counter of its own |
+| No guaranteed-state store wired | no | `acknowledged = false`, not `INVALID_ARGUMENT`: a deployment state, not a property of the report, so the gateway retries and returns it |
+| The detail field is too large | yes, with the field cleared | `acknowledged = true` (correct) |
+| (the proto comment) | n/a | PR 3 also corrects the comment on the Guardian forward in `proto/yuzu/gateway/v1/gateway.proto`, which still says a forward is dropped if the upstream circuit is open; that has been wrong since the gateway began to hold forwards |
 
 Until PR 3 the gateway counts every "no" row as `delivered`, so `delivered` is an upper bound on what
-the server holds (`docs/user-manual/gateway.md` "What can still be lost"). The comment on the
-Guardian forward in `proto/yuzu/gateway/v1/gateway.proto` still says a forward is dropped if the
-upstream circuit is open; that has been wrong since the gateway began to hold forwards. It is a proto
-comment, so it is to be corrected with the PR 3 answers, not by the gateway hold change.
+the server holds (`docs/user-manual/gateway.md` "What can still be lost"). The proto comment is a
+proto edit, so it belongs to PR 3 and not to the gateway hold change.
 
 ---
 

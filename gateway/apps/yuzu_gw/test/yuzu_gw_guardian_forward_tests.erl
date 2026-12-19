@@ -81,11 +81,11 @@ guardian_forward_test_() ->
        {timeout, 30, fun request_fault_is_rejected/0}},
       {"a local encode error is retired as rejected",
        {timeout, 30, fun local_error_is_rejected/0}},
-      {"R4 (UP2-2, CH2-2; owner ruling: a brake): INVALID_ARGUMENT from fewer than three distinct agents is lost{rejected}; from three or more in a minute it is a server fault: returned{server_rejecting}, the agent owed, the replay gate a probe (one replay in 30 s) until the server accepts a report it had rejected",
+      {"R4 (UP2-2, CH2-2; owner ruling: a brake): INVALID_ARGUMENT from fewer than three distinct agents is lost{rejected}; from three or more in a minute it is a server fault: returned{server_rejecting}, the agent owed, the replay gate a probe (one replay in 30 s) until two agents have a report it returned accepted",
        {timeout, 60, fun mass_invalid_argument_is_a_server_fault/0}},
       {"R4 hardening (a): a few agents with bad reports among many active ones never trip the brake: 3 hostile agents among 20 delivering ones are each lost{rejected}, the gate stays open",
        {timeout, 60, fun a_few_bad_agents_among_many_do_not_trip_the_brake/0}},
-      {"R4 latch (UP3-1): no delivery of an unrelated report turns the brake OFF, not even the rejecting agents' next reports delivered; the delivery of a report it RETURNED does (the server accepts what it rejected), and the server rejecting again turns it ON again at the third agent",
+      {"R4 latch (UP3-1): no delivery of an unrelated report turns the brake OFF, not even the rejecting agents' next reports delivered; the delivery of reports it RETURNED by two distinct agents does (one agent alone never does, however often it delivers), and the server rejecting again turns it ON again at the third agent",
        {timeout, 60, fun a_returned_report_delivered_releases_the_brake_and_no_other_delivery_does/0}},
       {"R4 per-report cap paused: while the brake holds one report is returned again and again (no cap of three); only the agent's own cap ends a loop. The delivery of that report clears its key on the real process",
        {timeout, 60, fun a_report_is_returned_past_three_times_while_on/0}},
@@ -1017,7 +1017,7 @@ a_few_bad_agents_among_many_do_not_trip_the_brake() ->
     end).
 
 %% R4 latch (UP3-1, the owner's ruling of 2026-12-19): three agents rejected with nothing else
-%% answering turn it ON; it stays ON until the server accepts a report it had rejected. An unrelated
+%% answering turn it ON; it stays ON until two distinct agents have a report it returned accepted. An unrelated
 %% agent delivering, and the rejecting agents delivering OTHER reports, release nothing (a partial
 %% fault cannot flap it); the delivery of a report the brake returned does, at once; and the same
 %% three agents rejected again turn it ON once more at the third (the first two are lost).
