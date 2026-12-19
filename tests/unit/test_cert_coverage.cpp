@@ -4,7 +4,7 @@
  *
  * MUTATION NOTES (each guard was removed in turn and the named case went red):
  *  - is_gap returning true for `unsupported` or `continuing`: "is_gap over the six states".
- *  - the consteval check of a literal reason: a literal not in the table stops compiling (compile-time, no case).
+ *  - the check of a literal reason: a literal not in the table stops a constant evaluation from compiling (no case).
  *  - reason_from accepting any token: "a run-time token the table does not hold gives no Reason".
  *  - the tally's first-met order, counts and cap: "first-met order and counts", "a ninth reason".
  *  - the state rule (a gap before a non-gap): "the state of a tally".

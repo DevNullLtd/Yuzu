@@ -7,8 +7,9 @@
  * `not_attempted` (a source the action chose not to read: a gap) and `continuing` (a source the slice cut with
  * nothing unread: not a gap). `is_gap` is a total function of the state alone; there is no reason exception.
  *
- * REASONS. One closed table. `Reason` is a token of it: built from a literal it is checked at compile time (an
- * unknown token does not compile); a run-time token goes through `reason_from`, which answers nothing for a token
+ * REASONS. One closed table. `Reason` is a token of it: built from a literal it is checked when the literal is
+ * evaluated at compile time (a table or static_assert with an unknown token does not compile; elsewhere an unknown
+ * literal stops the process at its first use, never an empty or invented reason); a run-time token goes through `reason_from`, which answers nothing for a token
  * the table does not hold, so the caller states its fallback.
  *
  * TALLY. A source reports every distinct reason it met, in first-met order, each with its count when it met it more
@@ -20,6 +21,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -86,13 +88,18 @@ inline constexpr std::array<std::string_view, 73> kReasons = {
     return std::ranges::find(kReasons, t) != kReasons.end();
 }
 
-/// A token of the closed table, or empty (no reason). From a literal the check is made at compile time.
+/// Reached only by a literal that is not in kReasons: add it to the table.
+[[noreturn]] inline void unknown_reason_token() noexcept { std::abort(); }
+
+/// A token of the closed table, or empty (no reason). A literal not in the table stops the process (or the compile,
+/// when evaluated at compile time): the constructor is constexpr, not consteval, because MSVC refuses a consteval
+/// converting constructor in a braced initializer of a non-constexpr function (C7595).
 class Reason {
 public:
     constexpr Reason() noexcept = default;
-    consteval Reason(const char* literal) : v_(literal) { // NOLINT(google-explicit-constructor): a literal is the call site
+    constexpr Reason(const char* literal) noexcept : v_(literal) { // NOLINT(google-explicit-constructor): a literal is the call site
         if (!v_.empty() && !is_reason(v_))
-            throw "unknown reason token: add it to kReasons";
+            unknown_reason_token(); // not constexpr: a constant evaluation reaching it does not compile
     }
     [[nodiscard]] constexpr std::string_view view() const noexcept { return v_; }
     [[nodiscard]] constexpr bool empty() const noexcept { return v_.empty(); }
