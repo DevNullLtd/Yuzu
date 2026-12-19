@@ -2790,6 +2790,30 @@ std::optional<bool> AuthManager::holds_administrator_grant(const std::string& us
     return std::ranges::any_of(*roles, [](const auto& pr) { return pr.role_name == "Administrator"; });
 }
 
+std::optional<bool>
+AuthManager::holds_active_administrator_grant(const std::string& username) const {
+    const auto granted = holds_administrator_grant(username);
+    if (!granted || !*granted)
+        return granted;
+    // A grant row survives a deactivation, so a local account must also be ACTIVE: the same
+    // active-only account predicate that session admission uses. A federated principal id
+    // contains ':' (never a valid account name) and has no auth.users row, so the grant alone
+    // answers for it. An unreadable account store is "cannot tell", never a yes.
+    if (username.find(':') != std::string::npos)
+        return true;
+    if (!auth_db_)
+        return std::nullopt;
+    const auto active = auth_db_->user_exists(username);
+    if (!active) {
+        spdlog::warn("AuthManager::holds_active_administrator_grant('{}'): account state read "
+                     "failed (AuthDB error {})",
+                     username, static_cast<int>(active.error()));
+        note_lifecycle_store_failure("grant_read");
+        return std::nullopt;
+    }
+    return *active;
+}
+
 bool AuthManager::remove_user(const std::string& username) {
     return remove_user_checked(username) == RemoveUserOutcome::Removed;
 }
