@@ -246,7 +246,8 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - **Transient causes end a request `dead`.** A changed pack digest, a definition the pack no longer
   ships, a definition the connection no longer allows, a removed connection and a connection row
   that fails the write-time rules end the request `dead`, even when the cause is brief (for
-  example a connection edited and edited back).
+  example a connection edited and edited back). This is the approved table and is kept in
+  this release.
 - **The checks and the send are not one step.** A pause, a role removal or a connection edit that
   lands after the pre-send checks and before the send does not stop that one send, which runs on
   the snapshot read before it.

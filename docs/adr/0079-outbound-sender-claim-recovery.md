@@ -4,7 +4,7 @@
   Convention; no further acceptance gate).
 - **Date:** 2026-12-19
 - **Authors:** jcass931 (platform block `0xxx`; see `docs/adr/README.md`)
-- **Deciders:** the owner. The decisions below were ruled between 2026-12-17 and 2026-12-19.
+- **Deciders:** the owner. Owner approval given for the decisions below.
 - **Related:** ADR-0036 (errors are never an empty answer), ADR-0077 (connection store), ADR-0078
   (request store), ADR-2002 (fenced leader election); `docs/outbound-sender.md`,
   `docs/outbound-delivery-contract.md`; issue #9382.
@@ -41,7 +41,7 @@ may already have started to be sent again.
    failure after an effect never causes a send that the settle would not have caused: the request
    keeps the state the settle gave it. The flag is one boolean per request, not per attempt, so a
    later attempt's stored audit row clears an earlier attempt's debt. It is therefore **advisory**
-   in 1.6 (owner ruling, 2026-12-19, no schema change): `attempt.result` keeps every outcome, and
+   in 1.6 (owner approval given, no schema change): `attempt.result` keeps every outcome, and
    the 1.7 reconciler must work from the attempt rows, not from the flag.
 6. **The sender has its own job thread** (`outbound_request.deliver`, `FencedLeaderOnly`) so a send
    does not stall the schedule thread. Part 1 ran one worker on it; part 2 runs four (Decision 9).
@@ -62,14 +62,14 @@ may already have started to be sent again.
   decrypt-failure audit hook (both capture `ServerImpl this` and the audit throttle) are cleared
   before their store or codec is destroyed. The table is in `docs/outbound-sender.md` (Lifetimes).
 
-## Accepted limits (owner, 2026-12-19)
+## Accepted limits (owner approval given)
 
 Each is recorded in `docs/outbound-sender.md`, "Known limits".
 
 - **No consumer of `audit_owed` until the 1.7 reconciler.** The gauge never falls on its own; a lost
   outcome audit row leaves its flag set until then.
 - **Transient causes end a request `dead`.** A changed pack digest, a definition no longer shipped
-  or allowed, a removed connection and an invalid connection row are denials (spec Q1). A rolling
+  or allowed, a removed connection and an invalid connection row are denials. A rolling
   upgrade to a different pack digest therefore ends queued requests of that pack: upgrade all
   replicas together or drain the queue first until 1.7/1.8.
 - **A check-to-send window.** A pause, role removal or edit that lands after the pre-send checks does
