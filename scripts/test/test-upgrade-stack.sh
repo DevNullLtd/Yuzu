@@ -27,6 +27,18 @@
 #   --user NAME           — admin username (default: testadmin)
 #   --password PASS       — admin password (default: random per run)
 #
+# Environment:
+#   (none required)       — every docker call runs through a throwaway
+#                           owner-only DOCKER_CONFIG with no credential store
+#                           (deleted on exit), so the public previous-release
+#                           pull works where the macOS keychain cannot be read.
+#   GHCR_TOKEN            — optional, set in the environment that launches
+#                           /test; a GitHub token with read:packages, for a
+#                           private image or the anonymous rate limit. Its
+#                           credential goes into that throwaway config only.
+#   GHCR_USERNAME         — optional username for it (default: ghcr-token;
+#                           ghcr.io accepts any username with a token).
+#
 # Records the following timings (gate=phase2):
 #   pull-old-images, stack-up-old, fixtures-write,
 #   image-swap, ready-after-upgrade, fixtures-verify,
@@ -37,6 +49,10 @@
 # Exit code is the gate result: 0 PASS, 1 FAIL.
 
 set -uo pipefail
+# Keep GHCR_TOKEN as a shell variable for ghcr_auth_begin (which unsets it)
+# but drop its export before anything runs, so no child process this script
+# starts (dirname, docker_available, gh, the tee below) inherits it.
+[[ -n "${GHCR_TOKEN+set}" ]] && export -n GHCR_TOKEN
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 YUZU_ROOT="$(cd "$HERE/../.." && pwd)"
@@ -96,6 +112,10 @@ fi
 # Cross-platform helpers (docker_available, ensure_docker_path).
 # shellcheck source=scripts/test/_portable.sh
 . "$HERE/_portable.sh"
+# Throwaway DOCKER_CONFIG, optional ghcr.io credentials from GHCR_TOKEN
+# (ghcr_auth_begin / _end / _log_offset / _pull_hint).
+# shellcheck source=scripts/test/_ghcr_auth.sh
+. "$HERE/_ghcr_auth.sh"
 
 # The api_token_count helper decides whether a token list is EMPTY or UNREADABLE,
 # and fixtures-verify reads "empty" as a PASS on a cutover edge. If that helper is
@@ -218,36 +238,73 @@ GATE_START=$(now_ms)
 LOG_FILE="$PHASE2_DIR/upgrade.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
-# Cleanup hook
+# Cleanup hook. Runs on every exit: the compose teardown first (it still
+# needs the throwaway DOCKER_CONFIG's cli-plugins), then the throwaway dir.
+# It replaces the INT/TERM/HUP/PIPE handlers with no-ops FIRST: a signal to
+# the whole process group also kills the `tee` above, and without this the
+# first message here would die on SIGPIPE, and a second Ctrl-C would `exit`
+# from inside this trap, either way before ghcr_auth_end removes a dir that
+# may hold a credential. A no-op handler, not '' (ignore): an ignored signal
+# is inherited by `docker compose down`, so a hung teardown could not be
+# interrupted; a handled one resets to default in the child, so a second
+# Ctrl-C still stops compose and this function carries on to ghcr_auth_end.
 cleanup() {
+    trap ':' INT TERM HUP PIPE
+    ghcr_auth_scrub
     if [[ $KEEP_STACK -eq 1 ]]; then
-        warn "leaving stack up: $PROJECT_NAME (--keep-stack)"
-        return
+        warn "leaving stack up: $PROJECT_NAME (--keep-stack)" || true
+    else
+        info "tearing down compose project $PROJECT_NAME" || true
+        YUZU_VERSION="$NEW_VERSION" YUZU_TEST_CONFIG="$CONFIG_FILE" \
+            docker compose -f "$HERE/docker-compose.upgrade-test.yml" \
+            --project-name "$PROJECT_NAME" \
+            down -v >/dev/null 2>&1 || true
     fi
-    info "tearing down compose project $PROJECT_NAME"
-    YUZU_VERSION="$NEW_VERSION" YUZU_TEST_CONFIG="$CONFIG_FILE" \
-        docker compose -f "$HERE/docker-compose.upgrade-test.yml" \
-        --project-name "$PROJECT_NAME" \
-        down -v >/dev/null 2>&1 || true
+    ghcr_auth_end
 }
-if [[ $KEEP_STACK -eq 0 ]]; then
-    trap cleanup EXIT
-fi
+trap cleanup EXIT
+# Turn INT/TERM/HUP into a normal exit so the EXIT trap above runs and the
+# throwaway docker config (a plaintext credential with GHCR_TOKEN) is removed.
+# Each handler first neutralises all three, so a second signal arriving
+# before cleanup()'s own first line cannot `exit` out of the EXIT trap.
+trap 'trap ":" INT TERM HUP; exit 130' INT
+trap 'trap ":" INT TERM HUP; exit 143' TERM
+trap 'trap ":" INT TERM HUP; exit 129' HUP
+# A signal to the whole process group also kills the `tee` above, and bash
+# then reports the killed foreground child ("Terminated") into that dead pipe:
+# with the default SIGPIPE action the shell dies right there, before the EXIT
+# trap runs. A no-op handler (not '' — an ignored signal would be inherited
+# by every child) turns that write into a plain EPIPE error instead.
+trap ':' PIPE
 
 phase "Phase 2 — Upgrade Test (${OLD_VERSION} -> ${NEW_VERSION})"
 info "RUN_ID=$RUN_ID  PROJECT=$PROJECT_NAME  TEST_DIR=$TEST_DIR"
 info "admin user: $USERNAME (random password, ${#PASSWORD} chars, not logged)"
 info "compose: $HERE/docker-compose.upgrade-test.yml"
 
+# --- Step 0: throwaway docker config (+ GHCR_TOKEN credentials) -----------
+# Every docker call below runs through an owner-only DOCKER_CONFIG that names
+# no credential store (removed by the EXIT trap), so the public pull works
+# where the macOS keychain cannot be read. Without GHCR_TOKEN a setup failure
+# only warns and falls back to the user's config; with it, it fails here.
+# See _ghcr_auth.sh.
+if ! ghcr_auth_begin; then
+    fl "throwaway docker config could not be set up (GHCR_TOKEN set, so fail closed); cause in the ghcr-auth line above"
+    record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "throwaway docker config could not be set up (GHCR_TOKEN set, fail closed): see the ghcr-auth line in upgrade.log"
+    exit 1
+fi
+
 # --- Step 1: pull old images ----------------------------------------------
 
 phase "step: pull old images (${OLD_VERSION})"
 T_START=$(now_ms)
+PULL_LOG_OFF=$(ghcr_auth_log_offset "$LOG_FILE")
 if ! YUZU_VERSION="$OLD_VERSION" YUZU_TEST_CONFIG="$CONFIG_FILE" \
     docker compose -f "$HERE/docker-compose.upgrade-test.yml" \
     --project-name "$PROJECT_NAME" \
     pull >> "$LOG_FILE" 2>&1; then
     fl "docker compose pull failed for ${OLD_VERSION}"
+    ghcr_auth_pull_hint "$LOG_FILE" "$PULL_LOG_OFF"
     record_timing "pull-old-images" "$(elapsed_ms "$T_START")"
     record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "pull failed"
     exit 1
@@ -342,8 +399,10 @@ fi
 phase "step: image swap to NEW ${NEW_VERSION}"
 if [[ "$NEW_IMAGE_LOADED" != "1" ]]; then
     info "pulling new image (--new-image-loaded 0)"
+    PULL_LOG_OFF=$(ghcr_auth_log_offset "$LOG_FILE")
     if ! docker pull "ghcr.io/devnullltd/yuzu-server:${NEW_VERSION}" >> "$LOG_FILE" 2>&1; then
         fl "docker pull of new image failed"
+        ghcr_auth_pull_hint "$LOG_FILE" "$PULL_LOG_OFF"
         record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "new image pull failed"
         exit 1
     fi

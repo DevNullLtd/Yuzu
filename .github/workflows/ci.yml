@@ -818,6 +818,7 @@ jobs:
           bash tests/shell/test_trusted_inputs_validate.sh    # the step that picks the BUILD COMMIT (#2832)
           bash tests/shell/test_release_legs_issue.sh         # release-legs-broken open/comment/close decision (Tier 2b)
           bash tests/shell/test_linux_concurrent_step.sh      # Linux test step: both halves' verdicts, kill switch, cancel/EXIT traps (~45 s)
+          bash tests/shell/test_ghcr_auth.sh                  # /test Phase 2 throwaway DOCKER_CONFIG + GHCR_TOKEN: token never in argv/output, dir removed on signals
           bash tests/shell/test_fork_dynamic_review_validate.sh  # quarantine-ref guard on the hosted fork review (#4471)
           bash tests/shell/test_trusted_fork_purge.sh            # trusted-fork cache-scope purge job (#4471)
           bash tests/shell/test_vcpkg_baseline_bump.sh           # vcpkg bump PR: self-hosted approval gate + bump inventory
