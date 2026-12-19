@@ -150,7 +150,7 @@ MOUNTINFO_NAME = re.compile(r'"mountinfo"')
 NAMED_PID_HIDEPID = re.compile(
     r"const\s+bool\s+absent\s*=\s*sh::linux_errno_cause\s*\(\s*dir\.err\s*\)\s*==\s*"
     r"sh::FieldCause::exited\s*;\s*return\s+sh::settle_unopened_pid\s*\(\s*pid\s*,\s*dir\.err\s*,\s*"
-    r"only\s*&&\s*absent\s*\?\s*own_proc_visibility\s*\(\s*proc\.dir\.fd\s*\(\s*\)\s*\)\s*:\s*"
+    r"only\s*&&\s*absent\s*\?\s*detail\s*::\s*own_proc_visibility\s*\(\s*proc\.dir\.fd\s*\(\s*\)\s*\)\s*:\s*"
     r"sh::ProcVisibility::visible\s*\)\s*;")
 NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
           "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
@@ -783,6 +783,11 @@ HASH_OPEN_DATA = re.compile(r"::\s*open\s*\(\s*own_path\s*\(\s*\)\s*\.\s*c_str\s
 HASH_OPEN_CHECKED = re.compile(r"\bopen_checked_detail\s*\(")
 HASH_OPEN_CHECKED_PATH = re.compile(r"\bopen_checked_detail\s*\(\s*path_\s*\)")
 HASH_OWN_PATH = re.compile(r'"/proc/self/fd/"')
+# The hidepid judgement is the reader's one definition (open_descriptor_proc_visibility.hpp): this TU names no
+# mount table and asks that function of the open /proc directory, once.
+HASH_MOUNTINFO = re.compile(r'"(?:[^"\n]*/)?mountinfo"')
+HASH_VISIBILITY = re.compile(r"\bdetail\s*::\s*own_proc_visibility\s*\(\s*proc\.dir\.fd\s*\(\s*\)\s*\)")
+HASH_VISIBILITY_NAME = re.compile(r"\bown_proc_visibility\b")
 HASH_READLINK = re.compile(r"(?<![\w.>])readlink\s*\(")
 HASH_READLINK_PIN = re.compile(r"::\s*readlink\s*\(\s*own_path\s*\(\s*\)\s*\.\s*c_str\s*\(\s*\)\s*,")
 HASH_PROC_PID_ALLOWED = {"PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE", "PROC_PIDFDVNODEPATHINFO"}
@@ -880,6 +885,11 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(HASH_OPEN_PIN, "the pin is an O_PATH open of the held fd entry")
     once(HASH_OPEN_DATA, "the data open is a non-blocking read-only open through the pin's /proc/self/fd name")
     once(HASH_OWN_PATH, "the data open's name is /proc/self/fd/<pin>", code)
+    for m in HASH_MOUNTINFO.finditer(code):
+        out.append(f"{HASH_TU}: names the mount table: the hidepid judgement is detail::own_proc_visibility, "
+                   "defined once in the reader's TU")
+    once(HASH_VISIBILITY_NAME, "one own_proc_visibility call")
+    once(HASH_VISIBILITY, "a vanished pid is judged by detail::own_proc_visibility on the open /proc directory")
     once(HASH_READLINK, "one readlink call, the memfd test's")
     once(HASH_READLINK_PIN, "the one readlink reads the link text of the pin's /proc/self/fd name")
     once(HASH_OPEN_CHECKED, "one checked open of the macOS vnode path")
@@ -953,6 +963,14 @@ def hash_self_check(hash_tu: str) -> list[str]:
          "non-blocking read-only open"),
         ("a data open that can block", swap("O_RDONLY | O_NONBLOCK", "O_RDONLY"), "non-blocking read-only open"),
         ("another own path", swap('"/proc/self/fd/"', '"/proc/self/cwd/"'), "/proc/self/fd/<pin>"),
+        ("a mount table of its own", add('auto m = "mountinfo";'), "names the mount table"),
+        ("a mount table by path", add('auto m = "/proc/self/mountinfo";'), "names the mount table"),
+        ("a second visibility call", add("detail::own_proc_visibility(proc.dir.fd());"), "one own_proc_visibility call"),
+        ("a local visibility judge", add("sh::ProcVisibility own_proc_visibility(int fd) { return {}; }"),
+         "one own_proc_visibility call"),
+        ("a visibility judge of another directory",
+         swap("detail::own_proc_visibility(proc.dir.fd())", "detail::own_proc_visibility(pid_dir.dir.fd())"),
+         "judged by detail::own_proc_visibility"),
         ("a second readlink", add("::readlink(p, b, n);"), "one readlink call"),
         ("a readlink of another path", swap("::readlink(own_path().c_str()", "::readlink(path_.c_str()"),
          "link text of the pin's"),
@@ -1308,7 +1326,7 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
     if len(MOUNTINFO_NAME.findall(lex(tu))) != 1:
         out.append(f'{TU}: "mountinfo" must be named exactly once, as the input of the hidepid judge')
     if len(NAMED_PID_HIDEPID.findall(ident)) != 1:
-        out.append(f"{TU}: an unopened pid must be settled with `only && absent ? own_proc_visibility(...) "
+        out.append(f"{TU}: an unopened pid must be settled with `only && absent ? detail::own_proc_visibility(...) "
                    ": visible`, written once (a named pid is judged by the mount options, a listed one is not)")
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
@@ -1382,7 +1400,7 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("no mountinfo", swap('"mountinfo"', '"mounts"'), "exactly once"),
         ("no hidepid judge", swap("sh::proc_visibility(", "sh::visible_of("), "vacuously"),
         ("the named-pid hidepid judge always visible",
-         swap("only && absent ? own_proc_visibility(proc.dir.fd())", "only && absent ? sh::ProcVisibility::visible"),
+         swap("only && absent ? detail::own_proc_visibility(proc.dir.fd())", "only && absent ? sh::ProcVisibility::visible"),
          "unopened pid must be settled"),
         ("the named-pid hidepid judge ignoring absence",
          swap("only && absent ?", "only ?"), "unopened pid must be settled"),

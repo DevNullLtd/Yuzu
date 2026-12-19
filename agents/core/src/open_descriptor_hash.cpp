@@ -23,6 +23,8 @@
 #include <utility>
 
 #if defined(__linux__)
+#include "open_descriptor_proc_visibility.hpp"
+
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include <open_descriptors_model.hpp>
@@ -143,17 +145,6 @@ ActionCache& g_action_cache = *new ActionCache;
 
 #if defined(__linux__)
 
-/// What /proc's own mount options say about other accounts' processes (hidepid): this process's mount table, read
-/// once through held descriptors from the open /proc directory. `unknown` when it cannot be read. The reader of
-/// open descriptors judges a vanished pid by the same text.
-sh::ProcVisibility own_proc_visibility(int proc_fd) {
-    const sh::DirOpen self = sh::open_dir_no_follow_at(proc_fd, std::to_string(::getpid()).c_str());
-    if (!self.opened())
-        return sh::ProcVisibility::unknown;
-    const sh::RawRead mounts = sh::bind_proc_dir(self.dir.fd()).read("mountinfo", sh::kMountInfoCap);
-    return mounts.error == sh::RawRead::Err::none ? sh::proc_visibility(mounts.data) : sh::ProcVisibility::unknown;
-}
-
 /// The calls of one request on Linux, over one /proc/<pid> held open. The descriptor is first PINNED: an `O_PATH`
 /// descriptor on the object, which grants no right to read it, so every judgement is made on the object itself and
 /// a device or FIFO is never opened. The one data open is then made through the pin, as a new open file
@@ -267,7 +258,7 @@ private:
         // "No such file" is a process that is gone and one that /proc hides from this account: it is `exited`
         // only where /proc shows every account's processes.
         const int err = pid_dir.err != 0 ? pid_dir.err : EIO;
-        return refusal(err == ENOENT && own_proc_visibility(proc.dir.fd()) != sh::ProcVisibility::visible
+        return refusal(err == ENOENT && detail::own_proc_visibility(proc.dir.fd()) != sh::ProcVisibility::visible
                            ? sh::DescriptorHashOutcome::exited_or_hidden
                            : sh::posix_hash_outcome(sh::HashStage::process, err),
                        err);

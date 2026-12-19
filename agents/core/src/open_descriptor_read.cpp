@@ -41,6 +41,8 @@
 
 #include <macos_socket_walk.hpp>
 #else
+#include "open_descriptor_proc_visibility.hpp"
+
 #include <cerrno>
 
 #include <fcntl.h>
@@ -314,17 +316,6 @@ sh::EndpointJoin read_own_endpoints(int proc_fd) {
     });
 }
 
-/// What /proc's own mount options say about other accounts' processes: this process's mount table,
-/// read once through held descriptors. `unknown` when it cannot be read.
-sh::ProcVisibility own_proc_visibility(int proc_fd) {
-    const sh::DirOpen self = sh::open_dir_no_follow_at(proc_fd, std::to_string(::getpid()).c_str());
-    if (!self.opened())
-        return sh::ProcVisibility::unknown;
-    const sh::RawRead mounts = sh::bind_proc_dir(self.dir.fd()).read("mountinfo", sh::kMountInfoCap);
-    return mounts.error == sh::RawRead::Err::none ? sh::proc_visibility(mounts.data)
-                                                  : sh::ProcVisibility::unknown;
-}
-
 sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
                                 std::chrono::steady_clock::time_point started,
                                 std::chrono::milliseconds deadline) {
@@ -355,7 +346,7 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
                 // for may be hidden: the mount options say.
                 const bool absent = sh::linux_errno_cause(dir.err) == sh::FieldCause::exited;
                 return sh::settle_unopened_pid(pid, dir.err,
-                                               only && absent ? own_proc_visibility(proc.dir.fd())
+                                               only && absent ? detail::own_proc_visibility(proc.dir.fd())
                                                               : sh::ProcVisibility::visible);
             }
             PidBinding binding(dir.dir.fd());
@@ -378,6 +369,21 @@ OpenDescriptorRead run(std::chrono::milliseconds deadline,
 }
 
 } // namespace
+
+#if defined(__linux__)
+namespace detail {
+
+sh::ProcVisibility own_proc_visibility(int proc_fd) {
+    const sh::DirOpen self = sh::open_dir_no_follow_at(proc_fd, std::to_string(::getpid()).c_str());
+    if (!self.opened())
+        return sh::ProcVisibility::unknown;
+    const sh::RawRead mounts = sh::bind_proc_dir(self.dir.fd()).read("mountinfo", sh::kMountInfoCap);
+    return mounts.error == sh::RawRead::Err::none ? sh::proc_visibility(mounts.data)
+                                                  : sh::ProcVisibility::unknown;
+}
+
+} // namespace detail
+#endif
 
 OpenDescriptorRead read_open_descriptors(std::optional<std::uint32_t> pid,
                                          std::chrono::milliseconds deadline) {
