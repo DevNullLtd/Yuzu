@@ -1029,6 +1029,10 @@ TEST_CASE("request store[pg]: list_audit_owed is oldest first, bounded, settled 
           ids[2] + "'");
     const auto rec = f.claim(); // claims a due row: ids[2] (retry_wait), now `sending`
     CHECK(rec.id == ids[2]);
+    // Aged again, so only its state keeps it out of the list: not the min_age.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute' "
+          "WHERE id = '" +
+          ids[2] + "'");
     const auto during = f.store->list_audit_owed(100, std::chrono::seconds{10});
     REQUIRE(during.has_value());
     CHECK(

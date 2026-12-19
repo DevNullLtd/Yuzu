@@ -92,7 +92,7 @@ in this release.
 | Result | New state | Reason | Next attempt |
 |---|---|---|---|
 | Delivered | `delivered` | `delivered` | none. The vendor's reference, when the definition extracts one, is stored (at most 256 bytes; a longer one is not stored). |
-| A success whose body or reference could not be read (a 2xx the transport did not see complete, a body too large or not identity-encoded, a response with no reference) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
+| A success whose effect is assumed: a 2xx or a redirect that no rule of the definition decided, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
 | Rejected by the vendor | `dead` | `rejected_by_vendor` | none |
 | The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. |
 | The vendor asked to slow down (a throttled answer, or a Retry-After on a no-effect answer) | `retry_wait` | `throttled` | the larger of the backoff and the vendor's `Retry-After`; the connection is held for that time. See "Backoff and Retry-After". |
@@ -174,7 +174,8 @@ settle and the audit write. The request then keeps `audit_owed`. A reconciler, a
 - for each it writes `outbound.request.outcome` built only from the request's stored columns (the
   request id, the connection id, pack, definition, attempt number, state, reason, and whether a
   reference is held), with `reconciled=true`, then clears the flag;
-- it stops at the first audit write that fails and tries again at the next pass;
+- it stops at the first audit write that fails, or the first flag clear that fails, and tries again
+  at the next pass;
 - it never changes a request's state and never sends: it holds no transport, so no path from an
   audit failure leads to a second send.
 

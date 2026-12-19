@@ -849,6 +849,15 @@ TEST_CASE("sender: the table applies end to end for a definite answer", "[outbou
         CHECK(rig.backend.settles.at(0).to == S::Dead);
         CHECK(rig.backend.settles.at(0).reason == "throttle_beyond_horizon");
     }
+    SECTION("429 with no header after the request's own expiry ends dead") {
+        // Nothing but the expiry says so here: there is no stated wait to be beyond the horizon.
+        Rig rig;
+        rig.backend.queue.front().expires_at_ms = 1000; // long past
+        rig.transport.result = definite(429, "{}");
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::Dead);
+        CHECK(rig.backend.settles.at(0).reason == "throttle_beyond_horizon");
+    }
     SECTION("nothing was sent") {
         Rig rig;
         rig.transport.result = {};
