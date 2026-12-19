@@ -280,7 +280,8 @@ constexpr char ascii_lower(char c) noexcept {
 
 /// The ONE rule after a read: the file's state equals its state at the start of the read and the bytes
 /// read are the size it had. Used by the descriptor hash, by the Linux and macOS image hashes and by the Windows
-/// image leg, so the four cannot disagree on what a stable read is.
+/// image leg, so the four share the check made after the read. The Windows image leg applies no trusted-volume
+/// or whole-second rule before it.
 [[nodiscard]] constexpr bool read_was_stable(bool same_state, std::uint64_t bytes,
                                              std::uint64_t size) noexcept {
     return same_state && bytes == size;
