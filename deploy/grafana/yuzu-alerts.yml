@@ -216,3 +216,25 @@ groups:
             be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The
             server returns to normal on the next successful read, which it retries every 10 seconds.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesAutomationRefused
+        # Four-eyes P2 (owner ruling D2 A): while four-eyes is enforcing, a schedule, a schedule's
+        # outbox delivery, a policy remediation or an /auto Deploy run whose action changes a device
+        # stops before it sends anything (four_eyes_automation.hpp). The counter is pre-seeded at 0
+        # for every automation and reason at boot, so the first refusal is an increase. Each
+        # schedule firing counts again, so the alert stays on while such a schedule is enabled:
+        # that is the point, the automation is not running.
+        expr: |
+          sum by (instance, automation, reason) (increase(yuzu_four_eyes_automation_refused_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes stopped a {{ $labels.automation }} automation on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} four-eyes refused a {{ $labels.automation }} run with
+            {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
+            enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not
+            run. Disable the schedule, policy or deployment, or make the change by hand with a second
+            person's approval. With four_eyes_state_unknown the state could not be read: see
+            YuzuFourEyesStateUnknown.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"

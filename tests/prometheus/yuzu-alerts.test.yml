@@ -15248,3 +15248,41 @@ tests:
       - eval_time: 7m
         alertname: YuzuFourEyesStateUnknown
         exp_alerts: []
+
+  # FOUR-EYES CASE G -- an automation four-eyes stopped fires at once, per instance, automation and reason.
+  - interval: 1m
+    name: four-eyes automation refused - a refused schedule fires
+    input_series:
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="schedule",reason="second_person_required"}'
+        values: "0 0 1 2 2"
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="deployment",reason="second_person_required"}'
+        values: "0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: s1
+              automation: schedule
+              reason: second_person_required
+            exp_annotations:
+              summary: "Four-eyes stopped a schedule automation on s1"
+              description: "On s1 four-eyes refused a schedule run with second_person_required in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation and /auto Deploy runs that change a device do not run. Disable the schedule, policy or deployment, or make the change by hand with a second person's approval. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
+
+  # FOUR-EYES CASE H -- the pre-seeded zeros and a refusal older than the window are quiet.
+  - interval: 1m
+    name: four-eyes automation refused - seeded zeros and an old refusal are quiet
+    input_series:
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="policy_remediation",reason="second_person_required"}'
+        values: "0 1 1x30"
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="deployment",reason="four_eyes_state_unknown"}'
+        values: "0x31"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts: []

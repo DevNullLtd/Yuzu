@@ -12093,8 +12093,8 @@ advances the engine and writes no per-poll audit row.
 | `id` | path | Yes | The deployment id (lowercase hex, from the list) |
 | `limit` | query | No | Max device rows (default 500, capped at 5000). The run counts are exact regardless; `truncated` is `true` when the grid holds fewer rows than `total` |
 
-**Response:** `data` is the list row above plus `devices` (ordered by hostname), `device_limit` and
-`truncated`:
+**Response:** `data` is the list row above plus `devices` (ordered by hostname), `device_limit`,
+`truncated` and `four_eyes_hold`:
 
 ```json
 {
@@ -12109,11 +12109,18 @@ advances the engine and writes no per-poll audit row.
         "exit_code": 0, "error": "", "updated_at_ms": 1758000100000 }
     ],
     "device_limit": 500,
-    "truncated": false
+    "truncated": false,
+    "four_eyes_hold": null
   },
   "meta": { "api_version": "v1" }
 }
 ```
+
+`four_eyes_hold` is `null` unless the deployment is `running` and four-eyes would refuse staging or
+running the installer now. Then it is `{"reason": "<second_person_required|four_eyes_state_unknown>",
+"message": "<text>"}`: the engine stages and runs nothing while the hold lasts, and devices waiting to be
+staged or run keep their step. It is worked out when you read the deployment and is not stored, so the
+list endpoint does not carry it. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 `step` is one of `pending`, `staging`, `staged`, `executing`, `succeeded`, `failed`, `skipped`. A
 device the engine refused (quarantined, kill-switched, out of scope) carries the engine's own text

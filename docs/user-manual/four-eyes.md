@@ -54,19 +54,19 @@ token is in `error.reason`. If the server cannot read its four-eyes state at tha
 ### Who sees a refusal
 
 A request-driven surface (REST, MCP, the dashboard) answers the caller and writes a `denied`
-audit row naming the reason. Background callers (schedules, policy remediation, `/auto` Deploy,
-workflows run by the server) do not write a `denied` audit row: they count the refusal in
-`yuzu_server_dispatch_denied_total{reason}` and write a log line. A scheduled occurrence that is
-refused `second_person_required` is recorded as a missed occurrence and the schedule moves on;
-one refused `four_eyes_state_unknown` is retried with back-off, as for a secret-store outage, until
-the state can be read. A workflow that is already running when four-eyes turns on stops at its
+audit row naming the reason. Schedules, policy remediation, `/auto` Deploy, bundles and workflows
+stop before they send anything and report their own cause: see [Automations that stop while
+four-eyes is enforcing](#automations-that-stop-while-four-eyes-is-enforcing). A refusal that still
+reaches the send (four-eyes was turned on, or the state became unreadable, while a run was going) is
+counted in `yuzu_server_dispatch_denied_total{reason}` and logged. A workflow that is already running when four-eyes turns on stops at its
 first refused step that stays refused, whatever that step's `onFailure` says, and the steps before it
 stay applied; the steps after it are not sent and are recorded `skipped` with the refusal's reason
 token. A step refused `four_eyes_state_unknown` is retried first, as its retry count allows, and stops
 the run only if it is still refused: a refusal that a retry gets past does not stop the run. The
 dashboard route `POST /api/workflows/{id}/execute` answers a run stopped this way with the refusal, not
-the started-run answer. When nothing had been sent it answers `403` or `500` (with `error.reason` and
-`error.execution_id`) and an error toast. When an earlier step had been sent it answers `202` with
+the started-run answer. When a step is refused at send time with nothing sent before it, it answers
+`403` or `500` (with `error.reason` and `error.execution_id`) and an error toast; a workflow with a
+step that changes a device is refused before that, by the check above, with no execution created. When an earlier step had been sent it answers `202` with
 `status: "aborted"`, the `reason`, `retryable: false`, a message and a remediation, and a warning toast:
 the same word and status the REST v1 route and MCP `execute_workflow` use for a run that sent something
 and then stopped (their top-level `reason` is the refusal token too, and their message says the later
@@ -100,6 +100,34 @@ In MCP, recalling a tool with an approved one-time ticket spends the ticket firs
 action is refused while four-eyes is enforcing, so the ticket is lost. While four-eyes is
 enforcing that ticket could never have succeeded, but once four-eyes is turned off the operator
 needs a new approval. A later release changes the order.
+
+## Automations that stop while four-eyes is enforcing
+
+While four-eyes is enforcing, the five automations below stop before they claim or send an action
+that changes a device, and each says why. They return in a later release, which records a second
+person's approval for an automated run. A step, check or schedule that only reads still runs, and
+with four-eyes not enforcing all five behave as before.
+
+| Automation | What stops | Where the cause shows |
+|---|---|---|
+| Schedules | At each due time a schedule whose action changes a device is refused before its occurrence is queued, and the schedule moves to its next due time (the occurrence is missed). An occurrence already in the outbox is not sent either, whatever approval it carries and even if it was queued before four-eyes was turned on: it is marked failed. | An `instruction.schedule_fired` `denied` row whose detail begins `four_eyes_schedule_refused schedule_id=<id> plugin=<plugin> action=<action>`; for a queued occurrence, a `command.outbox_delivered` `denied` row and the outbox cause `four_eyes_schedule_refused`. |
+| Policy remediation (`POST /api/policies/{id}/remediate`) | Refused before the fix is claimed. The policy's checks, and the post-fix check of a remediation sent before four-eyes was turned on, still run. | `403` with `error.reason` `fix_blocked_four_eyes`. The targeted devices that are not already `fixing` show `blocked`, phase `fix`, reason `fix_blocked_four_eyes`. `policy.remediate` and `policy.dispatch` `denied` rows. A fix that policy evaluation refuses for another reason (for example `gated` or `destructive`) keeps that reason. |
+| `/auto` Deploy | Nothing is staged and nothing is run: devices waiting to be staged or run stay as they are, an installer already sent still reports its result, and the deployment stays `running`. | `four_eyes_hold` on `GET /api/v1/deployments/{id}` and MCP `get_deployment` (an object with `reason` and `message`, `null` when the deployment is not held), and a note on the deploy panel. |
+| Bundles (`POST /api/v1/bundles`, MCP `execute_bundle`) | Refused before step one when any step changes a device. | On REST `403` `second_person_required`, or `500` `four_eyes_state_unknown` (retryable); on MCP the error names the same token. Nothing is sent. |
+| Workflows (`POST /api/workflows/{id}/execute`, `POST /api/v1/workflows/{id}/execute`, MCP `execute_workflow`) | Refused before step one, and before an execution is created, when any step changes a device. | The refusal's token in `error.reason`, and a `workflow.execute` `denied` row; on the dashboard route its detail ends `step=<instruction id> action=<plugin>.<action> sent=none`. |
+
+When the server cannot read its four-eyes state (`four_eyes_state_unknown`), nothing is recorded as
+refused: a schedule is held and tried again at the next tick without moving on, a queued occurrence
+is retried with back-off, a remediation answers a retryable `503` and writes no status, and a
+deployment holds for that poll.
+
+Each stop of a schedule, a queued occurrence, a remediation or a deployment poll adds one to
+`yuzu_four_eyes_automation_refused_total{automation,reason}` (`automation` is `schedule`,
+`schedule_delivery`, `policy_remediation` or `deployment`). `YuzuFourEyesAutomationRefused`
+(warning) fires while it has risen in the last 15 minutes, and a schedule counts again at every due
+time. To stop the alert, disable the schedules and policies whose actions change a device, and close
+the page of a held deployment (a deployment advances only while its page polls it). Make the change
+by hand instead, with a second person's approval, once a release can record one.
 
 ## The durable state
 
@@ -180,11 +208,13 @@ default), so export the `four_eyes.*` rows if they must be kept longer.
 | `yuzu_four_eyes_state_mismatch` | 1 while this server's flag differs from the row it last read (the row reads as off before the first read). |
 | `yuzu_four_eyes_state_stale` | Seconds since the last successful read of the row, `-1` before the first one. |
 | `yuzu_four_eyes_critical_events_total{event}` | Committed critical audit rows, `event` `four_eyes.enabled` or `four_eyes.disabled`. Pre-seeded at 0. |
+| `yuzu_four_eyes_automation_refused_total{automation,reason}` | Automations four-eyes stopped before they sent anything: `automation` `schedule`, `schedule_delivery`, `policy_remediation` or `deployment`; `reason` `second_person_required` or `four_eyes_state_unknown`. Every pair is pre-seeded at 0. |
 
 | Alert | Fires when |
 |---|---|
 | `YuzuFourEyesDisabled` (critical) | A server turned four-eyes off with `--four-eyes-acknowledge-disable`. It stays on until that server restarts. |
 | `YuzuFourEyesStateMismatch` (warning) | A server's flag and the row have disagreed for 5 minutes. |
+| `YuzuFourEyesAutomationRefused` (warning) | An automation stopped on a four-eyes refusal in the last 15 minutes. It links to [Automations that stop while four-eyes is enforcing](#automations-that-stop-while-four-eyes-is-enforcing). |
 | `YuzuFourEyesStateUnknown` (critical) | A server has not read the row for more than 180 seconds. A server with its flag off is refusing every device change with `four_eyes_state_unknown`; a server with its flag on is already refusing with `second_person_required`. |
 
 A refused start serves nothing, so the server's own metrics do not show it: Prometheus shows the
@@ -192,7 +222,7 @@ target as down, and the reason is the `four-eyes:` error line in the server log.
 
 ## Recovery
 
-All three alerts link here.
+The three state alerts link here.
 
 **Four-eyes is on in the database and you want it off (or need to release a quarantined device).**
 Stop every server that still runs with `--four-eyes-mandatory`, then start one server with

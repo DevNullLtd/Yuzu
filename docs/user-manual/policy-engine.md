@@ -315,6 +315,7 @@ Otherwise nothing is sent, and the policy shows `blocked` for its devices. The d
 | `dispatch_identifier_invalid` | The plugin or action is over 128 bytes or uses a character other than letters, digits, `_`, `.` and `-`. The row stores no plugin or action text. |
 | `instruction_pair_mismatch` | The instruction resolves to a different `plugin` and `action` than the pair recorded for it when the fragment was approved (the definition was edited after approval). The row shows the current pair; the approved pair, and the fragment to re-approve (`fragment=`), are in the `policy.dispatch` audit row. Every other reason above takes precedence in the row, but the mismatch is still counted. |
 | `snapshot_missing` | The fragment holds no record of the actions its instructions were approved for. Re-approve the fragment (see "Re-approving a fragment" below); the `policy.dispatch` audit row names it (`fragment=`). |
+| `fix_blocked_four_eyes` | Four-eyes is enforcing and the fix changes a device, so a manual remediation was refused before the fix was claimed (`403`; see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)). Phase `fix` only. It is not written on a device that is already `fixing`, and a fix that any reason above refuses shows that reason instead. It goes away when four-eyes stops enforcing and the next check records the device's own result. |
 
 What this means in use:
 
@@ -356,7 +357,11 @@ What this means in use:
   Devices the person cannot see are dropped from the request; if none is left the route answers
   `409`. If the person's visible devices cannot be read the route answers `503` (A4 `reason`
   `visibility_unavailable`, retry after 5 seconds), audited as `error`, and nothing is claimed.
-  The order of refusals is: the action itself (`409`, `blocked`, as above), then the person
+  While four-eyes is enforcing, a fix that changes a device and that the action check admits is
+  refused first, with `403` `fix_blocked_four_eyes` (a retryable `503` `four_eyes_state_unknown`
+  when the four-eyes state cannot be read, which writes no status), before anything is claimed; a
+  person who may not run the fix for another reason gets their own answer instead, with no status
+  written. The order of refusals is otherwise: the action itself (`409`, `blocked`, as above), then the person
   (`403`, or `503` when their authority cannot be checked; no device status written, claims
   released), then the stored pair (`instruction_pair_mismatch` or `snapshot_missing`, `409`,
   `blocked`). The `policy.remediate` audit row names the cause: `denied` with

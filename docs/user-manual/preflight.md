@@ -212,6 +212,13 @@ accepted as the equivalent control, so a non-admin operator with `SoftwareDeploy
 can deploy without a separate approval step. This is a deliberate design choice, not a
 gap — see `docs/security-reviews/1398-dispatch-approval-gate-design.md`, Decision 5.
 
+**Four-eyes.** While four-eyes is enforcing, staging and running an installer are actions that change
+a device, so the engine claims and sends nothing: devices waiting to be staged or run keep their step,
+an installer already sent still reports its result, and the deployment stays running. The deploy panel
+shows a note, and `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry `four_eyes_hold`. The
+run continues from where it stopped once four-eyes no longer refuses it; creating a deployment is not
+refused. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
+
 **Deploying mid-run, and covering later devices.** Because you can deploy before
 the run finishes, a deployment only covers the devices that had cleared when you
 clicked. Devices that clear **afterward** are not added to the running deployment —
