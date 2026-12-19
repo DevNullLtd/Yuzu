@@ -76,7 +76,9 @@ The server now runs one extra background thread, the outbound sender, on the lea
 the queue stays empty. What changes on upgrade:
 
 - **Metrics:** new `yuzu_server_outbound_*` series are created at 0: refusals by reason, stale
-  settlements, reclaims by kind, send status classes and the `audit_owed` gauge (see
+  settlements, reclaims by kind, send status classes, the `audit_owed` gauge, and the two credential
+  counters `yuzu_server_outbound_credential_unavailable_total` and
+  `yuzu_server_outbound_credential_binding_mismatch_total` (see
   [metrics](metrics.md)). There is no alert rule for them yet.
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a

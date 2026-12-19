@@ -460,7 +460,7 @@ private:
                   detail)) {
             (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
         } else {
-            // Never a re-send: the flag stays set for the reconciler.
+            // The flag stays set; a failed audit write never causes a second send of this request.
             spdlog::warn("outbound_sender: request {}: the outcome audit row was not stored; "
                          "audit_owed stays set",
                          rec_.id);
