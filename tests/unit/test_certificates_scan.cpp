@@ -4842,6 +4842,32 @@ TEST_CASE("scan rotation: a position carries a stamp and a count together, or ne
     CHECK_FALSE(cd::detail::decode_file_pos(token + "|1|" + stamp + "|4").has_value());    // no tries field
 }
 
+TEST_CASE("scan rotation: a stamp's device, id and size read as unsigned 64-bit values and its times as signed",
+          "[certificates_scan][rotation]") {
+    constexpr std::uint64_t kAboveSigned = std::uint64_t{1} << 63; // INT64_MAX + 1
+    constexpr std::uint64_t kMax = ~std::uint64_t{0};
+    for (const std::uint64_t big : {kAboveSigned, kMax}) {
+        cd::detail::FilePos part;
+        part.skip = 1;
+        part.stamp = yuzu::shared::fs_read::FileStamp{big, big, big, -4, 5, -6, 7};
+        part.count = 2;
+        const auto back = cd::detail::decode_file_pos(cd::detail::encode_file_pos(part));
+        REQUIRE(back.has_value());
+        REQUIRE(back->stamp.has_value());
+        CHECK(back->stamp->dev == big);
+        CHECK(back->stamp->id == big);
+        CHECK(back->stamp->size == big);
+        CHECK(*back->stamp == *part.stamp);
+    }
+    const auto parse = [](const std::string& stamp) { return cd::detail::parse_stamp(stamp); };
+    CHECK(parse("1:2:3:4:5:6:7").has_value()); // the control: the spelling is right
+    CHECK_FALSE(parse("-1:2:3:4:5:6:7").has_value());                        // a negative device
+    CHECK_FALSE(parse("1:-2:3:4:5:6:7").has_value());                        // a negative id
+    CHECK_FALSE(parse("1:2:-3:4:5:6:7").has_value());                        // a negative size
+    CHECK_FALSE(parse("18446744073709551616:2:3:4:5:6:7").has_value());      // UINT64_MAX + 1
+    CHECK_FALSE(parse("1:2:3:9223372036854775808:5:6:7").has_value());       // a time above INT64_MAX
+}
+
 // ---- the reference a scan names ----
 
 TEST_CASE("scan secret_ref: apply_secret_ref hands the readers the delivered pointer and binds the reference name into the query",
