@@ -627,30 +627,33 @@ TEST_CASE("parse_rtnetlink_link_chunk bounds the nested IFLA_INFO_KIND by its pa
     CHECK(decode_one_link(msg).info_kind.empty());
 }
 
-TEST_CASE("link_status_string reports up only for IF_OPER_UP", "[network_config][rtnetlink]") {
+TEST_CASE("link_status_string follows the operational state", "[network_config][rtnetlink]") {
     yuzu::network_config::RtLinkRecord rec;
-    rec.up = true; // admin-up throughout: only oper_state may move the answer
+    rec.up = true; // admin-up throughout: only oper_state and the carrier may move the answer
 
     rec.oper_state = IF_OPER_UP;
     CHECK(std::string{link_status_string(rec)} == "up");
 
-    // Every other operational state mapped to "down" in the old leg, including
-    // IF_OPER_UNKNOWN, which is what tun/tap/WireGuard devices report.
-    for (int st : {IF_OPER_UNKNOWN, IF_OPER_NOTPRESENT, IF_OPER_DOWN, IF_OPER_LOWERLAYERDOWN,
-                   IF_OPER_TESTING, IF_OPER_DORMANT}) {
+    for (int st : {IF_OPER_NOTPRESENT, IF_OPER_DOWN, IF_OPER_LOWERLAYERDOWN, IF_OPER_TESTING,
+                   IF_OPER_DORMANT}) {
         rec.oper_state = st;
+        rec.lower_up = true; // the carrier does not lift a known non-up state
         CHECK(std::string{link_status_string(rec)} == "down");
     }
 
-    // Attribute ABSENT (oper_state == -1) is a different case from an
-    // ATTACHED IF_OPER_UNKNOWN value (0), tested above. The kernel always
-    // attaches IFLA_OPERSTATE in practice, so this is defensive: the old
-    // leg's `status` variable kept its own initialiser, "unknown", when no
-    // `state` token appeared at all -- link_status_string matches that
-    // initialiser exactly, not the administrative flag and not a fabricated
-    // "down" (see the CLA-9 finding: an earlier version of this function and
-    // this test both asserted "down" here on an unverified claim about how
-    // iproute2 renders a missing attribute).
+    // IF_OPER_UNKNOWN (tun, tap, WireGuard): up with IFF_UP and IFF_LOWER_UP, down otherwise.
+    rec.oper_state = IF_OPER_UNKNOWN;
+    rec.up = true;
+    rec.lower_up = true;
+    CHECK(std::string{link_status_string(rec)} == "up");
+    rec.lower_up = false;
+    CHECK(std::string{link_status_string(rec)} == "down");
+    rec.up = false;
+    rec.lower_up = true;
+    CHECK(std::string{link_status_string(rec)} == "down");
+
+    // An absent attribute (oper_state == -1) is `unknown`, whatever the flags say.
+    rec.up = true;
     rec.oper_state = -1;
     CHECK(std::string{link_status_string(rec)} == "unknown");
 }

@@ -790,26 +790,23 @@ inline std::string link_info_kind(const struct rtattr* linkinfo) {
     return {};
 }
 
-/// Map a link record to the `adapter|...|<status>` field exactly as the
-/// pre-migration `ip -o link show` parse did.
-///
-/// The old leg read iproute2's `state <TOKEN>` field — which iproute2 renders
-/// from IFLA_OPERSTATE, not from IFF_UP — and normalised "UP" to "up" and
-/// EVERY other token ("DOWN", "UNKNOWN", "LOWERLAYERDOWN", "DORMANT", ...) to
-/// "down". Reporting IFF_UP here instead would silently flip a carrier-down
-/// NIC and every tun/tap/WireGuard device (which sit at IF_OPER_UNKNOWN) from
-/// "down" to "up", so operational state is what this returns.
-///
-/// When the kernel omits IFLA_OPERSTATE there is no operational signal at all,
-/// and the old leg's `status` variable kept its initialiser, "unknown" — so
-/// that is what is returned, rather than the administrative flag or a
-/// fabricated "down". In practice the kernel attaches IFLA_OPERSTATE to every
-/// RTM_NEWLINK (rtnl_fill_ifinfo), so this branch is defensive; it is written
-/// to match the oracle's initialiser exactly rather than to model any
-/// particular iproute2 rendering, which this code does not depend on.
+/// The `adapter|...|<status>` field of a link record, from the OPERATIONAL state (RFC 2863,
+/// IFLA_OPERSTATE) and not the administrative IFF_UP flag: a cable-unplugged NIC is
+/// administratively up but operationally down (IF_OPER_LOWERLAYERDOWN), and `ip link` prints the
+/// operational one.
+///   - IF_OPER_UP reads `up`.
+///   - IF_OPER_UNKNOWN, which tun, tap and WireGuard devices report because they have no
+///     operational state of their own, reads `up` when both IFF_UP and IFF_LOWER_UP are set (the
+///     kernel treats such a device as usable while its carrier is up) and `down` otherwise.
+///   - Every other known state reads `down`.
+///   - An absent IFLA_OPERSTATE reads `unknown`: there is no operational signal, so neither the
+///     administrative flag nor a fabricated `down` is reported. The kernel attaches the attribute
+///     to every RTM_NEWLINK (rtnl_fill_ifinfo), so this branch is defensive.
 inline const char* link_status_string(const RtLinkRecord& rec) {
     if (rec.oper_state < 0)
         return "unknown";
+    if (rec.oper_state == IF_OPER_UNKNOWN)
+        return rec.up && rec.lower_up ? "up" : "down";
     return rec.oper_state == IF_OPER_UP ? "up" : "down";
 }
 
