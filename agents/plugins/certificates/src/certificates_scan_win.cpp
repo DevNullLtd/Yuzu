@@ -23,9 +23,9 @@
 #include <shlobj.h> // SHGetKnownFolderPath, FOLDERID_*
 
 #include <fs_walk_win.hpp>
-#include <win_profiles.hpp>
 
 #include <yuzu/agent/file_content_read.hpp>
+#include <yuzu/agent/win_profile_list_read.hpp>
 
 #include <memory>
 #include <optional>
@@ -94,7 +94,6 @@ FileLeg win_file_leg(const std::shared_ptr<fsw::WinVolumeLegs>& legs, std::funct
         return yuzu::agent::chunk_of(
             yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes, yuzu::agent::kFileContentDeadline));
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
     leg.stop = std::move(stop);
     return leg;
 }
@@ -128,14 +127,19 @@ WindowsFacts read_windows_facts() {
         out.drives.push_back({letter, drive_class_of(fsw::live_drive_class(letter))});
     }
 
-    // The profile list, whole: the plan judges it before it drops any record.
-    const auto listing = yuzu::win::enumerate_profile_list();
+    // The profile list, whole: the plan judges it before it drops any record. One bounded call (ADR-3008): a call that
+    // did not answer is a failed list, and its coverage names the cause.
+    const auto listing = yuzu::agent::win::read_profile_list(yuzu::agent::win::kProfileListDeadline);
+    if (const auto gap = cd::bounded_gap(listing.status)) {
+        out.profiles.cause = gap->reason;
+        return out;
+    }
     out.profiles.root_rc = listing.root_rc;
     out.profiles.last_rc = listing.last_rc;
     out.profiles.probe_rc = listing.probe_rc;
-    out.profiles.at_cap = listing.records.size() >= yuzu::win::kMaxProfiles;
+    out.profiles.at_cap = listing.at_cap;
     out.profiles.truncated = listing.truncated;
-    out.profiles.record_failures = listing.record_failures.size();
+    out.profiles.record_failures = listing.record_failures;
     fsw::WinVolumeLegs legs(fsw::live_drive_class);
     for (const auto& rec : listing.records) {
         ProfileFact fact{rec.sid, rec.profile_image_path, rec.profile_image_path_unreadable, ProfileRoot::unknown};

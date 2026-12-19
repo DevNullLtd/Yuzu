@@ -617,6 +617,56 @@ const std::vector<pg::PgMigration>& migrations() {
          "UPDATE approvals SET definition_id = replace(definition_id, "
          "'crossplatform.tar.', 'crossplatform.echo.') WHERE definition_id LIKE 'crossplatform.tar.%';"
          "UPDATE approvals SET target_plugin = 'echo' WHERE target_plugin = 'tar';"},
+        // v5 (four-eyes P1, ADR-1009 ruling (c)): the durable four-eyes state. ONE row (id 1),
+        // read and written only by FourEyesState (four_eyes_state.cpp), every write inside one
+        // transaction with its critical audit row. No row reads as off. Additive; nothing in this
+        // file reads or writes the table.
+        {5,
+         "CREATE TABLE IF NOT EXISTS four_eyes_state ("
+         "  id          SMALLINT PRIMARY KEY CHECK (id = 1),"
+         "  enforcing   BOOLEAN  NOT NULL,"
+         "  since_ms    BIGINT   NOT NULL,"
+         "  build       TEXT     NOT NULL DEFAULT '',"
+         "  changed_by  TEXT     NOT NULL DEFAULT ''"
+         ");"},
+        // v6 (four-eyes P1, ADR-1009 owner ruling 2026-12-16): a database guard on that row. A
+        // BEFORE UPDATE OR DELETE row trigger refuses a write that turns an enforcing row off (an
+        // UPDATE with OLD.enforcing and NOT NEW.enforcing) and any DELETE of an enforcing row,
+        // unless the transaction set `yuzu.four_eyes_transition` to 'four_eyes_state', which
+        // FourEyesState::transition does (four_eyes_state.cpp) for its audited turn-off. A BEFORE
+        // TRUNCATE statement trigger always refuses (row triggers do not fire on TRUNCATE). An
+        // INSERT, an off-to-on write and an on-to-on write are allowed. This stops a direct SQL
+        // turn-off or delete that does not go through FourEyesState::transition, so an accidental or
+        // casual edit fails loudly. It is NOT tamper-proof: a database role can set the same
+        // setting, drop or disable the trigger, drop the table, restore an older backup, and an
+        // older server build (which ignores the row and the trigger) can still run. The lock_timeout
+        // bounds CREATE TRIGGER's wait on the table (the ca_store v4 idiom).
+        {6,
+         "SET LOCAL lock_timeout = '30s'; "
+         "CREATE OR REPLACE FUNCTION four_eyes_state_guard() RETURNS trigger LANGUAGE plpgsql AS $$ "
+         "BEGIN "
+         "  IF TG_OP = 'TRUNCATE' THEN "
+         "    RAISE EXCEPTION 'four_eyes_state: the four-eyes state cannot be truncated' "
+         "      USING ERRCODE = 'integrity_constraint_violation'; "
+         "  END IF; "
+         "  IF (TG_OP = 'DELETE' AND OLD.enforcing) "
+         "     OR (TG_OP = 'UPDATE' AND OLD.enforcing AND NOT NEW.enforcing) THEN "
+         "    IF coalesce(current_setting('yuzu.four_eyes_transition', true), '') "
+         "         <> 'four_eyes_state' THEN "
+         "      RAISE EXCEPTION 'four_eyes_state: the four-eyes state cannot be turned off or "
+         "deleted outside a server transition (see docs/user-manual/four-eyes.md, Recovery)' "
+         "        USING ERRCODE = 'integrity_constraint_violation'; "
+         "    END IF; "
+         "  END IF; "
+         "  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; "
+         "  RETURN NEW; "
+         "END $$; "
+         "DROP TRIGGER IF EXISTS four_eyes_state_keep_on ON four_eyes_state; "
+         "CREATE TRIGGER four_eyes_state_keep_on BEFORE UPDATE OR DELETE ON four_eyes_state "
+         "FOR EACH ROW EXECUTE FUNCTION four_eyes_state_guard(); "
+         "DROP TRIGGER IF EXISTS four_eyes_state_no_truncate ON four_eyes_state; "
+         "CREATE TRIGGER four_eyes_state_no_truncate BEFORE TRUNCATE ON four_eyes_state "
+         "FOR EACH STATEMENT EXECUTE FUNCTION four_eyes_state_guard();"},
     };
     return kMigrations;
 }

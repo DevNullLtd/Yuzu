@@ -50,7 +50,11 @@
 
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#if !defined(_WIN32)
+#include "certificates_file_leg.hpp"
+#endif
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 
 #include <base64.hpp>
 #include <mount_table_read.hpp>
@@ -128,7 +132,8 @@ struct FakeTree {
     std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
     std::map<std::string, std::size_t> read_number;
     std::set<std::string> deny; ///< paths whose every read answers permission_denied
-    std::set<std::string> unanswered; ///< paths whose every read the reader never answers
+    std::map<std::string, std::string_view> unanswered; ///< path -> the cause its every read answers `unanswered` with
+    std::size_t unanswered_calls = 0;                    ///< chunk calls the reader answered `unanswered`
     std::map<std::string, std::size_t> deny_from_read; ///< path -> read number from which its reads answer permission_denied
     std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
     std::map<std::string, std::uint64_t> owners;      ///< path -> the uid its stamp reports (absent: the stamp reports none)
@@ -177,8 +182,10 @@ struct FakeTree {
                 c.status = cd::rd::ReadStatus::permission_denied;
                 return c;
             }
-            if (unanswered.contains(path)) {
+            if (const auto u = unanswered.find(path); u != unanswered.end()) {
+                ++unanswered_calls;
                 c.status = cd::rd::ReadStatus::unanswered;
+                c.cause = u->second;
                 return c;
             }
             ++reads[path];
@@ -206,8 +213,7 @@ struct FakeTree {
                 c.stamp.links = lk->second;
             return c;
         };
-        l.now = [] { return std::chrono::steady_clock::now(); };
-        l.fs.now = l.now;
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
         return l;
     }
 };
@@ -218,7 +224,7 @@ cd::FileRoot root_over(const std::string& root, std::function<cd::Admit(const st
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string& name, std::string_view bytes) { return cd::parse_cert_file(name, bytes); };
+    r.parse = [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); };
     r.admit = std::move(admit);
     return r;
 }
@@ -338,7 +344,7 @@ TEST_CASE("scan file source: a container's alias and key answer reach the occurr
     FakeTree tree;
     tree.files["/r/a.pem"] = pem_of(der);
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string&, std::string_view) {
+    root.parse = [&](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         cd::ParsedFile p;
         cd::FileObject o;
         cd::assign_der(o, der);
@@ -523,7 +529,7 @@ std::shared_ptr<const scan::Accounts> accounts_for(const std::vector<scan::Local
 cd::FileRoot scan_root(const std::string& root, std::size_t* parsed_size = nullptr, int* parse_calls = nullptr) {
     cd::FileRoot r = root_over(root, scan::candidate);
     r.sniff_hit = scan::sniff_hit;
-    r.parse = [parsed_size, parse_calls](const std::string& name, std::string_view bytes) {
+    r.parse = [parsed_size, parse_calls](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) {
         if (parsed_size)
             *parsed_size = bytes.size();
         if (parse_calls)
@@ -684,7 +690,7 @@ std::string p12_with_mac_iterations(int mac_iterations) {
 TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file source as partial|kdf_over_bound",
           "[certificates_scan][kdf_budget]") {
     FakeTree tree;
-    tree.files["/r/over.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations) + 1);
+    tree.files["/r/over.p12"] = p12_with_mac_iterations(static_cast<int>(sc::kKdfMaxIterations) + 1);
     const Walked over = walk_all(scan::scan_source({"/r", 2}, tree.leg(), nullptr).read);
     CHECK(over.items.empty()); // no derivation ran, so nothing was opened
     REQUIRE(over.gaps.size() == 1);
@@ -692,7 +698,7 @@ TEST_CASE("scan kdf budget: a MAC over the per-derivation bound reaches the file
     CHECK(over.gaps[0].reason == "kdf_over_bound");
     // the control: the same file at the bound's edge opens and delivers its certificate with no gap
     FakeTree edge;
-    edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(scan::kKdfMaxIterations));
+    edge.files["/r/edge.p12"] = p12_with_mac_iterations(static_cast<int>(sc::kKdfMaxIterations));
     const Walked ok = walk_all(scan::scan_source({"/r", 2}, edge.leg(), nullptr).read);
     CHECK(ok.items.size() == 1);
     CHECK(ok.gaps.empty());
@@ -797,7 +803,7 @@ TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once,
     tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls
     auto clock = std::chrono::steady_clock::now();
     cd::FileLeg leg = tree.leg();
-    leg.now = [&] { return clock; };
+    leg.fs.now = [&] { return clock; };
     const auto inner = leg.read_chunk;
     leg.read_chunk = [&, inner](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
         auto c = inner(path, offset, max_bytes);
@@ -811,6 +817,24 @@ TEST_CASE("scan stop: a read cut by the file's own deadline is consumed at once,
     CHECK(c.gaps[0].reason == "deadline_exceeded");
 }
 
+TEST_CASE("scan clock: a leg whose clock is far from the system clock still lists and reads inside its budget",
+          "[certificates_scan][deadline]") {
+    // ADR-3008, #9708: the listing deadline, the file's read deadline and the parse budget are set from the leg's one clock
+    // and checked against it. A deadline set from another clock is spent at once (a leg an hour ahead) or never.
+    for (const std::chrono::hours skew : {std::chrono::hours(1), std::chrono::hours(-1), std::chrono::hours(24 * 365)}) {
+        INFO("skew " << skew.count() << " h");
+        FakeTree tree;
+        tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+        cd::FileLeg leg = tree.leg();
+        leg.fs.now = [skew] { return std::chrono::steady_clock::now() + skew; };
+        const cd::Chunk c = cd::file_reader(scan_root("/r"), leg)("", 256, 1u << 24);
+        REQUIRE(c.ok);
+        CHECK(c.items.size() == 1);
+        CHECK(c.gaps.empty()); // no deadline_exceeded, no partial walk
+        CHECK_FALSE(c.interrupted);
+    }
+}
+
 TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, and the third cut keeps what parsed",
           "[certificates_scan][stop][parse]") {
     FakeTree tree;
@@ -819,7 +843,7 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     bool cut_parse = true;
     int parses = 0;
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string& name, std::string_view bytes) {
+    root.parse = [&](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) {
         cd::ParsedFile parsed = cd::parse_cert_file(name, bytes);
         if (name == "store.pem") {
             ++parses;
@@ -856,18 +880,61 @@ TEST_CASE("scan stop: a parse the stop cut is parsed whole by the next slice, an
     CHECK(last.gaps[0].reason == "deadline_exceeded");
 }
 
-TEST_CASE("scan unanswered: a read the reader never answered is a gap for that file, and the next file is read",
+TEST_CASE("scan unanswered: a read the content reader did not answer reports its cause and ends the source",
           "[certificates_scan][unanswered]") {
-    FakeTree tree;
-    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
-    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
-    tree.unanswered.insert("/r/a.pem");
-    const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
-    REQUIRE(walked.items.size() == 1);
-    CHECK(walked.items[0].occ.store_or_path == "/r/b.pem");
-    REQUIRE(walked.gaps.size() == 1);
-    CHECK(walked.gaps[0].state == "partial");
-    CHECK(walked.gaps[0].reason == "unreadable_file"); // never a clean miss, and the root is never complete
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    // the three causes of a bounded call that did not complete, at each read of a file: the sniff, the whole read and the
+    // second read that verifies a file of more than one chunk
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        SECTION("the whole read, cause " + std::string(cause)) {
+            FakeTree tree;
+            tree.files["/r/a.pem"] = leaf;
+            tree.files["/r/b.pem"] = leaf;
+            tree.files["/r/c.pem"] = leaf;
+            tree.unanswered["/r/b.pem"] = cause;
+            const Walked walked = walk_all(cd::file_reader(root_over("/r"), tree.leg()));
+            REQUIRE(walked.items.size() == 1);
+            CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
+            REQUIRE(walked.gaps.size() == 1); // one row, never one per file left
+            CHECK(walked.gaps[0].state == "inaccessible");
+            CHECK(walked.gaps[0].reason == cause);
+            CHECK(cd::known_reason(walked.gaps[0].reason));
+            CHECK(tree.unanswered_calls == 1);
+            CHECK_FALSE(tree.reads.contains("/r/c.pem")); // no later file is read
+        }
+        SECTION("the sniff, cause " + std::string(cause)) {
+            FakeTree tree;
+            tree.files["/r/a.conf"] = leaf;
+            tree.files["/r/b.conf"] = leaf;
+            tree.files["/r/c.conf"] = leaf;
+            tree.unanswered["/r/a.conf"] = cause;
+            cd::FileRoot root = scan_root("/r");
+            const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+            CHECK(walked.items.empty());
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "inaccessible");
+            CHECK(walked.gaps[0].reason == cause);
+            CHECK(tree.unanswered_calls == 1);
+            CHECK(tree.reads.empty()); // the files after it are not sniffed
+        }
+        SECTION("the second read of a file of two chunks, cause " + std::string(cause)) {
+            FakeTree tree;
+            tree.files["/r/big.pem"] = padded_pem(1536 * 1024); // two chunk calls, so the file is read twice
+            tree.files["/r/z.pem"] = leaf;
+            tree.mutate = [&](const std::string& path, std::size_t read_number, std::string&) {
+                if (path == "/r/big.pem" && read_number == 2)
+                    tree.unanswered[path] = cause; // the file's second read goes unanswered
+            };
+            cd::FileRoot root = root_over("/r");
+            root.verify_multi_chunk = true;
+            const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+            CHECK(walked.items.empty()); // nothing of a file that was not verified
+            REQUIRE(walked.gaps.size() == 1);
+            CHECK(walked.gaps[0].state == "inaccessible");
+            CHECK(walked.gaps[0].reason == cause);
+            CHECK_FALSE(tree.reads.contains("/r/z.pem"));
+        }
+    }
 }
 
 TEST_CASE("scan stop: a sniff that is stopped is read again, and nothing was read when the cut came first",
@@ -909,7 +976,7 @@ TEST_CASE("scan throw: a throw from the reader or the parser of one file is that
             tree.files["/r/b.pem"] = leaf;
             tree.files["/r/c.pem"] = leaf;
             cd::FileRoot root = scan_root("/r");
-            root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
+            root.parse = [&](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) -> cd::ParsedFile {
                 if (name == "b.pem")
                     throw_kind(kind);
                 return cd::parse_cert_file(name, bytes);
@@ -1137,59 +1204,6 @@ TEST_CASE("scan parser: a tier 2 file that no reader claims reports nothing, a t
     CHECK(nss.objects.size() == 3);
 }
 
-TEST_CASE("scan kdf budget: the checks, in order, and the first refusal is final", "[certificates_scan][kdf_budget]") {
-    using V = scan::KdfBudget::Verdict;
-    using U = scan::KdfBudget::Use;
-    SECTION("one derivation: the limit itself is admitted, one more is not") {
-        scan::KdfBudget at_limit;
-        CHECK(at_limit.admit(scan::kKdfMaxIterations) == V::ok);
-        scan::KdfBudget over;
-        CHECK(over.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
-        CHECK(over.refused() == V::over_bound);
-    }
-    SECTION("the file's running total: three at the limit fit exactly, the next does not") {
-        scan::KdfBudget b;
-        for (int i = 0; i < 3; ++i)
-            REQUIRE(b.admit(scan::kKdfMaxIterations) == V::ok);
-        CHECK_FALSE(b.refused().has_value());
-        CHECK(b.admit(1) == V::over_bound);
-    }
-    SECTION("a refused request charges nothing, but the refusal is final") {
-        scan::KdfBudget b;
-        CHECK(b.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
-        CHECK(b.admit(1) == V::over_bound); // within every limit, still refused: a reader that goes on derives nothing
-    }
-    SECTION("encrypted safes: sixteen are admitted, the seventeenth is not; a MAC check is not a safe") {
-        scan::KdfBudget b;
-        for (std::size_t i = 0; i < scan::kKdfMaxEncryptedSafes; ++i)
-            REQUIRE(b.admit(1000, U::safe) == V::ok);
-        CHECK(b.admit(1000, U::check) == V::ok); // the safe limit does not bind a check
-        CHECK(b.admit(1000, U::safe) == V::over_bound);
-    }
-    SECTION("the stop predicate is asked before every derivation and ends the file") {
-        int asked = 0;
-        bool stop = false;
-        scan::KdfBudget b([&] {
-            ++asked;
-            return stop;
-        });
-        CHECK(b.admit(10) == V::ok);
-        CHECK(b.admit(10, U::safe) == V::ok);
-        CHECK(asked == 2); // once per derivation admitted
-        stop = true;
-        CHECK(b.admit(10) == V::stopped);
-        stop = false;
-        CHECK(b.admit(10) == V::stopped); // final
-        CHECK(b.refused() == V::stopped);
-    }
-    SECTION("the limits are checked before the stop predicate") {
-        scan::KdfBudget b([] { return true; });
-        CHECK(b.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
-        scan::KdfBudget c([] { return true; });
-        CHECK(c.admit(1) == V::stopped);
-    }
-}
-
 namespace {
 
 X509* x509_of(const std::string& hex) {
@@ -1293,7 +1307,7 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     CHECK(walked.items[0].occ.discriminator != walked.items[2].occ.discriminator);
     // a container object with no file offset leaves the offset empty (`-`), and its discriminator says so
     cd::FileRoot root = scan_root("/r");
-    root.parse = [&](const std::string&, std::string_view) {
+    root.parse = [&](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         cd::ParsedFile p;
         for (int i = 0; i < 2; ++i) {
             cd::FileObject o;
@@ -1323,19 +1337,288 @@ TEST_CASE("scan occurrences: equal bytes held twice in a container are two occur
     CHECK(*pem.items[0].occ.offset == 10); // the block's offset after the preface line
 }
 
-TEST_CASE("scan parser: more certificates than the cap is partial with walk_budget, never an over-read",
+TEST_CASE("scan parser: more certificates than the cap is partial with resource_exhausted, never an over-read",
           "[certificates_scan][parser]") {
-    std::string big = pkcs7_of(cd::kMaxCertsPerContainer + 1);
+    std::string big = pkcs7_of(sc::kMaxCertsPerSource + 1);
     const auto got = scan::parse_scan_file("big.p7b", big);
-    CHECK(got.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(got.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(got.gaps.size() == 1);
     CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "walk_budget");
+    CHECK(got.gaps[0].reason == "resource_exhausted");
     // the control: exactly the cap is complete
-    std::string exact = pkcs7_of(cd::kMaxCertsPerContainer);
+    std::string exact = pkcs7_of(sc::kMaxCertsPerSource);
     const auto full = scan::parse_scan_file("exact.p7b", exact);
-    CHECK(full.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(full.objects.size() == sc::kMaxCertsPerSource);
     CHECK(full.gaps.empty());
+}
+
+TEST_CASE("scan parser: a DER PKCS#7 bundle admits each certificate once, whatever the signed-relative sniff reads",
+          "[certificates_scan][parser][budget]") {
+    // 1,500 certificates in a file under the object bound, so the sniff for a trust list or a timestamp token reads it
+    std::string large = pkcs7_of(1500);
+    REQUIRE(large.size() <= sc::kMaxObjectBytes);
+    const auto got = scan::parse_scan_file("large.p7b", large);
+    CHECK(got.objects.size() == 1500);
+    CHECK(got.gaps.empty());
+    // a cap of exactly the certificates held: one admission each
+    yuzu::shared::SecretBytes scratch;
+    std::string three = pkcs7_of(3);
+    sc::Budget exact = sc::budget_with_cap(3);
+    const auto full = scan::parse_scan_file("three.p7b", three, exact, scratch, nullptr);
+    CHECK(full.objects.size() == 3);
+    CHECK(full.gaps.empty());
+    CHECK(exact.objects() == 3);
+    // one over the cap: the cap's certificates and the budget's reason
+    std::string four = pkcs7_of(4);
+    sc::Budget short_of = sc::budget_with_cap(3);
+    const auto cut = scan::parse_scan_file("four.p7b", four, short_of, scratch, nullptr);
+    CHECK(cut.objects.size() == 3);
+    REQUIRE(cut.gaps.size() == 1);
+    CHECK(cut.gaps[0].state == "partial");
+    CHECK(cut.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan parser: a catalogue's signature walk is held to the one cap by the budget, and says so",
+          "[certificates_scan][parser][budget]") {
+    // exactly the cap: every certificate is admitted, none refused, so the walk is complete and the file is clean
+    std::string exact = pkcs7_of(sc::kMaxCertsPerSource);
+    const auto full = scan::parse_scan_file("exact.cat", exact);
+    CHECK(full.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(full.gaps.empty());
+    // one more: the cap's certificates are kept and the budget's reason is the gap
+    std::string over = pkcs7_of(sc::kMaxCertsPerSource + 1);
+    const auto got = scan::parse_scan_file("over.cat", over);
+    CHECK(got.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+}
+
+TEST_CASE("scan parser: signed_data_objects charges the caller's budget once per certificate and names why it stopped",
+          "[certificates_scan][parser][budget]") {
+    const std::string blob = pkcs7_of(3); // the corpus leaf, the CA, the leaf again: three occurrences
+    const auto stopped_with = [](const cd::ParsedFile& f, std::string_view reason) {
+        return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == reason; });
+    };
+    // a cap of exactly the three: each is admitted once (the walker's admission and the listing's are one), so no gap
+    sc::Budget three = sc::budget_with_cap(3);
+    const auto full = scan::detail::signed_data_objects(blob, "catalogue", three);
+    CHECK(full.objects.size() == 3);
+    CHECK(three.objects() == 3);
+    const std::size_t leaf_size = raw_of(corpus::kRsaLeafHex).size();
+    const std::size_t ca_size = raw_of(corpus::kRsaCaHex).size();
+    CHECK(three.bytes() == 2 * leaf_size + ca_size);
+    CHECK(three.ok());
+    CHECK(full.gaps.empty());
+    // a cap of two: the repeat of the leaf needs an admission of its own
+    sc::Budget two = sc::budget_with_cap(2);
+    CHECK(scan::detail::signed_data_objects(blob, "catalogue", two).objects.size() == 2);
+    CHECK(two.bytes() == leaf_size + ca_size);
+    // a cap of one: one object, the budget stops at the objects cap and the file says resource_exhausted
+    sc::Budget one = sc::budget_with_cap(1);
+    const auto cut = scan::detail::signed_data_objects(blob, "catalogue", one);
+    CHECK(cut.objects.size() == 1);
+    CHECK(one.objects() == 1);
+    CHECK(one.stopped() == sc::BudgetStop::objects);
+    CHECK(stopped_with(cut, "resource_exhausted"));
+    // a stop already raised: no object, and the reason is the action's deadline
+    sc::Budget stopped = sc::production_budget({}, [] { return true; });
+    const auto none = scan::detail::signed_data_objects(blob, "catalogue", stopped);
+    CHECK(none.objects.empty());
+    CHECK(stopped.stopped() == sc::BudgetStop::stop);
+    CHECK(stopped_with(none, "deadline_exceeded"));
+}
+
+TEST_CASE("scan parser: a signature never gives more certificates than the budget admitted",
+          "[certificates_scan][parser][budget]") {
+    // the CA in definite length and the leaf in indefinite length: the SignedData walker and the PKCS#7 reader count
+    // this set apart
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string ca = raw_of(corpus::kRsaCaHex);
+    REQUIRE(leaf.substr(0, 2) == std::string("\x30\x82", 2)); // a header of four octets
+    sg::Bytes carried{0x30, 0x80};
+    carried.insert(carried.end(), leaf.begin() + 4, leaf.end());
+    carried.insert(carried.end(), {0x00, 0x00});
+    carried.insert(carried.end(), ca.begin(), ca.end());
+    const sg::Bytes sd = sg::sequence(sg::cat({sg::integer({1}), sg::tlv(0x31, sg::Bytes{}),
+                                               sg::sequence(sg::oid("1.2.840.113549.1.7.1")), sg::tlv(0xA0, carried),
+                                               sg::tlv(0x31, sg::Bytes{})}));
+    const sg::Bytes whole = sg::sequence(sg::cat({sg::oid("1.2.840.113549.1.7.2"), sg::tlv(0xA0, sd)}));
+    const std::string blob(whole.begin(), whole.end());
+    // the control: with room for both, both are delivered and each is charged its own octets
+    sc::Budget room = sc::budget_with_cap(2);
+    CHECK(scan::detail::signed_data_objects(blob, "catalogue", room).objects.size() == 2);
+    CHECK(room.bytes() == leaf.size() + ca.size());
+    // one admission: the CA, which the walker admits, is the certificate delivered
+    sc::Budget one = sc::budget_with_cap(1);
+    const auto got = scan::detail::signed_data_objects(blob, "catalogue", one);
+    REQUIRE(got.objects.size() == 1);
+    CHECK(std::ranges::equal(got.objects[0].der.view(), std::span(reinterpret_cast<const unsigned char*>(ca.data()), ca.size())));
+    CHECK(one.objects() == 1);
+    CHECK(one.bytes() == ca.size());
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+}
+
+TEST_CASE("scan parser: a PEM file with more blocks than the cap is the cap's objects and partial|resource_exhausted; a stop in the framing is deadline_exceeded",
+          "[certificates_scan][parser][pem][budget]") {
+    const std::string one = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto reasons = [](const cd::ParsedFile& f) {
+        std::vector<std::string> out;
+        for (const cd::SourceStatus& g : f.gaps)
+            out.push_back(g.state + "|" + g.reason);
+        return out;
+    };
+    std::string exact;
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource; ++i)
+        exact += one;
+    const auto full = scan::parse_scan_file("bundle.pem", exact);
+    CHECK(full.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(full.gaps.empty()); // the control: exactly the cap is complete
+    const std::string over = exact + one;
+    const auto past = scan::parse_scan_file("bundle.pem", over);
+    CHECK(past.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(reasons(past) == std::vector<std::string>{"partial|resource_exhausted"});
+    // the action's stop turns true at the third marker: the two blocks framed before it are kept, and the reason is the stop's
+    int asked = 0;
+    const auto cut = scan::parse_scan_file("bundle.pem", one + one + one + one, [&] { return ++asked > 2; });
+    CHECK(cut.objects.size() == 2);
+    CHECK(reasons(cut) == std::vector<std::string>{"partial|deadline_exceeded"});
+    // a CRL block is bounded by the same budget: the framing stops at the cap and says so
+    std::string relatives;
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 1; ++i)
+        relatives += "-----BEGIN X509 CRL-----\nYWJj\n-----END X509 CRL-----\n";
+    const auto crls = scan::parse_scan_file("lists.pem", relatives);
+    CHECK(std::ranges::any_of(crls.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "resource_exhausted"; }));
+}
+
+TEST_CASE("scan parser: a capped PEM file of relative blocks delivers the blocks framed before the refusal",
+          "[certificates_scan][parser][pem][budget]") {
+    const auto list = rv::from_hex(rv::kCrlHex);
+    const std::string crl = pem_block("X509 CRL", std::string(list.begin(), list.end()));
+    const std::string cert = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto capped = [](const std::string& text) {
+        yuzu::shared::SecretBytes scratch;
+        sc::Budget budget = sc::budget_with_cap(3);
+        return scan::parse_scan_file("lists.pem", text, budget, scratch, nullptr);
+    };
+    const auto past_the_cap = [](const cd::ParsedFile& f) {
+        return f.gaps.size() == 1 && f.gaps[0].state == "partial" && f.gaps[0].reason == "resource_exhausted";
+    };
+    const auto at = capped(crl + crl + crl);
+    CHECK(at.objects.size() == 3);
+    CHECK(at.gaps.empty()); // the control: exactly the cap is complete
+    const auto past = capped(crl + crl + crl + crl);
+    CHECK(past.objects.size() == 3);
+    CHECK(past_the_cap(past));
+    // certificate blocks and lists that pass the cap together: the certificates, then the lists framed before the cap
+    const auto mixed = capped(cert + cert + crl + crl);
+    REQUIRE(mixed.objects.size() == 3);
+    CHECK(mixed.objects[2].kind == sc::Kind::crl);
+    CHECK(past_the_cap(mixed));
+    // a stop raised in the framing delivers the blocks framed before it
+    int total = 0;
+    REQUIRE(scan::parse_scan_file("lists.pem", crl + crl + crl, [&] { ++total; return false; }).objects.size() == 3);
+    bool cut_in_the_framing = false;
+    for (int k = 0; k < total; ++k) {
+        int asked = 0;
+        const auto got = scan::parse_scan_file("lists.pem", crl + crl + crl, [&] { return ++asked > k; });
+        REQUIRE(got.gaps.size() == 1);
+        CHECK(got.gaps[0].reason == "deadline_exceeded");
+        cut_in_the_framing = cut_in_the_framing || (!got.objects.empty() && got.objects.size() < 3);
+    }
+    CHECK(cut_in_the_framing);
+}
+
+TEST_CASE("scan parser: the PKCS#7 blocks of one PEM file share the one cap, and each says so past it",
+          "[certificates_scan][parser][pem][budget]") {
+    const auto blocks = [](std::initializer_list<std::size_t> counts) {
+        std::string text;
+        for (const std::size_t n : counts)
+            text += pem_block("PKCS7", pkcs7_of(n));
+        return text;
+    };
+    const std::size_t cap = sc::kMaxCertsPerSource;
+    const std::size_t third = cap / 3;
+    REQUIRE(third * 3 < cap); // the three blocks below are under the cap one by one: only a budget they share can refuse
+    const auto exact = scan::parse_scan_file("chain.p7b", blocks({third, third, cap - 2 * third}));
+    CHECK(exact.objects.size() == cap);
+    CHECK(exact.gaps.empty()); // the control: exactly the cap across three blocks is complete
+    const auto past = scan::parse_scan_file("chain.p7b", blocks({third, third, cap - 2 * third + 1}));
+    CHECK(past.objects.size() == cap);
+    REQUIRE(past.gaps.size() == 1);
+    CHECK(past.gaps[0].state == "partial");
+    CHECK(past.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan budget: each file of one slice is read under a budget of its own, spent by no file before it",
+          "[certificates_scan][budget]") {
+    struct Entry {
+        std::string name;
+        std::size_t objects = 0;
+        std::uint64_t steps = 0;
+        bool ok = false;
+    };
+    std::vector<Entry> seen;
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string& name, std::string_view, yuzu::shared::cert::Budget& budget) {
+        seen.push_back({name, budget.objects(), budget.steps(), budget.ok()});
+        cd::ParsedFile parsed;
+        if (name == "a.pem") { // the first file spends its whole budget and is refused at the cap
+            while (budget.admit_object(1)) {
+            }
+            parsed.gaps.push_back({"partial", std::string(yuzu::shared::cert::budget_reason(budget.stopped()))});
+        }
+        return parsed;
+    };
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaCaHex));
+    (void)walk_all(cd::file_reader(root, tree.leg()));
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0].name == "a.pem");
+    CHECK(seen[1].name == "b.pem");
+    for (const Entry& e : seen) {
+        CHECK(e.objects == 0);
+        CHECK(e.steps == 0);
+        CHECK(e.ok);
+    }
+}
+
+TEST_CASE("scan budget: the action's stop raised inside a file reaches the decoder that file nests, and keeps what came before",
+          "[certificates_scan][parser][pem][budget]") {
+    const std::string text = pem_block("PKCS7", pkcs7_of(2)) + pem_block("PKCS7", pkcs7_of(2)) + pem_block("PKCS7", pkcs7_of(2));
+    int total = 0;
+    const auto whole = scan::parse_scan_file("chain.p7b", text, [&] { ++total; return false; });
+    REQUIRE(whole.objects.size() == 6);
+    REQUIRE(whole.gaps.empty());
+    REQUIRE(total > 0);
+    // the stop turns true at each question in turn: what is kept is whole blocks, never more as the stop comes earlier,
+    // and a cut that lands inside the PKCS#7 reader (some blocks kept, some not) names the stop's reason
+    std::size_t last = 0;
+    bool cut_inside_the_reader = false;
+    for (int k = 0; k <= total; ++k) {
+        int asked = 0;
+        const auto got = scan::parse_scan_file("chain.p7b", text, [&] { return ++asked > k; });
+        CHECK(got.objects.size() % 2 == 0);
+        CHECK(got.objects.size() >= last);
+        last = got.objects.size();
+        if (k < total) {
+            REQUIRE(got.gaps.size() == 1);
+            CHECK(got.gaps[0].state == "partial");
+            CHECK(got.gaps[0].reason == "deadline_exceeded");
+        }
+        cut_inside_the_reader = cut_inside_the_reader || (!got.objects.empty() && got.objects.size() < 6);
+    }
+    CHECK(cut_inside_the_reader);
+    CHECK(last == 6);
+}
+
+TEST_CASE("scan parser: a stop that throws in the signature walk is partial|deadline_exceeded, never unreadable_file",
+          "[certificates_scan][parser][budget]") {
+    std::string two = pkcs7_of(2);
+    const auto got = scan::parse_scan_file("two.cat", two, [] { return true; });
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
+    const auto thrown = scan::parse_scan_file("two.cat", two, []() -> bool { throw std::bad_alloc(); });
+    CHECK(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "deadline_exceeded"; }));
+    CHECK_FALSE(std::ranges::any_of(thrown.gaps, [](const cd::SourceStatus& g) { return g.reason == "unreadable_file"; }));
 }
 
 TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, never a clean answer",
@@ -1721,6 +2004,49 @@ bool any_row_has(const Slice& s, std::string_view text) {
 
 } // namespace
 
+TEST_CASE("scan unanswered: the real file source gives the cause and the call reads no other root",
+          "[certificates_scan][unanswered]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        // the source alone: it names the cause on its chunk and is marked as a content reader
+        FakeTree one;
+        one.files["/r1/a.pem"] = leaf;
+        one.unanswered["/r1/a.pem"] = cause;
+        const cd::Source first = scan::scan_source({"/r1", 2}, one.leg(), nullptr);
+        CHECK(first.content_reader());
+        const cd::Chunk chunk = first.read("", 256, 1u << 24);
+        CHECK(chunk.unanswered == cause);
+        CHECK(chunk.finished);
+        CHECK(chunk.items.empty());
+        // two roots after it in one call: one content call in total, and a row for each root
+        FakeTree tree;
+        for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
+            tree.files[path] = leaf;
+        tree.unanswered["/r1/a.pem"] = cause;
+        std::vector<cd::Source> plan;
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            plan.push_back(scan::scan_source({root, 2}, tree.leg(), nullptr));
+        const cd::Request req = request_with({}, cd::kScanSourceKinds);
+        const Slice slice = run_slice_rows(std::move(plan), req);
+        REQUIRE(slice.exit_code == 0);
+        CHECK(tree.unanswered_calls == 1);
+        CHECK(tree.reads.empty()); // no file of the other two roots was read
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            CHECK(any_row_has(slice, std::string("coverage|scan:") + root + "|file|inaccessible|" + std::string(cause) + "|"));
+        CHECK(slice.trailer.ends_with("|coverage=partial"));
+        // the control: the reader answering, every root is read
+        FakeTree answered;
+        for (const char* path : {"/r1/a.pem", "/r2/b.pem", "/r3/c.pem"})
+            answered.files[path] = leaf;
+        std::vector<cd::Source> whole;
+        for (const char* root : {"/r1", "/r2", "/r3"})
+            whole.push_back(scan::scan_source({root, 2}, answered.leg(), nullptr));
+        const Slice read = run_slice_rows(std::move(whole), req);
+        CHECK(answered.reads.size() == 3);
+        CHECK(read.trailer.ends_with("|coverage=complete"));
+    }
+}
+
 TEST_CASE("scan rows: a keystore opened with the default password says how, and never says the password",
           "[certificates_scan][rows]") {
     FakeTree tree;
@@ -1911,7 +2237,7 @@ TEST_CASE("scan rows: a parser that throws is one partial gap on its root, the s
     tree.files["/r/b.pem"] = leaf;
     tree.files["/r/c.pem"] = leaf;
     cd::FileRoot root = scan_root("/r");
-    root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
+    root.parse = [&](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) -> cd::ParsedFile {
         if (name == "b.pem")
             throw std::runtime_error("parser failed");
         return cd::parse_cert_file(name, bytes);
@@ -2037,7 +2363,6 @@ struct BigDir {
                 return r;
             };
         }
-        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
         return l;
     }
 };
@@ -2120,7 +2445,6 @@ struct StallRig {
             r.file_id = fresh_ids ? ++ids : 2;
             return r;
         };
-        l.now = [this] { return mem.clock; };
         return l;
     }
 };
@@ -2359,7 +2683,7 @@ TEST_CASE("scan log: an exception whose what() holds a path and a subject reache
     tree.files["/r/a.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
     tree.files["/r/b.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
     cd::FileRoot root = root_over("/r");
-    root.parse = [&](const std::string& name, std::string_view bytes) -> cd::ParsedFile {
+    root.parse = [&](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) -> cd::ParsedFile {
         if (name == "a.pem")
             throw std::runtime_error(secret);
         return cd::parse_cert_file(name, bytes);
@@ -2915,7 +3239,7 @@ TEST_CASE("scan whole file: an object that needs the whole file is not delivered
     tree.files["/r/cut.dat"] = cut;
     tree.files["/r/whole.dat"] = whole;
     cd::FileRoot root = root_over("/r");
-    root.parse = [](const std::string&, std::string_view) {
+    root.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) {
         cd::ParsedFile p;
         for (const bool marked : {true, false}) {
             cd::FileObject o;
@@ -3046,17 +3370,266 @@ TEST_CASE("scan parser: a pubring.kbx gives OpenPGP objects; an X.509 blob, a se
     }
 }
 
-TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with walk_budget",
+// ---- a parser the action's stop cut: read again while tries remain, delivered on the last (ADR-3010 D10f) ----
+
+namespace {
+
+/// A file source whose parser is the scan parser under the slice's own budget. The action's stop turns true at the
+/// `cut_at`-th question the PARSER asks; the walker and the reads ask a stop of their own and are never answered true.
+struct CutRoot {
+    FakeTree tree;
+    int cut_at = 0; ///< 0: the stop is never answered
+    int asked = 0;  ///< questions asked inside the current parse
+    int asks_last_parse = 0;
+    bool parsing = false;
+    std::size_t parses = 0;
+    cd::FileLeg leg;
+
+    [[nodiscard]] cd::ReadFn reader() {
+        cd::FileRoot root = root_over("/r");
+        root.parse = [this](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget& budget) {
+            ++parses;
+            asked = 0;
+            parsing = true;
+            struct Done {
+                bool& flag;
+                ~Done() { flag = false; }
+            } done{parsing};
+            yuzu::shared::SecretBytes scratch;
+            auto parsed = scan::parse_scan_file(name, bytes, budget, scratch, nullptr);
+            asks_last_parse = asked;
+            return parsed;
+        };
+        leg = tree.leg();
+        leg.stop = [this] {
+            if (!parsing)
+                return false;
+            ++asked;
+            return cut_at != 0 && asked >= cut_at;
+        };
+        return cd::file_reader(std::move(root), leg);
+    }
+};
+
+std::vector<std::string> ids_of(const std::vector<cd::Item>& items) {
+    std::vector<std::string> out;
+    for (const cd::Item& i : items)
+        out.push_back(i.id);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("scan retry: a parser the stop cut is read again while tries remain, then delivers what it decoded, once",
+          "[certificates_scan][retry][budget]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    const std::string ca = pem_of(raw_of(corpus::kRsaCaHex));
+    CutRoot c;
+    c.tree.files["/r/bundle.pem"] = leaf + ca + leaf + ca;
+    const cd::ReadFn read = c.reader();
+    const Walked whole = walk_all(read);
+    REQUIRE(whole.items.size() == 4); // the control: no stop, four objects, one parse
+    REQUIRE(whole.gaps.empty());
+    REQUIRE(c.parses == 1);
+
+    c.cut_at = 3; // the third marker is where the stop is answered: two blocks are framed ahead of it
+    std::vector<std::string> positions{""};
+    for (std::uint32_t n = 1; n < cd::kMaxReadTries; ++n) {
+        INFO("cut " << n);
+        const cd::Chunk cut = read(positions.back(), 256, 1u << 24);
+        CHECK(cut.ok);
+        CHECK(cut.interrupted); // the slice ends where it says, the try counted
+        CHECK_FALSE(cut.finished);
+        CHECK(cut.items.empty()); // no object row from a read that will be repeated
+        CHECK(cut.gaps.empty());
+        CHECK(cut.end_position == cd::detail::encode_file_pos({cd::fsr::Position{}, 0, std::nullopt, 0, n}));
+        positions.push_back(cut.end_position);
+    }
+
+    // the replay of the first cut, with the stop cleared, delivers every object exactly once
+    c.cut_at = 0;
+    const Walked replay = walk_all_from(read, positions[1]);
+    CHECK(ids_of(replay.items) == ids_of(whole.items));
+    CHECK(replay.gaps.empty());
+
+    // the last try: the objects decoded ahead of the stop are delivered with the stop's gap, and the cursor passes the file
+    c.cut_at = 3;
+    const cd::Chunk last = read(positions.back(), 256, 1u << 24);
+    CHECK_FALSE(last.interrupted);
+    const std::vector<std::string> all = ids_of(whole.items);
+    CHECK(ids_of(last.items) == std::vector<std::string>(all.begin(), all.begin() + 2));
+    REQUIRE(last.gaps.size() == 1);
+    CHECK(last.gaps[0].state == "partial");
+    CHECK(last.gaps[0].reason == "deadline_exceeded");
+    CHECK(last.end_position != positions.back());
+    c.cut_at = 0;
+    const Walked rest = walk_all_from(read, last.end_position);
+    CHECK(rest.items.empty());
+    CHECK(rest.gaps.empty());
+}
+
+TEST_CASE("scan retry: a cap stop delivers its objects at once with resource_exhausted, and the file is parsed once",
+          "[certificates_scan][retry][budget]") {
+    const std::string one = pem_of(raw_of(corpus::kRsaLeafHex));
+    CutRoot c;
+    std::string text;
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 1; ++i)
+        text += one;
+    c.tree.files["/r/bundle.pem"] = std::move(text);
+    const cd::ReadFn read = c.reader(); // the stop is never answered: a cap ends the read
+    const cd::Chunk got = read("", sc::kMaxCertsPerSource + 8, 1u << 26);
+    CHECK(c.parses == 1);
+    CHECK_FALSE(got.interrupted);
+    CHECK(got.items.size() == sc::kMaxCertsPerSource);
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "partial");
+    CHECK(got.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan retry: a keyring cut in its framing pass delivers nothing on any try; a cut after it keeps the keys decoded, never unreadable",
+          "[certificates_scan][retry][keybox][budget]") {
+    CutRoot c;
+    c.tree.files["/r/pubring.kbx"] = text_of(sfx::kKeyboxTwoKeys.binary);
+    const cd::ReadFn read = c.reader();
+    const cd::Chunk whole = read("", 256, 1u << 24);
+    REQUIRE(whole.items.size() == 2);
+    REQUIRE(whole.gaps.empty());
+    const int asks = c.asks_last_parse;
+    REQUIRE(asks > 0);
+    const std::string last_try =
+        cd::detail::encode_file_pos({cd::fsr::Position{}, 0, std::nullopt, 0, cd::kMaxReadTries - 1});
+    std::size_t delivered = 0; // the keys a cut left: never fewer as the stop comes later
+    int cuts = 0;
+    int empty_cuts = 0;
+    for (int k = 1; k <= asks; ++k) {
+        INFO("the stop is answered at question " << k);
+        c.cut_at = k;
+        const cd::Chunk early = read("", 256, 1u << 24);      // a try with tries left
+        const cd::Chunk last = read(last_try, 256, 1u << 24); // the last try
+        if (last.gaps.empty()) { // a stop answered after the read decided: the keyring is whole
+            CHECK(last.items.size() == 2);
+            CHECK_FALSE(early.interrupted);
+            continue;
+        }
+        ++cuts;
+        REQUIRE(last.gaps.size() == 1); // the stop's reason alone, never unreadable_file
+        CHECK(last.gaps[0].state == "partial");
+        CHECK(last.gaps[0].reason == "deadline_exceeded");
+        CHECK_FALSE(last.interrupted);
+        CHECK(last.items.size() < 2);
+        CHECK(last.items.size() >= delivered);
+        delivered = last.items.size();
+        if (last.items.empty())
+            ++empty_cuts;
+        CHECK(early.interrupted); // with tries left nothing is delivered, whichever pass the stop reached
+        CHECK(early.items.empty());
+        CHECK(early.gaps.empty());
+        if (k == 1)
+            CHECK(last.items.empty()); // the first question is inside the framing pass
+    }
+    CHECK(cuts >= 1);
+    CHECK(empty_cuts >= 1);
+}
+
+TEST_CASE("scan parser: a known_hosts with more lines than a container may deliver is partial with resource_exhausted",
           "[certificates_scan][parser][ssh]") {
     std::string text;
     const std::string line = "h.example.org " + key_line_of("ed25519") + "\n";
-    for (std::size_t i = 0; i < cd::kMaxCertsPerContainer + 5; ++i)
+    for (std::size_t i = 0; i < sc::kMaxCertsPerSource + 5; ++i)
         text += line;
     std::string bytes = text;
     const auto parsed = yuzu::certificates_ssh_openpgp::parse_key_file("known_hosts", bytes, yuzu::certificates_ssh_openpgp::KeyFormat::ssh, false);
-    CHECK(parsed.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(parsed.gaps.size() == 1);
-    CHECK(parsed.gaps[0].reason == "walk_budget");
+    CHECK(parsed.gaps[0].reason == "resource_exhausted");
+}
+
+TEST_CASE("scan parser: a JWKS is bounded by the file's budget: the cap names resource_exhausted, a stop in the scan gives no object",
+          "[certificates_scan][parser][jwk][budget]") {
+    const std::string key = R"({"kty":"OKP","crv":"Ed25519","x":"cxcDW-Px_7vvt1XiTqj8b0acpgy_1RgMjszVgntdMyk"})";
+    const std::string jwks = R"({"keys":[)" + key + "," + key + "," + key + "]}";
+    const auto says = [](const cd::ParsedFile& p, std::string_view reason) {
+        return std::ranges::any_of(p.gaps, [&](const auto& g) { return g.state == "partial" && g.reason == reason; });
+    };
+    SECTION("exactly the cap is delivered whole") {
+        auto budget = sc::budget_with_cap(3);
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.size() == 3);
+        CHECK(parsed.gaps.empty());
+    }
+    SECTION("one past the cap keeps the cap and says resource_exhausted") {
+        auto budget = sc::budget_with_cap(2);
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.size() == 2);
+        CHECK(says(parsed, "resource_exhausted"));
+    }
+    SECTION("a stop at the third key of the walk keeps the two admitted before it") {
+        int asked = 0, total = 0;
+        auto counting = sc::production_budget({}, [&] {
+            ++total;
+            return false;
+        });
+        REQUIRE(scan::detail::parse_jwk_text(jwks, counting).objects.size() == 3);
+        auto budget = sc::production_budget({}, [&] { return ++asked >= total; }); // the walk's last ask is the third key
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.size() == 2);
+        CHECK(says(parsed, "deadline_exceeded"));
+    }
+    SECTION("past the production cap the first 4,096 keys and x5c certificates are kept") {
+        const std::string chained = key.substr(0, key.size() - 1) + R"(,"x5c":["AA==","AQ==","Ag==","Aw=="]})";
+        std::string many = R"({"keys":[)" + chained;
+        for (int i = 1; i < 1024; ++i)
+            many += "," + chained;
+        many += "]}";
+        auto budget = sc::production_budget({}, {});
+        const auto parsed = scan::detail::parse_jwk_text(many, budget);
+        CHECK(parsed.objects.size() == sc::kMaxCertsPerSource);
+        CHECK(says(parsed, "resource_exhausted"));
+    }
+    SECTION("an action stop in the scan for a private member delivers nothing and says deadline_exceeded") {
+        auto budget = sc::production_budget({}, [] { return true; });
+        const auto parsed = scan::detail::parse_jwk_text(jwks, budget);
+        CHECK(parsed.objects.empty());
+        CHECK(says(parsed, "deadline_exceeded"));
+        CHECK_FALSE(std::ranges::any_of(parsed.gaps, [](const auto& g) { return g.state == "unsupported"; }));
+    }
+}
+
+TEST_CASE("scan parser: a budget that ends an armored file before the secret check is done delivers no object and never reads unreadable_file",
+          "[certificates_scan][parser][openpgp][budget]") {
+    namespace ssh = yuzu::certificates_ssh_openpgp;
+    const std::string two = std::string(sfx::kAlice.armored) + std::string(sfx::kBob.armored);
+    auto count = sc::production_budget({}, {});
+    {
+        yuzu::shared::SecretBytes scratch;
+        const auto full = ssh::parse_openpgp_file(two, false, scratch, count);
+        REQUIRE(full.objects.size() == 2);
+        REQUIRE(full.gaps.empty());
+    }
+    // the steps of the de-armor pass and of the framing of both streams: a cut inside them has seen no secret check end
+    auto passes = sc::production_budget({}, {});
+    yuzu::shared::SecretBytes decoded;
+    std::vector<sc::ArmorBlock> blocks;
+    REQUIRE(sc::dearmor_public_blocks(two, decoded, blocks, passes));
+    for (const auto& b : blocks)
+        REQUIRE(sc::frame_openpgp_stream(ssh::detail::bytes_of(decoded.view()).subspan(b.begin, b.length), passes).whole);
+    const std::uint64_t framing_steps = passes.steps();
+    REQUIRE(framing_steps < count.steps());
+    for (std::uint64_t limit = 0; limit < count.steps(); ++limit) {
+        CAPTURE(limit);
+        sc::Budget budget(sc::BudgetLimits{.steps = limit}, {}, std::nullopt, {});
+        yuzu::shared::SecretBytes scratch;
+        const auto parsed = ssh::parse_openpgp_file(two, false, scratch, budget);
+        const auto says = [&](std::string_view reason) {
+            return std::ranges::any_of(parsed.gaps, [&](const auto& g) { return g.state == "partial" && g.reason == reason; });
+        };
+        CHECK(says("resource_exhausted"));
+        CHECK_FALSE(says("unreadable_file"));
+        if (limit < framing_steps)
+            CHECK(parsed.objects.empty());
+        else
+            CHECK(parsed.objects.size() < 2);
+    }
 }
 
 TEST_CASE("scan parser: a by-name key file that holds no key and is not blank is unsupported; a sniff miss says nothing",
@@ -3112,9 +3685,9 @@ cd::Source counted_source(const scan::ScanRoot& root, FakeTree& tree, std::size_
     fr.root = root.path;
     fr.store_id = root.path;
     const auto real = yuzu::certificates_ssh_openpgp::key_dir_parser();
-    fr.parse = [&parser_calls, real](const std::string& name, std::string_view bytes) {
+    fr.parse = [&parser_calls, real](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget& budget) {
         ++parser_calls;
-        return real(name, bytes);
+        return real(name, bytes, budget);
     };
     fr.depth = root.depth;
     fr.user = root.user;
@@ -3277,12 +3850,13 @@ TEST_CASE("scan passwords: the password reaches a parser only for a directory th
     const std::string sealed = op::build_p12(op::kPassword, 2048, {{kOpLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}});
     const auto accounts = std::make_shared<const scan::Accounts>(accounts_of_passwd(kClassifierPasswd));
     const scan::ScanRoot general{"/", 6};
-    const auto rule_of = scan::scan_dir_rule(general, {}, op::kPassword, accounts);
+    const auto rule_of = scan::scan_dir_rule(general, op::kPassword, accounts);
     const auto password_opens = [&](const cd::DirRule* rule) {
         // the parser the source uses in a directory: the rule's, or the root's own (which holds no password)
         std::string bytes = sealed;
-        const cd::ParsedFile parsed = rule != nullptr && rule->parse ? rule->parse("k.p12", bytes)
-                                                                       : scan::scan_parser({}, nullptr)("k.p12", bytes);
+        auto budget = yuzu::shared::cert::production_budget({}, {});
+        const cd::ParsedFile parsed = rule != nullptr && rule->parse ? rule->parse("k.p12", bytes, budget)
+                                                                       : scan::scan_parser(nullptr)("k.p12", bytes, budget);
         return std::ranges::any_of(parsed.objects, [](const cd::FileObject& o) {
             return std::ranges::any_of(o.props, [](const auto& p) { return p.key == "ks.opened_with" && p.value == "operator_password"; });
         });
@@ -3339,12 +3913,13 @@ TEST_CASE("scan nondisclosure: the password reaches no row, cursor or log line w
     constexpr const char* kStopMarker = "stop-marker-4417";
     const auto make_plan = [&] {
         cd::FileRoot root = scan_root("/r");
-        root.parse = [](const std::string& name, std::string_view bytes) {
-            // the real parser; one file's stop predicate throws while the delivered password is the live candidate
-            const std::function<bool()> stop = name == "c_throws.p12" ? std::function<bool()>([]() -> bool {
+        root.parse = [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) {
+            // the real parser with the delivered password; one file's parse then throws (a stop that throws is contained in
+            // the budget, so the throw is made by the parse itself)
+            auto parsed = scan::parse_scan_file(name, bytes, {}, op::kPassword);
+            if (name == "c_throws.p12")
                 throw std::runtime_error(kStopMarker);
-            }) : std::function<bool()>{};
-            return scan::parse_scan_file(name, bytes, stop, op::kPassword);
+            return parsed;
         };
         std::vector<cd::Source> plan;
         plan.push_back(source_of(std::move(root), tree));
@@ -3444,7 +4019,7 @@ TEST_CASE("scan nondisclosure: the recovery at the plugin ABI seam logs a fixed 
     CHECK(recovery[0].starts_with("discover|internal_error|action_failed|"));
     CHECK(statuses == 1);
     CHECK(any_row_has(Slice{rows, {}, 0}, "operator_password"));
-    CHECK(logged.find("certificates: scan ended with an escaping exception (internal_error)") != std::string::npos);
+    CHECK(logged.find("certificates: scan internal_error|action_failed") != std::string::npos);
     CHECK(logged.find(kMarker) == std::string::npos);
     // the password, its UTF-16BE bytes and its hex are in no emitted row, not in the recovery trailer, not in the log
     for (const std::string& form : password_forms(op::kPassword)) {
@@ -3710,7 +4285,7 @@ TEST_CASE("scan roots: a home under a general root is read once, by its key dire
     open_root.kind = "file";
     open_root.root = "/srv";
     open_root.store_id = "/srv";
-    open_root.parse = scan::scan_parser({}, nullptr);
+    open_root.parse = scan::scan_parser(nullptr);
     open_root.depth = 4;
     open_root.admit = scan::candidate;
     open_root.sniff_hit = scan::sniff_hit;
@@ -3780,7 +4355,7 @@ TEST_CASE("scan roots: the key directory names are one table, and a directory is
     const std::vector<scan::LocalUser> users = {{"alice", "/srv/alice", 1000}, {"bob", "/home/bob", 1001}};
     const auto accounts = accounts_for(users);
     const auto verdict_of = [&](const scan::ScanRoot& root, std::string_view dir) {
-        const auto rule_of = scan::scan_dir_rule(root, {}, nullptr, accounts); // the rule points into this closure
+        const auto rule_of = scan::scan_dir_rule(root, nullptr, accounts); // the rule points into this closure
         const cd::DirRule* rule = rule_of(dir);
         return rule == nullptr ? "own" : rule->skip ? "skip" : "key";
     };
@@ -4200,7 +4775,7 @@ TEST_CASE("scan key directories: the owner and link rule is applied before a sni
     fr.kind = "file";
     fr.root = "/home/alice/.ssh";
     fr.store_id = fr.root;
-    fr.parse = [](const std::string& name, std::string_view bytes) { return scan::parse_scan_file(name, bytes); };
+    fr.parse = [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return scan::parse_scan_file(name, bytes); };
     fr.admit = [](const std::string&) { return cd::Admit::sniff; };
     fr.sniff_hit = [&hits_asked](std::string_view bytes) {
         ++hits_asked;
@@ -4472,6 +5047,84 @@ TEST_CASE("scan plan: a mount table that cannot be read fails every root and bot
 #endif
 }
 
+#if !defined(_WIN32)
+TEST_CASE("scan passwd: a read that never answers is one users row with its cause, and the file is whole or not at all",
+          "[certificates_scan][roots][unanswered]") {
+    const std::string passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n";
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const std::vector<std::string> mounts;
+    const auto make_leg = [](std::vector<std::string>) { return cd::FileLeg{}; };
+
+    SECTION("a file that answers is read whole") {
+        FakeTree tree;
+        tree.files["/etc/passwd"] = passwd;
+        const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+        REQUIRE(read.text.has_value());
+        CHECK(*read.text == passwd);
+        CHECK(read.cause.empty());
+    }
+
+    SECTION("a file at the cap is whole, one byte more is no text") {
+        FakeTree tree;
+        tree.files["/etc/passwd"] = std::string(64, 'a');
+        CHECK(cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now).text.has_value());
+        tree.files["/etc/passwd"] = std::string(65, 'a');
+        const cd::SmallFileRead over = cd::read_small_file("/etc/passwd", 64, tree.leg().read_chunk, now);
+        CHECK_FALSE(over.text.has_value());
+        CHECK(over.cause.empty());
+    }
+
+    SECTION("a file that is absent or refused is no text and no cause") {
+        FakeTree tree;
+        CHECK_FALSE(cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now).text.has_value());
+        tree.files["/etc/passwd"] = passwd;
+        tree.deny.insert("/etc/passwd");
+        const cd::SmallFileRead refused = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+        CHECK_FALSE(refused.text.has_value());
+        CHECK(refused.cause.empty());
+    }
+
+    SECTION("a reader that never answers: the cause reaches the users row, and the plan reads nothing else of it") {
+        for (const std::string_view cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+            FakeTree tree;
+            tree.files["/etc/passwd"] = passwd;
+            tree.unanswered["/etc/passwd"] = cause;
+            const cd::SmallFileRead read = cd::read_small_file("/etc/passwd", 4096, tree.leg().read_chunk, now);
+            CHECK_FALSE(read.text.has_value());
+            CHECK(read.cause == cause);
+            CHECK(tree.unanswered_calls == 1);
+
+            scan::ScanInputs in;
+            in.os = scan::fsr::Os::linux_os;
+            in.network_mounts = mounts;
+            in.passwd = read.text;
+            in.passwd_cause = read.cause;
+            in.make_leg = make_leg;
+            const auto plan = scan::scan_plan(in, nullptr);
+            REQUIRE_FALSE(plan.empty());
+            CHECK(plan.back().id == "scan:users");
+            const cd::Chunk row = plan.back().read("", 256, 1u << 20);
+            CHECK_FALSE(row.ok);
+            CHECK(row.failure.state == "inaccessible");
+            CHECK(row.failure.reason == cause);
+            CHECK(plan.back().unanswered == cause); // a resumed scan answers busy with it
+        }
+    }
+
+    SECTION("a cause the coverage table does not carry reads as read_failed") {
+        for (const std::string_view cause : {std::string_view{}, std::string_view{"no_such_reason"}}) {
+            const auto plan = scan::linux_scan_plan(mounts, std::nullopt, make_leg, nullptr, cause);
+            REQUIRE_FALSE(plan.empty());
+            CHECK(plan.back().id == "scan:users");
+            const cd::Chunk row = plan.back().read("", 256, 1u << 20);
+            CHECK(row.failure.state == "inaccessible");
+            CHECK(row.failure.reason == "read_failed");
+            CHECK(plan.back().unanswered.empty()); // a read that answered with a failure is not an unanswered one
+        }
+    }
+}
+#endif
+
 // ---- the relatives of the certificate: a revocation list, a request, an attribute certificate, an OCSP response, a
 // trust list, a timestamp token and a card verifiable certificate, read from the files that hold them ----
 
@@ -4649,12 +5302,15 @@ TEST_CASE("scan relatives: a throw inside the scan leaves the decoded request bo
         sc::PemScan scan;
         int calls = 0;
         // the relative-label rule of scan_pem_relatives, throwing on the second block: the request is decoded and held by the scan
-        CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(scan, text,
-                                                           [&](std::string_view label) {
-                                                               if (++calls == 2)
-                                                                   throw std::bad_alloc();
-                                                               return sc::relative_pem_kind(label).has_value();
-                                                           }),
+        auto budget = sc::production_budget({}, {});
+        CHECK_THROWS_AS(sc::detail::scan_pem_labelled_into(
+                            scan, text,
+                            [&](std::string_view label) {
+                                if (++calls == 2)
+                                    throw std::bad_alloc();
+                                return sc::relative_pem_kind(label).has_value();
+                            },
+                            budget),
                         std::bad_alloc);
         REQUIRE(scan.blocks.size() == 1);
         REQUIRE(scan.blocks[0].der.has_value());
@@ -4736,6 +5392,18 @@ TEST_CASE("scan relatives: a trust list or a timestamp token gives its own objec
         CHECK(w.items[1].id == id_of(leaf)); // the carried certificate, as the file holds it
         for (const auto& i : w.items)
             CHECK(prop_values(i, "container.format") == std::vector<std::string>{"pkcs7"});
+    }
+    // a cap equal to the certificates a token carries: the token first, every certificate, no gap
+    for (const Case& c : cases) {
+        INFO(c.file);
+        std::string bytes = c.bytes;
+        yuzu::shared::SecretBytes scratch;
+        sc::Budget exact = sc::budget_with_cap(1);
+        const auto got = scan::parse_scan_file(c.file, bytes, exact, scratch, nullptr);
+        CHECK(got.gaps.empty());
+        REQUIRE(got.objects.size() == 2);
+        CHECK(got.objects[0].kind == c.kind);
+        CHECK(bytes_of_object(got.objects[1]) == leaf);
     }
     // the control: a SignedData of plain data that carries a certificate (a .p7b) is its certificate alone, no token
     FakeTree bundle;
@@ -5098,6 +5766,12 @@ TEST_CASE("scan plan: a ProfileList that is not whole walks no root, and each ro
         const char* reason;
     };
     const std::vector<Case> cases = {
+        {"a bounded read that gave no answer in time", [](scan::ProfileListFacts& f) { f.cause = "deadline_exceeded"; },
+         "inaccessible", "deadline_exceeded"},
+        {"a bounded read that met a read in flight", [](scan::ProfileListFacts& f) { f.cause = "call_in_progress"; },
+         "inaccessible", "call_in_progress"},
+        {"a bounded read whose worker is still blocked", [](scan::ProfileListFacts& f) { f.cause = "abandoned_call_pending"; },
+         "inaccessible", "abandoned_call_pending"},
         {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, "inaccessible", "read_failed"},
         {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, "inaccessible", "read_failed"},
         {"a SID key or a path read failed", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, "inaccessible", "read_failed"},
@@ -5305,7 +5979,7 @@ TEST_CASE("scan reader: every exit of the whole-file reader wipes every block it
              FakeTree t;
              t.files["/r/a.pem"] = pem_of(der);
              cd::FileRoot throwing = root_over("/r");
-             throwing.parse = [](const std::string&, std::string_view) -> cd::ParsedFile { throw std::bad_alloc(); };
+             throwing.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) -> cd::ParsedFile { throw std::bad_alloc(); };
              (void)walk_all(cd::file_reader(throwing, tracked(t.leg(), blocks)));
          }},
         {"a parser cut by the action's stop, so the file is read again", false,
@@ -5314,7 +5988,7 @@ TEST_CASE("scan reader: every exit of the whole-file reader wipes every block it
              t.files["/r/a.pem"] = pem_of(der);
              cd::FileRoot cut = root_over("/r");
              int calls = 0;
-             cut.parse = [&calls](const std::string& name, std::string_view bytes) {
+             cut.parse = [&calls](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) {
                  if (++calls == 1) {
                      cd::ParsedFile p;
                      p.gaps.push_back({"partial", "deadline_exceeded"});
@@ -5356,7 +6030,7 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
     for (const std::string plist : {"bplist00" + std::string(64, '\0'), std::string("this is no property list")}) {
         INFO(plist);
         const yuzu::test::WipeProbe probe;
-        scan::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileprovision", signed_profile(plist), budget, scratch, nullptr);
         CHECK(parsed.objects.empty());

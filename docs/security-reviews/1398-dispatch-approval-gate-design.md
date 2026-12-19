@@ -465,9 +465,9 @@ excluded by construction per Decision 1):
   reproduced by architect's own audit — exact match.
   That is the count at authoring time. `EXPECTED_TOTAL_ROWS` in
   `tests/test_capability_gate_consistency.py` holds the current total (261), and
-  `plugin_action_catalogue_file_search.hpp` holds 2 of those rows
-  (`file_search.search` and `file_search.package_files`, both
-  `AdminOrApproval`).
+  `plugin_action_catalogue_files.hpp` holds the `files` rows
+  (`files.search` and `files.package_files` among the `AdminOrApproval`
+  ones).
 
 ## Content remap (rung 1, 20 definitions currently outside the valid
 `{auto, role-gated, always}` vocabulary)

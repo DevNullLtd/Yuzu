@@ -303,6 +303,11 @@ constexpr ExpectedResolution kExpected[] = {
     {"PUT",    "/api/v1/crypto/revocation-sources/7",                  192u * 1024, false, "crypto_revocation_sources"},
     {"POST",   "/api/v1/crypto/revocation-sources/7/reset-high-water", 192u * 1024, false, "crypto_revocation_sources"},
     {"POST",   "/api/v1/crypto/revocation-sourcesevil",                16u * 1024, false, "crypto"},
+    // Outbound connections: a create or replace body holds a secret, so it must be measurable.
+    {"POST",   "/api/v1/outbound/connections",                         96u * 1024, true, "outbound_connections"},
+    {"PUT",    "/api/v1/outbound/connections/7",                       96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/pause",                 96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connectionsevil",                     4u * 1024 * 1024, false, "default"},
     // Catch-all default — ordinary JSON/form traffic.
     {"POST",   "/api/v1/some-ordinary-mutation-route",    4u * 1024 * 1024,   false, "default"},
     {"GET",    "/api/v1/devices",                         4u * 1024 * 1024,   false, "default"},
@@ -350,6 +355,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "crypto",
     "config",
     "crypto_revocation_sources",
+    "outbound_connections",
     "software_curation",
     "software_alias_pack",
     "software_collection_settings",
@@ -522,7 +528,8 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000 values).
     // + upload_commit(1: POST under /api/v1/uploads/, the commit's small JSON body, 4 KiB).
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
-    CHECK(std::size(kBodyCapTable) == 48);
+    // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
+    CHECK(std::size(kBodyCapTable) == 49);
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),
@@ -636,6 +643,8 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/settings/dex-scoring/save").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/inventory/removals/epoch-bump").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/pause").requires_measurable);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs/abc123/cancel").requires_measurable);
     // The bodyless feed read stays on the catch-all, which does not require one.

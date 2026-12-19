@@ -25,6 +25,7 @@
 #include "sweep_audit_queue.hpp"
 #include "response_export_metrics.hpp"
 #include <yuzu/secure_zero.hpp>
+#include <yuzu/version.hpp> // four-eyes P1: the build recorded in four_eyes_state
 #include <yuzu/tls_policy.hpp> // #4722: shared TLS 1.2 cipher allow-list
 #include "bundled_content.hpp"
 #include "cert_reloader.hpp"
@@ -313,7 +314,6 @@
 #include "file_search_job_routes.hpp" // /api/v1/file-search/jobs: create (approval mint and spend), status, cancel, results
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
-#include "forensics_visibility_stored.hpp" // the file search job tick's creator check
 #include "echo_tree_routes.hpp"
 #include "background_jobs.hpp" // WS-10: pass-classification table + YUZU_ASSERT_BACKGROUND_JOB gate
 #include "coord_dsn.hpp"       // WS-3: build the elector's dedicated coordination DSN (testable)
@@ -363,6 +363,7 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
@@ -374,6 +375,8 @@
 
 #include "event_bus.hpp"
 #include "agent_registry.hpp"
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the four-eyes refusal wording (legacy forward)
+#include "four_eyes_state.hpp"
 #include "agent_service_impl.hpp"
 #include "agent_reregistration_apply.hpp"
 #include "agent_witnessed_leaf.hpp"
@@ -8286,6 +8289,21 @@ public:
                               "created/opened)");
                 startup_failed_ = true;
             } else {
+                // Four-eyes P1 (ADR-1009 ruling (c)): the durable state lives in this store's
+                // schema (migration v5), so it boots here, before any dispatching thread
+                // starts. A refusal (row unreadable, row on without the flag, a failed
+                // acknowledged disable) stops the server non-zero. four_eyes_state.hpp.
+                four_eyes_state_ = std::make_unique<FourEyesState>(
+                    *pg_pool_, audit_store_.get(), &metrics_,
+                    FourEyesState::Options{
+                        .flag_on = cfg_.four_eyes_mandatory,
+                        .acknowledge_disable = cfg_.four_eyes_acknowledge_disable,
+                        .build = std::string(yuzu::kFullVersionString),
+                    });
+                // Only the boot runs here. The refresh thread starts in run(), past every
+                // fail-closed check, so a constructor that fails later never has to join it.
+                if (four_eyes_state_->boot())
+                    startup_failed_ = true;
                 legacy_sqlite_probe::warn_if_legacy_rows(cfg_.db_dir() / "instructions.db",
                                                          "ApprovalManager", {"approvals"});
                 // #6062: a precondition denial is counted and audited at the store, for
@@ -11400,6 +11418,28 @@ public:
         // the stop_requested_ read and the assignment, leaving a joinable thread that borrows
         // audit_store_ and metrics_. Under the lock either stop() has not begun (it will join the
         // thread) or it has finished (skip). The thread never takes lifecycle_mu_.
+        //
+        // Four-eyes P1: the state refresh thread starts here for the same reason (it borrows
+        // pg_pool_ and audit_store_; ReplicaSafe, background_jobs.hpp `four_eyes_state.refresh`).
+        // Its state was booted in the constructor; the thread is not started when startup failed.
+        {
+            std::lock_guard<std::mutex> life(lifecycle_mu_);
+            if (four_eyes_state_ && !startup_failed_ && !teardown_complete_ &&
+                !stop_requested_.load(std::memory_order_acquire)) {
+                try {
+                    four_eyes_state_->start();
+                } catch (const std::exception& e) {
+                    // Fails closed: with no refresh a server whose own flag is off reads the row
+                    // once (at boot) and then enforces after kStaleAfter (four_eyes_state.hpp).
+                    spdlog::error("four-eyes: could not start the state refresh thread ({}); this "
+                                  "server will enforce four-eyes once its last read is older than "
+                                  "{} s. Restart it once the thread limit is fixed.",
+                                  ::yuzu::log_key_token(e.what()),
+                                  std::chrono::duration_cast<std::chrono::seconds>(
+                                      FourEyesState::kStaleAfter).count());
+                }
+            }
+        }
         {
             std::lock_guard<std::mutex> life(lifecycle_mu_);
             if (!teardown_complete_ && !stop_requested_.load(std::memory_order_acquire)) {
@@ -13007,6 +13047,11 @@ public:
         // lines (below, at construction) narrow it further once this fires.
         spdlog::info("Shutting down server: joining policy-eval/pre-flight/"
                      "quarantine/schedule background threads...");
+
+        // Four-eyes P1: stop the state refresh thread (it uses pg_pool_ and audit_store_).
+        // mode() stays readable after this and only ever moves toward enforcing.
+        if (four_eyes_state_)
+            four_eyes_state_->stop();
 
         // Join the policy evaluation thread (uses policy_evaluator_ +
         // stores + the dispatch path — stop before teardown).
@@ -16112,6 +16157,12 @@ private:
         return admitted;
     }
 
+    /// Four-eyes P1: the enforcing decision every production chokepoint call passes. A missing
+    /// state object (the store never opened) reads as `StateUnknown`, which enforces: never off.
+    [[nodiscard]] yuzu::server::FourEyesMode four_eyes_mode() const noexcept {
+        return four_eyes_state_ ? four_eyes_state_->mode() : yuzu::server::FourEyesMode::StateUnknown;
+    }
+
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(
         const yuzu::server::DispatchCaller& caller, const std::string& plugin,
         const std::string& action, const std::string& command_id,
@@ -16125,7 +16176,8 @@ private:
                             yuzu::server::authz::Operation op) {
                 return dispatch_has_permission(principal, securable, op, caller.service_scoped);
             },
-            &parameters); // sg10: the send path always passes the parameters (param-escalated securable)
+            &parameters, // sg10: the send path always passes the parameters (param-escalated securable)
+            four_eyes_mode()); // four-eyes P1: every production call passes the live mode
 
         if (!decision) {
             const auto& denial = decision.error();
@@ -20273,6 +20325,8 @@ private:
                                  deny_service_scoped_tag_mutation_fn,
                              .audit_fn = audit_fn,
                              .push_asset_tags_to_agent_fn = push_asset_tags_to_agent_fn,
+                             .fleet_read_fn = fleet_read_fn,
+                             .deny_service_scoped_fn = deny_service_scoped_fn,
                              .store = tag_store_.get(),
                          });
 
@@ -20488,6 +20542,28 @@ private:
             return dispatch_confined(plugin, action, agent_ids, scope_expr, parameters,
                                      execution_id, yuzu::server::DispatchCaller{.system = true},
                                      /*broadcast_on_none=*/false);
+        };
+
+        // Four-eyes P1 (ADR-1009): the quarantine reconciler's OWN dispatch closure, the fifth
+        // approval-provenance stamping site (dispatch_caller.hpp). Same seam as
+        // command_dispatch_fn; the only difference is `StoredContainmentReplay`, which lets the
+        // chokepoint send a firewall containment pair while four-eyes is enforcing, so a stored
+        // quarantine keeps being re-applied and an owed release keeps being sent. Every other
+        // pair from this caller is refused while enforcing (four_eyes_gate.hpp). Not enforcing,
+        // it is byte-for-byte command_dispatch_fn. The whitelist it sends is the STORED one
+        // (quarantine_reapply.hpp), never a caller value.
+        auto quarantine_replay_dispatch_fn =
+            [this](const std::string& plugin, const std::string& action,
+                   const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                   const std::unordered_map<std::string, std::string>& parameters,
+                   const std::string& execution_id) -> yuzu::server::ConfinedDispatchOutcome {
+            return dispatch_confined(
+                plugin, action, agent_ids, scope_expr, parameters, execution_id,
+                yuzu::server::DispatchCaller{
+                    .system = true,
+                    .approval_provenance =
+                        yuzu::server::ApprovalProvenance::StoredContainmentReplay},
+                /*broadcast_on_none=*/false);
         };
 
         // #1788 / CDX-R7-02 / K-R7-02: the operator-facing confined entry.
@@ -21251,7 +21327,7 @@ private:
                 .registry = &registry_,
                 .metrics = &metrics_,
                 .audit_store = audit_store_.get(),
-                .dispatch_fn = command_dispatch_fn,
+                .dispatch_fn = quarantine_replay_dispatch_fn,
                 .now_fn = {},
                 // governance Gate 5 (chaos-injector, Finding 4b): lets a
                 // shutdown request stop tick()'s reconcile loop from
@@ -21563,8 +21639,8 @@ private:
                            yuzu::Histogram::seconds_buckets_60s());
         metrics_.describe("yuzu_file_search_job_audit_failed_total",
                           "File search job audit rows that did not persist (the requested row of "
-                          "a create or a cancel, which refuses the request, and the other rows "
-                          "written beside a refusal, a job end or a stored-row read, which are "
+                          "a create or a cancel and the row of a results page, which refuse the "
+                          "request, and the rows written beside a refusal or a job end, which are "
                           "not retried)",
                           "counter");
         metrics_.counter("yuzu_file_search_job_audit_failed_total");
@@ -21574,17 +21650,18 @@ private:
                           "refused as unavailable",
                           "counter");
         metrics_.counter("yuzu_file_search_job_approval_unavailable_total");
-        metrics_.describe("yuzu_file_search_job_results_total",
-                          "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
-                          "get_file_search_job_results by result: served, "
-                          "or the refusal token (forensics_read_required, not_found, unavailable, "
-                          "audit_unavailable), or invalid_request for a refused query; an "
-                          "unwired route counts as unavailable. A refusal by the shared gate "
-                          "(authentication, a service-scoped token, an engine principal, "
-                          "Execution:Execute, a changed principal) is not counted here",
-                          "counter");
-        for (const auto result : {"served", "forensics_read_required", "not_found", "unavailable",
-                                  "audit_unavailable", "invalid_request"})
+        metrics_.describe(
+            "yuzu_file_search_job_results_total",
+            "Answers of GET /api/v1/file-search/jobs/{id}/results and the MCP tool "
+            "get_file_search_job_results by result: served, "
+            "or the refusal token (not_found, unavailable, "
+            "audit_unavailable), or invalid_request for a refused query; an "
+            "unwired route counts as unavailable. A refusal by the shared gate "
+            "(authentication, a service-scoped token, an engine principal, "
+            "Execution:Execute, Response:Read, a changed principal) is not counted here",
+            "counter");
+        for (const auto result :
+             {"served", "not_found", "unavailable", "audit_unavailable", "invalid_request"})
             metrics_.counter("yuzu_file_search_job_results_total", {{"result", result}});
         // The creator's CURRENT legacy admin role, read fresh and never cached (the read
         // schedule_arming makes). One copy for the two bindings below.
@@ -21614,14 +21691,6 @@ private:
                         return command_dispatch_caller_fn(plugin, action, agent_ids, "",
                                                           parameters, execution_id, caller);
                     },
-                // No session exists at tick time: the stored-principal resolver, with the
-                // same fresh legacy-admin read that schedule_arming makes.
-                .forensics_for =
-                    [this, creator_is_admin](const std::string& username) {
-                        return yuzu::server::resolve_forensics_visible_stored(
-                            rbac_store_.get(), &metrics_, username,
-                            [&creator_is_admin, &username] { return creator_is_admin(username); });
-                    },
                 // Held, not ended, when the auth store cannot answer: counted and logged here.
                 .admin_for =
                     [this, creator_is_admin](const std::string& username) {
@@ -21636,13 +21705,12 @@ private:
                         }
                         return admin;
                     },
-                .read_chunks = [this](const std::string& execution_id, const std::string& agent_id,
-                                      const yuzu::server::authz::VisibleSet& visible)
+                .read_chunks = [this](const std::string& execution_id, const std::string& agent_id)
                     -> std::optional<yuzu::server::ChunkRead> {
                     if (!response_store_)
                         return std::nullopt;
                     return yuzu::server::read_slice_chunks(*response_store_, forensics_plugins(),
-                                                           execution_id, agent_id, visible);
+                                                           execution_id, agent_id);
                 },
                 .now_ms = {},
                 .should_stop = [this] { return stop_requested_.load(std::memory_order_acquire); },
@@ -21707,8 +21775,8 @@ private:
                         return persisted;
                     },
                 // A job under an approval runs while the approval store says its ticket still
-                // covers it. A store that cannot answer is counted and logged here; the runner holds
-                // the job (a tick) or refuses the create as unavailable.
+                // covers it. A store that cannot answer is counted and logged here; the runner
+                // holds the job (a tick) or refuses the create as unavailable.
                 .approval_covers =
                     [this](const std::string& approval_id, const std::string& creator,
                            const std::string& subject) {
@@ -21724,14 +21792,17 @@ private:
                         }
                         return covered;
                     },
-                // May the creator send the slice's own pair (file_search.search, FileRetrieval:Read)?
-                // The same arming seam the schedule runner and the command outbox ask, asked by
-                // `create` and `precheck` before an approval is minted or spent.
-                .arming_check = [this](const std::string& principal, const std::string& plugin,
-                                   const std::string& action,
-                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
-                return schedule_arming(principal, plugin, action, parameters);
-            },
+                // May the creator send the slice's own pair (files.search,
+                // FileRetrieval:Read)? The same arming seam the schedule runner and the command
+                // outbox ask, asked by `create` and `precheck` before an approval is minted or
+                // spent.
+                .arming_check =
+                    [this](const std::string& principal, const std::string& plugin,
+                           const std::string& action,
+                           const std::unordered_map<std::string, std::string>& parameters)
+                    -> yuzu::server::ArmingResult {
+                    return schedule_arming(principal, plugin, action, parameters);
+                },
                 // The other two reads that confirm a refused slice (the arming check above is the
                 // third). Neither can send: a definite no only ends the job.
                 .creator_exists =
@@ -23846,6 +23917,22 @@ private:
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
 
+        // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
+        // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
+        // off); there is no second administrator gate. The MCP reads are wired to the SAME store
+        // below (ToolDeps::outbound_list_fn / outbound_get_fn).
+        outbound_connection_routes_ = std::make_unique<OutboundConnectionRoutes>();
+        outbound_connection_routes_->register_routes(
+            *web_server_,
+            OutboundConnectionRoutes::Deps{
+                .auth_fn = auth_fn,
+                .audit_fn = audit_fn,
+                .perm_fn = perm_fn,
+                .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                .step_up_fn = step_up_fn,
+                .store = outbound_connection_store_.get(),
+                .catalogue = outbound_catalogue_.get()});
+
         // HardwareRoutes — /hardware (ServiceNow-style CI list + record).
         // Software lives at /software; /inventory redirects here.
         // `fleet_read_fn` is the SOLE gate on the list + REST twin (admit-then-filter,
@@ -24815,6 +24902,13 @@ private:
                                  .cls;
             return cls == DispatchDenialClass::kPermissionDenied ? 403 : 500;
         });
+        echo_tree_routes_->set_denial_text_fn([](const ConfinedDispatchOutcome& o) {
+            if (is_grant_verdict(o.denied->reason))
+                return std::string{};
+            const auto text = describe_dispatch_denial(o.denied->reason, "echo", "configure",
+                                                       *o.denied, DenialSurface::kRest);
+            return text.message + ". " + text.remediation;
+        });
         // #4143 review fix — same unfiltered source list_agents' DeviceApi and
         // GET /api/v1/devices (#4033) read from; gate.scope (fleet_read_fn_
         // above) is the SOLE filter now, not an intersection with devices_fn's
@@ -25020,7 +25114,8 @@ private:
                     [this, &caller](std::string_view principal, std::string_view securable,
                                     yuzu::server::authz::Operation op) {
                         return dispatch_has_permission(principal, securable, op, caller.service_scoped);
-                    });
+                    },
+                    /*parameters=*/nullptr, four_eyes_mode()); // four-eyes P1: the live mode
                 if (!decision)
                     return decision;
                 const yuzu::server::detail::KillSwitchFn action_allowed =
@@ -26980,7 +27075,7 @@ private:
                                 .increment();
                         },
                     .metrics = &metrics_,
-                    .forensics_visibility_fn = forensics_visibility_fn,
+                    .fleet_read_fn = fleet_read_fn,
                     .ports = file_search_job_ports,
                 });
         }
@@ -27219,6 +27314,16 @@ private:
                     return std::nullopt;
                 return quarantine_store_->list_release_owed_in(ids, limit);
             };
+            // The two outbound connection reads (mcp_tools_outbound.cpp), over the store the
+            // REST routes use.
+            if (outbound_connection_store_) {
+                tool_deps.outbound_list_fn = [this] {
+                    return outbound_connection_store_->list();
+                };
+                tool_deps.outbound_get_fn = [this](std::int64_t id) {
+                    return outbound_connection_store_->get(id);
+                };
+            }
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
             // routes and the dashboard. One instance feeds both consumers below: the seven
@@ -27942,9 +28047,23 @@ private:
                 denial.reason == yuzu::server::detail::DispatchDenialReason::Ambiguous;
             const bool is_approval_required =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::ApprovalRequired;
-            const int status = is_classification_error ? 400 : 403;
+            // Four-eyes P1: the two four-eyes refusals are answered by their cause with the shared
+            // wording (`second_person_required` 403, `four_eyes_state_unknown` retryable 500),
+            // never as a bare "permission denied", the same as /api/command (command_routes.cpp).
+            const bool is_four_eyes =
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecondPersonRequired ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown;
+            const auto four_eyes_text =
+                is_four_eyes ? yuzu::server::describe_dispatch_denial(
+                                   denial.reason, plugin, action, denial,
+                                   yuzu::server::DenialSurface::kRest)
+                             : yuzu::server::DispatchDenialText{};
+            const int status = is_four_eyes ? yuzu::server::denial_http_status(four_eyes_text.cls)
+                               : is_classification_error ? 400
+                                                         : 403;
             const std::string message =
-                is_classification_error
+                is_four_eyes ? four_eyes_text.message
+                : is_classification_error
                     ? std::string{"unknown or ambiguous plugin.action"}
                     : is_approval_required
                           ? "approval required for " + plugin + "." + action +
@@ -27965,6 +28084,10 @@ private:
             res.status = status;
             nlohmann::json err{{"error", {{"code", status}, {"message", message}}},
                                {"meta", {{"api_version", "v1"}}}};
+            if (is_four_eyes) {
+                err["error"]["reason"] = std::string(yuzu::server::detail::to_string(denial.reason));
+                err["error"]["remediation"] = four_eyes_text.remediation;
+            }
             if (audit_store_)
                 err["audit_emitted"] = audit_ok;
             res.set_content(err.dump(), "application/json");
@@ -28186,6 +28309,15 @@ private:
     /// plus the same closures). The initialiser is `kInitialCollationGate` (Unproven), never
     /// Trusted. tests/test_pg_collation_check_wiring_lexical.py pins the order and the initialiser.
     std::atomic<pg::CollationGate> collation_gate_{pg::kInitialCollationGate};
+    /// Four-eyes P1 (ADR-1009): the durable four-eyes state and the enforcing decision every
+    /// dispatch reads through `four_eyes_mode()`. Declared after pg_pool_ (which it borrows) and
+    /// before every dispatching borrower. Built and booted (`boot()`, one read and at most one
+    /// write) in the constructor right after the approval store opens (its table is that store's
+    /// migration v5); null until then, and null reads as `StateUnknown` (enforce), never as off.
+    /// Its refresh thread is started in run() (under lifecycle_mu_, not when startup failed) and
+    /// uses audit_store_ (declared later), so stop() joins it before any store is torn down; the
+    /// constructor never starts it.
+    std::unique_ptr<FourEyesState> four_eyes_state_;
     /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
     /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`
     /// (`ToolDeps::ci_read_slots`), so REST and MCP draw on the same slots. It holds no store
@@ -28918,6 +29050,7 @@ private:
     std::unique_ptr<RevocationSourceStore> revocation_source_store_;
     std::unique_ptr<revocation_source::RevocationSourceService> revocation_source_service_;
     std::unique_ptr<RevocationSourceRoutes> revocation_source_routes_;
+    std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     // Typed per-device app-perf daily projection — born-on-Postgres (DEX
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;

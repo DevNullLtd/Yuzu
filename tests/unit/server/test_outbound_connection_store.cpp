@@ -351,6 +351,37 @@ TEST_CASE("connection store[pg]: a broken or foreign schema leaves the store clo
     CHECK(codec.registered_columns().empty());
 }
 
+TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or column leaves the "
+          "store closed",
+          "[pg][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        yuzu::test::TempDir keys;
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        OutboundConnectionStore first{pool, codec, catalogue()};
+        REQUIRE(first.is_open()); // migrated and stamped
+    }
+    SECTION("the allowed-list table") {
+        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_definition");
+    }
+    SECTION("the connection table") {
+        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_definition;"
+                          "DROP TABLE outbound_connection_store.connection");
+    }
+    SECTION("a column the runtime reads") {
+        run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection DROP COLUMN paused");
+    }
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    CHECK_FALSE(store.is_open());
+    CHECK(codec.registered_columns().empty());
+}
+
 // ── writes and reads ───────────────────────────────────────────────────────
 
 TEST_CASE("connection store[pg]: create, get and list round trip each scheme",
@@ -718,11 +749,12 @@ TEST_CASE("connection store[pg]: a credential write during a KEK operation is re
     KekOp rotation{f};
     REQUIRE(rotation.attempt() == kTaken);
 
-    // The pool's lock_timeout is 10 s: a write that waited for the lock would take that long.
+    // The pool's lock_timeout is 10 s: a write that waited for the lock would take that long. The
+    // 9 s bound proves the refusal does not wait on it, and leaves a loaded runner 9 s of slack.
     const auto started = std::chrono::steady_clock::now();
     CHECK(error_of(f.store->create(late, cred)) == Err::StoreUnavailable);
     CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
-    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(9));
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
     CHECK(f.get(id).revision == 1);
     CHECK(f.sealed(id)[6] == "old");
@@ -811,6 +843,193 @@ TEST_CASE("connection store[pg]: a credential write bounds how long it may sit i
                         CredentialInput{as_bytes(""), as_bytes("tok")})
                 .has_value());
     CHECK(f.value("SELECT value FROM public.seen") == "5s");
+    // A connection whose own setting is looser, or off, gets the 15 s bound.
+    for (const char* loose : {"60s", "0"}) {
+        INFO(loose);
+        PgPool lax{{.conninfo =
+                        f.dsn() + " options='-c idle_in_transaction_session_timeout=" + loose + "'",
+                    .size = 2}};
+        FileKeyProvider lax_provider(f.keys.path);
+        SecretCodec lax_codec(lax_provider);
+        OutboundConnectionStore third{lax, lax_codec, catalogue()};
+        REQUIRE(third.is_open());
+        PgConn lax_conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(lax_codec.init(lax_conn.get()).has_value());
+        f.sql("DELETE FROM public.seen");
+        REQUIRE(third
+                    .create(spec_for(AuthScheme::BearerStatic, std::string{"lax_"} + loose),
+                            CredentialInput{as_bytes(""), as_bytes("tok")})
+                    .has_value());
+        CHECK(f.value("SELECT value FROM public.seen") == "15s");
+    }
+}
+
+TEST_CASE("connection store[pg]: a credential write bounds how long it waits for another write "
+          "while it holds the KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    // The pool's lock_timeout is 10 s and the write's own bound 2 s: a write bounded only by the
+    // pool's would be answered after 10 s. The 9 s check proves the wait is bounded and ends well
+    // before the pool's setting, and well inside the 15 s idle bound; it does not time the 2 s.
+    const auto bounded = [&](const std::string& blocking_sql, auto write) {
+        PgConn other{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(other.get()) == CONNECTION_OK);
+        REQUIRE(PgResult{PQexec(other.get(), "BEGIN")}.ok());
+        REQUIRE(PgResult{PQexec(other.get(), blocking_sql.c_str())}.ok());
+        std::optional<Err> answer;
+        std::chrono::steady_clock::duration took{};
+        Joiner writer;
+        writer.thread = std::thread([&] {
+            const auto started = std::chrono::steady_clock::now();
+            answer = write();
+            took = std::chrono::steady_clock::now() - started;
+        });
+        wait_for_lock_waiters(f, 1);
+        KekOp operation{f};
+        CHECK(operation.attempt() == kBusy); // the waiting write holds the KEK lock
+        writer.join();
+        CHECK(answer == Err::StoreUnavailable);
+        CHECK(took < std::chrono::seconds(9));
+        CHECK(operation.attempt() == kTaken); // and lets go of it when it gives up
+        REQUIRE(PgResult{PQexec(other.get(), "ROLLBACK")}.ok());
+    };
+    SECTION("the create lock") {
+        bounded("SELECT pg_advisory_xact_lock(hashtextextended('outbound_connection_store:create', "
+                "0))",
+                [&] {
+                    return error_of(
+                        f.store->create(spec_for(AuthScheme::BearerStatic, "late"), cred));
+                });
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    }
+    SECTION("the row of the connection") {
+        bounded("SELECT 1 FROM outbound_connection_store.connection WHERE id = " +
+                    std::to_string(id) + " FOR UPDATE",
+                [&] { return error_of(f.store->update(id, 1, spec, cred)); });
+        CHECK(f.get(id).revision == 1);
+        CHECK(f.sealed(id)[6] == "old");
+    }
+}
+
+TEST_CASE("connection store[pg]: a lock wait that expires on any statement of a write is "
+          "StoreUnavailable and rolls the write back",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    // Another session holds what one later statement of the write needs. The write holds the KEK
+    // operation lock from its first statement, so its wait is the 2 s bound set for it, not the
+    // pool's 10 s; the 9 s check proves the wait ended well before the pool's setting.
+    const auto expires = [&](auto write) {
+        Joiner writer;
+        std::optional<Err> answer;
+        std::chrono::steady_clock::duration took{};
+        writer.thread = std::thread([&] {
+            const auto started = std::chrono::steady_clock::now();
+            answer = write();
+            took = std::chrono::steady_clock::now() - started;
+        });
+        wait_for_lock_waiters(f, 1);
+        KekOp operation{f};
+        CHECK(operation.attempt() == kBusy);
+        writer.join();
+        CHECK(answer == Err::StoreUnavailable);
+        CHECK(took < std::chrono::seconds(9));
+        CHECK(operation.attempt() == kTaken);
+    };
+    const auto late = [&] {
+        return error_of(f.store->create(spec_for(AuthScheme::BearerStatic, "late"), cred));
+    };
+    SECTION("the insert of the row waits for a session that inserts the same slug") {
+        PgConn other{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(other.get()) == CONNECTION_OK);
+        REQUIRE(PgResult{PQexec(other.get(), "BEGIN")}.ok());
+        REQUIRE(PgResult{PQexec(other.get(),
+                                "INSERT INTO outbound_connection_store.connection (slug, host, "
+                                "port, auth_scheme) VALUES ('late', 'h.example.com', 443, 'none')")}
+                    .ok());
+        expires(late);
+        REQUIRE(PgResult{PQexec(other.get(), "ROLLBACK")}.ok());
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    }
+    SECTION("the insert of the allowed list waits for a lock on the list table") {
+        ListLock lock{f};
+        expires(late);
+        lock.commit();
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    }
+    SECTION("the delete of the old allowed list waits for a lock on the list table") {
+        ListLock lock{f};
+        expires([&] { return error_of(f.store->update(id, 1, spec, cred)); });
+        lock.commit();
+        CHECK(f.get(id).revision == 1);
+        CHECK(f.sealed(id)[6] == "old");
+    }
+}
+
+TEST_CASE("connection store[pg]: a stricter lock_timeout of the connection wins over the 2 s bound",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the lock_timeout of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen_lock (value text);"
+          "CREATE FUNCTION public.note_lock() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen_lock VALUES (current_setting('lock_timeout')); RETURN NEW; "
+          "END $$;"
+          "CREATE TRIGGER note_lock BEFORE INSERT ON outbound_connection_store.connection "
+          "FOR EACH ROW EXECUTE FUNCTION public.note_lock()");
+    const CredentialInput cred{as_bytes(""), as_bytes("tok")};
+    // 500 ms is stricter than 2 s and is kept; 60 s is looser and is replaced by 2 s.
+    for (const int setting : {500, 60000}) {
+        INFO(setting);
+        PgPool pool{{.conninfo = f.dsn(), .size = 2, .lock_timeout_ms = setting}};
+        FileKeyProvider provider(f.keys.path);
+        SecretCodec codec(provider);
+        OutboundConnectionStore store{pool, codec, catalogue()};
+        REQUIRE(store.is_open());
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(codec.init(conn.get()).has_value());
+        f.sql("DELETE FROM public.seen_lock");
+        REQUIRE(
+            store.create(spec_for(AuthScheme::BearerStatic, "lt_" + std::to_string(setting)), cred)
+                .has_value());
+        CHECK(f.value("SELECT value FROM public.seen_lock") == (setting == 500 ? "500ms" : "2s"));
+    }
+}
+
+TEST_CASE("connection store[pg]: a credential write caps how long one statement may run while it "
+          "holds the KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the statement_timeout of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen_statement (value text);"
+          "CREATE FUNCTION public.note_statement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen_statement VALUES (current_setting('statement_timeout')); "
+          "RETURN NEW; END $$;"
+          "CREATE TRIGGER note_statement BEFORE INSERT ON outbound_connection_store.connection "
+          "FOR EACH ROW EXECUTE FUNCTION public.note_statement()");
+    const CredentialInput cred{as_bytes(""), as_bytes("tok")};
+    // The pool's own 30 s is looser and is replaced by 5 s; 2 s is stricter and is kept; a pool
+    // with no limit (0) gets the 5 s cap.
+    const std::vector<std::pair<int, const char*>> cases{{30000, "5s"}, {2000, "2s"}, {0, "5s"}};
+    for (const auto& [setting, expected] : cases) {
+        INFO(setting);
+        PgPool pool{{.conninfo = f.dsn(), .size = 2, .statement_timeout_ms = setting}};
+        FileKeyProvider provider(f.keys.path);
+        SecretCodec codec(provider);
+        OutboundConnectionStore store{pool, codec, catalogue()};
+        REQUIRE(store.is_open());
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(codec.init(conn.get()).has_value());
+        f.sql("DELETE FROM public.seen_statement");
+        REQUIRE(
+            store.create(spec_for(AuthScheme::BearerStatic, "st_" + std::to_string(setting)), cred)
+                .has_value());
+        CHECK(f.value("SELECT value FROM public.seen_statement") == expected);
+    }
 }
 
 // ── failure posture ────────────────────────────────────────────────────────

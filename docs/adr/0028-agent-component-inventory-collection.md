@@ -26,7 +26,7 @@ related: >-
   (load-bearing for Decision 1 — the reason per-user-directory collection is rejected in favor
   of machine-scope-only: the agent is designed to run unprivileged, and both a broad and a
   narrow cross-user file-read grant were considered and rejected against that model). The
-  filesystem plugin (agents/plugins/filesystem/ — the better precedent for this plugin's internal
+  files plugin (agents/plugins/files/ — the better precedent for this plugin's internal
   bounded-synchronous-walk conventions than installed_apps, per Decision 2; corrected from an
   earlier, false citation to echo's ProcStreamCollector during a fix pass, 2026-07-08 — this
   frontmatter line was the one place that fix pass missed, caught during governance re-review of
@@ -356,27 +356,27 @@ actual customer base: enterprise-managed fleets overwhelmingly install software 
 MSI/management tooling, not per-user via individual developers' own package-manager invocations —
 the machine-scope collection in (a)–(d) above covers that case fully.
 
-**Reuse bound-checking primitives from the existing `filesystem` plugin — partial reuse, not full
+**Reuse bound-checking primitives from the existing `files` plugin — partial reuse, not full
 reuse, and not free reuse (sharpened following Gate 3 plugin-architecture review, 2026-07-07).**
-`agents/plugins/filesystem/src/filesystem_plugin.cpp` already implements the kind of
+`agents/plugins/files/src/files_actions.cpp` already implements the kind of
 budget-respecting walk safety this tier needs, but **no shared home for these constants exists
-today, and `filesystem`'s own values are inconsistent between actions** (`max_depth` clamped to 20
+today, and `files`'s own values are inconsistent between actions** (`max_depth` clamped to 20
 in one action, 10 in another — per-action local bounds, plain runtime `int`s clamped by an `if`
 check, not `constexpr` as an earlier draft claimed (corrected following adversarial review,
 2026-07-08) — not a single source of truth).
-"Reuse" therefore requires a prerequisite step: extracting and reconciling `filesystem`'s clamps
+"Reuse" therefore requires a prerequisite step: extracting and reconciling `files`'s clamps
 into one real shared location (`sdk/include/yuzu/` or `agents/shared/`, not a plugin-to-plugin
 `#include`, which would create exactly the awkward coupling this split is meant to avoid) and
-re-testing `filesystem` against the reconciled values, *before* `component_inventory` can depend on
+re-testing `files` against the reconciled values, *before* `component_inventory` can depend on
 it. **What is shared, once that groundwork lands: the bound-checking constants/helpers** (depth
-clamps, entry caps, size ceilings). **What is not shared: the walk's domain logic** — `filesystem`'s
+clamps, entry caps, size ceilings). **What is not shared: the walk's domain logic** — `files`'s
 actions are general-purpose, operator/forensics-facing primitives (`list_dir`, `find_by_hash`,
 content search/replace) individually invoked for ad-hoc investigation; `component_inventory`'s walk
 is a passive, domain-specific loop that decides *what to do* per entry (`*.asar` → Electron;
 `package-lock.json` → parse as an npm lockfile; a `.dll`/`.so`/`.dylib` → read VERSIONINFO/soname/
-Mach-O header) — that interpretation belongs in the new plugin, not composed out of `filesystem`'s
+Mach-O header) — that interpretation belongs in the new plugin, not composed out of `files`'s
 generic actions, for the same reason CVE-matching interpretation doesn't belong in `installed_apps`.
-**Decompression-bomb ceilings are a distinct, additional budget this tier needs that `filesystem`'s
+**Decompression-bomb ceilings are a distinct, additional budget this tier needs that `files`'s
 walk-bound constants don't cover at all** (found during Gate 2 security review): JARs are ZIP
 archives (classic zip-bomb applicable) and a malformed `.asar` header can drive over-allocation even
 though the format is nominally uncompressed — max-decompressed-size, max-entry-count, and a
@@ -432,7 +432,7 @@ ADR follows the same shape at the agent-core/plugin boundary: a new plugin, **`c
 does the actual filesystem walking, binary parsing, and Electron/buildinfo detection from Decision
 1; a new, thin `sync_source_component_inventory.cpp` (agent-core) schedules it and reports results.
 
-**Internal-conventions precedent: model this plugin's bounded-walk safety on `filesystem`, not on
+**Internal-conventions precedent: model this plugin's bounded-walk safety on `files`, not on
 `installed_apps` (corrected following Gate 3 plugin-architecture review, 2026-07-07; the citation
 itself corrected following adversarial review, 2026-07-08, which found the original `echo`
 citation below doesn't actually solve the problem it was cited for).** `installed_apps` is the
@@ -445,8 +445,8 @@ multi-thousand-file walk needs to fit inside whatever command-timeout budget app
 precedent for it: checked directly against `echo_proc_stream.hpp`, it is a persistent, event-driven
 collector that runs continuously and is drained on a tick, never invoked synchronously inside one
 command dispatch — the synchronous-timeout-budget problem this plugin actually faces doesn't arise
-for it by construction. The right precedent is `filesystem_plugin.cpp`
-(`agents/plugins/filesystem/src/`), which already does exactly this: a bounded, synchronous
+for it by construction. The right precedent is `files_actions.cpp`
+(`agents/plugins/files/src/`), which already does exactly this: a bounded, synchronous
 recursive walk returning through `write_output` within depth/size/time budgets (see the
 bound-checking-primitives reuse discussion above) — the shape this plugin's own walk needs, not
 `echo`'s streaming model. Separately, `sync_source_installed_software.cpp`'s existing behavior of
@@ -454,7 +454,7 @@ dropping the **entire cycle** on capture-cap truncation (line ~306 in that file)
 bigger risk here given this tier's higher cardinality and heterogeneity — a truncated
 component-inventory cycle should not silently look like a small, complete one (see Decision 4's
 failure posture, which now names this explicitly). Whoever implements Decision 8 should read
-`filesystem`'s bounded-walk conventions before `installed_apps`'s simpler ones.
+`files`'s bounded-walk conventions before `installed_apps`'s simpler ones.
 
 **Considered and rejected: extend the existing `vuln_scan` plugin instead of creating a new one.**
 Domain proximity makes this the obvious first instinct — this data feeds CVE matching, same as
@@ -1248,8 +1248,8 @@ principle, and shared-schema intent. It explicitly **does not** fully specify:
   work.
 - **Fuzz-harness coverage** for each new binary/archive parser (Decision 2) — named as a ship
   precondition, with the specific harnesses/targets left to implementation.
-- The **prerequisite `filesystem`-plugin bound-checking-constants refactor** (Decision 2) —
-  extracting and reconciling `filesystem`'s currently-inconsistent per-action clamps into one
+- The **prerequisite `files`-plugin bound-checking-constants refactor** (Decision 2) —
+  extracting and reconciling `files`'s currently-inconsistent per-action clamps into one
   shared location before `component_inventory` can depend on them.
 - **RBAC and audit-verb design for the future read surface** — Decision 8 names the store schema as
   deferred; the specific RBAC/audit posture is deferred with it, but per Gate 6 compliance review
@@ -1412,7 +1412,7 @@ retirement PR itself.
 | 0016 (agent daily-sync framework) | Mechanism reused (SyncSource/scheduler/hash-skip); a new, separately-governed source (Decision 3) — independent budget/store even though its floor cadence is daily too, plus an event-linked trigger keyed to `installed_software`'s own change detection. **Open dependency (Decision 1):** `installed_apps`/`sync_source_installed_software` needs a small addition (capture `InstallLocation`/`.app` bundle path) to anchor this ADR's walk roots — must land before or alongside implementation (recommended: a dated ADR-0016 amendment section, matching the `device_ci`/blob-v2 precedent), not after. **Update (2026-09-21): PARTIALLY landed — the binding condition stays OPEN.** The operator `list` action now carries `install_location` + `bundle_id` (definition `crossplatform.software.inventory` 1.1.0); the `sync_source_installed_software`/blob-v3 addition Decision 1 names remains open and is deliberately NOT folded in, so a `component_inventory` PR that anchors on the daily-sync blob must either land that amendment first or amend Decision 1 to bless an in-process consumer of `list`. The columns are display-grade, not walk roots: `safe_output_field` is lossy (`\`→`/`, which on POSIX can synthesise `..` from a filename that contains `\`), REG_EXPAND_SZ is unexpanded, a macOS value can be `/Users/<account>/...` (a per-user root Decision 1 forbids), and the value is as reported by system_profiler/the registry — untrusted and non-canonical, and under a user's home controlled by that user (the text parser cannot exclude a line-injected record; tracked). The walker must canonicalise and validate every path before use. See the binding condition at :1458. |
 | 0029 (CVE source catalog & ingestion) | **Sibling, not a dependency in either direction** (corrected during governance review, 2026-07-07 — an earlier draft of 0029 incorrectly claimed this ADR as its consumer). Neither document depends on the other; the actual consumer of both is ADR-0023's matching engine, routed by regime. |
 | `vuln_scan` plugin (existing, not an ADR) | Considered and rejected as the host for this capability (Decision 2) — carries legacy pre-ADR-0018 code pending an unscheduled retirement; a new `component_inventory` plugin is built instead. **The name survives, the plugin doesn't:** the `security.vuln_scan.scan` instruction definition is kept and re-pointed at `component_inventory`'s action, so the operator-facing command an owner already associates with this capability keeps working through the plugin's retirement (Decision 2). |
-| `filesystem` plugin (existing, not an ADR) | The better precedent for this plugin's *internal* bounded-synchronous-walk conventions (Decision 2, citation corrected following adversarial review, 2026-07-08) — `installed_apps` is the right precedent for the agent-core/plugin boundary shape only; `echo`'s `ProcStreamCollector` was incorrectly cited here in an earlier draft, but it is a persistent async collector, never invoked synchronously inside one command dispatch, so it doesn't address the command-timeout-budget/partial-result problem this plugin's walk actually faces. `filesystem_plugin.cpp`'s own bounded, synchronous walk is the real precedent for that. |
+| `files` plugin (existing, not an ADR) | The better precedent for this plugin's *internal* bounded-synchronous-walk conventions (Decision 2, citation corrected following adversarial review, 2026-07-08) — `installed_apps` is the right precedent for the agent-core/plugin boundary shape only; `echo`'s `ProcStreamCollector` was incorrectly cited here in an earlier draft, but it is a persistent async collector, never invoked synchronously inside one command dispatch, so it doesn't address the command-timeout-budget/partial-result problem this plugin's walk actually faces. The `files` plugin's bounded walk (`agents/plugins/files/src/file_search_driver.hpp`) is the real precedent for that. |
 | 0018 / 0019 (server-authoritative matching / tri-state findings) | Downstream consumer — this ADR's output feeds the language-ecosystem regime of CVE matching. |
 | ADR-0023 (vuln correlation engine, PR #1914, merged 2026-07-07, `status: accepted`) | Downstream consumer of this ADR's schema; that document does not re-specify collection, it assumes this ADR's output as an input. **Open interface contract (Decision 2):** that document still needs an on-demand re-match trigger, keyed off the `component_inventory` action's completion for an agent/scope (not off the `vuln_scan.scan` instruction name specifically) to complete the ad-hoc "refresh a subset, see current vulnerabilities" workflow this ADR's collection half already supports. |
 | 1005 (headless platform / use-case engines, PR #1918/#1926 — merged the proposal text to `dev`; the ADR itself is `status: proposed`, not yet accepted) | This capability is *mechanism* under its Decision-2 test — unaffected by that ADR's outcome. |

@@ -1269,13 +1269,13 @@ TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed
     for (const char* sentence :
          {"STORED role", "complete means every device settled", "not that every device answered",
           "decide on status and never on the counts", "no device pending or in flight",
-          "does not check Forensics:Read", "writes no audit row"})
+          "checks no other permission", "writes no audit row"})
         CHECK(status_text.find(sentence) != std::string::npos);
     for (const char* sentence : {"Stops new claims", "may still be sent", "job_cancelled", "needs Content-Length",
                                  "STORED role", "changed false"})
         CHECK(cancel_text.find(sentence) != std::string::npos);
     for (const char* sentence :
-         {"Forensics:Read grant", "forensics_read_required", "never an empty page", "STORED role",
+         {"and Response:Read", "Response:Read device scope", "never an empty page", "STORED role",
           "the same 404", "not_found", "unavailable", "audit_unavailable", "at most 4 MiB",
           "appears on both pages", "next_cursor", "gate on each device's state and coverage"})
         CHECK(results_text.find(sentence) != std::string::npos);
@@ -2645,7 +2645,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"b37e82e2cdb05684\"";
+    static const std::string kOperationIdChecksum = "\"a0cef9bc4f9a1006\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2847,7 +2847,7 @@ TEST_CASE("openapi documents: every tag an operation uses is declared in the tag
                 undeclared.insert(t);
         }
         CHECK(undeclared == std::set<std::string>{});
-        CHECK(declared.size() == 48);
+        CHECK(declared.size() == 49);
     }
 }
 
@@ -3503,7 +3503,7 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         // FileSearchJob routes (file_search_job_routes.cpp, sink.Post("/api/v1/file-search/jobs")):
         // 202 (started, joined, pending_approval); 400 (a body the parse refuses, or a refusal of the
         // runner's shape and targets checks); 401 (auth_fn, a changed principal); 403 (service-scoped
-        // token, engine session, Execution:Execute, a cross-site cookie write, Forensics:Read, an
+        // token, engine session, Execution:Execute, a cross-site cookie write, FileRetrieval:Read, an
         // approval that cannot be used); 411 and 413 (the pre-routing body cap of a class that requires a
         // measurable body); 415 (a Content-Encoding the same stage refuses); 429 (the per-account bound
         // on pending approvals); 500 (the approval could not be created, an unknown token); 503 (a
@@ -3519,8 +3519,7 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         {"/file-search/jobs/{id}/cancel", "post", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // sink.Get(.../jobs/([A-Za-z0-9_-]{1,128})/results): as the status route, plus 400 (a limit
         // outside 1..1000, a malformed cursor, an unknown or repeated query parameter); 403 also covers
-        // a missing Forensics:Read; 503 also covers a Forensics check that cannot be answered and an
-        // audit row that is not stored (nothing is served).
+        // a missing Response:Read; 503 also covers an audit row that is not stored (nothing is served).
         {"/file-search/jobs/{id}/results", "get", {"200", "400", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or
