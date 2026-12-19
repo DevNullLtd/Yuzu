@@ -36,6 +36,7 @@
 #include "open_descriptor_hash_seam.hpp"
 #include "win_bounded_run.hpp" // new_slot (agents/core/src)
 #include "test_helpers.hpp"
+#include "trusted_scratch_dir.hpp"
 
 #include <sha256.hpp>
 
@@ -573,12 +574,20 @@ DescriptorHashRequest request_for(std::uint64_t descriptor, const Listed& listed
     return request;
 }
 
-/// A file of known bytes, opened read-only and owned here.
+using yuzu::test::Volume;
+
+/// A file of known bytes, opened read-only and owned here. It is on the temp directory's filesystem when that is
+/// trusted, else in a directory of its own on a trusted one when any candidate is, else on the temp directory (the
+/// cases that need a digest then skip, or fail where CI requires them). `Volume::temp` keeps it on the temp
+/// directory whatever its filesystem.
 struct HeldFile {
-    yuzu::test::TempDbFile file{"yuzu_test_descriptor_hash_"};
+    yuzu::test::TrustedScratchDir scratch; // declared first: destroyed after the file
+    yuzu::test::TempDbFile file;
     std::vector<unsigned char> bytes = patterned(5000);
     yuzu::agent::ScopedFd fd;
-    HeldFile() {
+    explicit HeldFile(Volume volume = Volume::trusted_if_possible)
+        : scratch(volume),
+          file(scratch.dir() / yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_").filename()) {
         {
             std::ofstream out(file.path, std::ios::binary);
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -635,6 +644,20 @@ TEST_CASE("a file over the request's limit is too_large and none of it is read",
     CHECK(hashed.outcome == (trusted ? DescriptorHashOutcome::too_large : DescriptorHashOutcome::unverifiable_filesystem));
     CHECK(hashed.bytes == 0);
     CHECK(hashed.hex.empty());
+}
+
+TEST_CASE("a file on a filesystem the leg does not trust is unverifiable_filesystem and nothing is hashed",
+          "[open_descriptors][bounded_os_call][agent]") {
+    HeldFile held(Volume::temp); // the temp directory, whatever its filesystem
+    if (sh::posix_fs_trusted(held.fd.get()))
+        SKIP("the temp directory's filesystem is trusted: there is no refusal to observe on it");
+    const Listed listed = list_own_descriptor(held.number());
+    REQUIRE(listed.found);
+    const auto hashed = yuzu::agent::hash_open_descriptor(request_for(held.number(), listed), 20s);
+    REQUIRE(hashed.status == BoundedStatus::Completed);
+    CHECK(hashed.outcome == DescriptorHashOutcome::unverifiable_filesystem);
+    CHECK(hashed.hex.empty());
+    CHECK(hashed.bytes == 0);
 }
 
 TEST_CASE("a pipe and a directory are refused and never read", "[open_descriptors][bounded_os_call][agent]") {
@@ -766,7 +789,7 @@ TEST_CASE("a hash call leaves no descriptor of its own open, on an answer or on 
     };
 
     if (!sh::posix_fs_trusted(hashed_file.fd.get()))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp filesystem is not on the trusted list: no data open is made on it");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(hashed_file.scratch.untrusted_reason());
     const auto answer = hash(request_for(hashed_file.number(), hashed_listed));
     if (answer == DescriptorHashOutcome::changed)
         YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the filesystem stamps whole seconds: a fresh file reads as changed before its open");
@@ -790,7 +813,7 @@ TEST_CASE("a file the account cannot open is permission_denied with no digest, a
         SKIP("run as root: a file with no mode is opened all the same");
     HeldFile held;
     if (!sh::posix_fs_trusted(held.fd.get()))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE("the temp filesystem is not on the trusted list: its refusal comes before the open");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(held.scratch.untrusted_reason());
     REQUIRE(::lseek(held.fd.get(), 77, SEEK_SET) == 77);
     const Listed listed = list_own_descriptor(held.number());
     REQUIRE(listed.found);
