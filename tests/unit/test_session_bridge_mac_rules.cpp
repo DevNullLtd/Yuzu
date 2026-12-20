@@ -6,6 +6,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#endif
+
 #include "mac_session_trigger.hpp"
 #include "session_bridge.hpp"
 #include "session_bridge_mac_rules.hpp"
@@ -420,4 +425,41 @@ TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bri
                 const auto token = trigger_plan(501, runner, runner);
                 CHECK((token.empty() || in_set(token)));
             }
+}
+
+// ── Both requirement strings compile under Security ──────────────────────────
+//
+// The pure rules above only build the text. The daemon hands it to SecRequirementCreateWithString at
+// run time, and a malformed head would answer "no helper is trusted" on a real host only. This case
+// compiles the text a build option selects, so a typo in either form fails here.
+
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+namespace {
+OSStatus compile_requirement(const std::string& text) {
+    CFStringRef cf = CFStringCreateWithCString(kCFAllocatorDefault, text.c_str(), kCFStringEncodingUTF8);
+    SecRequirementRef req = nullptr;
+    const OSStatus st = SecRequirementCreateWithString(cf, kSecCSDefaultFlags, &req);
+    if (req != nullptr)
+        CFRelease(req);
+    CFRelease(cf);
+    return st;
+}
+} // namespace
+#endif
+
+TEST_CASE("both peer requirement strings compile under Security", "[session_bridge][mac_rules]") {
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+    const auto dev = peer_requirement("adhoc");
+    REQUIRE(dev.has_value());
+    CHECK(compile_requirement(*dev) == errSecSuccess);
+
+    const auto release = peer_requirement("ABCDE12345");
+    REQUIRE(release.has_value());
+    CHECK(compile_requirement(*release) == errSecSuccess);
+
+    // The compiler is not vacuous: a malformed head is refused.
+    CHECK(compile_requirement("anchor apple generic and and identifier") != errSecSuccess);
+#else
+    SKIP("the Security framework is not available in this build");
+#endif
 }
