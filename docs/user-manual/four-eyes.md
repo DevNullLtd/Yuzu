@@ -116,10 +116,11 @@ with four-eyes not enforcing all five behave as before.
 | Bundles (`POST /api/v1/bundles`, MCP `execute_bundle`) | Refused before step one when any step changes a device. | On REST `403` `second_person_required`, or `500` `four_eyes_state_unknown` (retryable); on MCP the error names the same token. Nothing is sent. |
 | Workflows (`POST /api/workflows/{id}/execute`, `POST /api/v1/workflows/{id}/execute`, MCP `execute_workflow`) | Refused before step one, and before an execution is created, when any step changes a device. | The refusal's token in `error.reason`, and a `workflow.execute` `denied` row; on the dashboard route its detail ends `step=<instruction id> action=<plugin>.<action> sent=none`. |
 
-When the server cannot read its four-eyes state (`four_eyes_state_unknown`), no audit row or status
-is written for the stop (the counter below still counts it): a schedule is held and tried again at the next tick without moving on, a queued occurrence
-is retried with back-off, a remediation answers a retryable `503` and writes no status, and a
-deployment holds for that poll.
+When the server cannot read its four-eyes state (`four_eyes_state_unknown`), no stop is final and
+no device status is written: a schedule is held and tried again at the next tick without moving on
+(a warning names it in the server log; there is no audit row), a queued occurrence is retried with
+back-off (and is not counted below), a remediation answers a retryable `503` (its
+`policy.remediate` row is `error`), and a deployment holds for that poll.
 
 Each stop adds one to `yuzu_four_eyes_automation_refused_total{automation,reason}`.
 `YuzuFourEyesAutomationRefused` (warning) is active while that counter has risen in the last 15
