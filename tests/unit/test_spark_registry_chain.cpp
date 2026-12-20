@@ -499,39 +499,69 @@ TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t",
 
 TEST_CASE("Registry chain L8: kept_chain_stale is the row-11 tripwire predicate",
           "[spark][mechanism][7877][r3chain]") {
+    // The fourth argument is the held depth the chain was armed for. For a cause that is not
+    // partial (or is `stale`) it does not matter; the cases below pass the matching depth unless
+    // they say so.
     SECTION("never for a chain that was never installed (cause off), at any depth") {
         // Mutation M47: the `off` exemption removed -> every KEEP over off counts.
         for (unsigned held : {0u, 1u, 2u, 3u, 6u, 65u})
             for (unsigned nodes : {0u, 1u, 5u, 64u})
-                CHECK_FALSE(kept_chain_stale(ChainCause::off, static_cast<std::uint8_t>(nodes),
-                                             static_cast<std::uint8_t>(held)));
+                for (unsigned armed : {0u, 3u, 65u})
+                    CHECK_FALSE(kept_chain_stale(ChainCause::off, static_cast<std::uint8_t>(nodes),
+                                                 static_cast<std::uint8_t>(held),
+                                                 static_cast<std::uint8_t>(armed)));
     }
-    SECTION("false when the node count matches the depth, for every installed cause") {
+    SECTION("false when the node count matches the depth, for every non-partial cause") {
         for (const auto c : all_causes()) {
-            if (c == ChainCause::off)
+            if (c == ChainCause::off || (is_partial(c) && c != ChainCause::stale))
                 continue;
             for (unsigned held = 0; held <= 65; ++held) {
                 const auto nodes = expected_nodes(static_cast<std::uint8_t>(held));
                 INFO("cause " << static_cast<int>(c) << " held " << held);
-                CHECK_FALSE(kept_chain_stale(c, nodes, static_cast<std::uint8_t>(held)));
+                CHECK_FALSE(kept_chain_stale(c, nodes, static_cast<std::uint8_t>(held),
+                                             static_cast<std::uint8_t>(held)));
             }
         }
     }
-    SECTION("true when an installed chain's count no longer matches the depth, for every cause") {
+    SECTION("true when a complete, root or stale chain's count no longer matches the depth") {
         for (const auto c : all_causes()) {
-            if (c == ChainCause::off)
+            if (c == ChainCause::off || (is_partial(c) && c != ChainCause::stale))
                 continue;
             INFO("cause " << static_cast<int>(c));
-            CHECK(kept_chain_stale(c, 5, 6) == false); // 5 nodes, depth 6: matches
-            CHECK(kept_chain_stale(c, 5, 4));          // shelter moved up
-            CHECK(kept_chain_stale(c, 5, 7));          // shelter moved down
-            CHECK(kept_chain_stale(c, 5, 2));
+            CHECK(kept_chain_stale(c, 5, 6, 6) == false); // 5 nodes, depth 6: matches
+            CHECK(kept_chain_stale(c, 5, 4, 6));          // shelter moved up
+            CHECK(kept_chain_stale(c, 5, 7, 6));          // shelter moved down
+            CHECK(kept_chain_stale(c, 5, 2, 6));
         }
+    }
+    SECTION("a partial cause other than stale is measured by the armed depth, not the node count") {
+        // A partial chain holds fewer nodes than expected_nodes(held) by construction.
+        for (const auto c : all_causes()) {
+            if (!is_partial(c) || c == ChainCause::stale)
+                continue;
+            INFO("cause " << static_cast<int>(c));
+            for (unsigned nodes : {0u, 1u, 2u, 5u, 64u}) {
+                const auto n = static_cast<std::uint8_t>(nodes);
+                // Armed for the held depth: never stale, whatever the node count.
+                CHECK_FALSE(kept_chain_stale(c, n, 6, 6));
+                CHECK_FALSE(kept_chain_stale(c, n, 0, 0));
+                // Armed for another depth: stale, even when the node count happens to match.
+                CHECK(kept_chain_stale(c, n, 4, 6));
+                CHECK(kept_chain_stale(c, n, 7, 6));
+                CHECK(kept_chain_stale(c, n, 0, 6));
+            }
+            CHECK(kept_chain_stale(c, 5, 6, 3)); // 5 nodes match depth 6, but it was armed for 3
+        }
+    }
+    SECTION("stale itself stays stale on a count mismatch and is measured by the count") {
+        CHECK(kept_chain_stale(ChainCause::stale, 2, 6, 6)); // 2 nodes, depth 6 expects 5
+        CHECK_FALSE(kept_chain_stale(ChainCause::stale, 5, 6, 6));
+        CHECK_FALSE(kept_chain_stale(ChainCause::stale, 5, 6, 3)); // the armed depth is not read
     }
     SECTION("the depth-0 step: expected_nodes(0) is 0, not 255, so only a node count differs") {
         // A chain with 5 nodes and a root-held depth 0 is stale; a chain with 0 nodes is not.
-        CHECK(kept_chain_stale(ChainCause::complete, 5, 0));
-        CHECK_FALSE(kept_chain_stale(ChainCause::complete, 0, 0));
+        CHECK(kept_chain_stale(ChainCause::complete, 5, 0, 0));
+        CHECK_FALSE(kept_chain_stale(ChainCause::complete, 0, 0, 0));
         // Mutation M49 (the zero guard gone, expected_nodes(0) is 255) also turns the second
         // check red here, since 0 != 255; the expected_nodes case above is its primary catch.
     }
@@ -710,6 +740,7 @@ struct Watch {
     std::uint32_t chain_same_resync{0};
     ChainCause chain_cause{ChainCause::off};
     std::uint8_t chain_nodes{0};
+    std::uint8_t chain_armed_held{0}; // the held depth the installed chain was armed for
     std::uint32_t chain_kept_stale{0};
     std::vector<std::string> writes; // row 5c's field writes, in the model's declared order
 };
@@ -866,11 +897,12 @@ void on_fire(Watch& w, ChainTime now) {
 void install_result(Watch& w, bool attempted, std::uint8_t held) {
     if (attempted) {
         w.chain_nodes = expected_nodes(held);
+        w.chain_armed_held = held;
         w.chain_cause = install_cause(ChainCause::off, w.chain_nodes, expected_nodes(held), true, held == 0);
         return;
     }
-    if (kept_chain_stale(w.chain_cause, w.chain_nodes, held)) {
-        if (kept_chain_counts(w.chain_cause, w.chain_nodes, held))
+    if (kept_chain_stale(w.chain_cause, w.chain_nodes, held, w.chain_armed_held)) {
+        if (kept_chain_counts(w.chain_cause, w.chain_nodes, held, w.chain_armed_held))
             ++w.chain_kept_stale;
         w.chain_cause = ChainCause::stale;
     }
@@ -1652,7 +1684,7 @@ TEST_CASE("Registry chain L1 scenario 16: a KEEP by design never trips",
     REQUIRE(w.chain_nodes == 0);
     for (const std::uint8_t held : {std::uint8_t{6}, std::uint8_t{3}, std::uint8_t{0}}) {
         INFO("held " << static_cast<int>(held));
-        CHECK_FALSE(kept_chain_stale(w.chain_cause, w.chain_nodes, held));
+        CHECK_FALSE(kept_chain_stale(w.chain_cause, w.chain_nodes, held, w.chain_armed_held));
         install_result(w, /*attempted=*/false, held);
         CHECK(w.chain_kept_stale == 0);
         CHECK(w.chain_cause == ChainCause::off);
@@ -1666,6 +1698,7 @@ TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain",
     Watch w;
     w.chain_cause = ChainCause::complete;
     w.chain_nodes = 5;
+    w.chain_armed_held = 6;
 
     install_result(w, false, 6); // expected 5 == nodes: no trip
     CHECK(w.chain_kept_stale == 0);
@@ -1682,6 +1715,42 @@ TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain",
     install_result(w, false, 0); // the root-held depth: still one count in all
     CHECK(w.chain_kept_stale == 1);
     CHECK(w.chain_cause == ChainCause::stale);
+}
+
+TEST_CASE(
+    "Registry chain L1 scenario 17b: a KEEP over a partial chain is measured by its armed depth",
+    "[spark][mechanism][7877][r3chain]") {
+    // A permanent partial chain (denied) holds fewer nodes than its depth calls for; the KEEP of a
+    // periodic verification must not mistake that for staleness (#9604).
+    Watch w;
+    w.chain_cause = ChainCause::denied;
+    w.chain_nodes = 2;
+    w.chain_armed_held = 6; // expected_nodes(6) is 5, the chain holds 2
+
+    for (int i = 0; i < 3; ++i) {
+        install_result(w, false, 6); // the same depth, kept every check
+        CHECK(w.chain_kept_stale == 0);
+        CHECK(w.chain_cause == ChainCause::denied);
+    }
+
+    install_result(w, false, 4); // the held depth moved: armed for 6, now 4
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+
+    install_result(w, false, 4); // already stale: re-marked, not re-counted
+    CHECK(w.chain_kept_stale == 1);
+    CHECK(w.chain_cause == ChainCause::stale);
+}
+
+TEST_CASE("Registry chain L8: kept_chain_counts is once per episode",
+          "[spark][mechanism][7877][r3chain]") {
+    // Counted when the tripwire holds and the chain is not already stale.
+    CHECK(kept_chain_counts(ChainCause::complete, 5, 4, 6));
+    CHECK(kept_chain_counts(ChainCause::denied, 2, 4, 6));
+    CHECK_FALSE(kept_chain_counts(ChainCause::denied, 2, 6, 6)); // armed for this depth
+    CHECK_FALSE(kept_chain_counts(ChainCause::complete, 5, 6, 6));
+    CHECK_FALSE(kept_chain_counts(ChainCause::stale, 2, 6, 6)); // trips, but already stale
+    CHECK_FALSE(kept_chain_counts(ChainCause::off, 2, 4, 6));
 }
 
 TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed",

@@ -49,7 +49,9 @@
  *      resolution.
  *   11 a plain commit (`commit_locked`) or a KEEP (an install of a result that attempted no
  *      chain): no debt scalar is written; the stale tripwire (`kept_chain_stale`, counted in
- *      `chain_kept_stale`) lives in the KEEP.
+ *      `chain_kept_stale`) lives in the KEEP. It measures a complete, root or stale chain by its
+ *      node count and a kept partial chain by the held depth it was armed for
+ *      (`RegWatch::chain_armed_held`), since a partial chain holds fewer nodes by construction.
  * Where the rows sit in spark_registry.cpp: rows 6 and 7 are one tail, `finish_verify_locked`,
  * from the install guard to the one allocating push (a DECIDED gate is row 6, a strike or an excuse
  * is row 7, and the third consecutive strike takes row 9 before the tail); row 10 is
@@ -258,11 +260,23 @@ static_assert(kChainCauseCount == 14);
 }
 
 /// The keep tripwire: a result that attempted no chain is kept over the installed one, and that is
-/// wrong when the installed chain's node count no longer matches the new held depth. A watch whose
-/// chain is `off` never installed one and is exempt at any depth.
+/// wrong when the installed chain was armed for a different depth than the result now holds. A
+/// watch whose chain is `off` never installed one and is exempt at any depth.
+///
+/// The measure depends on the cause. A COMPLETE or ROOT chain, and a `stale` one, is measured by
+/// its node count against `expected_nodes(held)`. A PARTIAL chain (any partial cause other than
+/// `stale`) holds fewer nodes than that BY CONSTRUCTION, so its node count says nothing about the
+/// depth: it is measured by `armed_held`, the held depth it was armed for, against `held`. A kept
+/// partial chain armed for the current depth is therefore not stale at any node count (a permanent
+/// partial chain is kept at every periodic verification once its warn is claimed). `stale` keeps
+/// the count rule so that a stale chain stays stale until a replacement installs.
 [[nodiscard]] constexpr bool kept_chain_stale(ChainCause installed, std::uint8_t nodes,
-                                              std::uint8_t held) noexcept {
-    return installed != ChainCause::off && nodes != expected_nodes(held);
+                                              std::uint8_t held, std::uint8_t armed_held) noexcept {
+    if (installed == ChainCause::off)
+        return false;
+    if (is_partial(installed) && installed != ChainCause::stale)
+        return armed_held != held;
+    return nodes != expected_nodes(held);
 }
 
 /// Whether a KEEP that trips the tripwire starts a new episode and is counted: once per episode, so
@@ -270,8 +284,9 @@ static_assert(kChainCauseCount == 14);
 /// marks the chain `stale` whenever `kept_chain_stale` holds and bumps `chain_kept_stale` only when
 /// this holds as well.
 [[nodiscard]] constexpr bool kept_chain_counts(ChainCause installed, std::uint8_t nodes,
-                                               std::uint8_t held) noexcept {
-    return kept_chain_stale(installed, nodes, held) && installed != ChainCause::stale;
+                                               std::uint8_t held,
+                                               std::uint8_t armed_held) noexcept {
+    return kept_chain_stale(installed, nodes, held, armed_held) && installed != ChainCause::stale;
 }
 
 /// The cause the install records for a result that attempted a chain, by PRECEDENCE, never by

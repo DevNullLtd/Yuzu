@@ -1372,6 +1372,11 @@ struct RegWatch {
     PTP_WAIT chain_wait{nullptr};         ///< armed at least once => drain before destroy
     std::uint64_t chain_armed_mask{0};    ///< bit k-1 set: node k is armed
     std::uint8_t chain_nodes{0};          ///< == chain_keys.size()
+    /// The held-key component count the installed chain was ARMED for (the replacing result's
+    /// `held_components`; zero for a root-held depth or before any install). The KEEP tripwire
+    /// measures a kept PARTIAL chain by this, not by `chain_nodes`: a partial chain holds fewer
+    /// nodes than its depth calls for by construction (registry_chain::kept_chain_stale).
+    std::uint8_t chain_armed_held{0};
     /// Why the installed chain is, or is not, complete (`off` until one is installed: no chain by
     /// design, or never installed). Partial is DERIVED: registry_chain::is_partial(chain_cause).
     registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
@@ -3017,9 +3022,12 @@ private:
     ///
     /// RULE 1, a result that attempted no chain (`NotAttempted`: the job was built with
     /// `want_chain` false): KEEP the watch's chain. The KEEP TRIPWIRE: if the watch HAD a chain
-    /// (cause not `off`) whose node count no longer matches the new held depth, mark it `stale`
-    /// (partial, so the next periodic verification re-arms it) and count that once per episode;
-    /// no warn. A watch whose chain is `off` never installed one and is exempt.
+    /// (cause not `off`) that was armed for a different depth than the new held depth, mark it
+    /// `stale` (partial, so the next periodic verification re-arms it) and count that once per
+    /// episode; no warn. A complete, root or stale chain is measured by its node count, a kept
+    /// partial chain by `chain_armed_held`, because a partial chain holds fewer nodes than its
+    /// depth calls for by construction (registry_chain::kept_chain_stale). A watch whose chain is
+    /// `off` never installed one and is exempt.
     ///
     /// Otherwise a REPLACEMENT (the result attempted a chain, with zero or more nodes) of EVERY
     /// node arm_chain armed, in configured-path order: the wait is repointed at the new event, or
@@ -3048,9 +3056,10 @@ private:
         }
         if (res.chain_result == ChainResult::NotAttempted) {
             dispose_result(); // empty in practice: nothing was armed
-            if (registry_chain::kept_chain_stale(w.chain_cause, w.chain_nodes, res.held_components)) {
-                const bool first_of_episode =
-                    registry_chain::kept_chain_counts(w.chain_cause, w.chain_nodes, res.held_components);
+            if (registry_chain::kept_chain_stale(w.chain_cause, w.chain_nodes, res.held_components,
+                                                 w.chain_armed_held)) {
+                const bool first_of_episode = registry_chain::kept_chain_counts(
+                    w.chain_cause, w.chain_nodes, res.held_components, w.chain_armed_held);
                 w.chain_cause = ChainCause::stale;
                 if (first_of_episode) {
                     chain_kept_stale_.fetch_add(1, std::memory_order_relaxed);
@@ -3084,6 +3093,7 @@ private:
         // (e) Scalars, and the cause by PRECEDENCE (a recorded degrade first, never the count).
         w.chain_armed_mask = res.chain_armed_mask;
         w.chain_nodes = res.chain_nodes;
+        w.chain_armed_held = res.held_components;
         const ChainCause previous_cause = w.chain_cause;
         const ChainCause cause = registry_chain::install_cause(
             res.chain_cause, res.chain_nodes, registry_chain::expected_nodes(res.held_components),
