@@ -171,7 +171,9 @@ complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:
 Mac, the `system_profiler` run of `memory` passed its deadline or was cancelled (its answer ends
 `macos:system_profiler_memory:deadline_exceeded`). The agent
 logs a warning that names the action and the
-cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`),
+cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`
+for a section, and `sync: device_ci action 'memory' did not complete (<cause>) — skipping this cycle`
+for the `memory` run),
 sends no device inventory report
 and runs no later section, so the record the server holds is kept: the server replaces a device's
 stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
