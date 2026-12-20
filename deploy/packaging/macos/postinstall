@@ -522,11 +522,11 @@ require_stopped() {
 }
 
 # The session helper's job is loaded in the gui domain of every signed-in user, and launchd keeps a
-# loaded definition: a job loaded from the previous lane's plist would go on starting the previous
-# helper path after the files change. Booting it out lets the agent's next call load the new plist. One
-# bootout per uid that owns a loginwindow process: the process table lists a directory account's
-# session exactly as a local account's, and uid 0 is no GUI session. Best effort: a user who is not
-# signed in has no job loaded.
+# loaded definition: a job loaded from one lane's plist would go on starting that lane's helper path
+# after the files change, on an install that switches lanes and after a restore alike. Booting it out
+# lets the agent's next call load the plist now on disk. One bootout per uid that owns a loginwindow
+# process: the process table lists a directory account's session exactly as a local account's, and
+# uid 0 is no GUI session. Best effort: a user who is not signed in has no job loaded.
 boot_out_session_helpers() {
     local uid command
     while read -r uid command; do
@@ -870,6 +870,7 @@ restore_previous() {
     [[ ! -d "$recovery/yuzu/plugins" ]] || ditto "$recovery/yuzu/plugins" "$PLUGIN_DIR"
     quarantine_legacy_app "$recovery/legacy-retired.app"
     sync
+    boot_out_session_helpers
     restart_restored_service "$recovery"
     finish_recovery "$recovery"
     echo "ERROR: installation failed; the previous package state was restored" >&2

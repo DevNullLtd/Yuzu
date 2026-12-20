@@ -638,12 +638,12 @@ class PackagingStructureTests(unittest.TestCase):
                        "acl_grants_write", "code_directory_chain_trusted", "require_started", "stop_service",
                        "restart_restored_service", "recover_interrupted_promotion", "copy_back",
                        "restore_missing_live_files", "require_trusted_restore_targets", "code_directory_trusted",
-                       "root_file_trusted", "operational_tree_trusted", "operational_directory_trusted",
+                       "boot_out_session_helpers", "root_file_trusted", "operational_tree_trusted", "operational_directory_trusted",
                        "reject_untrusted_operational_entries"),
         "postinstall": ("recovery_path", "plugin_hash_matches", "remove_managed_plugins", "quarantine_legacy_app",
                         "acl_grants_write", "code_directory_chain_trusted", "require_started", "stop_service",
                         "restart_restored_service", "finish_recovery", "restore_previous",
-                        "require_trusted_restore_targets", "code_directory_trusted", "root_file_trusted",
+                        "boot_out_session_helpers", "require_trusted_restore_targets", "code_directory_trusted", "root_file_trusted",
                         "carries_acl", "operational_tree_trusted", "operational_directory_trusted",
                         "reject_untrusted_operational_entries"),
     }
@@ -685,7 +685,7 @@ APP_ROOT="{root}/app"; APP="$APP_ROOT/YuzuAgent.app"; INCOMING_APP="$APP_ROOT/.Y
 PLIST="{root}/LaunchDaemons/com.yuzu.agent.plist"; INCOMING_PLIST="{root}/LaunchDaemons/.com.yuzu.agent.incoming.plist"
 LAUNCH_AGENT_DIR="{root}/LaunchAgents"; HELPER_PLIST="$LAUNCH_AGENT_DIR/com.yuzu.session-helper.plist"
 INCOMING_HELPER_PLIST="$LAUNCH_AGENT_DIR/.com.yuzu.session-helper.incoming.plist"
-DEFAULT_CA="{root}/etc/default-ca.pem"
+DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
 """
         # The installer only runs on macOS. Off macOS, GNU ls has no -e, so the real
         # acl_grants_write would read every path as an ACL write grant; report none
@@ -4239,6 +4239,60 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                 self.assertEqual([path.name for path in (root / "LaunchAgents").iterdir()],
                                  ["com.yuzu.session-helper.plist"])
                 self.assertEqual(plistlib.loads(live.read_bytes())["ProgramArguments"], [paths[incoming]])
+
+    @posix_shell
+    def test_a_restore_unloads_the_helper_job_loaded_from_the_incoming_plist(self) -> None:
+        # The incoming daemon may have loaded the incoming helper definition before the install failed, and
+        # launchd keeps a loaded definition. After the snapshot's files are back and before the daemon is
+        # started again, each signed-in user's job is booted out, so the agent's next call loads the
+        # restored plist.
+        daemon_down = "bootout system/com.yuzu.agent"
+        for script in ("preinstall", "postinstall"):
+            for snapshot_lane, incoming_lane in (("loose", "bundle"), ("bundle", "loose"), ("bundle", "bundle"),
+                                                 ("loose", "loose")):
+                with self.subTest(script=script, snapshot=snapshot_lane, incoming=incoming_lane), \
+                        tempfile.TemporaryDirectory(prefix="yuzu_test_restore_boot_") as temporary:
+                    root = Path(temporary)
+                    recovery = self._recovery_layout(root, loose=snapshot_lane == "loose")
+                    (root / "LaunchAgents").mkdir()
+                    (recovery / "LaunchAgents").mkdir()
+                    (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
+                    (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text(f"{incoming_lane} plist")
+                    (root / "launchctl.state").write_text(RUNNING)
+                    (root / "helper-job.501").write_text(f"loaded from the {incoming_lane} plist")
+                    result = self._restore(root, script, recovery, stubs=self._two_sessions())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RESTORED", result.stdout)
+                    self.assertFalse((root / "helper-job.501").exists())
+                    self.assertEqual((root / "LaunchAgents/com.yuzu.session-helper.plist").read_text(), "snapshot plist")
+                    log = [line for line in self._launchctl_log(root).splitlines()
+                           if not line.startswith(("print", "print-disabled"))]
+                    helper_boots = [line for line in log if "gui/" in line]
+                    self.assertEqual(helper_boots, ["bootout gui/501/com.yuzu.session-helper",
+                                                    "bootout gui/1234/com.yuzu.session-helper"])
+                    self.assertLess(log.index(daemon_down), log.index(helper_boots[0]))
+                    self.assertLess(log.index(helper_boots[-1]), log.index(f"bootstrap system {root}/LaunchDaemons/com.yuzu.agent.plist"))
+
+    @posix_shell
+    def test_a_refused_recovery_boots_no_helper_job_out(self) -> None:
+        for script in ("preinstall", "postinstall"):
+            with self.subTest(script=script), tempfile.TemporaryDirectory(prefix="yuzu_test_refused_boot_") as temporary:
+                root = Path(temporary)
+                recovery = self._recovery_layout(root)
+                (root / "LaunchAgents").mkdir()
+                (root / "helper-job.501").write_text("loaded")
+                result = self._restore(root, script, recovery, stubs=self._two_sessions(),
+                                       modes=self._recovery_modes(root, LaunchAgents=775))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((root / "helper-job.501").exists())
+                self.assertNotIn("bootout", self._launchctl_log(root))
+
+    @posix_shell
+    def test_recovery_boots_the_helper_job_out_just_before_the_restart(self) -> None:
+        for script in ("preinstall", "postinstall"):
+            source = (BUILD_PKG.parent / script).read_text()
+            self.assertIn('HELPER_LABEL="com.yuzu.session-helper"', source)
+            self.assertIn('    boot_out_session_helpers\n    restart_restored_service "$recovery"\n', source)
 
     # ── Governance con8-1: the signature setting read as CLI11 2.6 reads it ────
     CLI11_ON = ("1", "9", "t", "y", "+", "true", "TRUE", "True", "on", "yes", "enable", "42", "+3",
