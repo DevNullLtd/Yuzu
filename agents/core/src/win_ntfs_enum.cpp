@@ -38,7 +38,7 @@
 
 #include <yuzu/agent/win_ntfs_enum.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 #include "win_ntfs_names_loop.hpp"
 
 #ifdef _WIN32
@@ -62,6 +62,7 @@
 #include <span>
 #include <unordered_map>
 
+#include <bounded_wait.hpp>          // time_budget_spent (agents/shared)
 #include <win_thread_error_mode.hpp> // agents/shared
 
 #include "guard_win_handle.hpp"
@@ -75,9 +76,9 @@ namespace ntfs = ::yuzu::shared::ntfs;
 namespace {
 
 // Process-wide: one read in flight per function.
-SingleFlightSlot& g_volume_slot = detail::new_slot();
-SingleFlightSlot& g_usn_slot = detail::new_slot();
-SingleFlightSlot& g_names_slot = detail::new_slot();
+SingleFlightSlot& g_volume_slot = bounded_run::new_slot();
+SingleFlightSlot& g_usn_slot = bounded_run::new_slot();
+SingleFlightSlot& g_names_slot = bounded_run::new_slot();
 
 constexpr std::uint32_t kInvalidParameter = 87; // ERROR_INVALID_PARAMETER
 
@@ -429,7 +430,7 @@ FileNames read_names_raw(const std::string& volume, const std::vector<NtfsFileId
     std::vector<BYTE> buf(kNamesBufferBytes);
     ParentCache parents;
     const auto stop_now = [started, deadline] {
-        return detail::names_budget_spent(started, deadline, std::chrono::steady_clock::now());
+        return yuzu::shared::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
     };
     FileNames out = detail::resolve_names(
         ids, stop_now,
@@ -490,7 +491,7 @@ std::optional<FileNames> names_refusal(std::string_view volume,
 NtfsVolume read_ntfs_volume(std::string_view volume, std::chrono::milliseconds deadline) {
     if (!ntfs::valid_volume_name(volume))
         return refused<NtfsVolume>();
-    return detail::run_bounded_read<NtfsVolume>(
+    return bounded_run::run_bounded_read<NtfsVolume>(
         g_volume_slot, deadline, "ntfs_volume",
         [vol = std::string(volume)] { return read_volume_raw(vol); });
 }
@@ -499,7 +500,7 @@ UsnEnumPage read_usn_enum_page(std::string_view volume, std::uint64_t start_frn,
                                std::chrono::milliseconds deadline) {
     if (!ntfs::valid_volume_name(volume))
         return refused<UsnEnumPage>();
-    return detail::run_bounded_read<UsnEnumPage>(
+    return bounded_run::run_bounded_read<UsnEnumPage>(
         g_usn_slot, deadline, "ntfs_usn_enum",
         [vol = std::string(volume), start_frn] { return read_usn_enum_raw(vol, start_frn); });
 }
@@ -511,7 +512,7 @@ FileNames read_file_names_by_id(std::string_view volume, const std::vector<NtfsF
     // Read here, before the driver and its slot wait, so the names budget counts that wait
     // (ADR-3008 D2). The lexical gate pins this statement's place and its hand-off to the worker.
     const auto started = std::chrono::steady_clock::now();
-    return detail::run_bounded_read<FileNames>(
+    return bounded_run::run_bounded_read<FileNames>(
         g_names_slot, deadline, "ntfs_file_names",
         [vol = std::string(volume), copy = ids, started, deadline] {
             return read_names_raw(vol, copy, started, deadline);
@@ -523,7 +524,7 @@ NtfsVolume read_ntfs_volume_for_test(std::string_view volume, std::chrono::milli
     if (!ntfs::valid_volume_name(volume))
         return refused<NtfsVolume>();
     // An init-capture, so the copy the worker owns is not const (the lambda stays nothrow movable).
-    return detail::run_bounded_read<NtfsVolume>(
+    return bounded_run::run_bounded_read<NtfsVolume>(
         g_volume_slot, deadline, "ntfs_volume",
         [owned = reader, vol = std::string(volume)] { return owned(vol); });
 }
@@ -533,7 +534,7 @@ UsnEnumPage read_usn_enum_page_for_test(
     const std::function<UsnEnumPage(const std::string&, std::uint64_t)>& reader) {
     if (!ntfs::valid_volume_name(volume))
         return refused<UsnEnumPage>();
-    return detail::run_bounded_read<UsnEnumPage>(
+    return bounded_run::run_bounded_read<UsnEnumPage>(
         g_usn_slot, deadline, "ntfs_usn_enum",
         [owned = reader, vol = std::string(volume), start_frn] { return owned(vol, start_frn); });
 }
@@ -543,7 +544,7 @@ FileNames read_file_names_by_id_for_test(
     const std::function<FileNames(const std::string&, const std::vector<NtfsFileId>&)>& reader) {
     if (auto refusal = names_refusal(volume, ids))
         return std::move(*refusal);
-    return detail::run_bounded_read<FileNames>(
+    return bounded_run::run_bounded_read<FileNames>(
         g_names_slot, deadline, "ntfs_file_names",
         [owned = reader, vol = std::string(volume), copy = ids] { return owned(vol, copy); });
 }

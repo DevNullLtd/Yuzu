@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -163,17 +164,7 @@ struct StoreIdentity {
 
 /// One context of a system store as a keyed item.
 [[nodiscard]] inline cd::KeyedItem store_item(const wcs::CertStoreItem& it, const StoreIdentity& where) {
-    cd::KeyedItem k;
-    k.id = it.id;
-    k.der.assign(it.der);
-    k.der_len = it.der_len;
-    k.over_object_bound = it.over_object_bound;
-    k.dup_index = it.dup_index;
-    k.occ.source_kind = where.kind;
-    k.occ.source_id = where.source_id;
-    k.occ.store_id = where.store_id;
-    k.occ.store_or_path = where.store_id;
-    k.occ.discriminator = std::to_string(it.dup_index);
+    cd::KeyedItem k = cd::keyed_item_of(it, where.kind, where.source_id, where.store_id);
     k.occ.user = where.user;
     k.occ.container = where.container;
     live_props(it, k.occ);
@@ -188,8 +179,21 @@ struct StoreIdentity {
     if ((win_error & 0xFFFF0000u) == 0x80070000u) // HRESULT_FROM_WIN32
         win_error &= 0xFFFFu;
     if (win_error == 2)
-        return {"complete", "absent"};
-    return {"inaccessible", win_error == 5 ? "permission_denied" : "open_failed"};
+        return {cd::CoverageState::complete, "absent"};
+    return {cd::CoverageState::inaccessible, win_error == 5 ? cd::Reason{"permission_denied"} : cd::Reason{"open_failed"}};
+}
+
+/// The one coverage row a store location makes from its name listing, or nullopt when its stores are to be opened: a
+/// listing the system failed (open_status), and a listing that ended with no store name and was not cut, whichever way the
+/// API reported it (an error 2 or an empty answer): the system saying nothing is there, complete, absent. A cut listing
+/// with no name is not that: it is the location's `:names` row alone.
+[[nodiscard]] inline std::optional<cd::SourceStatus> location_status(std::uint32_t win_error, bool truncated,
+                                                                      std::size_t name_count) {
+    if (win_error != 0)
+        return open_status(win_error);
+    if (name_count == 0 && !truncated)
+        return cd::SourceStatus{cd::CoverageState::complete, "absent"};
+    return std::nullopt;
 }
 
 // ---- the profile plan ----
@@ -227,18 +231,18 @@ struct ProfileStep {
 /// whose SID that location's names actually carry is skipped. Every other profile is ONE row, `win:profile:<sid>`,
 /// and nothing is read: a hive that is not loaded is `not_attempted` (no hive is mounted, so none of its stores
 /// is read), and a hive HKEY_USERS calls loaded that the Users listing did not carry (a logon between the two
-/// reads) is `partial`. A list that was cut, ended on a registry error or did not open is a row too: no silent
-/// skip.
+/// reads) is `partial` with `user_stores_absent`. A list that was cut, ended on a registry error or did not open is a
+/// row too: no silent skip.
 [[nodiscard]] inline std::vector<ProfileStep> plan_profiles(const ProfileFacts& f) {
     std::vector<ProfileStep> out;
     if (!f.list_ok) {
-        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
+        out.push_back({"win:profiles", {cd::CoverageState::inaccessible, "read_failed"}});
         return out;
     }
     if (f.truncated)
-        out.push_back({"win:profiles:names", {"partial", "walk_budget"}});
+        out.push_back({"win:profiles:names", {cd::CoverageState::partial, "walk_budget"}});
     else if (!f.walk_complete) // an error ended the walk: the profiles after it were never listed
-        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
+        out.push_back({"win:profiles", {cd::CoverageState::inaccessible, "read_failed"}});
     for (const ProfileFacts::Record& rec : f.records) {
         if (yuzu::profiles::is_system_sid(rec.sid))
             continue; // a service account: the Services locations are its stores
@@ -249,8 +253,8 @@ struct ProfileStep {
             continue; // the live Users location reads its stores
         out.push_back({"win:profile:" + rec.sid,
                        state == yuzu::profiles::HiveState::not_loaded
-                           ? cd::SourceStatus{"not_attempted", "profile_hive_not_loaded"}
-                           : cd::SourceStatus{"partial", "store_changed_during_read"}});
+                           ? cd::SourceStatus{cd::CoverageState::not_attempted, "profile_hive_not_loaded"}
+                           : cd::SourceStatus{cd::CoverageState::partial, "user_stores_absent"}});
     }
     return out;
 }

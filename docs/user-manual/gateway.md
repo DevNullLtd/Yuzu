@@ -3778,7 +3778,9 @@ requested nor checked. The move to client certificates has three stages. Only th
    (expired, wrong CA) still aborts the handshake under `verify_peer`, whatever
    `fail_if_no_peer_cert` says, so an agent with a stale leaf would be locked out: check
    that before using this stage on a fleet.
-3. **Enforcement (not built; needs a design and its own ADR).** An `auth_fun` refuses
+3. **Enforcement (not built; designed in ADR-0074's update of 2026-12-06 and ADR-0077).** In that
+   design every agent carries an enrollment package certificate and the listener requires one. Until
+   ADR-0074's S8 flip, the rest of this stage describes the code. An `auth_fun` refuses
    every peer without a certificate, and the agents that have not enrolled have none, so
    enforcing certificates needs more than configuration: enrollment has to be separated
    from the enforced surface (a listener that serves only `Register`, and a per-listener
@@ -4398,8 +4400,11 @@ appends (`registration_replay_queue_max`, 10000 by default). The cap bounds only
 verdict appends: a full replay walks the registry in chunks of 500 and is not
 capped (it is bounded by the number of agents the node holds), and while a chunk
 of the walk drains, every verdict id for an agent not already queued may count
-as `queue_full` once the queue is at its cap. The circuit breaker policy is unchanged, but replay
-failures now count toward the shared breaker (see below).
+as `queue_full` once the queue is at its cap. The circuit breaker policy is unchanged, but there is one breaker per upstream endpoint (see
+[Per-endpoint circuit breakers](#per-endpoint-circuit-breakers)). A replay failure counts toward the breaker of the
+endpoint that answered that attempt. A replayed `ProxyRegister` is retried once on another closed endpoint, so one
+replay can charge two breakers: the first endpoint for the failed attempt, then the second for the retry's result. A
+failure with no endpoint to blame is charged to every endpoint the call was allowed to use.
 
 **What it does not promise.**
 

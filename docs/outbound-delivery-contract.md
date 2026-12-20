@@ -282,6 +282,11 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
 `retry_horizon`). It reports facts about one response: it never retries, waits or gives up, and
 `now` is passed in, never read.
 
+The sender (`outbound_sender.cpp`, `docs/outbound-sender.md`) is its caller: it reads the stated delay
+from every response and turns it into a wait (a floor under the backoff), a connection hold, or an
+end of the request with the reason `throttle_beyond_horizon`. At or past the request's expiry the
+reader states a horizon of 0, so the sender checks the expiry itself.
+
 - One header value, SP and HTAB trimmed at both ends; empty, or over 128 bytes after the trim, is
   unreadable. Several values ("120, 130") are unreadable. A date holds a comma of its own, so a
   list is told from a date by whether the whole value parses.
@@ -319,6 +324,9 @@ The steps, in order:
 
 0. Retry-After is read from the headers of every response (see Retry-After). It is a fact beside
    the outcome and never changes it.
+   The sender reads `Extracted::reference` of a delivered response and stores it as the request's
+   `external_ref` (at most 256 bytes; a longer one is not stored), and acts on the outcome as the
+   table in `docs/outbound-sender.md` says.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
    included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
@@ -462,7 +470,8 @@ secret; this is the one place a credential is put into a request.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
   as to an `https` one. A connection has no scheme field and is `https` by rule
   (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
-  that yet, since there is no sender.
+  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender has no caller until the
+  submit surface exists, so nothing is sent by a running server yet.
 
 ## Known limits
 

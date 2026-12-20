@@ -48,6 +48,8 @@ constexpr const char* kDegradeMetric = "yuzu_server_outbound_connection_read_deg
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
+constexpr const char* kUnavailableMetric = "yuzu_server_outbound_credential_unavailable_total";
+constexpr const char* kMismatchMetric = "yuzu_server_outbound_credential_binding_mismatch_total";
 
 /// First byte of the sealed plaintext.
 constexpr std::uint8_t kSealVersion = 1;
@@ -104,6 +106,11 @@ std::int64_t int_at(const pg::PgResult& res, int row, int column) {
 
 bool flag_at(const pg::PgResult& res, int row, int column) {
     return text_at(res, row, column) == "t";
+}
+
+/// A column cast to int that is 1.
+bool flag_is_one(const pg::PgResult& res, int row, int column) {
+    return text_at(res, row, column) == "1";
 }
 
 /// The first line of libpq's text for a failed statement: no DETAIL line, which can quote a row.
@@ -165,6 +172,29 @@ std::string to_hex(Bytes bytes) {
     for (const auto b : bytes) {
         out.push_back(kDigits[b >> 4]);
         out.push_back(kDigits[b & 0xF]);
+    }
+    return out;
+}
+
+/// `hex` as PostgreSQL's encode() writes it: lower case, even length. nullopt for anything else.
+std::optional<std::vector<std::uint8_t>> from_hex(std::string_view hex) {
+    if (hex.size() % 2 != 0)
+        return std::nullopt;
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        return -1;
+    };
+    std::vector<std::uint8_t> out;
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0)
+            return std::nullopt;
+        out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
     }
     return out;
 }
@@ -356,6 +386,40 @@ std::expected<std::string, Error> seal_under_kek_lock(PGconn* conn, pg::SecretCo
     return to_hex(*sealed);
 }
 
+/// The user and secret of a decrypted blob, or nullopt when it is not a well-formed plaintext
+/// sealed for the destination of `spec`.
+std::optional<OpenedCredential> unseal(SecureBuffer plain, const ConnectionSpec& spec) {
+    const Bytes all = plain.span();
+    if (all.empty() || all[0] != kSealVersion)
+        return std::nullopt;
+    std::array<std::size_t, kSealFields> at{};
+    std::array<std::size_t, kSealFields> length{};
+    std::size_t pos = 1;
+    for (std::size_t i = 0; i < kSealFields; ++i) {
+        if (all.size() - pos < 4)
+            return std::nullopt;
+        std::size_t n = 0;
+        for (std::size_t j = 0; j < 4; ++j)
+            n = (n << 8) | all[pos + j];
+        pos += 4;
+        if (all.size() - pos < n)
+            return std::nullopt;
+        at[i] = pos;
+        length[i] = n;
+        pos += n;
+    }
+    if (pos != all.size())
+        return std::nullopt;
+    const Binding binding{spec};
+    for (std::size_t i = 0; i < kBoundFields; ++i) {
+        if (!std::ranges::equal(all.subspan(at[i], length[i]), binding.fields[i]))
+            return std::nullopt;
+    }
+    return std::optional<OpenedCredential>{std::in_place,        std::move(plain),
+                                           at[kBoundFields],     length[kBoundFields],
+                                           at[kBoundFields + 1], length[kBoundFields + 1]};
+}
+
 void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
     if (metrics)
         metrics->counter(kDegradeMetric, {{"reason", reason}}).increment();
@@ -447,6 +511,16 @@ void OutboundConnectionStore::set_metrics(yuzu::MetricsRegistry* metrics) {
                        "counter");
     for (const char* reason : {kReasonStoreNotOpen, kReasonPoolTimeout, kReasonQueryError})
         metrics_->counter(kDegradeMetric, {{"reason", reason}});
+    metrics_->describe(kUnavailableMetric,
+                       "Outbound credentials that could not be opened for a send (no sealed value "
+                       "on a scheme that needs one, or it did not decrypt)",
+                       "counter");
+    metrics_->describe(kMismatchMetric,
+                       "Outbound credentials that decrypted but were sealed for another "
+                       "destination than the connection row names",
+                       "counter");
+    metrics_->counter(kUnavailableMetric);
+    metrics_->counter(kMismatchMetric);
 }
 
 OutboundConnectionStore::Result<std::int64_t>
@@ -642,6 +716,97 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::remove(std::int64
     if (done)
         spdlog::info("outbound_connection_store: connection {} removed", id);
     return done;
+}
+
+OutboundConnectionStore::Result<OpenedCredential>
+OutboundConnectionStore::open_credential(const Connection& snapshot) const {
+    // The row, without its blob, with the allowed list, in one statement (the lease goes back
+    // inside read() before the codec works).
+    auto rows = read(pool_, open_, metrics_, snapshot.id);
+    if (!rows)
+        return std::unexpected(rows.error());
+    if (rows->empty())
+        return std::unexpected(Error::NotFound);
+    const Connection& stored = rows->front();
+    if (stored.spec != snapshot.spec || stored.paused != snapshot.paused ||
+        stored.revision != snapshot.revision)
+        return std::unexpected(Error::Changed);
+    // A scheme none connection has no credential, and the codec is not asked: nothing to audit.
+    if (stored.spec.auth == AuthScheme::None)
+        return std::unexpected(Error::CredentialMissing);
+
+    const auto unavailable = [&](Error error, const char* what) {
+        spdlog::warn("outbound_connection_store: connection {}: credential unavailable ({})",
+                     snapshot.id, what);
+        if (metrics_)
+            metrics_->counter(kUnavailableMetric).increment();
+        return std::unexpected(error);
+    };
+
+    // The one blob, by its own statement: not repeated on every joined definition row. The
+    // revision is read with it, so an update between the two statements is `Changed`, not a
+    // credential judged against another destination.
+    std::optional<std::vector<std::uint8_t>> blob;
+    {
+        auto lease = pool_.try_acquire_for(kReadTimeout);
+        if (!lease) {
+            count_degrade(metrics_, kReasonPoolTimeout);
+            return std::unexpected(Error::StoreUnavailable);
+        }
+        const pg::PgResult res = pg::exec_params(
+            lease.get(),
+            "SELECT encode(credential, 'hex'), (credential IS NULL)::int, revision FROM "
+            "outbound_connection_store.connection WHERE id = $1::bigint",
+            std::vector<std::string>{std::to_string(snapshot.id)});
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error("outbound_connection_store: {}", failure(res, "credential read failed"));
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        if (PQntuples(res.get()) == 0)
+            return std::unexpected(Error::NotFound);
+        if (int_at(res, 0, 2) != snapshot.revision)
+            return std::unexpected(Error::Changed);
+        if (!flag_is_one(res, 0, 1)) {
+            blob = from_hex(text_at(res, 0, 0));
+            if (!blob) {
+                spdlog::error("outbound_connection_store: connection {} has an unreadable blob",
+                              snapshot.id);
+                count_degrade(metrics_, kReasonQueryError);
+                return std::unexpected(Error::DbError);
+            }
+        }
+    }
+    if (!blob) {
+        // SG-2 (ADR-0010): a missing sealed value on a scheme that needs one is a decrypt failure
+        // like any other, so the codec is asked with an empty blob and its audit row and counter
+        // fire. It fails closed whatever it answers.
+        (void)codec_.decrypt(secret_id(snapshot.id), Bytes{});
+        return unavailable(Error::CredentialMissing, "no sealed value");
+    }
+    auto plain = codec_.decrypt(secret_id(snapshot.id), *blob);
+    // The codec has audited and counted the failure; the caller gets one value for all of them.
+    if (!plain)
+        return unavailable(Error::CredentialUnavailable, "could not be opened");
+    auto opened = unseal(std::move(*plain), stored.spec);
+    if (!opened) {
+        // The codec accepted the blob, so it audited nothing: this is the tamper signal.
+        spdlog::warn("outbound_connection_store: connection {}: credential not sealed for this "
+                     "destination",
+                     snapshot.id);
+        if (metrics_)
+            metrics_->counter(kMismatchMetric).increment();
+        if (on_binding_mismatch_) {
+            try {
+                on_binding_mismatch_(snapshot.id);
+            } catch (...) {
+                spdlog::error("outbound_connection_store: connection {}: the audit sink threw",
+                              snapshot.id);
+            }
+        }
+        return std::unexpected(Error::CredentialMismatch);
+    }
+    return std::move(*opened);
 }
 
 } // namespace yuzu::server::outbound

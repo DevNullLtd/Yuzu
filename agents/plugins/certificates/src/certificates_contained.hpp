@@ -10,11 +10,16 @@
 // trailer cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an
 // empty sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
 //
-// All four actions run under this one template (`run_slice_contained` and `run_protocols_contained` in
-// certificates_plugin.cpp). It is a template so a test can throw through it and capture its log line.
+// All four actions run under this one route (`run_action_contained`, called by the plugin's `run_action`). The writer,
+// the counter and the status setter are parameters, so a test can throw through it with a throwing writer and capture
+// its log line.
 
 #include "certificates_governor.hpp"
 
+#include <cert_rows.hpp>
+
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace yuzu::certificates {
@@ -41,6 +46,23 @@ int run_contained(Run&& run, Trailer&& trailer, Status&& status, std::string_vie
     } catch (...) {
         return recover();
     }
+}
+
+/// The containment of one paged action: `body()` is run and its exit code returned untouched. When it throws, the recovery
+/// calls `on_failure()` (the plugin's counter), writes the one trailer of the action's kind (`internal_error`, reason
+/// `action_failed`) through `write`, and calls `set_status` with the typed result status
+/// `certificates:<action>:internal_error`, then logs and returns 1. `write` may be the writer that threw: each step is
+/// no-throw on its own.
+template <class Write, class Failed, class Status, class Body>
+int run_action_contained(std::string_view action, std::string_view trailer_kind, Write&& write, Failed&& on_failure,
+                         Status&& set_status, Body&& body) noexcept {
+    return run_contained(
+        std::forward<Body>(body),
+        [&] {
+            on_failure();
+            write(::yuzu::shared::cert::trailer_row(trailer_kind, "internal_error", "action_failed", 0, "00000000", std::nullopt, {}));
+        },
+        [&] { set_status("certificates:" + std::string(action) + ":internal_error"); }, action);
 }
 
 } // namespace yuzu::certificates

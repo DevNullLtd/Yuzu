@@ -72,6 +72,7 @@
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
 #include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
+#include "outbound_submit_ticket.hpp" // outbound::OutboundRequestPorts (closures only, store-free)
 #include "quarantine_visible.hpp" // QuarantineListFn
 
 #include <httplib.h>
@@ -235,6 +236,11 @@ struct ToolDeps {
             std::int64_t id)>;
     OutboundListFn outbound_list_fn;
     OutboundGetFn outbound_get_fn;
+
+    // Outbound requests (mcp_tools_outbound.cpp, and the approval gate in mcp_server.cpp): the
+    // closures of the enqueue service and the request store that REST /api/v1/outbound/requests
+    // uses. Unset members mean "not wired": every user answers an internal error.
+    outbound::OutboundRequestPorts outbound_request_ports;
 };
 
 } // namespace yuzu::server::mcp

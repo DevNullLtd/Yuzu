@@ -7,13 +7,14 @@
 #include <yuzu/agent/account_name_read.hpp>
 
 #include "account_name_read_seam.hpp"
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <algorithm>
 #include <functional>
 #include <utility>
 
-#include <process_detail.hpp> // time_budget_spent
+#include <bounded_wait.hpp>   // time_budget_spent
+#include <process_detail.hpp>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -39,7 +40,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one batch of lookups in flight.
-SingleFlightSlot& g_account_name_slot = win::detail::new_slot();
+SingleFlightSlot& g_account_name_slot = bounded_run::new_slot();
 
 namespace sh = yuzu::shared;
 
@@ -138,7 +139,7 @@ sh::AccountNameList look_up_all(const std::vector<std::string>& ids, const Looku
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 AccountNameRead run(std::vector<std::string> ids, std::chrono::milliseconds deadline, LookupFn lookup,
                     std::function<bool()> out_of_time) {
-    return win::detail::run_bounded_read<AccountNameRead>(
+    return bounded_run::run_bounded_read<AccountNameRead>(
         g_account_name_slot, deadline, "account_names",
         [owned_ids = std::move(ids), owned_lookup = std::move(lookup),
          owned_clock = std::move(out_of_time)] {
@@ -155,7 +156,7 @@ AccountNameRead read_account_names(const std::vector<std::string>& ids,
     // Read on the calling thread, so the wait for the slot counts against the budget as it does
     // against the deadline. The worker captures both values: it can outlive this frame.
     const auto started = std::chrono::steady_clock::now();
-    auto owned = win::detail::contained_setup([&ids] { return ids; });
+    auto owned = bounded_run::contained_setup([&ids] { return ids; });
     if (!owned)
         return {}; // Rejected
     return run(std::move(*owned), deadline, look_up, [started, deadline] {

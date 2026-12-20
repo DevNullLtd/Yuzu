@@ -1,0 +1,460 @@
+/// @file outbound_request_routes.cpp
+/// `/api/v1/outbound/requests` route registration, the strict body parser and the request views -
+/// see outbound_request_routes.hpp for the gate, answer and audit contract.
+
+#include "outbound_request_routes.hpp"
+
+#include <charconv>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <yuzu/metrics.hpp>
+
+#include "body_cap_policy.hpp" // the pre-routing twin of kSubmitBodyMaxBytes
+#include "outbound_strict_json.hpp"
+#include "rest_a4_envelope_http.hpp"
+#include "rest_admin_session_denials.hpp"
+#include "rest_audit.hpp"
+
+namespace yuzu::server {
+
+namespace ob = outbound;
+
+namespace {
+
+using json = nlohmann::json;
+
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests").max_body_bytes ==
+                  ob::kSubmitBodyMaxBytes,
+              "body_cap_policy.hpp's /api/v1/outbound/requests row must mirror "
+              "outbound::kSubmitBodyMaxBytes");
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values ==
+                  ob::kSubmitBodyMaxJsonValues,
+              "body_cap_policy.hpp's /api/v1/outbound/requests row must mirror "
+              "outbound::kSubmitBodyMaxJsonValues");
+
+constexpr const char* kSubmitVerb = "outbound.request.submit";
+constexpr std::int64_t kDefaultPage = 50;
+/// Hex characters of the payload digest a get shows.
+constexpr std::size_t kDigestPrefixChars = 16;
+const std::string kTargetType{ob::kRequestTargetType};
+
+std::string ok_json(json data) {
+    json out;
+    out["data"] = std::move(data);
+    out["meta"] = json{{"api_version", "v1"}};
+    return out.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+// Per-caller, never cached by a shared cache, keyed by any private one on every credential.
+std::string prepare(httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store, private");
+    res.set_header("Vary", "Authorization, Cookie, X-Yuzu-Token");
+    return detail::ensure_correlation_id(res);
+}
+
+/// An A4 error. `retry_seconds` > 0 sets `Retry-After` and `retry_after_ms`.
+void rest_error(httplib::Response& res, int status, std::string_view message,
+                std::string_view reason = {}, std::string_view remediation = {},
+                std::uint32_t retry_seconds = 0) {
+    res.status = status;
+    detail::A4ErrorOpts opts;
+    if (retry_seconds > 0) {
+        opts.retry_after_ms = ob::retry_after_ms_of(retry_seconds);
+        res.set_header("Retry-After", std::to_string(retry_seconds));
+    }
+    opts.remediation = remediation;
+    opts.reason = reason;
+    res.set_content(detail::a4_error(res, message, opts), "application/json");
+}
+
+void refuse_with(httplib::Response& res, const ob::SubmitRefusal& r) {
+    rest_error(res, r.status, r.message, r.reason, r.remediation, r.retry_after_seconds);
+}
+
+/// A read refusal: an id that is no request or no stored one is one answer.
+void refuse_read(httplib::Response& res, ob::RequestError error) {
+    if (error == ob::RequestError::NotFound || error == ob::RequestError::BadId) {
+        rest_error(res, 404, ob::request_error_message(ob::RequestError::NotFound), "not_found");
+        return;
+    }
+    refuse_with(res, ob::submit_refusal_of(error));
+}
+
+/// A whole number in [lo, hi], or nullopt.
+std::optional<std::int64_t> whole_number(std::string_view text, std::int64_t lo, std::int64_t hi) {
+    std::int64_t v = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+    if (ec != std::errc{} || end != text.data() + text.size() || v < lo || v > hi)
+        return std::nullopt;
+    return v;
+}
+
+/// An integer JSON value in [lo, hi], or nullopt.
+std::optional<std::int64_t> integer_in(const json& value, std::int64_t lo, std::int64_t hi) {
+    if (!value.is_number_integer())
+        return std::nullopt;
+    if (value.is_number_unsigned()) {
+        const auto v = value.get<std::uint64_t>();
+        if (v > static_cast<std::uint64_t>(hi) || static_cast<std::int64_t>(v) < lo)
+            return std::nullopt;
+        return static_cast<std::int64_t>(v);
+    }
+    const auto v = value.get<std::int64_t>();
+    if (v < lo || v > hi)
+        return std::nullopt;
+    return v;
+}
+
+const std::string* string_at(const json& object, const char* key) {
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : it->get_ptr<const std::string*>();
+}
+
+std::unexpected<ob::SubmitBodyFault> fault(std::string_view message) {
+    return std::unexpected(ob::SubmitBodyFault{message});
+}
+
+constexpr std::string_view kNotObject = "the body is not one JSON object with unique keys";
+
+} // namespace
+
+namespace outbound {
+
+std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view body) {
+    auto parsed = parse_strict(body, kSubmitBodyMaxBytes);
+    if (!parsed || !parsed->is_object())
+        return fault(kNotObject);
+    const json& doc = *parsed;
+
+    for (const auto& item : doc.items()) {
+        const std::string_view key = item.key();
+        if (key != "connection_id" && key != "pack" && key != "definition_id" &&
+            key != "variables" && key != "caller_key" && key != "ttl_seconds")
+            return fault("the body holds an unknown field");
+    }
+
+    SubmitBody out;
+    const auto id_it = doc.find("connection_id");
+    const auto id = id_it == doc.end()
+                        ? std::nullopt
+                        : integer_in(*id_it, 1, std::numeric_limits<std::int64_t>::max());
+    if (!id)
+        return fault("connection_id is required and must be a positive integer");
+    out.connection_id = *id;
+
+    const auto* pack = string_at(doc, "pack");
+    if (pack == nullptr)
+        return fault("pack is required and must be a string");
+    out.pack = *pack;
+    const auto* definition = string_at(doc, "definition_id");
+    if (definition == nullptr)
+        return fault("definition_id is required and must be a string");
+    out.definition_id = *definition;
+
+    const auto vars = doc.find("variables");
+    if (vars == doc.end() || !vars->is_object())
+        return fault("variables is required and must be an object of strings");
+    if (vars->size() > kMaxVariablesPerDefinition)
+        return fault("variables holds more entries than a definition may declare");
+    for (const auto& item : vars->items()) {
+        const auto* text = item.value().get_ptr<const std::string*>();
+        if (text == nullptr)
+            return fault("every variable value must be a string");
+        out.variables.emplace(item.key(), *text);
+    }
+
+    if (doc.contains("caller_key")) {
+        const auto* key = string_at(doc, "caller_key");
+        if (key == nullptr)
+            return fault("caller_key must be a string");
+        out.caller_key = *key;
+    }
+    if (const auto it = doc.find("ttl_seconds"); it != doc.end()) {
+        // Wide enough that the service, not the parser, names an out-of-range lifetime.
+        const auto ttl = integer_in(*it, std::numeric_limits<std::int32_t>::min(),
+                                    std::numeric_limits<std::int32_t>::max());
+        if (!ttl)
+            return fault("ttl_seconds must be an integer");
+        out.ttl_seconds = *ttl;
+    }
+    return out;
+}
+
+json request_item_view(const RequestRecord& r, std::string_view connection_slug) {
+    json v;
+    v["id"] = r.id;
+    v["connection_id"] = r.connection_id;
+    if (!connection_slug.empty())
+        v["connection_slug"] = std::string{connection_slug};
+    v["pack"] = r.pack;
+    v["definition_id"] = r.definition_id;
+    v["state"] = std::string{state_name(r.state)};
+    if (r.outcome)
+        v["outcome"] = *r.outcome;
+    if (r.outcome_reason)
+        v["outcome_reason"] = std::string{neutral_outcome_reason(*r.outcome_reason)};
+    v["attempt_no"] = r.attempt_no;
+    v["created_at_ms"] = r.created_at_ms;
+    v["updated_at_ms"] = r.updated_at_ms;
+    v["expires_at_ms"] = r.expires_at_ms;
+    v["next_attempt_at_ms"] = r.next_attempt_at_ms;
+    v["has_ref"] = r.external_ref.has_value();
+    return v;
+}
+
+json request_view(const RequestRecord& r, std::string_view connection_slug) {
+    json v = request_item_view(r, connection_slug);
+    v["submitter"] = r.submitter;
+    v["generation"] = r.generation;
+    v["pack_version"] = r.pack_version;
+    v["has_caller_key"] = r.caller_key.has_value();
+    v["payload_digest"] = r.payload_digest_hex.substr(0, kDigestPrefixChars);
+    v["audit_pending"] = r.audit_owed;
+    if (r.external_ref)
+        v["external_ref"] = *r.external_ref;
+    return v;
+}
+
+} // namespace outbound
+
+void OutboundRequestRoutes::register_routes(httplib::Server& svr, Deps deps) {
+    HttplibRouteSink sink(svr);
+    register_routes(sink, std::move(deps));
+}
+
+void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
+    deps_ = std::move(deps);
+
+    if (deps_.metrics != nullptr) {
+        deps_.metrics->describe(std::string{ob::kSubmitRefusedMetric},
+                                "Outbound request submits refused, by reason", "counter");
+        for (const auto reason :
+             {ob::kRefusedForbidden, ob::kRefusedBadRequest, ob::kRefusedUnavailable})
+            deps_.metrics->counter(std::string{ob::kSubmitRefusedMetric},
+                                   {{"reason", std::string{reason}}});
+    }
+    const auto count = [this](std::string_view reason) {
+        if (deps_.metrics != nullptr)
+            deps_.metrics
+                ->counter(std::string{ob::kSubmitRefusedMetric}, {{"reason", std::string{reason}}})
+                .increment();
+    };
+
+    const auto unwired = [this](httplib::Response& res) {
+        if (deps_.auth_fn && deps_.perm_fn)
+            return false;
+        rest_error(res, 503, "service unavailable"); // a wiring fault lasts until a restart
+        return true;
+    };
+
+    // The service and its stores are open. 503 with the store wait when not.
+    const auto ready = [this, count](httplib::Response& res, bool reading) {
+        const bool wired = reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn)
+                                   : static_cast<bool>(deps_.submit_fn);
+        if (wired && deps_.ready_fn && deps_.ready_fn())
+            return true;
+        count(ob::kRefusedUnavailable);
+        rest_error(res, 503, ob::request_error_message(ob::RequestError::Unavailable),
+                   ob::request_error_name(ob::RequestError::Unavailable), {},
+                   ob::kStoreUnavailableRetrySeconds);
+        return false;
+    };
+
+    const auto read_gate = [this, unwired, ready](const httplib::Request& req,
+                                                  httplib::Response& res) {
+        (void)prepare(res);
+        if (unwired(res))
+            return false;
+        if (!deps_.auth_fn(req, res))
+            return false;
+        if (!deps_.perm_fn(req, res, kTargetType, "Read"))
+            return false;
+        return ready(res, true);
+    };
+
+    // The slug of each connection a page names, looked up once per id.
+    const auto slug_of = [this](std::map<std::int64_t, std::string>& cache, std::int64_t id) {
+        if (const auto it = cache.find(id); it != cache.end())
+            return it->second;
+        std::string slug;
+        if (deps_.slug_fn) {
+            if (auto found = deps_.slug_fn(id))
+                slug = std::move(*found);
+        }
+        return cache.emplace(id, std::move(slug)).first->second;
+    };
+
+    // One row of the route's own for a refusal it makes before the service runs.
+    const auto refuse_audited = [this, count](const httplib::Request& req, httplib::Response& res,
+                                              int status, std::string_view message,
+                                              std::string_view reason, std::string_view remediation,
+                                              std::string_view metric_reason) {
+        count(metric_reason);
+        (void)detail::emit_behavioral_audit(
+            deps_.audit_fn, req, res, kSubmitVerb, "denied", kTargetType, "new",
+            "reason=" + std::string{reason} +
+                " correlation_id=" + detail::ensure_correlation_id(res));
+        rest_error(res, status, message, reason, remediation);
+    };
+
+    sink.Post("/api/v1/outbound/requests", [this, unwired, ready, count,
+                                            refuse_audited](const httplib::Request& req,
+                                                            httplib::Response& res) {
+        (void)prepare(res);
+        if (unwired(res))
+            return;
+        const auto session = deps_.auth_fn(req, res);
+        if (!session)
+            return;
+        if (session->is_engine()) {
+            count(ob::kRefusedForbidden);
+            if (detail::deny_engine_session(*session, req, res, deps_.audit_fn, kSubmitVerb,
+                                            kTargetType.c_str(), "new"))
+                return;
+        }
+        // The permission gate also refuses a service-scoped token, and an MCP-tier token by the
+        // tier policy (a supervised token is told to use the MCP tool and its approval ticket).
+        if (!deps_.perm_fn(req, res, kTargetType, "Execute")) {
+            count(ob::kRefusedForbidden);
+            return;
+        }
+        // The root principal of a token is its owner, so a token of a federated owner is refused
+        // here too.
+        if (ob::is_federated_principal(session->username)) {
+            refuse_audited(req, res, 403, ob::kFederatedMessage, ob::kFederatedReason,
+                           ob::kFederatedRemediation, ob::kRefusedForbidden);
+            return;
+        }
+        if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, kSubmitVerb))
+            return;
+        if (deps_.step_up_fn &&
+            !deps_.step_up_fn(req, res, *session, "POST /api/v1/outbound/requests"))
+            return;
+        if (!ready(res, false))
+            return;
+
+        if (req.body.size() > ob::kSubmitBodyMaxBytes) {
+            count(ob::kRefusedBadRequest);
+            rest_error(res, 413, "request body too large", "body_too_large");
+            return;
+        }
+        const auto body = ob::parse_submit_body(req.body);
+        if (!body) {
+            refuse_audited(req, res, 400, body.error().message, "bad_body", {},
+                           ob::kRefusedBadRequest);
+            return;
+        }
+
+        ob::SubmitRequest submit;
+        submit.submitter = session->username;
+        submit.audit_principal = session->username;
+        submit.correlation_id = detail::ensure_correlation_id(res);
+        submit.connection_id = body->connection_id;
+        submit.pack = body->pack;
+        submit.definition_id = body->definition_id;
+        submit.variables = body->variables;
+        submit.caller_key = body->caller_key;
+        if (body->ttl_seconds)
+            submit.ttl = std::chrono::seconds{*body->ttl_seconds};
+        submit.surface = ob::SubmitSurface::Rest;
+        if (deps_.attribution_fn)
+            submit.attribution = deps_.attribution_fn(req);
+        // Recorded for the day tokens can be recalled; a token id past the column is not recorded.
+        if (!session->api_token_id.empty() && session->api_token_id.size() <= ob::kMaxTokenIdBytes)
+            submit.token_id = session->api_token_id;
+
+        const auto accepted = deps_.submit_fn(submit);
+        if (!accepted) {
+            // The service counted this refusal under its own reason.
+            refuse_with(res, ob::submit_refusal_of(accepted.error()));
+            return;
+        }
+        json data{{"request_id", accepted->request_id},
+                  {"state", std::string{ob::state_name(accepted->state)}},
+                  {"existing", accepted->existing}};
+        if (!accepted->audit_persisted) {
+            data["audit_persisted"] = false;
+            res.set_header("Sec-Audit-Failed", "true");
+        }
+        res.set_header("Location", "/api/v1/outbound/requests/" + accepted->request_id);
+        res.status = accepted->existing ? 200 : 202;
+        res.set_content(ok_json(std::move(data)), "application/json");
+    });
+
+    sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of, count](
+                                              const httplib::Request& req, httplib::Response& res) {
+        if (!read_gate(req, res))
+            return;
+        const auto bad = [&](std::string_view message) {
+            count(ob::kRefusedBadRequest);
+            rest_error(res, 400, message, "bad_query");
+        };
+        ob::ListFilter filter;
+        std::optional<ob::ListCursor> after;
+        std::int64_t limit = kDefaultPage;
+        std::string seen;
+        for (const auto& [name, value] : req.params) {
+            if (seen.find("," + name + ",") != std::string::npos)
+                return bad("a query parameter is given twice");
+            seen += "," + name + ",";
+            if (name == "state") {
+                const auto state = ob::state_from_name(value);
+                if (!state)
+                    return bad("state is not a request state");
+                filter.state = *state;
+            } else if (name == "connection_id") {
+                const auto id = whole_number(value, 1, std::numeric_limits<std::int64_t>::max());
+                if (!id)
+                    return bad("connection_id must be a positive integer");
+                filter.connection_id = *id;
+            } else if (name == "limit") {
+                const auto n = whole_number(value, 1, static_cast<std::int64_t>(ob::kMaxListPage));
+                if (!n)
+                    return bad("limit must be an integer from 1 to 100");
+                limit = *n;
+            } else if (name == "cursor") {
+                after = ob::parse_list_cursor(value);
+                if (!after)
+                    return bad("cursor is not a cursor this server gave");
+            } else {
+                return bad("the query holds an unknown parameter");
+            }
+        }
+        const auto page = deps_.list_fn(filter, after, static_cast<std::size_t>(limit));
+        if (!page) {
+            refuse_read(res, page.error());
+            return;
+        }
+        std::map<std::int64_t, std::string> slugs;
+        json rows = json::array();
+        for (const auto& r : page->rows)
+            rows.push_back(ob::request_item_view(r, slug_of(slugs, r.connection_id)));
+        json data{{"requests", std::move(rows)}};
+        data["next_cursor"] =
+            page->next ? json(ob::encode_list_cursor(*page->next)) : json(nullptr);
+        res.set_content(ok_json(std::move(data)), "application/json");
+    });
+
+    sink.Get(R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64}))",
+             [this, read_gate, slug_of](const httplib::Request& req, httplib::Response& res) {
+                 if (!read_gate(req, res))
+                     return;
+                 const auto found = deps_.get_fn(req.matches[1].str());
+                 if (!found) {
+                     refuse_read(res, found.error());
+                     return;
+                 }
+                 std::map<std::int64_t, std::string> slugs;
+                 res.set_content(
+                     ok_json(ob::request_view(*found, slug_of(slugs, found->connection_id))),
+                     "application/json");
+             });
+}
+
+} // namespace yuzu::server

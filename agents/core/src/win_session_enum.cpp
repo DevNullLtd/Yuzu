@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_session_enum.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -28,7 +28,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_smb_slot = detail::new_slot();
+SingleFlightSlot& g_smb_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -43,14 +43,14 @@ template <class Info>
 SmbSessionsRead drain(DWORD level, std::size_t max_entries, LPWSTR Info::*client,
                       LPWSTR Info::*user) {
     DWORD resume = 0; // NetSessionEnum's resume_handle is LPDWORD, not DWORD_PTR
-    auto drained = detail::drain_net_pages<SmbSession>(max_entries, [&] {
+    auto drained = bounded_run::drain_net_pages<SmbSession>(max_entries, [&] {
         LPBYTE raw = nullptr;
         DWORD read = 0;
         DWORD total = 0;
         const NET_API_STATUS status = ::NetSessionEnum(
             nullptr, nullptr, nullptr, level, &raw, MAX_PREFERRED_LENGTH, &read, &total, &resume);
         const std::unique_ptr<BYTE, NetApiFree> buf{raw};
-        detail::NetPage<SmbSession> page;
+        bounded_run::NetPage<SmbSession> page;
         page.status = static_cast<std::uint32_t>(status);
         page.raw_count = static_cast<std::uint32_t>(read);
         if ((status == NERR_Success || status == ERROR_MORE_DATA) && buf) {
@@ -103,7 +103,7 @@ SmbSessionsRead read_raw(int, std::size_t) {
 
 SmbSessionsRead read_smb_sessions(int level, std::size_t max_entries,
                                   std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<SmbSessionsRead>(
+    return bounded_run::run_bounded_read<SmbSessionsRead>(
         g_smb_slot, deadline, "smb_sessions",
         [level, max_entries] { return read_raw(level, max_entries); });
 }
@@ -112,7 +112,7 @@ SmbSessionsRead
 read_smb_sessions_for_test(int level, std::size_t max_entries, std::chrono::milliseconds deadline,
                            const std::function<SmbSessionsRead(int, std::size_t)>& reader) {
     // An init-capture, so the copy the worker owns is not const (the lambda stays nothrow movable).
-    return detail::run_bounded_read<SmbSessionsRead>(
+    return bounded_run::run_bounded_read<SmbSessionsRead>(
         g_smb_slot, deadline, "smb_sessions",
         [owned = reader, level, max_entries] { return owned(level, max_entries); });
 }

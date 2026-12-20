@@ -43,8 +43,11 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <new>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -159,7 +162,7 @@ Walked walk_all(const cd::ReadFn& read) {
         for (auto& g : c.gaps)
             out.gaps.push_back(g);
         if (!c.complete_reason.empty())
-            out.complete_reason = c.complete_reason;
+            out.complete_reason = std::string(c.complete_reason.view());
         out.restarted = out.restarted || c.restarted;
         for (auto& i : c.items)
             out.items.push_back(std::move(i));
@@ -296,8 +299,8 @@ TEST_CASE("discover file leg: an absent root is complete, a link root is not att
     fs::create_symlink(base / "real", base / "linked_root");
     const auto linked = walk_all(cd::file_reader(root_of(base / "linked_root"), real_leg()));
     REQUIRE(linked.failures.size() == 1);
-    CHECK(linked.failures[0].state == "not_attempted");
-    CHECK(linked.failures[0].reason == "root_is_link");
+    CHECK(linked.failures[0].state == cd::CoverageState::not_attempted);
+    CHECK(linked.failures[0].reason.view() == "root_is_link");
 
     write_file(base / "real" / "ok.pem", pem("CERTIFICATE", raw_of(corpus::kEd25519Hex)));
     write_file(base / "real" / "locked" / "hidden.pem", pem("CERTIFICATE", raw_of(corpus::kEcCaHex)));
@@ -309,10 +312,10 @@ TEST_CASE("discover file leg: an absent root is complete, a link root is not att
         CHECK(walked.items.size() == 1); // ok.pem; hidden.pem was not readable
         REQUIRE_FALSE(walked.gaps.empty()); // an unreadable directory is never a clean result
         CHECK(std::ranges::any_of(walked.gaps, [](const cd::SourceStatus& g) {
-            return g.state == "partial" && (g.reason == "permission_denied" || g.reason == "unreadable_directory");
+            return g.state == cd::CoverageState::partial && (g.reason.view() == "permission_denied" || g.reason.view() == "unreadable_directory");
         }));
         for (const auto& g : walked.gaps)
-            CHECK(cd::known_reason(g.reason));
+            CHECK(cd::known_reason(g.reason.view()));
     }
 }
 
@@ -433,7 +436,7 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
     CHECK(result.exit_code == 0);
     REQUIRE_FALSE(rows.empty());
     CHECK(rows.back().starts_with("discover|ok|-|seq=1|q="));
-    CHECK(rows.back().ends_with("|coverage=complete"));
+    CHECK(rows.back().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     std::size_t certs = 0, occs = 0, bytes_rows = 0, exts = 0;
     for (const auto& r : rows) {
         if (r.starts_with("cert|")) ++certs;
@@ -502,7 +505,7 @@ TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row a
     write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
     const auto rows = driver_rows(root);
     REQUIRE_FALSE(rows.empty());
-    CHECK(rows.back().ends_with("|coverage=partial")); // the unreadable block is a gap, never a clean sweep
+    CHECK(rows.back().contains("|coverage=partial|")); // the unreadable block is a gap, never a clean sweep
     std::size_t certs = 0, coverage_partial = 0;
     const std::string key_hex = sc::der::hex({reinterpret_cast<const unsigned char*>(key_der.data()), key_der.size()});
     for (const auto& r : rows) {
@@ -527,7 +530,7 @@ TEST_CASE("discover file leg: a CERTIFICATE block holding a malformed certificat
     write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
     const auto rows = driver_rows(root);
     REQUIRE_FALSE(rows.empty());
-    CHECK(rows.back().ends_with("|coverage=complete")); // nothing was left unread
+    CHECK(rows.back().ends_with("|coverage=complete|gaps=0|not_attempted=0")); // nothing was left unread
     const std::string id = object_id_of(bad);
     std::size_t certs = 0, bad_cert = 0, bad_fields = 0, bad_bytes = 0;
     for (const auto& r : rows) {
@@ -604,6 +607,24 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
     CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
 }
 
+TEST_CASE("walk file leg: a folded network mount of the unit is a mount the held leg never opens, one it was not given is a directory",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp("yuzu_test_certfolded_");
+    write_file(tmp.path / "share" / "a.pem", "x");
+    write_file(tmp.path / "plain" / "b.pem", "x");
+    const std::string root = fs::canonical(tmp.path).string();
+    const std::string share = root + "/share";
+    const std::string plain = root + "/plain";
+    namespace fsw = ::yuzu::shared::fs_walk;
+    cd::walk_held_leg().drop(); // no other test's leg is held under these roots
+    const cd::FileLeg given = cd::make_held_posix_file_leg(root, {}, {share}, {});
+    CHECK(given.root_state(share) == fsw::RootState::network_mount);
+    CHECK(given.root_state(plain) == fsw::RootState::ok);
+    const cd::FileLeg unlisted = cd::make_held_posix_file_leg(root, {}, {}, {}); // the control: the same tree, no folded list
+    CHECK(unlisted.root_state(share) == fsw::RootState::ok);
+    cd::walk_held_leg().drop();
+}
+
 #endif // !_WIN32
 
 TEST_CASE("discover certificate files: a DER key file is not a certificate and a key block among certificates is not an object",
@@ -638,7 +659,7 @@ TEST_CASE("discover certificate files: a DER key file is not a certificate and a
     const auto c = cd::parse_cert_file("c.pem", corrupt);
     CHECK(c.objects.size() == 1);
     REQUIRE(c.gaps.size() == 1);
-    CHECK(c.gaps[0].reason == "unreadable_file");
+    CHECK(c.gaps[0].reason.view() == "unreadable_file");
 
     // a real DER certificate file is one object at offset 0
     std::string der = cert_der;
@@ -726,11 +747,216 @@ TEST_CASE("discover file leg: a directory over the listing cap is skipped whole 
     CHECK(chunk.items.empty());
     CHECK(chunk.finished);
     REQUIRE(chunk.gaps.size() == 1);
-    CHECK(chunk.gaps[0].state == "partial");
-    CHECK(chunk.gaps[0].reason == "walk_budget");
+    CHECK(chunk.gaps[0].state == cd::CoverageState::partial);
+    CHECK(chunk.gaps[0].reason.view() == "walk_budget");
     CHECK(lists == 1);
     CHECK(pages == 0);
     CHECK(reads == 0);
+}
+
+TEST_CASE("discover file leg: a root the check refuses says why, and no entry of it is listed or read",
+          "[certificates_discover_legs]") {
+    // the root state is injected (no temp tree, no OS call): a refused hop onto a network mount, a root the account may not
+    // open, a link (a Windows junction is typed the same), a missing root, a file and any other failure
+    struct Row {
+        cd::fsw::RootState state;
+        bool ok;
+        cd::CoverageState coverage;
+        std::string_view reason, complete_reason;
+    };
+    const Row rows[] = {
+        {cd::fsw::RootState::network_mount, false, cd::CoverageState::not_attempted, "network_mount", ""},
+        {cd::fsw::RootState::permission_denied, false, cd::CoverageState::inaccessible, "permission_denied", ""},
+        {cd::fsw::RootState::is_link, false, cd::CoverageState::not_attempted, "root_is_link", ""},
+        {cd::fsw::RootState::not_a_directory, false, cd::CoverageState::partial, "unreadable_directory", ""},
+        {cd::fsw::RootState::other, false, cd::CoverageState::inaccessible, "read_failed", ""},
+        {cd::fsw::RootState::not_found, true, cd::CoverageState::complete, "", "absent"},
+    };
+    for (const Row& r : rows) {
+        std::size_t lists = 0, reads = 0;
+        cd::FileLeg leg;
+        leg.fs.list = [&](const std::string&, std::size_t) {
+            ++lists;
+            return cd::fsw::ListResult{};
+        };
+        leg.root_state = [&r](const std::string&) { return r.state; };
+        leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
+            ++reads;
+            return cd::rd::Chunk{};
+        };
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+        const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                                [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
+        const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
+        CHECK(chunk.ok == r.ok);
+        CHECK(chunk.finished);
+        CHECK(chunk.items.empty());
+        if (!r.ok) {
+            CHECK(chunk.failure.state == r.coverage);
+            CHECK(chunk.failure.reason.view() == r.reason);
+        }
+        CHECK(chunk.complete_reason.view() == r.complete_reason);
+        CHECK(lists == 0);
+        CHECK(reads == 0);
+    }
+}
+
+TEST_CASE("discover links: the text of a link resolves lexically against the directory it sits in", "[certificates_discover_legs]") {
+    using cd::detail::inside_root;
+    using cd::detail::link_target;
+    CHECK(link_target("/etc/ssl/certs/a.pem", "/usr/share/ca/a.crt") == std::optional<std::string>{"/usr/share/ca/a.crt"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "b.pem") == std::optional<std::string>{"/etc/ssl/certs/b.pem"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "../../ca/a.crt") == std::optional<std::string>{"/etc/ca/a.crt"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "./x//y/./z") == std::optional<std::string>{"/etc/ssl/certs/x/y/z"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "/a/b/../c") == std::optional<std::string>{"/a/c"});
+    CHECK(link_target("/etc/ssl/certs/a.pem", "/") == std::optional<std::string>{"/"});
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", "../../../../../x").has_value()); // climbs above /
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", "/..").has_value());
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", "").has_value());
+    CHECK_FALSE(link_target("/etc/ssl/certs/a.pem", std::string_view("a\0b", 3)).has_value());
+
+    CHECK(inside_root("/etc/ssl/certs", "/etc/ssl/certs"));
+    CHECK(inside_root("/etc/ssl/certs/x/y", "/etc/ssl/certs"));
+    CHECK(inside_root("/usr/share/ca", "/usr/share/ca/")); // a root spelled with a trailing slash
+    CHECK(inside_root("/usr/share/ca/mozilla/a.crt", "/usr/share/ca/"));
+    CHECK_FALSE(inside_root("/etc/ssl/certsx", "/etc/ssl/certs")); // a component boundary, not a prefix
+    CHECK_FALSE(inside_root("/etc/ssl", "/etc/ssl/certs"));
+    CHECK_FALSE(inside_root("/pp", "/p"));
+    CHECK(inside_root("/anything", "/"));
+}
+
+namespace {
+
+/// A file root over `path` for the link tests: every file is read unless `admit` says otherwise.
+cd::FileRoot link_test_root(const std::string& path, const std::string& kind, std::size_t depth = cd::kWalkDepth,
+                            std::function<cd::Admit(const std::string&)> admit = {}) {
+    cd::FileRoot root{"test:" + path, kind, path, path,
+                      [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
+    root.depth = depth;
+    root.admit = std::move(admit);
+    return root;
+}
+
+} // namespace
+
+TEST_CASE("discover links: a root reads the files below it the way its walk visits them", "[certificates_discover_legs]") {
+    const auto only_pub = [](const std::string& name) { return name.ends_with(".pub") ? cd::Admit::read : cd::Admit::skip; };
+    const cd::ReadRoot keys = cd::read_root_of(link_test_root("/keys", "machine", 1, only_pub));
+    CHECK(keys.path == "/keys");
+    CHECK(keys.kind == "machine");
+    CHECK(keys.reads("/keys/a.pub"));
+    CHECK(keys.reads("/keys/sub/a.pub")); // one level below the root: walked at depth 1
+    CHECK_FALSE(keys.reads("/keys/sub/deeper/a.pub")); // one level past the depth the walk enters
+    CHECK_FALSE(keys.reads("/keys/a.txt"));              // a name the root skips is never opened
+    CHECK_FALSE(keys.reads("/keys"));                    // the root itself is no file of it
+    CHECK_FALSE(keys.reads("/keys/"));
+    CHECK_FALSE(keys.reads("/keysx/a.pub")); // a component boundary, not a prefix
+    CHECK_FALSE(keys.reads("/other/a.pub"));
+    // a directory the rule skips gives none of its files; the rule's own admit replaces the root's
+    cd::FileRoot ruled = link_test_root("/r", "trust");
+    const cd::DirRule skip{.skip = true};
+    cd::DirRule only_pem;
+    only_pem.admit = [](const std::string& name) { return name.ends_with(".pem") ? cd::Admit::read : cd::Admit::skip; };
+    ruled.dir_rule = [&](std::string_view dir) -> const cd::DirRule* { return dir == "/r/skipped" ? &skip : dir == "/r/pem" ? &only_pem : nullptr; };
+    const cd::ReadRoot r = cd::read_root_of(ruled);
+    CHECK(r.reads("/r/a.crt"));
+    CHECK_FALSE(r.reads("/r/skipped/a.crt"));
+    CHECK(r.reads("/r/pem/a.pem"));
+    CHECK_FALSE(r.reads("/r/pem/a.crt"));
+    CHECK(cd::read_root_of(link_test_root("/", "trust")).reads("/etc/a.crt"));
+    CHECK(cd::read_root_of(link_test_root("/certs/", "trust")).reads("/certs/a.crt")); // a root spelled with a trailing slash
+}
+
+TEST_CASE("discover links: a skipped link into a sibling root is read there, any other is a gap naming the link",
+          "[certificates_discover_legs]") {
+    // a trust directory of links, as a distribution's /etc/ssl/certs is: the leg lists links only, and answers each one's text
+    const std::map<std::string, std::optional<std::string>> texts = {
+        {"into_sibling", "/usr/share/ca-certificates/mozilla/a.crt"},
+        {"into_self", "b.pem"},
+        {"up_and_over", "../../../usr/share/ca-certificates/mozilla/c.crt"},
+        {"outside", "/opt/elsewhere/d.crt"},
+        {"climbs", "../../../../../../e.crt"},
+        {"unread", std::nullopt},
+    };
+    std::size_t reads = 0, lists = 0;
+    const auto make_leg = [&] {
+        cd::FileLeg leg;
+        leg.fs.list = [&](const std::string&, std::size_t) {
+            ++lists;
+            cd::fsw::ListResult r;
+            for (const auto& [name, text] : texts) {
+                cd::fsw::DirEntry e;
+                e.name = name;
+                e.type = cd::fsw::DirEntry::Type::link;
+                r.entries.push_back(std::move(e));
+            }
+            return r;
+        };
+        leg.fs.read_link = [&](const std::string& dir, const std::string& name) {
+            ++reads;
+            CHECK(dir == "/etc/ssl/certs");
+            return texts.at(name);
+        };
+        leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+        return leg;
+    };
+    const auto read_with = [&](std::shared_ptr<const std::vector<cd::ReadRoot>> roots) {
+        cd::FileRoot root = link_test_root("/etc/ssl/certs", "trust");
+        root.read_roots = std::move(roots);
+        return cd::file_reader(root, make_leg())("", 256, 1u << 24);
+    };
+
+    const auto roots = std::make_shared<const std::vector<cd::ReadRoot>>(
+        std::vector<cd::ReadRoot>{cd::read_root_of(link_test_root("/etc/ssl/certs", "trust")),
+                                  cd::read_root_of(link_test_root("/usr/share/ca-certificates", "trust"))});
+    const cd::Chunk chunk = read_with(roots);
+    CHECK(chunk.ok);
+    CHECK(chunk.finished);
+    CHECK(chunk.items.empty());
+    std::set<std::string> named;
+    for (const auto& g : chunk.gaps) {
+        CHECK(g.state == cd::CoverageState::partial);
+        CHECK(g.reason.view() == "link_not_followed");
+        named.insert(g.at);
+    }
+    // the three that resolve outside every root, or not at all, are named by the link's own path; the target is never named
+    CHECK(named == std::set<std::string>{"/etc/ssl/certs/climbs", "/etc/ssl/certs/outside", "/etc/ssl/certs/unread"});
+    CHECK(chunk.gaps.size() == 3);
+    CHECK(reads == 6); // one read per skipped link
+
+    // the same directory with no roots named, or with no link text on the leg, is exactly what it was: links skipped silently
+    reads = 0;
+    const cd::Chunk silent = read_with(nullptr);
+    CHECK(silent.gaps.empty());
+    CHECK(reads == 0);
+    CHECK(read_with(std::make_shared<const std::vector<cd::ReadRoot>>()).gaps.empty());
+    CHECK(reads == 0);
+    CHECK(lists >= 3);
+}
+
+TEST_CASE("discover links: links past the walker's bound are one more gap with no path", "[certificates_discover_legs]") {
+    cd::FileLeg leg;
+    leg.fs.list = [](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        for (std::size_t i = 0; i < cd::fsw::kMaxOrderedLinks + 10; ++i) {
+            cd::fsw::DirEntry e;
+            e.name = "l" + std::to_string(100000 + i);
+            e.type = cd::fsw::DirEntry::Type::link;
+            r.entries.push_back(std::move(e));
+        }
+        return r;
+    };
+    leg.fs.read_link = [](const std::string&, const std::string&) { return std::optional<std::string>{"/certs/inside"}; }; // all inside
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                      [](const std::string& name, std::string_view bytes, yuzu::shared::cert::Budget&) { return cd::parse_cert_file(name, bytes); }};
+    root.read_roots = std::make_shared<const std::vector<cd::ReadRoot>>(std::vector<cd::ReadRoot>{cd::read_root_of(root)});
+    const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
+    REQUIRE(chunk.gaps.size() == 1); // every kept link is read in a root; the ten the walk did not keep are not known to be
+    CHECK(chunk.gaps[0].reason.view() == "link_not_followed");
+    CHECK(chunk.gaps[0].at.empty());
 }
 
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",
@@ -826,12 +1052,12 @@ TEST_CASE("p11-kit: the stanzas are bounded by the read budget, and the file is 
     const auto file = cd::parse_cert_file("big.p11-kit", text);
     CHECK(file.objects.size() == sc::kMaxCertsPerSource);
     REQUIRE(file.gaps.size() == 1);
-    CHECK(file.gaps[0].state == "partial");
-    CHECK(file.gaps[0].reason == "resource_exhausted");
+    CHECK(file.gaps[0].state == cd::CoverageState::partial);
+    CHECK(file.gaps[0].reason.view() == "resource_exhausted");
     // the action's stop ends the read between two stanzas and is the deadline's reason: each stanza asks it twice, once
     // for the stanza and once for its block
     int asked = 0;
-    auto budget = sc::production_budget({}, [&] { return ++asked > 4; });
+    auto budget = sc::production_budget([&] { return ++asked > 4; });
     const auto stopped = yuzu::certificates_p11kit::parse(text, budget);
     CHECK(stopped.objects.size() == 2);
     CHECK(stopped.cut);
@@ -959,18 +1185,18 @@ TEST_CASE("discover windows mapping: a store's identity columns by location", "[
 
 TEST_CASE("discover windows mapping: a store the system says is not there is complete and absent, not a failure",
           "[certificates_discover_legs][windows_blob]") {
-    CHECK(win::open_status(2).state == "complete");
-    CHECK(win::open_status(2).reason == "absent");
-    CHECK(win::open_status(5).state == "inaccessible");
-    CHECK(win::open_status(5).reason == "permission_denied");
-    CHECK(win::open_status(1168).reason == "open_failed");
-    CHECK(win::open_status(0).reason == "open_failed");
+    CHECK(win::open_status(2).state == cd::CoverageState::complete);
+    CHECK(win::open_status(2).reason.view() == "absent");
+    CHECK(win::open_status(5).state == cd::CoverageState::inaccessible);
+    CHECK(win::open_status(5).reason.view() == "permission_denied");
+    CHECK(win::open_status(1168).reason.view() == "open_failed");
+    CHECK(win::open_status(0).reason.view() == "open_failed");
     // CryptoAPI's HRESULT spelling of the same codes (measured: a per-user SmartCardRoot store answers 0x80070005)
-    CHECK(win::open_status(0x80070005u).state == "inaccessible");
-    CHECK(win::open_status(0x80070005u).reason == "permission_denied");
-    CHECK(win::open_status(0x80070002u).state == "complete");
-    CHECK(win::open_status(0x80070002u).reason == "absent");
-    CHECK(win::open_status(0x80004005u).reason == "open_failed"); // another facility is not a Win32 code
+    CHECK(win::open_status(0x80070005u).state == cd::CoverageState::inaccessible);
+    CHECK(win::open_status(0x80070005u).reason.view() == "permission_denied");
+    CHECK(win::open_status(0x80070002u).state == cd::CoverageState::complete);
+    CHECK(win::open_status(0x80070002u).reason.view() == "absent");
+    CHECK(win::open_status(0x80004005u).reason.view() == "open_failed"); // another facility is not a Win32 code
     // through the driver: a source whose open answers 2 ends complete, with the reason shown, never partial
     cd::Source s;
     s.id = "win:CurrentUser\\SmartCardRoot";
@@ -997,7 +1223,7 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
     std::vector<std::string> rows;
     (void)cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
     REQUIRE_FALSE(rows.empty());
-    CHECK(rows.back().ends_with("|coverage=complete"));
+    CHECK(rows.back().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
     CHECK(rows.front() == "coverage|win:CurrentUser\\SmartCardRoot|user|complete|absent|objects=0");
 }
 
@@ -1061,14 +1287,36 @@ TEST_CASE("discover windows profile plan: an unloaded profile is one not_attempt
     const auto steps = win::plan_profiles(f);
     REQUIRE(steps.size() == 1);
     CHECK(steps[0].id == std::string("win:profile:") + kSid1);
-    CHECK(steps[0].status.state == "not_attempted");
-    CHECK(steps[0].status.reason == "profile_hive_not_loaded");
+    CHECK(steps[0].status.state == cd::CoverageState::not_attempted);
+    CHECK(steps[0].status.reason.view() == "profile_hive_not_loaded");
     // through the driver: the one coverage row and the trailer, and no object of any kind
     const auto rows = plan_rows(steps);
     REQUIRE(rows.size() == 2);
     CHECK(rows[0] == std::string("coverage|win:profile:") + kSid1 + "|user|not_attempted|profile_hive_not_loaded|objects=0");
     CHECK(rows[1].starts_with("discover|"));
-    CHECK(rows[1].ends_with("|coverage=partial"));
+    CHECK(rows[1].contains("|coverage=partial|"));
+}
+
+TEST_CASE("discover windows plan: a location that lists no stores is complete and absent, whichever way the API says so",
+          "[certificates_discover_legs][windows_blob]") {
+    const auto status = [](std::uint32_t error, bool cut, std::size_t names) { return win::location_status(error, cut, names); };
+    // error 2 with no names, and TRUE with no names, are the same row
+    for (const auto& s : {status(2, false, 0), status(0, false, 0), status(0x80070002u, false, 0)}) {
+        REQUIRE(s.has_value());
+        CHECK(s->state == cd::CoverageState::complete);
+        CHECK(s->reason.view() == "absent");
+    }
+    // a refused or failed listing is that failure; a location with stores or a cut list makes no row of its own
+    CHECK(status(5, false, 0)->reason.view() == "permission_denied");
+    CHECK(status(1168, false, 0)->reason.view() == "open_failed");
+    CHECK_FALSE(status(0, false, 3).has_value());
+    CHECK_FALSE(status(0, true, 0).has_value());
+    CHECK_FALSE(status(0, true, 3).has_value());
+    // through the driver: the row, and a trailer that stays complete
+    const auto rows = plan_rows({{"win:CurrentService", *status(0, false, 0)}});
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0] == "coverage|win:CurrentService|user|complete|absent|objects=0");
+    CHECK(rows[1].contains("|coverage=complete|"));
 }
 
 TEST_CASE("discover windows profile plan: a loaded profile is skipped only when the Users names carry it",
@@ -1082,13 +1330,13 @@ TEST_CASE("discover windows profile plan: a loaded profile is skipped only when 
     const auto steps = win::plan_profiles(f);
     REQUIRE(steps.size() == 1);
     CHECK(steps[0].id == std::string("win:profile:") + kSid1);
-    CHECK(steps[0].status.state == "partial");
-    CHECK(steps[0].status.reason == "store_changed_during_read");
+    CHECK(steps[0].status.state == cd::CoverageState::partial);
+    CHECK(steps[0].status.reason.view() == "user_stores_absent");
     // a hive with only its Classes half loaded is no user hive either
     f.hku_names = {std::string(kSid1) + "_Classes"};
     const auto classes = win::plan_profiles(f);
     REQUIRE(classes.size() == 1);
-    CHECK(classes[0].status.reason == "store_changed_during_read");
+    CHECK(classes[0].status.reason.view() == "user_stores_absent");
 }
 
 TEST_CASE("discover windows profile plan: a cut or failed profile list is a row, a service account is none",
@@ -1098,8 +1346,8 @@ TEST_CASE("discover windows profile plan: a cut or failed profile list is a row,
         const auto steps = win::plan_profiles(f);
         REQUIRE(steps.size() == 1);
         CHECK(steps[0].id == "win:profiles");
-        CHECK(steps[0].status.state == "inaccessible");
-        CHECK(steps[0].status.reason == "read_failed");
+        CHECK(steps[0].status.state == cd::CoverageState::inaccessible);
+        CHECK(steps[0].status.reason.view() == "read_failed");
     }
     {
         auto f = facts_of({});
@@ -1107,8 +1355,8 @@ TEST_CASE("discover windows profile plan: a cut or failed profile list is a row,
         const auto steps = win::plan_profiles(f);
         REQUIRE(steps.size() == 1);
         CHECK(steps[0].id == "win:profiles:names");
-        CHECK(steps[0].status.state == "partial");
-        CHECK(steps[0].status.reason == "walk_budget");
+        CHECK(steps[0].status.state == cd::CoverageState::partial);
+        CHECK(steps[0].status.reason.view() == "walk_budget");
     }
     CHECK(win::plan_profiles(facts_of({"S-1-5-18"})).empty()); // the Services locations are its stores
 }
@@ -1141,8 +1389,8 @@ TEST_CASE("discover windows profile plan: a walk that ended on an error is a row
     REQUIRE(steps.size() == 3);
     const win::ProfileStep* list = step_of(steps, "win:profiles");
     REQUIRE(list != nullptr);
-    CHECK(list->status.state == "inaccessible");
-    CHECK(list->status.reason == "read_failed");
+    CHECK(list->status.state == cd::CoverageState::inaccessible);
+    CHECK(list->status.reason.view() == "read_failed");
     CHECK(step_of(steps, std::string("win:profile:") + kSid1) != nullptr);
     CHECK(step_of(steps, std::string("win:profile:") + kSid2) != nullptr);
 }
@@ -1159,7 +1407,7 @@ TEST_CASE("discover windows profile plan: a failed walk is partial even when eve
     const auto rows = plan_rows(steps);
     REQUIRE(rows.size() == 2);
     CHECK(rows[0] == "coverage|win:profiles|user|inaccessible|read_failed|objects=0");
-    CHECK(rows[1].ends_with("|coverage=partial"));
+    CHECK(rows[1].contains("|coverage=partial|"));
 }
 
 TEST_CASE("discover windows profile plan: a cut list is the names row alone, not also a failed walk",
