@@ -22953,13 +22953,15 @@ TEST_CASE("MCP get_execution_targets: a hidden run and an unknown id answer alik
     rig.scope = mcp_visible({"a1"});
 
     const auto hidden_answer = rig.call({{"execution_id", hidden}});
-    REQUIRE(rig.ts.audit_log ==
-            std::vector<std::string>{"execution.targets.fetch|denied"});
-    CHECK(rig.ts.audit_target_ids.back() == hidden);
-    // The row carries the correlation id of the answer it records.
-    CHECK(rig.ts.audit_details.back().ends_with(
-        "correlation_id=" +
-        hidden_answer.at("error").at("data").at("correlation_id").get<std::string>()));
+    // Two rows, the domain row and the generic tool row, each carrying the correlation id of
+    // the answer it records.
+    REQUIRE(rig.ts.audit_log == std::vector<std::string>{"execution.targets.fetch|denied",
+                                                         "mcp.get_execution_targets|denied"});
+    CHECK(rig.ts.audit_target_ids.front() == hidden);
+    const std::string cid =
+        hidden_answer.at("error").at("data").at("correlation_id").get<std::string>();
+    CHECK(rig.ts.audit_details.front().ends_with("cid=" + cid));
+    CHECK(rig.ts.audit_details.back() == "cid=" + cid);
     const auto unknown_answer = rig.call({{"execution_id", unknown}});
     CHECK(stable_error(hidden_answer, hidden) == stable_error(unknown_answer, unknown));
     CHECK(hidden_answer.at("error").at("code") == kInvalidParams);
@@ -23087,7 +23089,10 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
         CHECK(degraded("get_execution") == 0.0);
         CHECK(degraded("get_targets") == 0.0);
     }
-    CHECK(rig.ts.audit_log.empty());
+    // Every degraded answer leaves the generic failure row and no domain or success row.
+    REQUIRE_FALSE(rig.ts.audit_log.empty());
+    for (const auto& row : rig.ts.audit_log)
+        CHECK(row == "mcp.get_execution_targets|failure");
 }
 
 TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",

@@ -18455,6 +18455,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::string& exec_id = parsed->execution_id;
                 const auto degraded = [&] {
+                    // The generic row records a read that could not be served, best effort: the
+                    // answer is the same whether or not the row lands, and it is the same for a
+                    // run that exists, one the caller cannot see and one that does not exist.
+                    (void)mcp_audit("failure", exec_id);
                     res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
                                              /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                                     "application/json");
@@ -18491,14 +18495,19 @@ McpServer::HandlerFn McpServer::build_handler(
                                                             gate.scope, owner)) {
                     // Audited only under an engaged scope, best effort: nothing is served, so
                     // the not-found answer stands and a lost row reads audit_persisted:false.
+                    // Both rows are written, the domain row and the generic one; an
+                    // unrestricted caller's not-found leaves neither, because it discloses
+                    // nothing a scoped read withholds.
                     const std::string cid = yuzu::server::detail::make_correlation_id();
                     bool audit_ok = true;
                     if (gate.scope) {
-                        audit_ok = yuzu::server::detail::try_persist_audit(
+                        const bool domain_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "execution.targets.fetch", "denied", "Execution",
                             exec_id,
                             "surface=mcp not found or outside caller's fleet-read scope "
-                            "correlation_id=" + cid);
+                            "cid=" + cid);
+                        const bool tool_ok = mcp_audit("denied", "cid=" + cid);
+                        audit_ok = domain_ok && tool_ok;
                     }
                     res.set_content(a4_error(kInvalidParams, "Execution not found: " + exec_id, {}, -1, cid, audit_ok), // retry-hint-exempt: not found
                                     "application/json");
