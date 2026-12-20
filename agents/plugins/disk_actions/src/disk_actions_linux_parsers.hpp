@@ -67,6 +67,7 @@
 #include "disk_actions_partitions.hpp"
 
 #include <network_fstype.hpp>
+#include <wire_utf8.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -247,12 +248,25 @@ template <typename Entries>
     return {all.begin(), std::next(all.begin(), static_cast<std::ptrdiff_t>(kMaxMountPointsPerRow))};
 }
 
+/// A field as it may reach the wire: bytes that are not well-formed UTF-8 (a device-mapper name or a
+/// mount point is whatever the kernel holds) and control bytes (C0 and DEL) read as '?'. CR and LF
+/// stay for safe_output_field, which folds them to a space.
+[[nodiscard]] inline std::string clean(std::string_view f) {
+    std::string out{f};
+    yuzu::shared::scrub_wire_bytes(out);
+    for (char& c : out)
+        if (c != '\r' && c != '\n' &&
+            (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) == 0x7F))
+            c = '?';
+    return out;
+}
+
 [[nodiscard]] inline std::string row(std::string_view kind,
                                      std::initializer_list<std::string_view> fields) {
     std::string out{kind};
     for (const std::string_view f : fields) {
         out += '|';
-        out += f.empty() ? std::string{"-"} : yuzu::util::safe_output_field(f);
+        out += f.empty() ? std::string{"-"} : yuzu::util::safe_output_field(clean(f));
     }
     return out;
 }
@@ -542,8 +556,10 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
             const std::set<std::string> mount_points = impl::capped_mount_points(entries, capped);
             std::set<std::string> disks;
             unresolved = impl::whole_disks(*dev, ix, disks) || unresolved;
-            rep.data_rows.push_back(format_volume_row(name, impl::join(mount_points),
-                                                      impl::join(disks), entries.front()->fstype,
+            rep.data_rows.push_back(format_volume_row(impl::clean(name),
+                                                      impl::clean(impl::join(mount_points)),
+                                                      impl::clean(impl::join(disks)),
+                                                      impl::clean(entries.front()->fstype),
                                                       bytes, "sysfs"));
         }
         if (unresolved)

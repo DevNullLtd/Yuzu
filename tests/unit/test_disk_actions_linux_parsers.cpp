@@ -1079,3 +1079,21 @@ TEST_CASE("linux volumes and partitions: the mount_points field holds at most 32
         CHECK(part.reason == (capped ? "linux:partitions:mount_points_capped" : ""));
     }
 }
+
+TEST_CASE("linux rows: control and non-UTF-8 bytes in a name read as '?'", "[disk_actions_linux]") {
+    const std::string bad_name = std::string{"v\x01"} + "g-l\xFFv";
+    SECTION("topology") {
+        auto s = sda_with_two_partitions();
+        s.devs.push_back(dm("dm-0", "253:0", "512", bad_name.c_str(), lvm_uuid('A'), {"sda1"}));
+        const auto rep = ll::build_topology(s);
+        REQUIRE(rep.data_rows.size() == 2);
+        CHECK(rep.data_rows[0] == "topology|lvm_lv|l?v|" + std::string(32, 'A') + "|sda1|vg=v?g");
+    }
+    SECTION("volumes") {
+        auto s = sda_with_two_partitions();
+        s.mounts = yuzu::shared::mount_entries(std::string{"30 1 8:1 / /m\x7f"} + "p\xC3 rw - ex\x02t4 /dev/sda1 rw\n");
+        const auto rep = ll::build_volumes(s);
+        REQUIRE(rep.data_rows.size() == 1);
+        CHECK(rep.data_rows[0] == "volume|sda1|/m?p?|sda|ex?t4|1048576|sysfs");
+    }
+}
