@@ -626,6 +626,15 @@ TEST_CASE("device_ci v2: an escaped pipe stays inside its field and shifts no co
         CHECK(p.rows.at("volume")[0][1] == "[redacted]");
         CHECK(level_of(p, "volume") == "constrained");
     }
+    SECTION("a /media mount whose label holds a comma is redacted whole") {
+        // The Linux volumes row for a mount at /media/alice/My,Disk: the comma is not escaped.
+        in.volumes = cap("volume|sda1|/media/alice/My,Disk|sda|ext4|1048576|sysfs");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("volume").size() == 1);
+        CHECK(p.rows.at("volume")[0][1] == "[redacted],[redacted]");
+        CHECK(level_of(p, "volume") == "constrained");
+        CHECK(reason_of(p, "volume") == "agent:mount_points_redacted");
+    }
     SECTION("list rows: a pipe in the fc_hba model and in the iscsi target") {
         in.fc_hba = cap("fc_hba|0123456789abcdef|fedcba9876543210|Model\\|X|drv|sysfs|1|online");
         in.iscsi = cap("iscsi|iqn.2001-04.com.example:host1|tgt\\|a|192.0.2.10:3260|sysfs|x");

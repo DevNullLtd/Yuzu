@@ -1097,3 +1097,13 @@ TEST_CASE("linux rows: control and non-UTF-8 bytes in a name read as '?'", "[dis
         CHECK(rep.data_rows[0] == "volume|sda1|/m?p?|sda|ex?t4|1048576|sysfs");
     }
 }
+
+TEST_CASE("linux volumes: a mount whose name holds a comma is listed verbatim",
+          "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.mounts = yuzu::shared::mount_entries("30 1 8:1 / /media/alice/My,Disk rw - ext4 /dev/sda1 rw\n");
+    const auto rep = ll::build_volumes(s);
+    REQUIRE(rep.data_rows.size() == 1);
+    CHECK(rep.data_rows[0] == "volume|sda1|/media/alice/My,Disk|sda|ext4|1048576|sysfs");
+    CHECK(rep.level == dp::Level::Ok);
+}
