@@ -95,6 +95,7 @@
 #include "test_principal_lock_gate.hpp" // SqlFault: a REAL table moved aside in the throwaway DB
 #include "test_identity_revoke_fault.hpp" // IdentityRevokeFault, shared with the REST twin test
 #include "scope_engine.hpp"
+#include "exec_visible_facts.hpp" // authz::gather_exec_visible: service-token bundle reach
 #include "tag_store.hpp"
 #include "test_compliance_api_double.hpp" // ADR-0031 WS-A4: FnComplianceApi
 #include "test_device_api_double.hpp"
@@ -17036,6 +17037,13 @@ TEST_CASE("MCP get_device_live: a service-scoped token through the REAL scoped g
         row.output = "uptime_display|9d";
         store.store(row);
     }
+    // The minter holds the two pairs the per-device gates ask, fleet-wide, so only the service
+    // tag decides which device the token reaches.
+    REQUIRE(r.rbac.create_role({"LiveMinter2146", "", false, 0}).has_value());
+    for (const auto& [sec, op] : std::vector<std::pair<const char*, const char*>>{
+             {"GuaranteedState", "Read"}, {"Execution", "Execute"}})
+        REQUIRE(r.rbac.set_permission({"LiveMinter2146", sec, op, "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "mina", "LiveMinter2146"}).has_value());
     const auto token = r.mint("mina", "A", "operator"); // service-scoped to A, operator tier
     const auto call_as = [&](const std::string& agent) {
         return ts.call_raw("POST", live_req(live_args(agent, "uptime")),
@@ -17062,6 +17070,244 @@ TEST_CASE("MCP get_device_live: a service-scoped token through the REAL scoped g
         CHECK(out->status == 403);
         CHECK(probe.calls == 0);
         CHECK(live_domain_rows(ts).empty());
+    }
+}
+
+// ── the minting account bounds a service-scoped token on the MCP device tools ─────────────
+
+TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, execute_bundle and "
+          "get_device_live do nothing the minting account cannot do now",
+          "[pg][mcp][integration][scope][minter]") {
+    yuzu::MetricsRegistry metrics; // before the rig: AuthManager keeps a pointer to it
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig r{db.dsn()};
+    r.auth_mgr.set_metrics_registry(&metrics);
+    const auto refused = [&](const std::string& reason) {
+        return metrics.counter("yuzu_auth_service_token_minter_refused_total", {{"reason", reason}})
+            .value();
+    };
+    yuzu::server::ResponseStore store{r.pool};
+    REQUIRE(store.is_open());
+    yuzu::server::QuarantineStore quarantine{r.pool};
+    REQUIRE(quarantine.is_open());
+    REQUIRE(r.tags.set_tag("a1", "env", "prod").has_value());
+    // Every pair the five tools ask of the minting account, in one role the sections assign or not.
+    REQUIRE(r.rbac.create_role({"McpDeviceMinter", "", false, 0}).has_value());
+    for (const auto& [sec, op] :
+         std::vector<std::pair<const char*, const char*>>{{"Tag", "Write"},
+                                                          {"Tag", "Delete"},
+                                                          {"Security", "Execute"},
+                                                          {"Execution", "Execute"},
+                                                          {"GuaranteedState", "Read"}})
+        REQUIRE(r.rbac.set_permission({"McpDeviceMinter", sec, op, "allow"}).has_value());
+    // The seeded ITServiceOwner ceiling holds no Security pair, so a service-scoped token cannot
+    // quarantine by default. Widened here so quarantine_device reaches the minting account check.
+    REQUIRE(r.rbac.set_permission({"ITServiceOwner", "Security", "Execute", "allow"}).has_value());
+
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    appr.create_tables();
+    LivePollSeamGuard poll_seam{2, 1};
+    LiveDispatchProbe probe;
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.response_store_for_test = &store;
+    ts.tag_store_for_test = &r.tags;
+    ts.quarantine_store_for_test = &quarantine;
+    ts.approval_manager_for_test = &appr;
+    ts.rbac_store_for_test = &r.rbac;
+    // The REAL per-device gate and service-token ceiling, as server.cpp binds them.
+    ts.scoped_perm_fn_for_test = [&](const httplib::Request& req, httplib::Response& res,
+                                     const std::string& sec, const std::string& op,
+                                     const std::string& agent) {
+        return r.auth->require_scoped_permission(req, res, sec, op, agent);
+    };
+    ts.scoped_gate_fn_for_test = [&](const httplib::Request& req, httplib::Response& res,
+                                     const std::string& sec, const std::string& op,
+                                     const std::string& agent) {
+        return r.auth->require_scoped_permission_outcome(req, res, sec, op, agent);
+    };
+    ts.service_ceiling_fn_for_test = [&](const httplib::Request& req, httplib::Response& res,
+                                         const auth::Session& session, const std::string& sec,
+                                         const std::string& op,
+                                         yuzu::server::live::CeilingWrite write) {
+        return r.auth->service_ceiling_pair(
+            req, res, session, sec, op, write == yuzu::server::live::CeilingWrite::kWriteResponse);
+    };
+    // `execute_bundle` also has the dispatch reach behind its scoped gate: the production
+    // gathering ServerImpl::derive_exec_visible forwards to, over the rig's real stores.
+    ts.caller_fn_for_test = [&](const auth::Session& s) {
+        return yuzu::server::DispatchCaller{
+            .principal = s.username,
+            .principal_role = "user",
+            .exec_visible = yuzu::server::authz::gather_exec_visible(s, {.auth_mgr = r.auth_mgr,
+                                                                         .rbac = &r.rbac,
+                                                                         .mgmt = &r.mgmt,
+                                                                         .tags = &r.tags,
+                                                                         .metrics = &metrics})};
+    };
+    ts.start_with_dispatch(probe.fn(), "operator");
+    {
+        yuzu::server::StoredResponse row;
+        row.instruction_id = "live-cmd-1";
+        row.agent_id = "a1";
+        row.status = 1;
+        row.output = "uptime_display|9d";
+        store.store(row);
+    }
+    // MCP admission needs a tiered token. `operator` serves every tool but quarantine_device,
+    // which only `supervised` may use; delete_tag and quarantine_device also need an approval.
+    const auto operator_token = r.mint("mina", "A", "operator");
+    const auto supervised_token = r.mint("mina", "A", "supervised");
+    const auto call = [&](const std::string& tool, const std::string& arguments,
+                          const std::string& token) {
+        auto res =
+            ts.call_raw("POST",
+                        R"({"jsonrpc":"2.0","method":"tools/call","id":10335,"params":{"name":")" +
+                            tool + R"(","arguments":)" + arguments + "}}",
+                        {{"Authorization", "Bearer " + token}});
+        REQUIRE(res);
+        return res;
+    };
+    // The approval ticket is minted, approved and recalled, so the tool's own gate decides.
+    const auto approved_call = [&](const std::string& tool, const std::string& arguments,
+                                   const std::string& token) {
+        const auto first = nlohmann::json::parse(call(tool, arguments, token)->body);
+        REQUIRE(first.contains("error"));
+        REQUIRE(first["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+        const auto id = first["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(appr.approve(id, "reviewer-bob", "ok"));
+        auto with_ticket = nlohmann::json::parse(arguments);
+        with_ticket["approval_id"] = id;
+        return call(tool, with_ticket.dump(), token);
+    };
+    const auto set_tag = [&] {
+        return call("set_tag", R"({"agent_id":"a1","key":"role","value":"web"})", operator_token);
+    };
+    const auto delete_tag = [&] {
+        return approved_call("delete_tag", R"({"agent_id":"a1","key":"env"})", operator_token);
+    };
+    const auto quarantine_device = [&] {
+        return approved_call("quarantine_device", R"({"agent_id":"a1","reason":"sus"})",
+                             supervised_token);
+    };
+    const auto bundle = [&] {
+        return call("execute_bundle",
+                    R"({"agent_id":"a1","steps":[{"plugin":"os_info","action":"uptime"}]})",
+                    operator_token);
+    };
+    const auto live = [&] {
+        return call("get_device_live", live_args("a1", "uptime"), operator_token);
+    };
+    const auto nothing_written_or_sent = [&] {
+        CHECK(tag_val(r.tags, "a1", "role").empty());
+        CHECK(tag_val(r.tags, "a1", "env") == "prod");
+        const auto status = quarantine.get_status("a1");
+        REQUIRE(status.has_value());
+        CHECK_FALSE(status->has_value());
+        CHECK(probe.calls == 0);
+    };
+    const auto check_refused = [&](const std::string& reason) {
+        using Tool = std::function<std::unique_ptr<httplib::Response>()>;
+        for (const auto& [name, tool] :
+             std::vector<std::pair<const char*, Tool>>{{"set_tag", set_tag},
+                                                       {"delete_tag", delete_tag},
+                                                       {"quarantine_device", quarantine_device},
+                                                       {"get_device_live", live}}) {
+            INFO(name);
+            const auto res = tool();
+            CAPTURE(res->body);
+            CHECK(res->status == 403);
+            const auto body = nlohmann::json::parse(res->body);
+            CHECK(body.value("error", nlohmann::json::object()).value("reason", "") == reason);
+        }
+        CHECK(live_domain_rows(ts).empty());
+        // The bundle answers with the same scoped gate as its REST twin, and reaches no device.
+        const std::string counted =
+            reason == "minter_grant_missing" ? "grant_missing" : "account_inactive";
+        const auto before = refused(counted);
+        const auto res = bundle();
+        CAPTURE(res->body);
+        CHECK(res->status == 403);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.value("error", nlohmann::json::object()).value("reason", "") == reason);
+        CHECK(refused(counted) == before + 1.0);
+        nothing_written_or_sent();
+    };
+
+    SECTION("the minting account does not hold the pairs") {
+        check_refused("minter_grant_missing");
+    }
+    SECTION("the minting account is removed though its grants survive") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());
+        REQUIRE(r.auth_mgr.remove_user("mina"));
+        check_refused("minter_account_inactive");
+    }
+    SECTION("the minting account's grants cannot be read: the bundle answers a retryable 503") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());
+        {
+            yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            yuzu::server::pg::PgResult renamed{
+                PQexec(conn.get(),
+                       "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone")};
+            REQUIRE(renamed.ok());
+        }
+        const auto res = bundle();
+        CAPTURE(res->body);
+        CHECK(res->status == 503);
+        const auto error =
+            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK_FALSE(error.contains("permission"));
+        CHECK(refused("read_degraded") == 1.0);
+        CHECK(probe.calls == 0);
+    }
+    SECTION("the minting account cannot be read: set_tag answers a retryable 503") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());
+        yuzu::test::AuthDbPg accounts;
+        {
+            yuzu::server::pg::PgConn conn{PQconnectdb(accounts.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            yuzu::server::pg::PgResult renamed{
+                PQexec(conn.get(), "ALTER TABLE auth.users RENAME TO users_gone")};
+            REQUIRE(renamed.ok());
+        }
+        r.auth_mgr.set_auth_db(accounts.get());
+        // Unbinds before `accounts` is destroyed, also when a REQUIRE unwinds.
+        const struct AuthDbUnbind {
+            decltype(r.auth_mgr)& mgr;
+            ~AuthDbUnbind() { mgr.set_auth_db(nullptr); }
+        } unbind{r.auth_mgr};
+        const auto res = set_tag();
+        CAPTURE(res->body);
+        CHECK(res->status == 503);
+        const auto error =
+            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        CHECK(error.value("message", "") ==
+              "authorization store degraded, cannot verify the token minter's authority");
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK(refused("read_degraded") == 1.0);
+        nothing_written_or_sent();
+    }
+    SECTION("control: an active minting account that holds them is admitted") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());
+        CHECK(set_tag()->status == 200);
+        CHECK(tag_val(r.tags, "a1", "role") == "web");
+        CHECK(delete_tag()->status == 200);
+        CHECK(tag_val(r.tags, "a1", "env").empty());
+        CHECK(quarantine_device()->status == 200);
+        const auto status = quarantine.get_status("a1");
+        REQUIRE(status.has_value());
+        CHECK(status->has_value());
+        CHECK(probe.calls == 1); // the isolation command
+        const auto sent = bundle();
+        CAPTURE(sent->body);
+        CHECK(sent->status == 200);
+        CHECK_FALSE(nlohmann::json::parse(sent->body).contains("error"));
+        CHECK(probe.calls == 2);
+        CHECK(live()->status == 200);
+        CHECK(probe.calls == 3);
     }
 }
 
@@ -33259,6 +33505,11 @@ TEST_CASE("MCP execute_bundle: a service-scoped token clears the Execution:Execu
     const auto configure = [&](McpTestServer& ts) {
         ts.response_store_for_test = &store;
         ts.mock_token_scope_service = "payments";
+        ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                        const std::string&, const std::string&,
+                                        const std::string&) {
+            return true;
+        };
         ts.caller_fn_for_test = [](const auth::Session&) -> yuzu::server::DispatchCaller {
             std::unordered_set<std::string> s{"agent-A"};
             return yuzu::server::DispatchCaller{.exec_visible = yuzu::server::authz::VisibleSet{s},
@@ -33326,6 +33577,29 @@ TEST_CASE("MCP execute_bundle: a service-scoped token clears the Execution:Execu
         });
         auto res = ts.call(call_bundle);
         REQUIRE(res);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an unwired per-device gate refuses a service-scoped token (fail closed)") {
+        McpTestServer ts;
+        configure(ts);
+        ts.scoped_perm_fn_for_test = {};
+        ts.service_ceiling_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                            const auth::Session&, const std::string&,
+                                            const std::string&, yuzu::server::live::CeilingWrite) {
+            return yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        int dispatched = 0;
+        ts.start_with_dispatch(
+            [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                const std::string&, const std::unordered_map<std::string, std::string>&,
+                const std::string&,
+                const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+                ++dispatched;
+                return {.sent = 1, .command_id = "cmd"};
+            });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(res->body.find("scope gate not configured") != std::string::npos);
         CHECK(dispatched == 0);
     }
     SECTION("an ordinary session never asks the ceiling and its steps are not flagged") {
@@ -74901,6 +75175,68 @@ TEST_CASE("MCP file search job: a service-scoped token is refused on all four to
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
         CHECK(fakes.calls.empty());
+    }
+}
+
+// A service-scoped session is never streamed. This harness's permission gate admits the session;
+// production's refuses it today, so this pins the handler's own refusal, not a path a token can
+// reach.
+TEST_CASE("MCP streamed POST: a service-scoped session is answered with plain JSON and holds no "
+          "stream",
+          "[pg][mcp][integration][execute][bridge][2f][3b][minter]") {
+    namespace smcp = yuzu::server::mcp;
+
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+    yuzu::server::ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+    yuzu::MetricsRegistry metrics;
+    smcp::McpSessionRegistry sessions{smcp::McpSessionRegistry::Config{}, {}, &metrics};
+    smcp::McpStreamBridge bridge{&bus, &sessions, &metrics};
+    yuzu::server::detail::StreamBudget budget{
+        yuzu::server::detail::StreamBudget::Config{.global_cap = 4}};
+
+    McpTestServer ts;
+    ts.execution_tracker_for_test = &tracker;
+    ts.session_registry_for_test = &sessions;
+    ts.metrics_for_test = &metrics;
+    ts.stream_budget_for_test = &budget;
+    auto dispatch =
+        [](const std::string&, const std::string&, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&,
+           const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        return {.sent = 2, .command_id = "cmd-svc-stream"};
+    };
+    const auto call = [&](const std::string& scope) {
+        ts.mock_token_scope_service = scope;
+        auto binding = test_user_binding("operator");
+        binding.token_scope_service = scope;
+        auto minted = sessions.mint(binding);
+        REQUIRE(minted.ok);
+        REQUIRE(sessions.stream_for(minted.session_id, binding) != nullptr);
+        auto res = ts.call_raw(
+            "POST",
+            R"({"jsonrpc":"2.0","method":"tools/call","id":960,"params":{"name":"execute_instruction",)"
+            R"("arguments":{"plugin":"os_info","action":"version"},)"
+            R"("_meta":{"progressToken":"tok-svc"}}})",
+            {{"Mcp-Session-Id", minted.session_id}, {"Accept", "text/event-stream"}});
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return res;
+    };
+    ts.start_with_dispatch(dispatch, "operator");
+    ts.mcp.set_stream_bridge(&bridge);
+
+    SECTION("a service-scoped call holds no stream") {
+        auto res = call("printers");
+        CHECK(res->get_header_value("Content-Type") == "application/json");
+        CHECK(res->body.find("cmd-svc-stream") != std::string::npos);
+        CHECK(budget.active() == 0);
+    }
+    SECTION("control: a session with no service scope is streamed") {
+        auto res = call("");
+        CHECK(res->get_header_value("Content-Type") == "text/event-stream");
     }
 }
 

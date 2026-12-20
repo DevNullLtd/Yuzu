@@ -711,6 +711,9 @@ TEST_CASE("sle erase: a service-scoped token through the real gate drops the dev
         REQUIRE(r.mgmt.add_member(g, "svc-dev").has_value());
     REQUIRE(r.mgmt.add_member(edge, "other-dev").has_value());
     REQUIRE(r.mgmt.add_member(edge, "untagged-dev").has_value());
+    // The token is bounded by what its minter can do now: the minting administrator holds the
+    // RBAC role (which carries Decommission:Delete), not only the account's legacy admin role.
+    REQUIRE(r.rbac.assign_role({"user", "minter", "Administrator"}).has_value());
 
     const auto token = r.mint_service_token("printers");
 

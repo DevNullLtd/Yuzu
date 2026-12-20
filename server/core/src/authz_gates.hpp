@@ -109,7 +109,9 @@ enum class GateFailure : std::uint8_t {
     Forbidden,       ///< 403 — a real deny: the management-group axis
                      ///< returned a genuine `ListReadDecision::DenyAll` (no
                      ///< grant; a FAILED read is `Degraded`, see below and
-                     ///< `ListReadAuthorization::read_failed` in rbac_store.hpp).
+                     ///< `ListReadAuthorization::read_failed` in rbac_store.hpp),
+                     ///< or one of the gate's caller-class or service-token
+                     ///< refusals (such as a minting account that is not active).
     Degraded,        ///< 503 — infrastructure unavailable, retryable: a
                      ///< null/not-open RBAC store, a read that failed inside
                      ///< the list-read check (`read_failed`: the global-grant,
@@ -119,7 +121,8 @@ enum class GateFailure : std::uint8_t {
                      ///< or a degraded/failed query), or, for a service-scoped
                      ///< token, the ITServiceOwner ceiling read failing
                      ///< (`service_ceiling_check` returned Degraded; a
-                     ///< DEFINITIVE ceiling deny is Forbidden).
+                     ///< DEFINITIVE ceiling deny is Forbidden), or the
+                     ///< minting account's state being unreadable.
     InvariantViolated, ///< 500, not retryable: an admit that would have handed a
                        ///< service-scoped session unrestricted authority.
 };
@@ -151,9 +154,26 @@ stale_view_unreliable(const std::expected<VisibleSet, GateFailure>& answer) {
 enum class UnrestrictedRefusalGate : std::uint8_t { kFleetRead, kListRead };
 enum class UnrestrictedRefusalSite : std::uint8_t { kEngineEntry, kPostcondition };
 
-/// Describe the counter and zero-seed its four closed series, so the family exists on a healthy
-/// server and `increase()` sees the first refusal. Called once at server start.
+/// Which refusal text `AuthRoutes::refuse_service_minter` writes for a definitive verdict.
+enum class MinterRefusalForm : std::uint8_t {
+    kGate,      ///< the per-device and fleet-read gates
+    kAllowList, ///< require_permission's allow-list branch (fleet-wide form, no device)
+};
+
+/// Describe and zero-seed three counters, so each family exists on a healthy server and
+/// `increase()` sees the first refusal: the unrestricted-authority refusal (four closed series),
+/// `yuzu_auth_service_token_minter_refused_total{reason}` (three: grant_missing,
+/// account_inactive, read_degraded) and
+/// `yuzu_auth_service_token_minter_reach_refused_total{reason}` (two: account_inactive,
+/// read_degraded). Called once at server start.
 void seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics);
+
+/// Count one dispatch-reach computation that found the account that created a service-scoped
+/// token deactivated, removed (`account_inactive`) or unreadable (`read_degraded`), under
+/// `yuzu_auth_service_token_minter_reach_refused_total{reason}`. A separate family from the gates'
+/// refusal counter: a request refused at a gate also computes its reach, and one request must not
+/// count twice under one name. A null registry counts nothing.
+void count_minter_reach_refused(yuzu::MetricsRegistry* metrics, const char* reason);
 
 /// Move-only witness over an already-composed `VisibleSet` — the product of
 /// `AuthRoutes::require_fleet_read`. `in_scope`/`filter` are the only

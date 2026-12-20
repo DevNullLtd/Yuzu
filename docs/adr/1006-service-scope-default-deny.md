@@ -60,6 +60,9 @@ single-axis (it answers "does this role/principal hold this permission",
 nothing about service scope) — composing the second axis is
 `AuthRoutes`'s job, not `RbacStore`'s.
 
+A further bound sits beside the two axes and only ever refuses: what the
+account that created the token can do. See "Update (2026-12-13)" below.
+
 ### Default-deny: the seeded-empty allow-list
 
 `AuthRoutes::require_permission`'s service-scoped branch (`auth_routes.cpp`)
@@ -340,3 +343,82 @@ retired. Two corrections to this ADR's own text, found while implementing:
 
 Ranked backlog, prioritization reasoning, and the migration checklist for
 subsequent routes: `docs/security-reviews/service-scope-phase2-migrations-2026-08.md`.
+
+## Update (2026-12-13): the minting account bounds the token
+
+**Ruling.** A service-scoped token may do to a device only what the account
+that created it (the minting account) can do to that device at the time of
+the request, and never more than the `ITServiceOwner` ceiling. The ceiling
+and the service tag confine the token from the service side; the minting
+account is a further bound that only refuses and never adds authority.
+
+**One decision.** `server/core/src/service_minter_authority.{hpp,cpp}` holds
+`minter_account_state` (is the minting account active) and
+`service_minter_check` (account state first, then the grant). The order means
+a missing-grant refusal always concerns an active account, so granting the
+pair to it would admit, unless an explicit deny applies. Extend these two
+functions; do not add a second rule at a route. Dispatch reach derives the grant
+half separately (`gather_exec_visible` in `exec_visible_facts.{hpp,cpp}`, then
+`compose_exec_visible`), so a new minter restriction goes into
+`minter_account_state`, or into both `service_minter_check` and
+`compose_exec_visible`.
+
+**Which account is active.**
+
+| Minting principal | Active when | Refused (`403`) | `503` |
+|---|---|---|---|
+| Local-style username | the accounts table has an active row (`AuthManager::get_user_role`) | no such active account | the account store cannot be read |
+| `oidc:` or `saml:` identity | its linked SCIM record is active, or the server holds no SCIM record for it (never linked, or SCIM is not enabled) | the linked record is deactivated, or was hard-deleted | the SCIM read fails |
+| `engine:` principal or empty | never | always | |
+
+The SSO row is the token-issuance gate's own decision (`decide_issuance`).
+Treating an SSO identity with no SCIM record as active is an owner ruling.
+
+**Grant.** `RbacStore::check_scoped_permission_checked` on the minting
+account: a fleet-wide grant, group-held roles, management-group grants and
+deny precedence, by the same rules as for that account's own requests. A JIT
+elevation is not consulted.
+
+**Where it applies.**
+
+- `require_scoped_permission`: last, after the ceiling and the service tag.
+  The account must be active and hold the pair for that device.
+- `require_fleet_read`: after the ceiling, the account must be active. Its
+  grants are applied by `authorize_list_read` on the same account.
+- `require_permission`'s allow-list branch: both halves in the fleet-wide
+  form. Unreachable while `kServiceScopeGlobalSafe` is empty.
+- Dispatch reach (`derive_exec_visible` / `compose_exec_visible`): the
+  service's tagged agents intersected with the agents the minting account can
+  `Execution:Execute` on; empty when the account is not active or cannot be
+  read, when the service tags cannot be read, or when RBAC enforcement is off;
+  a failed grant read never widens it.
+- The dispatch chokepoint decides each command's own pair on the minting
+  account's fleet-wide grant, plus the ceiling on bundle steps.
+
+The check is made at these places, not when the session is built.
+
+**Answers.** A missing grant at the per-device gate is `403`
+`reason=minter_grant_missing` and names the permission (a fleet-read route
+answers a grant refusal the ordinary way, with no `reason` and no count here).
+An account that is not active is `403` `reason=minter_account_inactive` and
+names none. A failed read is `503` with `retry_after_ms` 5000. Gate refusals
+are counted in `yuzu_auth_service_token_minter_refused_total{reason}`.
+
+**Limits.**
+
+- For an SSO identity treated as active (no SCIM record; with SCIM not
+  enabled, every SSO identity, whatever records remain), removing the person at
+  the identity provider does not by itself stop the token. Revoke the token.
+- Group memberships taken from the identity provider are as of the account's
+  last sign-in.
+- A service-scoped token's `GET /api/v1/events` or `GET /sse/executions/{id}`
+  stream is re-checked while it is held, as every such stream is for any
+  caller (see "SSE stream revalidation and lifetime" in
+  `docs/executions-history-ladder.md`); a revoked or expired token or an
+  inactive minting account closes it. The MCP streamed `POST` of
+  `execute_instruction` is never streamed for a service-scoped session, and
+  the tool's `Execution:Execute` gate refuses one today. A software export
+  already being served is not re-checked; it ends within 900 seconds.
+
+**Cost.** A service-scoped request that reaches the check pays one uncached
+account read; the grant half uses the `RbacStore` caches where they apply.

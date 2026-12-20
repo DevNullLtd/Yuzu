@@ -357,12 +357,14 @@ has the same effect:
 - **Open event streams close on their own, within a bound.** A `GET /events`,
   `GET /api/v1/events` or `GET /sse/executions/{id}` stream that was already open is rechecked while
   it is held. When its credential has been revoked it ends with a `stream-closed` event
-  (`reason=credential_revoked`). The bound is stated once, in "SSE stream revalidation and lifetime"
+  (`reason=credential_revoked`). A service-scoped token's stream also closes when the
+  account that created it stops being active. The bound is stated once, in "SSE stream revalidation and lifetime"
   in [`docs/executions-history-ladder.md`](../executions-history-ladder.md); no restart is needed
   unless the database was unreachable around the deprovision, when a recheck may be parked and the
   stream can stay open for about 150 seconds or longer: then restart or drain the replica that holds it.
   The MCP stream is rechecked on its own pump. A credential the deprovision does not revoke (the
-  carve-outs and residuals described in this guide) keeps its stream open and able to reconnect.
+  carve-outs and residuals described in this guide) keeps its stream open and able to reconnect,
+  except a service-scoped token, whose stream closes once its creating account is inactive.
   To check a deprovision:
   1. Confirm the SCIM call answered `2xx`.
   2. Verify that the user's reconnect is refused (`401`). If they had one of these three streams
@@ -849,7 +851,12 @@ enforcement is off; if the grant read is unavailable the answer is `503` with
 If the person is later re-added in the IdP, the same SCIM resource is
 reactivated (`active: true`): the account comes back, any lockout state is
 cleared, but **MFA is not restored** — they will re-enroll TOTP the next
-time they sign in. Reactivation first removes any session the account still has
+time they sign in. Before the account is active again, Yuzu revokes the API
+tokens and sessions of the account and of its linked `oidc:`/`saml:`
+identities (a `POST /Users` that revives a removed account covers the account's
+own). If that revoke cannot complete, the account stays inactive and the request
+fails: `500` when the linked identities cannot be read or the revoke does not
+persist, `503` when the API token store is unavailable. Reactivation first removes any session the account still has
 (also when the account is already active, for example on an IdP retry after a
 failed mirror write, which signs the user out again). If that removal does not
 persist, Yuzu answers `500`, the account stays inactive and the IdP must retry;
@@ -941,7 +948,8 @@ and now also carry `Retry-After: 2`.
 | `DELETE` of an active user whose mirror write (`set_active(false)`) failed after the Yuzu account was removed | `204` when the mapping removal and the second sweep persist; otherwise `500` (`failed to persist the deactivated state`, audit `scim.user.deleted` `failure`, detail `auth account deactivated but scim_resource mirror write failed; ` then the first revoke's detail, when the mapping re-read or removal failed too; or the sweep's `500` `partial` with `mapping_removed=true`) | none | `scim.user.deleted` `success` on the `204`, with the detail prefix `mirror_write_failed=true mapping_removed_instead=true` when this request removed the mapping; otherwise as stated | none | The mapping is removed by the `DELETE` itself (an orphaned link also refuses the issuance gate; logged at error level) and the second sweep runs. When the re-read finds the mirror inactive (a lost acknowledgement) the mapping is kept. The owner flag and the erasure hook run on every arm. A `500` after the account is removed and the mapping removed does not converge: the retry answers `404`. A mapping already gone because a duplicate `DELETE` finished first is a `204`. The `204` after a lost acknowledgement carries no marker, only a warning in the server log. |
 | `DELETE` of a user that a concurrent `PUT`/`PATCH` `active:true` revived before the conditional mapping delete matched a row (or, after a failed mirror write, moved the resource's version) | `409` (`resource was reactivated during the delete`) | none | `scim.user.deleted`, `failure`, detail `reactivated_during_delete=true` followed by the revoke detail | none | The mapping and the revived user stay; no erasure runs. Retry the `DELETE` if the user should still be removed. |
 | Same, on `POST /Users` with `active:false` (#4772) | `500` for a token step that did not persist, with audit `scim.user.provisioned` `partial`; when the principal set is only the local username, a session delete that did not persist is not a failure unless the account removal's own session wipe also fails (the backstop marker `session_leg_backstopped=true` is noted with `sessions_db_error=true`) (`500`, audit `failure`, `account deactivated; durable session wipe failed`) | none | as stated | as above | The account already exists and is mapped, so a retry meets `409`. Reconcile: `GET` the user, then `PATCH` `active:false`. |
-| The durable session wipe that runs before a reactivation did not persist (`PATCH`/`PUT` `active:true`, or a `POST` that revives a removed account) | `500` (`failed to reactivate the underlying account`; on a `POST` revive, `failed to revive the underlying account`) | none | `scim.user.reactivated` `failure` (`scim.user.provisioned` `failure` for the `POST` revive), no detail | none; `yuzu_auth_session_store_degrade_total{op}` moves when the cause is a store outage, and `YuzuSessionStoreDegraded` can fire | Retry. The account is still inactive and the SCIM mirror is unchanged. Configure the connector to retry a `500`. |
+| The durable session wipe that runs before a reactivation did not persist (`PATCH`/`PUT` `active:true`, or a `POST` that revives a removed account) | `500` (`failed to reactivate the underlying account`; on a `POST` revive, `failed to revive the underlying account`) | none | `scim.user.reactivated` `failure` (`scim.user.provisioned` `failure` for the `POST` revive), detail only what the revoke removed (`credentials_revoked=true api_tokens_revoked=<n> ...`) | none; `yuzu_auth_session_store_degrade_total{op}` moves when the cause is a store outage, and `YuzuSessionStoreDegraded` can fire. Reached only when the revoke in the row below succeeded and the store failed afterwards | Retry. The account is still inactive and the SCIM mirror is unchanged. Configure the connector to retry a `500`. |
+| The credential revoke that runs before a reactivation could not complete (`PATCH`/`PUT` `active:true`, or a `POST` that revives a removed account); the account stays inactive | `500` (`failed to resolve linked identities`, or `failed to revoke <API tokens \| sessions \| API tokens and sessions> before reactivation`); `503` (`credential store unavailable`) when the API token store is unavailable | none | `scim.user.reactivated` (`scim.user.provisioned` for the `POST` revive) `failure`, detail `identity_link_resolution_failed`, `api_token_store_unavailable`, or the revoke summary | none for the token leg; a failed session leg moves `yuzu_auth_session_store_degrade_total{op}` (`YuzuSessionStoreDegraded`) | Retry. |
 | Resource does not exist | `404` | none | none | none | Treat as gone. |
 | Provenance or role refusal (account not created by SCIM, or role other than `user`) | `404` | none | `scim.user.provenance_denied` (`denied`) | `yuzu_scim_provenance_denied_total` | Stop. This is a refusal, not a fault. |
 | Duplicate `userName` or `displayName` | `409` (`scim_type=uniqueness`) | none | `denied` on the create or update action | none | Update the existing resource instead. On `POST /Groups` the members are resolved before the duplicate check, so while the store is faulting a duplicate whose members cannot be resolved answers `503` rather than `409`; the retry then meets the `409`. |
@@ -1157,8 +1165,15 @@ linked SCIM resource is deactivated, or whose link points at a resource that no
 longer exists, cannot issue a token either (`403 token issuance refused`). A
 deactivated resource admits issuance again as soon as SCIM reactivates it; an
 orphaned link (the resource was deleted) stays refused until the identity logs
-in again and the login re-links it to a live resource. When SCIM is disabled
-the check admits.
+in again and the login re-links it to a live resource. Before it re-links, that
+login revokes the identity's API tokens and ends its sessions (audit
+`auth.sso.relink_revoke`); if the revoke fails, the sign-in is refused, the link
+is not moved and the next sign-in tries again (`auth.oidc_login_failed` or
+`auth.saml_login_failed`, `reason=relink_revoke_failed`). The revoke also runs
+again at each later sign-in for as long as the write of the link itself keeps
+failing. When SCIM is disabled the check admits.
+
+**A single-sign-on identity with no SCIM record counts as active for a service-scoped token.** The same check decides whether the account that created a service-scoped API token is still active (the token is bounded by that account: see [Service-Scoped Tokens](authentication.md#service-scoped-tokens)). A linked SCIM record that is deactivated or deleted refuses the token. An `oidc:` or `saml:` identity the server holds no SCIM record for (never linked, or SCIM not enabled, where every such identity qualifies whatever records remain) is treated as active. Removing that person at the identity provider therefore does not by itself stop their service-scoped tokens: revoke them (an administrator can list every owner's tokens under **Tokens and principals**, `/access/tokens`, and revoke with `DELETE /api/v1/tokens/{token_id}`).
 
 **What a browser session can still do.** A cookie, OIDC or SAML session is not
 rechecked under the lock. A session that another replica has just ended can
@@ -1312,8 +1327,8 @@ below for how the latter six fit together):
 
 - `yuzu_scim_saml_link_write_failures_total` (counter, no labels) — bumps
   when a SAML login's identity-link write **or** its D2 login-observation
-  write fails (a ScimStore outage during the login window). The login
-  itself always succeeds; both writes are fail-OPEN by design. A sustained
+  write fails (a ScimStore outage during the login window). A failed write
+  does not fail the login; both writes are fail-OPEN by design. A sustained
   non-zero rate means SAML identities are silently not linking, **and**
   D2's own detection is blind for those logins, during that window;
   correlate with ScimStore/Postgres health.
@@ -1385,7 +1400,7 @@ SAML login is recorded as a durable observation, including one whose
 NameID `Format` isn't linkable (see the NameID-Format contract above) —
 this is what makes both signals below possible.
 
-**Login-time signals (fire immediately; the login still succeeds).** For a
+**Login-time signals (fire immediately; only `link_lookup_failed` refuses the sign-in).** For a
 **stable**-Format NameID, the login-time link attempt already runs the
 active-`externalId` lookup, so a failure to link is caught right away:
 
@@ -1399,10 +1414,13 @@ active-`externalId` lookup, so a failure to link is caught right away:
   stale `externalId` data in SCIM, a more actionable misconfiguration than
   ordinary IdP/SCIM drift).
 - `auth.saml.link_lookup_failed` (audit, `result=failure`,
-  `reason=scim_store_unavailable`) fires when the lookup itself couldn't
-  be answered (a `ScimStore`/Postgres blip) — distinct from the above so a
-  store outage is never misread as "this identity has no matching SCIM
-  user." Counted by `yuzu_scim_saml_link_lookup_failures_total`.
+  `reason=scim_store_unavailable`) fires when a read that decides the link
+  couldn't be answered (a `ScimStore`/Postgres blip) — distinct from the
+  above so a store outage is never misread as "this identity has no matching
+  SCIM user." Counted by `yuzu_scim_saml_link_lookup_failures_total`. The
+  sign-in is refused (`auth.saml_login_failed`,
+  `reason=identity_link_read_failed`) and the user retries; OIDC refuses the
+  same way (`auth.oidc_login_failed`).
 
 **Deprovision-time tripwire.** `yuzu_scim_deprovision_saml_unlinked_total`
 fires when a deprovisioned resource has **zero** linked SAML identities but

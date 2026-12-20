@@ -31,12 +31,14 @@
 #include "step_up_gate.hpp"
 #include "stream_attach.hpp"
 #include "oidc_principal.hpp" // oidc_principal_id — ADR-2001 §5 single principal-string builder
+#include "deprovision_revoke.hpp" // revoke_deprovision_credentials (orphaned-link repoint)
 #include "oidc_scim_link.hpp" // link_oidc_login_to_scim — ADR-2001 §2/D2 login-site orchestration
 #include "password_policy.hpp" // #5342 — password_exceeds_max (the /login max)
 #include "principal_class.hpp"
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial — the unified A4 denial wrapper (#1470)
 #include "saml_principal.hpp"  // saml_principal_id / is_valid_saml_component — ADR-2001 PR4a
 #include "saml_scim_link.hpp"  // link_saml_login_to_scim — ADR-2001 PR4a login-site orchestration
+#include "service_minter_authority.hpp" // authz::service_minter_check: the minting account's bound
 #include "service_scope_policy.hpp" // authz::service_scope_global_safe — #2298 PR 3 default-deny table
 #include "session_store.hpp" // LocalMfaProof: the verified {generation, instant} a mint or stamp carries (#6079)
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for the audit-failure warn
@@ -509,9 +511,11 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
 
         if (!api_token.scope_service.empty()) {
             // A service-scoped token is capped at the user floor regardless of
-            // the minter's live role — ITServiceOwner (an RBAC grant, resolved
-            // elsewhere) is the sole authority ceiling for such a token, never
-            // the minter's legacy role. require_admin() already denies every
+            // the minter's live role: its authority is resolved by the gates, not
+            // here. ITServiceOwner (an RBAC grant) is the ceiling, and the gates
+            // also require the minting account to be active and to hold the pair
+            // under RBAC. The minter's legacy role never adds authority.
+            // require_admin() already denies every
             // service-scoped token outright on token_scope_service alone
             // (below, pre-dating this cap) — the exposure this closes is the
             // OTHER consumers of role/effective_role() that have no such
@@ -739,6 +743,33 @@ auth::CredentialCheck AuthRoutes::engine_credential_state(const ApiToken& token,
         return R::kIndeterminate;
     }
     return R::kRevoked; // unreachable — fail closed on a future enum value
+}
+
+bool AuthRoutes::revoke_before_relink(const httplib::Request& req, const std::string& principal) {
+    constexpr const char* kAction = "auth.sso.relink_revoke";
+    if (!api_token_store_ || !api_token_store_->is_open()) {
+        spdlog::error("ADR-2001: no usable API token store, so the orphaned identity link of "
+                      "'{}' is not repointed",
+                      ::yuzu::log_key_token(principal));
+        audit_log_for_principal(req, kAction, "failure", principal, "user", "User", principal,
+                                "reason=api_token_store_unavailable");
+        return false;
+    }
+    const auto revoked = revoke_deprovision_credentials(*api_token_store_, auth_mgr_, {principal});
+    std::string detail = "reason=orphaned_link_reprovisioned;api_tokens_revoked=" +
+                         std::to_string(revoked.api_tokens_revoked) +
+                         ";sessions_revoked=" + std::to_string(revoked.sessions_revoked);
+    if (!revoked.api_tokens_persisted)
+        detail += ";api_tokens_db_error=true";
+    if (!revoked.sessions_persisted)
+        detail += ";sessions_db_error=true";
+    if (!revoked.all_persisted())
+        spdlog::error("ADR-2001: revoking {} of '{}' did not persist, so its orphaned identity "
+                      "link is not repointed",
+                      failed_legs_phrase(revoked), ::yuzu::log_key_token(principal));
+    audit_log_for_principal(req, kAction, revoked.all_persisted() ? "success" : "failure",
+                            principal, "user", "User", principal, detail);
+    return revoked.all_persisted();
 }
 
 auth::CredentialCheck AuthRoutes::revalidate_stream(const httplib::Request& req,
@@ -1319,7 +1350,8 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     // narrowing at all (`docs/adr/1006-service-scope-default-deny.md`). A
     // route that legitimately needs to serve service tokens migrates onto
     // `require_fleet_read`/`confine_agent_target` (Phase 2, metric-prioritized
-    // below) instead of growing this allow-list.
+    // below) instead of growing this allow-list. A pair that clears both must still be held,
+    // fleet-wide, by an active minting account (`authz::service_minter_check`).
     if (!session->token_scope_service.empty()) {
         const std::string perm = securable_type + ":" + operation;
         // #1717: gate on `rbac_enforcement_in_effect`, not raw
@@ -1405,6 +1437,16 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
                                      "service-scoped token blocked: RBAC read degraded "
                                      "resolving the ITServiceOwner ceiling",
                                      ceiling);
+            return false;
+        }
+        // The minting account bounds this admit too, in the fleet-wide form (there is no
+        // device here). Unreachable in production for the same reason as the guard above.
+        const auto minter = authz::service_minter_check(auth_mgr_, scim_store_, *rbac_store_,
+                                                        mgmt_group_store_, session->username,
+                                                        securable_type, operation, /*agent_id=*/"");
+        if (minter.verdict != authz::MinterVerdict::Admit) {
+            refuse_service_minter(req, res, "auth.permission_required", "", "", perm, minter,
+                                  authz::MinterRefusalForm::kAllowList);
             return false;
         }
         return true;
@@ -1694,8 +1736,9 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
         }
     }
 
-    // Service-scoped tokens: verify the target agent belongs to the token's service,
-    // and that the ITServiceOwner role grants the required permission.
+    // Service-scoped tokens: verify that the ITServiceOwner role grants the required
+    // permission, that the target agent belongs to the token's service, and that the minting
+    // account is active and holds the permission for this agent.
     if (!session->token_scope_service.empty()) {
         const std::string perm = securable_type + ":" + operation;
         // #1717: gate on `rbac_enforcement_in_effect`, not raw
@@ -1803,6 +1846,18 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
                                               detail::A4ErrorOpts{.permission = perm}),
                             "application/json");
             return ScopedGateOutcome::Denied;
+        }
+        // Last: the ceiling and the tag bound the token from the service side, this bounds it
+        // by what the account that minted it can do to this agent NOW. After them, so a
+        // request they refuse keeps its answer and pays no account read.
+        const auto minter =
+            authz::service_minter_check(auth_mgr_, scim_store_, *rbac_store_, mgmt_group_store_,
+                                        session->username, securable_type, operation, agent_id);
+        if (minter.verdict != authz::MinterVerdict::Admit) {
+            refuse_service_minter(req, res, "auth.scoped_permission_required", "Agent", agent_id,
+                                  perm, minter, authz::MinterRefusalForm::kGate);
+            return minter.verdict == authz::MinterVerdict::Degraded ? ScopedGateOutcome::Unavailable
+                                                                    : ScopedGateOutcome::Denied;
         }
         return ScopedGateOutcome::Admitted;
     }
@@ -5122,9 +5177,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // absent) is audited as `scim_store_unavailable`, never as
         // `linked_scim_resource_inactive` — the latter is fictional CC6.8
         // evidence when the store simply couldn't be asked.
-        if (auto decision = oidc::oidc_login_denied_deprovisioned(scim_store_, claims.iss,
+        const auto primary = oidc::oidc_login_denied_deprovisioned(scim_store_, claims.iss,
                                                                    claims.sub, link_claim_value);
-            decision.denied) {
+        if (const auto& decision = primary; decision.denied) {
             spdlog::warn("OIDC login denied for '{}': linked SCIM resource is deprovisioned",
                         ::yuzu::log_key_token(username));
             std::string deny_detail = decision.scim_id
@@ -5153,6 +5208,29 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                 m->counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}}).increment();
             }
             res.set_redirect("/login?error=sso_failed");
+            return;
+        }
+
+        // ADR-2001: a re-provisioned identity is about to have its orphaned link repointed, which
+        // would let a credential that the deprovision did not revoke be used again. Revoke first, and
+        // here: the revoke ends the principal's sessions too, so it must precede this login's
+        // mint. A failed revoke REFUSES the sign-in and leaves the link orphaned: a session
+        // minted now would sit outside the link, where the new resource's deprovision does not
+        // look.
+        const bool orphan_credentials_revoked = primary.reprovisioned_orphan;
+        const auto refuse_link = [&](const std::string& reason, const std::string& suffix) {
+            audit_log_for_principal(req, "auth.oidc_login_failed", "denied", username, "user",
+                                    "User", username, "reason=" + reason + suffix);
+            emit_event("auth.oidc_login_failed", req,
+                       {{"source_ip", req.remote_addr}, {"error", reason}}, {}, Severity::kWarn);
+            if (auto* m = auth_mgr_.metrics_registry()) {
+                m->counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}})
+                    .increment();
+            }
+            res.set_redirect("/login?error=sso_failed");
+        };
+        if (orphan_credentials_revoked && !revoke_before_relink(req, username)) {
+            refuse_link("relink_revoke_failed", {});
             return;
         }
 
@@ -5441,11 +5519,11 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // ScimStore's own leased accessors — no AuthManager::mu_ is held
         // here (both create_oidc_session above and provision_sso_identity
         // have already returned, releasing their own internal locks).
-        // `link_oidc_login_to_scim` is fail-OPEN by construction (never
-        // throws, never returns an error to check) — it must never fail
-        // this login, which has already succeeded above. A missing link is
-        // instead caught later by the D2 detector (`observation_matches`)
-        // against the observations written here.
+        // A failed link WRITE never fails this login: the missing link is
+        // caught later by the D2 detector (`observation_matches`) against
+        // the observations written here. A failed READ of what decides the
+        // write does (below): a later deprovision would not reach this
+        // principal through a link that was silently skipped.
         //
         // `--oidc-scim-link-claim` (default "sub"; allow-list {sub, oid}
         // enforced fail-closed at boot, main.cpp) selects which validated
@@ -5456,8 +5534,14 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // to pass through unconditionally here because
         // `link_oidc_login_to_scim` re-sanitizes every candidate claim
         // before trusting it into a durable observation row.
-        oidc::link_oidc_login_to_scim(scim_store_, claims.iss, claims.sub, claims.oid,
-                                      link_claim_value, auth_mgr_.metrics_registry());
+        if (!oidc::link_oidc_login_to_scim(scim_store_, claims.iss, claims.sub, claims.oid,
+                                           link_claim_value, auth_mgr_.metrics_registry(),
+                                           orphan_credentials_revoked)) {
+            // The session was minted above: end it by its own token, set no cookie.
+            const bool persisted = auth_mgr_.invalidate_session(session_token);
+            refuse_link("identity_link_read_failed", persisted ? "" : ";db_persisted=false");
+            return;
+        }
 
         // ADR-2001 §4 — deny-at-login backstop, POST-MINT RE-CHECK (the
         // codex-caught check-then-mint race, user-approved). The primary
@@ -5839,9 +5923,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             // `scim_store_unavailable`, never as
             // `linked_scim_resource_inactive` — the latter is fictional
             // CC6.8 evidence when the store simply couldn't be asked.
-            if (auto decision =
-                    saml::saml_login_denied_deprovisioned(scim_store_, saml_entity_id, saml_name_id);
-                decision.denied) {
+            const auto primary =
+                saml::saml_login_denied_deprovisioned(scim_store_, saml_entity_id, saml_name_id);
+            if (const auto& decision = primary; decision.denied) {
                 spdlog::warn("SAML login denied for '{}': linked SCIM resource is deprovisioned",
                             ::yuzu::log_key_token(saml_principal));
                 std::string deny_detail = decision.scim_id
@@ -5995,23 +6079,47 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
 
             // ADR-2001 PR4a — form a durable SCIM<->SAML identity link when
             // the NameID Format is stable (see saml_scim_link.hpp), BEFORE
-            // minting the session. Fail-OPEN: never fails this login. No
-            // AuthManager::mu_ is held across this ScimStore call (mint
-            // happens next, after this returns).
+            // minting the session. A failed link or observation write never
+            // fails this login; a failed read of what decides the link write
+            // refuses it (below). No AuthManager::mu_ is held across this
+            // ScimStore call (mint happens next, after this returns).
             //
             // ADR-2001 #3072 — the typed outcome drives per-outcome
-            // observability ONLY; every branch below still falls through to
-            // create_saml_session — this is OBSERVE-AND-PROCEED, never a
-            // deny (the PR4b deny-at-login backstop above is the only
-            // SAML-side path that can refuse the login). `linked`/
-            // `not_linkable`/`link_write_error` keep the pre-#3072 behaviour
-            // (no new login-time audit row; `link_write_error` still bumps
-            // the existing yuzu_scim_saml_link_write_failures_total inside
+            // observability; `lookup_store_error` (a failed read of what
+            // decides the link write) also refuses the sign-in, before any
+            // session is minted. Every other outcome proceeds. `linked`/
+            // `not_linkable`/`link_write_error` add no login-time audit row
+            // (`link_write_error` still bumps
+            // yuzu_scim_saml_link_write_failures_total inside
             // link_saml_login_to_scim itself).
-            auto link_outcome =
-                saml::link_saml_login_to_scim(scim_store_, saml_entity_id, saml_name_id,
-                                              result.value().name_id_format,
-                                              auth_mgr_.metrics_registry());
+            // Revoke before an orphaned link is repointed, and refuse the sign-in when the
+            // revoke fails (see the OIDC site); only a linkable NameID Format repoints.
+            const bool orphan_credentials_revoked =
+                primary.reprovisioned_orphan &&
+                saml::is_linkable_name_id_format(result.value().name_id_format);
+            const auto refuse_link = [&](const std::string& reason) {
+                audit_log_for_principal(req, "auth.saml_login_failed", "denied", saml_principal,
+                                        "user", "User", saml_principal, "reason=" + reason);
+                emit_event("auth.saml_login_failed", req,
+                           {{"source_ip", req.remote_addr},
+                            {"username", saml_principal},
+                            {"error", reason}},
+                           {}, Severity::kWarn);
+                if (auto* m = auth_mgr_.metrics_registry()) {
+                    m->counter("yuzu_auth_saml_login_total",
+                               {{"result", "error"}, {"role", "none"}})
+                        .increment();
+                }
+                res.set_header("Set-Cookie", kBindCookieClear);
+                res.set_redirect("/login?error=saml");
+            };
+            if (orphan_credentials_revoked && !revoke_before_relink(req, saml_principal)) {
+                refuse_link("relink_revoke_failed");
+                return;
+            }
+            auto link_outcome = saml::link_saml_login_to_scim(
+                scim_store_, saml_entity_id, saml_name_id, result.value().name_id_format,
+                auth_mgr_.metrics_registry(), orphan_credentials_revoked);
             switch (link_outcome) {
             case saml::SamlScimLinkOutcome::no_active_match:
                 audit_log_for_principal(
@@ -6042,10 +6150,14 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                                         "reason=scim_store_unavailable");
                 if (auto* m = auth_mgr_.metrics_registry())
                     m->counter("yuzu_scim_saml_link_lookup_failures_total").increment();
-                break;
+                refuse_link("identity_link_read_failed");
+                return;
             case saml::SamlScimLinkOutcome::linked:
             case saml::SamlScimLinkOutcome::not_linkable:
             case saml::SamlScimLinkOutcome::link_write_error:
+            // Only when the link became orphaned after the deny check above: no revoke ran
+            // and no audit row is written, the writer's warn line is the only record.
+            case saml::SamlScimLinkOutcome::orphan_relink_withheld:
                 break; // existing behaviour — no new login-time audit row
             }
 

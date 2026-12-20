@@ -6,6 +6,7 @@
 #include "oidc_principal.hpp" // oidc_principal_id — ADR-2001 §5 single principal-string builder
 #include "saml_principal.hpp" // saml_principal_id — ADR-2001 PR4a single principal-string builder
 #include "password_policy.hpp" // #5342 — the ONE local password length policy
+#include "refusal_log_throttle.hpp" // one get_user_role store-error line a minute
 #include "session_store.hpp"  // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "rbac_store.hpp"                // #4966: the last-Administrator guard (deactivate_account / set_local_role)
 #include "credential_change_owner.hpp" // #5342 — the one-transaction credential change
@@ -2807,7 +2808,7 @@ AuthManager::holds_active_administrator_grant(const std::string& username) const
     if (!active) {
         spdlog::warn("AuthManager::holds_active_administrator_grant('{}'): account state read "
                      "failed (AuthDB error {})",
-                     username, static_cast<int>(active.error()));
+                     ::yuzu::log_key_token(username), static_cast<int>(active.error()));
         note_lifecycle_store_failure("grant_read");
         return std::nullopt;
     }
@@ -3088,9 +3089,13 @@ AuthManager::get_user_role(const std::string& username) const {
             // genuine outage during exactly that attack.
             if (db_user.error() != yuzu::server::AuthDBError::UserNotFound &&
                 db_user.error() != yuzu::server::AuthDBError::InvalidUsername) {
-                spdlog::error("get_user_role: AuthDB lookup for '{}' failed (store error, not "
-                              "a genuine miss) - returning DbError",
-                              ::yuzu::log_key_token(username));
+                // Asked on every request that resolves a role while an outage lasts, so the
+                // line is at most one a minute; the counter below counts every failure.
+                static RefusalLogThrottle store_error_log_throttle;
+                if (store_error_log_throttle.should_warn("get_user_role_store_error"))
+                    spdlog::error("get_user_role: AuthDB lookup for '{}' failed (store error, "
+                                  "not a genuine miss) - returning DbError",
+                                  ::yuzu::log_key_token(username));
                 // Gate 5 chaos-injector CH-3/UP-6 follow-up: a log line alone is
                 // invisible exactly while the store is already stressed. The
                 // counter stays (auth_routes.cpp's legacy-token synthesis still

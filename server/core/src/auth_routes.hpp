@@ -15,6 +15,7 @@
 #include "saml_provider.hpp"
 #include "rbac_store.hpp"
 #include "scoped_gate_outcome.hpp"
+#include "service_minter_authority.hpp" // authz::MinterResult (refuse_service_minter's argument)
 #include "service_scope_policy.hpp" // authz::PermPair — the test-override seam's element type
 #include "stream_revalidate.hpp"    // stream_revalidate::ScopeTarget (#7815)
 #include "tag_store.hpp"
@@ -696,6 +697,12 @@ public:
     /// with `ScopedGateOutcome::Admitted`. A caller that must tell "denied" from "an
     /// authorization read failed" (the Echo purge surfaces) uses this accessor and admits only on
     /// `== Admitted`.
+    ///
+    /// A service-scoped token clears, in order: the ITServiceOwner ceiling, the target agent's
+    /// service tag, and LAST `authz::service_minter_check`, which requires the minting account to
+    /// be active and to hold the pair for this agent now (403 `reason` `minter_grant_missing`,
+    /// naming the permission, or `minter_account_inactive`, naming none; a failed read is a 503
+    /// and `Unavailable`).
     [[nodiscard]] ScopedGateOutcome
     require_scoped_permission_outcome(const httplib::Request& req, httplib::Response& res,
                                       const std::string& securable_type,
@@ -927,6 +934,12 @@ public:
     /// ITServiceOwner holds every fleet-read pair this gate is called with EXCEPT
     /// `Enrollment:Read`, so a service token gets 403 on GET /api/v1/enrollment/pending-agents
     /// (documented Breaking change).
+    ///
+    /// MINTING ACCOUNT: for a service-scoped token, after the ceiling, the account that minted
+    /// the token must be active (`authz::minter_account_state`): a deactivated or removed one is
+    /// 403 `Forbidden` (`reason` `minter_account_inactive`, no `.permission`) and an unreadable
+    /// one is 503 `Degraded`. Its GRANTS need no second read here: the management-group axis
+    /// (`authorize_list_read`) is already decided on the minter.
     [[nodiscard]] std::expected<authz::ListAuthority, authz::GateFailure>
     require_fleet_read(const httplib::Request& req, httplib::Response& res,
                        const std::string& securable_type, const std::string& operation,
@@ -958,7 +971,8 @@ public:
     /// NON-service session the axis is TOP (unfiltered) by definition, so
     /// this returns `true` unconditionally — it answers only "is this
     /// target inside the token's service scope," never "is this caller
-    /// authorized at all."
+    /// authorized at all." It does not read the minting account either: a production caller
+    /// must pair it with `require_scoped_permission`, which does.
     ///
     /// Empty `agent_id` is a 400, never an admit — the shape
     /// `require_scoped_permission`'s service branch had before #2298 PR 3
@@ -993,10 +1007,13 @@ public:
         engine_principal_store_ = store;
     }
 
-    /// Inject the ScimStore identity-link store (nullable — ADR-2001 §2 link
-    /// formation at OIDC login is fail-OPEN by design, so a null store here
-    /// simply skips the link/observation writes rather than failing the
-    /// login). Setter rather than a ctor param for the same low-risk
+    /// Inject the ScimStore identity-link store (nullable: a null store simply
+    /// skips the ADR-2001 §2 link/observation writes at SSO login rather than
+    /// failing the login). With a store, a failed write does not fail the login
+    /// but a failed read of what decides the link write refuses it. The
+    /// service-token gates also read it for an SSO minter's account state; null
+    /// there means SCIM is not in use (server.cpp passes null then).
+    /// Setter rather than a ctor param for the same low-risk
     /// stacked-wiring reason as set_engine_principal_store.
     void set_scim_store(ScimStore* store) { scim_store_ = store; }
 
@@ -1279,6 +1296,14 @@ public:
     static std::string extract_form_value(const std::string& body, const std::string& key);
 
 private:
+    /// Revokes the API tokens and sessions of the SSO principal signing in, through
+    /// `revoke_deprovision_credentials`, before its orphaned identity link is repointed at a
+    /// re-provisioned SCIM resource. Writes the `auth.sso.relink_revoke` audit row. False (a
+    /// leg did not persist, or there is no usable token store) means the caller refuses the
+    /// sign-in: no session is minted and the link is not written. Call BEFORE the session is
+    /// minted.
+    [[nodiscard]] bool revoke_before_relink(const httplib::Request& req,
+                                            const std::string& principal);
     /// What a session cookie counts for when its store read could not be completed.
     enum class UnreadableCookie { kRevokes, kIndeterminate };
 
@@ -1354,10 +1379,14 @@ private:
     // Nullable — see set_engine_principal_store(). Non-owning; lifetime is
     // guaranteed by ServerImpl (T8 wiring), which outlives AuthRoutes.
     EnginePrincipalStore* engine_principal_store_{nullptr};
-    // Nullable — see set_scim_store(). Non-owning; lifetime is guaranteed by
-    // ServerImpl (constructed well before AuthRoutes), which outlives
-    // AuthRoutes. Used ONLY at the OIDC login site (ADR-2001 §2/§D2) to form
-    // an identity link and record the login observation, both fail-OPEN.
+    // Nullable: see set_scim_store(). Non-owning. ServerImpl::stop() destroys the store while
+    // this object is still alive. That is safe because the reads in auth_routes.cpp run on request
+    // paths and the web listener is joined before the store is destroyed. Teardown must not set
+    // this to null: null means SCIM is not in use and reads an SSO minter as active. Used at the
+    // OIDC and SAML login sites (ADR-2001) to form an identity link and record the login
+    // observation (a failed write is fail-OPEN; a failed read of what decides the link write
+    // refuses the sign-in) and to deny a deprovisioned identity, and by the service-token
+    // gates to judge an SSO minter's account (fail CLOSED).
     ScimStore* scim_store_{nullptr};
     AuditStore* audit_store_;
     ManagementGroupStore* mgmt_group_store_;
@@ -1557,11 +1586,11 @@ private:
     [[nodiscard]] bool service_scope_admits(std::string_view securable_type,
                                             std::string_view operation) const;
 
-    /// The ONE response for a Degraded ITServiceOwner ceiling read (a failed read of the
+    /// The response for a Degraded ITServiceOwner ceiling read (a failed read of the
     /// role's permission rows, not a missing grant): bumps
-    /// `yuzu_server_rbac_read_degrade_total{reason=ceiling.degrade_reason}`, writes one
-    /// `denied` audit row (`audit_action`, `audit_detail`, which must NOT claim the role lacks
-    /// the permission) and answers 503 with `retry_after_ms` 5000 and no `.permission`.
+    /// `yuzu_server_rbac_read_degrade_total{reason=ceiling.degrade_reason}`, then
+    /// `respond_authority_degraded` with the ceiling message and no audit target.
+    /// `audit_detail` must NOT claim the role lacks the permission.
     /// Called by `require_fleet_read` and `require_scoped_permission`, and by
     /// `require_permission` only as the dormant guard where its allow-list would admit
     /// (extend, never fork); each caller still refuses the request itself.
@@ -1569,6 +1598,25 @@ private:
                                   const std::string& audit_action,
                                   const std::string& audit_detail,
                                   const authz::CeilingResult& ceiling);
+
+    /// THE one emission for a failed service-token authority read (ceiling or minting
+    /// account): one `denied` audit row and a 503 with `retry_after_ms` 5000, `message` as the
+    /// body text and no `.permission`. Writes no metric. Extend, never fork.
+    void respond_authority_degraded(const httplib::Request& req, httplib::Response& res,
+                                    const std::string& audit_action, const std::string& target_type,
+                                    const std::string& target_id, const std::string& audit_detail,
+                                    const std::string& message);
+
+    /// THE one response for a refusing `authz::MinterResult`, shared by the per-device gate,
+    /// the fleet-read gate and `require_permission`'s allow-list branch: counts
+    /// `yuzu_auth_service_token_minter_refused_total{reason}`, writes one audit row (fixed text,
+    /// no username and no scope value) and answers 403, or 503 through
+    /// `respond_authority_degraded` for `Degraded`. The caller passes a refusing verdict and
+    /// still refuses the request itself.
+    void refuse_service_minter(const httplib::Request& req, httplib::Response& res,
+                               const std::string& audit_action, const std::string& target_type,
+                               const std::string& target_id, const std::string& perm,
+                               const authz::MinterResult& minter, authz::MinterRefusalForm form);
 
     /// The ONE response when a list gate would hand a service-scoped session UNRESTRICTED
     /// authority (a corrupted service-scoped engine row; minting refuses it). Shared by

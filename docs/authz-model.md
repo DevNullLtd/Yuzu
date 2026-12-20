@@ -126,7 +126,7 @@ live consequence and one forward-wired one**, which the fix below deliberately c
 
 - **Live (the exploit #1788 actually closes):** a **service-scoped token** reaches this route because
   `require_permission` admits it via the `ITServiceOwner` role's `Execution:Execute` grant —
-  independent of the minting principal's own grants (`auth_routes.cpp`
+  independent, at that time, of the minting principal's own grants (`auth_routes.cpp`
   `RbacStore::role_permission_allowed_checked("ITServiceOwner", …)` via `authz::service_ceiling_check`). So before this fix the token dispatched to the
   whole fleet through any arm, most directly by naming a foreign-service device in `agent_ids`,
   ignoring the very confinement `require_scoped_permission` enforces per-target on the non-generic
@@ -145,14 +145,19 @@ live consequence and one forward-wired one**, which the fix below deliberately c
 
 `server.cpp` derives **one** permission-specific visible set — `yuzu::server::authz::VisibleSet`,
 `std::nullopt` meaning "unfiltered" — right after the existing destructive-action block and before
-any dispatch arm runs:
+any dispatch arm runs (the store reads behind it are `authz::gather_exec_visible`,
+`exec_visible_facts.{hpp,cpp}`, and the decision is `compose_exec_visible`):
 
 - A **service-scoped token** (`Session::token_scope_service` non-empty) is resolved **first** and is
-  **never unfiltered**: it attenuates to exactly its own service's agents
+  **never unfiltered**: it attenuates to its own service's agents
   (`TagStore::agents_with_tag("service", …)`), and that confinement takes precedence over any global
   `Execution:Execute` grant the minting username holds (an administrator minting a service-A token
   must still be confined to service A, not reach the whole fleet — CDX-001). The tag store being
-  unavailable fails closed to the empty set.
+  unavailable fails closed to the empty set. Within those agents the token reaches
+  only the ones the minting account can `Execution:Execute` on (all of them with a fleet-wide grant),
+  and nothing when that account is not active or cannot be read, or when RBAC enforcement is off; a
+  failed grant read never widens the set (`docs/auth-architecture.md`,
+  "Service-scoped token fleet-wide confinement" clause (8)).
 - An **engine principal** (`ExecVisibleFacts::principal_is_engine`) is resolved next, RBAC-only:
   with RBAC off the set is present-EMPTY (deny-all, never `nullopt`); with a global grant it is
   unfiltered; otherwise its ADR-0017 scoped set. JIT elevation does not apply to it.
@@ -214,7 +219,7 @@ not pre-intersect their own target list — for the Scope and Broadcast arms the
 since the candidate set lives in the `AgentRegistry`, not the route.
 
 Each surface supplies the caller's set via an `ExecVisibleFn`, derived per request by
-`derive_exec_visible`. **An unwired `ExecVisibleFn` substitutes a PRESENT-EMPTY set, never
+`derive_exec_visible` (a forwarder to `authz::gather_exec_visible`). **An unwired `ExecVisibleFn` substitutes a PRESENT-EMPTY set, never
 `nullopt`** — deny-all rather than unfiltered. That asymmetry is the whole fail-closed contract: the
 two states are not interchangeable, and treating a missing derivation as "no filter" is precisely
 the failure mode being guarded. A harness that wants genuinely unfiltered dispatch wires a callback
@@ -483,7 +488,7 @@ including the explicit "Operator holds nothing on `PluginSecret`" negative asser
 
 The canonical full statement of these catastrophic-if-violated invariants. The always-loaded routed-concern table carries only a compressed trigger for them.
 
-Per-device dispatch visibility (#1788) + the registry-independent authz model (ADR-0033 §2). CATASTROPHIC: (1) **one intersection, not per-caller** - `dispatch_confined_arms` (`server/core/src/dispatch_confined_arms.hpp`) decides WHO IS REACHED for every operator dispatch surface; `ServerImpl::dispatch_confined` and `command_routes.cpp`'s handler both route through it; a second copy is the drift it removes. Callers own only target RESOLUTION and error shaping. Hardware sync (REST+MCP) sends via `dispatch_system_reserved_ids`. (2) **`nullopt` and present-EMPTY are not interchangeable** - `nullopt` = unfiltered, present-empty = deny-all (ADR-0033 §1); an unwired `ExecVisibleFn` MUST NEVER resolve to `nullopt`, or a missing derivation reads as "no filter". What it resolves to INSTEAD is by route class (`docs/authz-model.md`, "by route class"): behind a per-target `scoped_perm_fn` gate (REST bundles, Echo retention purge, DEX live query) it MUST substitute present-empty; where it is the route's ONLY per-device authorization (the three async result-set producers) it MUST refuse with an AUDITED 500 and substitute nothing, because a silent deny-all reads as an empty fleet and hides the broken gate. The wrong choice in either direction violates this clause. A caller wanting genuinely unfiltered dispatch wires a callback that RETURNS `nullopt`; leaving the callback empty is never a synonym for it. (3) A management group / scope expression / `__all__` is a TARGETING mechanism, never an authz exemption. (4) Service-scoped-token confinement takes precedence over the minter's own global grant. (5) Confinement tests MUST assert the exact send set - route mocks that only observe the `VisibleSet` being handed over stay green while the intersection is deleted (the false-green closure evidence that shipped once already); `tests/unit/server/test_dispatch_confined_arms.cpp` is the binding layer.
+Per-device dispatch visibility (#1788) + the registry-independent authz model (ADR-0033 §2). CATASTROPHIC: (1) **one intersection, not per-caller** - `dispatch_confined_arms` (`server/core/src/dispatch_confined_arms.hpp`) decides WHO IS REACHED for every operator dispatch surface; `ServerImpl::dispatch_confined` and `command_routes.cpp`'s handler both route through it; a second copy is the drift it removes. Callers own only target RESOLUTION and error shaping. Hardware sync (REST+MCP) sends via `dispatch_system_reserved_ids`. (2) **`nullopt` and present-EMPTY are not interchangeable** - `nullopt` = unfiltered, present-empty = deny-all (ADR-0033 §1); an unwired `ExecVisibleFn` MUST NEVER resolve to `nullopt`, or a missing derivation reads as "no filter". What it resolves to INSTEAD is by route class (`docs/authz-model.md`, "by route class"): behind a per-target `scoped_perm_fn` gate (REST bundles, Echo retention purge, DEX live query) it MUST substitute present-empty; where it is the route's ONLY per-device authorization (the three async result-set producers) it MUST refuse with an AUDITED 500 and substitute nothing, because a silent deny-all reads as an empty fleet and hides the broken gate. The wrong choice in either direction violates this clause. A caller wanting genuinely unfiltered dispatch wires a callback that RETURNS `nullopt`; leaving the callback empty is never a synonym for it. (3) A management group / scope expression / `__all__` is a TARGETING mechanism, never an authz exemption. (4) Service-scoped-token confinement takes precedence over the minter's own global grant: the set never leaves the service's tagged agents, and within them it is intersected with the minting account's `Execution:Execute` reach (`docs/auth-architecture.md`, "Service-scoped token fleet-wide confinement" clause (8)). (5) Confinement tests MUST assert the exact send set - route mocks that only observe the `VisibleSet` being handed over stay green while the intersection is deleted (the false-green closure evidence that shipped once already); `tests/unit/server/test_dispatch_confined_arms.cpp` is the binding layer.
 
 ## Routed-concern invariants
 

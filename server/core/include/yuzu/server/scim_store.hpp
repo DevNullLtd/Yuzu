@@ -252,11 +252,11 @@ public:
     /// Thin COMPATIBILITY WRAPPER over `find_unique_active_by_external_id_checked`
     /// (ADR-2001 #3072 store-layer task): returns the resource for `matched`,
     /// `nullopt` for every other status (`no_match`, `ambiguous`,
-    /// `store_error`). Byte-unchanged signature/behaviour — every existing
-    /// caller (OIDC link formation, OIDC + SAML orphan/reprovision checks,
-    /// SAML link formation, deny-at-login) keeps collapsing store-error and
-    /// no-match/ambiguous into the same `nullopt`, exactly as before this
-    /// checked variant was added.
+    /// `store_error`). Its production callers, the OIDC and SAML
+    /// orphan/reprovision checks in deny-at-login, collapse store-error and
+    /// no-match/ambiguous into the same `nullopt`. OIDC and SAML link
+    /// formation call the checked variant, so a store error can refuse the
+    /// sign-in.
     std::optional<ScimResource> find_unique_active_by_external_id(const std::string& external_id) const;
 
     /// CHECKED variant of `find_unique_active_by_external_id` that

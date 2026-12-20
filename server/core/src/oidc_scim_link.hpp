@@ -10,11 +10,10 @@
 /// the same "pull the orchestration out of the handler" pattern Task 1
 /// already established for the principal-string builder).
 ///
-/// Deliberately `void` and never throws: this is the fail-OPEN half of
-/// ADR-2001 §2 ("a failed write never fails the login"). Every ScimStore
-/// call failure is logged and swallowed here so the caller never has to
-/// check a return value or catch anything to keep that guarantee — a future
-/// call site cannot accidentally wire this into a fail-closed path.
+/// Never throws. A failed WRITE is the fail-OPEN half of ADR-2001 §2 ("a failed
+/// write never fails the login"): logged and swallowed here. A failed READ of
+/// what decides whether to write the link is not: the function returns false and
+/// the caller refuses the sign-in (ADR-2001, 2026-12-14 update).
 ///
 /// Governance Gate 7 BLOCKING fix (D2 tripwire, the crux): the headline D2
 /// misconfiguration is an operator running `--oidc-scim-link-claim=sub`
@@ -65,16 +64,23 @@ namespace yuzu::server::oidc {
 ///
 /// `metrics` may be null (test/CLI contexts) — bumps
 /// `yuzu_scim_oidc_link_write_failures_total` on any `upsert_link`/
-/// `record_login_observation` failure (UP-6); a no-op counter otherwise.
+/// `record_login_observation` failure (UP-6), and when it returns false; a no-op
+/// counter otherwise.
 ///
 /// `scim_store` may be null (no PG configured, or the store failed to open
-/// at boot) — a safe no-op in that case, same fail-OPEN posture as every
-/// other failure this function absorbs. Never fails/throws — the caller's
-/// login has already succeeded by the time this runs and must not be
-/// undone by a store hiccup here.
-void link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, const std::string& sub,
-                             const std::string& oid, const std::string& link_claim_value,
-                             yuzu::MetricsRegistry* metrics = nullptr);
+/// at boot) — a safe no-op in that case (returns true).
+///
+/// `orphan_credentials_revoked` says the caller has revoked this identity's API tokens and
+/// sessions. Unless it is true an ORPHANED link (or one that cannot be read) is left as it is
+/// (`orphan_relink_withheld`, deprovision_revoke.hpp); observations are recorded either way.
+///
+/// Returns false only when a read failed: the active-`externalId` lookup, or the existing
+/// link's state when it decides the write. The caller must then refuse the sign-in.
+[[nodiscard]] bool link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss,
+                                           const std::string& sub, const std::string& oid,
+                                           const std::string& link_claim_value,
+                                           yuzu::MetricsRegistry* metrics = nullptr,
+                                           bool orphan_credentials_revoked = false);
 
 /// ADR-2001 §4 — the deny-at-login backstop's resolve-and-decide result.
 /// `denied` is the single question the login path needs answered; `scim_id`
@@ -87,6 +93,10 @@ void link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, cons
 struct OidcLoginDenyDecision {
     bool denied{false};
     std::optional<std::string> scim_id;
+    /// PROCEED only: the existing link is orphaned and an active resource now holds the
+    /// externalId, so this login is about to repoint it. The caller revokes the identity's
+    /// credentials first.
+    bool reprovisioned_orphan{false};
 };
 
 /// ADR-2001 §4 — the deny-at-login backstop's resolve-and-decide step.
@@ -135,10 +145,10 @@ struct OidcLoginDenyDecision {
 ///  - the linked resource resolved ORPHANED, but an ACTIVE resource now
 ///    exists for `link_claim_value` — the identity was DELETE'd then
 ///    re-CREATE'd under a new `scim_id` (a returning, re-provisioned
-///    user). PROCEED lets the login continue; the re-link at
-///    `link_oidc_login_to_scim` (which runs right after this check
-///    succeeds) repoints the stale `(iss, sub)` link row to the new
-///    `scim_id`, so the NEXT login resolves clean via the ordinary
+///    user). PROCEED lets the login continue; the caller revokes the
+///    identity's credentials (`reprovisioned_orphan`) and the later
+///    `link_oidc_login_to_scim` then repoints the stale `(iss, sub)` link
+///    row to the new `scim_id`, so the NEXT login resolves clean via the ordinary
 ///    active-link path. `find_unique_active_by_external_id` is issuer-
 ///    blind by externalId (ADR-2001 §5's documented single-issuer
 ///    precondition — same one link-formation already relies on), so this

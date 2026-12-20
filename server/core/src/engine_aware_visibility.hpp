@@ -51,9 +51,11 @@ namespace yuzu::server::visibility {
 /// chokepoint decides a pair on the MINTER's grant and never sees the token's scope, so a bundle
 /// step reached through a service-scoped token must also clear the ITServiceOwner CEILING
 /// (`authz::service_ceiling_check`, the one shared check): the token never exceeds what that role
-/// grants, whatever its minter holds. FAILS CLOSED: a ceiling that cannot be read (Degraded), an
-/// unavailable store and any verdict but an explicit Admit refuse the step. A caller that is not
-/// service-scoped is decided exactly as `dispatch_permission` decides it.
+/// grants, whatever its minter holds. The minting account's state is NOT read here: it, and the
+/// per-device half of the minter bound, are the route gate's (`require_scoped_permission`) and
+/// `exec_visible`'s (`derive_exec_visible`). FAILS CLOSED: a ceiling that cannot be read
+/// (Degraded), an unavailable store and any verdict but an explicit Admit refuse the step. A caller
+/// that is not service-scoped is decided exactly as `dispatch_permission` decides it.
 ///
 /// `degrade_reason` (optional): set to the closed `yuzu_server_rbac_read_degrade_total` label when
 /// the ceiling could not be READ (an outage, not a refusal), so the caller can count and log it; the

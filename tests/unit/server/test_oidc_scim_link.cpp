@@ -78,8 +78,8 @@ TEST_CASE("link_oidc_login_to_scim: exactly-one active match forms the link",
     auto resource = store.create_resource("alice", "ext-alice");
     REQUIRE(resource.has_value());
 
-    link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-alice", /*oid=*/"",
-                            "ext-alice");
+    CHECK(link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-alice", /*oid=*/"",
+                                  "ext-alice"));
 
     auto links = store.links_for_scim_id(resource->scim_id);
     REQUIRE(links.has_value());
@@ -107,8 +107,8 @@ TEST_CASE("link_oidc_login_to_scim: zero matches forms no link, but the observat
     // distinct, same as the pre-fix version of this test; recording now
     // happens per-candidate-claim (sub AND oid), so the mismatched value
     // must land in one of the two candidate slots to be recorded.
-    link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-nomatch",
-                            /*oid=*/"no-such-ext-id", "no-such-ext-id");
+    CHECK(link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-nomatch",
+                                  /*oid=*/"no-such-ext-id", "no-such-ext-id"));
 
     auto links = store.links_for_scim_id(resource->scim_id);
     REQUIRE(links.has_value());
@@ -149,8 +149,8 @@ TEST_CASE("link_oidc_login_to_scim: TWO active matches forms NO link (mis-link g
 
     // Same "oid carries the tested value" adjustment as the zero-match test
     // above.
-    link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-ambiguous",
-                            /*oid=*/"dup-ext", "dup-ext");
+    CHECK(link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-ambiguous",
+                                  /*oid=*/"dup-ext", "dup-ext"));
 
     // Neither candidate resource picked up the link — an ambiguous
     // externalId must never resolve to an arbitrary row.
@@ -167,12 +167,12 @@ TEST_CASE("link_oidc_login_to_scim: TWO active matches forms NO link (mis-link g
 
 TEST_CASE("link_oidc_login_to_scim: a null ScimStore is a safe no-op", "[oidc][scim][2001]") {
     // Mirrors the "no PG configured" boot posture — must not crash.
-    link_oidc_login_to_scim(nullptr, "https://idp.example.com/", "sub-x", /*oid=*/"",
-                            "ext-x");
+    CHECK(
+        link_oidc_login_to_scim(nullptr, "https://idp.example.com/", "sub-x", /*oid=*/"", "ext-x"));
     SUCCEED("did not throw");
 }
 
-TEST_CASE("link_oidc_login_to_scim: a closed/unusable ScimStore is fail-OPEN — call "
+TEST_CASE("link_oidc_login_to_scim: a closed/unusable ScimStore does not throw — call "
           "returns normally and an OIDC session minted independently stays valid",
           "[pg][oidc][scim][2001][failopen]") {
     // A store whose pool cannot deliver a connection (invalid conninfo)
@@ -184,17 +184,12 @@ TEST_CASE("link_oidc_login_to_scim: a closed/unusable ScimStore is fail-OPEN —
     REQUIRE_FALSE(broken_store.is_open());
 
     // Must not throw despite every underlying write failing.
-    link_oidc_login_to_scim(&broken_store, "https://idp.example.com/", "sub-failopen",
-                            /*oid=*/"", "ext-failopen");
+    CHECK_FALSE(link_oidc_login_to_scim(&broken_store, "https://idp.example.com/", "sub-failopen",
+                                        /*oid=*/"", "ext-failopen"));
     SUCCEED("did not throw despite a closed store");
 
-    // The login itself is independent of this call: a session minted before
-    // (as auth_routes.cpp's /auth/callback does — session first, link
-    // second) stays exactly as valid whether or not the link write
-    // succeeded. This is the "login still SUCCEEDS" half of ADR-2001 §2's
-    // fail-OPEN contract, exercised at the AuthManager level since there is
-    // no live-IdP harness to drive the HTTP route end to end (see
-    // test_oidc_routes.cpp's docstring).
+    // The call touches no session: what the route does with the `false` above is
+    // covered in test_oidc_routes.cpp.
     yuzu::server::auth::AuthManager auth_mgr;
     auto token = auth_mgr.create_oidc_session("Fail Open User", "failopen@example.com",
                                               "sub-failopen", "https://idp.example.com/");
@@ -236,8 +231,8 @@ TEST_CASE("link_oidc_login_to_scim: misconfigured Entra link-claim — no link f
     // formation is keyed on `sub`, which does NOT match the externalId.
     const std::string iss = "https://login.microsoftonline.com/tenant-id/v2.0";
     const std::string sub_value = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    link_oidc_login_to_scim(&store, iss, sub_value, oid_value,
-                            /*link_claim_value=*/sub_value);
+    CHECK(link_oidc_login_to_scim(&store, iss, sub_value, oid_value,
+                                  /*link_claim_value=*/sub_value));
 
     // No link formed — the configured claim (sub) never matched anything.
     auto links = store.links_for_scim_id(resource->scim_id);
@@ -273,8 +268,8 @@ TEST_CASE("link_oidc_login_to_scim: an empty/unsanitized oid candidate is never 
 
     // Okta-style IdP: no `oid` claim at all (empty string, as
     // OidcProvider::parse_id_token leaves it when absent).
-    link_oidc_login_to_scim(&store, "https://idp.okta.example.com/", "sub-okta", /*oid=*/"",
-                            "sub-okta");
+    CHECK(link_oidc_login_to_scim(&store, "https://idp.okta.example.com/", "sub-okta", /*oid=*/"",
+                                  "sub-okta"));
 
     CHECK(store.observation_matches("sub-okta"));
     // No row was ever inserted for an empty claim_value — observation_matches
@@ -613,11 +608,17 @@ TEST_CASE("oidc_login_denied_deprovisioned U1 (a): DELETE then re-CREATE under t
     auto decision = oidc_login_denied_deprovisioned(&store, iss, sub, external_id);
     CHECK_FALSE(decision.denied);
     CHECK_FALSE(decision.scim_id.has_value());
+    CHECK(decision.reprovisioned_orphan);
 
-    // A real login re-links: link_oidc_login_to_scim repoints the stale
-    // (iss,sub) row to the NEW scim_id (the same externalId still resolves
-    // to exactly one active resource — the re-created one).
-    link_oidc_login_to_scim(&store, iss, sub, /*oid=*/"", external_id);
+    // Without a credential revoke the orphaned link is left as it is.
+    CHECK(link_oidc_login_to_scim(&store, iss, sub, /*oid=*/"", external_id));
+    CHECK(store.links_for_scim_id(original->scim_id)->size() == 1);
+
+    // A real login re-links: once the caller has revoked, link_oidc_login_to_scim
+    // repoints the stale (iss,sub) row to the NEW scim_id (the same externalId still
+    // resolves to exactly one active resource, the re-created one).
+    CHECK(link_oidc_login_to_scim(&store, iss, sub, /*oid=*/"", external_id, /*metrics=*/nullptr,
+                                  /*orphan_credentials_revoked=*/true));
     auto links = store.links_for_scim_id(reprovisioned->scim_id);
     REQUIRE(links.has_value());
     REQUIRE(links->size() == 1);
@@ -954,4 +955,61 @@ TEST_CASE("#3069: record_deprovision_deny_split bumps genuine XOR "
         CHECK(m.counter("yuzu_auth_oidc_deprovisioned_denied_store_unavailable_total").value() ==
               0.0);
     }
+}
+
+TEST_CASE("link_oidc_login_to_scim: an unreadable link state writes nothing, still records the "
+          "observation, and reports the failed read",
+          "[pg][oidc][scim][2001][relink]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, oidc_scim_link_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ScimStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_resource("heidi", "sub-heidi").has_value());
+
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult drop{PQexec(conn.get(), "DROP TABLE scim_store.identity_links")};
+    REQUIRE(drop.ok());
+
+    yuzu::MetricsRegistry metrics;
+    CHECK_FALSE(link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-heidi",
+                                        /*oid=*/"", "sub-heidi", &metrics));
+    CHECK(metrics.counter("yuzu_scim_oidc_link_write_failures_total").value() == 1.0);
+    CHECK(store.observation_matches("sub-heidi"));
+}
+
+TEST_CASE("link_oidc_login_to_scim: a failed link write forms no link, still records the "
+          "observation, counts the failure and lets the sign-in proceed",
+          "[pg][oidc][scim][2001][relink]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, oidc_scim_link_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ScimStore store{pool};
+    REQUIRE(store.is_open());
+    auto resource = store.create_resource("ivan", "sub-ivan");
+    REQUIRE(resource.has_value());
+
+    // Every read still answers; only the link INSERT is refused.
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    for (const char* sql :
+         {"CREATE FUNCTION scim_store.yuzu_test_refuse_link() RETURNS trigger LANGUAGE plpgsql AS "
+          "'BEGIN RAISE EXCEPTION ''no link write''; END'",
+          "CREATE TRIGGER yuzu_test_refuse_link BEFORE INSERT OR UPDATE ON "
+          "scim_store.identity_links FOR EACH ROW EXECUTE FUNCTION "
+          "scim_store.yuzu_test_refuse_link()"}) {
+        PgResult res{PQexec(conn.get(), sql)};
+        REQUIRE(res.ok());
+    }
+
+    yuzu::MetricsRegistry metrics;
+    // True: every read the link decision rests on answered, so the sign-in is not refused.
+    CHECK(link_oidc_login_to_scim(&store, "https://idp.example.com/", "sub-ivan",
+                                  /*oid=*/"", "sub-ivan", &metrics));
+    CHECK(metrics.counter("yuzu_scim_oidc_link_write_failures_total").value() == 1.0);
+    auto links = store.links_for_scim_id(resource->scim_id);
+    REQUIRE(links.has_value());
+    CHECK(links->empty());
+    CHECK(store.observation_matches("sub-ivan")); // the D2 tripwire still has its record
 }

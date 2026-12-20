@@ -6,6 +6,7 @@
 #include "mcp_policy.hpp" // mcp::tier_allows — #3290 Phase 2 caller-class parity with require_permission/require_list_read
 #include "rbac_store.hpp" // kRbacErr*: the store error strings ceiling_degrade_reason matches
 #include "rest_a4_envelope_http.hpp"
+#include "service_minter_authority.hpp" // authz::minter_account_state / MinterResult
 #include "service_scope_policy.hpp" // authz::kServiceTagKey — #3289 single confinement-key definition
 
 #include <yuzu/log_token.hpp>
@@ -21,6 +22,12 @@
 
 namespace yuzu::server {
 
+namespace {
+constexpr const char* kMinterRefusedMetric = "yuzu_auth_service_token_minter_refused_total";
+constexpr const char* kMinterReachRefusedMetric =
+    "yuzu_auth_service_token_minter_reach_refused_total";
+} // namespace
+
 void authz::seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics) {
     metrics.describe("yuzu_server_authz_service_scope_unrestricted_refused_total",
                      "Requests refused because a service-scoped session would have been handed "
@@ -34,6 +41,32 @@ void authz::seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistr
         for (const char* site : {"engine_entry", "postcondition"})
             metrics.counter("yuzu_server_authz_service_scope_unrestricted_refused_total",
                             {{"gate", gate}, {"site", site}});
+
+    // Seeded from the same boot call: the refusals on the account that minted the token.
+    metrics.describe(kMinterRefusedMetric,
+                     "Service-scoped token requests refused on the account that created the "
+                     "token, by reason (grant_missing = the account does not hold the "
+                     "permission at the per-device gate, account_inactive = the account is "
+                     "deactivated or no longer exists, read_degraded = a read needed to answer "
+                     "failed, refused with a retryable 503).",
+                     "counter");
+    for (const char* reason : {"grant_missing", "account_inactive", "read_degraded"})
+        metrics.counter(kMinterRefusedMetric, {{"reason", reason}});
+
+    metrics.describe(kMinterReachRefusedMetric,
+                     "Dispatch-reach computations for a service-scoped token that found the "
+                     "account that created it deactivated or removed (account_inactive) or "
+                     "unreadable (read_degraded) and so reached no device. Counted once per "
+                     "computation, with no audit row of its own; a request also refused at a "
+                     "permission gate is counted there too, under the refusal counter.",
+                     "counter");
+    for (const char* reason : {"account_inactive", "read_degraded"})
+        metrics.counter(kMinterReachRefusedMetric, {{"reason", reason}});
+}
+
+void authz::count_minter_reach_refused(yuzu::MetricsRegistry* metrics, const char* reason) {
+    if (metrics)
+        metrics->counter(kMinterReachRefusedMetric, {{"reason", reason}}).increment();
 }
 
 const char* authz::ceiling_degrade_reason(std::string_view read_error) noexcept {
@@ -67,14 +100,11 @@ void AuthRoutes::respond_ceiling_degraded(const httplib::Request& req, httplib::
                                           const std::string& audit_action,
                                           const std::string& audit_detail,
                                           const authz::CeilingResult& ceiling) {
-    // The ONE emission for a Degraded ITServiceOwner ceiling read, shared by
-    // require_fleet_read and require_scoped_permission (and require_permission's dormant
-    // guard where its allow-list would admit): an outage is not a missing grant, so it is a
-    // retryable 503 (never the 403 of a definitive deny), counted under the closed
-    // yuzu_server_rbac_read_degrade_total label, with an audit detail the caller words
-    // truthfully. The caller still refuses the request (fail CLOSED); this only writes the
-    // response. No `.permission`: an outage is not cured by any grant (routed-concern
-    // clause 5).
+    // A Degraded ITServiceOwner ceiling read, shared by require_fleet_read and
+    // require_scoped_permission (and require_permission's dormant guard where its allow-list
+    // would admit): counted under the closed yuzu_server_rbac_read_degrade_total label (the
+    // ceiling read does not count itself), then answered by respond_authority_degraded. The
+    // caller still refuses the request (fail CLOSED).
     // Precondition: every caller passes a Degraded verdict. A misuse is a programming error
     // caught in debug builds; in release the response below is still a refusal (fail CLOSED,
     // never an admit), with the counter label falling back to query_error.
@@ -85,13 +115,87 @@ void AuthRoutes::respond_ceiling_degraded(const httplib::Request& req, httplib::
                    {{"reason", ceiling.degrade_reason ? ceiling.degrade_reason : "query_error"}})
             .increment();
     }
-    audit_log(req, audit_action, "denied", "", "", audit_detail);
+    respond_authority_degraded(req, res, audit_action, "", "", audit_detail,
+                               "authorization store degraded, cannot verify the "
+                               "service-token ceiling");
+}
+
+void AuthRoutes::respond_authority_degraded(const httplib::Request& req, httplib::Response& res,
+                                            const std::string& audit_action,
+                                            const std::string& target_type,
+                                            const std::string& target_id,
+                                            const std::string& audit_detail,
+                                            const std::string& message) {
+    // The ONE emission for a service-token authority read that failed: an outage is not a
+    // missing grant, so it is a retryable 503 (never the 403 of a definitive deny) with an
+    // audit detail the caller words truthfully. No `.permission`: an outage is not cured by
+    // any grant (routed-concern clause 5).
+    audit_log(req, audit_action, "denied", target_type, target_id, audit_detail);
     res.status = 503;
-    res.set_content(detail::a4_denial(res, 503,
-                                      "authorization store degraded, cannot verify the "
-                                      "service-token ceiling",
-                                      detail::A4ErrorOpts{.retry_after_ms = 5000}),
-                    "application/json");
+    res.set_content(
+        detail::a4_denial(res, 503, message, detail::A4ErrorOpts{.retry_after_ms = 5000}),
+        "application/json");
+}
+
+void AuthRoutes::refuse_service_minter(const httplib::Request& req, httplib::Response& res,
+                                       const std::string& audit_action,
+                                       const std::string& target_type, const std::string& target_id,
+                                       const std::string& perm, const authz::MinterResult& minter,
+                                       authz::MinterRefusalForm form) {
+    assert(minter.verdict != authz::MinterVerdict::Admit &&
+           "refuse_service_minter: caller must pass a refusing verdict");
+    const bool degraded = minter.verdict == authz::MinterVerdict::Degraded;
+    const bool inactive = minter.verdict == authz::MinterVerdict::DenyInactive;
+    if (auto* m = auth_mgr_.metrics_registry()) {
+        m->counter(kMinterRefusedMetric, {{"reason", degraded   ? "read_degraded"
+                                                     : inactive ? "account_inactive"
+                                                                : "grant_missing"}})
+            .increment();
+    }
+    if (degraded) {
+        // yuzu_server_rbac_read_degrade_total is NOT bumped here: unlike the ceiling read, the
+        // RbacStore and ManagementGroupStore reads behind a minter verdict count their own
+        // failures, and a local account read has its own counter (an SSO minter's SCIM read has
+        // none).
+        respond_authority_degraded(
+            req, res, audit_action, target_type, target_id,
+            std::string("service-scoped token blocked: read degraded resolving the minting "
+                        "account's authority (source=") +
+                (minter.degrade_source ? minter.degrade_source : "unknown") + ")",
+            "authorization store degraded, cannot verify the token minter's authority");
+        return;
+    }
+
+    const bool allow_list = form == authz::MinterRefusalForm::kAllowList;
+    std::string detail_text = "service-scoped token blocked: minting account is not active";
+    if (!inactive)
+        detail_text = "service-scoped token blocked: minting account lacks " + perm +
+                      (allow_list ? "" : " for this agent");
+    audit_log(req, audit_action, "denied", target_type, target_id, detail_text);
+
+    // Fixed text: no username and no scope value. `.permission` is named only where granting
+    // it to the minting account WOULD admit, unless an explicit deny applies (the per-device
+    // gate, with the active account, ceiling and service tag already passed).
+    detail::A4ErrorOpts opts;
+    std::string message;
+    if (allow_list) {
+        message = "service-scoped token does not grant " + perm +
+                  " (requires ITServiceOwner AND an explicit service-scope allow-list entry, "
+                  "and an active minting account must hold it)";
+    } else if (inactive) {
+        message = "service-scoped token refused: the account that created it is deactivated or "
+                  "no longer exists. Revoke this token and create a new one from an active "
+                  "account";
+        opts.reason = "minter_account_inactive";
+    } else {
+        message = "service-scoped token does not grant " + perm +
+                  " on this device: the account that created the token does not hold it for "
+                  "this device";
+        opts.permission = perm;
+        opts.reason = "minter_grant_missing";
+    }
+    res.status = 403;
+    res.set_content(detail::a4_denial(res, 403, message, opts), "application/json");
 }
 
 ScopedGateOutcome AuthRoutes::service_ceiling_pair(const httplib::Request& req,
@@ -416,6 +520,21 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
                                                   "it)"),
                             "application/json");
             return std::unexpected(authz::GateFailure::Forbidden);
+        }
+        // The account that minted the token must still be active. Only the account state is
+        // asked here: its GRANTS are already applied by authorize_list_read on the minter
+        // below. After the ceiling, so a ceiling refusal keeps its own answer.
+        const auto account = authz::minter_account_state(auth_mgr_, scim_store_, session->username);
+        if (account != authz::MinterAccountState::Active) {
+            const bool unavailable = account == authz::MinterAccountState::Unavailable;
+            refuse_service_minter(
+                req, res, "auth.fleet_read_required", "", "", perm,
+                unavailable
+                    ? authz::MinterResult{authz::MinterVerdict::Degraded, "account", nullptr}
+                    : authz::MinterResult{authz::MinterVerdict::DenyInactive, nullptr, nullptr},
+                authz::MinterRefusalForm::kGate);
+            return std::unexpected(unavailable ? authz::GateFailure::Degraded
+                                               : authz::GateFailure::Forbidden);
         }
     }
 

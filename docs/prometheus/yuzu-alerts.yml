@@ -2327,7 +2327,9 @@ groups:
             per-agent scoped permission gate that follows such a read leaves
             an audit row with action auth.scoped_permission_required whose
             detail ends "(read degraded: rbac_store)" (a 403, unlike the
-            503 ceiling forms of the same action).
+            503 ceiling forms of the same action). The same read failing
+            while a service-scoped token is checked against its creating
+            account is a 503 whose detail ends "(source=rbac_store)".
           runbook_url: "https://docs.yuzu.io/runbooks/rbac-read-degraded"
 
       - alert: YuzuRbacBreakerOpen

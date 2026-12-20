@@ -826,6 +826,8 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
+    'src/service_minter_authority.cpp', # what a service-scoped token's minting account can do now
+    'src/exec_visible_facts.cpp', # the store reads behind a session's Execution:Execute visible set
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
     'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history

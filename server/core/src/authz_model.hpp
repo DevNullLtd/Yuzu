@@ -410,11 +410,11 @@ template <class Ids>
 /// absorbing). Commutative and associative — composing more than two axes
 /// in any order is safe.
 ///
-/// This is the primitive the new list-read gate uses to combine the
+/// This is the primitive the list-read gate uses to combine the
 /// management-group axis (`RbacStore::authorize_list_read`) with the
-/// service-scope axis: never a reuse of, and never a rewrite of,
-/// `compose_exec_visible` below — that function's *supersede* semantics for
-/// dispatch are a deliberately separate, unchanged decision.
+/// service-scope axis. `compose_exec_visible` below uses it in its
+/// service-scoped arm only, to bound the tagged set by the minting account's
+/// reach; for every other caller that function supersedes rather than meets.
 [[nodiscard]] inline VisibleSet meet(const VisibleSet& a, const VisibleSet& b) {
     if (!a)
         return b;
@@ -438,12 +438,17 @@ struct ExecVisibleFacts {
     /// Agents tagged with that service. `nullopt` == the tag store was
     /// unavailable, which must fail CLOSED, not open.
     std::optional<std::unordered_set<std::string>> service_tagged;
+    /// Service-scoped only: whether the account that minted the token is active
+    /// (`minter_account_state`). `nullopt` == it could not be read. Only `true`
+    /// lets the token reach anything. Ignored for every other caller.
+    std::optional<bool> minter_active;
     /// RBAC is loaded-but-disabled (legacy-open). A null or load-failed store
     /// is NOT legacy-open — that stays fail-closed (BR-002).
     bool legacy_open = false;
     /// The session reached the route via JIT admin elevation.
     bool elevated = false;
-    /// The username holds a GLOBAL `Execution:Execute` grant.
+    /// The username holds a GLOBAL `Execution:Execute` grant. For a service-scoped
+    /// token the username is the minting account, here and in `scoped_visible`.
     bool global_grant = false;
     /// The ADR-0017 per-agent visible set. `nullopt` == store error, fail closed.
     std::optional<std::unordered_set<std::string>> scoped_visible;
@@ -463,7 +468,10 @@ struct ExecVisibleFacts {
 ///
 /// ORDER IS THE CONTRACT, and it is the whole of CDX-001: a service-scoped
 /// token is resolved FIRST and is NEVER unfiltered, so its confinement takes
-/// PRECEDENCE over any global grant the minting username holds. BR-001 confined
+/// PRECEDENCE over any global grant the minting username holds. Its set is the
+/// service's tagged agents met with what the minting account can execute on now
+/// (all of them on a global grant, else its scoped set); it is present-EMPTY
+/// when that account is not known active or RBAC is legacy-open. BR-001 confined
 /// service tokens only INSIDE the `!unfiltered` branch, so an administrator
 /// minting a service-A token still matched the global grant, came out
 /// unfiltered, and reached the whole fleet. Checking the global grant first —
@@ -480,8 +488,17 @@ struct ExecVisibleFacts {
 /// leaving CDX-001 reopenable under green tests. Keep the decision here.
 [[nodiscard]] inline VisibleSet compose_exec_visible(const ExecVisibleFacts& f) {
     if (f.service_scoped) {
-        // Never unfiltered. Absent tag store -> empty == deny-all.
-        return f.service_tagged.value_or(std::unordered_set<std::string>{});
+        // Never unfiltered, and never past the minting account. An account that is not known
+        // active, or legacy-open RBAC, reaches nothing. `elevated` is ignored.
+        if (!f.minter_active.value_or(false) || f.legacy_open)
+            return std::unordered_set<std::string>{};
+        // Absent tag store or a failed grant read -> empty == deny-all.
+        const VisibleSet tagged{f.service_tagged.value_or(std::unordered_set<std::string>{})};
+        const VisibleSet minter =
+            f.global_grant
+                ? VisibleSet{}
+                : VisibleSet{f.scoped_visible.value_or(std::unordered_set<std::string>{})};
+        return meet(tagged, minter);
     }
     if (f.principal_is_engine) {
         // RBAC-only authority: with RBAC off an engine is denied outright, never handed the

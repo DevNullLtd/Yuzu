@@ -20,6 +20,9 @@
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
 #include "rest_api_v1.hpp"
+#include "exec_visible_facts.hpp"
+#include "test_execution_owner_scope_rig.hpp" // ExecutionOwnerRig: the real gates over real stores
+#include "test_response_execution_authz_pg_helper.hpp" // response_execution_authz_tpl
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_rbac_store_pg_helper.hpp"
 #include "test_route_sink.hpp"
@@ -120,6 +123,12 @@ struct BundleHarness {
     /// callback at all, which fails CLOSED (present-empty). See the case pair
     /// at the bottom of this file.
     bool wire_exec_visible{true};
+    /// When set, the per-device scoped gate is THIS (a real `AuthRoutes` gate).
+    std::function<bool(const httplib::Request&, httplib::Response&, const std::string&,
+                       const std::string&, const std::string&)>
+        real_scoped_gate;
+    /// When set, the derived VisibleSet is computed by THIS from the session.
+    std::function<yuzu::server::authz::VisibleSet(const auth::Session&)> real_exec_visible;
 
     explicit BundleHarness(pg::PgPool& pool, bool with_dispatch = true, bool with_scope = true,
                            bool with_exec_visible = true, bool with_authorizer = true)
@@ -165,10 +174,12 @@ struct BundleHarness {
 
         RestApiV1::ScopedPermFn scoped_perm_fn;  // left EMPTY when with_scope=false
         if (with_scope) {
-            scoped_perm_fn = [this](const httplib::Request&, httplib::Response& res,
-                                    const std::string&, const std::string&,
+            scoped_perm_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                    const std::string& securable, const std::string& op,
                                     const std::string& agent_id) -> bool {
                 last_scoped_agent = agent_id;
+                if (real_scoped_gate)
+                    return real_scoped_gate(req, res, securable, op, agent_id);
                 if (scope_allow)
                     return true;
                 res.status = 403;
@@ -197,8 +208,10 @@ struct BundleHarness {
                             /*auth_db=*/nullptr, /*directory_sync=*/nullptr,
                             /*stream_budget=*/nullptr,
                             wire_exec_visible
-                                ? RestApiV1::ExecVisibleFn{[this](const auth::Session&)
+                                ? RestApiV1::ExecVisibleFn{[this](const auth::Session& s)
                                                                -> yuzu::server::authz::VisibleSet {
+                                      if (real_exec_visible)
+                                          return real_exec_visible(s);
                                       return exec_visible_override;
                                   }}
                                 : RestApiV1::ExecVisibleFn{},
@@ -533,6 +546,87 @@ TEST_CASE("POST /api/v1/bundles holds a service-scoped token to the ITServiceOwn
         h.post("/api/v1/bundles", outside, status);
         CHECK(status == 202);
         CHECK(h.calls.size() == 2);
+    }
+}
+
+TEST_CASE("POST /api/v1/bundles: a service-scoped token is refused when its minting account lacks "
+          "Execution:Execute or is removed, and nothing is sent",
+          "[pg][bundle][rest][service_scope][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    yuzu::test::ExecutionOwnerRig r{db.dsn()};
+    REQUIRE(r.rbac.create_role({"BundleExec", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"BundleExec", "Execution", "Execute", "allow"}).has_value());
+    BundleHarness h(r.pool);
+    h.principal = "mina";
+    h.is_admin = false;
+    h.token_scope_service = "A";
+    h.real_scoped_gate = [&](const httplib::Request& req, httplib::Response& res,
+                             const std::string& sec, const std::string& op,
+                             const std::string& agent) {
+        return r.auth->require_scoped_permission(req, res, sec, op, agent);
+    };
+    // The route's second bound, the dispatch reach, is the production gathering too.
+    int reach_reads = 0;
+    yuzu::server::authz::VisibleSet reach;
+    h.real_exec_visible = [&](const auth::Session& s) {
+        ++reach_reads;
+        reach = yuzu::server::authz::gather_exec_visible(
+            s, {.auth_mgr = r.auth_mgr, .rbac = &r.rbac, .mgmt = &r.mgmt, .tags = &r.tags});
+        return reach;
+    };
+    h.sink.default_headers["Authorization"] = "Bearer " + r.mint("mina", "A");
+    const std::string body =
+        R"({"agent_id":"a1","steps":[{"plugin":"os_info","action":"uptime"}]})";
+
+    const auto check_refused = [&](const std::string& reason) {
+        int status = 0;
+        const auto j = h.post("/api/v1/bundles", body, status);
+        CHECK(status == 403);
+        CHECK(j.value("error", nlohmann::json::object()).value("reason", "") == reason);
+        CHECK(h.calls.empty());
+    };
+    SECTION("the minting account does not hold the pair") {
+        check_refused("minter_grant_missing");
+    }
+    SECTION("the minting account is removed though its grant survives") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "BundleExec"}).has_value());
+        REQUIRE(r.auth_mgr.remove_user("mina"));
+        check_refused("minter_account_inactive");
+    }
+    SECTION("the refusal on the minting account comes before any four-eyes decision") {
+        // A dry run that refuses every step as a four-eyes gate would. It must never be asked:
+        // the answer names the minting account, not second_person_required.
+        h.real_authorizer = [](const yuzu::server::DispatchCaller&, std::string_view,
+                               std::string_view)
+            -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+            return std::unexpected(yuzu::server::detail::DispatchDenial{
+                yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "Execution",
+                yuzu::server::authz::Operation::Execute});
+        };
+        REQUIRE(r.rbac.assign_role({"user", "mina", "BundleExec"}).has_value());
+        REQUIRE(r.auth_mgr.remove_user("mina"));
+        check_refused("minter_account_inactive");
+        CHECK(h.authorized.empty());
+    }
+    SECTION("control: an active minting account that holds it is admitted and the step is sent") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "BundleExec"}).has_value());
+        int status = 0;
+        h.post("/api/v1/bundles", body, status);
+        CHECK(status == 202);
+        REQUIRE(h.calls.size() == 1);
+        CHECK(h.calls[0].agent_ids == std::vector<std::string>{"a1"});
+        CHECK(reach_reads >= 1);
+        CHECK(reach == std::unordered_set<std::string>{"a1", "a2"}); // service A, not b1
+    }
+    SECTION("the dispatch reach alone holds the bundle when the minter does not hold the pair") {
+        h.real_scoped_gate = {};
+        int status = 0;
+        h.post("/api/v1/bundles", body, status);
+        CHECK(status == 202); // the bundle is accepted; no step leaves
+        CHECK(reach_reads >= 1);
+        REQUIRE(reach.has_value());
+        CHECK(reach->empty());
+        CHECK(h.calls.empty());
     }
 }
 

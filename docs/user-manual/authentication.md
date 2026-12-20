@@ -480,6 +480,8 @@ Run "Test Connection" in Settings first: it shows whether the server can fetch a
 | The browser lands on `/home?error=sso_failed` (via `/login?error=sso_failed`) | `OIDC callback failed: JWKS signing keys unavailable` | The signing keys could not be fetched; look for `OidcProvider: JWKS fetch failed: <reason>` (the reason is the same `HTTP <status>` or `request failed: <detail>` text as for discovery), `OidcProvider: JWKS response missing 'keys' array`, `OidcProvider: JWKS parse error: <detail>`, or `OidcProvider: discovery is unavailable, cannot fetch signing keys` (discovery failed, is inside its 30 s window, or another sign-in is fetching it; see the discovery rows above). |
 | The browser lands on `/home?error=sso_failed` (via `/login?error=sso_failed`) | `OIDC callback failed: JWT signature verification failed: JWT signature verification failed ... token may be forged` (the second part carries a dash character between `failed` and `token`) | The token's signature does not verify against the key it is checked with. Every sign-in fetches the JWKS afresh and checks the token against that answer only, so a key rotation is not a failure. If a named `kid` is not in the key set just fetched, the token is refused with `...no matching JWKS key found for kid=<kid>` (a token from a different realm or tenant, or a key the IdP no longer publishes): it is never checked against another key. A token with NO `kid` member is checked against each usable key of the fetched set in turn (at most the first 16, in the order published); if none verifies it, the result is the `token may be forged` failure above, and with more than 16 usable keys the log adds `the token has no kid, matched none of the first 16 of the N usable keys, and the rest were not tried`. `no matching JWKS key found` can also mean the IdP's signing key was skipped at parse because it is an RSA key under 2048 bits or has an unusable exponent: look for the earlier `failed to parse JWK kid=...` line. A `kid` that is present but empty or not a string is refused (`JWT kid is not a non-empty string`). If the fetch itself fails (or the answer is not a JWKS), the result is `JWKS signing keys unavailable` instead (the row above); an answer with no usable keys gives the `no matching JWKS key found` refusal. |
 | `GET /auth/oidc/start` or `GET /auth/callback` answers HTTP `429` with JSON `rate limit exceeded` and `Retry-After: 1` | None from the OIDC code; the request is refused before it reaches the provider | The source address is over the per-source login rate limit, a bucket shared with local login and SAML sign-in. One sign-in uses two requests from the browser's address, one for start and one for the callback. Raise `--login-rate-limit` (`YUZU_LOGIN_RATE_LIMIT`, default 10 per second). Behind a proxy or NAT that does not preserve the client address, all users share one source address and one bucket. A refused callback does not consume the pending sign-in (it stays valid for 10 minutes), so repeating the same callback URL after a moment can complete it. |
+| The browser lands on `/login?error=sso_failed` (SAML: `/login?error=saml`) for a user whose SCIM record was deleted and provisioned again | `ADR-2001: revoking <what> of '<principal>' did not persist, so its orphaned identity link is not repointed`, or `ADR-2001: no usable API token store, so the orphaned identity link of '<principal>' is not repointed` | Before the sign-in moves the identity link to the new SCIM user, the server revokes that identity's API tokens and ends its sessions. That revoke did not complete, so the sign-in is refused: no session is created and the link is not moved. Audit rows: `auth.sso.relink_revoke` (`failure`) and `auth.oidc_login_failed` or `auth.saml_login_failed` (`denied`, `reason=relink_revoke_failed`). Restore the Postgres store named by the log line; the next sign-in tries again. |
+| The browser lands on `/login?error=sso_failed` (SAML: `/login?error=saml`) on a sign-in that the identity provider accepted, while SCIM is enabled | `ADR-2001: identity link not decided`, or a SAML `auth.saml.link_lookup_failed` audit row | The server could not read the SCIM records that decide whether to link this identity, so the sign-in is refused: without the link a later deprovision would not reach this user. Audit: `auth.oidc_login_failed` or `auth.saml_login_failed` (`denied`, `reason=identity_link_read_failed`). Restore the Postgres store and sign in again. |
 | The browser lands on `/login?error=sso_failed`, the same page as the identity-provider rows above, but the identity provider answered correctly | `OIDC callback refused after the session was minted: the identity fact for '<user>' could not be written` | The sign-in passed every check, but the write of the administrator-group record to the auth store failed, so the sign-in is refused: the session just minted is ended and no cookie is set. The cause is the auth store (the Postgres `auth` schema), not the identity provider. Look for the `auth.oidc_login_failed` audit row with `reason=identity_fact_write_failed`, the counter `yuzu_auth_sso_admin_fact_write_total{result="failed"}`, and the alert `YuzuOidcSignInAuthStoreWriteFailed`. A refused sign-in is not a no-op: when group provisioning applies, the identity-provider group memberships are reconciled before the session is minted, so memberships synced at that sign-in may already have been applied although no session was issued. The user signs in again once the store accepts writes. See "OIDC sign-ins refused: auth store write failed" in the [auth store recovery runbook](../ops-runbooks/auth-db-recovery.md#oidc-sign-ins-refused-auth-store-write-failed). |
 
 The `<reason>` of a discovery failure is one of: `issuer mismatch: the discovery document names "<value>"` (the document's `issuer` is not the configured issuer); `discovery document has no <field>`; `<field> is not an absolute https URL on the issuer's scheme` (also shown for an endpoint that is over 2048 bytes, has user info, has a fragment, has a malformed `host[:port]`, or (the authorization endpoint) has a query using a reserved parameter name); `HTTP <status>` (for example `HTTP 404` when the issuer URL is wrong); `request failed: address not permitted by the OIDC egress policy`, `request failed: plain http is not permitted to a public address` or `request failed: the host name did not resolve` (see the egress policy under Network and trust); `request failed: <detail>` (a refused or timed-out connection, a TLS failure, a connection cut at the total time bound, or a body over 256 KiB; a redirect is not followed and shows as `HTTP 302`); `request exception: <detail>` or `discovery exception: <detail>` (the HTTP client or the discovery code threw; the detail is the exception text); `discovery response is not valid JSON: ...` or `discovery response is not a JSON object`; `the issuer must be an http or https URL`, `the issuer must not contain a query or fragment`, `the issuer is longer than 2048 bytes`, `the issuer contains a space or control character`, or `the issuer has no well-formed host`. Because the reason can carry IdP-controlled text, it is passed through `log_key_token` before it is logged: control bytes, DEL and the Unicode line breaks NEL, U+2028 and U+2029 become `_`, and a reason longer than 256 bytes is shortened to its head and tail joined by `~`. The issuer inside `issuer mismatch: ...` is folded more strictly by `log_token` (it also turns spaces, `=` and `,` into `_`) and is cut at 200 bytes.
@@ -901,8 +903,9 @@ A plain, untiered, unscoped API token carries the creating user's own RBAC role 
 not automatically admin unless its creator is. Two mechanisms narrow a token below that: an
 `mcp_tier` bounds what it can do through the MCP endpoint (see [MCP Token
 Restrictions](#mcp-token-restrictions) below), and a `scope_service` floors its session role to
-`user` regardless of the creator's role, so an `ITServiceOwner` RBAC grant becomes its sole
-authority ceiling (see [Service-Scoped Tokens](#service-scoped-tokens) below).
+`user` regardless of the creator's role, so `ITServiceOwner` is its authority ceiling, and it
+can do no more than its creating account can do at the time of the request (see
+[Service-Scoped Tokens](#service-scoped-tokens) below).
 
 #### Tokens minted by an SSO administrator
 
@@ -911,7 +914,7 @@ An API token acts as the principal that created it: for an OpenID Connect or SAM
 - **Enforcement off:** the token's authority is its legacy role, `user`. Reads work, and every route that needs an administrator role answers `403`. Check what the token is with `GET /api/v1/me` (`role`, `auth_source`, `rbac_enabled`) before relying on it.
 - **Enforcement on:** the token's authority is the RBAC roles granted to that principal id, plus the roles its identity provider groups map to as of the person's last sign-in (a group change takes effect on the token only after the next sign-in). A fleet-wide role is granted to an SSO principal with the assignment routes in [RBAC](rbac.md#fleet-wide-role-assignment-built-in-roles), which accept the `oidc:` or `saml:` id.
 
-To give an SSO administrator a working token, either assign the principal the role the token needs and enable RBAC enforcement, or mint a least-privilege token (a service-scoped or MCP-tiered one) that needs no administrator role. With enforcement off, an SSO administrator cannot make the assignment themselves, because the assignment routes need a durable local administrator (an account whose own `role` is `admin`); a local administrator or the break-glass administrator makes it. The order is:
+To give an SSO administrator a working token, either assign the principal the role the token needs and enable RBAC enforcement, or mint a least-privilege MCP-tiered token that needs no administrator role. A service-scoped token is different: minting one needs the global `ManagementGroup:Write` permission, which among the assignable roles only `Administrator` holds, it needs RBAC enforcement, and it can do only what the principal itself can do. With enforcement off, an SSO administrator cannot make the assignment themselves, because the assignment routes need a durable local administrator (an account whose own `role` is `admin`); a local administrator or the break-glass administrator makes it. The order is:
 
 1. While enforcement is off, a local or break-glass administrator assigns the role to the SSO principal. The grant is recorded (`201`) but has no effect on token or route authority yet. Find the principal's id in `GET /api/v1/me` (`username`) after they sign in, or build it from the identity provider's issuer and subject (`oidc:<iss>#<sub>`). In the assign body it is an ordinary JSON string; the query form of the unassign route needs it percent-encoded, `#` as `%23` (a raw `#` in a hand-built URL is a fragment, the client drops it, and the call removes nothing: check `removed` in the answer).
 2. Grant any management-group roles the person needs.
@@ -995,9 +998,10 @@ Service-scoped tokens:
   service-scoped token requires the ManagementGroup:Write permission`), and a
   service-scoped token cannot mint a token at all
 - Carry a session role floored to the base `user` level regardless of the
-  minting principal's own role — an `ITServiceOwner` RBAC grant is the
-  authority ceiling for a service-scoped token, never the minter's role, and
-  it is applied by the permission gates and by the fleet-read gate alike
+  minting principal's own role. `ITServiceOwner` is the authority ceiling for
+  a service-scoped token, applied by the permission gates and by the fleet-read
+  gate alike; the minting account's role adds nothing to it, and what that
+  account can do bounds it further (below)
 
 **Default-deny (guardian-confinement-2298 PR 3 — "the flip").** Holding
 `ITServiceOwner` for a given `securable:operation` is necessary but no
@@ -1015,6 +1019,50 @@ all, and reaching it as a service-scoped token is not currently possible
 by design. Widening what a service-scoped token can reach is a
 security-reviewed change to the server, not a per-token configuration
 option.
+
+**Bounded by the account that created it.** A service-scoped token may do to a
+device only what its creating account can do to that device at the time of the
+request. On a per-device route the account must be active and hold the
+permission for that device; on a fleet-wide read it must be active (its grants
+already limit the result); the routes that send to a device for the token
+(live-query bundles, the live device read) need the account to hold
+`Execution:Execute` for that device. A service-scoped token cannot send a command
+with `POST /api/v1/commands` or MCP `execute_instruction` (`403`, as before). A JIT elevation does not count: a service
+token created during an elevation by an account with no standing grant is
+created, but is refused on each per-device call and on the routes that send to a device. `POST /api/v1/bundles` and the MCP tool `execute_bundle` put a
+service-scoped token to the same per-device gate.
+
+- `403` with `error.reason` `minter_grant_missing`: the account does not hold
+  the permission, named in `error.permission`, for that device.
+- `403` with `error.reason` `minter_account_inactive`: the account is
+  deactivated or no longer exists. Revoke the token and create a new one from
+  an active account.
+- `503` with `retry_after_ms`: the account or its grants could not be read.
+
+For an `oidc:` or `saml:` account with SCIM enabled, a deactivated or deleted
+SCIM record refuses the token, and an account never linked to one is treated as
+active. With SCIM not enabled, every SSO account is treated as active, whatever
+records remain. For an account treated as active, removing the person at the
+identity provider does not by itself stop the token, so revoke it. An identity
+link that cannot be read is a retryable `503` and logs a warning, at most once a
+minute.
+
+Deleting or deprovisioning an account through the dashboard or SCIM already
+revokes its tokens (`401`); the `403` above covers a token that was not revoked.
+To find another account's token, see
+[Finding service-scoped tokens](upgrading.md#%EF%B8%8F-breaking-a-group-row-of-a-built-in-role-other-than-operator-or-viewer-confers-nothing-and-group-roles-and-service-token-minting-need-the-fleet-wide-permission-7858)
+(`GET /api/v1/tokens` lists only your own). Revoking another account's token
+needs an effective `admin` role; an `Administrator` RBAC grant alone answers
+`404`.
+
+An open `GET /api/v1/events`, `GET /sse/executions/{id}` or `GET /events`
+stream is re-checked while it is held and closes when its token or session ends,
+its grant is removed or the account is deprovisioned; a service-scoped token's
+stream also closes when the creating account is deactivated or removed. The
+timing is stated once, in "SSE stream revalidation and lifetime" in
+`docs/executions-history-ladder.md`. A
+software export already being served is not re-checked; it ends within 900
+seconds.
 
 **A service-scoped token may never write or delete the `service` tag
 itself (#3289)**, on any target device — in or out of its own scope. The
@@ -1571,7 +1619,7 @@ The following audit actions are emitted for authentication and authorization eve
 |---|---|---|
 | `auth.admin_required` | `denied` | Token blocked from admin route (service-scoped, MCP, or non-admin). Not written for an interactive cookie session refused on an auto-loading dashboard panel (Access Users; the Enrollment Tokens, Pending Agent Approvals and Auto-Approve Policies fragments, whether shown on Settings or on Groups and enrolment; the Plugins and updates plugin-config, kill-switch and product-pack panels). A refused token or engine caller, and every refused write, always writes a row |
 | `auth.permission_required` | `denied` or `failure` | Token blocked from permission-gated operation (`failure`: the authorization read itself failed, the call answered a retryable `503`, and no permission is named; the full list of `detail` forms is in the [audit log reference](audit-log.md#logged-actions)). A failed RBAC read on a role-checked route is also written here as an ordinary `RBAC denied` 403 (deny-on-degrade, ADR-0041), so `detail` alone cannot tell it from a missing grant. Not written for an interactive cookie session refused on an auto-loading dashboard panel (the probe-gated Dashboard, Access, Plugins and updates and Settings Engine Principals panels), though `yuzu_auth_topology_floor_denied_total` still counts a floored refusal; token and engine callers always are. When the authorization store cannot answer for a call that asks for a retryable outcome (the stored-response reads of Forensics-tier plugins), the row has `result` `denied` (by verb) and `detail` `RBAC denied: RBAC unavailable resolving <Securable>:<Operation>` (`engine principal denied: RBAC unavailable resolving ...` for an engine principal) while the caller is answered a retryable `503`. That row signals an authorization-store outage, not a missing grant: do not read it as a permission failure in SIEM rules, and expect one such row per retry from a token or engine caller that honors `retry_after_ms` (an interactive sign-in writes none). A `denied` row can also be written for a call that was served: an API token that passes the Settings Engine Principals panel's `EnginePrincipal:Read` check but lacks `AuditLog:Read` writes one, naming `AuditLog:Read`, on a panel view that lists a revoked principal (the Detail check), and the panel still answers `200`. That served-but-denied row arises only with RBAC enabled: both permissions are in the topology floor, so with RBAC off only an effective administrator reaches the panel and holds both. For the Engine Principals panel the quiet probe's denial verb is `auth.permission_required`; before #5882 its administrator gate wrote `auth.admin_required` |
-| `auth.scoped_permission_required` | `denied` | Token or user blocked from an agent-scoped operation. For the ordinary RBAC check, `target_type` is `Agent`, `target_id` the agent id, and `detail` reads `RBAC denied <Securable>:<Operation>`, with ` (read degraded: mgmt_group_store)` or ` (read degraded: rbac_store)` appended when a failed read means a missing grant could not be ruled out (still `403`; fail-closed, not a control failure; the source is the first failed read). Other forms of this action keep their earlier field placement (#3219). See the [audit log reference](audit-log.md) for the full row and the degrade counters to correlate with |
+| `auth.scoped_permission_required` | `denied` | Token or user blocked from an agent-scoped operation. For the ordinary RBAC check, `target_type` is `Agent`, `target_id` the agent id, and `detail` reads `RBAC denied <Securable>:<Operation>`, with ` (read degraded: mgmt_group_store)` or ` (read degraded: rbac_store)` appended when a failed read means a missing grant could not be ruled out (still `403`; fail-closed, not a control failure; the source is the first failed read). Other forms of this action keep their earlier field placement (#3219). See the [audit log reference](audit-log.md) for the full row and the degrade counters to correlate with. A service-scoped token refused on its creating account writes `service-scoped token blocked: minting account lacks <Securable>:<Operation> for this agent`, `service-scoped token blocked: minting account is not active`, or `service-scoped token blocked: read degraded resolving the minting account's authority (source=...)`, each with `target_type` `Agent` |
 | `auth.approval_required` | `denied` | Supervised-tier MCP token blocked from an approval-gated operation **on a non-MCP (REST) transport**. On the MCP `/mcp/v1/` transport there is no such denial — the operation runs through the ticket-then-recall approval flow (the first call mints JSON-RPC `-32006` `ApprovalRequired`; a recall with the approved `approval_id` executes). See `mcp.md`. |
 | `auth.login` | `success` | Successful local password login |
 | `auth.login_failed` | `failure` | Failed login attempt |

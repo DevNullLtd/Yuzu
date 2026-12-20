@@ -49,6 +49,7 @@
 #include "request_credential_pin.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
+#include "test_execution_owner_scope_rig.hpp" // ExecutionOwnerRig: the real gates over real stores
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_guardian_api_double.hpp" // ADR-0031 WS-A4 (ninth family): FnGuardianApi
 #include "test_network_api_double.hpp"
@@ -72,8 +73,10 @@
 #include <yuzu/server/server.hpp> // Config's full definition (auth_routes.hpp only forward-declares it)
 
 #include "../test_helpers.hpp"
+#include "test_auth_db_pg_helper.hpp"   // AuthDbPg: an account store that can be made unreadable
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — real tokens for the ADR-0017 list-read gate ladder
 #include "test_mgmt_group_pg_helper.hpp"
+#include "test_response_execution_authz_pg_helper.hpp" // response_execution_authz_tpl
 #include "test_rbac_store_pg_helper.hpp" // RbacStorePg — RbacStore is PG-only (ADR-0041)
 
 #include <algorithm>
@@ -244,6 +247,11 @@ struct RestGsHarness {
     yuzu::server::authz::VisibleSet last_live_exec_visible;
     /// What the wired derivation answers; nullopt = unfiltered.
     yuzu::server::authz::VisibleSet exec_visible_override{};
+    /// When set, every per-device scoped decision is THIS (a real `AuthRoutes` gate), not the
+    /// local stand-in.
+    std::function<bool(const httplib::Request&, httplib::Response&, const std::string&,
+                       const std::string&, const std::string&)>
+        real_scoped_gate;
 
     // BaselineStore for the baseline-anchored per-device status route.
     // Migrated to Postgres (ADR-0055) — separate clone/pool from gs_db_pg/
@@ -757,6 +765,8 @@ struct RestGsHarness {
                                      const std::string& agent_id) -> bool {
             last_scoped_agent_id = agent_id;
             scoped_gate_log.push_back(securable_type + ":" + operation + ":" + agent_id);
+            if (real_scoped_gate)
+                return real_scoped_gate(req, res, securable_type, operation, agent_id);
             if (wire_real_gs_scoped_perm_ && securable_type == "GuaranteedState")
                 return auth_routes_->require_scoped_permission(req, res, securable_type, operation,
                                                                 agent_id);
@@ -14597,6 +14607,85 @@ TEST_CASE("REST gs.baselines (seam-bypass tripwire): both routes answer via Guar
     REQUIRE(one);
     CHECK(one->status == 200);
     CHECK(nlohmann::json::parse(one->body)["data"]["name"] == "seam-only-baseline");
+}
+
+// ── the minting account bounds a service-scoped token on /live ───────────
+
+TEST_CASE("REST dex/devices/{id}/live: a service-scoped token is refused when its minting account "
+          "lacks the pairs or is removed, and nothing is dispatched",
+          "[pg][rest][dex][device][live][scope][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(authz_db, yuzu::test::response_execution_authz_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    yuzu::test::ExecutionOwnerRig r{authz_db.dsn()};
+    REQUIRE(r.tags.set_tag("WS-1", "service", "A").has_value());
+    REQUIRE(r.rbac.create_role({"LiveRestMinter", "", false, 0}).has_value());
+    for (const auto& [sec, op] : std::vector<std::pair<const char*, const char*>>{
+             {"GuaranteedState", "Read"}, {"Execution", "Execute"}})
+        REQUIRE(r.rbac.set_permission({"LiveRestMinter", sec, op, "allow"}).has_value());
+
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    h.session_user = "mina";
+    h.session_token_scope_service = "A";
+    h.real_scoped_gate = [&](const httplib::Request& req, httplib::Response& res,
+                             const std::string& sec, const std::string& op,
+                             const std::string& agent) {
+        return r.auth->require_scoped_permission(req, res, sec, op, agent);
+    };
+    h.sink.default_headers["Authorization"] = "Bearer " + r.mint("mina", "A");
+
+    const auto check_refused = [&](const std::string& reason) {
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.value("error", nlohmann::json::object()).value("reason", "") == reason);
+        CHECK(h.live_dispatches == 0);
+        CHECK_FALSE(has_live_row(h, "uptime"));
+    };
+    SECTION("the minting account does not hold the pairs") {
+        check_refused("minter_grant_missing");
+    }
+    SECTION("the minting account is removed though its grants survive") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        REQUIRE(r.auth_mgr.remove_user("mina"));
+        check_refused("minter_account_inactive");
+    }
+    SECTION("the minting account cannot be read: a retryable 503") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        yuzu::test::AuthDbPg accounts;
+        {
+            yuzu::server::pg::PgConn conn{PQconnectdb(accounts.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            yuzu::server::pg::PgResult renamed{
+                PQexec(conn.get(), "ALTER TABLE auth.users RENAME TO users_gone")};
+            REQUIRE(renamed.ok());
+        }
+        r.auth_mgr.set_auth_db(accounts.get());
+        // Unbinds before `accounts` is destroyed, also when a REQUIRE unwinds.
+        const struct AuthDbUnbind {
+            decltype(r.auth_mgr)& mgr;
+            ~AuthDbUnbind() { mgr.set_auth_db(nullptr); }
+        } unbind{r.auth_mgr};
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CAPTURE(res->body);
+        CHECK(res->status == 503);
+        const auto error =
+            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        CHECK(error.value("message", "") ==
+              "authorization store degraded, cannot verify the token minter's authority");
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK(h.live_dispatches == 0);
+    }
+    SECTION("control: an active minting account that holds them is admitted") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        store_live_answer(h, "os_info", {"uptime_display|9d"});
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.live_dispatches == 1);
+    }
 }
 
 // ── #7553: errored_rules counts online agents only ──

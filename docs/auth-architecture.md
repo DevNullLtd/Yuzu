@@ -3066,7 +3066,12 @@ the same audit behavior described below, not a silent no-op:
 - **`active:false` deprovisions** — soft-deletes the underlying auth account
   and **cascades session revocation** (an in-flight session for a
   just-terminated employee does not outlive the IdP's deprovisioning call).
-- **`active:true` reactivates** — restores the account and **clears any
+- **`active:true` reactivates** — first revokes the API tokens and sessions of
+  the account and its linked `oidc:`/`saml:` identities (the deprovision's own
+  `revoke_deprovision_credentials`; the `POST /Users` revive covers the
+  account's own), and leaves the account inactive if that cannot complete
+  (`500`, or `503` when the API token store is unavailable). It then restores
+  the account and **clears any
   stale lockout** (`failed_login_count`/`locked_until`), so a re-hire isn't
   stuck behind a lockout window from before their termination. **MFA is
   NOT restored** — a reactivated user re-enrolls TOTP from scratch on next
@@ -3312,7 +3317,7 @@ operator-facing matrix of every case, including what is not covered, is in
 | `scim.user.provisioned` | `failure` | `POST` rolls back after a `500` (e.g. the account-creation transaction fails). A revive whose reactivation could not remove the user's existing sessions first (the durable session wipe did not persist) is `failure` / `500` with no detail, and the account stays inactive. (#6836) A revive whose post-reactivation role re-check could not be read is `failure` / `503` with `detail` `store_unavailable: revive role check` (`target_id` is the userName; the reactivation was undone and the account stays down); if the undo did not complete it is `failure` / `500` with `detail` `store_unavailable: revive role check; undo did not complete; see scim.user.compensation_failed` |
 | `scim.user.updated` | `success` / `failure` | `PUT /scim/v2/Users/{id}` succeeds / fails `500`; `failure` / `503` (#6836) with `detail` `store_unavailable: provenance check` or `store_unavailable: role check` when the provenance re-check, or the role re-check on an active resource (including straight after a reactivation), that a `PUT` (always) or a `PATCH` with `externalId` runs before its `externalId` write could not read the user store; when it follows an `active` change, that change was already applied and has its own `success` row |
 | `scim.user.deactivated` | `success` / `failure` / `partial` | `PATCH`/`PUT`/`DELETE` sets the account inactive; `failure` (set-and-proceed) if the audit write could not persist. (#4966) A guarded deactivation that hit a store failure is also `failure`, answered `503`, with `detail` starting `account_state=unknown credentials_revoked=true` (the linked credentials were revoked; the account may or may not be deactivated), and a failed durable session wipe after the deactivation is `failure` with `account deactivated; durable session wipe failed` (`500`). (#6836) A provenance or role re-check that the user store could not answer is `failure` / `503` with `detail` `store_unavailable: provenance check` or `store_unavailable: role check`, on the request's own action; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard}`. (#4772) `partial` / `500`: the credential revoke did not persist (`api_tokens_db_error=true` and/or `sessions_db_error=true` in `detail`); the account stays active, the SCIM resource and links are untouched (credentials that did revoke stay revoked) and a retry completes. |
-| `scim.user.reactivated` | `success` / `failure` | `PATCH` or `PUT` sets `active:true`. `failure` causes (#4966): the tombstone's role could not be read (`500`, `tombstone role unreadable before reactivation`), the Administrator-grant read was unavailable (`503`, `administrator grant check unavailable`), or the durable session wipe before the reactivation did not persist (`500`; the account stays inactive), or the account or mirror write failed (`500`). An elevated tombstone or a name holding an Administrator grant is a `scim.user.provenance_denied` (`404`), not a `reactivated` row. (#6836) The provenance check inside the reactivation, when the user store could not answer it, is `failure` / `503` with `detail` `store_unavailable: provenance check`; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard="provenance"}`. The role re-check that a `PUT`/`PATCH` carrying `externalId` runs straight after a reactivation is audited as `scim.user.updated`, not `scim.user.reactivated`. |
+| `scim.user.reactivated` | `success` / `failure` | `PATCH` or `PUT` sets `active:true`. The credentials are revoked first and the `success` detail counts them; a revoke that cannot complete is `failure` (`identity_link_resolution_failed`, `api_token_store_unavailable`, or the revoke summary with `api_tokens_db_error=true` / `sessions_db_error=true`). `failure` causes (#4966): the tombstone's role could not be read (`500`, `tombstone role unreadable before reactivation`), the Administrator-grant read was unavailable (`503`, `administrator grant check unavailable`), or the durable session wipe before the reactivation did not persist (`500`; the account stays inactive), or the account or mirror write failed (`500`). An elevated tombstone or a name holding an Administrator grant is a `scim.user.provenance_denied` (`404`), not a `reactivated` row. (#6836) The provenance check inside the reactivation, when the user store could not answer it, is `failure` / `503` with `detail` `store_unavailable: provenance check`; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard="provenance"}`. The role re-check that a `PUT`/`PATCH` carrying `externalId` runs straight after a reactivation is audited as `scim.user.updated`, not `scim.user.reactivated`. |
 | `scim.user.deleted` | `success` / `failure` / `partial` | `DELETE /scim/v2/Users/{id}` succeeds / audit-write failure (set-and-proceed). (#4966) A guarded deactivation that hit a store failure is also `failure`, answered `503`, with `detail` starting `account_state=unknown credentials_revoked=true` (the linked credentials were revoked; the account may or may not be deactivated), and a failed durable session wipe after the deactivation is `failure` with `account deactivated; durable session wipe failed` (`500`). (#6836) A provenance or role re-check that the user store could not answer is `failure` / `503` with `detail` `store_unavailable: provenance check` or `store_unavailable: role check`, on the request's own action; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard}`. (#4772) `partial` / `500`: the credential revoke did not persist (`api_tokens_db_error=true` and/or `sessions_db_error=true` in `detail`); the account stays active, the SCIM resource and links are untouched (credentials that did revoke stay revoked) and a retry completes. |
 | `scim.user.provenance_denied` | `denied` | A deactivate/reactivate/delete/update targets an account whose `provisioning_source != "scim"`, **or** whose current `role != "user"`; **or** (#4966) a `POST /Users` or an `active:true` reactivation names a username that already holds an `Administrator` grant or a deactivated record whose role is not `user`. Counted on `yuzu_scim_provenance_denied_total` for the same causes (including the group-recompute provenance skip, which writes no audit row; a FAILED provenance read in the recompute is not a provenance refusal and is recorded as an undetermined member instead). For a deactivate, delete, reactivate, update or a `POST` that revives a removed account, a store fault is not a denial (#6836): when the user store cannot answer the provenance or role read (a `POST` revive re-reads only the role), no `scim.user.provenance_denied` row is written, `yuzu_scim_provenance_denied_total` does not move and the linked-identity escalation does not fire; the request answers `503` and is audited as its own action with `store_unavailable`. The `POST` create reads (the provisioning-source read and the duplicate/race reads) are tracked in #6837; the tombstone-role `500` in the revive pre-check (`POST` revive and `PATCH`/`PUT` `active:true`; the grant-read fault in the same pre-check already answers `503`) and the `500` when the reactivation's own post-commit re-read fails (`failed to revive the underlying account`, no undo) are not covered by this change either (same defect class as #6837, which does not list them). |
 | `scim.user.last_administrator_refused` | `denied` / `partial` | (#4966) The last-Administrator guard refused a deactivation, delete, `POST` with `active:false` or group-derived demotion (`409` `mutability` on the Users routes; a refused group-derived demotion is not a `409`: the Group request keeps its `2xx` and the member keeps the role). `partial` for a LATE refusal (the linked credentials were revoked before the guard refused); `denied` for an early refusal and for a refused demotion. Every refusal also raises a critical analytics event. Counted on `yuzu_server_rbac_last_admin_guard_refused_total{transport="scim"}` |
@@ -3417,16 +3422,21 @@ of the design (single trusted-issuer join on IdP-asserted claims only, ADR
 constraint 3), not a configuration mistake, and it too is surfaced via D2
 rather than failing silently.
 
-**Link formation (login-time, fail-open).** On a successful OIDC login,
+**Link formation (login-time; the write is fail-open).** On a successful OIDC login,
 Yuzu compares the configured claim's value against `scim_resources
 .external_id`. A link is recorded (in `ScimStore`'s dedicated
 `identity_links` table, keyed `(iss, sub)` unique, secondary-indexed on
 `scim_id`) **only when exactly one active SCIM resource matches** —
 zero matches is normal (no link, nothing to do); more than one match is
 treated as **no link**, not an arbitrary pick (`ScimStore::
-find_unique_active_by_external_id`; the mis-link-prevention guard, ADR §2).
+find_unique_active_by_external_id_checked`; the mis-link-prevention guard, ADR §2).
 The link write itself is fail-open — a write failure never fails the login,
-because a missing link is caught by the D2 detector below. Independently of
+because a missing link is caught by the D2 detector below. A failed READ of
+what decides the write (that lookup, or the existing link's state) refuses the
+sign-in instead: the session just minted is deleted, no cookie is set, and
+`auth.oidc_login_failed` is written `denied` with
+`reason=identity_link_read_failed` (ADR-2001, 2026-12-14 update; counted in
+`yuzu_scim_oidc_link_write_failures_total`). Independently of
 whether a link formed, **every OIDC login also records a durable
 observation** of the claim value it presented (`ScimStore::
 record_login_observation`) — this is what makes D2 possible at all.
@@ -3697,6 +3707,20 @@ case into "no rows," which reads as "no link" and would let a
 fully-deprovisioned identity re-authenticate — exactly the bypass this join
 shape exists to close.
 
+**Revoke before an orphaned link is repointed.** When the primary check finds an
+orphaned link with an active re-provisioned resource, the OIDC or SAML login
+first revokes that principal's API tokens and sessions
+(`AuthRoutes::revoke_before_relink`, audit `auth.sso.relink_revoke`), before its
+own session is minted. The link writers repoint an orphaned or unreadable link
+only after a completed revoke (`orphan_relink_withheld`,
+`deprovision_revoke.hpp`). If the revoke cannot complete (it does not persist,
+or there is no usable API token store) the sign-in is refused, the same way a
+deprovisioned login is: no session is minted, the link is not moved, the audit
+row is `auth.oidc_login_failed` or `auth.saml_login_failed` with
+`result=denied`, `detail=reason=relink_revoke_failed`, and the login counter
+moves (`yuzu_auth_oidc_login_total` or `yuzu_auth_saml_login_total`,
+`result="error"`). The next sign-in tries again.
+
 `oidc_login_denied_deprovisioned(scim_store, iss, sub)`
 (`oidc_scim_link.{hpp,cpp}`) is the single pure decision function both call
 sites in `/auth/callback` share:
@@ -3941,9 +3965,9 @@ NameID itself), so #3072's detector shape necessarily differs from OIDC's
 D2 — see that section for the honest scope of what it can and cannot
 attribute.
 
-**Link formation (login-time, fail-open).** On a successful SAML login with a
+**Link formation (login-time; the write is fail-open).** On a successful SAML login with a
 linkable NameID Format, Yuzu compares the NameID against
-`scim_resources.external_id` using the same `find_unique_active_by_external_id`
+`scim_resources.external_id` using the same `find_unique_active_by_external_id_checked`
 exactly-one-active-match rule the OIDC side uses (`ScimStore`) — zero matches
 is normal (no link), more than one match forms no link (never an arbitrary
 pick). A formed link is recorded in a **dedicated `saml_identity_links`
@@ -3952,7 +3976,10 @@ table** (`ScimStore` migration v4 — a separate table from OIDC's
 off the OIDC linkage schema surface), keyed `(entity_id, name_id)` unique
 with a secondary index on `scim_id`. The link write itself is fail-open — a
 write failure never fails the login, mirroring the OIDC side's posture
-exactly (`saml::link_saml_login_to_scim`, `saml_scim_link.{hpp,cpp}`).
+exactly (`saml::link_saml_login_to_scim`, `saml_scim_link.{hpp,cpp}`). A failed
+READ of what decides the write (the lookup, or the existing link's state)
+refuses the sign-in before any session is minted: `auth.saml_login_failed`
+`denied`, `reason=identity_link_read_failed` (ADR-2001, 2026-12-14 update).
 
 **Residual — rotating the pinned trust anchor orphans existing links.**
 Because a link row is keyed on the pinned IdP identifier (`entity_id` for
@@ -4085,7 +4112,8 @@ several candidate claims, and therefore a candidate to detect a mismatch
 against — SAML has exactly one join key (the NameID), so there was nothing
 to record a "should-have-matched" observation about. #3072 closes that gap
 with a SAML-shaped detector, not a copy of OIDC's: it splits the signal
-across **login time** (three new, always-on, observe-and-proceed signals)
+across **login time** (three new, always-on signals; a failed lookup also
+refuses the sign-in, ADR-2001 2026-12-14 update)
 and **deprovision time** (one D2-style tripwire), because the two catch
 genuinely different failure shapes on SAML — see "Honest scope" below.
 
@@ -4116,8 +4144,8 @@ seen/not-seen answer.
 
 **`find_unique_active_by_external_id_checked` — the store-error-aware
 lookup #3072 needed to build the login-time signals.**
-`ScimStore::find_unique_active_by_external_id` (used by both OIDC and SAML
-link formation) always collapsed "zero matches", "ambiguous (>1) matches",
+`ScimStore::find_unique_active_by_external_id` (at #3072 used by both OIDC and
+SAML link formation) always collapsed "zero matches", "ambiguous (>1) matches",
 and "the store could not answer" into the same `nullopt` — sufficient for
 link formation's fail-open posture, but not enough to drive a distinct
 audit verb per cause. The new `find_unique_active_by_external_id_checked`
@@ -4127,22 +4155,22 @@ underlying query and the identical ADR-2001 §2 mis-link guard (no `LIMIT 1`;
 more than one row is `ambiguous`, never an arbitrary pick). The plain
 `find_unique_active_by_external_id` is now a thin, byte-unchanged
 compatibility wrapper over it (`matched` → the resource, every other status
-→ `nullopt`) — every pre-existing caller (OIDC link formation, both
-providers' orphan/reprovision checks, SAML link formation, deny-at-login)
-keeps its exact prior behaviour.
+→ `nullopt`). Its production callers are both providers' orphan/reprovision
+checks in deny-at-login. OIDC and SAML link formation call the checked variant
+and refuse the sign-in on `store_error` (ADR-2001, 2026-12-14 update).
 
 **`link_saml_login_to_scim` now returns a typed `SamlScimLinkOutcome`**
 (`saml_scim_link.hpp`) instead of `void` — `not_linkable` / `linked` /
 `no_active_match` / `ambiguous_match` / `lookup_store_error` /
 `link_write_error` — so `POST /saml/acs` can drive per-outcome audit/metric
-signals without re-deriving the cause. Every value is still a **proceed**
-outcome for the login itself: login-time linking stays fail-open by
-contract, unchanged from before #3072 (the PR4b deny-at-login backstop
-above is the only SAML-side path that can refuse the login).
+signals without re-deriving the cause. `lookup_store_error` refuses the
+sign-in (ADR-2001, 2026-12-14 update); every other value is a **proceed**
+outcome. The other SAML-side refusals are the PR4b deny-at-login backstop
+above and the relink revoke.
 
-**Two new login-time audit verbs at `POST /saml/acs`, observe-and-proceed —
-these are NOT denies.** The SAML login still succeeds on every branch below;
-only the audit trail and a counter change:
+**Two new login-time audit verbs at `POST /saml/acs`.** The SAML login still
+succeeds on `link_unmatched`; `link_lookup_failed` is followed by a refusal
+(ADR-2001, 2026-12-14 update):
 
 - `auth.saml.link_unmatched` (`result=failure`) — fires on
   `SamlScimLinkOutcome::no_active_match` (`reason=
@@ -4156,10 +4184,10 @@ only the audit trail and a counter change:
   than ordinary IdP/SCIM drift, and stays separately countable in metrics
   even though the audit `detail` already distinguishes the two by `reason=`.
 - `auth.saml.link_lookup_failed` (`result=failure`,
-  `reason=scim_store_unavailable`) — fires on `::lookup_store_error`: the
-  `ScimStore` lookup itself could not answer. Distinct from
-  `link_unmatched` so a store outage is never misread as "the identity has
-  no matching SCIM user."
+  `reason=scim_store_unavailable`) — fires on `::lookup_store_error`: a
+  `ScimStore` read that decides the link write could not answer, and the
+  sign-in is refused. Distinct from `link_unmatched` so a store outage is
+  never misread as "the identity has no matching SCIM user."
 
 `::linked`, `::not_linkable`, and `::link_write_error` keep the pre-#3072
 behaviour — no new login-time audit row (`link_write_error` still bumps the
@@ -5289,9 +5317,9 @@ on a genuine revoke failure (ADR-0012 §1): the registration is refused, not mer
 
 A **service-scoped API token** is bound to one IT service's agents (`session->token_scope_service` non-empty on the resolved session) — created so an integration's credential reaches only the devices tagged to its own service, not the whole fleet. A recurring gap closed across several earlier branches: a confinement check keyed on username, role, or resource ownership never actually consulted the token's *own* service-tag scope, so a service-scoped token could reach fleet-wide data or, on a few mutating surfaces, fleet-wide actions. Those earlier fixes (PR 1 role cap, PR 2 Phase 0 primitives, PR 2 gate renames) capped the blast radius and built the primitives; **this PR flips the underlying security posture from admit-by-default to deny-by-default**, closing the pattern structurally rather than instance-by-instance.
 
-**Two authority axes compose, never supersede.** Management-group visibility (`RbacStore::authorize_list_read`, ADR-0017) and service-scope visibility are independent — a session's effective reach is the **intersection**, via `authz::meet`, never one axis overriding the other. Service scope is never left unfiltered because "some other axis already checked."
+**Two authority axes compose, never supersede.** Management-group visibility (`RbacStore::authorize_list_read`, ADR-0017) and service-scope visibility are independent — a session's effective reach is the **intersection**, via `authz::meet`, never one axis overriding the other. Service scope is never left unfiltered because "some other axis already checked." The token is further bounded by the account that created it (clause (8) below).
 
-**The default-deny flip, `AuthRoutes::require_permission`'s service-scoped branch:** ITServiceOwner remains the **authority ceiling** — a service token can never exceed what that role grants — but is no longer the sole gate. A `(securable_type, operation)` pair must *also* clear the seeded-**empty** `kServiceScopeGlobalSafe` allow-list (`service_scope_policy.hpp`) to be exercised fleet-wide/unconfined; everything else `403`s by default now. The per-device live read (`POST /api/v1/dex/devices/{id}/live` and the MCP tool `get_device_live`) is a route a service-scoped token can use and that reaches the dispatch chokepoint. The chokepoint decides a kind's own pair on the minter's grant and never sees the token's scope, so the live read runs this same ceiling over every pair its kind dispatches (`live::kind_grant_pairs`, `decide_live_service_ceiling`, through `AuthRoutes::service_ceiling_pair`), on REST, on MCP and on the dashboard Get live info cards (which dispatch as the system, so the minter's grants never decided them), before the `requested` audit row and again at the re-decision (the cards decide once, with no `requested` row). On REST and MCP a service-scoped token's effective read is the intersection of the ceiling and its minter's grant on each pair; on the cards the minter's grant is not consulted and only the ceiling and the two scoped route gates apply (an accepted residual: a token whose minter lacks `Infrastructure:Read` but whose ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi there). The ceiling is enforced for the per-device live read and for bundle steps: `POST /api/v1/bundles` and the MCP tool `execute_bundle` stamp `DispatchCaller::service_scoped`, `BundleOrchestrator::dispatch` threads it to every step, and the dispatch chokepoint's permission binder (`visibility::dispatch_permission_for_caller`) then requires the ceiling as well as the minter's grant, failing closed on an unreadable ceiling (#9162). MCP `execute_bundle` also checks the ceiling for `Execution:Execute` itself. A NEW surface that dispatches caller-chosen pairs for a service-scoped token must stamp the field. On the live read, under the seeded roles `users` is refused for a service-scoped token whatever its minter holds, and a ceiling that cannot be read is a retryable `503`. Branch order is fixed and load-bearing — `elevated → engine → mcp_tier → service → RBAC-enforced-legacy → legacy` — and **must not be reordered**: the elevated branch is guarded (`is_elevated && token_scope_service.empty()`) so an elevated service-scoped session can't bypass the flip; the engine branch gets its own belt-and-braces default-deny consult (mint already rejects a non-empty `scope_service` on an engine token — this guards a corrupted row only); and the `mcp_tier` branch never `return true`s on its own — it only denies or falls through into the service branch below it, so a token carrying *both* `mcp_tier` and `scope_service` still hits the same default-deny check (verified during PR 3 review — see the commit history on this file for the specific trace). A small testonly override seam (`AuthRoutes::set_service_scope_global_safe_override_for_test`) exists because the allow-list ships empty, which would otherwise leave the admit branch of both this check and MCP's mirror (below) untestable dead code.
+**The default-deny flip, `AuthRoutes::require_permission`'s service-scoped branch:** ITServiceOwner remains the **authority ceiling** — a service token can never exceed what that role grants — but is no longer the sole gate. A `(securable_type, operation)` pair must *also* clear the seeded-**empty** `kServiceScopeGlobalSafe` allow-list (`service_scope_policy.hpp`) to be exercised fleet-wide/unconfined; everything else `403`s by default now. The per-device live read (`POST /api/v1/dex/devices/{id}/live` and the MCP tool `get_device_live`) is a route a service-scoped token can use and that reaches the dispatch chokepoint. The chokepoint decides a kind's own pair on the minter's grant and never sees the token's scope, so the live read runs this same ceiling over every pair its kind dispatches (`live::kind_grant_pairs`, `decide_live_service_ceiling`, through `AuthRoutes::service_ceiling_pair`), on REST, on MCP and on the dashboard Get live info cards (which dispatch as the system, so no minter grant decides the kind's pairs there), before the `requested` audit row and again at the re-decision (the cards decide once, with no `requested` row). On REST and MCP a service-scoped token's effective read is the intersection of the ceiling and its minter's grant on each pair, and the two scoped gates also require the minting account to be active and to hold `GuaranteedState:Read` and `Execution:Execute` for the device (clause (8)). A service-scoped token cannot run a dashboard card: after the ceiling and the scoped gates the run step refuses it before anything is dispatched (#9163). The ceiling is enforced for the per-device live read and for bundle steps: `POST /api/v1/bundles` and the MCP tool `execute_bundle` stamp `DispatchCaller::service_scoped`, `BundleOrchestrator::dispatch` threads it to every step, and the dispatch chokepoint's permission binder (`visibility::dispatch_permission_for_caller`) then requires the ceiling as well as the minter's grant, failing closed on an unreadable ceiling (#9162). MCP `execute_bundle` also checks the ceiling for `Execution:Execute` itself. A NEW surface that dispatches caller-chosen pairs for a service-scoped token must stamp the field. On the live read, under the seeded roles `users` is refused for a service-scoped token whatever its minter holds, and a ceiling that cannot be read is a retryable `503`. Branch order is fixed and load-bearing — `elevated → engine → mcp_tier → service → RBAC-enforced-legacy → legacy` — and **must not be reordered**: the elevated branch is guarded (`is_elevated && token_scope_service.empty()`) so an elevated service-scoped session can't bypass the flip; the engine branch gets its own belt-and-braces default-deny consult (mint already rejects a non-empty `scope_service` on an engine token — this guards a corrupted row only); and the `mcp_tier` branch never `return true`s on its own — it only denies or falls through into the service branch below it, so a token carrying *both* `mcp_tier` and `scope_service` still hits the same default-deny check (verified during PR 3 review — see the commit history on this file for the specific trace). A small testonly override seam (`AuthRoutes::set_service_scope_global_safe_override_for_test`) exists because the allow-list ships empty, which would otherwise leave the admit branch of both this check and MCP's mirror (below) untestable dead code.
 
 `AuthRoutes::require_scoped_permission`'s service branch and `AuthRoutes::require_fleet_read` both apply the same standardized `rbac_enforcement_in_effect` predicate (not raw `is_rbac_enabled()`) and the same RBAC-off hard-`403` posture for a service-scoped session — **`require_fleet_read` deliberately does NOT narrow to a tag-scoped view when RBAC is off; it denies outright**, matching `require_permission`'s posture rather than diverging from it.
 
@@ -5360,6 +5388,13 @@ This migration also closed a **second, load-bearing gap it exposed**: `Enrollmen
 **The dispatch record's owner (#9163).** `command_execution.owner_key` is derived from the same key: `ServerImpl::derive_dispatch_caller` and `ServerImpl::derive_live_dispatch_caller` (the system-authorized caller of the DEX perf panels and the device live cards, owner only) stamp `DispatchCaller::record_owner` through the one helper `stamp_record_owner` (`execution_scope_rules.hpp`), which calls `record_owner_of(execution_owner_key(session))` (the fourth friend of `ExecutionOwnerKey`, a record-stamping adapter and not a general string extractor), so it is empty for a service-scoped session and for an empty username, and a record with an empty owner owns nothing (`ExecutionOwnerKey::owns(const CommandRecord&)`). It is read at one place, the record call in `build_classified_command` (`tests/test_record_owner_read_site_lexical.py`), and is never an authorization input: the owner bind is a display control on the Echo tree, Hardware Actions, DEX perf and process-perf and device live card result polls, applied with RBAC on or off, and the same rows stay readable by command id through the generic response readers (gated by `Response:Read`, agent visibility and audit, not by the owner). The Echo tree run arms (`/run`, `/device-net` and `/capture-sources/load` on their first call) refuse a service-scoped session before dispatching, and the cached `/process-tree/detail` refuses it with the same note a principal mismatch gets; the DEX perf and process-perf run arms and the device live run arm refuse it the same way before dispatching, with one `failure` audit row (`detail` `service_scoped_refused`). The tripwire's INERT inventory (`INERT_OWNER_KEY_HANDLERS`) carries one anonymous use in `server.cpp`, the one `execution_owner_key(sess).owns(rec)` owner-admits closure the result polls share, and one in `execution_scope_rules.hpp`, the `record_owner_of(execution_owner_key(` call inside `stamp_record_owner`, each frozen at one: a second of either is a reviewed act, like any change to the frozen sets.
 
 The adjacent surfaces were read and are gated before the owner key matters rather than leaking it: the REST bundle collation (`GET /api/v1/bundles/{id}`) and the schedules list sit behind `Response:Read` and `Schedule:Read` checks through `perm_fn` (`require_permission` in production), which default-denies a service-scoped session; the home page's failed-execution figure is withheld as limited under an engaged scope rather than read through the unfiltered list; and the MCP stream bridge's `subscribe` takes no owner key while `GET /mcp/v1/` refuses service-scoped callers.
+
+**Clause (8): the minting account bounds a service-scoped token.** A service-scoped token may do to a device only what the account that created it can do to that device at the time of the request, and never more than the `ITServiceOwner` ceiling. ONE decision, `service_minter_authority.{hpp,cpp}` (`minter_account_state`, `service_minter_check`): extend it, never add a second account-state or minter-grant rule at a route.
+1. **Active first, then the grant.** A local-style username is active when `AuthManager::get_user_role` finds an active account. An `oidc:` or `saml:` identity takes the issuance gate's own decision (`decide_issuance`, "Token issuance hardening" below): a linked SCIM record that is deactivated or hard-deleted refuses, an unreadable one is retryable, and an identity the server holds no SCIM record for (never linked, or SCIM not enabled) is active. The grant half is `RbacStore::check_scoped_permission_checked` on the minting account (fleet-wide, group-held, management-group and deny rules as for its own requests; a JIT elevation is not consulted).
+2. **Where.** `require_scoped_permission`, last, after the ceiling and the service tag: active AND holds the pair for the device. `require_fleet_read`, after the ceiling: active only, because `authorize_list_read` applies the grants. `require_permission`'s allow-list branch: both halves, fleet-wide form (unreachable while the allow-list is empty). Dispatch reach (`compose_exec_visible`, its facts read by `gather_exec_visible` in `exec_visible_facts.{hpp,cpp}`, to which `ServerImpl::derive_exec_visible` forwards): the service's tagged agents intersected with the minting account's `Execution:Execute` reach, empty when the account is not active or cannot be read, when the service tags cannot be read, or when RBAC enforcement is off; a failed grant read never widens it.
+3. **Fail closed, and say why.** Missing grant at the per-device gate: `403`, `reason=minter_grant_missing`, `.permission` named (ceiling, tag and account state have passed, so granting it admits unless an explicit deny applies). On a fleet-read route the grant is applied by `authorize_list_read`, whose ordinary refusal carries no `reason` and is not counted here. The allow-list form carries no `reason`. Account not active: `403`, `reason=minter_account_inactive`, no `.permission`. Any failed read at a gate: `503` with `retry_after_ms` 5000, no `.permission`. One responder, `AuthRoutes::refuse_service_minter`, which writes the audit row and counts `yuzu_auth_service_token_minter_refused_total{reason}` (`grant_missing`, `account_inactive`, `read_degraded`). It does not bump `yuzu_server_rbac_read_degrade_total`: the RBAC and management-group stores count their own failed reads.
+4. **Limits.** For an SSO identity treated as active (no SCIM record, or SCIM not enabled, in which case every SSO identity is, whatever records remain), removal at the identity provider does not by itself stop the token: revoke it (treating an identity with no SCIM record as active is an owner ruling, 2026-12-13, ADR 1006 "Update (2026-12-13)"). Group memberships taken from the identity provider are as of the account's last sign-in.
+5. **Open streams.** The three event streams are re-checked by `stream_revalidate` (the bound and the close reasons are in "SSE stream revalidation and lifetime" in `docs/executions-history-ladder.md`). The re-check re-runs `require_fleet_read`, so a service-scoped caller's stream also closes when the minting account stops being active. The MCP streamed `POST` of `execute_instruction` is never streamed for a service-scoped session (it answers with plain JSON); no service-scoped session reaches it today, because that tool's `Execution:Execute` gate refuses one.
 
 **ADR:** `docs/adr/1006-service-scope-default-deny.md` records the design-of-record — the two-axis composition, the branch-order rule and the two rejected hoists, the two enforcement shapes behind one composer, why `RbacStore` stays single-axis, and the four decisions above (RBAC-off hard-`403`, the two-gate split, explicit-deny for §3e, ADR-in-same-PR).
 
@@ -6831,6 +6866,8 @@ Applies to the human API-token issuance paths: `POST /api/v1/tokens`, the dashbo
 **Standing invariant.** Every production issuance goes through `ApiTokenStore::create_token_for` / `rotate_token_for` with an `IssuanceCaller` built by `IssuanceCaller::from_session_fields(session.auth_source, session.api_token_id)`: extend that constructor, never hand-construct an `IssuanceCaller` at a call site. The bearer recheck runs under the principal advisory lock in a transaction pinned to READ COMMITTED. The gate runs before the lock and holds no pool lease. An unwired gate admits, so the boot assertion at the serve point in `Server::run()` and the lexical tripwire are what guard its wiring. Every `INSERT INTO api_tokens` in the issuance paths sets `lifetime_origin_at`.
 
 **One caller-aware entry point.** `ApiTokenStore::create_token_for` and `rotate_token_for` take an `IssuanceCaller` (`token_issuance_caller.hpp`) built by `IssuanceCaller::from_session_fields(session.auth_source, session.api_token_id)`. `api_token`, `mcp_token` and `engine_token` sessions are bearers (the id comes from `auth::Session::api_token_id`, set in `synthesize_token_session`); `local`, `oidc` and `saml` are interactive; any other `auth_source` is refused. A bearer with an empty id is refused. `tests/test_token_issuance_tripwire.py` is a best-effort lexical pin of every production route to the `_for` forms and `from_session_fields` (an alias or a rename can slip past a lexical check); the unchecked `create_token` and `rotate_token` remain as thin interactive delegates for the engine arm and for tests.
+
+**Also read at use.** The same `decide_issuance` answers the minting-account check on service-scoped tokens at the permission gates ("Service-scoped token fleet-wide confinement" clause (8)).
 
 **Order of checks.** (1) The pre-transaction principal-state gate (`IssuanceGateFn`, `token_issuance_gate.cpp`), applied only while SCIM is enabled (with SCIM disabled the gate admits): an `oidc:` or `saml:` principal linked to a deactivated, hard-deleted (orphaned) or unreadable SCIM resource is refused or answered as unavailable; non-SSO principals and an unlinked identity are admitted. It holds no pool lease across another store (ADR-2001 section 3) and runs before any secret is generated. The dashboard create form is gated here only: a browser session has no token row to re-read. (2) Inside the issuance transaction, the first statement pins READ COMMITTED (a server, role or DSN default of a higher isolation level would otherwise take the snapshot before the lock wait) and the next is `pg_advisory_xact_lock(hashtextextended('api_token_store:principal:' || principal_id, 0))` (a 64-bit key: two unrelated principals do not share it, which a 32-bit `hashtext` key let them do), the same lock `revoke_for_principal`, `rotate_token`, `confirm` and the sweep take, each of them under the same READ COMMITTED pin through one helper, so the pin and the lock cannot be separated. (3) For a bearer, its own token row is re-read under that lock (live, not revoked, not expired, owned by the issuing principal, human kind). Under READ COMMITTED the read after taking the lock sees every committed revoke, and a `revoke_for_principal` that queues behind the issuance also runs at READ COMMITTED, so its statements see the committed mint and cover it whatever isolation level the database defaults to; so a token revoked on another replica cannot mint or rotate from this replica's 60 s validate cache. A single-token revoke (`revoke_token`) takes no principal lock and covers one token. (4) For a rotation, the bearer lifetime rule. (5) The INSERT. Engine credential mint takes the same lock and stamps `lifetime_origin_at`; it is not gated or rechecked.
 

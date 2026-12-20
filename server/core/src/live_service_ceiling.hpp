@@ -11,15 +11,17 @@
 ///
 /// THE CEILING. A service-scoped token is held to what the ITServiceOwner role grants, whatever its
 /// minter holds (docs/auth-architecture.md, "the ceiling"). The two route gates (GuaranteedState:Read
-/// and Execution:Execute) already run the ceiling. The kind's own pair (Inventory:Read,
+/// and Execution:Execute) already run the ceiling, and also require the minting account to be
+/// active and to hold those two pairs for the device. The kind's own pair (Inventory:Read,
 /// Infrastructure:Read or UserManagement:Read) is decided at the dispatch chokepoint on the MINTER's
 /// grant, and the chokepoint never sees the token's scope, so a minter holding UserManagement:Read
 /// could read `users` through a token whose ceiling lacks it. `decide_live_service_ceiling` closes
 /// that for every kind: it runs the ceiling on each pair `kind_grant_pairs` names. The REST route and
 /// the MCP tool call it twice, before the `requested` audit row and again at the #7110
 /// re-decision; the dashboard cards decide it once per request (the run route before it dispatches,
-/// the result route before it reads a stored row; they write no `requested` row), and dispatch as
-/// the system, so the minter's grant is not consulted there at all.
+/// the result route before it reads a stored row; they write no `requested` row). The cards
+/// dispatch as the system, so no user's grant is consulted at that dispatch; their run route
+/// refuses a service-scoped session before it dispatches (#9163).
 ///
 /// The name of the injected function is deliberately none of the gate-call names the api-parity
 /// script counts (`perm_fn`, `scoped_perm_fn`, ...): the handlers keep exactly their two scoped

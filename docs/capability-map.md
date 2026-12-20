@@ -1016,7 +1016,7 @@ Fleet-wide grant export and attestation campaigns: `/api/v1/access-reviews` (ope
 
 ### 18.16 API Token Rotation and Service-Scoped Confinement :white_check_mark: `T2` *(new row, v4.1)*
 
-Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToken:Rotate`), with MCP twins `rotate_api_token` and `confirm_api_token_rotation`. Service-scoped tokens are default-deny: a token scoped to a service never reaches fleet-wide data or actions unfiltered, and the global-safe allowlist (`kServiceScopeGlobalSafe`, `service_scope_policy.hpp`) is seeded empty. *(Evidence: `docs/auth-architecture.md` "Service-scoped token fleet-wide confinement"; `docs/adr/1006-service-scope-default-deny.md`.)*
+Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToken:Rotate`), with MCP twins `rotate_api_token` and `confirm_api_token_rotation`. Service-scoped tokens are default-deny: a token scoped to a service never reaches fleet-wide data or actions unfiltered, and the global-safe allowlist (`kServiceScopeGlobalSafe`, `service_scope_policy.hpp`) is seeded empty. Such a token is also bounded by what the account that created it can do (`service_minter_authority.{hpp,cpp}`). *(Evidence: `docs/auth-architecture.md` "Service-scoped token fleet-wide confinement"; `docs/adr/1006-service-scope-default-deny.md`.)*
 
 ### 18.17 Plugin Configuration, Secrets and Kill Switches :white_check_mark: `T2` *(new row, v4.1)*
 

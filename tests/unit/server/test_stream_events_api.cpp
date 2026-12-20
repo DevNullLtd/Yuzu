@@ -465,6 +465,7 @@ enum class Trigger {
     kRetagGrowsScope,
     kElevationLapsed,
     kRbacEnforcementEnabled,
+    kCreatorRemoved,
 };
 
 struct Expect {
@@ -515,6 +516,14 @@ Expect expect_for(Trigger t) {
                 "dan",
                 "user",
                 "agent"};
+    case Trigger::kCreatorRemoved:
+        // The token row is untouched and still resolves; the account that created it is gone.
+        return {"service-scoped token's creating account removed",
+                "authority_changed",
+                "forbidden",
+                "mina",
+                "user",
+                "agent"};
     }
     return {};
 }
@@ -527,7 +536,7 @@ TEST_CASE("events stream: authority lost or changed closes with one frame and dr
     const auto trigger =
         GENERATE(Trigger::kTokenRevoked, Trigger::kSessionSignedOut, Trigger::kGrantRemoved,
                  Trigger::kRetagShrinksScope, Trigger::kRetagGrowsScope, Trigger::kElevationLapsed,
-                 Trigger::kRbacEnforcementEnabled);
+                 Trigger::kRbacEnforcementEnabled, Trigger::kCreatorRemoved);
     const auto want = expect_for(trigger);
     INFO(want.name);
     EventsRig R{db.dsn()};
@@ -590,6 +599,12 @@ TEST_CASE("events stream: authority lost or changed closes with one frame and dr
         headers = ExecutionOwnerRig::bearer(r.creds.dan);
         mutate = [&r] {
             r.rbac.set_rbac_enabled(true);
+        };
+        break;
+    case Trigger::kCreatorRemoved:
+        headers = ExecutionOwnerRig::bearer(r.creds.svc_a);
+        mutate = [&r] {
+            REQUIRE(r.auth_mgr.remove_user("mina"));
         };
         break;
     }

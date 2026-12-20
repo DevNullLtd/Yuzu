@@ -122,9 +122,9 @@ struct CallerVisibility {
 };
 using CallerVisibleFn = std::function<CallerVisibility(const httplib::Request&)>;
 
-/// WP06 F4: the RBAC reads `derive_exec_visible` makes for a session that is not service-scoped,
-/// each as a lazy callable, so `decide_exec_visible_reads_available` can tell an outage from a
-/// definite answer from the SAME reads. It never takes the cached enforcement label
+/// WP06 F4: the reads `derive_exec_visible` makes for a session, each as a lazy callable, so
+/// `decide_exec_visible_reads_available` can tell an outage from a definite answer from the SAME
+/// reads. It never takes the cached enforcement label
 /// (`rbac_enforcement_label()` is reserved by routed A2/A1 clause 4): `enforcement_in_effect` is
 /// `rbac_enforcement_in_effect()`, the input `derive_exec_visible` itself uses.
 struct ExecVisibleReads {
@@ -136,18 +136,38 @@ struct ExecVisibleReads {
     std::function<std::optional<bool>()> global_grant;
     /// `visible_agents_for_permission(...)` answered (an empty set is an answer).
     std::function<bool()> scoped_read_ok;
+    /// A service-scoped session. The grant reads above are then the minting account's, and the
+    /// two reads below come first.
+    bool service_scoped{false};
+    /// The service's tagged agents could be read.
+    std::function<bool()> tag_read_ok;
+    /// The minting account's state: true active, false not active, nullopt = the read failed.
+    std::function<std::optional<bool>()> minter_active;
 };
 
 /// True when the answer `derive_exec_visible` would give rests on reads that succeeded, so the
 /// remediate route may use it; false is an outage (503 `visibility_unavailable`). It can only
 /// refuse a request `derive_exec_visible` would have decided: when it returns true the route uses
-/// `derive_exec_visible`'s own answer unchanged. A read is made only when the decision needs it.
+/// `derive_exec_visible`'s own answer unchanged. A read is made only when the decision needs it;
+/// for a service-scoped session the tag read and the minting account's read come first, before
+/// the enforcement check.
 [[nodiscard]] inline bool decide_exec_visible_reads_available(const ExecVisibleReads& r) {
+    if (r.service_scoped) {
+        if (!r.tag_read_ok || !r.tag_read_ok())
+            return false;
+        if (!r.minter_active)
+            return false;
+        const auto active = r.minter_active();
+        if (!active)
+            return false;
+        if (!*active)
+            return true; // a definite "none": no grant read can change it
+    }
     if (!r.enforcement_in_effect)
         return true; // legacy-open: decided without a read
     if (!r.store_open)
         return false; // a missing or closed store refuses everyone, an elevated human included
-    if (!r.engine && r.elevated)
+    if (!r.service_scoped && !r.engine && r.elevated)
         return true; // a human admitted by JIT elevation is unfiltered without a read
     if (!r.global_grant)
         return false;

@@ -9487,7 +9487,8 @@ TEST_CASE("ScimRoutes: a store fault at the POST-revive role re-check undoes the
     const auto rows = audit_rows(f, "scim.user.provisioned", "rex");
     std::size_t faults = 0;
     for (const auto& r : rows)
-        if (r.result == "failure" && r.detail == "store_unavailable: revive role check")
+        if (r.result == "failure" &&
+            r.detail.starts_with("store_unavailable: revive role check credentials_revoked=true "))
             ++faults;
     CHECK(faults == 1);
 
@@ -10085,4 +10086,407 @@ TEST_CASE("ScimRoutes: on a healthy store the converted lookups still answer the
                                                            {"value", "y"}}})}});
     REQUIRE(patch);
     CHECK(patch->status == 404);
+}
+
+// ── Reactivation revokes what survived the deprovision ─────────────────────
+//
+// A token minted while the deprovision was in flight is not revoked by it. The survivor is
+// simulated by creating the token after the deactivation committed.
+
+namespace {
+
+struct Survivors {
+    std::string slug, oidc, saml, bystander;
+};
+
+Survivors mint_survivors(Fixture& f, const std::string& username, const std::string& scim_id) {
+    REQUIRE(f.scim_store->upsert_link("https://idp.example.com/", "sub-" + username, scim_id));
+    REQUIRE(
+        f.scim_store->upsert_saml_link("https://idp.example.com/saml", "nid-" + username, scim_id));
+    const auto make = [&](const std::string& principal) {
+        auto raw = f.token_store->create_token("survivor", principal);
+        REQUIRE(raw.has_value());
+        return *raw;
+    };
+    return {
+        make(username),
+        make(yuzu::server::oidc::oidc_principal_id("https://idp.example.com/", "sub-" + username)),
+        make(yuzu::server::saml::saml_principal_id("https://idp.example.com/saml",
+                                                   "nid-" + username)),
+        make("bystander")};
+}
+
+ApiTokenStore::TokenCheck token_check(Fixture& f, const std::string& raw) {
+    return f.token_store->validate_token_checked(raw, ApiTokenStore::TokenReadMode::kAuthoritative)
+        .status;
+}
+
+json set_active_patch(bool active) {
+    return {{"Operations", json::array({{{"op", "replace"}, {"value", {{"active", active}}}}})}};
+}
+
+class ApiTokensFault : public yuzu::test::SqlFault {
+public:
+    explicit ApiTokensFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(pool, "ALTER TABLE api_token_store.api_tokens RENAME TO api_tokens_fault",
+                   "ALTER TABLE api_token_store.api_tokens_fault RENAME TO api_tokens") {}
+};
+
+} // namespace
+
+TEST_CASE("ScimRoutes: reactivation revokes the tokens of the account and every linked identity",
+          "[pg][scim][routes][reactivate][tokens]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "rita"}})->body);
+    const auto id = created["id"].get<std::string>();
+    REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+    const auto s = mint_survivors(f, "rita", id);
+    REQUIRE(token_check(f, s.slug) == ApiTokenStore::TokenCheck::kValid);
+
+    std::unique_ptr<httplib::Response> res;
+    SECTION("PATCH active:true") {
+        res = f.patch("/scim/v2/Users/" + id, set_active_patch(true));
+    }
+    SECTION("PUT active:true") {
+        res = f.put("/scim/v2/Users/" + id, {{"userName", "rita"}, {"active", true}});
+    }
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(f.auth_mgr.get_user_role("rita").has_value());
+    CHECK(token_check(f, s.slug) != ApiTokenStore::TokenCheck::kValid);
+    CHECK(token_check(f, s.oidc) != ApiTokenStore::TokenCheck::kValid);
+    CHECK(token_check(f, s.saml) != ApiTokenStore::TokenCheck::kValid);
+    CHECK(token_check(f, s.bystander) == ApiTokenStore::TokenCheck::kValid);
+}
+
+TEST_CASE("ScimRoutes: PATCH active:true on an already active resource revokes no token",
+          "[pg][scim][routes][reactivate][tokens]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "sven"}})->body);
+    const auto id = created["id"].get<std::string>();
+    const auto s = mint_survivors(f, "sven", id);
+    REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(true))->status == 200);
+    CHECK(token_check(f, s.slug) == ApiTokenStore::TokenCheck::kValid);
+    CHECK(token_check(f, s.oidc) == ApiTokenStore::TokenCheck::kValid);
+}
+
+TEST_CASE("ScimRoutes: a POST that revives a deleted account revokes the account's tokens",
+          "[pg][scim][routes][revive][tokens]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "tess"}})->body);
+    const auto id = created["id"].get<std::string>();
+    REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
+    auto survivor = f.token_store->create_token("survivor", "tess");
+    REQUIRE(survivor.has_value());
+
+    auto res = f.post("/scim/v2/Users", {{"userName", "tess"}});
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(token_check(f, *survivor) != ApiTokenStore::TokenCheck::kValid);
+    auto rows = f.audit_store->query({});
+    REQUIRE(rows.has_value());
+    CHECK(std::ranges::any_of(*rows, [](const auto& row) {
+        return row.action == "scim.user.provisioned" && row.result == "success" &&
+               row.detail.find("api_tokens_revoked=1 ") != std::string::npos;
+    }));
+}
+
+TEST_CASE("ScimRoutes: an account is not reactivated when its tokens cannot be revoked",
+          "[pg][scim][routes][reactivate][revive][tokens]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "uma"}})->body);
+    const auto id = created["id"].get<std::string>();
+
+    SECTION("PATCH active:true") {
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+        ApiTokensFault fault{f.auth_db.pool()};
+        fault.arm();
+        auto res = f.patch("/scim/v2/Users/" + id, set_active_patch(true));
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK_FALSE(f.auth_mgr.get_user_role("uma").has_value());
+        auto stored = f.scim_store->get_by_scim_id(id);
+        REQUIRE(stored.has_value());
+        CHECK_FALSE(stored->active);
+    }
+    SECTION("POST revive") {
+        REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
+        ApiTokensFault fault{f.auth_db.pool()};
+        fault.arm();
+        auto res = f.post("/scim/v2/Users", {{"userName", "uma"}});
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK_FALSE(f.auth_mgr.get_user_role("uma").has_value());
+        CHECK_FALSE(f.scim_store->get_by_username("uma").has_value());
+    }
+}
+
+TEST_CASE("ScimRoutes: reactivation fails closed when it cannot revoke first",
+          "[pg][scim][routes][reactivate][revive][tokens]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "vera"}})->body);
+    const auto id = created["id"].get<std::string>();
+    const auto failure_detail = [&](const std::string& action) {
+        auto rows = f.audit_store->query({});
+        REQUIRE(rows.has_value());
+        for (const auto& row : *rows)
+            if (row.action == action && row.result == "failure")
+                return row.detail;
+        return std::string{};
+    };
+    const auto still_inactive = [&] {
+        CHECK_FALSE(f.auth_mgr.get_user_role("vera").has_value());
+        auto stored = f.scim_store->get_by_scim_id(id);
+        REQUIRE(stored.has_value());
+        CHECK_FALSE(stored->active);
+    };
+
+    SECTION("the linked identities cannot be read") {
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+        SamlLinksFault fault{f.auth_db.pool()};
+        fault.arm();
+        std::unique_ptr<httplib::Response> res;
+        SECTION("PATCH") {
+            res = f.patch("/scim/v2/Users/" + id, set_active_patch(true));
+        }
+        SECTION("PUT") {
+            res = f.put("/scim/v2/Users/" + id, {{"userName", "vera"}, {"active", true}});
+        }
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        still_inactive();
+        CHECK(failure_detail("scim.user.reactivated") == "identity_link_resolution_failed");
+    }
+    SECTION("the durable session delete does not persist") {
+        f.use_session_store();
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+        f.wipe_fault.arm();
+        auto res = f.patch("/scim/v2/Users/" + id, set_active_patch(true));
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        still_inactive();
+        CHECK(failure_detail("scim.user.reactivated").find("sessions_db_error=true") !=
+              std::string::npos);
+    }
+    SECTION("no API token store") {
+        test::TestRouteSink bare;
+        ScimRoutes routes;
+        routes.register_routes(bare, f.scim_store.get(), &f.auth_mgr, f.audit_store.get(), "",
+                               /*engine_principal_store=*/nullptr, /*token_store=*/nullptr,
+                               f.analytics_store.get());
+        const auto send = [&](const char* method, const std::string& path, const json& body) {
+            return bare.dispatch(method, path, body.dump(), "application/scim+json",
+                                 f.auth_header());
+        };
+        SECTION("PATCH active:true") {
+            REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+            auto res = send("PATCH", "/scim/v2/Users/" + id, set_active_patch(true));
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            still_inactive();
+            CHECK(failure_detail("scim.user.reactivated") == "api_token_store_unavailable");
+        }
+        SECTION("POST revive") {
+            REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
+            auto res = send("POST", "/scim/v2/Users", {{"userName", "vera"}});
+            REQUIRE(res);
+            CHECK(res->status == 503);
+            CHECK_FALSE(f.auth_mgr.get_user_role("vera").has_value());
+            CHECK_FALSE(f.scim_store->get_by_username("vera").has_value());
+            CHECK(failure_detail("scim.user.provisioned") == "api_token_store_unavailable");
+        }
+    }
+}
+
+// The revoke cannot be undone and a retry revokes nothing, so a request that fails after it is
+// the only place its counts can be recorded.
+TEST_CASE("ScimRoutes: every failed or denied row after a reactivation revoke records it",
+          "[pg][scim][routes][reactivate][revive][tokens][revoke_evidence]") {
+    Fixture f;
+    const auto create = [&](const json& body) {
+        auto res = f.post("/scim/v2/Users", body);
+        REQUIRE(res);
+        REQUIRE(res->status == 201);
+        return json::parse(res->body)["id"].get<std::string>();
+    };
+    const auto details = [&](const std::string& action, const std::string& result) {
+        auto rows = f.audit_store->query({});
+        REQUIRE(rows.has_value());
+        std::vector<std::string> out;
+        for (const auto& row : *rows)
+            if (row.action == action && row.result == result)
+                out.push_back(row.detail);
+        return out;
+    };
+    const auto names_the_revoke = [](const std::string& detail) {
+        return detail.find("credentials_revoked=true api_tokens_revoked=1 ") != std::string::npos &&
+               detail.find(" revoked_principals=wren") != std::string::npos;
+    };
+    const auto id = create({{"userName", "wren"}});
+
+    SECTION("PATCH active:true, the mirror write fails after the account is reactivated") {
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+        REQUIRE(f.token_store->create_token("survivor", "wren").has_value());
+        yuzu::test::SqlFault fault{
+            f.auth_db.pool(),
+            "ALTER TABLE scim_store.scim_resources ADD CONSTRAINT yuzu_test_no_active "
+            "CHECK (NOT active) NOT VALID",
+            "ALTER TABLE scim_store.scim_resources DROP CONSTRAINT yuzu_test_no_active"};
+        fault.arm();
+        auto res = f.patch("/scim/v2/Users/" + id, set_active_patch(true));
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        fault.repair();
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(true))->status == 200);
+
+        const auto failed = details("scim.user.reactivated", "failure");
+        REQUIRE(failed.size() == 1); // the retry did not replace it
+        CHECK(failed[0].find("mirror write failed") != std::string::npos);
+        CHECK(names_the_revoke(failed[0]));
+    }
+    SECTION("PUT active:true, the mirror write fails after the account is reactivated") {
+        const json put_on{{"userName", "wren"}, {"active", true}};
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+        REQUIRE(f.token_store->create_token("survivor", "wren").has_value());
+        yuzu::test::SqlFault fault{
+            f.auth_db.pool(),
+            "ALTER TABLE scim_store.scim_resources ADD CONSTRAINT yuzu_test_no_active "
+            "CHECK (NOT active) NOT VALID",
+            "ALTER TABLE scim_store.scim_resources DROP CONSTRAINT yuzu_test_no_active"};
+        fault.arm();
+        auto res = f.put("/scim/v2/Users/" + id, put_on);
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        fault.repair();
+        REQUIRE(f.put("/scim/v2/Users/" + id, put_on)->status == 200);
+
+        const auto failed = details("scim.user.reactivated", "failure");
+        REQUIRE(failed.size() == 1); // the retry did not replace it
+        CHECK(failed[0].find("mirror write failed") != std::string::npos);
+        CHECK(names_the_revoke(failed[0]));
+    }
+    SECTION("PATCH active:true with externalId, the later role re-check refuses") {
+        REQUIRE(f.patch("/scim/v2/Users/" + id, set_active_patch(false))->status == 200);
+        REQUIRE(f.token_store->create_token("survivor", "wren").has_value());
+        // The account is granted admin as the mirror turns active: after reactivate() returned.
+        yuzu::test::SqlFault function{
+            f.auth_db.pool(),
+            "CREATE FUNCTION scim_store.yuzu_test_elevate() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN UPDATE auth.users SET role = 'admin' WHERE username = NEW.username; "
+            "RETURN NEW; END $$",
+            "DROP FUNCTION scim_store.yuzu_test_elevate()"};
+        function.arm();
+        yuzu::test::SqlFault trigger{
+            f.auth_db.pool(),
+            "CREATE TRIGGER yuzu_test_elevate AFTER UPDATE ON scim_store.scim_resources "
+            "FOR EACH ROW WHEN (NEW.active AND NOT OLD.active) "
+            "EXECUTE FUNCTION scim_store.yuzu_test_elevate()",
+            "DROP TRIGGER yuzu_test_elevate ON scim_store.scim_resources"};
+        trigger.arm();
+        auto res = f.patch(
+            "/scim/v2/Users/" + id,
+            json{{"Operations",
+                  json::array({{{"op", "replace"},
+                                {"value", {{"active", true}, {"externalId", "ext-late"}}}}})}});
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        const auto denied = details("scim.user.provenance_denied", "denied");
+        REQUIRE(denied.size() == 1);
+        CHECK(names_the_revoke(denied[0]));
+    }
+    SECTION("POST revive with an externalId another resource holds") {
+        create({{"userName", "xavi"}, {"externalId", "ext-held"}});
+        REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
+        REQUIRE(f.token_store->create_token("survivor", "wren").has_value());
+        auto res = f.post("/scim/v2/Users", {{"userName", "wren"}, {"externalId", "ext-held"}});
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        const auto denied = details("scim.user.provisioned", "denied");
+        REQUIRE(denied.size() == 1);
+        CHECK(denied[0].find("externalId already mapped") != std::string::npos);
+        CHECK(names_the_revoke(denied[0]));
+    }
+    SECTION("POST active:false over a removed account names each key once") {
+        REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
+        REQUIRE(f.token_store->create_token("survivor", "wren").has_value());
+        auto res = f.post("/scim/v2/Users", {{"userName", "wren"}, {"active", false}});
+        REQUIRE(res);
+        CHECK(res->status == 201);
+        const auto ok = details("scim.user.provisioned", "success");
+        const auto it = std::ranges::find_if(ok, [](const std::string& d) {
+            return d.find("revival_api_tokens_revoked=1 ") != std::string::npos;
+        });
+        REQUIRE(it != ok.end());
+        CHECK(it->starts_with("api_tokens_revoked=0 "));
+        CHECK(it->find(" api_tokens_revoked=") == std::string::npos);
+        CHECK(it->find(" revival_revoked_principals=wren") != std::string::npos);
+    }
+}
+
+namespace {
+
+/// A ONE-SHOT fault on a SELECT of `scim_store.scim_resources`: the table is renamed aside and a
+/// view of the old name filters it through a STABLE function Postgres evaluates once per
+/// statement, before the scan. The function raises on exactly the `nth` SELECT since `arm()` and
+/// lets every other statement through, so a case can fail ONE specific read of a request. Writes
+/// still reach the real table. RAII: restored on destruction, also when a REQUIRE unwinds.
+class ScimResourceNthSelectFault : public yuzu::test::SqlFault {
+public:
+    ScimResourceNthSelectFault(yuzu::server::pg::PgPool& pool, int nth)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "ALTER TABLE scim_store.scim_resources RENAME TO scim_resources_real; "
+                   "CREATE SEQUENCE public.yuzu_test_nth_sel_seq; "
+                   "EXECUTE $f$CREATE FUNCTION public.yuzu_test_nth_sel_gate() RETURNS boolean "
+                   "STABLE LANGUAGE plpgsql AS $b$ BEGIN "
+                   "IF current_query() ~* '^\\s*select' AND "
+                   "nextval('public.yuzu_test_nth_sel_seq') = " + std::to_string(nth) +
+                   " THEN RAISE EXCEPTION 'yuzu_test_scim_select'; END IF; "
+                   "RETURN true; END $b$$f$; "
+                   "EXECUTE $f$CREATE VIEW scim_store.scim_resources AS SELECT * FROM "
+                   "scim_store.scim_resources_real WHERE public.yuzu_test_nth_sel_gate()$f$; "
+                   "END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP VIEW IF EXISTS scim_store.scim_resources; "
+                   "IF to_regclass('scim_store.scim_resources_real') IS NOT NULL THEN "
+                   "ALTER TABLE scim_store.scim_resources_real RENAME TO scim_resources; "
+                   "END IF; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_nth_sel_gate(); "
+                   "DROP SEQUENCE IF EXISTS public.yuzu_test_nth_sel_seq; "
+                   "END $do$") {}
+};
+
+} // namespace
+
+TEST_CASE("ScimRoutes: POST revive whose linked identities cannot be read answers 500, audits "
+          "the failure and leaves the account inactive; the retry revives it",
+          "[pg][scim][routes][revive][adr2001]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "rhea"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+    REQUIRE_FALSE(f.auth_mgr.get_user_role("rhea").has_value()); // the tombstone
+
+    {
+        // Two SELECTs of scim_resources by username, in this order: the POST's uniqueness read
+        // (the first) answers; `resolve_deprovision_principals_for_username`, which finds the
+        // scim_id before the revive reads the link tables (the second), fails. nth=2 depends on that
+        // order: a new scim_resources read ahead of the revive changes which read it hits.
+        ScimResourceNthSelectFault fault{f.auth_db.pool(), /*nth=*/2};
+        fault.arm();
+        auto res = f.post("/scim/v2/Users", {{"userName", "rhea"}});
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(res->body.find("failed to resolve linked identities") != std::string::npos);
+    }
+    CHECK_FALSE(f.auth_mgr.get_user_role("rhea").has_value()); // still inactive
+    bool saw = false;
+    for (const auto& r : audit_rows(f, "scim.user.provisioned", "rhea"))
+        saw = saw || (r.result == "failure" && r.detail == "identity_link_resolution_failed");
+    CHECK(saw);
+
+    // With the read answering again, the same request revives the account.
+    auto retry = f.post("/scim/v2/Users", {{"userName", "rhea"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 201);
+    CHECK(f.auth_mgr.get_user_role("rhea").has_value());
 }

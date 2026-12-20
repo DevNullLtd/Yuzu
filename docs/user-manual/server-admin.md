@@ -6265,6 +6265,11 @@ A store that does not answer is shown as an unavailable panel, never as an empty
 | `POST` | `/api/settings/api-tokens` | Create a new API bearer token. Form fields: `name`, `ttl_hours`, `mcp_tier`; an MCP-tier token needs a TTL of at most 2160 hours. MFA step-up gated, as `POST /api/v1/tokens` is. |
 | `DELETE` | `/api/settings/api-tokens/{id}` | Revoke an API token by ID. MFA step-up gated, as `DELETE /api/v1/tokens/{id}` is. |
 
+**Service-scoped tokens and the account that created them.** A service-scoped token (created with `scope_service`) is bounded at each request by the account that created it, which must be active; see [Service-Scoped Tokens](authentication.md#service-scoped-tokens) for the answers. Two points for the administrator who offboards people:
+
+- **A single-sign-on identity with no SCIM record counts as active.** An `oidc:` or `saml:` creator is refused only when its linked SCIM record is deactivated or deleted. One the server holds no SCIM record for (never linked, or SCIM not enabled, where every such identity qualifies whatever records remain) is treated as active, so removing the person at the identity provider does not stop their service-scoped tokens: revoke them (**Tokens and principals** below, or `DELETE /api/v1/tokens/{token_id}`). This is an owner ruling, recorded in ADR 1006 "Update (2026-12-13)".
+- **With RBAC enforcement off, the permission and fleet-read gates refuse every existing service-scoped token.** Service-scoped tokens need RBAC enforcement; while it is off the permission gates and the fleet-read gate answer `403` (`service-scoped tokens require RBAC to be enabled`) before the creating account is looked at, and the routes that send to a device reach no device. The gates decide on each request, so the rule above applies again once enforcement is back on.
+
 ### Tokens and principals page
 
 `/access/tokens` (Access group in the navigation) lists and manages API tokens and engine principals. The page is open to every signed-in user; each panel is gated by its own fragment, and a panel that is not available to your account says so instead of rendering empty. A control is drawn only when your account can use it; a panel that hides one says what it needs ("Creating tokens needs an Administrator browser session", or the named permission when RBAC is enforced).

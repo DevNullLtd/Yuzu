@@ -200,6 +200,7 @@
 #include "dispatch_target_shape.hpp" // check_targeting_shape / targeting_supplied (#2500)
 #include "engine_aware_visibility.hpp" // #6204: engine-aware username-keyed resolvers (unit-tested)
 #include "authz_model.hpp" // #1788: per-arm visibility intersection (in_scope/filter_to_scope)
+#include "exec_visible_facts.hpp"     // the reads behind derive_exec_visible and its probe
 #include "dispatch_confined_arms.hpp" // the ONE per-arm intersection, shared with /api/command
 #include "dispatch_destructive_gate.hpp" // #3685: the Destructive-class targeting verdict
 #include "dispatch_route_fallback.hpp" // WS-4 4.2b Task C: GatewayRouteFallback (fallback-only directory consult)
@@ -357,7 +358,6 @@
 #include "schedule_engine.hpp"
 #include "scope_engine.hpp"
 #include "tag_store.hpp"
-#include "service_scope_policy.hpp" // authz::kServiceTagKey — #3289 single confinement-key definition
 #include "update_registry.hpp"
 #include "legacy_sqlite_probe.hpp"
 #include "delivery_pool_metrics.hpp"
@@ -4844,18 +4844,18 @@ public:
         // upsert_link/record_login_observation, leaving un-linked
         // identities invisible until the next login (or never, if the
         // write keeps failing). Bumped by link_oidc_login_to_scim on either
-        // failure.
+        // failure, and when a failed read refuses the sign-in.
         metrics_.describe("yuzu_scim_oidc_link_write_failures_total",
                           "Total ADR-2001 identity-link/login-observation writes that failed "
-                          "during OIDC login (ScimStore outage) - the login itself always "
-                          "succeeds (fail-OPEN by design), but a sustained non-zero rate means "
-                          "identity links and/or D2 login observations are silently not being "
-                          "recorded",
+                          "during OIDC login (ScimStore outage), and sign-ins refused because "
+                          "what decides the link write could not be read - a failed write does "
+                          "not fail the login, so a sustained non-zero rate means identity links "
+                          "and/or D2 login observations are not being recorded",
                           "counter");
         // ADR-2001 PR4a — the SAML analogue of the OIDC counter immediately
         // above. Bumped by link_saml_login_to_scim on an upsert_saml_link
-        // failure (saml_scim_link.cpp). Same fail-OPEN posture: the SAML
-        // login itself always succeeds; a sustained non-zero rate means
+        // failure (saml_scim_link.cpp). Same fail-OPEN posture for a write:
+        // it does not fail the SAML login; a sustained non-zero rate means
         // SAML identities are silently not being linked, and therefore
         // WON'T be revoked on a later deprovision (the exact CC6.8 gap
         // ADR-2001 exists to close) — same recurring pre-seed lesson as the
@@ -4864,10 +4864,10 @@ public:
         // alert rule to discover the series does not exist yet).
         metrics_.describe("yuzu_scim_saml_link_write_failures_total",
                           "Total ADR-2001 PR4a SAML identity-link/login-observation writes that "
-                          "failed during SAML login (ScimStore outage) - the login itself "
-                          "always succeeds (fail-OPEN by design), but a sustained non-zero rate "
-                          "means SAML identities are silently not being linked and won't be "
-                          "revoked on deprovision",
+                          "failed during SAML login (ScimStore outage) - a failed write does "
+                          "not fail the login, but a sustained non-zero rate means SAML "
+                          "identities are silently not being linked and won't be revoked on "
+                          "deprovision",
                           "counter");
         // ADR-2001 #3072 — SAML D2 observability, caller/signal layer. Four
         // new counters mirroring the OIDC D2 shape above, split per-protocol
@@ -4888,12 +4888,11 @@ public:
                           "yuzu_scim_saml_link_unmatched_total",
                           "counter");
         metrics_.describe("yuzu_scim_saml_link_lookup_failures_total",
-                          "Total SAML logins with a linkable NameID Format for which the "
-                          "ScimStore active-externalId lookup itself could not answer (store "
-                          "outage, lease timeout, or a failed statement) - distinct from "
-                          "yuzu_scim_saml_link_unmatched_total (a genuine zero-match answer); "
-                          "a sustained non-zero rate means SAML link formation cannot even be "
-                          "attempted, not just that it is failing to match",
+                          "Total SAML sign-ins refused because a read that decides the identity "
+                          "link write (the ScimStore active-externalId lookup or the existing "
+                          "link's state) could not answer (store outage, lease timeout, or a "
+                          "failed statement) - distinct from "
+                          "yuzu_scim_saml_link_unmatched_total (a genuine zero-match answer)",
                           "counter");
         metrics_.describe("yuzu_scim_deprovision_saml_unlinked_total",
                           "ADR-2001 #3072 SAML D2 tripwire: a deprovision resolved NO linked "
@@ -6805,8 +6804,7 @@ public:
         // stop() resets api_token_store_ BEFORE scim_store_, so no call outlives the store.
         if (api_token_store_ && api_token_store_->is_open() && !startup_failed_) {
             api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
-                return decide_issuance(cfg_.scim_enable ? scim_store_.get() : nullptr,
-                                       principal_id);
+                return decide_issuance(scim_store_if_enabled(), principal_id);
             });
         }
 
@@ -11287,16 +11285,17 @@ public:
         // checked here) makes AuthRoutes::synthesize_token_session fail closed
         // for every engine-kind token rather than dereference a dangling store.
         auth_routes_->set_engine_principal_store(engine_principal_store_.get());
-        // ADR-2001 §2/D2 — link formation + login observation at the OIDC
-        // login site are fail-OPEN by design, so a null scim_store_ (no PG
-        // configured) is a safe no-op rather than a login-time failure.
+        // ADR-2001 §2/D2: at the OIDC login site a failed link or observation
+        // write does not fail the login, and a null scim_store_ is a safe
+        // no-op. A failed read of what decides the link write refuses the
+        // sign-in (ADR-2001, 2026-12-14 update).
         // Gated on cfg_.scim_enable (mirrors the /readyz scim_store exemption
         // above) — Postgres is the mandatory substrate so scim_store_ is
         // non-null on every deployment, and without this gate a server
         // running OIDC SSO with SCIM disabled would deny every OIDC login
         // during a transient Postgres blip (store-unavailable reads as
         // fail-closed deny-at-login) even though the feature is off.
-        auth_routes_->set_scim_store(cfg_.scim_enable ? scim_store_.get() : nullptr);
+        auth_routes_->set_scim_store(scim_store_if_enabled());
 
         // Serve-point assertion for the token issuance gate (wired in the constructor): an
         // unwired gate admits every principal, which no HTTP surface can distinguish from a
@@ -15478,98 +15477,36 @@ private:
     /// confinement. Composes with — never re-decides — the frozen #1715/INV-7
     /// lattice `RbacStore` already resolves; any store error narrows to "nothing
     /// visible", never "everything" (fail-closed).
-    /// Resolve the facts, then hand the DECISION to the one pure composer
-    /// (`authz::compose_exec_visible`, authz_model.hpp). This function does
-    /// lookups only — it must contain no ordering logic, because the ordering
-    /// IS the CDX-001 fix and it belongs somewhere a test can reach without an
-    /// RbacStore. It previously lived here, which forced its tests to
-    /// re-implement it; the two copies diverged and the precedence ended up
-    /// composed by neither.
+    /// The lookups live in `authz::gather_exec_visible` (exec_visible_facts.cpp) and the
+    /// DECISION in the one pure composer (`authz::compose_exec_visible`, authz_model.hpp),
+    /// so both are reachable by tests; this forwarder only supplies the stores.
     yuzu::server::authz::VisibleSet derive_exec_visible(const auth::Session& sess) {
-        yuzu::server::authz::ExecVisibleFacts facts;
-        facts.service_scoped = !sess.token_scope_service.empty();
-        if (facts.service_scoped) {
-            if (tag_store_) {
-                // B-2b: agents_with_tag distinguishes "genuinely no agents
-                // carry this tag" (present, possibly empty) from "the tag DB
-                // is degraded" (`unexpected(kDegraded)` on a missing
-                // connection or a failed query) — ADR-0050 made the typed
-                // shape the ONLY accessor (the old collapsing variant is
-                // gone). compose_exec_visible's own contract already treats
-                // both as deny-all (never unfiltered on a service-scoped
-                // token), so the DISPATCH outcome is unchanged; the
-                // distinction is what makes a degraded read observable
-                // instead of silently indistinguishable from "no agents".
-                if (auto svc = tag_store_->agents_with_tag(
-                        std::string(authz::kServiceTagKey), sess.token_scope_service)) {
-                    facts.service_tagged = std::unordered_set<std::string>(svc->begin(), svc->end());
-                } else {
-                    spdlog::error("derive_exec_visible: tag store degraded resolving service "
-                                 "scope '{}' — failing closed (deny-all), not open",
-                                 sess.token_scope_service);
-                    metrics_.counter("yuzu_server_tag_store_degraded_total",
-                                     {{"path", "derive_exec_visible"}})
-                        .increment();
-                    // service_tagged stays nullopt -> compose_exec_visible's
-                    // value_or({}) still denies all, same as a present-empty read.
-                }
-            }
-            // tag store absent -> service_tagged stays nullopt -> fail closed.
-            return yuzu::server::authz::compose_exec_visible(facts);
-        }
-        // Legacy-open is RBAC loaded-but-DISABLED. A null / load-failed store is
-        // NOT legacy-open (rbac_enforcement_in_effect returns true -> enforce),
-        // so a broken store stays fail-closed (BR-002).
-        facts.legacy_open = !rbac_enforcement_in_effect(rbac_store_.get());
-        facts.elevated = auth::is_elevated(sess);
-        facts.principal_is_engine = sess.is_engine();
-        facts.global_grant =
-            rbac_store_ && rbac_store_->check_permission(sess.username, "Execution", "Execute");
-        if (rbac_store_) {
-            if (auto v = rbac_store_->visible_agents_for_permission(
-                    sess.username, "Execution", "Execute", mgmt_group_store_.get()))
-                facts.scoped_visible = std::unordered_set<std::string>(v->begin(), v->end());
-            // else: store error -> scoped_visible stays nullopt -> fail closed.
-        }
-        return yuzu::server::authz::compose_exec_visible(facts);
+        return yuzu::server::authz::gather_exec_visible(sess, exec_visible_sources());
     }
 
-    /// WP06 F4: whether the RBAC reads `derive_exec_visible` depends on for `sess` can be
-    /// answered now. `derive_exec_visible` narrows a failed read to "nothing visible" (fail
-    /// closed); a caller that must tell an outage from a definite "none" asks this first. It
-    /// makes the same reads, not the decision: a service-scoped session's tag read, the
-    /// enforcement state (`rbac_enforcement_in_effect`), the global Execution:Execute grant and
-    /// the scoped visible set.
-    /// Residual: a read that degrades between this probe and `derive_exec_visible` still yields
-    /// an empty set, so the route then answers "outside your visible device scope".
+    /// The SCIM store as every consumer of it sees it: null when SCIM is not enabled, because with
+    /// no deprovisioning feed every SSO identity reads active. The ONE place that decision is
+    /// made: the token issuance gate, the AuthRoutes gates and the visible-set reads all take it
+    /// from here, so a null cannot be introduced at one of them alone.
+    [[nodiscard]] ScimStore* scim_store_if_enabled() const {
+        return cfg_.scim_enable ? scim_store_.get() : nullptr;
+    }
+
+    /// The stores the visible set is read from. The SCIM store is passed as the token issuance
+    /// gate gets it, null when SCIM is not enabled.
+    [[nodiscard]] yuzu::server::authz::ExecVisibleSources exec_visible_sources() {
+        return {.auth_mgr = auth_mgr_,
+                .scim = scim_store_if_enabled(),
+                .rbac = rbac_store_.get(),
+                .mgmt = mgmt_group_store_.get(),
+                .tags = tag_store_.get(),
+                .metrics = &metrics_};
+    }
+
+    /// WP06 F4: whether the reads `derive_exec_visible` depends on for `sess` can be
+    /// answered now (`authz::exec_visible_reads_available`).
     [[nodiscard]] bool exec_visible_reads_available(const auth::Session& sess) {
-        if (!sess.token_scope_service.empty()) {
-            if (!tag_store_)
-                return false;
-            return tag_store_
-                ->agents_with_tag(std::string(authz::kServiceTagKey), sess.token_scope_service)
-                .has_value();
-        }
-        // Routed A2/A1 clause 4: never the cached enforcement label; the same reads
-        // derive_exec_visible makes, through the one pure decision.
-        ExecVisibleReads r;
-        r.enforcement_in_effect = rbac_enforcement_in_effect(rbac_store_.get());
-        r.store_open = rbac_store_ && rbac_store_->is_open();
-        r.engine = sess.is_engine();
-        r.elevated = auth::is_elevated(sess);
-        r.global_grant = [&]() -> std::optional<bool> {
-            auto g = rbac_store_->check_permission_checked(sess.username, "Execution", "Execute");
-            if (!g)
-                return std::nullopt;
-            return *g;
-        };
-        r.scoped_read_ok = [&] {
-            return rbac_store_
-                ->visible_agents_for_permission(sess.username, "Execution", "Execute",
-                                                mgmt_group_store_.get())
-                .has_value();
-        };
-        return decide_exec_visible_reads_available(r);
+        return yuzu::server::authz::exec_visible_reads_available(sess, exec_visible_sources());
     }
 
     /// WP06 F4: whether a `forbidden` dispatch dry run for `principal` rests on an RBAC read that

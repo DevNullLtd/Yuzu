@@ -2518,9 +2518,12 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ceiling and the minter's own grant on each pair: at most the 21 kinds
        ITServiceOwner covers, and only those whose pair the minter also holds,
        for devices inside its service (audit rows carry the minter's
-       username). On the dashboard cards the minter's grant is NOT consulted
-       (they dispatch as the system with no caller): only the ceiling and the
-       two scoped route gates apply, and the cards decide the ceiling once per
+       username). On the dashboard cards no minter grant decides the kind's
+       pair (they dispatch as the system with no caller): the ceiling and the
+       two scoped route gates apply, those gates also require the minting
+       account to be active and to hold `GuaranteedState:Read` and
+       `Execution:Execute` for the device (ADR-1006), the run route then
+       refuses a service-scoped session, and the cards decide the ceiling once per
        request (no `requested` row, no re-decision within one): the run
        route before it dispatches, and the result route before it reads a
        stored row (#9164 review). With the seeded roles the
@@ -2572,7 +2575,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi on the
        cards, where REST and MCP answer `403`. **Accepted residual R-5:** Dave
        Rae ruled on 2026-11-30 to close the ceiling gap on the cards and to
-       accept the minter-grant divergence there. The other dashboard
+       accept the minter-grant divergence there. (Note, 2026-12-14: the sentence
+       on a service-scoped token is superseded: the card run route refuses a
+       service-scoped session (#9163), and ADR-1006 bounds such a token by its
+       creating account. The seeded-`Operator` half of R-5 is unchanged.) The other dashboard
        dispatchers (the DEX performance routes in `dex_routes.cpp`, the Echo
        tree routes and the hardware sync) also dispatch as the system behind
        scoped gates only: a service-scoped session's reach into those

@@ -2660,6 +2660,63 @@ TEST_CASE("decide_exec_visible_reads_available (clause 4): availability comes fr
     }
 }
 
+TEST_CASE("decide_exec_visible_reads_available: a service-scoped session needs the tag read, the "
+          "minting account and that account's grant reads",
+          "[policy][admin][outage][service]") {
+    using yuzu::server::ExecVisibleReads;
+    using yuzu::server::decide_exec_visible_reads_available;
+    int grant_reads = 0;
+    ExecVisibleReads r;
+    r.enforcement_in_effect = true;
+    r.store_open = true;
+    r.service_scoped = true;
+    r.tag_read_ok = [] { return true; };
+    r.minter_active = [] { return std::optional<bool>{true}; };
+    r.global_grant = [&]() -> std::optional<bool> { ++grant_reads; return true; };
+    r.scoped_read_ok = [&] { ++grant_reads; return true; };
+
+    SECTION("every read answered") { CHECK(decide_exec_visible_reads_available(r)); }
+    SECTION("a failed or unwired tag read is an outage") {
+        r.tag_read_ok = [] { return false; };
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        r.tag_read_ok = {};
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        CHECK(grant_reads == 0);
+    }
+    SECTION("an unreadable or unwired minter account is an outage") {
+        r.minter_active = [] { return std::optional<bool>{}; };
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        r.minter_active = {};
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        CHECK(grant_reads == 0);
+    }
+    SECTION("an inactive minter is a definite none, decided without a grant read") {
+        r.minter_active = [] { return std::optional<bool>{false}; };
+        r.store_open = false;
+        CHECK(decide_exec_visible_reads_available(r));
+        CHECK(grant_reads == 0);
+    }
+    SECTION("legacy-open is a definite none, decided without a grant read") {
+        r.enforcement_in_effect = false;
+        CHECK(decide_exec_visible_reads_available(r));
+        CHECK(grant_reads == 0);
+    }
+    SECTION("a closed RBAC store is an outage") {
+        r.store_open = false;
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+    }
+    SECTION("the minter's failed grant reads are an outage, elevated or not") {
+        r.elevated = true; // never a shortcut for a service-scoped session
+        r.global_grant = []() -> std::optional<bool> { return std::nullopt; };
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        r.global_grant = []() -> std::optional<bool> { return false; };
+        r.scoped_read_ok = [] { return false; };
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        r.scoped_read_ok = [] { return true; };
+        CHECK(decide_exec_visible_reads_available(r));
+    }
+}
+
 TEST_CASE("decide_rbac_read_unavailable (clause 4): 503 only for a closed store or a failed read "
           "of the named grant",
           "[policy][admin][outage]") {

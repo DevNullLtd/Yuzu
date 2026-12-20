@@ -23,16 +23,20 @@
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
 #include "test_tag_store_pg_helper.hpp" // TagStorePg — ADR-0050 PG port
+#include "oidc_principal.hpp"
+#include "saml_principal.hpp"
 #include "oidc_provider.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp" // PgConn/PgResult — the CH-4 saboteur's second connection
 #include "rbac_store.hpp"
 #include "service_scope_policy.hpp"
 #include "tag_store.hpp"
+#include "test_auth_db_rbac_pg_template.hpp" // AuthDbPg + rbac_store: the minter-authority rig
 #include "../test_helpers.hpp" // YUZU_REQUIRE_PG_DB_TPL / PgTestTemplate / TempDbFile
 #include "../test_log_capture.hpp" // yuzu::test::LogCapture / stray_control_bytes
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/scim_store.hpp>
 #include <yuzu/server/server.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -1711,6 +1715,7 @@ TEST_CASE("AuthRoutes::require_permission — the seeded-empty allow-list's admi
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, service_scope_flip_rbac_tpl);
     ServiceScopeFlipRig r{rbac_db_.dsn()};
     REQUIRE(r.rbac.set_permission({"ITServiceOwner", "Response", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "minter", "Administrator"}).has_value()); // minter holds it
     auto token = r.mint("printers");
     auto req = request_with_header("Authorization", "Bearer " + token);
     httplib::Response res;
@@ -1768,6 +1773,7 @@ TEST_CASE("AuthRoutes::require_scoped_permission — service-scoped token with a
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, service_scope_flip_rbac_tpl);
     ServiceScopeFlipRig r{rbac_db_.dsn()};
     REQUIRE(r.rbac.set_permission({"ITServiceOwner", "Tag", "Write", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "minter", "Administrator"}).has_value()); // minter holds it
     r.tags.set_tag("agent-1", "service", "printers");
     auto token = r.mint("printers");
     auto req = request_with_header("Authorization", "Bearer " + token);
@@ -3063,4 +3069,421 @@ TEST_CASE("LogCapture nested captures restore the outer logger and leave no regi
     }
     CHECK(spdlog::default_logger() == before);
     CHECK(spdlog::get("test_log_capture") == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// A service-scoped token is bound by what its minting account can do NOW: on the
+// per-device gate (and the allow-list branch of require_permission) the account
+// must be active AND hold the pair for the device, after the ITServiceOwner
+// ceiling and the service tag. A failed read is a retryable 503, never an admit.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kMinterPassword = "correct-horse-battery-staple";
+constexpr const char* kMinterIss = "https://idp.example.com/";
+constexpr const char* kGrantMessage =
+    "service-scoped token does not grant GuaranteedState:Read on this device: the account that "
+    "created the token does not hold it for this device";
+constexpr const char* kInactiveMessage =
+    "service-scoped token refused: the account that created it is deactivated or no longer "
+    "exists. Revoke this token and create a new one from an active account";
+constexpr const char* kDegradedMessage =
+    "authorization store degraded, cannot verify the token minter's authority";
+
+yuzu::test::PgTestTemplate minter_gate_tpl{
+    "authroutesmintergate", [](const std::string& dsn) {
+        yuzu::test::detail::setup_auth_db_rbac_pg_template(dsn);
+        pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+        ManagementGroupStore mgmt{pool};
+        TagStore tags{pool};
+        AuditStore audit{pool};
+        ScimStore scim{pool};
+        if (!mgmt.is_open() || !tags.is_open() || !audit.is_open() || !scim.is_open())
+            throw std::runtime_error("minter gate template: a store failed to migrate");
+    }};
+
+/// Real AuthDB, RbacStore, ManagementGroupStore, TagStore, AuditStore and ScimStore behind a
+/// real AuthRoutes. Devices agent-a (group A) and agent-b (group B) both carry service=printers.
+/// "minter" is an active local account that holds NOTHING until a test grants it.
+struct MinterGateRig {
+    Config cfg{};
+    yuzu::MetricsRegistry metrics; // declared before the stores that keep a pointer to it
+    yuzu::test::AuthDbPg db{0, false, &minter_gate_tpl};
+    RbacStore rbac{db.pool()};
+    ManagementGroupStore mgmt{db.pool()};
+    TagStore tags{db.pool()};
+    AuditStore audit{db.pool()};
+    ScimStore scim{db.pool()};
+    yuzu::test::ApiTokenStorePg api_tokens;
+    auth::AuthManager auth_mgr{};
+    std::shared_mutex oidc_mu;
+    std::unique_ptr<oidc::OidcProvider> oidc_provider; // empty
+    std::unique_ptr<AuthRoutes> ar;
+    std::string gA, gB;
+
+    MinterGateRig() {
+        REQUIRE(rbac.is_open());
+        REQUIRE(mgmt.is_open());
+        REQUIRE(tags.is_open());
+        REQUIRE(audit.is_open());
+        REQUIRE(scim.is_open());
+        rbac.set_metrics(&metrics);
+        auth_mgr.set_metrics_registry(&metrics);
+        auth_mgr.set_auth_db(db.get());
+        auth_mgr.set_rbac_store(&rbac); // the production deactivation path needs the guard
+        rbac.set_rbac_enabled(true);
+        REQUIRE(auth_mgr.upsert_user("minter", kMinterPassword, auth::Role::user));
+
+        REQUIRE(rbac.set_permission({"ITServiceOwner", "GuaranteedState", "Read", "allow"})
+                    .has_value());
+        REQUIRE(rbac.create_role({"SmReader", "", false, 0}).has_value());
+        REQUIRE(rbac.set_permission({"SmReader", "GuaranteedState", "Read", "allow"}).has_value());
+        REQUIRE(rbac.create_role({"SmDenier", "", false, 0}).has_value());
+        REQUIRE(rbac.set_permission({"SmDenier", "GuaranteedState", "Read", "deny"}).has_value());
+
+        gA = make_group("A");
+        gB = make_group("B");
+        REQUIRE(mgmt.add_member(gA, "agent-a").has_value());
+        REQUIRE(mgmt.add_member(gB, "agent-b").has_value());
+        REQUIRE(tags.set_tag("agent-a", "service", "printers").has_value());
+        REQUIRE(tags.set_tag("agent-b", "service", "printers").has_value());
+        use_mgmt(&mgmt);
+    }
+
+    void use_mgmt(ManagementGroupStore* store) {
+        ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(), &audit, store,
+                                          &tags, /*analytics_store=*/nullptr, oidc_mu,
+                                          oidc_provider);
+    }
+
+    std::string make_group(const std::string& name) {
+        ManagementGroup g;
+        g.name = name;
+        g.membership_type = "static";
+        auto id = mgmt.create_group(g);
+        REQUIRE(id.has_value());
+        return *id;
+    }
+
+    std::string mint(const std::string& principal = "minter") {
+        auto raw = api_tokens->create_token("minter-gate", principal,
+                                            service_scope_flip_now_epoch() + 3600, "printers");
+        REQUIRE(raw.has_value());
+        return *raw;
+    }
+
+    void grant(const std::string& user = "minter") {
+        REQUIRE(rbac.assign_role({"user", user, "SmReader"}).has_value());
+    }
+
+    void sql(const std::string& statement) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), statement.c_str())};
+        REQUIRE(r.ok());
+    }
+
+    /// The per-device gate on GuaranteedState:Read.
+    ScopedGateOutcome scoped(const std::string& token, const std::string& agent_id,
+                             httplib::Response& res) {
+        auto req = request_with_header("Authorization", "Bearer " + token);
+        return ar->require_scoped_permission_outcome(req, res, "GuaranteedState", "Read", agent_id);
+    }
+    ScopedGateOutcome scoped(const std::string& token, const std::string& agent_id) {
+        httplib::Response res;
+        return scoped(token, agent_id, res);
+    }
+
+    /// Audit rows with exactly this action, result, target and detail.
+    int rows(const std::string& action, const std::string& result, const std::string& target_type,
+             const std::string& target_id, const std::string& detail) {
+        auto all = audit.query({});
+        REQUIRE(all.has_value());
+        int n = 0;
+        for (const auto& row : *all) {
+            if (row.action == action && row.result == result && row.target_type == target_type &&
+                row.target_id == target_id && row.detail == detail)
+                ++n;
+        }
+        return n;
+    }
+
+    double refused(const std::string& reason) {
+        return metrics.counter("yuzu_auth_service_token_minter_refused_total", {{"reason", reason}})
+            .value();
+    }
+    double rbac_degrade(const std::string& reason) {
+        return metrics.counter("yuzu_server_rbac_read_degrade_total", {{"reason", reason}}).value();
+    }
+};
+
+nlohmann::json error_of(const httplib::Response& res) {
+    const auto j = nlohmann::json::parse(res.body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(j.is_discarded());
+    REQUIRE(j.contains("error"));
+    return j.at("error");
+}
+
+/// 403 naming the cause, with no `.permission` (no grant cures it) and no retry hint.
+void check_minter_inactive_403(const httplib::Response& res) {
+    CHECK(res.status == 403);
+    const auto e = error_of(res);
+    CHECK(e.value("message", "") == kInactiveMessage);
+    CHECK(e.value("reason", "") == "minter_account_inactive");
+    CHECK_FALSE(e.contains("permission"));
+    CHECK(e.value("retry_after_ms", nlohmann::json{}).is_null());
+}
+
+/// Retryable 503 with no `.permission` (an outage is not cured by a grant).
+void check_minter_degraded_503(const httplib::Response& res) {
+    CHECK(res.status == 503);
+    const auto e = error_of(res);
+    CHECK(e.value("message", "") == kDegradedMessage);
+    CHECK(e.value("retry_after_ms", nlohmann::json{}) == 5000);
+    CHECK_FALSE(e.contains("permission"));
+    CHECK_FALSE(e.contains("reason"));
+}
+
+std::string degraded_detail(const std::string& source) {
+    return "service-scoped token blocked: read degraded resolving the minting account's "
+           "authority (source=" +
+           source + ")";
+}
+
+} // namespace
+
+TEST_CASE("per-device gate: a minter holding nothing is refused and told which permission",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    CHECK(res.status == 403);
+    const auto e = error_of(res);
+    CHECK(e.value("message", "") == kGrantMessage);
+    CHECK(e.value("reason", "") == "minter_grant_missing");
+    CHECK(e.value("permission", "") == "GuaranteedState:Read");
+    CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                 "service-scoped token blocked: minting account lacks GuaranteedState:Read for "
+                 "this agent") == 1);
+    CHECK(r.refused("grant_missing") == 1.0);
+
+    // The same request is admitted once the minter holds the pair, and refused again as soon
+    // as the grant is removed.
+    r.grant();
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.rbac.unassign_role("user", "minter", "SmReader").has_value());
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Denied);
+    CHECK(r.refused("grant_missing") == 2.0);
+}
+
+TEST_CASE("per-device gate: the minter's management-group reach bounds the token",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    REQUIRE(r.mgmt.assign_role({r.gA, "user", "minter", "SmReader"}).has_value());
+
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    // In the token's service, outside the minter's groups.
+    CHECK(r.scoped(token, "agent-b") == ScopedGateOutcome::Denied);
+
+    // A deny group reachable from the device wins over the allow group.
+    REQUIRE(r.mgmt.add_member(r.gB, "agent-a").has_value());
+    REQUIRE(r.mgmt.assign_role({r.gB, "user", "minter", "SmDenier"}).has_value());
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Denied);
+}
+
+TEST_CASE("per-device gate: a role the minter holds through an RBAC group counts until the "
+          "membership is removed",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    REQUIRE(r.rbac.create_group({"sm-team", "", "local", "", 0}).has_value());
+    REQUIRE(r.rbac.assign_role({"group", "sm-team", "SmReader"}).has_value());
+    REQUIRE(r.rbac.add_group_member("sm-team", "minter").has_value());
+
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.rbac.remove_group_member("sm-team", "minter").has_value());
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Denied);
+}
+
+TEST_CASE("per-device gate: a deactivated minting account is refused whatever grants survive",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    r.grant();
+    const auto token = r.mint();
+    REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+
+    REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    check_minter_inactive_403(res);
+    CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                 "service-scoped token blocked: minting account is not active") == 1);
+    CHECK(r.refused("account_inactive") == 1.0);
+    CHECK(r.refused("grant_missing") == 0.0);
+
+    REQUIRE(r.auth_mgr.reactivate_user("minter"));
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+}
+
+TEST_CASE("per-device gate: an SSO minter whose SCIM record is deactivated is refused",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    r.ar->set_scim_store(&r.scim);
+    const std::string sso = oidc::oidc_principal_id(kMinterIss, "sub-1");
+    r.grant(sso);
+    const auto token = r.mint(sso);
+    REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted); // no SCIM record
+
+    auto resource = r.scim.create_resource("sso-user", "ext-1");
+    REQUIRE(resource);
+    REQUIRE(r.scim.upsert_link(kMinterIss, "sub-1", resource->scim_id));
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.scim.set_active(resource->scim_id, false));
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    check_minter_inactive_403(res);
+}
+
+TEST_CASE("per-device gate: a SAML minter whose SCIM record is deactivated is refused",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    r.ar->set_scim_store(&r.scim);
+    constexpr const char* kEntity = "https://saml.example.com/idp";
+    const std::string sso = saml::saml_principal_id(kEntity, "name-1");
+    r.grant(sso);
+    const auto token = r.mint(sso);
+    REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted); // no SCIM record
+
+    auto resource = r.scim.create_resource("saml-user", "ext-1");
+    REQUIRE(resource);
+    REQUIRE(r.scim.upsert_saml_link(kEntity, "name-1", resource->scim_id));
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.scim.set_active(resource->scim_id, false));
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    check_minter_inactive_403(res);
+}
+
+TEST_CASE("per-device gate: the service ceiling's refusal keeps its answer for a removed minter",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
+
+    // The seeded ITServiceOwner role holds no Security pair, so the ceiling refuses first.
+    auto req = request_with_header("Authorization", "Bearer " + token);
+    httplib::Response res;
+    CHECK(r.ar->require_scoped_permission_outcome(req, res, "Security", "Execute", "agent-a") ==
+          ScopedGateOutcome::Denied);
+    CHECK(res.status == 403);
+    CHECK(res.body.find("ITServiceOwner") != std::string::npos);
+    CHECK_FALSE(error_of(res).contains("reason"));
+    CHECK(r.refused("account_inactive") == 0.0);
+}
+
+TEST_CASE("per-device gate: a request refused before the minter check keeps its answer",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint(); // the minter holds nothing
+    REQUIRE(r.tags.set_tag("agent-c", "service", "other-service").has_value());
+
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-c", res) == ScopedGateOutcome::Denied);
+    CHECK(res.body.find("not in service") != std::string::npos);
+    CHECK(r.refused("grant_missing") == 0.0);
+    CHECK(r.refused("account_inactive") == 0.0);
+    CHECK(r.refused("read_degraded") == 0.0);
+}
+
+TEST_CASE("per-device gate: a failed read of the minter's authority is a retryable 503 naming "
+          "its source",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    const auto check_503 = [&](const std::string& source) {
+        httplib::Response res;
+        CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Unavailable);
+        check_minter_degraded_503(res);
+        CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                     degraded_detail(source)) == 1);
+        CHECK(r.refused("read_degraded") == 1.0);
+    };
+
+    SECTION("account store") {
+        r.grant();
+        r.sql("ALTER TABLE auth.users RENAME TO users_gone");
+        check_503("account");
+        CHECK(r.rbac_degrade("query_error") == 0.0);
+    }
+    SECTION("RBAC query: counted once, by the store") {
+        r.sql("ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone");
+        check_503("rbac_store");
+        CHECK(r.rbac_degrade("query_error") == 1.0);
+    }
+    SECTION("management-group read") {
+        r.sql("ALTER TABLE management_group_store.management_group_roles "
+              "RENAME TO management_group_roles_gone");
+        check_503("mgmt_group_store");
+        CHECK(r.rbac_degrade("query_error") == 0.0);
+    }
+    SECTION("no management-group store and no fleet-wide grant") {
+        r.use_mgmt(nullptr);
+        check_503("mgmt_group_store");
+    }
+}
+
+TEST_CASE("require_permission allow-list branch: the minting account bounds it too",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    // The allow-list is empty in production; the test override is the only way past it.
+    r.ar->set_service_scope_global_safe_override_for_test(
+        std::vector<authz::PermPair>{{"GuaranteedState", "Read"}});
+    const auto call = [&](httplib::Response& res) {
+        auto req = request_with_header("Authorization", "Bearer " + token);
+        return r.ar->require_permission(req, res, "GuaranteedState", "Read");
+    };
+    const auto check_403 = [&](const std::string& detail) {
+        httplib::Response res;
+        CHECK_FALSE(call(res));
+        CHECK(res.status == 403);
+        const auto e = error_of(res);
+        CHECK(e.value("message", "") ==
+              "service-scoped token does not grant GuaranteedState:Read (requires ITServiceOwner "
+              "AND an explicit service-scope allow-list entry, and an active minting account "
+              "must hold it)");
+        CHECK_FALSE(e.contains("permission"));
+        CHECK(r.rows("auth.permission_required", "denied", "", "", detail) == 1);
+    };
+
+    // No grant, then a management-group grant only: this form is fleet-wide.
+    check_403("service-scoped token blocked: minting account lacks GuaranteedState:Read");
+    CHECK(r.refused("grant_missing") == 1.0);
+    REQUIRE(r.mgmt.assign_role({r.gA, "user", "minter", "SmReader"}).has_value());
+    {
+        httplib::Response res;
+        CHECK_FALSE(call(res));
+        CHECK(r.refused("grant_missing") == 2.0);
+    }
+
+    r.grant();
+    {
+        httplib::Response res;
+        CHECK(call(res));
+    }
+
+    REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
+    check_403("service-scoped token blocked: minting account is not active");
+    CHECK(r.refused("account_inactive") == 1.0);
+
+    r.sql("ALTER TABLE auth.users RENAME TO users_gone");
+    httplib::Response res;
+    CHECK_FALSE(call(res));
+    check_minter_degraded_503(res);
+    CHECK(r.rows("auth.permission_required", "denied", "", "", degraded_detail("account")) == 1);
+    CHECK(r.refused("read_degraded") == 1.0);
 }

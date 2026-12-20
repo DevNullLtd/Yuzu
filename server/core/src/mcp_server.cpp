@@ -3749,8 +3749,12 @@ static const ToolDef kTools[] = {
      "(plugin,action). Mirrors POST /api/v1/bundles. Requires Execution:Execute. A "
      "service-scoped token is also held to its ITServiceOwner ceiling for Execution:Execute and for every "
      "step; one step outside it refuses the whole call before anything is sent (-32003), so this "
-     "tool is not a way around a token's ceiling. While four-eyes is enforcing, a step that "
-     "changes a device refuses the whole call and nothing is sent: second_person_required "
+     "tool is not a way around a token's ceiling. The token is also bounded by the account that "
+     "created it: that account must be active and hold Execution:Execute for the device. "
+     "That refusal is answered with the REST error body, not a JSON-RPC error object: HTTP 403 "
+     "with error.reason minter_account_inactive or minter_grant_missing, or, when the account "
+     "or its grants cannot be read, HTTP 503 with error.retry_after_ms 5000. While four-eyes is "
+     "enforcing, a step that changes a device refuses the whole call and nothing is sent: second_person_required "
      "(-32003, permanent; no grant lifts it) or, when the server could not read its four-eyes "
      "state, four_eyes_state_unknown (-32603, retry_after_ms 5000); data.reason names which.",
      R"j({"type":"object","properties":{)j"
@@ -4146,7 +4150,13 @@ static const ToolDef kTools[] = {
      "permission (a role held on a management group does not admit the caller), the SAME "
      "check the REST route runs; "
      "RBAC must be enabled for a scope_service token at all. The raw token is returned exactly "
-     "once - store it now. Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
+     "once - store it now. A scope_service token can do on a device only what the account that "
+     "created it can do there, and is refused while that account is inactive. A tool that asks "
+     "the per-device gate (execute_bundle does) answers such a token with the REST error body, "
+     "HTTP 403 with error.reason minter_account_inactive or minter_grant_missing, or HTTP 503 "
+     "with error.retry_after_ms when the account or its grants cannot be read; a tool that "
+     "renders the refusal as a JSON-RPC error (list_device_actions) carries the message only. "
+     "Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
      "at the supervised MCP tier - maker-checker for self-service credential minting). Requires "
      "a tiered bearer token; a tierless credential is refused at /mcp/v1/ admission "
      "(kPermissionDenied, 'requires an MCP-tier bearer token'). "
@@ -28480,9 +28490,13 @@ McpServer::HandlerFn McpServer::build_handler(
                 // rule above rather than adding a second convention.
                 const bool streamed_post_enabled =
                     p_streamed_post_on != nullptr && *p_streamed_post_on;
+                // A service-scoped session is never streamed: the stream pump's cached check does
+                // not ask about the minting account. The Execution:Execute gate above refuses
+                // such a session today; this holds if that changes.
                 const bool streamed_mode =
                     bridge_eligible && streamed_post_enabled && stream_budget != nullptr &&
                     mcp_sessions != nullptr &&
+                    !is_service_scoped_caller(*session) &&
                     mcp::transport::accept_wants_sse(req.get_header_value("Accept"));
                 if (bridge_eligible) {
                     // The session id was validated (principal- and class-bound) at handler
@@ -30560,17 +30574,15 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (approval_ticket_just_consumed)
                     caller.approval_provenance = yuzu::server::ApprovalProvenance::Ticket;
                 // #9162: a service-scoped token is held to its ITServiceOwner ceiling twice. Here,
-                // for Execution:Execute itself (the REST twin's scoped gate runs the same ceiling;
-                // this handler has no permission gate of its own; the RBAC-off refusal just
-                // below matches the REST twin), and per step at the dispatch chokepoint,
-                // which decides each pair on the MINTER's grant and reads `caller.service_scoped`
-                // to add the ceiling. Both fail closed: an unwired ceiling function or an
-                // unreadable ceiling refuses the call, nothing is sent.
+                // for Execution:Execute itself (the RBAC-off refusal and ceiling just below, then
+                // the per-device scoped gate the REST twin also asks), and per step at the dispatch
+                // chokepoint, which decides each pair on the MINTER's grant and reads
+                // `caller.service_scoped` to add the ceiling. Both fail closed: an unwired ceiling
+                // function or an unreadable ceiling refuses the call, nothing is sent.
                 caller.service_scoped = !session->token_scope_service.empty();
-                // The REST twin refuses a service-scoped token outright while RBAC enforcement is
-                // off ("service-scoped tokens require RBAC to be enabled"); with it off the minter's
-                // grant is legacy-open, so the ceiling and the per-step check would be the only
-                // limits. Refuse here too, as the twin does (#9164 review, UP-11).
+                // With RBAC enforcement off the minter's grant is legacy-open, so a service-scoped
+                // token is refused outright ("service-scoped tokens require RBAC to be enabled"),
+                // as the REST twin's scoped gate refuses it (#9164 review, UP-11).
                 if (caller.service_scoped && !rbac_enforcement_in_effect(rbac_store)) {
                     mcp_audit("denied", "service-scoped token blocked: RBAC enforcement is off");
                     res.status = 403;
@@ -30615,6 +30627,23 @@ McpServer::HandlerFn McpServer::build_handler(
                                                   mcp::kMcpStoreFaultRetryMs),
                                 "application/json");
                         }
+                        return;
+                    }
+                }
+                // A service-scoped token asks the per-device gate the REST bundle twin asks. The
+                // in_scope check below can only answer "not in your visible scope", which hides an
+                // inactive minting account, a missing grant and a failed read; the gate writes the
+                // answer itself (403 with its reason, or a retryable 503) and counts it.
+                if (caller.service_scoped) {
+                    if (!scoped_perm_fn) {
+                        mcp_audit("denied", "service-scoped token blocked: scope gate not "
+                                            "configured");
+                        res.set_content(a4_error(kInternalError, "scope gate not configured"),
+                                        "application/json");
+                        return;
+                    }
+                    if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
+                        mcp_audit("denied", "agent_id=" + agent_id + " scoped gate refused");
                         return;
                     }
                 }
