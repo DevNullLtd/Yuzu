@@ -827,7 +827,10 @@ struct Supervised {
     /// The first call of a ticketed submit: its approval id, or "" when no ticket was minted.
     std::string mint(const json& args) {
         const auto first = h.call(kSubmit, args);
-        if (!first.contains("error") || first["error"]["code"] != kApprovalRequired)
+        if (!first.contains("error") || !first["error"].contains("code") ||
+            first["error"]["code"] != kApprovalRequired)
+            return {};
+        if (!first["error"].contains("data") || !first["error"]["data"].contains("approval_id"))
             return {};
         return first["error"]["data"]["approval_id"].get<std::string>();
     }
@@ -865,7 +868,11 @@ TEST_CASE("outbound submit ticket[pg]: the ticket's subject names lengths only, 
     Supervised s;
     const auto first = s.h.call(kSubmit, submit_args());
     REQUIRE(first.contains("error"));
+    REQUIRE(first["error"].contains("code"));
     CHECK(first["error"]["code"] == kApprovalRequired);
+    REQUIRE(first["error"].contains("data"));
+    REQUIRE(first["error"]["data"].contains("approval_id"));
+    REQUIRE(first["error"]["data"].contains("remediation"));
     CHECK(s.h.submit_calls == 0);
     CHECK(s.h.dry_run_calls == 1);
     const std::string id = first["error"]["data"]["approval_id"].get<std::string>();

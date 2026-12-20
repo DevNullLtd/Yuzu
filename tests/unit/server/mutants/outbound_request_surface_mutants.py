@@ -11,8 +11,13 @@ real files are only ever read: their SHA-256 is checked before and after.
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
-    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
-    exactly once is an ERROR, never a kill.
+    least one case fails. Two other outcomes also count as a kill, and are reported as such: a
+    compile failure of a test translation unit whose error is a static assertion in the patched
+    header ("KILLED (compile: static_assert in <header>)"), and a run that aborts (negative
+    return code) after printing a failed Catch2 assertion or the nlohmann json index assertion
+    ("KILLED (run, aborted after a failed assertion)"). Any other build failure, a timeout, a
+    crash with no failed assertion in its output or a patch whose anchor is not found exactly
+    once is an ERROR, never a kill.
 
 The outbound request submit ticket cases (mutant 10) need Postgres: YUZU_TEST_POSTGRES_DSN must
 be set (docs/postgres-store-playbook.md step 7).
@@ -163,13 +168,23 @@ class Build:
         done = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True,
                               timeout=1800)
         if done.returncode != 0:
-            raise RuntimeError(f"compile of {rel} failed:\n{done.stderr[:3000]}")
+            raise CompileFailed(rel, done.stderr)
 
     def link(self, objects, out):
         cmd = ["c++", "-o", str(out), *map(str, objects), *self.link_args]
         done = subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, timeout=1800)
         if done.returncode != 0:
             raise RuntimeError(f"link failed:\n{done.stderr[:3000]}")
+
+
+class CompileFailed(RuntimeError):
+    def __init__(self, rel, stderr):
+        super().__init__(f"compile of {rel} failed:\n{stderr[:3000]}")
+        self.rel, self.stderr = rel, stderr
+
+
+class Killed(Exception):
+    """The mutant was caught by something other than a counted failing case."""
 
 
 def build_and_run(build, args, work, name, target, patches, cache):
@@ -194,7 +209,15 @@ def build_and_run(build, args, work, name, target, patches, cache):
             todo.append((rel, out))
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for f in [pool.submit(build.compile, rel, tree, out) for rel, out in todo]:
-            f.result()
+            try:
+                f.result()
+            except CompileFailed as e:
+                text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", e.stderr)
+                header = Path(target).name if target else ""
+                if (e.rel in TESTS and header.endswith(".hpp") and header in text
+                        and re.search(r"static assertion failed|static_assert", text)):
+                    raise Killed(f"compile: static_assert in {header}") from e
+                raise
     if target is None:
         cache.update(dict(zip(SOURCES + TESTS, objects)))
     exe = tree / "t"
@@ -211,6 +234,9 @@ def build_and_run(build, args, work, name, target, patches, cache):
         skipped = re.search(r"(\d+) skipped", line)
         return (int(bad.group(1)), int(failed.group(1)) if failed else 0,
                 int(skipped.group(1)) if skipped else 0)
+    if target and run.returncode < 0 and (re.search(r"^.*FAILED:", out, re.M)
+                               or "it != m_data.m_value.object->end()" in out):
+        raise Killed("run, aborted after a failed assertion")
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
@@ -253,6 +279,8 @@ def main():
                     n, f, _ = build_and_run(build, args, work, name, target, patches, cache)
                     verdict = (f"KILLED (run, {f} cases failed)" if n == cases and f
                                else f"SURVIVED ({n} cases, {f} failed)")
+                except Killed as e:
+                    verdict = f"KILLED ({e})"
                 except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
                     verdict = f"ERROR: {e}"
                 ok = ok and verdict.startswith("KILLED")

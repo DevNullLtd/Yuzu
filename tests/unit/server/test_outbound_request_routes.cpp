@@ -382,10 +382,14 @@ TEST_CASE("submit: a federated principal is refused 403, once audited, never sub
         h.start();
         const auto res = h.post(valid_body().dump());
         INFO(who);
+        REQUIRE(res);
         CHECK(res->status == 403);
         CHECK(h.submitted.empty());
         CHECK(h.step_up_labels.empty());
         const auto j = body_of(*res);
+        REQUIRE(j.contains("error"));
+        REQUIRE(j["error"].contains("reason"));
+        REQUIRE(j["error"].contains("remediation"));
         CHECK(j["error"]["reason"] == "federated_principal");
         CHECK(has(j["error"]["remediation"].get<std::string>(), "local administrator"));
         REQUIRE(h.audit.size() == 1);
