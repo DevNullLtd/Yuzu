@@ -6406,8 +6406,10 @@ the policy's devices `blocked` with that reason, audited `policy.evaluate` `deni
 `reason=check_blocked_four_eyes` (see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)).
 A check that only reads is not refused. **Response (503):** the check changes a device and the
 server could not read its four-eyes state (`error.reason` `four_eyes_state_unknown`,
-`retry_after_ms` 5000, nothing sent or written, audited `error` with
-`reason=four_eyes_state_unknown`); or the policy evaluator
+`retry_after_ms` 5000, nothing sent and no device status written, audited `error` with
+`reason=four_eyes_state_unknown`; the request still counts as the policy's check for its
+interval, so the next scheduled check comes one interval later, and a retry of this route asks at
+once); or the policy evaluator
 isn't wired, a genuine internal store failure occurred while reading the policy
 or fragment, recording the dispatch claim, or (ADR-0058) resolving the check
 instruction against InstructionStore, **or (#4981 PR-1) the policy's scope

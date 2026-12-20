@@ -122,9 +122,11 @@ When the server cannot read its four-eyes state (`four_eyes_state_unknown`), no 
 no device status is written: a schedule is held and tried again at the next tick without moving on
 (a warning names it in the server log; there is no audit row), a queued occurrence is retried with
 back-off (and is not counted below), a remediation answers a retryable `503` (its
-`policy.remediate` row is `error`), a policy check that changes a device is held until its next
-check (`/evaluate` answers a retryable `503`; a held post-fix check leaves its devices `fixing`
-until the stranded-fixing sweep returns them to `unknown`), and a deployment holds for that poll.
+`policy.remediate` row is `error`), a policy check that changes a device is held and its earlier
+verdict stays (the interval is used up, so it is asked again at its next due check, not at the
+next tick; `/evaluate` answers a retryable `503` and can be retried at once; a held post-fix
+check leaves its devices `fixing` until the stranded-fixing sweep returns them to `unknown`), and
+a deployment holds for that poll.
 
 Each stop of a schedule, a queued occurrence, a remediation, a policy check or a deployment adds
 one to `yuzu_four_eyes_automation_refused_total{automation,reason}` (bundle and workflow refusals
@@ -139,7 +141,7 @@ caused it, and what to do, depends on the `automation` label:
 | `schedule` | A schedule whose action changes a device reached a due time (once per due time with `second_person_required`; once per tick while the state is unknown). | With `second_person_required`: disable that schedule (its `instruction.schedule_fired` `denied` row names it) until the change can be made with a second person's approval, or accept the alert at each due time. With `four_eyes_state_unknown` no audit row is written (the server log names the schedule): follow `YuzuFourEyesStateUnknown`. |
 | `schedule_delivery` | An occurrence already in the outbox was refused and marked failed. Each occurrence normally counts once (a database fault that leaves the occurrence for another delivery attempt can count it again). | Nothing to disable: the alert clears 15 minutes after the last queued occurrence is refused. The `command.outbox_delivered` `denied` rows name the missed occurrences. |
 | `policy_remediation` | An operator asked for a manual remediation (`POST /api/policies/{id}/remediate`, the dashboard button) and four-eyes refused it. With `second_person_required` only an operator who may run the fix and whose fix still matches its approval is counted; `four_eyes_state_unknown` is counted before either is checked. Remediation is never automatic, so no policy needs disabling. | Nothing to disable: tell operators remediation is refused while four-eyes is enforcing. The alert clears 15 minutes after the last request. |
-| `policy_check` | A policy check or post-fix check whose action changes a device was refused, or held on an unreadable state, before it was sent (once per check; a scheduled check counts at every due time). | Disable the policy, or replace it with one whose check only reads, until the check can run with a second person's approval. The devices' `blocked` rows and the `policy.dispatch` rows name the policy. |
+| `policy_check` | A policy check or post-fix check whose action changes a device was refused, or held on an unreadable state, before it was sent: a scheduled check at each due time, a check forced through `POST /api/policies/{id}/evaluate`, or a remediation's post-fix check. | With `second_person_required`: disable the policy, or replace it with one whose check only reads, until the check can run with a second person's approval. The devices' `blocked` rows name the policy, and so does the `policy.dispatch` row when the status changed (a refusal that repeats writes none; the `dispatch refused` server log line always names it). With `four_eyes_state_unknown` no row is written (a server log warning names the policy): follow `YuzuFourEyesStateUnknown`. |
 | `deployment` | A held `/auto` Deploy run was advanced: its deploy page polled it (once per poll). | Close the deploy page, or delete the deployment if it should not run later. |
 
 With `reason` `four_eyes_state_unknown` the server could not read its four-eyes state: follow

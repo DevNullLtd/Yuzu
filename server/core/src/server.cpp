@@ -21173,8 +21173,8 @@ private:
             // run at all. `capability_registry_` is declared before `policy_evaluator_`, so it
             // outlives the evaluator.
             .capability_registry = &capability_registry_,
-            // Four-eyes P2: an operator remediation of a fix four-eyes refuses is refused before
-            // any claim is taken (four_eyes_automation.hpp).
+            // Four-eyes P2: a fix, check or post-fix check that changes a device is refused (or,
+            // on an unreadable state, held) before any claim or send (four_eyes_automation.hpp).
             .four_eyes_refusal = four_eyes_refusal_fn(),
             // The `policy.dispatch` / `denied` audit rows; same store the other background
             // engines write to.

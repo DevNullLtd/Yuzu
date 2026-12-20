@@ -924,7 +924,8 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             }
             if (exec_res->four_eyes_held) {
                 // Four-eyes P2 (CA-M1): the check changes a device and the four-eyes state could
-                // not be read. Nothing was sent or written: a failed read, 503 with a retry hint.
+                // not be read. Nothing was sent and no device status was written (evaluate_now has
+                // already stamped the dispatch time): a failed read, 503 with a retry hint.
                 const std::string reason(
                     detail::to_string(detail::DispatchDenialReason::FourEyesStateUnknown));
                 audit_fn_(req, "policy.evaluate", "error", "policy", id, "reason=" + reason);

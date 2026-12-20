@@ -4799,29 +4799,35 @@ TEST_CASE("policy evaluator (four-eyes P2, CA-M1): an unreadable four-eyes state
 TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a repointed or snapshotless check that changes "
           "a device is refused under the snapshot reason, never the four-eyes one",
           "[pg][policy][evaluator][four_eyes][snapshot]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
-    Harness h(pool);
-    h.capability_registry = &full_registry();
-    const auto check = define_real_pair(h, "tags", "set");
-    // The check is tags.set today; the snapshot approved tags.delete for it.
-    const auto pid = author_snapshot(h, check, snapshot_of({{check, "tags", "delete"}}));
-    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
-    yuzu::MetricsRegistry metrics;
-    auto deps = h.deps();
-    deps.metrics = &metrics;
-    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
-    PolicyEvaluator ev(deps);
-    auto k = ev.evaluate_now(pid);
-    REQUIRE(k.has_value());
-    REQUIRE(k->denial.has_value());
-    CHECK(to_string(k->denial->reason) == "instruction_pair_mismatch");
-    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
-    check_blocked(h, pid, "check", "instruction_pair_mismatch", "tags", "set");
-    CHECK(metrics
-              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
-                       {{"automation", "policy_check"}, {"reason", "second_person_required"}})
-              .value() == 0.0);
+    for (const bool missing : {false, true}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        INFO("snapshot " << (missing ? "missing" : "mismatched"));
+        const auto check = define_real_pair(h, "tags", "set");
+        // Mismatched: the check is tags.set today; the snapshot approved tags.delete for it.
+        const auto pid = missing
+                             ? author_legacy_no_snapshot(h, db.dsn(), check)
+                             : author_snapshot(h, check, snapshot_of({{check, "tags", "delete"}}));
+        const std::string want = missing ? "snapshot_missing" : "instruction_pair_mismatch";
+        const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+        yuzu::MetricsRegistry metrics;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        auto k = ev.evaluate_now(pid);
+        REQUIRE(k.has_value());
+        REQUIRE(k->denial.has_value());
+        CHECK(to_string(k->denial->reason) == want);
+        CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+        check_blocked(h, pid, "check", want, "tags", "set");
+        CHECK(metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_check"}, {"reason", "second_person_required"}})
+                  .value() == 0.0);
+    }
 }
 
 TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a post-fix check that changes a device is "

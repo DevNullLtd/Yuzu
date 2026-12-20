@@ -888,7 +888,8 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     // refusal wins) and before anything is minted or sent. A check that only reads is never
     // refused (four_eyes_denial answers nullopt for it). The fix is not asked here: while
     // enforcing, refuse_fix_for_four_eyes refuses it before any claim is taken. A state that
-    // could not be read holds the check: no status is written and the next check asks again.
+    // could not be read holds the check: no status is written, and since the interval was
+    // already stamped, the policy's next due check (or a retried /evaluate) asks again.
     if (phase == "check" || phase == "verify") {
         if (const auto four_eyes = ask_four_eyes(d_.four_eyes_refusal, def.plugin, def.action)) {
             count_four_eyes_automation_refusal(d_.metrics, "policy_check", *four_eyes);
@@ -1223,7 +1224,8 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
     }
     if (dispatch_result->four_eyes_held) {
         // Four-eyes P2 (CA-M1): the four-eyes state could not be read for a check that changes a
-        // device. Nothing was sent and no status is written; the next check asks again.
+        // device. Nothing was sent and no status is written; the policy's next due check (or a
+        // retried /evaluate) asks again.
         spdlog::warn("policy_evaluator: check for policy {} held: the four-eyes state could not "
                      "be read, so nothing was sent",
                      p.id);

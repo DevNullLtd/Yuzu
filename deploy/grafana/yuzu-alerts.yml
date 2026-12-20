@@ -238,7 +238,8 @@ groups:
             {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
             enforcing, schedules, policy remediation, policy checks and /auto Deploy runs that change a
             device do not run. schedule with second_person_required: disable the schedule its audit
-            row names. policy_check: disable the policy its policy.dispatch row names.
+            row names. policy_check with second_person_required: disable the policy its blocked rows or
+            policy.dispatch row name.
             deployment: close its deploy page, or delete it. schedule_delivery and policy_remediation: nothing to disable, it
             clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not
             be read: see YuzuFourEyesStateUnknown.

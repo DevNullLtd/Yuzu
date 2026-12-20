@@ -445,7 +445,7 @@ private:
         std::optional<CallerRefusal> caller_refusal;
         /// Four-eyes P2 (CA-M1): a check or post-fix check whose action changes a device met a
         /// four-eyes state that could not be read. Not a verdict: `execution_id` is empty, nothing
-        /// was sent, and the caller writes no status, so the next check asks again.
+        /// was sent, and the caller writes no status; the policy's next due check asks again.
         bool four_eyes_held{false};
     };
 
