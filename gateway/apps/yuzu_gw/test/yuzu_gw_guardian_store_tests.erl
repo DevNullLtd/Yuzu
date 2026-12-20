@@ -2102,7 +2102,10 @@ churn() ->
     Repairer = spawn(fun() -> repair_loop() end),
     Ws = churn_kill(Spawn, [Spawn(I) || I <- lists:seq(1, 16)], erlang:monotonic_time(millisecond) + 2000),
     ok = wait_all_dead(Ws),
+    %% the repairer is gone before the last settle: one still mid-repair holds the gate and that
+    %% settle would be told `deferred', as designed
     Repairer ! stop,
+    ok = wait_dead(Repairer),
     _ = yuzu_gw_guardian_store:settle(),
     ?assertEqual(clean, yuzu_gw_guardian_store:settle()),
     assert_counters_match_rows(),
