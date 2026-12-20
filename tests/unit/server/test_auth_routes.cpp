@@ -3195,7 +3195,8 @@ struct MinterGateRig {
         return scoped(token, agent_id, res);
     }
 
-    /// Audit rows with exactly this action, result, target and detail.
+    /// Audit rows with this action, result, target and detail. A minter refusal's detail ends
+    /// with "; token=<id>; permission=<pair>" (see `subject_of`), so that tail is allowed.
     int rows(const std::string& action, const std::string& result, const std::string& target_type,
              const std::string& target_id, const std::string& detail) {
         auto all = audit.query({});
@@ -3203,10 +3204,26 @@ struct MinterGateRig {
         int n = 0;
         for (const auto& row : *all) {
             if (row.action == action && row.result == result && row.target_type == target_type &&
-                row.target_id == target_id && row.detail == detail)
+                row.target_id == target_id &&
+                (row.detail == detail || row.detail.starts_with(detail + "; token=")))
                 ++n;
         }
         return n;
+    }
+
+    /// The audit detail of the one row with this action and result.
+    std::string detail_of(const std::string& action, const std::string& result) {
+        auto all = audit.query({});
+        REQUIRE(all.has_value());
+        std::string found;
+        int n = 0;
+        for (const auto& row : *all)
+            if (row.action == action && row.result == result) {
+                found = row.detail;
+                ++n;
+            }
+        REQUIRE(n == 1);
+        return found;
     }
 
     double refused(const std::string& reason) {
@@ -3269,6 +3286,11 @@ TEST_CASE("per-device gate: a minter holding nothing is refused and told which p
                  "service-scoped token blocked: minting account lacks GuaranteedState:Read for "
                  "this agent") == 1);
     CHECK(r.refused("grant_missing") == 1.0);
+    // The row names the refused token and the pair.
+    CHECK(r.detail_of("auth.scoped_permission_required", "denied") ==
+          "service-scoped token blocked: minting account lacks GuaranteedState:Read for this "
+          "agent; token=" +
+              r.api_tokens->token_id_of(token) + "; permission=GuaranteedState:Read");
 
     // The same request is admitted once the minter holds the pair, and refused again as soon
     // as the grant is removed.
@@ -3322,6 +3344,11 @@ TEST_CASE("per-device gate: a deactivated minting account is refused whatever gr
     check_minter_inactive_403(res);
     CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
                  "service-scoped token blocked: minting account is not active") == 1);
+    // An inactive-account row still says which pair was refused.
+    CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                 "service-scoped token blocked: minting account is not active; token=" +
+                     r.api_tokens->token_id_of(token) +
+                     "; permission=GuaranteedState:Read") == 1);
     CHECK(r.refused("account_inactive") == 1.0);
     CHECK(r.refused("grant_missing") == 0.0);
 
@@ -3409,7 +3436,8 @@ TEST_CASE("per-device gate: a failed read of the minter's authority is a retryab
         CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Unavailable);
         check_minter_degraded_503(res);
         CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
-                     degraded_detail(source)) == 1);
+                     degraded_detail(source) + "; token=" + r.api_tokens->token_id_of(token) +
+                         "; permission=GuaranteedState:Read") == 1);
         CHECK(r.refused("read_degraded") == 1.0);
     };
 

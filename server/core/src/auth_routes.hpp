@@ -1612,11 +1612,14 @@ private:
     /// `yuzu_auth_service_token_minter_refused_total{reason}`, writes one audit row (fixed text,
     /// no username and no scope value) and answers 403, or 503 through
     /// `respond_authority_degraded` for `Degraded`. The caller passes a refusing verdict and
-    /// still refuses the request itself.
+    /// still refuses the request itself. `token_id` is the refused token's display id
+    /// (`Session::api_token_id`); it and the permission pair go on the audit row, so a refusal
+    /// names the token and what was refused whatever the verdict.
     void refuse_service_minter(const httplib::Request& req, httplib::Response& res,
                                const std::string& audit_action, const std::string& target_type,
                                const std::string& target_id, const std::string& perm,
-                               const authz::MinterResult& minter, authz::MinterRefusalForm form);
+                               const authz::MinterResult& minter, authz::MinterRefusalForm form,
+                               const std::string& token_id);
 
     /// The ONE response when a list gate would hand a service-scoped session UNRESTRICTED
     /// authority (a corrupted service-scoped engine row; minting refuses it). Shared by

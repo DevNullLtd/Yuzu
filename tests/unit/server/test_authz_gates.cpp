@@ -2313,7 +2313,8 @@ int count_rows(GatesRig& r, const std::string& action, const std::string& result
     REQUIRE(rows.has_value());
     int n = 0;
     for (const auto& row : *rows)
-        if (row.action == action && row.result == result && row.detail == detail)
+        if (row.action == action && row.result == result &&
+            (row.detail == detail || row.detail.starts_with(detail + "; token=")))
             ++n;
     return n;
 }

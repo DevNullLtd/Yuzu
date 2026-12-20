@@ -149,6 +149,8 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 | The account is deactivated or no longer exists | `403`, `error.reason` `minter_account_inactive`, no permission | `service-scoped token blocked: minting account is not active` |
 | The account or its grants cannot be read | `503`, `retry_after_ms` 5000 | `service-scoped token blocked: read degraded resolving the minting account's authority (source=account\|rbac_store\|mgmt_group_store)` |
 
+Each of these audit details ends with `; token=<token id>; permission=<Securable>:<Operation>`.
+
 Refusals on the creating account are counted in `yuzu_auth_service_token_minter_refused_total{reason}` (`grant_missing`, `account_inactive`, `read_degraded`). A fleet-wide read that the account's grants refuse, or whose grant read fails, keeps the ordinary fleet-read answer and audit detail and is not counted there.
 
 **What to do.** For `minter_grant_missing`, give the creating account the named permission on the service's devices (a fleet-wide role, or `Operator` or `Viewer` on a management group that contains them, whichever holds it) and remove any deny rule that covers it, or create the token from an account that holds it. `Infrastructure:Read` and `Decommission:Delete` are held by neither `Operator` nor `Viewer`: of the assignable roles only a fleet-wide `Administrator` has them. An account that creates a service-scoped token also needs the global `ManagementGroup:Write` permission, which among the assignable roles only `Administrator` holds. For `minter_account_inactive`, revoke the token and create a new one from an active account.

@@ -141,7 +141,7 @@ void AuthRoutes::refuse_service_minter(const httplib::Request& req, httplib::Res
                                        const std::string& audit_action,
                                        const std::string& target_type, const std::string& target_id,
                                        const std::string& perm, const authz::MinterResult& minter,
-                                       authz::MinterRefusalForm form) {
+                                       authz::MinterRefusalForm form, const std::string& token_id) {
     assert(minter.verdict != authz::MinterVerdict::Admit &&
            "refuse_service_minter: caller must pass a refusing verdict");
     const bool degraded = minter.verdict == authz::MinterVerdict::Degraded;
@@ -152,6 +152,10 @@ void AuthRoutes::refuse_service_minter(const httplib::Request& req, httplib::Res
                                                                 : "grant_missing"}})
             .increment();
     }
+    // What every audit row for this refusal ends with: which token, and which pair. Both are
+    // server-made values (a hex display id and a fixed securable:operation), neutralised anyway.
+    const std::string subject = "; token=" + ::yuzu::log_token(token_id) +
+                                "; permission=" + ::yuzu::log_token(perm);
     if (degraded) {
         // yuzu_server_rbac_read_degrade_total is NOT bumped here: unlike the ceiling read, the
         // RbacStore and ManagementGroupStore reads behind a minter verdict count their own
@@ -161,7 +165,7 @@ void AuthRoutes::refuse_service_minter(const httplib::Request& req, httplib::Res
             req, res, audit_action, target_type, target_id,
             std::string("service-scoped token blocked: read degraded resolving the minting "
                         "account's authority (source=") +
-                (minter.degrade_source ? minter.degrade_source : "unknown") + ")",
+                (minter.degrade_source ? minter.degrade_source : "unknown") + ")" + subject,
             "authorization store degraded, cannot verify the token minter's authority");
         return;
     }
@@ -171,7 +175,7 @@ void AuthRoutes::refuse_service_minter(const httplib::Request& req, httplib::Res
     if (!inactive)
         detail_text = "service-scoped token blocked: minting account lacks " + perm +
                       (allow_list ? "" : " for this agent");
-    audit_log(req, audit_action, "denied", target_type, target_id, detail_text);
+    audit_log(req, audit_action, "denied", target_type, target_id, detail_text + subject);
 
     // Fixed text: no username and no scope value. `.permission` is named only where granting
     // it to the minting account WOULD admit, unless an explicit deny applies (the per-device
@@ -532,7 +536,7 @@ AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& r
                 unavailable
                     ? authz::MinterResult{authz::MinterVerdict::Degraded, "account", nullptr}
                     : authz::MinterResult{authz::MinterVerdict::DenyInactive, nullptr, nullptr},
-                authz::MinterRefusalForm::kGate);
+                authz::MinterRefusalForm::kGate, session->api_token_id);
             return std::unexpected(unavailable ? authz::GateFailure::Degraded
                                                : authz::GateFailure::Forbidden);
         }

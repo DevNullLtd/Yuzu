@@ -1446,7 +1446,7 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
                                                         securable_type, operation, /*agent_id=*/"");
         if (minter.verdict != authz::MinterVerdict::Admit) {
             refuse_service_minter(req, res, "auth.permission_required", "", "", perm, minter,
-                                  authz::MinterRefusalForm::kAllowList);
+                                  authz::MinterRefusalForm::kAllowList, session->api_token_id);
             return false;
         }
         return true;
@@ -1855,7 +1855,8 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
                                         session->username, securable_type, operation, agent_id);
         if (minter.verdict != authz::MinterVerdict::Admit) {
             refuse_service_minter(req, res, "auth.scoped_permission_required", "Agent", agent_id,
-                                  perm, minter, authz::MinterRefusalForm::kGate);
+                                  perm, minter, authz::MinterRefusalForm::kGate,
+                                  session->api_token_id);
             return minter.verdict == authz::MinterVerdict::Degraded ? ScopedGateOutcome::Unavailable
                                                                     : ScopedGateOutcome::Denied;
         }
