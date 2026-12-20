@@ -262,9 +262,11 @@ void handle_submit_outbound_request(const ToolCallContext& ctx) {
     const std::chrono::seconds ttl =
         ctx.submit_remaining_ttl.value_or(outbound::requested_ttl(*args));
 
-    const auto request = outbound::make_submit_request(*args, session->username,
-                                                       ctx.res.get_header_value("X-Correlation-Id"),
-                                                       session->api_token_id, ttl);
+    auto request = outbound::make_submit_request(*args, session->username,
+                                                 ctx.res.get_header_value("X-Correlation-Id"),
+                                                 session->api_token_id, ttl);
+    if (ports.attribution)
+        request.attribution = ports.attribution(ctx.req);
     const auto accepted = ports.submit(request);
     if (!accepted) {
         refuse_request(ctx, accepted.error());

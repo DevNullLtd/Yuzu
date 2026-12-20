@@ -145,6 +145,22 @@ TEST_CASE("submit: the audit rows are an attempt and an outcome and hold no requ
     CHECK(rig.rows[1].detail.find("pack=example_api") != std::string::npos);
 }
 
+TEST_CASE("submit: every audit row of a submit carries the request attribution",
+          "[outbound_enqueue]") {
+    Rig rig;
+    auto request = rig.request();
+    request.attribution = {"agent", "203.0.113.9", "curl/8", "sess-digest", "admin"};
+    REQUIRE(rig.service.submit(request).has_value());
+    REQUIRE(rig.rows.size() == 2);
+    for (const auto& row : rig.rows) {
+        CHECK(row.attribution.principal_class == "agent");
+        CHECK(row.attribution.source_ip == "203.0.113.9");
+        CHECK(row.attribution.user_agent == "curl/8");
+        CHECK(row.attribution.session_id == "sess-digest");
+        CHECK(row.attribution.principal_role == "admin");
+    }
+}
+
 TEST_CASE("submit: the principal and correlation id are made safe for an audit row",
           "[outbound_enqueue]") {
     Rig rig;

@@ -467,6 +467,9 @@ struct Harness {
                 out.existing = existing;
                 return out;
             };
+            p.attribution = [](const httplib::Request&) {
+                return ob::SubmitAttribution{"agent", "203.0.113.9", "mcp-client", "", "admin"};
+            };
             p.submit =
                 [this](
                     const ob::SubmitRequest& r) -> std::expected<ob::Accepted, ob::RequestError> {
@@ -912,6 +915,9 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     CHECK(sent.caller_key == "CALLER-KEY-MARKER");
     CHECK(sent.approval_id == id);
     CHECK(sent.token_id == "tok-1");
+    CHECK(sent.attribution.principal_class == "agent");
+    CHECK(sent.attribution.source_ip == "203.0.113.9");
+    CHECK(sent.attribution.principal_role == "admin");
     REQUIRE(sent.ttl.has_value());
     // The remaining lifetime is taken from the aged approval at the gate, so it is within a
     // small tolerance of 23 hours on either side.

@@ -137,6 +137,9 @@ struct Harness {
             }
             return true;
         };
+        deps.attribution_fn = [](const httplib::Request&) {
+            return SubmitAttribution{"agent", "203.0.113.9", "test-agent", "sess-digest", "admin"};
+        };
         deps.submit_fn = [this](const SubmitRequest& request) {
             submitted.push_back(request);
             return submit_answer;
@@ -598,6 +601,12 @@ TEST_CASE("submit: a new request is 202 with its id, state and Location",
     const auto& s = h.submitted[0];
     CHECK(s.submitter == "alice");
     CHECK(s.audit_principal == "alice");
+    // The request attribution the service puts on every submit audit row.
+    CHECK(s.attribution.principal_class == "agent");
+    CHECK(s.attribution.source_ip == "203.0.113.9");
+    CHECK(s.attribution.user_agent == "test-agent");
+    CHECK(s.attribution.session_id == "sess-digest");
+    CHECK(s.attribution.principal_role == "admin");
     CHECK_FALSE(s.correlation_id.empty());
     CHECK(s.connection_id == 7);
     CHECK(s.pack == "example_api");
