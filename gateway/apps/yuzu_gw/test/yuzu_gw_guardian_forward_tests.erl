@@ -133,6 +133,10 @@ guardian_forward_test_() ->
        {timeout, 30, fun silent_registry_over_no_custody_is_replayed_for_the_returning_session/0}},
       {"COD-R3-04: a row the repair's reindex finds is a frame admitted: the replay of its agent, near its inactivity limit, is not timed out the same tick",
        {timeout, 30, fun a_reindexed_frame_extends_the_replay_deadline/0}},
+      {"COD-R3-03: a live admission racing a repair's reindex is indexed by its own wake-up, after its accepted count, and delivered once",
+       {timeout, 30, fun a_live_admission_is_accepted_before_it_is_delivered_during_a_repair/0}},
+      {"COD-R3-03: settle_marked/0 reports the highest sequence number of the drained repair, and scan_index/1 stops at it",
+       fun repair_mark_bounds_the_scan/0},
       {"perf-3: a wake-up does the put and the drain only, never release_settled",
        fun wake_does_not_settle/0},
       {"the drain window halves on an unacknowledged answer and a timeout and regrows by one per delivery",
@@ -1531,6 +1535,70 @@ a_reindexed_frame_extends_the_replay_deadline() ->
         ?assertMatch(#{state := asked, unanswered := 0, ask_id := AskId},
                      yuzu_gw_guardian_store:owed(A))
     end).
+
+%% COD-R3-03: an unrelated dead reservation triggers a repair while a LIVE admission is paused after
+%% its row insert and before its accepted count. The repair's reindex stops at the sequence number
+%% it read with the gate up, so it does not queue the live row: nothing is delivered until the
+%% admission has counted accepted, and then once.
+a_live_admission_is_accepted_before_it_is_delivered_during_a_repair() ->
+    Test = self(),
+    forward_killed_at(admit_bytes, agent(1), 1),
+    meck:new(yuzu_gw_guardian_store, [passthrough, no_link]),
+    try
+        %% Pause the upstream INSIDE the post-repair scan, after the repair gate has dropped
+        %% (and the mark was read): a live admission can now insert and pause at admit_row.
+        meck:expect(yuzu_gw_guardian_store, scan_index, 1,
+                    fun(HighWater) ->
+                        Test ! {scan_ready, self()},
+                        receive resume_scan -> ok end,
+                        meck:passthrough([HighWater])
+                    end),
+        yuzu_gw_upstream ! guardian_tick,
+        Up = receive {scan_ready, UpPid} -> UpPid after 5000 -> erlang:error(no_scan) end,
+        P = spawn(fun() ->
+                      put({yuzu_gw_guardian_store, pause_at}, {admit_row, Test}),
+                      ok = yuzu_gw_upstream:forward_guardian_message(agent(2), frame(2)),
+                      Test ! {admission_done, self()}
+                  end),
+        try
+            receive {paused, P, admit_row} -> ok after 5000 -> erlang:error(no_pause) end,
+            Up ! resume_scan,
+            barrier(),
+            %% the row is held, its accepted count not yet made: nothing is queued or sent
+            ?assertEqual(0, c(forward_delivered)),
+            ?assertEqual(0, c(forward_accepted)),
+            ?assertEqual(0, c(forward_recovered)),
+            ?assertEqual(0, calls())
+        after
+            P ! resume
+        end,
+        receive {admission_done, P} -> ok after 5000 -> erlang:error(no_done) end,
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        barrier(),
+        ?assertEqual(1, c(forward_accepted)),
+        ?assertEqual(0, c(forward_recovered)),
+        ?assertEqual([frame(2)], calls_of(agent(2))),
+        ?assertEqual(1, calls()),
+        ?assertEqual(0, given_up()),
+        assert_balanced()
+    after
+        catch meck:unload(yuzu_gw_guardian_store)
+    end.
+
+%% COD-R3-03, at the store: the mark a repair returns is the sequence number allocated when it held
+%% the gate, and a scan bounded by it leaves out an entry admitted after.
+repair_mark_bounds_the_scan() ->
+    forward_killed_at(admit_row, agent(1), 1),
+    {ok, Late0} = yuzu_gw_guardian_store:admit(agent(2), frame(2), #{}, now_ms()),
+    {repaired, Mark} = yuzu_gw_guardian_store:settle_marked(),
+    {ok, Late1} = yuzu_gw_guardian_store:admit(agent(3), frame(3), #{}, now_ms()),
+    ?assert(Mark >= Late0),
+    ?assert(Late1 > Mark),
+    Seqs = [Seq || #{seq := Seq} <- yuzu_gw_guardian_store:scan_index(Mark)],
+    ?assert(lists:member(Late0, Seqs)),
+    ?assertNot(lists:member(Late1, Seqs)),
+    ?assertEqual(clean, yuzu_gw_guardian_store:settle_marked()),
+    ?assert(lists:member(Late1, [Seq || #{seq := Seq} <- yuzu_gw_guardian_store:scan_index()])).
 
 %% A session killed (as a kill, no `after' runs) at Point of the admit while it forwards one
 %% event; it must really have died there.

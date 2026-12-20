@@ -165,13 +165,13 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([settle/0, note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, admit_with/5, origin/1, take/1, release/2, delete/1,
+-export([settle/0, settle_marked/0, note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, admit_with/5, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
          ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
-         scan/0, scan_index/0, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         scan/0, scan_index/0, scan_index/1, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
 
@@ -1158,8 +1158,19 @@ scan() ->
                          in_flight := boolean(), session := term(), peer := term(),
                          admitted_ms := integer()}].
 scan_index() ->
-    Rows = ets:select(?TABLE, [{{'$1', '$2', '_', '_', '$7', '$3', '$4', '$5', '$6'},
-                                [{is_integer, '$1'}],
+    scan_index(infinity).
+
+%% @doc scan_index/0 of the entries at or below HighWater only (see settle_marked/0), or all of
+%% them for `infinity'.
+-spec scan_index(non_neg_integer() | infinity) ->
+          [#{seq := pos_integer(), agent := term(), attempts := non_neg_integer(),
+             in_flight := boolean(), session := term(), peer := term(), admitted_ms := integer()}].
+scan_index(HighWater) ->
+    Guard = case HighWater of
+                infinity -> [{is_integer, '$1'}];
+                _        -> [{is_integer, '$1'}, {'=<', '$1', HighWater}]
+            end,
+    Rows = ets:select(?TABLE, [{{'$1', '$2', '_', '_', '$7', '$3', '$4', '$5', '$6'}, Guard,
                                 [{{'$1', '$2', '$3', '$4', '$5', '$6', '$7'}}]}]),
     [#{seq => Seq, agent => AgentId, attempts => Attempts, in_flight => InFlight,
        session => Session, peer => Peer, admitted_ms => AdmittedMs}
@@ -1443,6 +1454,20 @@ peer_unreserve(Key, Bytes) ->
 %% without a table.
 -spec settle() -> clean | repaired | deferred.
 settle() ->
+    case settle_marked() of
+        {repaired, _HighWater} -> repaired;
+        Other                  -> Other
+    end.
+
+%% @doc settle/0, and a repair also says the highest sequence number allocated at the moment the
+%% repair held the gate and had drained every live admit: every entry at or below it has finished
+%% its admit, follow-up included (the accepted count and the wake-up cast run inside the
+%% reservation), and every entry above it is admitted after the gate went down, by a live session
+%% whose own wake-up names it. A caller that indexes the rows after a repair reads
+%% scan_index/1 with this mark and so never queues a live admission ahead of its own accepted count
+%% (COD-R3-03).
+-spec settle_marked() -> clean | deferred | {repaired, non_neg_integer()}.
+settle_marked() ->
     try dead_reservations() of
         []   -> clean;
         Dead -> repair(Dead)
@@ -1472,9 +1497,11 @@ repair(_Seen) ->
 repair_gated(A) ->
     case drain(erlang:monotonic_time(millisecond) + ?DRAIN_MS) of
         {ok, Dead} ->
+            %% Read with the gate up and every live reservation drained: see settle_marked/0.
+            HighWater = atomics:get(A, ?I_SEQ),
             repair_counters(A),
             lists:foreach(fun(P) -> ets:delete(?RESV, {resv, P}) end, Dead),
-            repaired;
+            {repaired, HighWater};
         timeout ->
             deferred
     end.

@@ -1249,7 +1249,7 @@ forward_guardian_message(AgentId, ResponseFrame) ->
 forward_guardian_message(AgentId, ResponseFrame, Origin) ->
     %% The accepted count and the wake-up run INSIDE the admit's reservation (admit_with/5): a
     %% session killed between the row and the cast leaves a dead reservation, the tick's repair
-    %% finds it and indexes the row (guardian_reindex_unqueued/1). Done after the admit had
+    %% finds it and indexes the row (guardian_reindex_unqueued/2). Done after the admit had
     %% returned, a kill there would leave no reservation at all, and a held row the queue lacks.
     Held = fun(Seq) ->
                    %% Counted before the wake-up, so accepted is never behind delivered.
@@ -2497,8 +2497,8 @@ handle_info(guardian_tick, State) ->
     %% killed admit may have left a held row no wake-up will ever name, so index what the
     %% queue lacks before the sweep looks at the table.
     State00 = case guardian_settle_counters() of
-                  repaired -> guardian_reindex_unqueued(State);
-                  _        -> State
+                  {repaired, HighWater} -> guardian_reindex_unqueued(State, HighWater);
+                  _                     -> State
               end,
     State0 = guardian_sweep_start(State00),
     State1 = guardian_owed_sweep(State0),
@@ -4959,14 +4959,14 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
 %% for at most 100 ms and is only ever the tick's or a restart's. A fault in it costs this
 %% repair, never this process.
 guardian_settle_counters() ->
-    try yuzu_gw_guardian_store:settle() of
+    try yuzu_gw_guardian_store:settle_marked() of
         deferred ->
             yuzu_gw_safe_call:warn_limited(guardian_counter_repair_deferred,
                                            "The Guardian hold's counters could not be repaired yet: "
                                            "a live admit or delete outlasted the wait", []),
             ok;
-        repaired ->
-            repaired;
+        {repaired, _HighWater} = Repaired ->
+            Repaired;
         _ ->
             ok
     catch
@@ -4987,9 +4987,15 @@ guardian_settle_counters() ->
 %% left alone. The scan copies no frame and runs only after a repair, which has just recounted
 %% every row. These rows were counted accepted if the session got that far; if it did not, the
 %% balance reads above `accepted' by one (see gateway.md).
-guardian_reindex_unqueued(#state{gq = Q0, gsig = Sig0} = State) ->
+%%
+%% The scan stops at HighWater, the sequence number the repair read while it held the gate and had
+%% drained every live admit (yuzu_gw_guardian_store:settle_marked/0): an entry at or below it has
+%% finished its admit, so its accepted count came first; an entry above it is a live admission made
+%% after the gate dropped, and its own wake-up indexes it, after its accepted count (COD-R3-03). A
+%% scan without the bound could queue and deliver such an entry ahead of its own count.
+guardian_reindex_unqueued(#state{gq = Q0, gsig = Sig0} = State, HighWater) ->
     Now = erlang:monotonic_time(millisecond),
-    Entries = try yuzu_gw_guardian_store:scan_index()
+    Entries = try yuzu_gw_guardian_store:scan_index(HighWater)
               catch error:badarg -> []
               end,
     {Q, Sig, Indexed} =
