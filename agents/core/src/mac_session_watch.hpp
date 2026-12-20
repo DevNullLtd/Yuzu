@@ -7,6 +7,9 @@
 // This header holds the portable part: the gate between the system's notification and the function it
 // calls. It names no Apple type, so its rules run on every OS. The Apple part is MacSessionWatch.
 
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+#include <memory>
 #include <mutex>
 
 namespace yuzu::agent {
@@ -38,5 +41,29 @@ private:
     const SessionWatchFn fn_;
     bool live_{true};
 };
+
+#if defined(__APPLE__)
+/// A subscription to the console user of the SystemConfiguration dynamic store (`State:/Users/ConsoleUser`).
+/// Every change calls `fn` on the watch's own serial queue, through a SessionWatchGate. The constructor only
+/// queues the set-up and the destructor only queues the teardown, so a configd that does not answer costs
+/// the queue and no agent thread; a failed set-up logs once and the watch stays quiet (the 300 s relist is the
+/// backstop). The destructor returns only after a call of `fn` in flight has returned, and `fn` is never
+/// called after it. No default arguments (ADR-3008).
+class YUZU_EXPORT MacSessionWatch {
+public:
+    explicit MacSessionWatch(SessionWatchFn fn);
+    ~MacSessionWatch();
+    MacSessionWatch(const MacSessionWatch&) = delete;
+    MacSessionWatch& operator=(const MacSessionWatch&) = delete;
+
+    /// Test seam: the store's own callback, enqueued on the watch's queue with the watch's gate, as a
+    /// change would deliver it. A change of the console user cannot be raised in a test.
+    void deliver_for_test();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+#endif
 
 } // namespace yuzu::agent

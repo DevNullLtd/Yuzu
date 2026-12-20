@@ -107,6 +107,7 @@ agent_core_objcpp_args = []
 agent_core_link_args = []
 if host_machine.system() == 'darwin'
   agent_core_mm_sources += files('src/session_bridge_mac.mm')
+  agent_core_mm_sources += files('src/mac_session_watch.mm')
   agent_core_objcpp_args += ['-DYUZU_AGENT_CORE_BUILDING'] + agent_platform_args + apple_objcpp_args
   # Which helper the daemon accepts (rules header, peer_requirement). Empty refuses every helper.
   agent_core_objcpp_args += '-DYUZU_MAC_SESSION_PEER_IDENTITY="@0@"'.format(
