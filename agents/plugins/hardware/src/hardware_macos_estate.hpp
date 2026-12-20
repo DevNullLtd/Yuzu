@@ -14,7 +14,7 @@
 #include "hardware_estate_parsers.hpp"
 
 #include <yuzu/agent/bounded_status.hpp>
-#include <yuzu/agent/runner_status.hpp>
+#include <yuzu/agent/run_failure_cause.hpp>
 
 #include <nlohmann/json.hpp>
 

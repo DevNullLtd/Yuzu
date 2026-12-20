@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/run_failure_cause.hpp>
 #include <yuzu/agent/runner_status.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
 #include <yuzu/plugin.h>

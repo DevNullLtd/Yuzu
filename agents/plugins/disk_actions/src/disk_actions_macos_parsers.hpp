@@ -29,7 +29,7 @@
 #include "disk_actions_partitions.hpp" // Report, Level, finalize, parse_u64
 
 #include <yuzu/agent/bounded_status.hpp>
-#include <yuzu/agent/runner_status.hpp>     // run_failure_cause
+#include <yuzu/agent/run_failure_cause.hpp>     // run_failure_cause
 #include <yuzu/agent/subprocess_runner.hpp> // SubprocessResult; nothing here runs a process
 #include <yuzu/string_utils.hpp>            // safe_output_field
 

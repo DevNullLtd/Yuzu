@@ -52,7 +52,7 @@
 #include <iterator>
 
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
-#include <yuzu/agent/runner_status.hpp>  // run_failure_cause: the one cause token of a finished run
+#include <yuzu/agent/run_failure_cause.hpp>  // run_failure_cause: the one cause token of a finished run
 
 #include "hardware_linux_estate.hpp" // dimm_rows_from_table, socket_designations
 #include "hardware_linux_parsers.hpp"
