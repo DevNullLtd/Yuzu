@@ -460,8 +460,10 @@ With parameters it checks every one first: if any is malformed the call fails wi
 16 MiB or less.
 
 The instruction needs `Infrastructure:Write` and is approval-gated for anyone but an administrator
-(`AdminOrApproval`). It is sent like any other instruction, with the REST call `POST /api/v1/commands`
-(see [the REST API](user-manual/rest-api.md)):
+(`AdminOrApproval`). Its rows are stored and read at `Forensics:Read` like every Imprint row, so a caller who
+may send it and holds no global `Forensics:Read` reads nothing back from the server: the device applies the
+change and the caller sees neither the `setting` rows nor the `indexing` and `store` rows. It is sent like any
+other instruction, with the REST call `POST /api/v1/commands` (see [the REST API](user-manual/rest-api.md)):
 
 1. **One device.** Send `plugin` `imprint`, `action` `configure` and `agent_ids` with that device's id, and
    the parameters in `params`. For example `{"plugin": "imprint", "action": "configure", "agent_ids":
@@ -506,7 +508,9 @@ rows are stored and read at `Forensics:Read`, and a caller without it is not sho
 
 Any other value is refused with a trailer reading `find|invalid|<reason>`, where the reason is one closed token
 (`no_digests`, `bad_digests`, `too_many_digests`, `bad_after`, `bad_sizes`, `too_many_sizes`, `bad_rehash`),
-before the store is read. A refusal names nothing of the request.
+before the store is read. A refusal names nothing of the request. A request sent again from the server's
+record carries no digests, since the server erased them (see "What is kept"), and answers
+`find|invalid|no_digests`; the digests are sent again with the request.
 
 **Rows.** Every free-text field is written through one name encoding, so a path holding `|`, a newline or an
 invalid byte is one line and cannot forge a row. A reader decides whether it holds the whole answer from the
@@ -536,7 +540,10 @@ partial by itself; the scopes it has not covered do.
 **Bounds.** At most 200 match and `unverified` rows are shown, shared equally among the digests asked for (at
 least 3 each). Rows of an answer: 200 + 16 volume + 24 gap + the two dropped counts, the `coverage` row and the
 trailer, 244 at most, under the 256 rows the server keeps for one device and instruction, so the trailer is
-never the row a cap drops. A row longer than 4 KiB is not written and is counted as cut. A digest with more
+never the row a cap drops, and under the 2 MiB the server keeps for one stored row. An answer is at most 1 MiB
+(244 rows of at most 4 KiB, a newline after each). The 256 rows are the server's default per device and
+instruction: where that cap is set lower, the tail of an answer is dropped, the trailer with it, and the answer
+reads unknown, never whole. A row longer than 4 KiB is not written and is counted as cut. A digest with more
 stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`).
 
 **Continuing a cut digest.** Send the request again with that one digest and `after` set to the `at=` of its
@@ -553,9 +560,12 @@ load rules; the lookup holds its place in a queue of four. With `rehash`, the wo
 a digest asked for again, a batch of at most 32 files, and the answer says what became of each one: a match row
 marked `verified`, or an `unverified` row with its reason. A file read again goes back to waiting for a hash
 until the device has hashed it, and the device's own pass finishes it if the lookup was cut short; an
-in-flight hash that the lookup abandons runs to its own deadline. A lookup takes 60 seconds at most: it waits
-up to 30 seconds for the worker and then reads the store, one store call of at most 30 seconds. A worker that
-does not answer in time gives `rehash` rows reading `timeout`, and the answer holds what the store held.
+in-flight hash that the lookup abandons runs to its own deadline. A lookup is held to 60 seconds: it waits
+up to 30 seconds for the worker and then reads the store, one store call of at most 30 seconds. The 60 seconds
+is not absolute: a store call on a disk that does not answer lies outside it, because a system call blocked
+inside SQLite or the file system is ended by neither the call's deadline nor the lookup's. A worker that does
+not answer within the lookup's time gives `rehash` rows reading `budget`; `timeout` is one file's own hash
+deadline. The answer holds what the store held.
 
 **What is kept.** The digests of a request are never logged, echoed or stored: the server erases the parameter
 `digests` from the execution record and from an approval's recorded arguments, so one approval covers a lookup
