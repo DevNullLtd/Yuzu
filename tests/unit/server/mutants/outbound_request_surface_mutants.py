@@ -64,7 +64,7 @@ MUTANTS = [
          'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},\n',
          "")]),
     ("06-supervised-pair-removed", "mcp_policy.hpp", [
-        ('if (securable_type == "OutboundRequest" && operation == "Execute") return true;', "")]),
+        ('if (securable_type == "OutboundRequest" && operation == "Execute")\n            return true;', "")]),
     ("07-operator-tier-allowed", "mcp_policy.hpp", [
         ('    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n',
          '    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n'
