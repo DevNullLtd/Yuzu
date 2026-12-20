@@ -62,14 +62,13 @@ struct SwapUsage {
 };
 
 /// `swap|<device>|<total_mb>|<used_mb>|sysctl`. The total is what macOS has allocated now (it
-/// grows and shrinks swap itself). A total of 0 is a definitive "no swap": ok, no row.
+/// grows and shrinks swap itself). A readable usage always gives the one row, whatever the total
+/// (a total of 0 reads `swap|<device>|0|0|sysctl`).
 [[nodiscard]] inline Report swap_report_macos(const std::optional<SwapUsage>& usage,
                                               std::string_view device) {
     if (!usage)
         return Report::failure(Outcome::constrained, "macos:sysctl_vm_swapusage:unread");
     Report r;
-    if (usage->total_bytes == 0)
-        return r;
     constexpr std::uint64_t kMiB = 1024 * 1024;
     r.rows.push_back("swap|" + clean_identity(device) + "|" +
                      std::to_string(usage->total_bytes / kMiB) + "|" +

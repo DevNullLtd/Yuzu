@@ -129,10 +129,11 @@ TEST_CASE("macos swap: the row is device then total then used then source",
     CHECK(swap_report_macos(SwapUsage{kMiB, 0}, "").rows[0] == "swap|-|1|0|sysctl");
 }
 
-TEST_CASE("macos swap: a zero total is ok with no row", "[hardware][macos_estate]") {
+TEST_CASE("macos swap: a zero total is ok with one row", "[hardware][macos_estate]") {
     const auto r = swap_report_macos(SwapUsage{0, 0}, "/swapfile");
     CHECK(r.outcome == Outcome::ok);
-    CHECK(r.rows.empty());
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "swap|/swapfile|0|0|sysctl");
 }
 
 TEST_CASE("macos swap: an unread usage is constrained with no row", "[hardware][macos_estate]") {
