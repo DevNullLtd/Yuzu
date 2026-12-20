@@ -1144,11 +1144,6 @@ TEST_CASE("imprint find: a rehash turn is classified to one closed reason", "[im
     CHECK(turn(Kind::pending, "identity_mismatch") == "mismatch");
     CHECK(turn(Kind::pending, "something_new") == "unreadable");
     CHECK(turn(Kind::hashed, {}, {}, false) == "scope_unavailable");
-    for (const char* reason : {"mismatch", "unstable", "unreadable", "busy", "timeout", "volume_not_attached",
-                               "scope_unavailable", "excluded", "budget", "interrupted", "not_running"})
-        CHECK(is_rehash_reason(reason));
-    CHECK_FALSE(is_rehash_reason("verified"));
-    CHECK_FALSE(is_rehash_reason(""));
 }
 
 TEST_CASE("imprint find: an unverified match carries its reason and no size, and the answer reads partial",

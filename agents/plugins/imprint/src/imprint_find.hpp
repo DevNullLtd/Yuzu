@@ -217,27 +217,22 @@ using FindAnswer = Answer;
 /// else is the closed reason it was not confirmed.
 using RehashStatus = std::map<int64_t, std::string>;
 
-/// The failed answer: the store could not be read, so there is no match row and no coverage row, only the trailer.
-[[nodiscard]] inline FindAnswer find_failed(std::string_view reason) {
+/// An answer that is the trailer alone, with every count zero: no match row and no coverage row.
+[[nodiscard]] inline FindAnswer find_refusal(std::string_view outcome, std::string_view reason) {
     FindAnswer a;
     a.failed = true;
-    a.rows.push_back(trailer_row("find", "failed", reason,
+    a.rows.push_back(trailer_row("find", outcome, reason,
                                  {{"digests", 0}, {"matches", 0}, {"unverified", 0}, {"cut", 0}, {"unnamed", 0},
                                   {"volumes", 0}, {"gaps", 0}},
                                  0));
     return a;
 }
 
+/// The failed answer: the store could not be read, so there is no match row and no coverage row, only the trailer.
+[[nodiscard]] inline FindAnswer find_failed(std::string_view reason) { return find_refusal("failed", reason); }
+
 /// The answer to a request that could not be read: the trailer alone, naming the fault.
-[[nodiscard]] inline FindAnswer find_invalid(FindFault fault) {
-    FindAnswer a;
-    a.failed = true;
-    a.rows.push_back(trailer_row("find", "invalid", to_string(fault),
-                                 {{"digests", 0}, {"matches", 0}, {"unverified", 0}, {"cut", 0}, {"unnamed", 0},
-                                  {"volumes", 0}, {"gaps", 0}},
-                                 0));
-    return a;
-}
+[[nodiscard]] inline FindAnswer find_invalid(FindFault fault) { return find_refusal("invalid", to_string(fault)); }
 
 /// The answer to `request` from `snapshot`, which was read in one store call.
 ///
@@ -398,10 +393,8 @@ public:
         if (Slot* slot = find(ticket); slot != nullptr && slot->end == TicketEnd::open) {
             slot->work.after_size = after_size;
             slot->work.after_row = after_row;
-            for (auto& r : results) {
-                slot->work.results.push_back(r);
-                slot->results.push_back(std::move(r));
-            }
+            for (auto& r : results)
+                slot->work.results.push_back(std::move(r));
         }
     }
 
@@ -445,7 +438,7 @@ public:
         if (at == slots_.end())
             return out;
         out.end = at->end == TicketEnd::open ? TicketEnd::timed_out : at->end;
-        out.results = std::move(at->results);
+        out.results = std::move(at->work.results);
         slots_.erase(at);
         return out;
     }
@@ -453,15 +446,10 @@ public:
 private:
     struct Slot {
         LookupWork work;
-        std::vector<TicketRowResult> results;
         TicketEnd end{TicketEnd::open};
     };
 
     Slot* find(std::uint64_t ticket) {
-        const auto at = std::ranges::find(slots_, ticket, [](const Slot& s) { return s.work.ticket; });
-        return at == slots_.end() ? nullptr : &*at;
-    }
-    const Slot* find(std::uint64_t ticket) const {
         const auto at = std::ranges::find(slots_, ticket, [](const Slot& s) { return s.work.ticket; });
         return at == slots_.end() ? nullptr : &*at;
     }
@@ -501,17 +489,6 @@ struct LookupOutcome {
     bool refused{false};           ///< the worker's queue was full: nothing was asked of it
     LookupAnswer worker;           ///< how the worker's ticket ended, when one was posted
 };
-
-/// The closed reasons a match is not confirmed by a rehash. `excluded` and `scope_unavailable` are the worker's own;
-/// the lookup adds the ones it can tell from how the ticket ended.
-[[nodiscard]] inline bool is_rehash_reason(std::string_view reason) noexcept {
-    for (const std::string_view known : {"mismatch", "unstable", "unreadable", "busy", "timeout", "volume_not_attached",
-                                         "scope_unavailable", "excluded", "budget", "interrupted", "not_running"}) {
-        if (reason == known)
-            return true;
-    }
-    return false;
-}
 
 /// What one file's turn answers the rehash: empty when the file was read to the digest it was found under, else the
 /// closed reason. A turn that ended before a verdict is the scope the shell could not make.
