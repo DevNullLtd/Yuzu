@@ -562,20 +562,23 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// and leaves the watch where it is wrote 0 Security-log records with Registry auditing
 /// alone (1 before #9604 for a healthy watch, 7 for an Ancestor-mode watch) and 7.6 with
 /// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
-/// duplicate-handle records (4690), and no 4663; 8.6 before #9604). A check of a watch
-/// whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation; taken
-/// when every check of a partial chain repaired it, since then a permanent partial chain repairs
-/// once per partial episode, measured on the same box (one run, 46 s observed: 6 records at the
-/// first check and 0 at every later check with Registry auditing alone, 38.6 and then 7.6 with
-/// Handle Manipulation also on, the later figures equal to a healthy watch's), and a transient
-/// one on every check, by construction from the code, not measured) and an event verification of
-/// the chain 7 (41.3), because both reinstall the chain. A moved shelter or an appeared target
-/// re-establishes the watch, and a check that faults the watch is followed by a retry that
-/// re-establishes it; these write events (by construction from the code, not measured). Real fleet
-/// SACLs, many keys and boot-time bursts are not covered. Those events can evict older ones
-/// (irreversible). The operator opts in at boot with --spark-registry-path-verify-interval SECONDS;
-/// the value reaches the factory below through this pure helper. Zero is off. A non-zero value
-/// below the floor is raised to it (a 1 s setting would be five times the audit volume of the
+/// duplicate-handle records (4690), and no 4663; 8.6 on plain dev before #9604). A check of a
+/// watch whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation) and an
+/// event verification of
+/// the chain 7 (41.3), because both reinstall the chain. A periodic check repairs a partial chain
+/// at every check for a transient, stale or install-failed cause, and for a permanent cause only
+/// while the watch's warning is unclaimed, so once; measured on the same box in one run of 46 s: 6
+/// records at that check and 0 at every later one with Registry auditing alone, 38.6 then 7.6 with
+/// Handle Manipulation also on (the every-check cases are by construction from the code, not
+/// measured). After that one repair a periodic check does not retry a permanent partial chain:
+/// loosening the ancestor's ACL is noticed only by an event verification, a fire, a retry, a
+/// shelter move or an agent restart (docs/user-manual/guaranteed-state.md). A moved shelter or an
+/// appeared target re-establishes the watch, and a check that faults the watch is followed by a
+/// retry that re-establishes it; these write events (by construction from the code, not measured).
+/// Real fleet SACLs, many keys and boot-time bursts are not covered. Those events can evict older
+/// ones (irreversible). The operator opts in at boot with --spark-registry-path-verify-interval
+/// SECONDS; the value reaches the factory below through this pure helper. Zero is off. A non-zero
+/// value below the floor is raised to it (a 1 s setting would be five times the audit volume of the
 /// documented minimum), a value above the ceiling is lowered to it, and a negative value is treated
 /// as off (the CLI validator already refuses one). The flag governs only these periodic
 /// verification opens: the failure-driven retry opens (30 s doubling to 300 s) are unchanged by it
@@ -1526,9 +1529,10 @@ struct RegistryMechanismDebugCounters {
     /// it recorded (`complete`, `root` or a partial cause, the same installs as
     /// `chain_installed_total`); an install that failed at its entry, under `install_failed`
     /// (counted every time, and not an install; the watch keeps its old chain); and a KEEP over a
-    /// chain whose node count no longer matches the held depth, under `stale` (once per episode,
-    /// the same events as `chain_kept_stale`, and not an install). So the table sums to
-    /// `chain_installed_total` plus the `install_failed` slot plus `chain_kept_stale`, not to
+    /// chain that no longer fits the held depth (a complete, root or stale chain is measured by its
+    /// node count, a kept partial chain by the held depth it was armed for), under `stale` (once
+    /// per episode, the same events as `chain_kept_stale`, and not an install). So the table sums
+    /// to `chain_installed_total` plus the `install_failed` slot plus `chain_kept_stale`, not to
     /// `chain_installed_total` alone, and the slot of `off` stays 0 (no install records `off`).
     /// `complete` and `root` are not partial causes; `stale` and `install_failed` are.
     std::array<std::uint64_t, registry_chain::kChainCauseCount> chain_partial_total{};

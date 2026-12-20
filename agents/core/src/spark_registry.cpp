@@ -183,13 +183,19 @@
  *     healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of an Ancestor-mode watch
  *     (target absent, holding the nearest existing ancestor): 7.00 / 38.60 then 0.00 / 7.60.
  *     Of a watch whose chain is partial (a denied ancestor), a periodic check that
- *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60, because the repair path reinstalls the
- *     chain (both figures were taken when every check of a partial chain repaired it; since then a
- *     permanent partial chain attempts the repair once per partial episode, measured on the same
- *     box (one run, 46 s observed: 6 records at the first check and 0 at every later check with
- *     Registry auditing alone, 38.6 and then 7.6 with Handle Manipulation also on, the later
- *     figures equal to a healthy watch's), and a transient one on every check, by construction
- *     from the code, not measured). Event verification of the
+ *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60 (on plain dev before #9604 every check
+ *     of a partial chain repaired it), because the repair path reinstalls the chain. A periodic
+ *     check now repairs a partial chain at every check for a transient cause (budget, exhausted,
+ *     no_wait) and for a stale or install_failed chain, and for a permanent cause only while the
+ *     watch's warn is unclaimed (periodic_wants_chain), so once, at the first check. Measured on
+ *     the same box (one run, 46 s observed): 6 records at that check and 0 at every later check
+ *     with Registry auditing alone, 38.6 and then 7.6 with Handle Manipulation also on, the later
+ *     figures equal to a healthy watch's; the every-check cases are by construction from the
+ *     code, not measured. CONSEQUENCE: after that one repair a periodic check does not retry a
+ *     permanent partial chain: loosening the ancestor's ACL is noticed only by an event
+ *     verification, a fire, a retry, a shelter move or an agent restart (see
+ *     docs/user-manual/guaranteed-state.md, which also states the hold-off corner). Event
+ *     verification of the
  *     chain under sibling churn (all 60 resolved "same" and reinstalled the chain at depth 8):
  *     8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one record of arming the target;
  *     the other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456 records
@@ -263,10 +269,13 @@
  *     has room (kRegVerifyLaneCap, 4 in flight), and that verification is judged by the same
  *     rows as a periodic one (the harvest tells them apart by `chain.snap`). Debt stays owed
  *     only when the harvest has no result or the install degraded at its entry; an installed
- *     partial or empty chain settles a decided harvest and the next periodic verification
- *     repairs it. In that harvest (finish_verify_locked) only an EVENT verification's decided
- *     answer on a Target watch pushes a resync, and only the resync that same harvest set. NO rate
- *     bound is enforced on commits or confirming opens
+ *     partial or empty chain settles a decided harvest, and a periodic verification repairs it
+ *     only when registry_chain::periodic_wants_chain says so (every check for a transient, stale
+ *     or install_failed cause; for a permanent cause only while its warn is unclaimed, so once:
+ *     a later one is re-armed by an event verification, a fire, a retry or a shelter move, not
+ *     by a periodic check). In that harvest (finish_verify_locked) only an EVENT verification's
+ *     decided answer on a Target watch pushes a resync, and only the resync that same harvest
+ *     set. NO rate bound is enforced on commits or confirming opens
  *     (see the note at the budget-broken resume in sweep_locked); the per-watch, per-kind warn
  *     hold-off (kRegWarnHoldOff, 1 h) bounds the log lines only. After a hive RELOAD alone no
  *     notification is PROMISED to bring a root-sheltered watch back (measured on the rig, cases
@@ -2109,7 +2118,9 @@ public:
         // LATER install is again partial: the first periodic verification of a partial-chain watch
         // whose warn has not been claimed re-arms the chain (periodic_wants_chain), so a persistent
         // partial chain is logged at that verification, and one that has become complete by then is
-        // never logged. A permanent partial cause is repaired only that once per episode.
+        // never logged. A permanent partial cause is repaired by a periodic check only that once
+        // while the warn is unclaimed (a refused claim, within the hold-off, or a dropped staged
+        // line leaves it unclaimed, so such a watch repairs at every check until a claim succeeds).
         // `discards` destroyed here, with mu_ released.
         if (error)
             return std::unexpected(std::move(*error));
@@ -2737,13 +2748,14 @@ private:
     /// fire's re-arm, every Deferred retry) and every EVENT verification carries it while the
     /// chain is enabled; a PERIODIC verification (`verification` true) only when
     /// registry_chain::periodic_wants_chain says so: a partial chain that a retry can help (a
-    /// transient cause, every interval) or whose warn has not been claimed yet (a permanent cause,
-    /// once per partial episode), in either mode. The EVENT term is `snap != 0`: a
-    /// verification the sweeper staged to answer owed chain debt (chain_due_locked) carries the
-    /// snapshot until its harvest or its void, so it re-arms the chain like any arming job and the
-    /// periodic rule never applies to it. `create_chain_wait` is decided beside it at each site:
-    /// `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_; scalar reads,
-    /// noexcept (on_fire calls it from a TP_WAIT callback).
+    /// transient, stale or install-failed cause, every interval) or whose warn has not been
+    /// claimed yet (a permanent cause: once, unless the claim is refused by the hold-off or the
+    /// staged line is dropped, which leaves the warn unclaimed), in either mode. The EVENT term is
+    /// `snap != 0`: a verification the sweeper staged to answer owed chain debt (chain_due_locked)
+    /// carries the snapshot until its harvest or its void, so it re-arms the chain like any arming
+    /// job and the periodic rule never applies to it. `create_chain_wait` is decided beside it at
+    /// each site: `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_;
+    /// scalar reads, noexcept (on_fire calls it from a TP_WAIT callback).
     [[nodiscard]] bool want_chain_locked(const RegWatch& w, bool verification) const noexcept {
         if (!chain_enabled(w))
             return false;
@@ -3108,11 +3120,14 @@ private:
         chain_partial_total_[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
         if (registry_chain::is_partial(cause))
             // The line is claimed off-lock once per partial episode (stage_warn_locked checks the
-            // flag); try-guarded inside, so a failure drops the diagnostic and never the install.
-            // A refused empty or doubled-separator cut records `denied` with ERROR_INVALID_NAME
-            // (arm_chain); the shared cause text would read as an access refusal there, so this
-            // site alone says what it is (an open that the registry itself refused as an invalid
-            // name reads the same, hence "or invalid"). The cause enum and its text are unchanged.
+            // flag; a claim the one hour hold-off refuses, or a staged line that is dropped, leaves
+            // the flag clear, so the watch is then repaired at every periodic check until a claim
+            // succeeds); try-guarded inside, so a failure drops the diagnostic and never the
+            // install. A refused empty or doubled-separator cut records `denied` with
+            // ERROR_INVALID_NAME (arm_chain); the shared cause text would read as an access refusal
+            // there, so this site alone says what it is (an open that the registry itself refused
+            // as an invalid name reads the same, hence "or invalid"). The cause enum and its text
+            // are unchanged.
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::ChainPartial, w,
                               static_cast<LONG>(res.chain_err), /*win32=*/true,
                               (cause == ChainCause::denied &&

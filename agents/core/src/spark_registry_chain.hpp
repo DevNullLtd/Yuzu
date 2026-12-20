@@ -137,7 +137,9 @@ enum class ChainResult : std::uint8_t { NotAttempted, Attempted };
 ///                    arm itself, can replace it with denied_pair or top_unreadable (a node with
 ///                    no armed neighbour above it)
 ///   install_failed   the install degraded at its own entry
-///   stale            a KEPT chain whose node count no longer matches the new held depth
+///   stale            a KEPT chain that no longer fits the new held depth: a complete, root or
+///                    stale chain is measured by its node count, a kept partial chain by the held
+///                    depth it was armed for (kept_chain_stale)
 enum class ChainCause : std::uint8_t {
     off,
     complete,
@@ -166,11 +168,12 @@ static_assert(kChainCauseCount == 14);
 }
 
 /// Whether a PARTIAL cause is TRANSIENT: a failure that a second arm is likely to get past, as
-/// opposed to one the watched path itself causes (so it would repeat). Used by exactly one rule:
+/// opposed to one the watched path itself causes (so it would repeat). Used by two rules. First,
 /// when an install replaces a complete (or root) chain with a partial one whose cause is transient,
 /// the watch's next periodic verification, which carries and repairs a partial chain, is pulled
 /// forward to about one floor from now instead of waiting the whole interval (once per partial
-/// episode; see install_chain_locked). It is a switch with no default over every cause, and the
+/// episode; see install_chain_locked). Second, `periodic_wants_chain` repairs a transient partial
+/// chain at every periodic verification. It is a switch with no default over every cause, and the
 /// model test pins the whole table, so a new cause forces a decision here.
 ///   transient  budget (the arm's time budget ran out), exhausted (a resource error, an
 ///              allocation failure or an unexpected throw), no_wait (the thread-pool wait could
@@ -180,7 +183,9 @@ static_assert(kChainCauseCount == 14);
 ///              registration error that is NOT a resource error: resource errors are `exhausted`,
 ///              so what is left cannot be told from a persistent refusal), install_failed and
 ///              stale (not an arm failure: the install did not run, or the kept chain no longer
-///              fits the depth)
+///              fits the depth). These two are classed here as not transient, so they are never
+///              pulled forward, but `periodic_wants_chain` repairs them at every periodic
+///              verification like a transient cause, because a re-arm clears them
 /// What reaches `exhausted` in arm_chain: an open or notify answering ERROR_NO_SYSTEM_RESOURCES or
 /// ERROR_NOT_ENOUGH_MEMORY; any failure to reserve the node vector or to create the chain event
 /// (the test-hook injections at those stages and a CreateEventW failure); an allocation failure or
@@ -334,15 +339,23 @@ static_assert(kChainCauseCount == 14);
 /// been reported. A TRANSIENT partial cause (`is_transient_partial`: the arm's time budget, a
 /// resource error, no wait) can clear on a retry, so it repairs on every periodic verification. A
 /// PERMANENT partial cause (the path itself causes it: denied, vanished, too deep, ...; `stale` and
-/// `install_failed` are not of this kind and repair every time, see the body) cannot be
-/// repaired, so re-arming it every interval would only cost K-1 opens and registrations on an
-/// audited subtree each time; it repairs once per partial episode, while `warned` (the watch's
-/// ChainPartial warn has been claimed for logging, `RegWatch::chain_partial_warned`) is still
-/// false, because the establishment's own warn is destroyed unread and the repair's install is
-/// what stages the line that logs it. A complete chain is right while the held key is unchanged,
-/// and re-arming it would cost the same every interval. An Ancestor-mode verdict that MOVES the
-/// shelter installs nothing from the verification: it stages an ordinary re-arm, which builds the
-/// chain for the new shelter (#9604), so no chain is kept across a move.
+/// `install_failed` are not of this kind and repair every time, see the body) is not expected to
+/// clear on a retry, so re-arming it every interval would only cost K-1 opens and registrations on
+/// an audited subtree each time; it repairs once, while `warned` (the watch's ChainPartial warn has
+/// been claimed for logging, `RegWatch::chain_partial_warned`) is still false, because the
+/// establishment's own warn is destroyed unread and the repair's install is what stages the line
+/// that logs it. The cost of that choice: once warned, a permanent partial chain is NOT
+/// re-attempted by a periodic verification, so a cause that later clears (an ACL loosened, an
+/// ancestor reappearing) is picked up only by what else re-arms the chain: an event verification
+/// (a signal from a still-armed node), a fire's re-arm, a Deferred retry, a shelter move, a fresh
+/// watch() or an agent restart. "Once" is not absolute: a warn claim the hold-off refuses (a
+/// second line inside kRegWarnHoldOff) or a staged line that is dropped leaves `warned` false, and
+/// the watch then repairs at every check until a claim succeeds. A periodic retry for permanent
+/// causes is deferred (a precondition for enabling the check by default). A complete chain is right
+/// while the held key is unchanged, and re-arming it would cost the same every interval. An
+/// Ancestor-mode verdict that MOVES the shelter installs nothing from the verification: it stages
+/// an ordinary re-arm, which builds the chain for the new shelter (#9604), so no chain is kept
+/// across a move.
 [[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed, bool warned) noexcept {
     // `stale` (a kept chain that no longer fits the held depth) and `install_failed` (an install
     // that threw) are not caused by the path: a re-arm builds a fresh chain and clears them, so

@@ -1881,8 +1881,12 @@ public:
                                      "or root keys), which opens up to K-1 ancestors (K path "
                                      "components) at every establishment, re-arm, retry, event "
                                      "verification and fire of the watched key and at the "
-                                     "periodic check of a partial-chain watch "
-                                     "(not measured, and with no switch of its own); on an "
+                                     "periodic check of a partial-chain watch (every check "
+                                     "for a transient, stale or install-failed chain, not "
+                                     "measured; for a permanent cause once, while its warning "
+                                     "is unclaimed, measured on one box in one run, and not "
+                                     "retried by a later check; with no switch of its own); "
+                                     "on an "
                                      "audited key these write Security-log events (see "
                                      "docs/user-manual/guaranteed-state.md)",
                                      registry_path_verify.count(), floor_ms, note);
