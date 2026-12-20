@@ -82,6 +82,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
 - **An API token that holds `OutboundRequest:Execute` can submit without MFA or an approval.**
   Protect it like an administrator credential. Revoking a token does not recall requests it already
   queued.
+- **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
 - No outbound pack ships in this release, so there is nothing to submit until one is installed.
 
 ## Behaviour change: new `outbound_request_store` schema
