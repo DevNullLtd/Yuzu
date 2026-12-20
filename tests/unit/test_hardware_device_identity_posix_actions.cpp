@@ -228,12 +228,10 @@ TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     const std::string& token = result.result_provenance;
 
-    // A loaded host may miss the deadline: the one run failure tolerated here. The action answers it
-    // as a bounded cause (deadline_exceeded), which the daily sync treats as "did not complete".
-    if (yuzu::agent::carries_bounded_cause(token)) {
-        WARN("system_profiler did not complete in time (" << token << ")");
-        return;
-    }
+    // This case runs only on a real host (`[.live_tools]`), so any failure token fails it, a
+    // deadline included.
+    INFO("provenance: " << token);
+    REQUIRE_FALSE(yuzu::agent::carries_bounded_cause(token));
     if (sysctl_int("hw.optional.arm64") == 1 && sysctl_int("kern.hv_vmm_present") == 0) {
         CHECK(token == "macos:per_dimm_api:absent");
         CHECK(f[3] != "unknown");
