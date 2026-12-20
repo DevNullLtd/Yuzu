@@ -527,7 +527,8 @@ private:
 };
 
 /// One lookup's whole budget, from its first call to its last. The wait for the worker ends one store call
-/// before it, so the read that follows starts inside the budget and ends within it.
+/// before it, so the read that follows starts inside the budget and ends within it. A store call blocked inside
+/// SQLite or the file system is ended by neither the call's deadline nor this one, and lies outside the budget.
 inline constexpr std::chrono::milliseconds kFindBudget{60'000};
 static_assert(kFindBudget >= 2 * kStoreCallDeadline, "a read after the wait must fit in the budget");
 
