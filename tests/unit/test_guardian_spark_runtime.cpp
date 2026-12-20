@@ -17611,9 +17611,17 @@ TEST_CASE("drift after a dispatcher-path write inside the window is reported (ma
     FixPreRead pre;
     pre.written["r1"] = {rig.gen, read_known(RegistrySnapshot{.present = true, .value = "bad"}),
                          std::nullopt, 0, true};
+    // The live value is "good" so only the pre-read can say "bad": the intermediate drift
+    // proves the pre-read pass ran and was used. Both halves are needed: asserting the
+    // intermediate emission alone passes with a live read, and "good" alone would emit a
+    // compliant edge that also clears the anchor.
+    rig.reader->reg_snap = read_known(RegistrySnapshot{.present = true, .value = "good"});
     rig.clock.advance(10000);
     rig.rt->evaluate_key(rig.key, EvalReason::Event, std::nullopt, &pre);
-    (void)drain_all(*rig.rt);
+    const auto mid = drain_all(*rig.rt);
+    REQUIRE(mid.size() == 1);
+    CHECK_FALSE(mid[0].drift.compliant);
+    CHECK(mid[0].drift.detected_value == "bad");
     const auto d2 = rig.pass("bad", 10000);
     REQUIRE(d2.size() == 1);
     CHECK_FALSE(d2[0].drift.compliant);
