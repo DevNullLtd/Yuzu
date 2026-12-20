@@ -1443,11 +1443,17 @@ static const ToolDef kTools[] = {
      "(its id); for the response text, call query_responses with the same execution_id. "
      "Each row has agent_id, disposition (what dispatch did; only contacted means the "
      "command was accepted for sending), outcome (what is known of the answer; empty means "
-     "undecided), resolved_at and last_signal_at. Filter with the disposition and outcome arrays; "
+     "undecided), resolved_at and last_signal_at (the time the server last recorded an answer or "
+     "gateway outcome for the device in this run; 0 when none was recorded, which a reconciled "
+     "outcome can leave). Filter with the disposition and outcome arrays; "
      "none in outcome selects devices with no outcome decided, which a row shows as an empty "
      "outcome. Rows are ordered by agent_id: while has_more is true, pass next_cursor back as "
-     "cursor (follow has_more, not the cursor: a stored id can be empty). Each page is read when "
-     "it is called, so a later page can differ while the run is still being recorded. The list "
+     "cursor (follow has_more, not the cursor: a stored id can be empty). A page holds at most "
+     "limit rows (up to 1000), counted in rows and not in bytes, and the answer carries the "
+     "page twice (as text and as structured content), so a large page is a large answer. Each "
+     "page is read when it is called and the pages are not one snapshot: a later page can differ "
+     "while the run is still being recorded, and a row whose agent_id sorts before the cursor, "
+     "recorded after that earlier page was read, is not on any later page. The list "
      "can be partial: targets_incomplete true means devices may be missing or a send's list is "
      "not saved yet; targets_state is empty when no list was recorded, expected while it is being "
      "saved and recorded once saved; population connected_only means only connected agents were "
@@ -1460,10 +1466,13 @@ static const ToolDef kTools[] = {
      "error. Input is strict: an unknown argument, a token outside the vocabulary or a limit "
      "outside 1-1000 is an error, never ignored. Each served page is audited and is refused if "
      "the audit row cannot be saved; the denied row for a confined caller's not-found is best "
-     "effort. A read that cannot be served is a retryable error with retry_after_ms, never an "
-     "empty page. Twin of GET /api/v1/executions/{id}/targets.",
+     "effort. A read that cannot be served is an error with retry_after_ms, never an "
+     "empty page; a confined caller's read of a very large set of visible devices that fails "
+     "the same way on each try repeats the same retry_after_ms, so stop after a few attempts "
+     "and narrow the filters or the limit. A call for a server built without the fleet-read "
+     "gate carries no retry_after_ms. Twin of GET /api/v1/executions/{id}/targets.",
      R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page; omit for the first page. The limit is 512 BYTES, not characters (a multi-byte character counts for each of its bytes), and the value must be well-formed UTF-8 with no NUL; any other value is refused with invalid cursor. A device id that holds another control byte is a valid cursor as it is returned"}},"required":["execution_id"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds of the last signal from the device for this run; 0 if none"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
+     R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds the server last recorded an answer or gateway outcome for the device in this run; 0 if none was recorded (a reconciled outcome can leave it 0)"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
 
     // Cancel/rerun twins (#2146 batch B). Both run execution_mutation.hpp's
     // apply_execution_mutation, the same sequence POST /api/v1/executions/{id}/cancel and
@@ -18405,7 +18414,8 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_targets") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
-                    // No retry hint: the gate is wired once at construction.
+                    // No retry hint: server.cpp sets the gate once, before any request is served, so a retry
+                    // finds it as unset as this call did.
                     res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
@@ -19038,7 +19048,8 @@ McpServer::HandlerFn McpServer::build_handler(
             // success-path audit beyond the generic mcp_audit (REST writes none).
             if (tool_name == "list_workflow_executions") {
                 // The two unwired branches carry the A4 envelope with no retry hint: both
-                // dependencies are wired once at construction, so a retry cannot succeed.
+                // dependencies are set once in server.cpp before any request is served, so a retry
+                // finds them as unset as this call did.
                 if (!fleet_read_fn_) {
                     spdlog::error(
                         "list_workflow_executions: fleet_read_fn_ unwired; failing closed");
