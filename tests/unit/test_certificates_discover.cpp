@@ -1206,6 +1206,59 @@ TEST_CASE("discover slices: a replayed cursor repeats its slice exactly and skip
     CHECK(ids.size() == 600);
 }
 
+TEST_CASE("discover cursor key: a source id is its own key to 256 bytes, a longer one is cut and carries a hash of the whole",
+          "[certificates_discover]") {
+    CHECK(cd::cursor_key("win:A") == "win:A");
+    const std::string at_limit(cd::kMaxSourceKeyBytes, 'a');
+    CHECK(cd::cursor_key(at_limit) == at_limit);
+    const std::string long_x = std::string(300, 'a') + "x";
+    const std::string long_y = std::string(300, 'a') + "y";
+    const std::string key = cd::cursor_key(long_x);
+    CHECK(key.size() == cd::kMaxSourceKeyBytes);
+    CHECK(key.starts_with(std::string(cd::kMaxSourceKeyBytes - 17, 'a') + "~"));
+    CHECK(key == cd::cursor_key(long_x));
+    CHECK(key != cd::cursor_key(long_y)); // the ids agree up to the cut and differ after it: the hash keeps them apart
+}
+
+TEST_CASE("discover slices: a plan listed in another order is the same plan, and a bound stage reads in key order",
+          "[certificates_discover]") {
+    FakeStore a, b, c;
+    for (int i = 0; i < 150; ++i) {
+        a.certs.push_back("a-cert-" + std::to_string(i));
+        b.certs.push_back("b-cert-" + std::to_string(i));
+        c.certs.push_back("c-cert-" + std::to_string(i));
+    }
+    std::vector<cd::Source> listed = {keyed("win:C", "machine", c), keyed("win:A", "machine", a), keyed("win:B", "machine", b)};
+    std::vector<cd::Source> reordered = {keyed("win:B", "machine", b), keyed("win:C", "machine", c), keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    const auto first_env = env_for(req, &listed, 64u << 10, 8u << 10);
+    const auto later_env = env_for(req, &reordered, 64u << 10, 8u << 10);
+    const Answer first = run(first_env, req);
+    REQUIRE_FALSE(first.cursor().empty());
+    std::vector<std::string> certs;
+    const auto absorb = [&](const Answer& ans) {
+        for (const auto& r : ans.rows)
+            if (r.starts_with("cert|"))
+                certs.push_back(col(r)[1]);
+    };
+    absorb(first);
+    std::string cursor = first.cursor();
+    std::vector<std::string> covered; // the source of each coverage row, in the order the slices wrote them
+    for (int slices = 0; !cursor.empty() && slices < 100; ++slices) {
+        const Answer ans = run(later_env, request_of({{"cursor", cursor}})); // the shell lists the plan in another order
+        REQUIRE(ans.result.exit_code == 0);
+        absorb(ans);
+        for (const auto& r : ans.rows)
+            if (r.starts_with("coverage|"))
+                covered.push_back(col(r)[1]);
+        cursor = ans.cursor();
+    }
+    CHECK(cursor.empty());
+    CHECK(certs.size() == 450); // every certificate once: nothing skipped and nothing read twice
+    CHECK(std::set<std::string>(certs.begin(), certs.end()).size() == 450);
+    CHECK(std::ranges::is_sorted(covered));
+}
+
 TEST_CASE("discover slices: one source failing leaves the others' rows and positions intact and makes coverage partial",
           "[certificates_discover]") {
     FakeStore a, b, c;

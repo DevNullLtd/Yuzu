@@ -25,6 +25,8 @@ inline constexpr std::size_t kMaxCursorBytes = 12 * 1024;
 inline constexpr std::string_view kCursorPrefix = "cd1";
 inline constexpr std::string_view kCursorLabel = "yuzu.certificates.discover.cursor";
 inline constexpr unsigned char kCursorVersion = 3;
+/// The most bytes a source key takes (a source id is written to its coverage row at most this long).
+inline constexpr std::size_t kMaxSourceKeyBytes = 256;
 
 /// What an action seals its cursor under and how long a cursor may be: the label keeps one action's token from
 /// opening as another's, the bounds are the action's own. discover and scan use the defaults.

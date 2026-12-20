@@ -1725,7 +1725,7 @@ TEST_CASE("protocols driver: a binding refused by the byte budget does not carry
 
 TEST_CASE("protocols driver: a read cut by the clock writes no row and the cursor names it", "[protocols][action]") {
     World w;
-    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 5)), scripted("t.after", Family::tls, "b", rows_script(1, "z"))};
+    w.plan = {scripted("t.b", Family::tls, "a", bindings_script(w, 5)), scripted("t.c", Family::tls, "b", rows_script(1, "z"))};
     w.cert.status["/etc/ssl/c2.pem"] = ReadStatus::out_of_time; // the read ran out of the slice's time
     const auto first = w.run();
     CHECK(first.with("binding|").size() == 2); // c0 and c1; the cut row is not written

@@ -1846,6 +1846,18 @@ struct Located {
     return out;
 }
 
+static_assert(kMaxSourceKeyBytes == sc::kMaxCoverageIdBytes, "a source key is as long as the id of its coverage row");
+
+/// What a cursor names a source by, and the order a bound stage reads its sources in: the id, or for an id over
+/// kMaxSourceKeyBytes its first bytes, a `~` and 16 hex digits of the id's hash, so two long ids that agree up to the cut
+/// stay apart.
+[[nodiscard]] inline std::string cursor_key(std::string_view id) {
+    if (id.size() <= kMaxSourceKeyBytes)
+        return std::string(id);
+    const auto h = detail::hash16(id);
+    return std::string(id.substr(0, kMaxSourceKeyBytes - 17)) + "~" + sc::der::hex(std::span<const unsigned char>(h.data(), 8));
+}
+
 namespace detail {
 
 /// The one place a cursor is mapped to a plan index: the index of the source a resumed cursor stands in, or nullopt when
@@ -2360,6 +2372,8 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
             plan_unanswered = missed->unanswered;
         if (!req.source_kinds.empty())
             std::erase_if(plan, [&](const Source& x) { return std::ranges::find(req.source_kinds, x.kind) == req.source_kinds.end(); });
+        if (stages[sg].bound) // a bound stage reads its sources in key order, whatever order the shell listed them in
+            std::ranges::stable_sort(plan, {}, [](const Source& x) { return cursor_key(x.id); });
         s.plan_sources += plan.size();
         const auto plan_h = plan_hash(plan);
         const bool resumed_stage = first_stage && stages[sg].bound && !req.cursor.empty() && cur.plan_set;
