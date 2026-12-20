@@ -44569,6 +44569,13 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"set_software_collection_settings",
          nlohmann::json::parse(
              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})")},
+        // PR 1.8: OutboundRequest:Execute is supervised-tier gated (requires_approval() in
+        // mcp_policy.hpp); the ticket flow is covered by test_mcp_tools_outbound.cpp ("outbound
+        // request tools: the supervised tier needs an approval ticket"). list_outbound_requests and
+        // get_outbound_request are Read and are not gated.
+        {"submit_outbound_request",
+         nlohmann::json::parse(
+             R"({"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"})")},
     };
 
     // Tether: the gated set derived from security rows + requires_approval()

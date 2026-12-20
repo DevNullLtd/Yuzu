@@ -2847,7 +2847,7 @@ TEST_CASE("openapi documents: every tag an operation uses is declared in the tag
                 undeclared.insert(t);
         }
         CHECK(undeclared == std::set<std::string>{});
-        CHECK(declared.size() == 49);
+        CHECK(declared.size() == 50);
     }
 }
 
