@@ -46,7 +46,8 @@
 #include <unistd.h>
 
 #include <image_hash_cache.hpp>   // identity-keyed (dev, inode, size, mtime) hash cache
-#include <helper_budget.hpp>      // HelperBudget + hash_unavailable markers
+#include <helper_budget.hpp>      // HelperBudget + hash_unavailable markers + stable_hash_field
+#include <open_descriptors_hash.hpp> // stable_before / stable_after: the one rule of a read that raced a write
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
 #include <fs_walk_posix.hpp>      // PosixFs::open_checked: the one POSIX open confinement (macOS image path)
 #include <local_path_policy.hpp> // the path guard (macOS image path)
@@ -96,8 +97,14 @@ constexpr int kMaxStuckHelpers = 2; // helpers left behind per action, at most (
 // (cooperative; the caller bounds the call itself, see hash_image_bounded). Any failure, including
 // a read error part-way, is "not hashed" (empty): never the SHA-1 of a truncated prefix. An image
 // over the cap (by its size, or by the bytes actually read) sets `*too_large` so the caller can say
-// `hash_unavailable:too_large` instead of leaving an empty field.
-std::string sha1_of_fd(int fd, std::chrono::steady_clock::time_point deadline, bool* too_large = nullptr) {
+// `hash_unavailable:too_large` instead of leaving an empty field. `*bytes_read`, when given, is the bytes
+// fed to the digest, set on every return (0 when none was): the caller judges the read against the file's
+// size.
+std::string sha1_of_fd(int fd, std::chrono::steady_clock::time_point deadline, bool* too_large = nullptr,
+                       std::uint64_t* bytes_read = nullptr) {
+    std::uint64_t fed = 0;
+    if (bytes_read)
+        *bytes_read = fed;
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return {};
@@ -127,6 +134,9 @@ std::string sha1_of_fd(int fd, std::chrono::steady_clock::time_point deadline, b
         }
         if (EVP_DigestUpdate(ctx.get(), buf, static_cast<size_t>(n)) != 1)
             return {};
+        fed += static_cast<std::uint64_t>(n);
+        if (bytes_read)
+            *bytes_read = fed;
     }
     unsigned char hash[EVP_MAX_MD_SIZE];
     unsigned int hash_len = 0;
@@ -199,12 +209,31 @@ std::string hash_image_bounded(int pid, const std::string& path,
             const auto key = yuzu::shared::image_identity_key(st);
             if (auto hit = cache->get(key))
                 return *hit;
+            // Refused before the first read unless this filesystem's stamp moves with every write, and given
+            // only when the stamp after the read is the stamp before it and the bytes fed are the size: the one
+            // rule of the descriptor hash and the processes image hash. A refusal is its marker, never cached.
+            const auto before = yuzu::shared::posix_file_facts(fd.fd());
+            if (before.err != 0)
+                return {};
+            if (const auto refused = yuzu::shared::stable_before(
+                    before, yuzu::shared::posix_fs_trusted(fd.fd()), kMaxImageHashBytes, yuzu::shared::wall_clock_seconds())) {
+                yuzu::shared::StableHash refusal;
+                refusal.outcome = *refused;
+                return yuzu::shared::stable_hash_field(refusal);
+            }
             bool too_large = false;
-            auto hex = sha1_of_fd(fd.fd(), deadline, &too_large);
+            std::uint64_t fed = 0;
+            auto hex = sha1_of_fd(fd.fd(), deadline, &too_large, &fed);
             if (too_large)
                 return std::string{yuzu::shared::kHashUnavailableTooLarge}; // never cached: not a hash
-            if (!hex.empty())
-                cache->put(key, hex);
+            if (hex.empty())
+                return hex;
+            const auto after = yuzu::shared::posix_file_facts(fd.fd());
+            if (after.err != 0)
+                return {};
+            if (yuzu::shared::stable_after(before, after, fed))
+                return std::string{yuzu::shared::kHashUnavailableChanged}; // rewritten during the read
+            cache->put(key, hex);
             return hex;
         });
     helpers.note(result.status);
