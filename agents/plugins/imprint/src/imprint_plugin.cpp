@@ -44,6 +44,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -121,6 +122,22 @@ struct BaselineRun {
     imprint::StepState step;
 };
 
+/// The store's own directory in every spelling the store is reached by (the one it was opened through and the one it
+/// was configured under), normalised as the walk spells a path. It is never indexed, so a store whose directory
+/// cannot be named in the walk's spelling leaves the baseline off rather than running without that rule.
+std::expected<std::vector<std::string>, std::string> store_dirs_of(const imprint::ImprintDb& db) {
+    std::vector<std::string> store_dirs;
+    for (const auto& dir : {db.resolved_dir(), db.configured_dir()}) {
+        // the walk's paths are UTF-8
+        auto named = imprint::normalise_dir(yuzu::shared::path_to_utf8(dir));
+        if (!named)
+            return std::unexpected(std::move(named.error()));
+        if (std::ranges::find(store_dirs, *named) == store_dirs.end())
+            store_dirs.push_back(std::move(*named));
+    }
+    return store_dirs;
+}
+
 /// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
 /// batches to run, or a store error, ends the tick before the baseline starts.
 imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
@@ -134,22 +151,12 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
     if (outcome != imprint::TickOutcome::idle || stop())
         return outcome;
     if (!run.store_dirs) {
-        // The store's own directory is never indexed, in the spelling the store was opened through and in
-        // the spelling it was configured under, so a store that cannot be named in the walk's spelling
-        // leaves the baseline off rather than running without that rule.
-        std::vector<std::string> store_dirs;
-        for (const auto& dir : {db.resolved_dir(), db.configured_dir()}) {
-            // the walk's paths are UTF-8
-            auto named = imprint::normalise_dir(yuzu::shared::path_to_utf8(dir));
-            if (!named) {
-                spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}",
-                             named.error());
-                return imprint::TickOutcome::store_error;
-            }
-            if (std::ranges::find(store_dirs, *named) == store_dirs.end())
-                store_dirs.push_back(std::move(*named));
+        auto named = store_dirs_of(db);
+        if (!named) {
+            spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}", named.error());
+            return imprint::TickOutcome::store_error;
         }
-        run.store_dirs = std::move(store_dirs);
+        run.store_dirs = std::move(*named);
     }
     // The boundary is the step's own: every bounded call in it takes the step's flag.
     const imprint::Boundary boundary = imprint::make_boundary(
