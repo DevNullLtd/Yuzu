@@ -497,6 +497,14 @@ TEST_CASE("imprint find: a stored digest answers its match row, a coverage row a
     CHECK(rows_starting(answer, "find|") == 1);
 }
 
+TEST_CASE("imprint find: the answer states the observations it rests on, never the disk's state now",
+          "[imprint][find][answer]") {
+    const auto answer = answer_find(request_of({7}), found({{match_of(7, 11, 21, "/a/b.txt")}}), kNothingExcluded);
+    REQUIRE(answer.rows.size() >= 2);
+    CHECK(answer.rows[0].find("|5000|vol=1|gen=3|") != std::string::npos); // when it was hashed, and the generation
+    CHECK(answer.rows[1] == "volume|/|apfs|current|gen=3|reconciled=1000|changed=900");
+}
+
 TEST_CASE("imprint find: the trailer is last, one, and counts the rows before it", "[imprint][find][answer]") {
     const auto answer = answer_find(request_of({7, 8}), found({{match_of(7, 11, 21, "/a")}, {}}), kNothingExcluded);
     CHECK(answer.rows.back() == "find|ok|-|digests=2|matches=1|unverified=0|cut=0|unnamed=0|volumes=1|gaps=0|rows=" +
