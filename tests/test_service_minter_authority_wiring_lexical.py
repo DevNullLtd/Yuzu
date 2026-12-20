@@ -277,7 +277,7 @@ class Gate:
         self.ends("g1-refusal-then-admit", svc,
                   "agent_id); if (minter.verdict != authz::MinterVerdict::Admit) { "
                   'refuse_service_minter(req, res, "", "", agent_id, perm, minter, '
-                  "authz::MinterRefusalForm::kGate); "
+                  "authz::MinterRefusalForm::kGate, session->api_token_id); "
                   "return minter.verdict == authz::MinterVerdict::Degraded "
                   "? ScopedGateOutcome::Unavailable : ScopedGateOutcome::Denied; } "
                   "return ScopedGateOutcome::Admitted;",
@@ -351,7 +351,7 @@ class Gate:
                   "*rbac_store_, mgmt_group_store_, session->username, securable_type, operation, "
                   '""); if (minter.verdict != authz::MinterVerdict::Admit) { '
                   'refuse_service_minter(req, res, "", "", "", perm, minter, '
-                  "authz::MinterRefusalForm::kAllowList); return false; } return true;",
+                  "authz::MinterRefusalForm::kAllowList, session->api_token_id); return false; } return true;",
                   "the allow-list branch must end: fleet-wide minter check, refusal, admit")
         self.count("g3-one-admit", svc, "return true;", 1, "no other admit in the service branch")
 
