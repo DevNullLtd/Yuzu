@@ -207,7 +207,7 @@ TEST_CASE("hardware plugin: processors reads real sysctlbyname CPU data",
 // The one place the type and manufacturer read from the real system_profiler are asserted;
 // test_hardware_local_dispatcher.cpp also runs the action and checks the row shape only.
 TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
-          "[hardware][macos][posix_actions]") {
+          "[hardware][macos][posix_actions][.live_tools]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");
@@ -227,11 +227,11 @@ TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
     CHECK(f[2] != "unknown");
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     const std::string& token = result.result_provenance;
-    CHECK_FALSE(yuzu::agent::carries_bounded_cause(token));
 
-    // A loaded host may miss the deadline: the one run failure tolerated here.
-    if (token.ends_with(":timed_out")) {
-        WARN("system_profiler did not answer in time (" << token << ")");
+    // A loaded host may miss the deadline: the one run failure tolerated here. The action answers it
+    // as a bounded cause (deadline_exceeded), which the daily sync treats as "did not complete".
+    if (yuzu::agent::carries_bounded_cause(token)) {
+        WARN("system_profiler did not complete in time (" << token << ")");
         return;
     }
     if (sysctl_int("hw.optional.arm64") == 1 && sysctl_int("kern.hv_vmm_present") == 0) {
@@ -266,7 +266,7 @@ TEST_CASE("hardware plugin: system reads real IOKit serial + UUID",
 }
 
 TEST_CASE("hardware plugin: bios runs the real bounded system_profiler with PATH cleared",
-          "[hardware][macos][posix_actions]") {
+          "[hardware][macos][posix_actions][.live_tools]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");
@@ -284,7 +284,7 @@ TEST_CASE("hardware plugin: bios runs the real bounded system_profiler with PATH
 }
 
 TEST_CASE("hardware plugin: disks runs the real bounded system_profiler with PATH cleared",
-          "[hardware][macos][posix_actions]") {
+          "[hardware][macos][posix_actions][.live_tools]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");

@@ -215,7 +215,7 @@ TEST_CASE("hardware plugin (macos): swap is read from the sysctl", "[hardware][a
 #endif // __APPLE__
 
 #if !defined(_WIN32)
-TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
+TEST_CASE("hardware plugin: cpu rows carry the appended columns (macOS '-', Linux a value or '-')",
           "[hardware][actions]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -243,6 +243,16 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS 
             CHECK(std::all_of(f[7].begin(), f[7].end(), [](char c) { return c >= '0' && c <= '9'; }));
 #endif
     }
+}
+
+// Real host: the memory action runs system_profiler (macOS) or dmidecode (Linux), so it is not part of
+// the default suite (the same hidden tag as the other cases that spawn a real tool).
+TEST_CASE("hardware plugin: dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
+          "[hardware][actions][.live_tools]") {
+    auto plugin = load_plugin();
+    if (!plugin) return require_plugin_or_skip();
+
+    yuzu::agent::LocalDispatcher dispatcher;
 
     auto mem = dispatcher.run(plugin->descriptor, "memory");
     CHECK(mem.rc == 0);
