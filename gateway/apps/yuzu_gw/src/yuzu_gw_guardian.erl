@@ -237,7 +237,9 @@ custody_reason(false) -> no_custody_refused.
 %% that keeps its own copy resends it when it connects). A registry that names NO session (an owner
 %% mid-restart, UP-15, or no registry at all) cannot say which of the two sessions is the older, so
 %% neither is preferred: the row, whichever it is, is taken for no session
-%% (yuzu_gw_guardian_store:adopt_row/3) and kept owed for whichever session comes back, so the
+%% (yuzu_gw_guardian_store:adopt_row/3, or for a `no_custody' row, which keeps its proof for the older
+%% session only, replaced by a fresh sessionless `owed' one: silent_adopt/5) and kept owed for whichever
+%% session comes back, so the
 %% returning owner's stale-session clause deletes it neither when the entry is the live session's
 %% and the row an older one's, nor when the row is the live session's and the entry an older one's;
 %% if no session ever answers it is deleted after 120 s of absence like any row, and a new session
@@ -276,14 +278,31 @@ owe_other_session(AgentId, #{session := Session} = Origin, HoldId, Stale, Tries)
         {live, _Other} ->
             ok;
         silent ->
-            case yuzu_gw_guardian_store:adopt_row(Stale, erlang:monotonic_time(millisecond), HoldId) of
-                {ok, _Event, _Row} -> ok;
-                no_custody         -> ok;
-                stale              -> owe_again(AgentId, Origin, HoldId, Tries)
-            end
+            silent_adopt(AgentId, Origin, HoldId, Stale, Tries)
     end;
 owe_other_session(_AgentId, _Origin, _HoldId, _Stale, _Tries) ->
     ok.
+
+%% A registry that names no session: the row is kept owed for whichever session returns. A row that
+%% keeps no custody cannot be adopted (it says the agent has no copy, and that is the OLD session's
+%% proof, bound to it): a report of ANOTHER session given up over it would be counted returned with
+%% nothing owed, so the row is replaced by a fresh sessionless `owed' one, by a swap of exactly the
+%% row read, with the new hold id and no acknowledgement and none of the old row's evidence (COD-R3-01).
+%% The old session's own end then finds a sessionless row, which it leaves, and the session that
+%% comes back is sent a hold on entry like for any adopted row. No hold is cast now: the registry
+%% names nobody to send it to.
+silent_adopt(AgentId, Origin, HoldId, #{state := no_custody} = Stale, Tries) ->
+    Sessionless = Origin#{session => undefined},
+    case yuzu_gw_guardian_store:replace_row(Stale, Sessionless, erlang:monotonic_time(millisecond), HoldId) of
+        {ok, replaced, _Row} -> ok;
+        stale                -> owe_again(AgentId, Origin, HoldId, Tries)
+    end;
+silent_adopt(AgentId, Origin, HoldId, Stale, Tries) ->
+    case yuzu_gw_guardian_store:adopt_row(Stale, erlang:monotonic_time(millisecond), HoldId) of
+        {ok, _Event, _Row} -> ok;
+        no_custody         -> ok;
+        stale              -> owe_again(AgentId, Origin, HoldId, Tries)
+    end.
 
 %% The row changed since it was read: decide again from what is there now, a few times.
 owe_again(AgentId, Origin, HoldId, Tries) when Tries > 1 ->

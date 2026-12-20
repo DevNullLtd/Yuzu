@@ -679,7 +679,9 @@ replace_row(#{agent := AgentId} = Stale, Origin, NowMs, HoldId) when is_binary(H
 %% session fence treats as matching any) and counting one more report on it exactly as a mark of
 %% its own session would (marked/3: an `owed' or `asked' row's Gen + 1, a `settled' one back to `owed'
 %% with HoldId). Like replace_row/4 it is a compare-and-swap on the exact row that was read: `stale'
-%% when it has changed. `no_custody' for a row that keeps no custody (left as it is). The row's hold
+%% when it has changed. `no_custody' for a row that keeps no custody (left as it is: its proof is the old session's,
+%% so the caller, yuzu_gw_guardian, replaces it by replace_row/4 with a fresh sessionless row when the
+%% report is another session's, COD-R3-01). The row's hold
 %% is no longer acknowledged (an `owed' or `asked' row's `hold_acked' goes back to false): the
 %% acknowledgement was the old session's, so the session that takes the row is sent a hold on entry
 %% (yuzu_gw_guardian_signal:hold_on_entry/2). Without it the

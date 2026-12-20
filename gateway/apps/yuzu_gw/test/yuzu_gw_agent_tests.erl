@@ -111,6 +111,8 @@ agent_test_() ->
        fun a_failure_for_another_sessions_row_changes_nothing/0},
       {"COD-R01: a no-copy answer on a row that names no session makes the row that session's: another session's give-up does not read it as its own, and the session's end deletes it",
        fun a_no_custody_row_ends_with_the_session_that_proved_it/0},
+      {"COD-R3-01: under a silent registry another session's give-up over a no_custody row owes the agent a fresh sessionless row, counted returned, held for the session that comes back",
+       fun a_silent_registry_keeps_another_sessions_report_owed_over_a_no_custody_row/0},
       {"plan v3 row 9: a replay that reaches a session that is not streaming returns the round to owed, not before 5 s",
        fun a_replay_to_a_session_not_streaming_is_released/0},
       {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
@@ -859,6 +861,48 @@ a_no_custody_row_ends_with_the_session_that_proved_it() ->
                                                          from => upstream}),
         ?assertEqual([{forward_returned, ttl}], forward_counts()),
         ?assertMatch(#{state := owed, session := Other}, yuzu_gw_guardian_store:owed(AgentId))
+    end).
+
+%% COD-R3-01 (adversarial review, round 3). Session S1 proved the agent keeps no copy, so its row is
+%% bound to S1 as `no_custody'. While the registry names nobody (an owner handover), S2's entry is
+%% given up: adopt_row/3 refuses a no_custody row, so the report was counted returned with nothing
+%% owed. Now the row is replaced, by a swap of exactly the row read, by a fresh sessionless `owed'
+%% one (a new hold id, no acknowledgement, none of the old evidence), and the session that comes back
+%% is sent a hold on entry.
+a_silent_registry_keeps_another_sessions_report_owed_over_a_no_custody_row() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r3x-1">>, self()),
+        S1 = <<"sess-r3x-1">>,
+        S2 = <<"sess-r3x-second">>,
+        HoldId = yuzu_gw_guardian_signal:new_id(),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, #{session => S1, peer => <<"p">>,
+                                                                 from => session}, 0, HoldId),
+        Pid ! {stream_data, failure_frame(HoldId, <<"unknown __guard__ action: hold">>)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{state := no_custody, session := S1}, yuzu_gw_guardian_store:owed(AgentId)),
+        ok = yuzu_gw_registry:deregister_agent(AgentId),
+        ok = wait_for_registry_gone(AgentId),
+        meck:reset(telemetry),
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, #{session => S2, peer => <<"p">>,
+                                                         from => upstream}),
+        ?assertEqual([{forward_returned, ttl}], forward_counts()),
+        #{hold_id := NewHold} = Row = yuzu_gw_guardian_store:owed(AgentId),
+        ?assertMatch(#{state := owed, session := undefined, hold_acked := false, gen := 1,
+                       ask_id := undefined, unanswered := 0}, Row),
+        ?assert(is_binary(NewHold)),
+        ?assertNotEqual(HoldId, NewHold),
+        %% S1's end finds a row that is not its own and leaves it (the debt is not S1's to end)
+        Pid ! stream_closed,
+        ok = wait_for_death(Pid, 2000),
+        ?assertMatch(#{state := owed, session := undefined}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
+        %% the registry recovers, naming S2: its entry into streaming is sent the hold
+        ?assertMatch({send, #{action := <<"hold">>}, _}, yuzu_gw_guardian_signal:hold_on_entry(AgentId, S2)),
+        %% a second give-up of S2 only raises the row it owes
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, #{session => S2, peer => <<"p">>,
+                                                         from => upstream}),
+        ?assertMatch(#{state := owed, session := undefined, gen := 2}, yuzu_gw_guardian_store:owed(AgentId))
     end).
 
 forward_counts() ->

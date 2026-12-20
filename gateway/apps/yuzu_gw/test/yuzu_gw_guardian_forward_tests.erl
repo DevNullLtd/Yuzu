@@ -129,6 +129,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun session_killed_before_the_wake_is_indexed_and_delivered/0}},
       {"a session killed after the wake-up: the repair indexes nothing twice and the event is delivered once",
        {timeout, 30, fun session_killed_after_the_wake_is_delivered_once/0}},
+      {"COD-R3-01: another session's give-up over a no_custody row under a silent registry leaves a sessionless owed row, and the registry coming back naming that session replays it",
+       {timeout, 30, fun silent_registry_over_no_custody_is_replayed_for_the_returning_session/0}},
       {"perf-3: a wake-up does the put and the drain only, never release_settled",
        fun wake_does_not_settle/0},
       {"the drain window halves on an unacknowledged answer and a timeout and regrows by one per delivery",
@@ -1463,6 +1465,34 @@ queued(Msg) ->
 %% release_settled would release (their keys are not held), leaves them alone; a handler
 %% that does settle (the tick) releases them. The breaker is set open so the Guardian
 %% drain starts nothing from this process.
+%% COD-R3-01: S1 proved the agent keeps no copy (its row is `no_custody', bound to S1). While the
+%% registry names nobody, S2's report is given up: it is counted returned and must be owed, as a
+%% sessionless `owed' row. When the registry names S2 again the tick asks the agent to replay.
+silent_registry_over_no_custody_is_replayed_for_the_returning_session() ->
+    with_spy_sessions([agent(1)], fun() ->
+        A = agent(1),
+        S2 = <<"s-", A/binary>>,
+        {ok, {Pid, S2}} = yuzu_gw_registry:lookup_local_session(A),
+        Old = yuzu_gw_guardian_signal:new_id(),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(A, #{session => <<"s1">>, peer => <<"10.0.0.1">>,
+                                                           from => session}, now_ms() - 5000, Old),
+        {ok, _} = yuzu_gw_guardian_store:no_custody(A),
+        ?assertMatch(#{state := no_custody, session := <<"s1">>}, yuzu_gw_guardian_store:owed(A)),
+        ok = yuzu_gw_registry:deregister_agent(A),
+        ok = yuzu_gw_guardian:give_up(A, ttl, 1, #{session => S2, peer => <<"10.0.0.1">>,
+                                                   from => upstream}),
+        ?assertEqual(1, c(forward_returned, ttl)),
+        ?assertEqual(0, c(forward_lost)),
+        #{hold_id := New} = Row = yuzu_gw_guardian_store:owed(A),
+        ?assertMatch(#{state := owed, session := undefined, hold_acked := false}, Row),
+        ?assertNotEqual(Old, New),
+        ?assertEqual(0, yuzu_gw_guardian_store:no_custody_count()),
+        %% the registry recovers, naming S2: the report is replayed, not left uncounted
+        ok = yuzu_gw_registry:register_agent(A, Pid, S2, [], <<>>),
+        up_set(glast_ok_ms, now_ms()),
+        ?assertEqual([{A, replay, false}], [S || {A0, _, _} = S <- tick_signals(), A0 =:= A])
+    end).
+
 %% A session killed (as a kill, no `after' runs) at Point of the admit while it forwards one
 %% event; it must really have died there.
 forward_killed_at(Point, Agent, N) ->

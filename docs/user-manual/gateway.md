@@ -2689,7 +2689,12 @@ read "What can still be lost" below before you rely on it.
   cannot delete it with nothing owed. When the registry names NO session (the owner is restarting, or
   the registry itself is down) it cannot say which of the two sessions is the older, so the row,
   whichever session it names, is kept owed for whichever session returns: it takes no session (one
-  more report is counted on it, as for any give-up) and no signal for either session deletes it. A signal or a session that
+  more report is counted on it, as for any give-up) and no signal for either session deletes it. A
+  row that is `no_custody` (an older session proved the agent keeps no copy) cannot be taken that way,
+  because its proof belongs to that older session and says nothing of the other one: the other
+  session's report is owed as a fresh row with no session (a new hold id, not yet acknowledged, none of
+  the old row's evidence), swapped in for exactly the `no_custody` row that was read, so the report is
+  counted returned with a replay owed and not returned with nothing owed. A signal or a session that
   finds a row naming another session deletes it, counted in
   `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`, only while the registry names that
   session: a session that a newer one superseded before it registered, reached streaming or handled the
@@ -2711,7 +2716,9 @@ read "What can still be lost" below before you rely on it.
   That holds for a row that is still owed (`owed`, `asked` or `settled`: each is moved on by the signal tick,
   its replay timeout or the 30 minute sweep). A row that has become `no_custody` is not sessionless any more: the
   answer that made it names the session that gave it, so that session's end deletes it (a session with no id
-  cannot be named, and its row is left to the 120 second rule).
+  cannot be named, and its row is left to the 120 second rule). Another session's give-up over that row
+  while the registry names nobody replaces it with an `owed` row that names no session (above), so that
+  session's end leaves it.
   The row also goes when the agent registers again on a new connection (an agent
   build that keeps its own copy sends it then, so there is nothing left to ask), and that deletion is not counted. A row whose agent
   has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
