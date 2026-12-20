@@ -164,15 +164,24 @@ by name got `Connection_invalid` in a stand-in measurement on one Mac; the helpe
 service was accepted.
 
 **What is installed.** The loose-lane package (the macOS package the release ships) puts the helper at
-`/usr/local/bin/yuzu-session-helper` and its LaunchAgent at
-`/Library/LaunchAgents/com.yuzu.session-helper.plist`, both root-owned and not writable by another
-account. The plist holds four keys: `Label`, `ProgramArguments` (the helper, no argument),
+`/usr/local/bin/yuzu-session-helper`; the bundle-lane package carries it inside the signed app at
+`/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper`, signed under
+`com.yuzu.session-helper`. Both lanes put its LaunchAgent at
+`/Library/LaunchAgents/com.yuzu.session-helper.plist`, root-owned and not writable by another
+account, with `ProgramArguments` naming the lane's helper. The plist holds four keys: `Label`, `ProgramArguments` (the helper, no argument),
 `LimitLoadToSessionType` `Aqua` and `ThrottleInterval` `1`. It has no `RunAtLoad`, no `KeepAlive`, no
 `MachServices`, no watch, queue or timer key and no socket: launchd loads the job in each graphical
 session and never starts it; only the agent starts it. `ThrottleInterval` is what bounds a start that
 replaces a running instance: 10.03 s under launchd's default interval and 1.04 s under 1 (stand-in
 measurement, `kickstart -k`, ten runs each, the same whether the old process exits at once or ignores
 its stop). The install and uninstall scripts treat both files like the agent's own (section 16).
+
+**The job is unloaded at install, at restore and at uninstall.** launchd keeps a loaded definition, so a
+job loaded from the previous lane's plist would go on starting the previous helper path after the files
+change. The install, a restore after a failed or interrupted install, and the uninstall each boot the job
+out of the graphical session of every uid that owns a `loginwindow` process (uid 0 is no session), and
+the daemon's next call loads the plist now on disk: it answers launchd's "not loaded" with one
+`launchctl bootstrap`, as above.
 
 **One start.** For a target session the daemon:
 
@@ -220,7 +229,14 @@ ends that instance and starts one that dials. An instance the daemon holds no ch
 nobody, so ending it costs no call.
 
 **The frames.** One XPC message carries one whole wire frame as one data value under one key; the one
-shared decoder reads it and no field of the message is read any other way (one fuzz target). A frame
+shared decoder reads it and no field of the message is read any other way (one fuzz target). The frame
+bound is checked on the data value's length before a byte of it is copied (`on_event`), so a frame over
+the bound is refused having cost the daemon nothing it keeps. XPC hands the handler the whole message, so
+what the bound caps is the daemon's copy, not the library's receipt: a probe that sent one data value
+through an anonymous in-process connection on one Mac (macOS 27.2) saw the handler receive 1 MiB, 64 MiB
+and 256 MiB whole, with the process's resident size growing by about twice the message size, one share
+for each side of the connection. Only code that meets the listener's code-signing requirement can open a
+connection and send a message at all. A frame
 is sent with a reply expected, and the receiver answers with an empty reply once the frame is in its
 bounded inbox (two frames), waiting for room first, for at most 10 s: an inbox that stays full that long
 means the reader is wedged, and the channel is closed. `send` answers ok on that reply, closed on an error
@@ -246,6 +262,16 @@ does not bind the embedded Info.plist) and proves the signed file against the sa
 `codesign --verify -R`; the route gate pins that the two requirement texts are one. A build whose
 signing secrets are absent carries no Team ID, so its agent refuses every helper and the four
 interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macOS.
+
+**The helper's log.** The helper writes its lifecycle to the unified log, subsystem
+`com.yuzu.session-helper`, category `lifecycle`: a default-level line when it starts (with its process id)
+and when it ends because the daemon's channel closed or it was idle, and an error-level line for a refused
+argument, a lost session loop and an end with a non-zero exit code. A helper that could not dial the
+daemon ends with exit code 4 at error level. Read it as the signed-in user, or as root for any user:
+
+```
+log show --last 1h --predicate 'subsystem == "com.yuzu.session-helper"'
+```
 
 **The helper's checks.** `yuzu-session-helper` takes no argument and refuses any (exit 2). It does not
 check the daemon's signature: only root can register the name in the system domain. The helper holds a
@@ -479,11 +505,13 @@ an unknown list reaches nobody (`not_reachable`, fail closed). From a usable lis
    `status|error|too many sessions (limit 32)`, as on Windows. Background targets are not on-console
    rows and do not count to the first limit.
 
-The five-minute relist that starts a waiting survey member is the only way a user who signs in later
-is reached: there is no session-change notification on macOS, so a survey for a user who is not signed
-in at the send time is shown at the next relist, at most five minutes after the user signs in. A
-survey for a user who is signed in off the console waits the same way and is shown at the first relist
-after that user's session is on the console.
+A change of the console user pokes the bridge at once: the agent subscribes to the console user of the
+SystemConfiguration dynamic store (`State:/Users/ConsoleUser`) on its own serial queue, and each change
+makes the bridge list the sessions again, so a survey for a user who signs in later is shown when the
+session appears. The five-minute relist remains the backstop (a store that does not answer, or a
+notification that was lost): a survey for a user who is not signed in at the send time is shown at the
+next relist at the latest, and a survey for a user who is signed in off the console is shown at the first
+relist after that user's session is on the console.
 
 **Linux.** One bounded read, `read_login_sessions` (5 s, ADR-3008), asks logind (sd-login) for the sessions
 and resolves each account name through the passwd database. A session is a **target** only when its class
@@ -612,11 +640,13 @@ task or the helper file blocked, a helper that never connects) costs one attempt
 session's other pending surveys fail without a second attempt and wait their own backoff, so one dead
 session does not keep the bridge thread for one start per survey.
 
-**Delivery trail.** Each member's record carries a trail written **before** a form is shown:
-`shown`, `re_shown` (once any earlier one was), and `closed <reason>` (`answered`, `suppressed`,
+**Delivery trail.** Each member's record carries a trail written **before** a form is requested from the
+helper: `requested`, `re_requested` (once any earlier one was), and `closed <reason>` (`answered`, `suppressed`,
 `declined`, `cancelled`, `retry`, `disconnect`, `window_end`). A member holds at most 16 entries; at
 the cap the second entry is folded into a count (`trail|elided <n>`), so the first time a form was
-shown is never lost and the loss is never silent.
+requested is never lost and the loss is never silent. A `requested` entry says the daemon asked the
+helper to show the form; it does not say a form was drawn, so a member whose helper never drew it
+carries `requested` and no later entry.
 
 **Reading a survey: `survey_result`.** The agent core answers it from its store, by exactly one of:
 
@@ -633,7 +663,7 @@ user|CORP\jsmith
 status|answered | pending | suppressed | declined | cancelled | expired
 <the member's answer rows>
 gap|<from>/<to> <reason>           (a row the agent could not keep: row_limit, row_dropped, retry, disconnect, start_failed)
-trail|shown 2026-11-28T09:00:00Z
+trail|requested 2026-11-28T09:00:00Z
 trail|closed answered 2026-11-28T09:04:12Z
 ```
 
@@ -1351,7 +1381,7 @@ ends every other run in that helper.
    session. The collector reads do-not-disturb from the mirror, validates the form, shows it, and waits
    until the user answers, closes it or the daemon cancels it.
 4. Answer: rows are committed with the outcome `answered` in one write, with the trail
-   (`shown`, `closed answered`). Close: `declined`, never shown again. Do-not-disturb: `suppressed`.
+   (`requested`, `closed answered`). Close: `declined`, never shown again. Do-not-disturb: `suppressed`.
    Anything else (sign-out, crash, reboot, restart) retries after the backoff until the window ends.
 5. Later, `survey_result` with `survey_command_id` reads every device at once; `survey_cancel` with the
    same selector withdraws the pending members and closes their forms.

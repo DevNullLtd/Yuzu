@@ -138,6 +138,9 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
     case MessageClass::frame:
         break;
     }
+    // classify_message above has already checked the frame's length against the bound, so the copy into the
+    // inbox below is of a frame no larger than that bound. What XPC itself received before this handler ran
+    // is not bounded here (docs/user-session-bridge.md, "The frames").
     // A frame is sent with a reply expected; a message that cannot be answered is not the protocol.
     xpc_object_t reply = xpc_dictionary_create_reply(event);
     if (reply == nullptr) {
