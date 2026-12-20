@@ -1352,8 +1352,8 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
 
 // ---- container layers (ADR-3010 container source) ----
 //
-// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a source id is
-// part of the plan hash a cursor carries, so a source per layer would end a paged run with `bad_cursor` whenever a
+// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a cursor names
+// its source by id, so a source per layer would read as a source that left the plan (`plan_changed`) whenever a
 // container started or stopped between two slices. Each source resolves its store (resolve_layers, which uses only the
 // store's own metadata files, never a runtime socket) once per slice and then reads the layers it names, in key order,
 // each as a walk of its root under the machine roots' candidate, sniff and key-directory rules and a parser with NO
