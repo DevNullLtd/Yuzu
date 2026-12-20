@@ -234,9 +234,9 @@ inline constexpr std::chrono::milliseconds kBaselineShutdownGrace{20'000};
 /// evidence is either a store
 /// stage that ran at least kBaselineStopTroubleThreshold, 750 ms (note_stop_store_trouble()),
 /// or the latest persist pass of this persister that recorded a result (it attempted a write, or
-/// found nothing staged), if its failed write took
-/// that long and ended at or after the mark; a fast failure is not evidence. The wall budget is checked only BETWEEN tuples, so
-/// the first write always runs, and against a BUSY store that one write costs a whole
+/// found nothing staged), if its failed write or refused re-check read took that long and
+/// ended at or after the mark; a fast failure is not evidence. The wall budget is checked only
+/// BETWEEN tuples, so the first write always runs, and against a BUSY store that one write costs a whole
 /// kKvStoreStopBusyTimeout. A pass that starts EARLIER than this is never skipped, whatever
 /// failed before it (#5604: before, a slow failed worker write skipped even an early pass, and
 /// the capture of a store that had healed since was lost).

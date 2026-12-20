@@ -253,8 +253,8 @@ struct BaselineRecord {
 /// existing record: nothing was written. Like Failed, the capture is NOT consumed, so the Spark
 /// persister keeps it staged and retries; unlike Failed it is counted against the pass's
 /// max_read_refusals, not its max_failures, so one unreadable key does not end a Stop pass ahead
-/// of the healthy captures behind it. Any other new value here would be treated as done and erased
-/// by the persister.
+/// of the healthy captures behind it. persist_staged marks a capture done only for Written and
+/// Refused, so a value added here stays staged until the loop is taught about it.
 enum class BaselinePersistOutcome { Written, Refused, Failed, RecheckReadFailed };
 
 /// Gate 2 governance (security-guardian): NOT `_locked` despite the name every
@@ -926,8 +926,10 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
             }
             continue;
         }
-        done[idx] = 1;
+        // Only Written and Refused consume the capture. Any other value (none exists today)
+        // leaves it staged and uncounted, so a new outcome cannot be erased by default.
         if (r == BaselinePersistOutcome::Written) {
+            done[idx] = 1;
             ++out.written;
             try { // a log failure must not turn a durable write into a retried one
                 spdlog::info("{}", persisted_log_line(t.rule_id));
@@ -935,6 +937,7 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
             } catch (...) {
             }
         } else if (r == BaselinePersistOutcome::Refused) {
+            done[idx] = 1;
             ++out.refused;
             persist_refusals_.fetch_add(1, std::memory_order_relaxed);
         }
