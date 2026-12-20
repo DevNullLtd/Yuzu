@@ -185,8 +185,11 @@
  *     Of a watch whose chain is partial (a denied ancestor), a periodic check that
  *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60, because the repair path reinstalls the
  *     chain (both figures were taken when every check of a partial chain repaired it; since then a
- *     permanent partial chain attempts the repair once per partial episode and a transient one on
- *     every check, by construction from the code, not measured). Event verification of the
+ *     permanent partial chain attempts the repair once per partial episode, measured on the same
+ *     box (one run, 46 s observed: 6 records at the first check and 0 at every later check with
+ *     Registry auditing alone, 38.6 and then 7.6 with Handle Manipulation also on, the later
+ *     figures equal to a healthy watch's), and a transient one on every check, by construction
+ *     from the code, not measured). Event verification of the
  *     chain under sibling churn (all 60 resolved "same" and reinstalled the chain at depth 8):
  *     8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one record of arming the target;
  *     the other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456 records

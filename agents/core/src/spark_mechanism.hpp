@@ -564,22 +564,22 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
 /// duplicate-handle records (4690), and no 4663; 8.6 before #9604). A check of a watch
 /// whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation; taken
-/// when every check of a partial chain repaired it, a permanent partial chain now repairs
-/// once per partial episode and a transient one on every check, by construction from the
-/// code, not measured) and an event verification of the chain 7 (41.3), because both
-/// reinstall the chain. A moved shelter
-/// or an appeared target re-establishes the watch, and a check that faults the watch is
-/// followed by a retry that re-establishes it; these write events (by construction from
-/// the code, not measured). Real fleet SACLs, many keys and boot-time bursts are not
-/// covered. Those events can evict older ones (irreversible). The operator opts in at
-/// boot with --spark-registry-path-verify-interval SECONDS; the value reaches the factory
-/// below through this pure helper. Zero is off. A non-zero value below
-/// the floor is raised to it (a 1 s setting would be five times the audit volume of
-/// the documented minimum), a value above the ceiling is lowered to it, and a
-/// negative value is treated as off (the CLI validator already refuses one). The flag
-/// governs only these periodic verification opens: the failure-driven retry opens
-/// (30 s doubling to 300 s) are unchanged by it and can write failure-audit events on
-/// an audited key.
+/// when every check of a partial chain repaired it, since then a permanent partial chain repairs
+/// once per partial episode, measured on the same box (one run, 46 s observed: 6 records at the
+/// first check and 0 at every later check with Registry auditing alone, 38.6 and then 7.6 with
+/// Handle Manipulation also on, the later figures equal to a healthy watch's), and a transient
+/// one on every check, by construction from the code, not measured) and an event verification of
+/// the chain 7 (41.3), because both reinstall the chain. A moved shelter or an appeared target
+/// re-establishes the watch, and a check that faults the watch is followed by a retry that
+/// re-establishes it; these write events (by construction from the code, not measured). Real fleet
+/// SACLs, many keys and boot-time bursts are not covered. Those events can evict older ones
+/// (irreversible). The operator opts in at boot with --spark-registry-path-verify-interval SECONDS;
+/// the value reaches the factory below through this pure helper. Zero is off. A non-zero value
+/// below the floor is raised to it (a 1 s setting would be five times the audit volume of the
+/// documented minimum), a value above the ceiling is lowered to it, and a negative value is treated
+/// as off (the CLI validator already refuses one). The flag governs only these periodic
+/// verification opens: the failure-driven retry opens (30 s doubling to 300 s) are unchanged by it
+/// and can write failure-audit events on an audited key.
 inline constexpr std::chrono::milliseconds kRegistryPathVerifyFloor{5'000};
 inline constexpr std::int64_t kRegistryPathVerifyMaxSeconds = 86'400;
 
