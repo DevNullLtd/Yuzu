@@ -26096,6 +26096,190 @@ TEST_CASE("MCP C8 continuation: a covered read is refused before any ticket when
     CHECK(dispatched == 0);
 }
 
+// ADR-3019 D11: an `imprint.find` lookup is audited, and its digests are an indicator list that reaches the agent and
+// nothing else. One real approval store and one real execution tracker, the real catalogue classifier, the three paths
+// a lookup can take (approved, denied, refused for its size): in each, no approval subject, audit row, execution
+// record, outbox row or refusal body holds a digest, and the approved one leaves an audit row that joins to the
+// execution that dispatched `imprint.find`.
+TEST_CASE("MCP imprint.find: the digests of an approved, a denied and an over-sized lookup reach no record or "
+          "refusal body, and the approved lookup is audited",
+          "[mcp][pg][integration][execute][security][approval][imprint.find]") {
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+
+    static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    REQUIRE(registry.classify("imprint", "find").has_value());
+    const auto has_permission = [](std::string_view, std::string_view,
+                                   yuzu::server::authz::Operation) { return true; };
+
+    struct Seen {
+        std::string plugin;
+        std::string action;
+        std::string digests;
+        std::string after;
+        std::string execution_id;
+    };
+    std::vector<Seen> dispatched;
+
+    McpTestServer ts;
+    ts.mock_username = "alice";
+    ts.mock_role = yuzu::server::auth::Role::user;
+    ts.classify_fn_for_test = [](std::string_view p, std::string_view a) {
+        return registry.classify(p, a);
+    };
+    ts.authorize_dispatch_fn_for_test = [&](const yuzu::server::DispatchCaller& c, std::string_view p,
+                                            std::string_view a) {
+        return yuzu::server::detail::classify_and_authorize_dispatch(registry, c, p, a,
+                                                                      has_permission);
+    };
+    ts.caller_fn_for_test = [](const yuzu::server::auth::Session& sess) {
+        return yuzu::server::DispatchCaller{.principal = sess.username,
+                                            .principal_role = "user",
+                                            .exec_visible = std::nullopt,
+                                            .principal_is_admin = false};
+    };
+    ts.approval_manager_for_test = &appr;
+    ts.execution_tracker_for_test = &tracker;
+    ts.start_with_dispatch(
+        [&](const std::string& plugin, const std::string& action, const std::vector<std::string>&,
+            const std::string&, const std::unordered_map<std::string, std::string>& params,
+            const std::string& execution_id, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            Seen seen{plugin, action, {}, {}, execution_id};
+            if (const auto it = params.find("digests"); it != params.end())
+                seen.digests = it->second;
+            if (const auto it = params.find("after"); it != params.end())
+                seen.after = it->second;
+            dispatched.push_back(std::move(seen));
+            return {.sent = 1, .command_id = "cmd-imprint-find"};
+        },
+        "supervised");
+
+    const std::string digests(64, 'a');
+    const std::string other_digests(64, 'b');
+    int next_id = 1;
+    const auto arguments = [](const std::string& digest_text, const std::string& approval_id) {
+        nlohmann::json a = {{"plugin", "imprint"},
+                            {"action", "find"},
+                            {"agent_ids", nlohmann::json::array({"dev-1"})},
+                            {"params", {{"digests", digest_text}, {"after", "412.3"}}}};
+        if (!approval_id.empty())
+            a["approval_id"] = approval_id;
+        return a;
+    };
+    const auto call = [&](const nlohmann::json& args) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(next_id++) +
+                           R"(,"params":{"name":"execute_instruction","arguments":)" + args.dump() +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+    const auto holds = [](const std::string& text, const std::string& digest_text) {
+        return text.find(digest_text) != std::string::npos;
+    };
+
+    // 1. Approved. The ticket's subject keeps the position and leaves the digests out, so a second lookup of any
+    // other digests asks for the same ticket.
+    const auto minted = call(arguments(digests, ""));
+    INFO(minted.dump());
+    REQUIRE(minted.contains("error"));
+    CHECK(minted["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+    CHECK_FALSE(holds(minted.dump(), digests));
+    const std::string approval_id = minted["error"]["data"]["approval_id"].get<std::string>();
+    {
+        const auto row = appr.get(approval_id);
+        REQUIRE(row.has_value());
+        CHECK_FALSE(holds(row->scope_expression, digests));
+        CHECK(row->scope_expression.find("412.3") != std::string::npos); // the position is an ordinary parameter
+    }
+    const auto reminted = call(arguments(other_digests, ""));
+    REQUIRE(reminted.contains("error"));
+    CHECK(reminted["error"]["data"]["approval_id"] == approval_id);
+    CHECK(appr.pending_count() == 1);
+
+    REQUIRE(appr.approve(approval_id, "reviewer-bob", "").has_value());
+    const auto ran = call(arguments(digests, approval_id));
+    INFO(ran.dump());
+    REQUIRE_FALSE(ran.contains("error"));
+    REQUIRE(dispatched.size() == 1);
+    CHECK(dispatched[0].plugin == "imprint");
+    CHECK(dispatched[0].action == "find");
+    CHECK(dispatched[0].digests == digests); // the agent receives the digests unchanged
+    CHECK(dispatched[0].after == "412.3");
+    CHECK_FALSE(dispatched[0].execution_id.empty());
+    CHECK_FALSE(holds(ran.dump(), other_digests));
+    {
+        const auto exec = tracker.get_execution(dispatched[0].execution_id);
+        REQUIRE(exec.has_value());
+        CHECK_FALSE(holds(exec->parameter_values, digests));
+        CHECK(nlohmann::json::parse(exec->parameter_values).value("after", "") == "412.3");
+    }
+    std::string outbox;
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        auto rows = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT string_agg(data, E'\\n') FROM execution_tracker.event_outbox",
+            std::vector<std::string>{});
+        REQUIRE(rows.status() == PGRES_TUPLES_OK);
+        if (!PQgetisnull(rows.get(), 0, 0))
+            outbox = PQgetvalue(rows.get(), 0, 0);
+    }
+    CHECK_FALSE(holds(outbox, digests));
+
+    // 2. Denied. A ticket its reviewer refused cannot be recalled: nothing is dispatched and the refusal says
+    // nothing of the digests.
+    const auto second = call(arguments(other_digests, ""));
+    REQUIRE(second.contains("error"));
+    REQUIRE(second["error"]["data"].contains("approval_id"));
+    const std::string refused_id = second["error"]["data"]["approval_id"].get<std::string>();
+    CHECK(refused_id != approval_id); // the first ticket is spent; this is a new one
+    REQUIRE(appr.reject(refused_id, "reviewer-bob", "no").has_value());
+    const auto denied = call(arguments(other_digests, refused_id));
+    INFO(denied.dump());
+    REQUIRE(denied.contains("error"));
+    CHECK(dispatched.size() == 1);
+    CHECK_FALSE(holds(denied.dump(), other_digests));
+    if (const auto row = appr.get(refused_id))
+        CHECK_FALSE(holds(row->scope_expression, other_digests));
+
+    // 3. Refused for its size: the input bound answers before a ticket is minted, and neither the body nor the
+    // audit row repeats what was sent.
+    const std::string oversized(kExecInstrParamValueMaxLen + 1, 'c');
+    const std::size_t pending_before = appr.pending_count();
+    const auto too_big = call(arguments(oversized, ""));
+    INFO(too_big.dump());
+    REQUIRE(too_big.contains("error"));
+    CHECK(too_big["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK_FALSE(holds(too_big.dump(), std::string(64, 'c')));
+    CHECK(appr.pending_count() == pending_before);
+    CHECK(dispatched.size() == 1);
+
+    // 4. The audit trail: the approved lookup left a success row that names the execution which dispatched
+    // `imprint.find` and the approval it rode, the denied and refused ones left rows, and no row holds a digest.
+    REQUIRE_FALSE(ts.audit_log.empty());
+    REQUIRE(ts.audit_log.size() == ts.audit_details.size());
+    std::size_t success_rows = 0;
+    bool refused_row = false;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i) {
+        const auto& detail = ts.audit_details[i];
+        CHECK_FALSE(holds(detail, digests));
+        CHECK_FALSE(holds(detail, other_digests));
+        CHECK_FALSE(holds(detail, std::string(64, 'c')));
+        if (ts.audit_log[i] == "mcp.execute_instruction|success" &&
+            detail.find("execution_id=" + dispatched[0].execution_id) != std::string::npos &&
+            detail.find("approval_id=" + approval_id) != std::string::npos)
+            ++success_rows;
+        if (ts.audit_log[i] == "mcp.execute_instruction|denied" && detail.starts_with("input bound exceeded"))
+            refused_row = true;
+    }
+    CHECK(success_rows == 1);
+    CHECK(refused_row);
+}
+
 // ── 25. Missing plugin ───────────────────────────────────────────────────
 
 TEST_CASE("MCP Integration: execute_instruction missing plugin", "[mcp][integration][execute]") {
