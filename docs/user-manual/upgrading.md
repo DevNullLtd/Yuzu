@@ -71,25 +71,32 @@ in this release. `/health` and `/readyz` report the store as `outbound_request_s
 
 ## Behaviour change: the outbound sender starts (leader only)
 
-The server now runs one extra background thread, the outbound sender, on the leader only
-(`outbound_request.deliver`). Nothing can submit a request yet, so a running server sends nothing and
-the queue stays empty. What changes on upgrade:
+The server now runs two extra background threads, on the leader only: the outbound sender
+(`outbound_request.deliver`, which runs four workers) and the outbound audit reconciler
+(`outbound_request.audit_reconcile`). Nothing can submit a request yet, so a running server sends
+nothing and the queue stays empty. What changes on upgrade:
 
 - **Metrics:** new `yuzu_server_outbound_*` series are created at 0: refusals by reason, stale
   settlements, reclaims by kind, send status classes, the `audit_owed` gauge, and the two credential
   counters `yuzu_server_outbound_credential_unavailable_total` and
-  `yuzu_server_outbound_credential_binding_mismatch_total` (see
-  [metrics](metrics.md)). There is no alert rule for them yet.
+  `yuzu_server_outbound_credential_binding_mismatch_total`, and from the delivery handling the
+  retries by reason, throttles, throttles beyond the horizon, the in-flight gauge, the paced claims
+  and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
   SIEM mapping. Nothing writes them until a request can be submitted. See
   [audit log](audit-log.md).
-- **Shutdown:** stopping the server waits for a send in flight; that wait is designed to be about 31 seconds (the 30 second send deadline plus a 500 ms drain wait), not a bound: local work such as a CA bundle load can add to it.
+- **Behaviour:** a request that was not sent now waits a backoff (5 seconds growing to 15 minutes,
+  with jitter) and a vendor's `Retry-After`; at most one request per connection is sent at a time; a
+  connection is held for 15 minutes after the vendor refuses its credential; and a missing outcome
+  audit row is written later by the reconciler, marked `reconciled=true`. See
+  [outbound sender](../outbound-sender.md).
+- **Shutdown:** stopping the server waits for the sends in flight; that wait is designed to be about 31 seconds (the 30 second send deadline plus a 500 ms drain wait), not a bound: local work such as a CA bundle load can add to it.
 - **Network:** once requests can be sent, the leader makes outbound HTTPS connections to each
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
-- **Rolling upgrade:** until the releases that add the reconciler and the submit surface (see the outbound sender page), upgrade all replicas together or drain the queue first.
-  A changed pack digest or definition ends queued requests `dead`.
+- **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
+- **Pack changes:** a changed pack digest or definition ends queued requests `dead`.
 
 See [outbound sender](../outbound-sender.md).
 

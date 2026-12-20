@@ -81,17 +81,21 @@ public:
     [[nodiscard]] Result<QueueCounts> count_queue() const;
 
     /// Moves up to `limit` pending or retry_wait requests whose `expires_at` has passed to
-    /// `expired` (reason `expired_unsent`) and returns their ids. A `sending` request is never
-    /// touched. The clock is the database's.
+    /// `expired` (reason `expired_unsent`, or the stored reason while `audit_owed` is set) and
+    /// returns their ids. A `sending` request is never touched. The clock is the database's.
     [[nodiscard]] Result<std::vector<std::string>> expire_due(std::size_t limit);
 
     // --- the sender's writes (PR 1.6). Every timestamp is the database's; `ttl` and the delays
     // --- are durations the database adds to its own `now()`.
 
-    /// Claims the oldest due `pending` or `retry_wait` request that has not expired: state
-    /// `sending`, a new attempt token, `attempt_no` plus one, a claim that ends `ttl` from now.
-    /// Returns it WITH its variables (the sender is their only reader), or nullopt when none is due
-    /// or the fence is lost.
+    /// Claims the oldest due `pending` or `retry_wait` request that has not expired, of a
+    /// connection that has no request `sending`: state `sending`, a new attempt token, `attempt_no`
+    /// plus one, a claim that ends `ttl` from now. Returns it WITH its variables (the sender is
+    /// their only reader), or nullopt when none is due or the fence is lost. At most one request
+    /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
+    /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
+    /// expired still counts, because its sender may still be sending: the connection is used
+    /// again only after `reclaim_expired` has resolved it.
     [[nodiscard]] Result<std::optional<RequestRecord>>
     claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
@@ -101,13 +105,15 @@ public:
     [[nodiscard]] Result<bool> record_send_intent(std::string_view id, std::string_view token,
                                                   const LeaderFence& fence);
     /// Ends the claim after a send: the new state, `audit_owed` set, the attempt's result stored,
-    /// in one transaction. false means stale (the token is not current, the request is not
-    /// `sending`, or the fence is lost): nothing changed, and the caller records the result with
-    /// record_late_result.
+    /// and for a delivery the vendor's reference (never empty, at most kMaxExternalRefBytes; a
+    /// reference on any other state is refused), in one transaction. false means stale (the token
+    /// is not current, the request is not `sending`, or the fence is lost): nothing changed, and
+    /// the caller records the result with record_late_result.
     [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
                                       const SettleSpec& spec, const LeaderFence& fence);
-    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. false as
-    /// for settle.
+    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. A
+    /// give-back to retry_wait keeps the stored reason while `audit_owed` is set; dead writes its
+    /// own. false as for settle.
     [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
                                               const ReleaseSpec& spec, const LeaderFence& fence);
     /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it
@@ -118,7 +124,8 @@ public:
     /// Takes back up to `limit` claims that have expired. With an attempt row for the token the
     /// request goes to `needs_resolution` (reason claim_lost_after_intent, `audit_owed` set, the
     /// attempt result left NULL); without one it goes to `retry_wait`, due now (reason
-    /// claim_lost_before_intent). Never to `pending`.
+    /// claim_lost_before_intent). Never to `pending`. As for `release_unsent`, the retry_wait
+    /// reason stored is kept while `audit_owed` is set.
     [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit,
                                                         const LeaderFence& fence);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
@@ -126,6 +133,11 @@ public:
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
     /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
     [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
+    /// Up to `limit` (at most kMaxRequestPage) requests whose outcome audit row is owed, oldest
+    /// first: not `sending`, and last changed at least `min_age` ago by the database's clock.
+    /// Never with variables. A row the checked parser refuses is counted, not returned.
+    [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
+                                                        std::chrono::seconds min_age) const;
 
 private:
     void refresh_gauges() const;

@@ -43,8 +43,6 @@ inline constexpr std::chrono::milliseconds kTransportDrainAllowance{500};
 inline constexpr std::chrono::seconds kClaimTtl{120};
 /// Slack kept between the end of a send and the end of its claim.
 inline constexpr std::chrono::seconds kClaimMargin{5};
-/// How long a request waits after a send that had no effect (a fixed hold, not Retry-After).
-inline constexpr std::chrono::seconds kRetryHold{60};
 /// How long a request waits after a send-time check held it (paused connection, store down).
 inline constexpr std::chrono::seconds kHeldCheckDelay{60};
 /// Most requests one sender tick claims, so the stop flag and the leader check run between batches.
@@ -406,19 +404,29 @@ inline constexpr std::string_view kRejectedByVendor = "rejected_by_vendor";
 inline constexpr std::string_view kNotSent = "not_sent";
 inline constexpr std::string_view kNoEffect = "no_effect";
 inline constexpr std::string_view kAmbiguousSend = "ambiguous_send";
-inline constexpr std::string_view kEffectAssumed = "effect_assumed";
 inline constexpr std::string_view kSenderException = "sender_exception";
+inline constexpr std::string_view kAuthFailed = "auth_failed";
+inline constexpr std::string_view kThrottled = "throttled";
+inline constexpr std::string_view kThrottleBeyondHorizon = "throttle_beyond_horizon";
+inline constexpr std::string_view kDeliveredReferenceUnknown = "delivered_reference_unknown";
+inline constexpr std::string_view kReadFailed = "read_failed";
+inline constexpr std::string_view kPaced = "paced";
 inline constexpr std::string_view kClaimLostBeforeIntent = "claim_lost_before_intent";
 inline constexpr std::string_view kClaimLostAfterIntent = "claim_lost_after_intent";
 } // namespace reason
 
+/// Longest `external_ref` the store accepts (the column's own bound, in bytes here).
+inline constexpr std::size_t kMaxExternalRefBytes = 256;
+
 /// How a sender ends an attempt after a send: the new state, the attempt's result text (at most
-/// 64 characters), the reason, and for retry_wait how long until the next attempt.
+/// 64 characters), the reason, and for retry_wait how long until the next attempt. A delivered
+/// request may also carry the vendor's reference to its record.
 struct SettleSpec {
     RequestState to = RequestState::NeedsResolution;
     std::string result;
     std::string reason;
-    std::chrono::seconds delay{0}; ///< retry_wait only
+    std::chrono::seconds delay{0};           ///< retry_wait only
+    std::optional<std::string> external_ref; ///< delivered only, at most kMaxExternalRefBytes
 };
 
 /// How a claimed request leaves `sending` when nothing was sent (no attempt row exists): back to
@@ -428,6 +436,13 @@ struct ReleaseSpec {
     std::string reason;
     std::chrono::seconds delay{0};
     bool audit_owed = false;
+};
+
+/// Requests whose outcome audit row is still owed, for the reconciler: the rows that could be read
+/// (never with variables) and how many could not (a stored value the checked parser refused).
+struct AuditOwedPage {
+    std::vector<RequestRecord> rows;
+    std::size_t unreadable = 0;
 };
 
 /// What one reclaim pass did.
