@@ -42,6 +42,11 @@ constexpr std::string_view kQueryCanceled = "57014";
 constexpr const char* kEnqueueLockSql =
     "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:enqueue', 0))";
 
+/// The advisory lock that makes "no other request of this connection is sending" and the claim
+/// one step. Claims are quick, so one global claim lock is enough; it is not the enqueue lock.
+constexpr const char* kClaimLockSql =
+    "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:claim', 0))";
+
 constexpr const char* kRequestsMetric = "yuzu_server_outbound_requests_total";
 constexpr const char* kDepthMetric = "yuzu_server_outbound_queue_depth";
 constexpr const char* kBytesMetric = "yuzu_server_outbound_queue_bytes";
@@ -717,11 +722,14 @@ OutboundRequestStore::expire_due(std::size_t limit) {
     if (!lease)
         return std::unexpected(Error::Unavailable);
     // The clock is now(): no process time is bound. SKIP LOCKED leaves a row another transaction
-    // holds (a claim, in 1.6) for the next call.
+    // holds (a claim, in 1.6) for the next call. A row whose audit flag is set keeps its stored
+    // reason (the earlier attempt's outcome, which the reconciler still owes a row for); the
+    // state still becomes `expired`.
     const pg::PgResult res = pg::exec_params(
         lease.get(),
         "UPDATE outbound_request_store.request SET state = 'expired', "
-        "outcome_reason = 'expired_unsent', updated_at = now() WHERE id IN ("
+        "outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN outcome_reason "
+        "ELSE 'expired_unsent' END, updated_at = now() WHERE id IN ("
         "SELECT id FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
         "AND expires_at <= now() ORDER BY expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) "
         "AND state IN ('pending','retry_wait') RETURNING id::text",
@@ -802,17 +810,28 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
         return std::unexpected(Error::BadTtl);
     std::optional<RequestRecord> claimed;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
-        // One statement: pick the oldest due row (a row another transaction holds is skipped),
-        // claim it and return it, all under the epoch fence. The clock is now().
+        // The claim lock first, so two claimers cannot both pass the "nothing of this connection
+        // is sending" check under READ COMMITTED: a claimer that waited for the lock sees what
+        // the holder committed before it released the lock.
+        const pg::PgResult lock = pg::exec_params(conn, kClaimLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK)
+            return statement_failed(lock, "claim lock failed", fault);
+        // One statement: pick the oldest due row of a connection that has none sending (a row
+        // another transaction holds is skipped), claim it and return it, all under the epoch
+        // fence. The check counts ANY sending row, one whose claim has expired included: its
+        // sender may still be sending, so the connection is used again only once reclaim has
+        // resolved it. The clock is now().
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = 'sending', "
             "attempt_token = gen_random_uuid(), "
             "claim_expires_at = now() + make_interval(secs => $1::double precision), "
             "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
-            "SELECT id FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
-            "AND next_attempt_at <= now() AND expires_at > now() ORDER BY next_attempt_at, "
-            "created_at LIMIT 1 FOR UPDATE SKIP LOCKED) AND state IN ('pending','retry_wait') "
-            "AND " +
+            "SELECT r.id FROM outbound_request_store.request r WHERE r.state IN "
+            "('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > now() "
+            "AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "
+            "s.connection_id = r.connection_id AND s.state = 'sending') ORDER BY "
+            "r.next_attempt_at, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND state IN "
+            "('pending','retry_wait') AND " +
             fence_sql(fence) + " RETURNING " + record_columns(true);
         const pg::PgResult res = pg::exec_params(
             conn, sql.c_str(), std::vector<std::string>{std::to_string(ttl.count())});
@@ -884,12 +903,17 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
         spec.result.size() > 64 || spec.reason.empty() || spec.reason.size() > 128 ||
         (spec.to != RequestState::RetryWait && spec.delay.count() != 0) || spec.delay.count() < 0)
         return std::unexpected(Error::DbError);
+    // A reference belongs to a delivery, is never empty and fits its column.
+    if (spec.external_ref && (spec.to != RequestState::Delivered || spec.external_ref->empty() ||
+                              spec.external_ref->size() > kMaxExternalRefBytes))
+        return std::unexpected(Error::DbError);
     bool settled = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = $3, outcome = $4, "
             "outcome_reason = $5, next_attempt_at = CASE WHEN $6::double precision IS NULL THEN "
             "next_attempt_at ELSE now() + make_interval(secs => $6::double precision) END, "
+            "external_ref = COALESCE($7::text, external_ref), "
             "audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
             "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND " +
             fence_sql(fence) + " RETURNING id";
@@ -900,7 +924,8 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
                                 std::string{state_name(spec.to)}, spec.result, spec.reason,
                                 spec.to == RequestState::RetryWait
                                     ? std::optional<std::string>{std::to_string(spec.delay.count())}
-                                    : std::nullopt});
+                                    : std::nullopt,
+                                spec.external_ref});
         const auto rows = returning_rows(res, "settle failed", fault);
         if (!rows)
             return false;
@@ -951,8 +976,12 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // A request with an attempt row is never released: it may have been sent, so only a
         // settle or the reclaim ends it.
+        // When the audit flag is already set, a give-back to retry_wait keeps the stored reason
+        // (it belongs to the earlier attempt's outcome, which the reconciler still owes a row
+        // for); a release to dead always writes its own reason.
         const std::string sql =
-            "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = $4, "
+            "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = CASE WHEN "
+            "r.audit_owed AND $3 = 'retry_wait' THEN r.outcome_reason ELSE $4 END, "
             "next_attempt_at = CASE WHEN $3 = 'retry_wait' THEN now() + make_interval(secs => "
             "$5::double precision) ELSE r.next_attempt_at END, audit_owed = r.audit_owed OR "
             "$6::boolean, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
@@ -1048,8 +1077,8 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
             kHadIntent +
             " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN " +
             kHadIntent +
-            " THEN 'claim_lost_after_intent' ELSE 'claim_lost_before_intent' END, "
-            "next_attempt_at = CASE WHEN " +
+            " THEN 'claim_lost_after_intent' WHEN r.audit_owed THEN r.outcome_reason ELSE "
+            "'claim_lost_before_intent' END, next_attempt_at = CASE WHEN " +
             kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
             kHadIntent +
             ", attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
@@ -1132,6 +1161,49 @@ OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owe
         return std::unexpected(Error::DbError);
     }
     return *n;
+}
+
+OutboundRequestStore::Result<AuditOwedPage>
+OutboundRequestStore::list_audit_owed(std::size_t limit, std::chrono::seconds min_age) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    limit = std::clamp<std::size_t>(limit, 1, kMaxRequestPage);
+    min_age = std::max(min_age, std::chrono::seconds{0});
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // Settled requests only: a `sending` one is a new attempt that will set the flag itself, and
+    // one changed a moment ago is probably still having its audit row written by the sender.
+    const std::string sql =
+        "SELECT " + record_columns(false) +
+        " FROM outbound_request_store.request WHERE audit_owed AND state <> 'sending' AND "
+        "updated_at <= now() - make_interval(secs => $2::double precision) ORDER BY updated_at, "
+        "id LIMIT $1::bigint";
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::string>{std::to_string(limit), std::to_string(min_age.count())});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "audit list failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    AuditOwedPage page;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        auto record = parse_record(res, row);
+        if (!record) {
+            // Counted and left in place: its flag stays and the reconciler reports it skipped.
+            spdlog::error("outbound_request_store: an owed request row is not what the schema "
+                          "promises");
+            ++page.unreadable;
+            continue;
+        }
+        page.rows.push_back(std::move(*record));
+    }
+    return page;
 }
 
 } // namespace yuzu::server::outbound

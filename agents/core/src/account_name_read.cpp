@@ -13,7 +13,8 @@
 #include <functional>
 #include <utility>
 
-#include <process_detail.hpp> // time_budget_spent
+#include <bounded_wait.hpp>   // time_budget_spent
+#include <process_detail.hpp>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN

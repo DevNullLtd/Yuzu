@@ -44,7 +44,7 @@ schema change.
    wait (2 s), statement time (5 s) and idle time (5 s), each the stricter of ours and the
    connection's, and a wait that expires is `busy`.
 6. **Expiry.** Default 24 hours, at most 7 days, set in SQL as `now() + ttl`. `expire_due` moves due
-   `pending` and `retry_wait` rows to `expired` with the reason `expired_unsent` and skips locked rows.
+   `pending` and `retry_wait` rows to `expired` with the reason `expired_unsent` (or the stored reason while `audit_owed` is set, see ADR-0079) and skips locked rows.
 7. **Submit checks are advisory.** The enqueue service refuses a missing or paused connection, a
    definition the connection does not allow or the build does not ship, and variables or a rendered
    size the renderer would refuse (one dry render with a placeholder key). The sender repeats every

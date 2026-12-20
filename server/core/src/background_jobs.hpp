@@ -262,6 +262,14 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "(OutboundRequestStore embeds LeaderElector::epoch_fence_sql), so a stale ex-leader claims, "
      "records and settles nothing; it has its own thread because a send holds the worker for the "
      "whole send deadline and schedule_tick_thread_ would stall the schedules behind it"},
+    // ---- outbound_reconcile_thread_ (30 s pass) ----
+    {"outbound_request.audit_reconcile", "outbound_reconcile_thread_",
+     BackgroundJobClass::FencedLeaderOnly,
+     "writes the outcome audit row of an outbound request that has none and clears its audit_owed "
+     "flag (PR 1.7, ADR-0079); it never sends and never changes a request's state, so no path "
+     "from an audit failure leads to a second send; it is leader-only so two replicas do not "
+     "both write the same owed row, and the flag clear is not epoch-fenced because it only lowers "
+     "a flag; a crash between the row and the clear writes the row once more, marked reconciled"},
     {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
      "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
      "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "
