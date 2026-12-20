@@ -412,6 +412,47 @@ TEST_CASE("cursor is an unretained key and NOT a secret key", "[server][sensitiv
         CHECK_FALSE(is_redacted_instruction_param_key(key));
 }
 
+// `imprint.find` takes the digests it is asked for as `digests` and its `after` position beside them. The digests
+// are an indicator list: no execution record, approval subject or schedule keeps one, and so one approval covers a
+// lookup of any digests. The position is an ordinary parameter and is kept.
+TEST_CASE("imprint.find: digests are erased from the execution record and the approval subject, and refused in a schedule",
+          "[server][sensitive_params]") {
+    const std::string digests(64, 'a');
+    CHECK(is_unretained_instruction_param_key("digests"));
+    CHECK_FALSE(is_unretained_instruction_param_key("digest"));
+    CHECK_FALSE(is_unretained_instruction_param_key("Digests"));
+    CHECK_FALSE(is_redacted_instruction_param_key("digests")); // not a secret: a form must not mask its field
+
+    std::unordered_map<std::string, std::string> params{{"digests", digests}, {"after", "412.3"}};
+    const auto kept = redact_sensitive_instruction_params(params);
+    CHECK(kept.count("digests") == 0);
+    CHECK(kept.at("after") == "412.3");
+    CHECK(params.count("digests") == 1); // the live dispatch still uses the raw map
+
+    const auto holds_digests = [&](const nlohmann::json& j) { return j.dump().find(digests) != std::string::npos; };
+    const nlohmann::json direct = {{"plugin", "imprint"}, {"action", "find"}, {"params", {{"digests", digests}}}};
+    REQUIRE(holds_digests(direct));
+    nlohmann::json other = direct;
+    other["params"]["digests"] = std::string(64, 'b');
+    const auto a = redact_tool_args_for_ticket(direct);
+    REQUIRE(a.has_value());
+    CHECK_FALSE(holds_digests(*a));
+    CHECK(a->dump() == redact_tool_args_for_ticket(other)->dump()); // any digests bind one subject
+    const nlohmann::json bundle = {{"steps", nlohmann::json::array({{{"plugin", "imprint"},
+                                                                    {"action", "find"},
+                                                                    {"params", {{"digests", digests}}}}})}};
+    REQUIRE(holds_digests(bundle));
+    CHECK_FALSE(holds_digests(*redact_tool_args_for_ticket(bundle)));
+    const nlohmann::json run = {{"definition_id", "crossplatform.imprint.find"},
+                                {"params", {{"digests", digests}}},
+                                {"approval_id", "unused"}};
+    REQUIRE(holds_digests(run));
+    CHECK_FALSE(holds_digests(*redact_tool_args_for_ticket(run)));
+
+    CHECK(schedule_params_contain_unretained_key(R"({"digests":"aa"})"));
+    CHECK_FALSE(schedule_params_contain_sensitive_key(R"({"digests":"aa"})"));
+}
+
 TEST_CASE("schedule_params_contain_unretained_key is true for a cursor and false without one",
           "[server][sensitive_params]") {
     CHECK(schedule_params_contain_unretained_key(R"({"root":"/data","cursor":"fsv1.x"})"));

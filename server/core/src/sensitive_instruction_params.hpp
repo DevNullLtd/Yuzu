@@ -67,7 +67,8 @@
 /// A SECOND list, `kUnretainedInstructionParamKeys`, holds parameters that are NOT secrets but are
 /// never kept: an agent-issued resume token (`cursor`, the continuation parameter the capability
 /// catalogue declares) is meaningful only to the dispatch it continues, so a stored copy of a
-/// request carries no use and only widens what a reader of the history can see. They are erased
+/// request carries no use and only widens what a reader of the history can see; and the digests an
+/// `imprint.find` request names (`digests`), which say what the operator is hunting for. They are erased
 /// from the execution record (every create-before-dispatch site calls the redactor below) and
 /// refused in a schedule exactly like the secrets above; every approval's bound subject leaves them
 /// out too, at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a
@@ -106,8 +107,9 @@ inline constexpr std::string_view kRedactedInstructionParamKeys[] = {"grant_secr
 
 /// Parameters that are never retained and are not secrets (see the file header). The agent's resume
 /// token: the server dispatches it to the agent unchanged and erases it from the execution record
-/// in the redactor below; the file header says what still holds it.
-inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor"};
+/// in the redactor below; the file header says what still holds it. `digests`: the hashes `imprint.find` is asked
+/// for are an indicator list, kept by no record and no approval, so one approval covers a lookup of any digests.
+inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor", "digests"};
 
 [[nodiscard]] inline bool is_redacted_instruction_param_key(std::string_view key) {
     for (auto redacted : kRedactedInstructionParamKeys)

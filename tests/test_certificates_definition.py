@@ -462,7 +462,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
                          _expr(PROTOCOLS_ACTION, "kMaxImplementationBytes"))
         # the parameter is NAMED `cursor`: the server erases it from approvals and records by that key name
         self.assertEqual(params["cursor"]["validation"]["maxLength"], _expr(PROTOCOLS_ACTION, "kMaxProtocolsCursorBytes"))
-        self.assertIn('inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor"}',
+        self.assertIn('inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor", "digests"}',
                       _text(REPO_ROOT / "server" / "core" / "src" / "sensitive_instruction_params.hpp"))
         for name in params:
             self.assertNotIn("default", params[name], "no parameter has a default")
