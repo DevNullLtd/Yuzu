@@ -170,15 +170,13 @@ NSString* button_title(int id) {
 - (BOOL)isPartialStringValid:(NSString*)partial
             newEditingString:(NSString**)replacement
             errorDescription:(NSString**)error {
-    BOOL fits = YES;
+    BOOL fits = NO; // refused unless the verdict says the text fits
     contained(
         [&] {
-            const std::string text = utf8(partial);
-            const std::string_view kept = cut_to_utf16_units(text, _limit);
-            if (kept.size() != text.size()) {
-                *replacement = ns(kept);
-                fits = NO;
-            }
+            const LimitVerdict verdict = limit_verdict([&] { return utf8(partial); }, _limit);
+            fits = verdict.fits ? YES : NO;
+            if (verdict.cut)
+                *replacement = ns(*verdict.cut);
         },
         [&] {});
     return fits;

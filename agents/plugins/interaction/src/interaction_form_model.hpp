@@ -143,6 +143,28 @@ inline constexpr int kIdFirstQuestion = 100;
     return text;
 }
 
+/// What a limited edit control does with a text it was handed: `fits` lets the edit through; otherwise
+/// it is refused, and `cut` (when there is one) is what to put in its place.
+struct LimitVerdict {
+    bool fits{false}; ///< refused unless the check says it fits
+    std::optional<std::string> cut;
+};
+
+/// The verdict on the text `to_utf8` produces, against `limit` UTF-16 units. A check that throws refuses
+/// the edit with no replacement: the answer to anything this function could not judge is no.
+template <typename ToUtf8>
+[[nodiscard]] LimitVerdict limit_verdict(ToUtf8&& to_utf8, std::size_t limit) noexcept {
+    try {
+        const std::string text = to_utf8();
+        const std::string_view kept = cut_to_utf16_units(text, limit);
+        if (kept.size() == text.size())
+            return {true, std::nullopt};
+        return {false, std::string{kept}};
+    } catch (...) {
+        return {};
+    }
+}
+
 /// Why a form cannot be shown, as the status row to answer with, or nullopt. The text names the
 /// limit and echoes nothing the caller supplied.
 [[nodiscard]] inline std::optional<std::string> validate_form(const FormSpec& spec) {
