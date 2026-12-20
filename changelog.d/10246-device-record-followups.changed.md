@@ -1,1 +1,1 @@
-- On macOS the swap action answers one row at every readable total, including zero, and the daily device record carries no swap total for a macOS source (`-`), so a changing swap size does not change the record's hash.
+- On macOS the swap action answers one row at every readable total, including zero, and the daily device record carries no swap total for a macOS source (stored as `-`, read as null by the REST and MCP hardware reads), so a changing swap size does not change the record's hash.
