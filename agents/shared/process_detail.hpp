@@ -166,17 +166,6 @@ enum class RowOutcome { row, unidentified, exited, torn };
 
 inline constexpr std::size_t kMaxProcessDetailRows = 16384;
 
-/// True once three quarters of `deadline`, counted from `started`, have elapsed: the point after
-/// which the reader takes no new process or descriptor, so the partial answer returns inside the
-/// caller's wait instead of being thrown away as TimedOut. Written as `elapsed >= deadline -
-/// deadline / 4`, so it multiplies nothing and no deadline overflows it.
-[[nodiscard]] constexpr bool time_budget_spent(std::chrono::steady_clock::time_point started,
-                                               std::chrono::milliseconds deadline,
-                                               std::chrono::steady_clock::time_point now) noexcept {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now - started) >=
-           deadline - deadline / 4;
-}
-
 /// What the OS enumeration of pids answered.
 struct PidEnumeration {
     std::vector<std::uint32_t> pids;

@@ -1626,6 +1626,23 @@ bool make_oversize_sleep(const fs::path& dest) {
     return !ec;
 }
 
+// Whether the filesystem `path` is on keeps a stamp every write moves. A stable hash of an image on any other
+// filesystem reads hash_unavailable:unverifiable_filesystem, so a case asserts the digest only where it is
+// trusted and the marker where it is not, and says which one it ran.
+bool image_stamp_trusted(const std::string& path) {
+    const yuzu::shared::ScopedFile fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    return fd.valid() && yuzu::shared::posix_fs_trusted(fd.fd());
+}
+
+// Where CI requires the image cases (YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS), an image on a filesystem outside the trusted
+// list is a failure: the digest the case exists to prove was never asserted. Elsewhere the marker is asserted and the
+// case runs on.
+void fail_when_required_and_untrusted(const std::string& image) {
+    if (yuzu::test::oversize_image_tests_required())
+        FAIL("the child image " << image << " is on a filesystem outside the trusted list: its digest is not asserted "
+             "(YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS is set)");
+}
+
 } // namespace
 
 // One dispatch: it is a whole-box hash, so the ordinary and the oversize child share it rather than
@@ -1656,13 +1673,27 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
     CHECK(r.rc == 0);
     REQUIRE(child.exec_done(exe)); // still running when the dispatch finished: its row is not a zombie's
     const std::string sha1 = procfetch_sha1_of(r.captured, child.pid());
-    CHECK(is_lower_hex(sha1, 40));
-    // The VALUE, not the shape: the SHA-1 of that very executable, computed independently.
-    CHECK(sha1 == file_sha1(exe.c_str()));
+    const bool trusted = image_stamp_trusted(exe);
+    WARN("procfetch child image " << exe << ": its filesystem is "
+                                  << (trusted ? "trusted, so the digest is asserted"
+                                              : "not trusted, so hash_unavailable:unverifiable_filesystem is asserted"));
+    if (trusted) {
+        CHECK(is_lower_hex(sha1, 40));
+        // The VALUE, not the shape: the SHA-1 of that very executable, computed independently. A count of the
+        // bytes fed that did not equal the size would read every image as changed.
+        CHECK(sha1 == file_sha1(exe.c_str()));
+    } else {
+        fail_when_required_and_untrusted(exe);
+        CHECK(sha1 == "hash_unavailable:unverifiable_filesystem");
+    }
     if (!big_running)
-        SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(
+            "cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
     REQUIRE(big_child->exec_done(big.string()));
-    CHECK(procfetch_sha1_of(r.captured, big_child->pid()) == "hash_unavailable:too_large");
+    // The cap is judged after the filesystem: a sparse image on an untrusted one reads the filesystem's marker.
+    CHECK(procfetch_sha1_of(r.captured, big_child->pid()) ==
+          (image_stamp_trusted(big.string()) ? "hash_unavailable:too_large"
+                                             : "hash_unavailable:unverifiable_filesystem"));
 }
 
 TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image through the exe link, and one over the 512 MiB cap reads hash_unavailable:too_large",
@@ -1700,26 +1731,40 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     const std::string tree = rows_of("list_tree", child.pid());
     REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
     const std::string sha256 = processes_sha256_of(hashed, child.pid());
-    CHECK(is_lower_hex(sha256, 64));
-    // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
-    CHECK(sha256 == want);
     const auto t = split_bar(row_starting(tree, "proc|" + std::to_string(child.pid()) + "|"));
     REQUIRE(t.size() >= 6);
-    CHECK(t[4] == want);
+    const bool trusted = image_stamp_trusted(exe);
+    WARN("processes child image " << exe << ": its filesystem is "
+                                  << (trusted ? "trusted, so the digest is asserted"
+                                              : "not trusted, so hash_unavailable:unverifiable_filesystem is asserted"));
+    if (trusted) {
+        CHECK(is_lower_hex(sha256, 64));
+        // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
+        CHECK(sha256 == want);
+        CHECK(t[4] == want);
+    } else {
+        fail_when_required_and_untrusted(exe);
+        CHECK(sha256 == "hash_unavailable:unverifiable_filesystem");
+        CHECK(t[4] == "hash_unavailable:unverifiable_filesystem");
+    }
     // Without a filter the child is one row of the whole listing. Only the shape is asserted.
     const auto all = dispatcher.run(plugin.descriptor, "list_tree");
     CHECK(all.rc == 0);
     CHECK(split_bar(row_starting(all.captured, "proc|" + std::to_string(child.pid()) + "|")).size() >=
           6);
     if (!big_running)
-        SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(
+            "cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
     const std::string big_hashed = rows_of("list_hashed", big_child->pid());
     const std::string big_tree = rows_of("list_tree", big_child->pid());
     REQUIRE(big_child->exec_done(big.string()));
-    CHECK(processes_sha256_of(big_hashed, big_child->pid()) == "hash_unavailable:too_large");
+    // The cap is judged after the filesystem: a sparse image on an untrusted one reads the filesystem's marker.
+    const char* const over = image_stamp_trusted(big.string()) ? "hash_unavailable:too_large"
+                                                               : "hash_unavailable:unverifiable_filesystem";
+    CHECK(processes_sha256_of(big_hashed, big_child->pid()) == over);
     const auto bt = split_bar(row_starting(big_tree, "proc|" + std::to_string(big_child->pid()) + "|"));
     REQUIRE(bt.size() >= 6);
-    CHECK(bt[4] == "hash_unavailable:too_large");
+    CHECK(bt[4] == over);
 }
 
 #endif // __linux__
@@ -1735,6 +1780,9 @@ TEST_CASE("helper_budget: too_large is a distinguishable marker with the shared 
     CHECK(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableSkipped));
     CHECK(yuzu::shared::is_image_neutral_hash(""));
     CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableTooLarge));
+    // The two causes a stable hash adds are claims about one image too: a recycled pid converts them.
+    CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableChanged));
+    CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableUnverifiable));
     // An oversize file through the shared POSIX hash seam is `oversize`, which the plugins map to it.
     yuzu::test::TempDir tmp{"yuzu_test_bigfile_"};
     REQUIRE(fs::create_directory(tmp.path));
@@ -1814,6 +1862,33 @@ TEST_CASE("helper budget: a stuck helper counts, the cap is reached, and a skipp
     CHECK(yuzu::shared::hash_unavailable("not_regular").rfind(yuzu::shared::kHashUnavailablePrefix, 0) == 0);
     // The cap sits below action budget / per-image budget, or it could never trip first (2 x 30 s < 120 s).
     static_assert(2 * 30 < 120);
+}
+
+TEST_CASE("helper_budget: a stable hash reads as its digest or as the marker of a cause a reader can act on",
+          "[shared][helper_budget]") {
+    using yuzu::shared::DescriptorHashOutcome;
+    using yuzu::shared::stable_hash_field;
+    const auto field_of = [](DescriptorHashOutcome outcome, std::string hex = {}) {
+        yuzu::shared::StableHash hashed;
+        hashed.outcome = outcome;
+        hashed.hex = std::move(hex);
+        return stable_hash_field(hashed);
+    };
+    const std::string digest(64, 'a');
+    CHECK(field_of(DescriptorHashOutcome::ok, digest) == digest);
+    CHECK(field_of(DescriptorHashOutcome::too_large) == "hash_unavailable:too_large");
+    CHECK(field_of(DescriptorHashOutcome::changed) == "hash_unavailable:changed");
+    CHECK(field_of(DescriptorHashOutcome::unverifiable_filesystem) == "hash_unavailable:unverifiable_filesystem");
+    CHECK(field_of(DescriptorHashOutcome::timeout) == "hash_unavailable:timeout");
+    CHECK(field_of(DescriptorHashOutcome::too_large) == yuzu::shared::kHashUnavailableTooLarge);
+    CHECK(field_of(DescriptorHashOutcome::changed) == yuzu::shared::kHashUnavailableChanged);
+    CHECK(field_of(DescriptorHashOutcome::unverifiable_filesystem) == yuzu::shared::kHashUnavailableUnverifiable);
+    CHECK(yuzu::shared::hash_unavailable("changed") == yuzu::shared::kHashUnavailableChanged);
+    // Every other outcome is an empty field.
+    for (const auto outcome :
+         {DescriptorHashOutcome::not_regular, DescriptorHashOutcome::read_failed, DescriptorHashOutcome::failed,
+          DescriptorHashOutcome::permission_denied, DescriptorHashOutcome::path_unavailable})
+        CHECK(field_of(outcome).empty());
 }
 
 TEST_CASE("ioc: a timeout (which includes a throwing helper) and a refused helper are never examined and never absent",
