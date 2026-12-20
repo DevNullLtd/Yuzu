@@ -126,7 +126,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
          "constrained or unsupported status row, never an empty success"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2,
+        {YUZU_SUPPORT_CONSTRAINED, 2,
          "run_bounded_subprocess(diskutil list -plist internal physical)",
          "one row per partition of an internal physical disk; external disks and disk images are "
          "not listed, and a partition that backs an APFS container shows no mount point (the "
@@ -148,7 +148,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "Other device-mapper targets are not listed, and a physical volume with no active "
          "logical volume is not listed (sysfs has no volume-group object)"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2,
+        {YUZU_SUPPORT_CONSTRAINED, 2,
          "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "
          "physical)",
          "one row per APFS container on internal physical disks; containers on external disks or "

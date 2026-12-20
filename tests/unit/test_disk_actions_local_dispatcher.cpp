@@ -431,7 +431,8 @@ TEST_CASE("disk_actions plugin: partitions and topology declare what each OS rea
             CHECK(a.linux_leg.rung == 1);
             CHECK(a.linux_leg.support ==
                   (name == "partitions" ? YUZU_SUPPORT_SUPPORTED : YUZU_SUPPORT_CONSTRAINED));
-            CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
+            // macOS: Apple Silicon is measured on one host; Intel and Fusion Drive layouts are not.
+            CHECK(a.macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
             CHECK(a.macos_leg.rung == 2);
             // H.5b: the Windows partitions leg is read (constrained: it cannot see the Microsoft
             // Reserved partition or a folder mount point); Windows topology has no source ruled.
