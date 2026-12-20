@@ -612,18 +612,16 @@ require_trusted_restore_targets() {
     local recovery="$1" path
     RESTORE_LANE=bundle
     [[ ! -d "$recovery/loose" ]] || RESTORE_LANE=loose
+    # The per-user helper's LaunchAgent plist is restored into /Library/LaunchAgents on either lane.
     for path in /usr/local /usr/local/lib "$YUZU_LIB" "$PLUGIN_DIR" "$(dirname "$APP_ROOT")" "$APP_ROOT" \
-                "$(dirname "$PLIST")"; do
+                "$(dirname "$PLIST")" "$LAUNCH_AGENT_DIR"; do
         code_directory_trusted "$path" || {
             echo "ERROR: an interrupted Yuzu Agent install was not recovered: $path is not a real, root-owned directory protected from other accounts. The agent may be stopped. Make $path root-owned, remove group/world write and any ACL (chmod -N), then install again." >&2
             return 1; }
     done
-    # The per-user helper's LaunchAgent plist is restored into /Library/LaunchAgents.
-    for path in "$LOOSE_BIN" "$LAUNCH_AGENT_DIR"; do
-        [[ "$RESTORE_LANE" != loose ]] || code_directory_trusted "$path" || {
-            echo "ERROR: an interrupted Yuzu Agent install was not recovered: $path is not a real, root-owned directory protected from other accounts. The agent may be stopped. Fix it, then install again." >&2
-            return 1; }
-    done
+    [[ "$RESTORE_LANE" != loose ]] || code_directory_trusted "$LOOSE_BIN" || {
+        echo "ERROR: an interrupted Yuzu Agent install was not recovered: $LOOSE_BIN is not a real, root-owned directory protected from other accounts. The agent may be stopped. Fix it, then install again." >&2
+        return 1; }
 }
 
 # A directory a restored agent may run code from: absent, or real, root-owned,
@@ -734,11 +732,8 @@ recover_interrupted_promotion() {
     else
         echo "WARNING: left any Yuzu agent files in $LOOSE_BIN in place: the directory is not protected from other accounts" >&2
     fi
-    if [[ "$RESTORE_LANE" == loose ]] || code_directory_trusted "$LAUNCH_AGENT_DIR"; then
-        rm -f "$HELPER_PLIST"
-    else
-        echo "WARNING: left any Yuzu session helper LaunchAgent in $LAUNCH_AGENT_DIR in place: the directory is not protected from other accounts" >&2
-    fi
+    # The validator refused an untrusted /Library/LaunchAgents before this point, on either lane.
+    rm -f "$HELPER_PLIST"
     rm -f /usr/local/lib/libyuzu_agent_core.dylib
     [[ ! -e "$recovery/LaunchDaemons/com.yuzu.agent.plist" ]] || \
         ditto "$recovery/LaunchDaemons/com.yuzu.agent.plist" "$PLIST"

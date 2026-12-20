@@ -876,20 +876,81 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
 
     @posix_shell
     def test_recovery_refuses_an_untrusted_launch_agent_directory_before_writing(self) -> None:
-        # The helper's plist is restored into /Library/LaunchAgents, so a loose-lane
-        # snapshot over a group-writable one is refused like a group-writable bin.
+        # The helper's plist is restored into /Library/LaunchAgents whatever the snapshot's lane, so a
+        # snapshot over a group-writable or a symlinked one is refused before any write: the live plist,
+        # the pointer and the snapshot stay as they were, and launchctl is never called.
         for script in ("preinstall", "postinstall"):
-            with self.subTest(script=script), tempfile.TemporaryDirectory(prefix="yuzu_test_agents_recover_") as temporary:
-                root = Path(temporary)
-                recovery = self._recovery_layout(root, loose=True)
-                (root / "LaunchAgents").mkdir()
-                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
-                result = self._restore(root, script, recovery,
-                                       modes=self._recovery_modes(root, LaunchAgents=775))
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("RESTORED", result.stdout)
-                self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
-                self.assertEqual((root / "LaunchAgents/com.yuzu.session-helper.plist").read_text(), "new plist")
+            for loose in (True, False):
+                for fault in ("group-writable", "symlink"):
+                    with self.subTest(script=script, loose=loose, fault=fault), \
+                            tempfile.TemporaryDirectory(prefix="yuzu_test_agents_recover_") as temporary:
+                        root = Path(temporary)
+                        recovery = self._recovery_layout(root, loose=loose)
+                        (recovery / "LaunchAgents").mkdir()
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                        if fault == "group-writable":
+                            (root / "LaunchAgents").mkdir()
+                            (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
+                            live = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                            modes = self._recovery_modes(root, LaunchAgents=775)
+                        else:
+                            (root / "elsewhere").mkdir()
+                            (root / "elsewhere/com.yuzu.session-helper.plist").write_text("new plist")
+                            (root / "LaunchAgents").symlink_to(root / "elsewhere")
+                            live = root / "elsewhere/com.yuzu.session-helper.plist"
+                            modes = self._recovery_modes(root)
+                        (root / "launchctl.state").write_text(RUNNING)
+                        result = self._restore(root, script, recovery, modes=modes)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("RESTORED", result.stdout)
+                        self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
+                        self.assertEqual(live.read_text(), "new plist")
+                        self.assertTrue((root / "state/current-recovery").exists())
+                        self.assertEqual((recovery / "LaunchAgents/com.yuzu.session-helper.plist").read_text(),
+                                         "previous plist")
+                        self.assertEqual(self._launchctl_log(root), "")
+
+    @posix_shell
+    def test_bundle_snapshot_restores_the_helper_plist_through_a_trusted_directory(self) -> None:
+        # A bundle snapshot that holds the helper's plist gets it back, and one that holds none removes
+        # the plist the failed install laid down.
+        for script in ("preinstall", "postinstall"):
+            for had_plist in (True, False):
+                with self.subTest(script=script, had_plist=had_plist), \
+                        tempfile.TemporaryDirectory(prefix="yuzu_test_bundle_plist_restore_") as temporary:
+                    root = Path(temporary)
+                    recovery = self._recovery_layout(root)
+                    (root / "LaunchAgents").mkdir()
+                    plist = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                    plist.write_text("new plist")
+                    if had_plist:
+                        (recovery / "LaunchAgents").mkdir()
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                    result = self._restore(root, script, recovery)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RESTORED", result.stdout)
+                    self.assertEqual(plist.read_text() if had_plist else plist.exists(),
+                                     "previous plist" if had_plist else False)
+
+    @posix_shell
+    def test_preinstall_prepared_branch_refuses_an_untrusted_launch_agent_directory(self) -> None:
+        # The prepared branch checks first too: it copies nothing back from a bundle snapshot over a
+        # group-writable LaunchAgents directory, then succeeds once the directory is fixed.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_prepared_agents_") as temporary:
+            root = Path(temporary)
+            recovery = self._recovery_layout(root, phase="prepared")
+            (root / "LaunchAgents").mkdir()
+            result = self._run_recovery_block(root, stub_recovery=False,
+                                              modes=self._recovery_modes(root, LaunchAgents=775))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("PROCEEDED", result.stdout)
+            self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
+            self.assertFalse((root / "LaunchDaemons/com.yuzu.agent.plist").exists())
+            self.assertTrue(recovery.exists())
+            fixed = self._run_recovery_block(root, stub_recovery=False)
+            self.assertEqual(fixed.returncode, 0, fixed.stderr)
+            self.assertIn("PROCEEDED", fixed.stdout)
+            self.assertEqual((root / "LaunchDaemons/com.yuzu.agent.plist").read_text(), "previous definition")
 
     @posix_shell
     def test_recovery_refuses_an_untrusted_package_directory_and_leaves_it_untouched(self) -> None:
