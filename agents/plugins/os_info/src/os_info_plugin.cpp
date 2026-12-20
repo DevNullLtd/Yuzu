@@ -522,7 +522,7 @@ yuzu::os_info::Fact linux_last_boot() {
 #ifdef _WIN32
 // NtQuerySystemInformation(SystemTimeOfDayInformation), loaded from ntdll like RtlGetVersion: an
 // in-memory kernel query that takes no bounded wrapper. Layout of the 48 bytes: BootTime at
-// offset 0, BootTimeBias at offset 32, both 64-bit FILETIME ticks.
+// offset 0 and SleepTimeBias at offset 40 (see boot_time_from_timeofday).
 using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
 constexpr ULONG kSystemTimeOfDayInformation = 3;
 
@@ -538,10 +538,7 @@ yuzu::os_info::Fact windows_last_boot() {
     if (fn(kSystemTimeOfDayInformation, info, sizeof(info), &returned) != 0 ||
         returned < sizeof(info))
         return {{}, "bad_value"};
-    std::int64_t boot_time = 0, boot_time_bias = 0;
-    std::memcpy(&boot_time, info, sizeof(boot_time));
-    std::memcpy(&boot_time_bias, info + 32, sizeof(boot_time_bias));
-    const auto unix_seconds = yuzu::os_info::filetime_to_unix_seconds(boot_time - boot_time_bias);
+    const auto unix_seconds = yuzu::os_info::boot_time_from_timeofday(info, sizeof(info));
     if (!unix_seconds)
         return {{}, "bad_value"};
     return {std::to_string(*unix_seconds), {}};

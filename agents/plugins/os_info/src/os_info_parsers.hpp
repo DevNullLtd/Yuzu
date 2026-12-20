@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -313,6 +314,22 @@ inline std::string first_failed_cause(std::initializer_list<const RegField*> fie
     if (filetime < kUnixEpoch)
         return std::nullopt;
     return (filetime - kUnixEpoch) / 10000000;
+}
+
+/// The boot time, in unix seconds, from the 48 bytes NtQuerySystemInformation returns for
+/// SystemTimeOfDayInformation. Layout (little-endian): BootTime at 0, CurrentTime at 8,
+/// TimeZoneBias at 16, TimeZoneId at 24, Reserved at 28, BootTimeBias at 32, SleepTimeBias at 40.
+/// The boot time is BootTime less SleepTimeBias, so time spent suspended or hibernated is excluded
+/// and the value is stable across a wake. Nullopt for a short buffer or a time before 1970.
+[[nodiscard]] inline std::optional<std::int64_t> boot_time_from_timeofday(const unsigned char* info,
+                                                                        std::size_t len) {
+    constexpr std::size_t kBootTime = 0, kSleepTimeBias = 40, kSize = 48;
+    if (info == nullptr || len < kSize)
+        return std::nullopt;
+    std::int64_t boot_time = 0, sleep_time_bias = 0;
+    std::memcpy(&boot_time, info + kBootTime, sizeof(boot_time));
+    std::memcpy(&sleep_time_bias, info + kSleepTimeBias, sizeof(sleep_time_bias));
+    return filetime_to_unix_seconds(boot_time - sleep_time_bias);
 }
 
 } // namespace yuzu::os_info

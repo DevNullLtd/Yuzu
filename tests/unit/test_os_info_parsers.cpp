@@ -3,6 +3,8 @@
 // Header-only and OS-free, so this runs on every host.
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstring>
+
 #include <os_info_parsers.hpp>
 
 using namespace yuzu::os_info;
@@ -239,6 +241,23 @@ TEST_CASE("filetime_to_unix_seconds", "[os_info][parsers][agent]") {
     CHECK(filetime_to_unix_seconds(116444736000000000LL + 1700000000LL * 10000000LL) == 1700000000);
     CHECK_FALSE(filetime_to_unix_seconds(116444735999999999LL));
     CHECK_FALSE(filetime_to_unix_seconds(0));
+}
+
+TEST_CASE("boot_time_from_timeofday subtracts SleepTimeBias, not BootTimeBias", "[os_info][parsers][agent]") {
+    constexpr std::int64_t kEpoch = 116444736000000000LL;
+    constexpr std::int64_t kTick = 10000000LL;
+    auto put = [](unsigned char* buf, std::size_t off, std::int64_t v) { std::memcpy(buf + off, &v, sizeof(v)); };
+    unsigned char info[48]{};
+    put(info, 0, kEpoch + 1700000000LL * kTick);  // BootTime
+    put(info, 32, 5000LL * kTick);                // BootTimeBias: must not be read
+    put(info, 40, 100LL * kTick);                 // SleepTimeBias
+    CHECK(boot_time_from_timeofday(info, sizeof(info)) == std::optional<std::int64_t>{1699999900});
+    put(info, 40, 0);
+    CHECK(boot_time_from_timeofday(info, sizeof(info)) == std::optional<std::int64_t>{1700000000});
+    CHECK_FALSE(boot_time_from_timeofday(info, 47));
+    CHECK_FALSE(boot_time_from_timeofday(nullptr, 48));
+    unsigned char pre_epoch[48]{};
+    CHECK_FALSE(boot_time_from_timeofday(pre_epoch, sizeof(pre_epoch)));
 }
 
 TEST_CASE("fact_row cannot add a column or a row", "[os_info][parsers][agent]") {
