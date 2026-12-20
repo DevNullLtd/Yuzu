@@ -3,6 +3,7 @@
 #include "auth_routes.hpp"
 #include "authz_model.hpp"
 #include "authz_topology_floor.hpp" // #4031: topology_floor_applies — see this gate's floor-check block
+#include "mcp_jsonrpc.hpp" // refusal_as_jsonrpc: the MCP surface answers a gate refusal as a JSON-RPC error
 #include "mcp_policy.hpp" // mcp::tier_allows — #3290 Phase 2 caller-class parity with require_permission/require_list_read
 #include "rbac_store.hpp" // kRbacErr*: the store error strings ceiling_degrade_reason matches
 #include "rest_a4_envelope_http.hpp"
@@ -11,6 +12,7 @@
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp> // MetricsRegistry: #4031 topology-floor-denied counter
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <cassert>
@@ -20,6 +22,77 @@
 #include <unordered_set>
 
 namespace yuzu::server {
+
+namespace {
+
+/// A refusal a gate wrote into `res` as REST's A4 envelope, as the JSON-RPC error of the MCP
+/// request it answers: the request's own id, `error.data` carrying the correlation id, the
+/// nullable `retry_after_ms` and any remediation, permission or reason the gate named. The HTTP
+/// status the gate set is kept. A body that is not the A4 envelope still answers, with the
+/// status's own wording and a fresh correlation id.
+std::string mcp_refusal_body(const httplib::Request& req, const httplib::Response& res) {
+    nlohmann::json id = nullptr;
+    const auto request = nlohmann::json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+    if (request.is_object()) {
+        const auto it = request.find("id");
+        if (it != request.end() && (it->is_string() || it->is_number_integer()))
+            id = *it;
+    }
+    const auto rest = nlohmann::json::parse(res.body, nullptr, /*allow_exceptions=*/false);
+    const nlohmann::json empty = nlohmann::json::object();
+    const auto& err = (rest.is_object() && rest.contains("error") && rest["error"].is_object())
+                          ? rest["error"]
+                          : empty;
+    const auto text = [&](const char* key) -> std::string {
+        const auto it = err.find(key);
+        return it != err.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+    std::string cid = text("correlation_id");
+    if (cid.empty())
+        cid = res.get_header_value("X-Correlation-Id");
+    if (cid.empty())
+        cid = detail::make_correlation_id();
+    nlohmann::json data = {{"correlation_id", cid}, {"retry_after_ms", nullptr}};
+    if (const auto it = err.find("retry_after_ms"); it != err.end() && it->is_number_integer())
+        data["retry_after_ms"] = *it;
+    for (const char* key : {"remediation", "permission", "reason"})
+        if (const auto value = text(key); !value.empty())
+            data[key] = value;
+    std::string message = text("message");
+    if (message.empty())
+        message = res.status == 401 ? "unauthorized"
+                  : res.status == 403 ? "permission denied"
+                                      : "authorization unavailable";
+    const int code = (res.status == 401 || res.status == 403) ? mcp::kPermissionDenied
+                                                              : mcp::kInternalError;
+    return mcp::error_response(id, code, message, data.dump());
+}
+
+/// Built first in a gate that renders its own refusal: when the gate returns with a refusal in
+/// `res` and the request is an MCP call, the refusal becomes the JSON-RPC error. A REST request
+/// and an admit leave `res` as it is.
+class McpRefusalAnswer {
+public:
+    McpRefusalAnswer(const httplib::Request& req, httplib::Response& res) noexcept
+        : req_(req), res_(res) {}
+    McpRefusalAnswer(const McpRefusalAnswer&) = delete;
+    McpRefusalAnswer& operator=(const McpRefusalAnswer&) = delete;
+    ~McpRefusalAnswer() {
+        if (res_.status < 400 || !req_.path.starts_with("/mcp/v1"))
+            return;
+        try {
+            res_.body = mcp_refusal_body(req_, res_);
+            res_.set_header("Content-Type", "application/json");
+        } catch (...) { // an answer that cannot be rewritten stays the gate's own refusal
+        }
+    }
+
+private:
+    const httplib::Request& req_;
+    httplib::Response& res_;
+};
+
+} // namespace
 
 void authz::seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics) {
     metrics.describe("yuzu_server_authz_service_scope_unrestricted_refused_total",
@@ -192,6 +265,7 @@ std::expected<authz::ListAuthority, authz::GateFailure>
 AuthRoutes::require_fleet_read(const httplib::Request& req, httplib::Response& res,
                                const std::string& securable_type, const std::string& operation,
                                std::optional<auth::Session>* admitted_session) {
+    const McpRefusalAnswer mcp_refusal_answer(req, res);
     auto session = require_auth(req, res);
     if (!session)
         // require_auth already wrote the 401 response (unaudited — matches

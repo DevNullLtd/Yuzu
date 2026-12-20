@@ -67172,6 +67172,54 @@ TEST_CASE("MCP execution tools: get_execution_targets serves a service-scoped cr
     }
 }
 
+TEST_CASE("MCP fleet-read gate refusal: a JSON-RPC error with the request id and error.data, "
+          "and the same refusal on REST keeps its bytes",
+          "[pg][mcp][execution][owner_rig][gate][10560]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    OwnerRig r{db.dsn()};
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.start("readonly");
+
+    // dan holds no grant, so the one shared gate refuses him at each of these tools.
+    const std::vector<std::pair<std::string, std::string>> refused_tools{
+        {"get_execution_status", R"({"execution_id":")" + r.ids.in_a + R"("})"},
+        {"get_execution_targets", R"({"execution_id":")" + r.ids.in_a + R"("})"},
+        {"search_agents_by_tag", R"({"key":"service"})"},
+    };
+    for (const auto& [tool, args] : refused_tools) {
+        INFO(tool);
+        const auto res = mcp_tool_as(ts, r.creds.mcp_dan, tool, args);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.at("jsonrpc") == "2.0");
+        CHECK(body.at("id") == 5557);
+        REQUIRE(body.contains("error"));
+        CHECK(body.at("error").at("code") == kPermissionDenied);
+        CHECK_FALSE(body.at("error").at("message").get<std::string>().empty());
+        const auto& data = body.at("error").at("data");
+        CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+        CHECK(data.contains("retry_after_ms"));
+        CHECK(res->body.find(r.ids.in_a) == std::string::npos);
+    }
+
+    // The same gate on a REST request answers REST's A4 envelope, byte for byte as before: the
+    // body carries the numeric HTTP code, no `jsonrpc` key and no request id.
+    httplib::Request rest;
+    rest.path = "/api/v1/executions/" + r.ids.in_a;
+    rest.headers.emplace("Authorization", "Bearer " + r.creds.dan);
+    httplib::Response rest_res;
+    const auto gate = r.auth->require_fleet_read(rest, rest_res, "Execution", "Read");
+    REQUIRE_FALSE(gate.has_value());
+    CHECK(rest_res.status == 403);
+    const auto rest_body = nlohmann::json::parse(rest_res.body);
+    CHECK_FALSE(rest_body.contains("jsonrpc"));
+    CHECK_FALSE(rest_body.contains("id"));
+    CHECK(rest_body.at("error").at("code") == 403);
+    CHECK(rest_body.at("meta").at("api_version") == "v1");
+}
+
 TEST_CASE("MCP execution tools: summarize_working_set kind=execution keys on the owner key",
           "[pg][mcp][execution][owner_rig][owner_key][5557]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
