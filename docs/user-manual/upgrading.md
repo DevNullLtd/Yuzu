@@ -24,7 +24,8 @@ device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-st
 * **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
   `fix_blocked_four_eyes` and takes no claim; the targeted devices that no other remediation owns,
   and that are below the retry cap, show `blocked` with that reason.
-  Policy checks still run.
+  A policy check that only reads still runs; one whose action changes a device is refused when it
+  is sent.
 * **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
   `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.
 * **Bundles.** A bundle with such a step is refused before step one (unchanged from the previous
