@@ -140,7 +140,7 @@ struct RealResolverPipeline {
             if (is_login_exempt_path(req.path))
                 return httplib::Server::HandlerResponse::Unhandled;
 
-            const auto session = ar->resolve_session(req); // the REAL resolver
+            const auto session = ar->resolve_session_or_sign_out(req); // the REAL resolver
             if (!session) {
                 res.status = 401;
                 res.set_content(

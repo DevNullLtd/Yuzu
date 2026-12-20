@@ -477,6 +477,32 @@ TEST_CASE("account gate: an unreadable account store refuses, counts, and recove
     CHECK(f.counter(kInactiveCounter) == inactive0);
 }
 
+TEST_CASE("account gate: a peek reports an unreadable account store as unreadable, and an "
+          "inactive account as a definite refusal",
+          "[auth][session_store][account_active][pg][stream_recheck]") {
+    using yuzu::server::auth::SessionTouch;
+    AcctFx f;
+    auto& a = f.add();
+    f.seed_world("alice");
+    const auto token = a.create_local_session_for_test("alice", Role::user, false);
+    REQUIRE_FALSE(token.empty());
+    auto& b = f.add(); // cold for this token
+
+    bool unreadable = false;
+    {
+        yuzu::test::SqlFault users_gone{f.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
+                                        "ALTER TABLE auth.users_gone RENAME TO users"};
+        users_gone.arm();
+        CHECK_FALSE(b.validate_session(token, SessionTouch::kNone, &unreadable).has_value());
+        CHECK(unreadable);
+        users_gone.repair();
+    }
+    f.deactivate_leaving_session(a, "alice");
+    unreadable = false;
+    CHECK_FALSE(f.add().validate_session(token, SessionTouch::kNone, &unreadable).has_value());
+    CHECK_FALSE(unreadable);
+}
+
 TEST_CASE("account gate: an active account is unaffected warm, cold and across a generation "
           "change (T5)",
           "[auth][session_store][account_active][pg]") {

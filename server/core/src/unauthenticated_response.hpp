@@ -28,6 +28,16 @@
 
 namespace yuzu::server {
 
+/// The request's session could not be read, so nothing says it ended: a retryable 503, with no
+/// `HX-Redirect` and no challenge, which leaves the page where it is. One copy, for the
+/// pre-routing answer and `AuthRoutes::require_auth`.
+inline void respond_session_unreadable(httplib::Response& res) {
+    res.status = 503;
+    res.set_content(detail::a4_denial(res, 503, "session could not be read, try again",
+                                      detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                    "application/json");
+}
+
 inline void respond_unauthenticated(UnauthenticatedAnswer answer, const httplib::Request& req,
                                     httplib::Response& res) {
     switch (answer) {
@@ -50,6 +60,18 @@ inline void respond_unauthenticated(UnauthenticatedAnswer answer, const httplib:
         // The landing page, carrying the requested screen as a validated key so it can say
         // "Sign in to open <area>."
         res.set_redirect(home_ui::sign_in_location(req.path));
+        return;
+    case UnauthenticatedAnswer::SessionUnreadable503:
+        respond_session_unreadable(res);
+        return;
+    case UnauthenticatedAnswer::SignOutUnreadable503:
+        // No `HX-Redirect` and no `Set-Cookie`: the sign-in page would read as signed out.
+        res.status = 503;
+        res.set_content(detail::a4_denial(res, 503,
+                                          "sign-out was not completed: the session could not be "
+                                          "read, try again",
+                                          detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                        "application/json");
         return;
     }
     // Not reachable for a value `unauthenticated_answer` returns. A value outside the enumerators

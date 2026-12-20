@@ -2231,6 +2231,7 @@ if build_server
       'unit/server/test_execution_owner_legacy.cpp', # #5557: legacy /api/executions* exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_rest_v1.cpp', # #5557: REST v1 execution reads and /api/v1/events exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_dashboard.cpp', # #5557: dashboard execution fragments and /sse/executions exact-set cases under service-scoped credentials
+      'unit/server/test_session_sign_out_activity.cpp', # sign-out, idle timeout and ended sessions, as the event-stream recheck and /logout see them
       'unit/server/test_service_scope_refusal.cpp', # #5557: service-scoped refusal counter seed + plugin-config list-read consumer (corrupted engine row)
       'unit/server/test_stream_authority_watch.cpp', # #7815: StreamAuthorityWatch state machine (injected clock, no store, no sleeps)
       'unit/server/test_stream_authority.cpp', # #7815: AuthRoutes::stream_authority (credential + fleet-read scope of a held-open stream), no idle slide, no audit row, injection cannot leak
@@ -4517,6 +4518,15 @@ test('compose wizard certs',
 test('shell bell script behaviour',
   _python3_test,
   args: [files('test_bell_script_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Requests the dashboard makes by itself must not extend an idle session: the lexical tripwire
+# over server/core plus the shell's marking script run under node; skips (77) without node.
+test('session activity marker',
+  _python3_test,
+  args: [files('test_session_activity_marker.py')],
   suite: ['server', 'docs'],
   timeout: 60,
 )
