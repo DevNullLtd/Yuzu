@@ -113,13 +113,14 @@ struct FileContentRead {
                                                                   std::uint64_t offset, std::size_t max_bytes,
                                                                   std::chrono::milliseconds deadline);
 
-/// The chunk a caller hands fs_read::read_bounded: the answer when the call completed, else an `unanswered` chunk.
-/// The chunk moves out of `read`: its bytes have one owner at a time.
+/// The chunk a caller hands fs_read::read_bounded: the answer when the call completed, else an `unanswered` chunk
+/// whose cause is the call's (bounded_cause). The chunk moves out of `read`: its bytes have one owner at a time.
 [[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(FileContentRead&& read) {
     if (read.status == BoundedStatus::Completed)
         return std::move(read.chunk);
     yuzu::shared::fs_read::Chunk none;
     none.status = yuzu::shared::fs_read::ReadStatus::unanswered;
+    none.cause = bounded_cause(read.status);
     return none;
 }
 

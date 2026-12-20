@@ -1434,6 +1434,13 @@ public:
     /// `nullopt` = could not be answered (RbacStore not wired or a store fault): callers refuse.
     [[nodiscard]] std::optional<bool> holds_administrator_grant(const std::string& username) const;
 
+    /// PR 1.6 sender submitter check: `holds_administrator_grant` AND the account is active. A
+    /// grant row survives a deactivation, so the grant alone is not enough for a send. A
+    /// federated id (contains ':') has no `auth.users` row and is answered by the grant alone.
+    /// `nullopt` = could not be answered (grant or account read failed, or no AuthDB): a hold.
+    [[nodiscard]] std::optional<bool>
+    holds_active_administrator_grant(const std::string& username) const;
+
     /// Bool wrapper over `remove_user_checked` (GUARDED: it delegates). It has no production
     /// caller (production uses the checked form); it exists for tests. True iff `Removed`. Every refusal, absence and
     /// failure (including `RemovedSessionWipeFailed`, which was `false` before this wrapper

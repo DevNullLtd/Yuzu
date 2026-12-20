@@ -46,7 +46,7 @@
 /// None of the four declares a `continuation_param`: the optional `cursor` parameter is the agent's own
 /// sealed resume token, erased from the execution record and the approval's arguments through
 /// `kUnretainedInstructionParamKeys`, and no spent approval ticket is carried over it (only
-/// `file_search.search` and `certificates.walk` declare one).
+/// `files.search`, `files.find_by_hash` and `certificates.walk` declare one).
 ///
 /// The `Inventory` securable is deliberate: the Java archives and libraries found are a
 /// software-inventory fact, not a security-posture fact (Security:Read is for posture

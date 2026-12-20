@@ -32,14 +32,11 @@ namespace ya = ::yuzu::agent;
 
 constexpr std::string_view kKeychainDir = "/Library/Keychains";
 
-SourceStatus bounded_failure(ya::BoundedStatus status) {
-    return {"inaccessible", std::string(ya::bounded_cause(status))};
-}
-
 Source failing_source(std::string id, std::string kind, SourceStatus status) {
     Source s;
     s.id = std::move(id);
     s.kind = std::move(kind);
+    s.unanswered = unanswered_cause(status);
     s.read = [status](const std::string&, std::size_t, std::size_t) {
         Chunk c;
         c.ok = false;
@@ -58,7 +55,7 @@ Source keychain_source(const std::string& path, const std::string& kind) {
         const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, ya::kKeychainPageDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
-            page.failure = bounded_failure(read.status);
+            page.failure = *bounded_gap(read.status);
             return page;
         }
         if (read.keychain != ya::KeychainReadStatus::Completed) {
@@ -87,7 +84,7 @@ Source trust_source(ya::TrustDomain domain) {
             ya::read_trust_settings_page_bounded(domain, floor, items, bytes, ya::kTrustSettingsDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
-            page.failure = bounded_failure(read.status);
+            page.failure = *bounded_gap(read.status);
             return page;
         }
         if (read.os_status != 0) {
@@ -115,7 +112,7 @@ Source login_source(const PlatformCtx& ctx) {
     Source s;
     s.id = "mac:login";
     s.kind = "user";
-    s.read = [login = ctx.login_keychain](const std::string& position, std::size_t, std::size_t) {
+    s.read = [login = ctx.login_keychain, stop = ctx.stop](const std::string& position, std::size_t, std::size_t) {
         Chunk chunk;
         if (!login) {
             chunk.ok = false;
@@ -133,28 +130,34 @@ Source login_source(const PlatformCtx& ctx) {
             chunk.failure = {"inaccessible", "read_failed"};
             return chunk;
         }
-        const sc::PemScan scan = sc::scan_pem(lk.pem);
+        sc::Budget budget = sc::production_budget({}, stop); // the login keychain's own read: one budget for its framing
+        const sc::PemScan scan = sc::scan_pem(lk.pem, budget);
+        if (scan.cut)
+            chunk.gaps.push_back({"partial", std::string(sc::budget_reason(budget.stopped()))});
         std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
         std::vector<std::string> ids;
         for (const sc::PemBlock& block : scan.blocks) {
-            if (!block.der) {
+            if (!block.der && !block.oversize) {
                 chunk.gaps.push_back({"partial", "unreadable_file"});
                 continue;
             }
             blocks.push_back(&block);
-            ids.push_back(sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}));
+            ids.push_back(block.oversize ? block.oversize->id
+                                         : sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}));
         }
         // the position names an index and the object there: a list that shifted between two slices is found by id
         for (std::size_t index = indexed_resume(position, ids); index < blocks.size(); ++index) {
             const sc::PemBlock& block = *blocks[index];
             Item item;
             item.id = ids[index];
-            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(block.der->data()),
-                                                             block.der->size()));
-            item.der_len = item.bytes.size();
-            item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;
-            if (item.over_object_bound)
-                item.bytes.clear();
+            item.over_object_bound = block.oversize.has_value();
+            if (block.der) {
+                item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(block.der->data()),
+                                                                 block.der->size()));
+                item.der_len = item.bytes.size();
+            } else {
+                item.der_len = block.oversize->octets; // never held: named by its id and length
+            }
             item.occ.source_kind = "user";
             item.occ.source_id = "mac:login";
             item.occ.store_id = lk.path;
@@ -185,7 +188,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     };
     const ya::KeychainList list = ya::read_keychain_search_list_bounded(ya::kKeychainListDeadline);
     if (list.status != ya::BoundedStatus::Completed)
-        plan.push_back(failing_source("mac:search-list", "machine", bounded_failure(list.status)));
+        plan.push_back(failing_source("mac:search-list", "machine", *bounded_gap(list.status)));
     else if (list.os_status != 0)
         plan.push_back(failing_source("mac:search-list", "machine", {"inaccessible", "read_failed"}));
     else {

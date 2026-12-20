@@ -12,7 +12,7 @@
 ///                                               the ONE route that returns them
 ///
 /// WHERE THE AUTHORITY IS. The routes decide none of it. `FileSearchJobRunner` owns the
-/// administrator-or-ticket rule, the Forensics:Read entitlement, the confirmation rule, the audit
+/// administrator-or-ticket rule, the confirmation rule, the audit
 /// rows of create and cancel, and who may read or cancel a job; a route asks the runner and maps
 /// its token to a status (`file_search_job_api.hpp`, the refusal table). A route never asks a role,
 /// never builds a `DispatchCaller` and never intersects visibility: WHO IS REACHED is decided at
@@ -21,8 +21,8 @@
 /// THE GATE, on all four routes, in this order: authenticate; a service-scoped token is refused;
 /// an engine principal is refused; `Execution:Execute` (a GLOBAL grant); the same principal on a
 /// second resolution; and, on a POST, the same-site write gate. The results route then asks the
-/// server's one Forensics resolver (`Deps::forensics_visibility_fn`) once and hands its three-state
-/// answer to the runner, which decides: a route never reads a stored row itself.
+/// server's one fleet read gate (`Deps::fleet_read_fn`) for `Response:Read` once and hands its
+/// device scope to the runner: a route never reads a stored row itself.
 ///
 /// SEAMS. Every call the handlers make that reaches a store goes through `Ports`, a set of
 /// `std::function`s, so a unit test drives the whole sequence over fakes. `make_ports` is the ONE
@@ -43,10 +43,10 @@
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "audited_write.hpp"
+#include "authz_gates.hpp" // FleetReadGate
 #include "file_search_job_api.hpp"
 #include "file_search_job_runner.hpp"
 #include "file_search_job_store.hpp"
-#include "forensics_visibility.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -91,8 +91,8 @@ struct Ports {
         view;
     /// `FileSearchJobRunner::results`: one page of the job's stored match rows, or a refusal token.
     std::function<std::expected<FileSearchJobStore::ResultsPage, std::string>(
-        const std::string& job_id, const std::string& actor, const ForensicsVisibility& reader,
-        const ResultsRequest& request, ForensicsSurface surface,
+        const std::string& job_id, const std::string& actor, const authz::VisibleSet& devices,
+        const ResultsRequest& request, std::string_view surface,
         const FileSearchJobRunner::Origin& origin)>
         results;
     /// `FileSearchJobStore::get_job_by_approval`: the job `creator` already made from the ticket.
@@ -141,6 +141,10 @@ struct Deps {
         const std::string& action, const std::string& result, const std::string& target_type,
         const std::string& target_id)>;
 
+    using FleetReadFn =
+        std::function<authz::FleetReadGate(const httplib::Request&, httplib::Response&,
+                                           const std::string& type, const std::string& operation)>;
+
     AuthFn auth_fn;
     PermFn perm_fn;
     AuditAsSessionFn audit_as_session; ///< the route's own rows; unset = unwired, the routes answer 503
@@ -149,9 +153,9 @@ struct Deps {
     /// Told the securable a service-scoped refusal is counted under (path_class `rest`).
     std::function<void(const std::string&)> service_scope_denied_fn;
     yuzu::MetricsRegistry* metrics = nullptr;
-    /// The server's one Forensics resolver (`ForensicsVisibilityFn`), asked once per results
-    /// request; unset = unwired, the results route answers 503.
-    ForensicsVisibilityFn forensics_visibility_fn;
+    /// The server's one fleet read gate (`require_fleet_read`), asked once per results request
+    /// for `Response:Read`; unset = unwired, the results route answers 503.
+    FleetReadFn fleet_read_fn;
     Ports ports;
 };
 

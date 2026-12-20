@@ -1,0 +1,1470 @@
+## Files Definitions
+## An on-demand search of the local disks of one device by file or directory name, with the
+## extents of every matched file (search), and where the files of one installed package are
+## (package_files, Linux only). Names, types, sizes, times and extents: a matched file is
+## opened and read only when a version or product filter is present, and then only its
+## executable header is read, to learn the version and product the file declares; no file
+## content is returned, and neither of the two hashes any. find_by_hash is the same walk, finding
+## files by their SHA-256: it reads and hashes them and returns none of their content. Nothing is
+## changed.
+## Plugin: files | Actions: search, package_files, find_by_hash, and the actions on one path:
+## exists, list_dir, file_hash, read, create_temp, create_temp_dir, get_acl, get_signature,
+## get_version_info. search_dir, search_content, replace, write_content, append and delete_lines
+## are in t2_capabilities.yaml. exists, list_dir, get_acl, get_signature and get_version_info
+## canonicalize their path; file_hash, read, create_temp and create_temp_dir follow no link in it.
+##
+## Dispatched under the FileRetrieval securable with AdminOrApproval, NOT the single-target
+## Forensics securable, so a search can be sent to a group or the fleet. What it stores is read
+## like any other response, at Response:Read within the reader's device scope. See this plugin's
+## README (agents/plugins/files/README.md) and
+## server/core/src/capability_decls/plugin_action_catalogue_files.hpp.
+##
+## ON BY DEFAULT: the server seeds no kill switch for this plugin, so an action dispatches
+## unless an operator turns it off with the server-side plugin-config kill switch
+## (`PUT /api/v1/plugin-config/files/kill-switch?action=search {"enabled":false}`; an
+## action-level ON row overrides a plugin-level OFF, so use the action-level row). The server
+## never writes that row; it exists only when an operator sets it.
+##
+## search: one slice of the search per call; the caller loops on the cursor row until a
+## slice answers with none. Ten row kinds (match, extents, version, volume, gap, gaps_dropped,
+## volumes_dropped, coverage, cursor,
+## search); a version row follows the extents row of a match only when a filter is present.
+## package_files: one package name per call, no cursor and no approval cover; a cut answer is
+## continued by offset and list. Nine row kinds (package, match, extents, volume, gap,
+## gaps_dropped, files, coverage, search). The kill switch is per action (?action=package_files).
+## Every answer of either action ends with exactly one `search` row.
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.search
+  displayName: File Search
+  version: 1.0.0
+  description: >
+    Searches the local disks of a device, under one absolute root, for files or directories
+    whose name matches a leaf-name pattern, and reports each match with its type, size,
+    modification time and the extents of the file. Names, types, sizes, times and extents are
+    what is returned, and a matched file is opened and read only when a version or product
+    filter is present; then one bounded read of its executable header reports the version and
+    product the file declares (never signature-checked, never its content, never a hash), and
+    only files whose header satisfies every filter are reported. With no filter no file is
+    read and no file content is returned or hashed. One call is one slice of the search; repeat the call with the cursor row of the
+    previous answer until a slice answers without one. Every answer ends with a search row
+    stating whether the slice ran. An answer whose search row reads ok carries a coverage row
+    stating whether everything under the root was searched, and so does one that reads failed
+    (an internal_error may be the search row alone), so an empty result is never confusable
+    with a failed or partial one. An answer whose search row reads invalid or busy is the
+    search row alone, with no coverage row and no resume cursor row: it searched nothing new. The
+    one addition is the start-token cursor row on the first slice of an approved search that
+    answers busy or failed; sent back with the same approval_id and arguments, it runs the
+    search again as a first step. A busy answer
+    (another search holds the slot, two workers blocked in volumes are still recorded, or the
+    device is busy) does not end the search: repeat the same call later.
+    Only local filesystem types on the allow-list are searched; every other mount in the mount
+    table the slice read is named by its own volume row with the reason. A root of * alone is every
+    local volume of the device: on Linux and macOS it plans exactly as /, and on Windows every volume
+    the system lists is searched from its own mount point. On Windows the listing of the volumes and the
+    query of each share one 10 second budget; a host whose volumes do not all answer inside it ends the
+    slice with the reason mount_table_unreadable (a search of one volume, named as the root, does not
+    need the others to answer), and a volume that could not be queried is named by its own volume row
+    with the reason volume_unreadable while the others are searched. On Linux the overlay mounted at / in
+    a container is searched when every layer it names is a local directory (a layer on or under a network
+    mount reads network_mount, a layer that cannot be judged from its spelling reads fstype_not_allowed).
+    On macOS the volumes of one APFS container are one unit, a search of / or * also searches the part of
+    the data volume that no firmlink names (every file once), reading firmlinks_only for the data volume
+    when the verified firmlinks were not read in time, and an APFS snapshot mounted away from the root is
+    named by its volume row with the reason snapshot (name the snapshot's mount point as the root to
+    search it). A removable volume or attached disk image, and a hidden (nobrowse) volume of an APFS
+    container other than the one that holds the root, is named by its volume row with the reason
+    fstype_not_allowed and its type read removable or nobrowse (name its mount point as the root to search
+    it). A search of more than
+    one slice is not a snapshot. On by default on every OS (an operator can switch it off with
+    the plugin kill switch); a non-administrator needs an approval, and
+    over the MCP execute_instruction tool one approval covers the whole search (the first slice
+    spends it, and each later slice that carries the cursor rides it for 24 hours, or until the
+    approval's 7-day lifetime ends, whichever comes first); a bundle step, a workflow step and
+    a schedule need one approval per call or occurrence. Stored
+    results are read at Response:Read within the reader's device scope. Linux, macOS and Windows are searched; on Windows only fixed local volumes are
+    searched (a named root is one volume, a root of * is every one), through no-reparse opens, and a cloud placeholder or
+    offline folder is never opened for use or listed, and such a file is never read or
+    recalled, with a filter too (it is then a version_unreadable gap); the walk names such a file in its match row. A whole-volume search by an
+    elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other
+    than USB, FireWire, SD or MMC reads the volume's NTFS file records instead of walking it:
+    it lists names whatever the folders' access lists say only while SeBackupPrivilege is enabled on the
+    agent's token (a name whose by-id open is refused is counted in gaps_dropped and not listed), reports a link as itself, and
+    counts a matched placeholder or offline file without naming it. Two exceptions to the cloud rule, both tracked in #8755: the operator-named
+    root's own path, whose components are opened (never listed) before any listing decision,
+    and, on the file records, the parent folder of a matched local file, opened by id for its
+    attributes only, together with every folder hop of a resolved path that opens a recall-marked
+    folder before its attributes are rechecked. The recall behaviour of both opens must be measured on a real OneDrive client (#8755)
+    before the release that ships this. Recovery: the plugin kill switch (action search,
+    os windows) turns the search off.
+  tags: [filesystem, search, inventory, extents, version]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: search
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [root, pattern]
+    properties:
+      root:
+        type: string
+        displayName: Search Root
+        description: >
+          The absolute directory to search from, or * alone for every local volume of the device, at most 64 per search. On Linux
+          and macOS a root of / is the whole filesystem and * plans exactly as /. A
+          trailing slash is ignored; empty, . and .. components, a doubled slash and a NUL
+          byte are refused. On Windows the root is a drive path (C:\Users or C:/Users), a
+          volume GUID path (\\?\Volume{guid}\dir) or the label spelling the rows use, /C:/Users/x
+          or /Volume{guid}/dir (no backslash in it), which also names a volume with no drive letter;
+          * is every volume of the host, each searched from its own mount point, with the listing
+          and the query of the volumes under one 10 second budget (an overrun ends the slice with
+          mount_table_unreadable; name one volume as the root to search it); a network (UNC) root is
+          refused with root_unc and
+          any other device or NT-namespace form with root_device_path. A root that is a link,
+          does not exist or is not a directory is refused with its own token (root_is_link,
+          root_not_found, root_not_a_directory).
+        validation:
+          maxLength: 4096
+          pattern: '^(\*$|/|[A-Za-z]:[\\/]|\\\\\?\\[Vv][Oo][Ll][Uu][Mm][Ee]\{)'
+      pattern:
+        type: string
+        displayName: Name Pattern
+        description: >
+          A leaf-name glob (or, with regex "true", a regular expression) matched against each entry
+          name, never the whole path. In a glob * matches any run of characters and ? any one
+          character, and a glob with too few literal characters, too many * or a forbidden byte is
+          refused with its own token, so it cannot be made to match everything. Names compare by the rule of the agent's
+          OS: byte for byte on Linux; on macOS normalised to NFC and case-folded whatever the
+          volume's own rule; on Windows upper-cased by the system's Unicode case mapping. On the
+          NTFS file records the pattern is matched against the one name a file record carries: when it
+          matches, every resolvable name of the file is listed, but a file is not found through another of
+          its hard-link names when the record's own name does not match (about 0.8 % of files on one
+          measured system volume), so a complete answer, empty or not, does not list a file whose only
+          matching name is a hard link other than its record's own name.
+        validation:
+          maxLength: 128
+      kinds:
+        type: string
+        displayName: Entry Kinds
+        description: >
+          What to match: "files" (default), "directories" or "both". A directory match carries
+          no size or time, because the search never opens a directory for its facts.
+        default: "files"
+        validation:
+          enum: ["files", "directories", "both"]
+      regex:
+        type: string
+        displayName: Use Regex
+        description: >
+          "true" reads pattern as a bounded regular expression matched against the whole entry name;
+          "false" (the default) reads it as a glob. Supported: literals, ., ASCII classes, \d \w \s
+          \D \W \S, escaped punctuation, ^ first and $ last, |, ( ) and (?: ), and the repeats * + ?
+          {m} {m,} {m,n} (n at most 255). Anything else is refused with bad_regex, and an expression
+          over 128 bytes or whose compiled program is over 1024 instructions with regex_too_large.
+          Names compare by the same rule as for a glob.
+        default: "false"
+        validation:
+          enum: ["true", "false"]
+      max_depth:
+        type: int32
+        displayName: Maximum Depth
+        description: >
+          Optional. How many levels of folders below the root are entered. A folder one level past it
+          is still matched by name but not entered: it is a depth gap, so the verdict reads partial.
+          With none the search has no bound of its own (61 levels, the deepest a cursor can hold). A
+          depth-limited search of a Windows NTFS volume walks it instead of reading its file records.
+        validation:
+          minimum: 1
+          maximum: 61
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. The root must be this directory or lie under it, judged on the two paths as
+          spelled, on a component boundary and byte for byte: no link is resolved. Otherwise the
+          request is refused with base_dir_outside (bad_base_dir when base_dir is not an absolute
+          path of plain components). A root of * lies under no directory.
+        validation:
+          maxLength: 4096
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same search; leave empty
+          for the first slice. A cursor is valid only in the agent process that issued it, for
+          this root, pattern, kinds, regex, max_depth, base_dir and filters: a token the agent did not issue, and any token
+          from before an agent restart, is refused with bad_cursor before anything is read, and
+          the search starts again without one.
+        validation:
+          maxLength: 65536
+      version:
+        type: string
+        displayName: Declared Version
+        description: >
+          Optional. Keep only files whose own executable header declares a matching version: an
+          optional operator (=, >=, <=, > or <; = is the default) and then 1 to 5 dot-separated
+          decimal components, each at most 4294967295 (10.0.19041, >=2.4). = compares the
+          components given, so 10.0 matches 10.0.19041.1 and not 10.1; the ordered operators
+          compare after zero-padding. The version is the fixed file version of a PE (read on
+          every OS), a Mach-O dylib's current version or its source version, or the dotted
+          numeric tail of an ELF's SONAME (libssl.so.3 declares 3; 1 to 5 components of
+          at most nine digits each, any other tail declares none), so an ELF matches only
+          through a versioned SONAME and one without it (every ordinary ELF executable)
+          declares none. A PE or Mach-O version of all zeros counts as none declared; an ELF
+          SONAME tail of 0 (libfoo.so.0) is the version 0. What a
+          file declares is reported as it says it: the signature is not checked. Needs
+          kinds=files (otherwise filter_kinds). Every name match is opened and its header read,
+          so a narrow root and pattern matter; a file whose header cannot be read to a verdict
+          is a version_unreadable gap, never a silent miss. A value outside this grammar is
+          refused with bad_version.
+        validation:
+          maxLength: 64
+      product:
+        type: string
+        displayName: Declared Product
+        description: >
+          Optional, Windows only. Keep only files whose PE header declares a product name
+          (ProductName of the first version string table) that matches this pattern, compared
+          ASCII-case-insensitively. The pattern is the name pattern language: * matches any run of
+          characters and ? any one character, and every other byte is itself, so a value with no
+          wildcard matches only a product name equal to it, not a fragment of one (*office*
+          matches Microsoft Office Professional). At most 4 *; 1 to 128 bytes of well-formed UTF-8
+          with no control byte (otherwise bad_product). A file whose declared ProductName is over
+          256 bytes cannot be judged and is a version_unreadable gap, never a silent miss. On Linux and macOS the parameter is refused with
+          product_unsupported, never silently matched against nothing. Needs kinds=files
+          (otherwise filter_kinds) and combines with version: a file must satisfy both.
+        validation:
+          maxLength: 128
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [match, extents, version, volume, gap, gaps_dropped, volumes_dropped, coverage, cursor, search]
+        description: 'Row shape discriminator (field 0). Values: match, extents, version (only with a version or product filter), volume, gap, gaps_dropped, volumes_dropped, coverage, cursor and search (the last row of every slice).'
+        example: match
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
+        example: /srv/data/report-2026.pdf
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable; network_mount and private_namespace are reserved and never written by a search; package_files writes network_mount). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason such as ntfs_read_failed (a read of a volume''s NTFS file records failed: the search ended) or device_busy (the device is under load: retry with the same cursor, or with the new one when the slice carries one), a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
+        example: file
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'match: the file identity, device:file id in 16 hex digits each, or "-" when unknown; the key of the extents row. extents: the extent count, or >=<n> when the system cannot count without listing. version: the version the file declares as dot-separated decimals, or "-" when it declares none. volume: complete, partial or not_searched. coverage: prior_gaps=<n>, gaps carried from earlier slices. search: the name rule that ran (bytes on Linux, macos_nfc_casefold_v1 on macOS, windows_upcase_v1 on Windows), or "-" when no pattern was compiled.'
+        example: 00000000000000fd:0000000000a1b2c3
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy, ntfs_read_failed, volume_unreadable, snapshot; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable, mount_table_changed and source_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
+        example: '48213'
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'match: the modification time in seconds since the epoch, or "-" when unknown. version: the product name the file declares (the PE ProductName, escaped like a path; Windows only to filter on), or "-". volume: extents=collected on the row of a unit of the plan (the slice asks for the extents of each matched file there; the answer for each file is its extents row), not_collected on a mount that is refused or not reached; unsupported is reserved and never written by this version. coverage: load_busy=<set>, the device load signals that read busy in this slice (none, all, or names from cpu, disk, memory and battery joined by +). search: q=<8 hex>, a short name for this query that reveals neither the pattern nor the root.'
+        example: '1763251200'
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). version: signature=not_checked, always: every value is declared by the file and none is verified. volume: entries=<n>, the entries visited on the volume (file records, where the volume was searched through them); the volume row of such a search ends entries=<n>,source=ntfs_enum, and a volume row without source= was walked. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed.'
+        example: system
+        platforms: [windows, linux, darwin]
+    aggregation:
+      groupBy:
+        - row_kind
+      operations:
+        - count
+
+  readablePayload: "Search {{root}} for names matching {{pattern}}"
+
+  gather:
+    # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a slice out (issue #8352); the plugin bounds each slice itself.
+    ttlSeconds: 300
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.package_files
+  displayName: Package Files
+  version: 1.0.0
+  description: >
+    Reports where the files of one installed package are on a device, from its dpkg and rpm
+    package databases: each instance of the package name, then every listed regular file that is
+    on disk with its size, modification time and extents. Names, types, sizes, times and extents
+    are all that is returned: files are opened and never read, and no file content is read or
+    hashed. Linux only: on macOS and Windows the answer is a partial coverage row and a search
+    row reading failed with the reason unsupported. One package name per call. A listed path on
+    a filesystem a file search would not walk is a gap and is never opened; links are counted
+    and never followed, except that a top-level bin or lib link reading exactly usr/<same> or
+    /usr/<same> is read as text and the path is looked up under /usr. Directories, links and
+    missing files are counted on the files row. An answer cut by a budget names next_offset on
+    the files row: repeat the call with that offset and the same row's list digest; a package
+    that changed in between answers list_changed, and the caller starts again at offset 0. Every
+    answer ends with a search row. An answer whose search row reads invalid or busy is the
+    search row alone (an internal_error is too); every other answer carries a coverage row, so
+    an empty result is never confusable with a failed or partial one. The coverage verdict is of
+    that one answer, not of earlier offsets: it is not a snapshot of the whole package, so keep
+    every answer's coverage and gap rows. On by default (an operator can switch it off with the
+    plugin kill switch); a non-administrator needs an approval for each call. Stored results are
+    read at Response:Read within the reader's device scope.
+  tags: [filesystem, inventory, packages, extents]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: package_files
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [package]
+    properties:
+      package:
+        type: string
+        displayName: Package Name
+        description: >
+          One package name, exactly as the database spells it (no case folding, no pattern).
+          A dpkg name may carry :<arch> to select one architecture. The name is only compared
+          with names in the databases; it forms no path, query or command. A NUL byte or a name
+          too long is refused with bad_package.
+        validation:
+          maxLength: 256
+      offset:
+        type: string
+        displayName: Resume Offset
+        description: >
+          The next_offset of the previous answer, in decimal digits; leave empty for the first
+          call. A value above 0 needs the list parameter. Anything else is refused with
+          bad_offset, and so is an offset at or past the end of the list.
+        validation:
+          maxLength: 20
+          pattern: '^[0-9]*$'
+      list:
+        type: string
+        displayName: List Digest
+        description: >
+          The list digest of the files row that named next_offset; leave empty for the first
+          call. The agent reads the package's list again on every call and answers
+          list_changed, checking no file, when its digest differs: start again at offset 0.
+          Refused as bad_list unless it is 16 hex digits, and as missing_list when an offset
+          above 0 comes without it.
+        # No pattern on purpose (the agent answers bad_list): tests/test_files_definition.py.
+        validation:
+          maxLength: 16
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [package, match, extents, volume, gap, gaps_dropped, files, coverage, search]
+        description: 'Row shape discriminator (field 0). Values: package (one per instance of the name), match, extents, volume, gap, gaps_dropped, files, coverage and search (the last row of every answer).'
+        example: match
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'package: the package name asked for. match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; a path reached through the merged-usr alias is the path under /usr. extents: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the listed path that was not checked, escaped like a path. gaps_dropped: how many gaps were left out of the answer. files: checked=<n>, the listed paths this answer checked. coverage: complete or partial. search: ok, invalid, busy or failed.'
+        example: /usr/bin/ssh
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'package: the database, dpkg or rpm. match: file. extents: ok, compressed, unsupported or failed, each followed by :<note> when the leg says why. volume: the filesystem type. gap: the cause (name_too_long: the listed path is not an absolute path of plain components within the length and depth bounds, so it was never opened; network_mount or other_device: it is on a mount a file search would not walk, so it was never opened; permission_denied; dir_unreadable: any other failure, or an entry that is no regular file, directory or link). files: found=<n>, the match rows. coverage: slices=<n>. search: the reason, a closed token: none, budget_rows, budget_time, device_busy, cancelled, no_package_database, unsupported, list_changed, a request error (missing_package, bad_package, bad_offset, bad_list, missing_list), a fault (busy, timed_out, rejected, internal_error), mount_table_unreadable, or the database read''s own <source>:<cause> token such as dpkg_updates:locked or pkgdb:timeout.'
+        example: file
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'package: the version (dpkg: the Version field; rpm: [epoch:]version-release), escaped, or "-". match: the file identity, device:file id in 16 hex digits each; the key of the extents row. extents: the extent count, or >=<n> when the system cannot count without listing. volume: complete, partial or not_searched. files: dirs=<n>, listed directories. coverage: prior_gaps=<n>, always 0. search: the name rule, always "-".'
+        example: 00000000000000fd:0000000000a1b2c3
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'package: the architecture, or "-". match: the size in bytes. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none. volume: why the mount was not fully checked (none, budget_rows, budget_time, device_busy, cancelled, or the mount rule that refused /). files: links=<n>, links counted and never followed. coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, always 0.'
+        example: '48213'
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'package: the state (dpkg: the status word, such as installed or half-installed; rpm: installed). match: the modification time in seconds since the epoch. volume: extents=collected on a checked mount, not_collected on a refused one. files: missing=<n>, listed paths that are not on disk. coverage: load_busy=<set>, the device load signals that read busy. search: q=<8 hex>, always "-".'
+        example: '1763251200'
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'package: listed=<n>, the paths the database lists for that instance. match: system, or user for a path under a user profile directory. volume: entries=<n>, the listed paths checked on the mount. files: listed=<n>, the distinct paths of all instances. coverage: load_unchecked=<set>, the load signals that could not be read. search: links_skipped=<n>, the links counted in this answer.'
+        example: system
+        platforms: [windows, linux, darwin]
+      - name: field_7
+        type: string
+        description: 'files: list=<16 hex>, the digest of the instances and the path list this answer read; pass it back as the list parameter. No other row has this field.'
+        example: list=9f2c4a7b1e0d3c58
+        platforms: [windows, linux, darwin]
+      - name: field_8
+        type: string
+        description: 'files: next_offset=<n> when the answer was cut by a budget or a busy device, else next_offset=-. No other row has this field.'
+        example: next_offset=-
+        platforms: [windows, linux, darwin]
+    aggregation:
+      groupBy:
+        - row_kind
+      operations:
+        - count
+
+  readablePayload: "Locate the files of package {{package}}"
+
+  gather:
+    # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a call out (issue #8352); the plugin bounds each call itself.
+    ttlSeconds: 300
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.exists
+  displayName: Check Path Exists
+  version: 0.3.0
+  description: >
+    Check whether a filesystem path exists on the endpoint. Reports
+    the existence, type (file, directory, other), and size. Paths are
+    canonicalized via std::filesystem::canonical() to resolve symlinks.
+    An optional base_dir parameter restricts access to a subtree.
+  tags: [filesystem, diagnostics, compliance]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: exists
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: Path
+        description: The filesystem path to check.
+        validation:
+          maxLength: 4096
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. If set, the path must resolve within this directory.
+          Prevents directory traversal outside the allowed subtree.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: exists
+        type: bool
+        description: Whether the path exists on the endpoint.
+        example: "true"
+        platforms: [windows, linux, darwin]
+      - name: type
+        type: string
+        description: >
+          The kind of filesystem entry found. Only emitted when exists is
+          true.
+        values: [file, directory, other]
+        example: file
+        platforms: [windows, linux, darwin]
+      - name: size
+        type: int64
+        description: >-
+          Size in bytes for a file entry; 0 for a directory or an "other" entry. Only emitted when exists is true. Values: integer (bytes).
+        example: "1405"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Check if path exists: ${path}"
+
+  gather:
+    ttlSeconds: 60
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.list_dir
+  displayName: List Directory Contents
+  version: 0.3.0
+  description: >
+    List the contents of a directory on the endpoint, up to 1000 entries.
+    Reports each entry's filename, type (file, directory, symlink, other),
+    and size. Paths are canonicalized; optional base_dir restricts access.
+  tags: [filesystem, diagnostics, inventory]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: list_dir
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: Directory Path
+        description: The directory to list.
+        validation:
+          maxLength: 4096
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. Restricts access to paths within this directory.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: entry_name
+        type: string
+        description: 'Filename of one directory entry (not a full path). Values: free text.'
+        example: hosts
+        platforms: [windows, linux, darwin]
+      - name: entry_type
+        type: string
+        description: The entry's kind.
+        values: [file, directory, symlink, other]
+        example: file
+        platforms: [windows, linux, darwin]
+      - name: entry_size
+        type: int64
+        description: 'Size in bytes; 0 for directories and symlinks. Values: integer (bytes).'
+        example: "1405"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "List directory: ${path}"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.file_hash
+  displayName: Compute File Hash
+  version: 0.4.0
+  description: >
+    Compute the SHA-256 of one file on the endpoint, read in bounded pieces by
+    the agent. Files larger than 10 GiB are rejected, and a hash not finished
+    within 300 seconds answers timed_out. A link anywhere in the path is
+    refused (on macOS name /private/tmp, not /tmp). Returns the hex digest,
+    algorithm used, and file size in bytes.
+  tags: [filesystem, security, integrity, compliance, ioc]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: file_hash
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: File Path
+        description: The file to hash.
+        validation:
+          maxLength: 4096
+      algorithm:
+        type: string
+        displayName: Hash Algorithm
+        description: The hash algorithm to use.
+        default: "sha256"
+        validation:
+          enum: ["sha256"]
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: hash
+        type: string
+        description: "Hex-encoded digest of the file's contents. Values: free text (hex digest)."
+        example: "9321feab332edbba521c7ea3eb978d9844cb4f62a4730dab9cf60fb79649037d"
+        platforms: [windows, linux, darwin]
+      - name: algorithm
+        type: string
+        description: The hash algorithm actually used.
+        values: [sha256]
+        example: sha256
+        platforms: [windows, linux, darwin]
+      - name: size
+        type: int64
+        description: 'File size in bytes at the time of hashing. Values: integer (bytes).'
+        example: "1405"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Compute ${algorithm} hash of ${path}"
+
+  gather:
+    ttlSeconds: 300
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.read
+  displayName: Read File Contents
+  version: 0.4.0
+  description: >
+    Read lines from a text file on the endpoint with pagination support.
+    Returns lines with 1-based line numbers, total line count, and file
+    size. Binary files are detected and rejected. Maximum file size is
+    100 MB, maximum lines per request is 10000, and a read not finished
+    within 120 seconds answers timed_out. A link anywhere in the path is
+    refused (on macOS name /private/tmp, not /tmp); optional base_dir
+    restricts access.
+  tags: [filesystem, diagnostics, log-analysis]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: read
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: File Path
+        description: The text file to read.
+        validation:
+          maxLength: 4096
+      offset:
+        type: int32
+        displayName: Start Line
+        description: >
+          1-based line number to start reading from. Default: 1.
+        default: 1
+        validation:
+          minimum: 1
+      limit:
+        type: int32
+        displayName: Line Limit
+        description: >
+          Maximum number of lines to return. Default: 100, max: 10000.
+          Out-of-range values are rejected with a 400 by POST /api/instructions/{id}/execute.
+        default: 100
+        validation:
+          minimum: 1
+          maximum: 10000
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: line_number
+        type: int32
+        description: '1-based line number of this returned line. Values: integer.'
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: content
+        type: string
+        description: >-
+          The line's text, with a trailing CRLF's carriage return stripped. Values: free text.
+        example: "# Copyright (c) 1993-2009 Microsoft Corp."
+        platforms: [windows, linux, darwin]
+      - name: total_lines
+        type: int32
+        description: >-
+          Total number of lines in the file, counted past the returned window. Values: integer.
+        example: "37"
+        platforms: [windows, linux, darwin]
+      - name: file_size
+        type: int64
+        description: 'File size in bytes. Values: integer (bytes).'
+        example: "1405"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Read file ${path} (offset=${offset}, limit=${limit})"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.create_temp
+  displayName: Create Temporary File
+  version: 0.3.0
+  description: >
+    Create a secure temporary file on the endpoint with restrictive
+    permissions (mode 0600 on POSIX, owner-only DACL on Windows).
+    The entry is created exclusively, relative to its held parent directory.
+    Optionally deletes the file immediately (persist=false) for use
+    as a unique path generator.
+  tags: [filesystem, admin, staging]
+
+spec:
+  type: action
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: create_temp
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      prefix:
+        type: string
+        displayName: Filename Prefix
+        description: Prefix for the temp file name. Must be a single file name component (no slash or backslash, and no colon on Windows).
+        default: "yuzu-"
+        validation:
+          maxLength: 64
+      suffix:
+        type: string
+        displayName: Filename Suffix
+        description: Suffix/extension for the temp file name. Must be a single file name component (no slash or backslash, and no colon on Windows).
+        default: ".tmp"
+        validation:
+          maxLength: 32
+      directory:
+        type: string
+        displayName: Target Directory
+        description: >
+          Optional. Create the temp file in this directory instead of
+          the system default temp directory. A link anywhere in it is
+          refused.
+        validation:
+          maxLength: 4096
+      persist:
+        type: string
+        displayName: Persist
+        description: >
+          If "true" (default), the file is kept. If "false", the file
+          is deleted after creation (useful for generating unique paths).
+        default: "true"
+        validation:
+          enum: ["true", "false"]
+
+  result:
+    columns:
+      - name: path
+        type: string
+        description: 'Full path to the created temporary file. Values: free text (path).'
+        example: "D:\\yuzu-dev\\tmp\\yuzu-964a901bfe197402d93f51a7653b0697.tmp"
+        platforms: [windows, linux, darwin]
+      - name: persist
+        type: bool
+        description: Echoes the persist parameter — whether the file was kept.
+        example: "true"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Create temporary file (prefix=${prefix}, suffix=${suffix})"
+
+  gather:
+    ttlSeconds: 60
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [endpoint-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.create_temp_dir
+  displayName: Create Temporary Directory
+  version: 0.3.0
+  description: >
+    Create a secure temporary directory on the endpoint with restrictive
+    permissions (mode 0700 on POSIX, owner-only DACL on Windows).
+    Optionally deletes the directory immediately (persist=false) for
+    use as a unique path generator.
+  tags: [filesystem, admin, staging]
+
+spec:
+  type: action
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: create_temp_dir
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      prefix:
+        type: string
+        displayName: Directory Prefix
+        description: Prefix for the temp directory name. Must be a single file name component (no slash or backslash, and no colon on Windows).
+        default: "yuzu-"
+        validation:
+          maxLength: 64
+      directory:
+        type: string
+        displayName: Parent Directory
+        description: >
+          Optional. Create the temp directory inside this parent instead
+          of the system default temp directory. A link anywhere in it is
+          refused.
+        validation:
+          maxLength: 4096
+      persist:
+        type: string
+        displayName: Persist
+        description: >
+          If "true" (default), the directory is kept. If "false", deleted
+          after creation.
+        default: "true"
+        validation:
+          enum: ["true", "false"]
+
+  result:
+    columns:
+      - name: path
+        type: string
+        description: 'Full path to the created temporary directory. Values: free text (path).'
+        example: "D:\\yuzu-dev\\tmp\\yuzu-3849a33da8fc555d407ac0f2c67356f9"
+        platforms: [windows, linux, darwin]
+      - name: persist
+        type: bool
+        description: >
+          Echoes the persist parameter — whether the directory was kept.
+        example: "true"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Create temporary directory (prefix=${prefix})"
+
+  gather:
+    ttlSeconds: 60
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [endpoint-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.get_acl
+  displayName: Get File ACL / Permissions
+  version: 0.3.0
+  description: >
+    Retrieve access control list (ACL) or permissions for a file or
+    directory. On Windows, returns the SDDL representation and individual
+    ACE entries (type, account, access mask, inheritance flags) and a `control` row. On Linux/macOS,
+    returns owner, group and permission mode (rwxrwxrwx) plus the extended
+    ACL: POSIX access and default entries on Linux, allow/deny entries with
+    principal, rights and inheritance flags on macOS.
+  tags: [filesystem, security, compliance, acl]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: get_acl
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: Path
+        description: The file or directory to inspect.
+        validation:
+          maxLength: 4096
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. Restricts access to paths within this directory.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: sddl
+        type: string
+        description: >-
+          Windows-only. SDDL string encoding the owner and DACL. Absent on POSIX. Values: free text (SDDL).
+        example: "O:BAD:AI(A;;FA;;;SY)(A;ID;FA;;;SY)(A;ID;FA;;;BA)"
+        platforms: [windows]
+      - name: ace_type
+        type: string
+        description: >-
+          One access-control-entry row's kind; the plugin emits one ace row per entry on every OS. Windows - allow, deny, allow_conditional, deny_conditional, allow_object, deny_object, other (any other ACE type). macOS - allow or deny. Linux - user, group, mask or other (the POSIX ACL tag).
+        values: [allow, deny, allow_conditional, deny_conditional, allow_object, deny_object, other, user, group, mask]
+        example: allow
+        platforms: [windows, linux, darwin]
+      - name: account
+        type: string
+        description: >-
+          The principal: DOMAIN\account or SID on Windows; <kind>:<name>, <kind>:#<id> or <kind>:<UUID> (unresolved) on macOS, <kind> being user or group; the qualifier name or numeric id, or - for the owner/owning-group/mask/other entries on Linux. Values: free text.
+        example: "NT AUTHORITY\\SYSTEM"
+        platforms: [windows, linux, darwin]
+      - name: access_mask
+        type: string
+        description: "Windows-only. The ACE's access mask, hex-formatted. Values: hex integer, or - for an ACE type the plugin does not decode."
+        example: "0x001f01ff"
+        platforms: [windows]
+      - name: owner
+        type: string
+        description: >-
+          POSIX-only. The file's owning user name, or the numeric uid when it cannot be resolved. Values: free text.
+        example: root
+        platforms: [linux, darwin]
+      - name: group
+        type: string
+        description: >-
+          POSIX-only. The file's owning group name, or the numeric gid when it cannot be resolved. Values: free text.
+        example: wheel
+        platforms: [linux, darwin]
+      - name: permissions
+        type: string
+        description: 'POSIX-only. rwx permission string for owner/group/other. Values: 9-character rwx string.'
+        example: "rw-r--r--"
+        platforms: [linux, darwin]
+      - name: mode
+        type: string
+        description: 'POSIX-only. Octal permission bits. Values: 4-digit octal.'
+        example: "0644"
+        platforms: [linux, darwin]
+      - name: ace_perms
+        type: string
+        description: >-
+          POSIX-only. The ACE's permissions: r/w/x triple on Linux, comma-separated ACL permission names on macOS (- when none). Values: free text.
+        example: "r-x"
+        platforms: [linux, darwin]
+      - name: ace_flags
+        type: string
+        description: >-
+          The ACE's flags, comma-joined, or - when none. Windows - object_inherit, container_inherit, no_propagate, inherit_only, inherited. macOS - inherited, file_inherit, directory_inherit, limit_inherit, only_inherit. Linux - default for an entry of the directory default ACL.
+        values: [object_inherit, container_inherit, no_propagate, inherit_only, inherited, file_inherit, directory_inherit, limit_inherit, only_inherit, default, "-"]
+        example: "-"
+        platforms: [windows, linux, darwin]
+      - name: acl
+        type: string
+        description: >-
+          POSIX-only. Whether the path carries an extended ACL: none, extended, or unsupported (the filesystem cannot carry an ACL, not that none is set). Single-value row.
+        values: [none, extended, unsupported]
+        example: extended
+        platforms: [linux, darwin]
+      - name: acl_flags
+        type: string
+        description: >-
+          macOS-only. ACL-level flags, comma-joined, or - when none. Single-value field of the acl row.
+        values: [no_inherit, defer_inherit, "-"]
+        example: "-"
+        platforms: [darwin]
+      - name: control
+        type: string
+        description: >-
+          Windows-only. DACL control flags from the security descriptor, comma-joined, or - when none. Single-value row.
+        values: [protected, auto_inherited, "-"]
+        example: protected
+        platforms: [windows]
+
+  readablePayload: "Get ACL/permissions for ${path}"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.3.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.get_signature
+  displayName: Check Code Signature
+  version: 0.4.0
+  description: >
+    Verify the code signature of an executable, DLL, or app bundle.
+    On Windows, uses WinVerifyTrust to check the Authenticode signature
+    chain (valid, unsigned, distrusted, untrusted). On macOS, runs
+    `codesign --verify --deep --strict` and reports an honest macOS
+    signature status (valid, unsigned, invalid, unknown) — a different
+    vocabulary from Authenticode, since codesign/Gatekeeper model trust
+    differently than WinVerifyTrust. On macOS, `valid` means the code
+    signature's seal is INTACT (integrity: the binary/bundle is unmodified
+    since signing) — it does NOT mean the signer is trusted, notarized, or
+    accepted by Gatekeeper; an ad-hoc or self-signed binary reports `valid`.
+    This is a weaker assurance than the Windows `valid`, which also validates
+    the certificate chain to a trusted root. Returns error on Linux.
+  tags: [filesystem, security, compliance, authenticode, codesign]
+
+spec:
+  type: question
+  platforms: [windows, darwin]
+
+  execution:
+    plugin: files
+    action: get_signature
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: File Path
+        description: The executable, DLL, or app bundle to verify.
+        validation:
+          maxLength: 4096
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. Restricts access to files within this directory.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: signature_status
+        type: string
+        description: >-
+          Signature verdict. On Windows: valid/unsigned/distrusted/untrusted (Authenticode chain trust). On macOS: valid/unsigned/invalid/unknown — here `valid` means the code signature's seal is intact (INTEGRITY only: unmodified since signing), NOT that the code is trusted or notarized; an ad-hoc/self-signed binary reports `valid`. Values: windows: valid, unsigned, distrusted, untrusted, security_settings_blocked, error_0x<hex>; macos: valid, unsigned, invalid, unknown.
+        example: unsigned
+        platforms: [windows, darwin]
+
+  readablePayload: "Check code signature of ${path}"
+
+  gather:
+    ttlSeconds: 300
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.4.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.find_by_hash
+  displayName: Find File By SHA256 Hash
+  version: 1.0.0
+  description: >
+    Finds the files under one absolute root whose SHA-256 equals the given digest, to sweep for an
+    indicator of compromise or to locate copies of a known file. It is the walk of
+    crossplatform.files.search (the same roots, * included, mounts, volumes, slices, cursor,
+    budgets and coverage rows) with every name-matched regular file read and hashed. No file content
+    is returned. A file over 4 GiB or not hashed within 120 seconds, a file that changed while it was
+    read or could not be read, a link or placeholder, and the agent's own secrets are gap rows, so
+    the verdict reads partial: an answer with no match means not found only when it reads complete.
+    On Windows a file on a volume with no drive letter is not read (hash_unreadable). One call is one
+    slice; repeat it with the cursor row of the previous answer until a slice answers without one.
+    On by default (an operator can switch it off with the plugin kill switch); a non-administrator
+    needs an approval, and over the MCP execute_instruction tool one approval covers the whole
+    search as for search. Stored results are read at Response:Read within the reader's device scope.
+  tags: [filesystem, security, ioc, compliance, hash]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: files
+    action: find_by_hash
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [root, sha256]
+    properties:
+      root:
+        type: string
+        displayName: Search Root
+        description: >
+          The absolute directory to search from, or * alone for every local volume of the device,
+          read exactly as the root of crossplatform.files.search.
+        validation:
+          maxLength: 4096
+          pattern: '^(\*$|/|[A-Za-z]:[\\/]|\\\\\?\\[Vv][Oo][Ll][Uu][Mm][Ee]\{)'
+      sha256:
+        type: string
+        displayName: SHA256 Hash
+        description: >
+          The SHA-256 digest to find, 64 hex digits in either case; anything else is refused with
+          bad_sha256 before anything is read.
+        validation:
+          minLength: 64
+          maxLength: 64
+      pattern:
+        type: string
+        displayName: Name Pattern
+        description: >
+          Optional. Hash only files whose name matches this leaf-name glob, by the pattern rules of
+          crossplatform.files.search; with none, every file under the root is hashed.
+        validation:
+          maxLength: 128
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same search; leave empty for the
+          first slice. A token is refused with bad_cursor, before anything is read, unless this agent
+          process issued it for the same root, pattern and digest.
+        validation:
+          maxLength: 65536
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [match, extents, volume, gap, gaps_dropped, volumes_dropped, coverage, cursor, search]
+        description: 'Row shape discriminator (field 0). The rows are those of crossplatform.files.search; there is no version row. The search row is the last row of every slice.'
+        example: match
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'match: the path of a file with the digest, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents: the file identity. volume: the mount point. gap: the path not searched or not hashed. coverage: complete or partial. cursor: the token to pass back. search: ok, invalid, busy or failed.'
+        example: /srv/data/report-2026.pdf
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'match: file. extents: the extents state. volume: the filesystem type. gap: the cause (the causes of search, and hash_unreadable, hash_too_large, hash_timed_out, hash_busy and reserved; a hash_busy file was not read because another read was still outstanding). coverage: slices=<n>. search: the reason, a closed token (bad_sha256 among them).'
+        example: file
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'match: the file identity, device:file id in 16 hex digits each, or "-"; the key of the extents row. extents: the extent count. volume: complete, partial or not_searched. coverage: prior_gaps=<n>. search: the name rule that ran, or "-".'
+        example: 00000000000000fd:0000000000a1b2c3
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'match: the size in bytes, or "-". extents: the extents, each logical:physical:length:flags. volume: the reason the volume was not fully searched. coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
+        example: '48213'
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'match: the modification time in seconds since the epoch, or "-". volume: extents=collected or not_collected. coverage: load_busy=<set>. search: q=<8 hex>, a short name for this query.'
+        example: '1763251200'
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'match: system, or user for a path under a user profile directory. volume: entries=<n>. coverage: load_unchecked=<set>. search: links_skipped=<n>.'
+        example: system
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Find files with SHA256 {{sha256}} under {{root}}"
+
+  gather:
+    ttlSeconds: 600
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [endpoint-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [files]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.files.get_version_info
+  displayName: Get File Version Info
+  version: 0.5.0
+  description: >
+    Extract version information from an executable or app bundle. On
+    Windows, reads the PE version resource (FileVersion, ProductVersion,
+    and descriptive fields such as CompanyName/FileDescription/ProductName)
+    and returns an error if the file carries no version resource. On
+    macOS, reads CFBundleVersion and CFBundleShortVersionString from the
+    bundle's Info.plist via `plutil -extract ... raw` — plutil handles both
+    binary and XML plists, so this works on any .app regardless of how its
+    Info.plist is encoded — and reports an honest version_status|not_available
+    when the target has no Info.plist or no version keys within it, rather
+    than failing. Returns error on Linux.
+  tags: [filesystem, inventory, compliance]
+
+spec:
+  type: question
+  platforms: [windows, darwin]
+
+  execution:
+    plugin: files
+    action: get_version_info
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [path]
+    properties:
+      path:
+        type: string
+        displayName: File Path
+        description: >
+          The executable, DLL, or app bundle to inspect. On macOS this may
+          be a .app bundle directory or an Info.plist file directly.
+        validation:
+          maxLength: 4096
+      base_dir:
+        type: string
+        displayName: Base Directory
+        description: >
+          Optional. Restricts access to files within this directory.
+        validation:
+          maxLength: 4096
+
+  result:
+    columns:
+      - name: file_version
+        type: string
+        description: >-
+          Windows: PE FileVersion (four-part). macOS: CFBundleVersion, the build number. Absent when not carried by the target. Values: free text (version string).
+        example: "6.2.26100.9278"
+        platforms: [windows, darwin]
+      - name: product_version
+        type: string
+        description: >-
+          Windows: PE ProductVersion (four-part). macOS: CFBundleShortVersionString, the marketing version. Absent when not carried by the target. Values: free text (version string).
+        example: "10.0.26100.9278"
+        platforms: [windows, darwin]
+      - name: company_name
+        type: string
+        description: 'Windows-only. PE CompanyName string resource, when present. Values: free text.'
+        example: "Microsoft Corporation"
+        platforms: [windows]
+      - name: file_description
+        type: string
+        description: >-
+          Windows-only. PE FileDescription string resource, when present. Values: free text.
+        example: Notepad
+        platforms: [windows]
+      - name: internal_name
+        type: string
+        description: 'Windows-only. PE InternalName string resource, when present. Values: free text.'
+        example: Notepad
+        platforms: [windows]
+      - name: original_filename
+        type: string
+        description: >-
+          Windows-only. PE OriginalFilename string resource, when present. Values: free text.
+        example: "NOTEPAD.EXE.MUI"
+        platforms: [windows]
+      - name: product_name
+        type: string
+        description: 'Windows-only. PE ProductName string resource, when present. Values: free text.'
+        example: "Microsoft® Windows® Operating System"
+        platforms: [windows]
+      - name: legal_copyright
+        type: string
+        description: >-
+          Windows-only. PE LegalCopyright string resource, when present. Values: free text.
+        example: "© Microsoft Corporation. All rights reserved."
+        platforms: [windows]
+      - name: version_status
+        type: string
+        description: >
+          macOS-only honest-empty marker: emitted as not_available when the
+          target has no Info.plist or no version keys within it; absent
+          otherwise (Windows never emits this field).
+        values: [not_available]
+        example: not_available
+        platforms: [darwin]
+
+  readablePayload: "Get version info for ${path}"
+
+  gather:
+    ttlSeconds: 300
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.4.0
+    requiredPlugins: [files]
+
+status:
+  phase: active

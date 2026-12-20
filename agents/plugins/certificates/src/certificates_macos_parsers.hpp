@@ -63,7 +63,7 @@ inline bool is_valid_thumbprint(std::string_view s) {
 
 /**
  * Canonicalize a thumbprint to uppercase hex so every downstream comparison
- * against a parsed value (certificates_x509::extract_thumbprint always emits
+ * against a parsed value (cert_x509::extract_thumbprint always emits
  * uppercase) is a plain `==`. The `thumbprint` request parameter is
  * documented as case-insensitive (content/definitions/certificates.yaml) but
  * was compared as-is on both the macOS and Linux paths, so a lowercase

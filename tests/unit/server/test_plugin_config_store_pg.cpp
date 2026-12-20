@@ -512,6 +512,19 @@ TEST_CASE("Kill switch: an action-level row overrides an inherited plugin-level 
     CHECK(entry->action == "audit");
 }
 
+TEST_CASE("Kill switch: an action-level ON under the files plugin-level OFF runs that action alone",
+          "[pg][store][plugin_config][killswitch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
+    Wired w{db.dsn()};
+    REQUIRE(w.store.set_kill_switch("files", "", false, "lockdown", "alice").has_value());
+    REQUIRE(w.store.set_kill_switch("files", "search", true, "search still needed", "alice")
+                .has_value());
+
+    CHECK(w.store.action_allowed("files", "search"));
+    for (const char* action : {"search_dir", "read", "write_content", ""})
+        CHECK_FALSE(w.store.action_allowed("files", action));
+}
+
 TEST_CASE("Wave 7: seed_kill_switch_default_off seeds a disabled plugin-level row",
           "[pg][store][plugin_config][killswitch]") {
     YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
@@ -835,7 +848,7 @@ TEST_CASE("ServerImpl's boot sequence actually calls "
     CHECK(block.find("Wave ") == std::string::npos);
 }
 
-TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for file_search, and the five "
+TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files, and the five "
           "remaining plugin-level seeds are still present and still fail the boot closed — source "
           "tripwire against server.cpp, since a full ServerImpl construction is not practical at the "
           "unit level",
@@ -861,9 +874,9 @@ TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for file_
         seeded[source.substr(quote + 1, name_end - quote - 1)] = source.substr(at, block_end - at);
     }
 
-    // file_search ships ON: a seed that is added back fails this case. An OFF row exists only when
+    // files ships ON: a seed that is added back fails this case. An OFF row exists only when
     // an operator sets it, and nothing here turns one on.
-    CHECK(seeded.find("file_search") == seeded.end());
+    CHECK(seeded.find("files") == seeded.end());
 
     // The five plugins that still start off, each failing the boot closed on a seed error.
     const std::set<std::string> still_off = {"execution_artifacts", "browser_inventory", "privacy_permissions",

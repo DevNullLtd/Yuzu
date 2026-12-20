@@ -68,6 +68,7 @@
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -189,6 +190,12 @@ enum class RenderFault : std::uint8_t {
 /// definition id and the registry version are not in it.
 [[nodiscard]] std::expected<std::string, RenderFault>
 canonical_variable_bytes(const RequestDefinition& def, const VariableValues& values);
+
+/// The values `canonical_variable_bytes` wrote into `bytes`, or nullopt when `bytes` is not exactly
+/// a whole number of (name, type name, value) triples, each field a u32 big-endian length and that
+/// many bytes, with names in strictly increasing order (so no name twice). The type names are read
+/// and dropped: `render` checks every value against the definition again. Pure.
+[[nodiscard]] std::optional<VariableValues> decode_canonical_variables(std::string_view bytes);
 
 /// The encoder dispatch render() goes through, public so a test can sweep every position.
 /// PathSegment: one percent-encoded path segment (encode_path_segment). QueryValue: a

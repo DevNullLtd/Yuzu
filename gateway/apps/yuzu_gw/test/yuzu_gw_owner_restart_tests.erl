@@ -41,6 +41,8 @@ owner_restart_test_() ->
                      fun crashed_owner_sends_disconnected/0}},
       {timeout, 60, {"stream still open: the session is re-established and a command reaches "
                      "the agent, with no reconnect", fun open_stream_is_recovered/0}},
+      {timeout, 60, {"after a restart the registration replay still reads the one stored "
+                     "RegisterRequest", fun restarted_owner_replay_reads_one_copy/0}},
       {timeout, 60, {"a restarted owner keeps the agent's hostname, in its info and in the "
                      "registry row", fun restarted_owner_keeps_hostname/0}},
       {timeout, 60, {"stream gone: DISCONNECTED only, no resurrection, no child left",
@@ -165,6 +167,31 @@ open_stream_is_recovered() ->
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"or-cmd-1">>) > 0 end, ?PROMPT_MS)),
     ?assertEqual([recovered], outcomes()).
 
+%% The RegisterRequest is stored once, in the owner-table row.
+%% A restarted owner re-registers from that row, the registry row still names
+%% it rather than holding a second copy, and the replay reads resolve it to the
+%% request the agent sent; the agent is routable by id throughout.
+restarted_owner_replay_reads_one_copy() ->
+    {ok, _} = application:ensure_all_started(yuzu_gw),
+    Id = <<"or-g2a">>,
+    #{owner := Owner, session := S} = start_relayed(Id),
+    Req = #{info => #{agent_id => Id}},
+    Key = owner_key(S),
+    [Row0] = ets:lookup(yuzu_gw_agents, Id),
+    ?assertEqual({owner, Key}, element(8, Row0)),
+    ?assertEqual([{Id, S, Req}], yuzu_gw_registry:entries_for_sessions([S])),
+    exit(Owner, kill),
+    ?assertEqual(ok, wait_until(fun() -> length(notices(S, 'CONNECTED')) >= 2 end, ?PROMPT_MS)),
+    ?assertMatch([_ | _], presented(Id, S)),
+    {ok, New} = yuzu_gw_registry:lookup(Id),
+    ?assertNotEqual(Owner, New),
+    [Row1] = ets:lookup(yuzu_gw_agents, Id),
+    ?assertEqual({owner, Key}, element(8, Row1)),
+    ?assertEqual(Req, yuzu_gw_agent_sup:owner_register_req(Key)),
+    ?assertEqual([{Id, S, Req}], yuzu_gw_registry:entries_for_sessions([S])),
+    ?assert(lists:member({Id, S, Req}, yuzu_gw_registry:all_register_reqs())),
+    ?assertEqual([recovered], outcomes()).
+
 %% The owner keeps the hostname alone, so a restarted owner must
 %% rebuild it from the owner table's copy of the start arguments. Both the
 %% successor's get_info/1 and the registry row (list_agents/2, which
@@ -246,7 +273,13 @@ mass_crash_escalates() ->
     %% ... and each agent ends consistent: routable with CONNECTED as the last
     %% notice, or unroutable with DISCONNECTED as the last notice and its stream
     %% ended.
-    ?assertEqual(ok, wait_until(fun() -> lists:all(fun consistent/1, Agents) end, 15000)).
+    ?assertEqual(ok, wait_until(fun() -> lists:all(fun consistent/1, Agents) end, 15000)),
+    %% The replay still reads the full stored request of every agent that is
+    %% routable again, through the supervisor that replaced the escalated one.
+    Routable = [A || #{agent := Id} = A <- Agents, yuzu_gw_registry:lookup(Id) =/= error],
+    [?assertEqual([{Id, S, #{info => #{agent_id => Id}}}],
+                  yuzu_gw_registry:entries_for_sessions([S]))
+     || #{agent := Id, session := S} <- Routable].
 
 %% Between the owner's death (the registry drops its session index row at once)
 %% and the restarted owner registering again (after its predecessor's

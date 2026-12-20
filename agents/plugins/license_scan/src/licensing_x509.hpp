@@ -9,7 +9,7 @@
  * is what makes this directly unit-testable (tests/unit/test_licensing_x509.cpp).
  *
  * Plugin-local on purpose: it mirrors the RAII owners and the
- * ASN1_TIME_to_tm recipe of agents/plugins/certificates/src/certificates_x509.hpp
+ * ASN1_TIME_to_tm recipe of agents/shared/cert_x509.hpp
  * (BioPtr/X509Ptr, extract_date) rather than including across plugins, and
  * reuses this plugin's own epoch_from_civil / expiry_wire_from_epoch so the
  * wire value is byte-identical to the previous openssl-CLI path (UTC-midnight

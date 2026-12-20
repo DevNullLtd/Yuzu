@@ -272,6 +272,11 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {GapCause::private_namespace, "private_namespace"},
         {GapCause::name_too_long, "name_too_long"},
         {GapCause::match_cap, "match_cap"},
+        {GapCause::hash_unreadable, "hash_unreadable"},
+        {GapCause::hash_too_large, "hash_too_large"},
+        {GapCause::hash_timed_out, "hash_timed_out"},
+        {GapCause::hash_busy, "hash_busy"},
+        {GapCause::reserved, "reserved"},
     };
     std::set<std::string> gaps;
     for (const auto& [c, token] : causes) {

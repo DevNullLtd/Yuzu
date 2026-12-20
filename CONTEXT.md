@@ -30,6 +30,10 @@ A JSON document of request definitions for the outbound REST engine, embedded at
 
 A stored destination for the outbound REST engine: one public `https` host, how the server authenticates to it, and which request definitions may use it (`docs/outbound-connections.md`).
 
+## Outbound request
+
+One queued call of the outbound REST engine: a request definition, a connection and variable values, held in Postgres with a state, an expiry and an optional caller key that deduplicates it (`docs/outbound-requests.md`). Nothing sends or submits one yet.
+
 ## Scope
 
 The device target expression for an instruction, policy, query, or workflow. Scopes compose filters such as tags, OS, management groups, and prior result sets; they are part of the authorization and audit boundary.

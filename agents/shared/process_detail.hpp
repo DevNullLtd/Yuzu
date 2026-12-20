@@ -13,32 +13,48 @@
  * (read_bytes and write_bytes: block I/O), and the number of names in fd/ (handles). Elevation is the
  * uid pair. arch, integrity_rid, elevated and owner_sid are `unsupported`. When either stat read
  * shows the first thread exiting or exited (state Z or the exiting flag) while others run, resident
- * and private bytes and handles are `unsupported`. A zero handle count is `unsupported` unless the
- * first stat read shows no resident memory. So are the io fields of a live process that has no
- * io file (a kernel without task I/O accounting).
+ * and private bytes and handles are `unsupported` (a first thread that was a zombie already at the
+ * first read is answered through a thread that still runs); an exit of a single-threaded process gives
+ * `exited` for those three unless it was a zombie already at the first read, whose zeroes are
+ * values. A zero handle count is `unsupported` unless the first stat read shows no resident
+ * memory. So are the io fields of a live process that has no io file (a kernel without task I/O
+ * accounting).
  *
  * macOS sources: proc_pid_rusage (start stamp, private bytes = physical footprint, io = disk I/O)
  * and the task and BSD info (ppid, start time, CPU time, resident bytes, threads, state,
  * controlling terminal, real and effective uid, name). handles is the number of open descriptors,
  * counted from the descriptor list and never taken from the table's allocated size. arch comes from
- * the CPU type. session_id, integrity_rid, elevated and owner_sid are `unsupported`. A caller that
- * is not root is refused for other accounts' processes, so those rows are all permission_denied. A
- * zombie answers "no such process" to the task read and is counted in `exited`, not listed.
+ * the CPU type and session_id from getsid (pid 0 has none: getsid(0) is the caller's own session).
+ * integrity_rid, elevated and owner_sid are `unsupported`. When the first
+ * rusage read or the task read answers "no such process" or is refused, the BSD info record is
+ * asked: it gives name, parent, uids, state, terminal and start time, so a zombie is listed (its
+ * task fields `exited`) and another account's process is named where the OS answers. A row neither
+ * read answers carries the refusal in every field. An exit stamp on the first rusage read takes the
+ * zombie route; one that appears only on the closing read drops the row as exited. CPU time is
+ * `unsupported` when the agent itself runs translated: the kernel's ticks are then not in the
+ * timebase the agent is told.
  *
  * Windows sources are in process_detail_win.hpp: one system snapshot (io = every transfer) and
  * limited handle reads for integrity, elevation, owner_sid (the SID of the process token's user; no
- * account name is looked up) and arch. state, controlling_tty and the uids are `unsupported`.
+ * account name is looked up) and arch. state comes from the snapshot's thread records.
+ * controlling_tty and the uids are `unsupported`.
  *
- * Identity: Linux reads stat first and again last; macOS puts its reads between two rusage calls and
- * compares the monotonic start stamps. A closing read that fails is never reported as torn: gone
- * drops the row, anything else keeps it with that cause in every field. Only two readable start
- * times are compared, and a different one drops the row. A row whose identity could not be read
- * carries that read's cause in every field, those otherwise `unsupported` included.
+ * Identity: Linux reads stat first and again last and compares the start times and the names; macOS
+ * puts its reads between two rusage calls and compares the monotonic start stamps, or, where rusage
+ * does not answer, between two BSD info reads and compares their start times. A closing read that
+ * fails is never reported as torn: gone drops the row, anything else keeps it with that cause in
+ * every field. Only two readable start times are compared, and a different one drops the row as
+ * torn. A Linux name that changed under one start time (an execve keeps pid and start time) leaves
+ * the row unidentified, except for a kernel thread, which takes new names and never execs. A row
+ * whose identity could not be read carries that read's cause in every field, those otherwise
+ * `unsupported` included.
  *
  * `listed` is true only when the OS enumeration ran to its end or stopped at the row cap, and it held
- * at least one pid (a real listing holds the caller); otherwise `list_error` is set (the errno on
- * Linux and macOS, always 13 on Windows) and there are NO rows. `truncated` is set only by the row
- * cap.
+ * at least one process (a real listing holds the caller); otherwise there are NO rows, `fault` says
+ * why and `list_error` is the OS error code where a call failed (the errno on Linux and macOS, the
+ * Win32 code on Windows; a malformed Windows snapshot carries 13). `truncated` is set only by the
+ * row cap, and `cut_time_budget` only by the time budget: a listing that was cut is listed, with the
+ * rows read before the cut.
  *
  * A /proc mounted with hidepid=2 or above, read without CAP_SYS_PTRACE, gives a shorter list with
  * nothing refused: that cannot be flagged.
@@ -54,11 +70,13 @@
 #endif
 
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -72,8 +90,10 @@ namespace yuzu::shared {
 enum class FieldCause : std::uint8_t {
     unsupported,       ///< this OS (or this build) has no source for it
     permission_denied, ///< the OS refused this caller
+    resource_exhausted, ///< the agent or the host had no descriptor or memory left for the read
     exited,            ///< the process was gone when this read ran
     oversized,         ///< the answer was larger than the cap
+    budget_exhausted,  ///< the listing's time budget ended before this read did
     unreadable,        ///< any other failure, off-shape text included
 };
 
@@ -117,20 +137,45 @@ struct ProcessDetail {
     Field<std::string> owner_sid; ///< Windows: the SID of the process token's user, S-1-... text
 };
 
+/// Why an answer is not a listing.
+enum class ListFault : std::uint8_t {
+    none,         ///< listed, or no read ran
+    os_error,     ///< an OS call failed: `list_error` is its code
+    empty,        ///< the enumeration ran and held no process
+    malformed,    ///< the OS answer did not parse
+    over_ceiling, ///< the OS answer was larger than the byte ceiling
+    exception,    ///< the read threw
+};
+
 /// Rows are meaningful only when `listed`.
 struct ProcessDetailList {
     bool listed{false};
+    ListFault fault{ListFault::none};
     int list_error{0};
     bool truncated{false};
+    bool cut_time_budget{false}; ///< out_of_time ended the read: processes were not taken
     std::size_t exited{0};  ///< listed pids that were gone: no row
     std::size_t torn{0};    ///< pids that changed identity during the read: no row
     std::size_t refused{0}; ///< reads the OS refused
+    std::size_t unidentified{0}; ///< rows whose identity could not be read: a pid and one cause
     std::vector<ProcessDetail> rows;
 };
 
-enum class RowOutcome { row, exited, torn };
+/// `unidentified` is a row too: a listed pid whose identity read failed.
+enum class RowOutcome { row, unidentified, exited, torn };
 
 inline constexpr std::size_t kMaxProcessDetailRows = 16384;
+
+/// True once three quarters of `deadline`, counted from `started`, have elapsed: the point after
+/// which the reader takes no new process or descriptor, so the partial answer returns inside the
+/// caller's wait instead of being thrown away as TimedOut. Written as `elapsed >= deadline -
+/// deadline / 4`, so it multiplies nothing and no deadline overflows it.
+[[nodiscard]] constexpr bool time_budget_spent(std::chrono::steady_clock::time_point started,
+                                               std::chrono::milliseconds deadline,
+                                               std::chrono::steady_clock::time_point now) noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - started) >=
+           deadline - deadline / 4;
+}
 
 /// What the OS enumeration of pids answered.
 struct PidEnumeration {
@@ -180,18 +225,20 @@ inline RowOutcome settle_unidentified(std::uint32_t pid, FieldCause cause, Proce
     row.pid = pid;
     for_each_field(row, [cause](auto& field) { field = std::unexpected(cause); });
     note_cause(tally, cause);
-    return RowOutcome::row;
+    return RowOutcome::unidentified;
 }
 
-/// The list over an enumeration: `row_of` fills one row per pid. A failed enumeration, or one that
-/// holds no pid, answers not listed with NO rows, whatever pids it returned first.
+/// The list over an enumeration: `row_of` fills one row per pid, and `out_of_time` is asked before
+/// each. A failed enumeration, or one that holds no pid, answers not listed with NO rows, whatever
+/// pids it returned first.
 inline ProcessDetailList assemble_posix_list(
-    const PidEnumeration& pids,
+    const PidEnumeration& pids, const std::function<bool()>& out_of_time,
     const std::function<RowOutcome(std::uint32_t, ProcessDetail&, ProcAccessTally&)>& row_of) {
     ProcessDetailList out;
     // A real listing always holds the caller: an enumeration with no pid is not a listing.
     if (pids.error != 0 || pids.pids.empty()) {
-        out.list_error = pids.error != 0 ? pids.error : EIO;
+        out.fault = pids.error != 0 ? ListFault::os_error : ListFault::empty;
+        out.list_error = pids.error;
         return out;
     }
     out.listed = true;
@@ -199,9 +246,20 @@ inline ProcessDetailList assemble_posix_list(
     ProcAccessTally tally;
     out.rows.reserve(pids.pids.size());
     for (const std::uint32_t pid : pids.pids) {
+        if (out_of_time()) {
+            out.cut_time_budget = true;
+            break;
+        }
         ProcessDetail row;
         switch (row_of(pid, row, tally)) {
         case RowOutcome::row:
+            // The last process can be cut inside its own read, with no further out_of_time check.
+            if (!row.handles && row.handles.error() == FieldCause::budget_exhausted)
+                out.cut_time_budget = true;
+            out.rows.push_back(std::move(row));
+            break;
+        case RowOutcome::unidentified:
+            ++out.unidentified;
             out.rows.push_back(std::move(row));
             break;
         case RowOutcome::exited:
@@ -314,15 +372,21 @@ struct RawRead {
 
 /// The names under /proc/<pid>/fd, counted and never opened.
 struct FdCount {
-    int err{0};
+    int err{0}; ///< errno of the failed open or readdir: `count` is then short
     bool capped{false};
-    bool enumeration_error{false};
+    bool cut{false}; ///< the time budget ended the walk: `count` is short
     std::uint64_t count{0};
 };
 
-struct LinuxProcSource {
+/// The reads of one /proc directory: a process's, or one thread's under its task/.
+struct LinuxThreadSource {
     std::function<RawRead(const char* name, std::size_t cap)> read;
     std::function<FdCount()> count_fds;
+};
+
+struct LinuxProcSource : LinuxThreadSource {
+    /// Optional: a thread of this process that is neither Z nor X, or nothing when none was found.
+    std::function<std::optional<LinuxThreadSource>()> live_thread;
 };
 
 struct LinuxHostFacts {
@@ -336,6 +400,8 @@ inline FieldCause linux_errno_cause(int err) {
         return FieldCause::exited;
     if (proc_access_refused(err))
         return FieldCause::permission_denied;
+    if (err == EMFILE || err == ENFILE || err == ENOMEM)
+        return FieldCause::resource_exhausted;
     return FieldCause::unreadable;
 }
 
@@ -374,6 +440,49 @@ inline ProcState linux_proc_state(char c) {
 
 /// PF_EXITING (<linux/sched.h>) in the stat flags word: the thread has started to exit.
 inline constexpr std::uint64_t kPfExitingFlag = 0x00000004;
+
+/// The thread this stat describes is exiting or has exited.
+inline bool linux_exiting(const proc_perf::LinuxPidStat& stat) {
+    return stat.state == 'Z' || (stat.flags && (*stat.flags & kPfExitingFlag) != 0);
+}
+
+/// The stat describes a kernel thread.
+inline bool linux_kernel_thread(const proc_perf::LinuxPidStat& stat) {
+    return stat.flags && (*stat.flags & proc_perf::detail::kPfKthreadFlag) != 0;
+}
+
+/// What a process whose first thread has exited still holds: memory and descriptors belong to the
+/// threads that run.
+struct LinuxThreadFields {
+    Field<std::uint64_t> resident_bytes = std::unexpected(FieldCause::unsupported);
+    Field<std::uint64_t> private_bytes = std::unexpected(FieldCause::unsupported);
+    Field<std::uint64_t> handles = std::unexpected(FieldCause::unsupported);
+};
+
+/// Those three through `thread`. A read that fails, or that shows this thread going too, leaves its
+/// field `unsupported`.
+inline LinuxThreadFields read_live_thread(const LinuxThreadSource& thread, long page_size) {
+    LinuxThreadFields out;
+    const RawRead read = thread.read("stat", kStatCap);
+    if (read.error != RawRead::Err::none)
+        return out;
+    const auto stat = proc_perf::parse_linux_pid_stat_fields(read.data);
+    if (!stat || linux_exiting(*stat) || !(stat->rss_pages > 0))
+        return out;
+    if (page_size > 0)
+        out.resident_bytes = proc_perf::detail::sat_mul(static_cast<std::uint64_t>(*stat->rss_pages),
+                                                        static_cast<std::uint64_t>(page_size));
+    if (const RawRead status = thread.read("status", kStatusCap); status.error == RawRead::Err::none)
+        detail::set_if(out.private_bytes, parse_linux_status_fields(status.data).rss_anon_bytes);
+    const FdCount fds = thread.count_fds();
+    if (fds.cut)
+        out.handles = std::unexpected(FieldCause::budget_exhausted);
+    else if (fds.capped)
+        out.handles = std::unexpected(FieldCause::oversized);
+    else if (fds.err == 0 && fds.count != 0) // a 0 beside resident memory is a thread that went
+        out.handles = fds.count;
+    return out;
+}
 
 /// One /proc/<pid> row. Each failed read sets only its own fields to the cause of THAT call.
 inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& source,
@@ -461,9 +570,17 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         note_cause(tally, cause);
     } else if (fds.capped) {
         row.handles = std::unexpected(FieldCause::oversized);
-    } else if (!fds.enumeration_error) { // a short count is never a value
+    } else if (fds.cut) {
+        row.handles = std::unexpected(FieldCause::budget_exhausted);
+    } else {
         row.handles = fds.count;
     }
+
+    // Inside the identity bracket, like every other read of the row.
+    std::optional<LinuxThreadFields> thread;
+    if (parsed->state == 'Z' && parsed->num_threads > 1u && source.live_thread)
+        if (const auto live = source.live_thread())
+            thread = read_live_thread(*live, host.page_size);
 
     const RawRead last = source.read("stat", kStatCap);
     if (last.error != RawRead::Err::none)
@@ -474,22 +591,35 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
         return settle_unidentified(pid, FieldCause::unreadable, row, tally);
     if (!same_process(before, after))
         return RowOutcome::torn;
-    // A leader that is exiting or has exited while other threads run, seen in either stat read: its
-    // own files answer 0 or nothing for these three, which says nothing about the process, so they
-    // have no source. The exiting flag is set before memory and descriptors are released, state Z
-    // only after.
-    const auto leader_exiting = [](const proc_perf::LinuxPidStat& s) {
-        return (s.state == 'Z' || (s.flags && (*s.flags & kPfExitingFlag) != 0)) &&
-               s.num_threads > 1u;
-    };
-    if (leader_exiting(*parsed) || leader_exiting(*closing)) {
-        row.resident_bytes = std::unexpected(FieldCause::unsupported);
-        row.private_bytes = std::unexpected(FieldCause::unsupported);
-        row.handles = std::unexpected(FieldCause::unsupported);
+    // An execve keeps the pid and the start time, so reads on either side of one describe two
+    // programs. The process is there, so it is listed, without its fields. A kernel thread takes
+    // new names and never execs. An execve that keeps the name is not detected.
+    if (parsed->name != closing->name &&
+        !(linux_kernel_thread(*parsed) && linux_kernel_thread(*closing)))
+        return settle_unidentified(pid, FieldCause::unreadable, row, tally);
+    // Memory and descriptors are released by an exit: the exiting flag is set before that, state Z
+    // only after. With other threads running, the leader's own files say nothing about the process,
+    // so the three fields have no source. With one thread the reads raced the release, unless it
+    // was a zombie before they began: then its zeroes are values.
+    std::optional<FieldCause> withheld;
+    if ((linux_exiting(*parsed) && parsed->num_threads > 1u) ||
+        (linux_exiting(*closing) && closing->num_threads > 1u))
+        withheld = FieldCause::unsupported;
+    else if ((linux_exiting(*parsed) || linux_exiting(*closing)) &&
+             !(parsed->state == 'Z' && parsed->num_threads == 1u))
+        withheld = FieldCause::exited;
+    if (thread && closing->num_threads > 1u) {
+        row.resident_bytes = thread->resident_bytes;
+        row.private_bytes = thread->private_bytes;
+        row.handles = thread->handles;
+    } else if (withheld) {
+        row.resident_bytes = std::unexpected(*withheld);
+        row.private_bytes = std::unexpected(*withheld);
+        row.handles = std::unexpected(*withheld);
     }
-    // A leader that goes during the count (exit, or execve from another thread) answers 0 too, and
-    // the thread counts need not show it: only a process with no resident memory at the first read
-    // (a zombie, a kernel thread) gives a 0 that is a value.
+    // A thread other than the leader can execve during the count. It takes over the pid and the
+    // start time, the count answers 0 and neither stat read shows an exit, so a 0 is a value only
+    // when the first read shows no resident memory (a zombie, a kernel thread).
     if (row.handles && *row.handles == 0 && parsed->rss_pages != 0)
         row.handles = std::unexpected(FieldCause::unsupported);
     // The process was there before and after the io read, so a missing io file is not an exit: this
@@ -503,29 +633,37 @@ inline RowOutcome assemble_linux_row(std::uint32_t pid, const LinuxProcSource& s
 #if !defined(_WIN32)
 
 /// The names of an open fd/ stream, counted up to `cap` and never opened: the route when the
-/// directory reports no size.
+/// directory reports no size. One process can hold very many descriptors, so `out_of_time` is asked
+/// again before every 64 further names.
 template <typename ReadDirFn = detail::DefaultReadDirFn>
-FdCount count_fd_names(DIR* fds, std::size_t cap,
+FdCount count_fd_names(DIR* fds, std::size_t cap, const std::function<bool()>& out_of_time,
                        ReadDirFn&& readdir_fn = &detail::default_readdir) {
     FdCount out;
     const auto walk = walk_dir_capped(
         fds, cap,
-        [&out](const dirent*) {
+        [&](const dirent*) {
+            if (out.count != 0 && out.count % 64 == 0 && out_of_time()) {
+                out.cut = true;
+                return false;
+            }
             ++out.count;
             return true;
         },
         readdir_fn);
+    if (walk.enumeration_error)
+        out.err = errno != 0 ? errno : EIO; // walk_dir_capped leaves the failing readdir()'s errno
     out.capped = walk.truncated;
-    out.enumeration_error = walk.enumeration_error;
     return out;
 }
 
-/// The source over an open /proc/<pid> directory: every read is relative to that descriptor and
-/// follows no link, so a recycled pid or a planted link cannot redirect it.
-inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
-    LinuxProcSource source;
-    source.read = [pid_dirfd](const char* name, std::size_t cap) {
-        FileRead file = read_file_no_follow_at(pid_dirfd, name, cap);
+/// The reads of an open /proc directory, a process's or one thread's: every read is relative to
+/// that descriptor and follows no link, so a recycled pid or a planted link cannot redirect it.
+/// `owner` keeps the descriptor open as long as the source lives; it is null when the caller does.
+inline LinuxThreadSource bind_proc_reads(int dirfd, std::shared_ptr<const DirOpen> owner,
+                                         std::function<bool()> out_of_time) {
+    LinuxThreadSource source;
+    source.read = [dirfd, owner](const char* name, std::size_t cap) {
+        FileRead file = read_file_no_follow_at(dirfd, name, cap);
         // Anything else (a link, a non-regular file) is `other`, which has no value.
         const auto error = file.error == ReadError::none        ? RawRead::Err::none
                            : file.error == ReadError::oversized ? RawRead::Err::oversized
@@ -533,15 +671,49 @@ inline LinuxProcSource bind_proc_dir(int pid_dirfd) {
                                                                 : RawRead::Err::other;
         return RawRead{error, file.err, std::move(file.data)};
     };
-    source.count_fds = [pid_dirfd] {
-        const DirOpen fds = open_dir_no_follow_at(pid_dirfd, "fd");
+    source.count_fds = [dirfd, owner, out_of_time = std::move(out_of_time)] {
+        const DirOpen fds = open_dir_no_follow_at(dirfd, "fd");
         if (!fds.opened())
             return FdCount{.err = fds.err};
         // Linux 6.2 and later report the number of open descriptors as the directory's size.
         struct stat st {};
         if (::fstat(fds.dir.fd(), &st) == 0 && st.st_size > 0)
             return FdCount{.count = static_cast<std::uint64_t>(st.st_size)};
-        return count_fd_names(fds.dir.get(), kFdCountCap);
+        return count_fd_names(fds.dir.get(), kFdCountCap, out_of_time);
+    };
+    return source;
+}
+
+/// The source over an open /proc/<pid> directory.
+inline LinuxProcSource bind_proc_dir(
+    int pid_dirfd, std::function<bool()> out_of_time = [] { return false; }) {
+    LinuxProcSource source;
+    static_cast<LinuxThreadSource&>(source) = bind_proc_reads(pid_dirfd, nullptr, out_of_time);
+    source.live_thread = [pid_dirfd, out_of_time = std::move(out_of_time)] {
+        std::optional<LinuxThreadSource> found;
+        const DirOpen task = open_dir_no_follow_at(pid_dirfd, "task");
+        if (!task.opened())
+            return found;
+        // At most 64 threads are looked at: a process with more dead ones keeps `unsupported`.
+        (void)walk_dir_capped(task.dir.get(), 64, [&](const dirent* entry) {
+            if (!proc_perf::detail::parse_number<std::uint32_t>(entry->d_name))
+                return true;
+            auto dir = std::make_shared<const DirOpen>(
+                open_dir_no_follow_at(task.dir.fd(), entry->d_name));
+            if (!dir->opened())
+                return true;
+            const int fd = dir->dir.fd();
+            LinuxThreadSource thread = bind_proc_reads(fd, std::move(dir), out_of_time);
+            const RawRead read = thread.read("stat", kStatCap);
+            const auto stat = read.error == RawRead::Err::none
+                                  ? proc_perf::parse_linux_pid_stat_fields(read.data)
+                                  : std::nullopt;
+            if (!stat || linux_exiting(*stat) || stat->state == 'X' || stat->state == 'x')
+                return true;
+            found = std::move(thread);
+            return false;
+        });
+        return found;
     };
     return source;
 }
@@ -583,16 +755,22 @@ PidEnumeration enumerate_proc_pids(DIR* proc, std::size_t max_rows,
 struct MacRusage {
     int err{0};
     std::uint64_t start_abstime{0}, phys_footprint{0}, diskio_read{0}, diskio_written{0};
+    std::uint64_t exit_abstime{0}; ///< non-zero once the process has exited
 };
 
-/// The task and BSD info. No member holds the descriptor table's size: it is the allocated size of
+/// The BSD info record. No member holds the descriptor table's size: it is the allocated size of
 /// the table, not the number of open descriptors.
-struct MacTaskAll {
+struct MacBsd {
     int err{0};
     std::uint32_t ppid{0}, uid{0}, ruid{0}, status{0}, tdev{0};
-    std::uint64_t start_sec{0}, start_usec{0}, resident{0}, total_user{0}, total_system{0};
-    std::int32_t threadnum{0};
+    std::uint64_t start_sec{0}, start_usec{0};
     std::string name;
+};
+
+/// The task and BSD info, in one read.
+struct MacTaskAll : MacBsd {
+    std::uint64_t resident{0}, total_user{0}, total_system{0};
+    std::int32_t threadnum{0};
 };
 
 /// The descriptor list, counted and never read. `count` == `capacity` means the list filled its
@@ -602,9 +780,23 @@ struct MacFdList {
     std::uint32_t count{0}, capacity{0};
 };
 
+/// A size probe of the descriptor list that answered nothing. libproc answers 0 both for a failed
+/// call and for a process that holds no descriptor; errno, cleared before the call, tells them
+/// apart.
+inline MacFdList settle_mac_fd_probe(int size, int err) {
+    if (size == 0 && err == 0)
+        return {.capacity = 1}; // none of one: a list that did not fill
+    return {.err = err != 0 ? err : EIO};
+}
+
 struct MacArch {
     int err{0};
     std::int32_t cputype{0};
+};
+
+struct MacSessionId {
+    int err{0};
+    std::uint32_t id{0};
 };
 
 struct MacProcSource {
@@ -612,12 +804,18 @@ struct MacProcSource {
     std::function<MacTaskAll(std::uint32_t pid)> taskall;
     std::function<MacFdList(std::uint32_t pid)> fds;
     std::function<MacArch(std::uint32_t pid)> arch;
+    std::function<MacBsd(std::uint32_t pid)> bsd = [](std::uint32_t) {
+        return MacBsd{.err = ENOTSUP};
+    };
+    std::function<MacSessionId(std::uint32_t pid)> session; ///< empty: no source
 };
 
 /// mach_timebase_info: CPU times are in mach absolute time units.
 struct MacHostFacts {
     std::uint32_t timebase_numer{0};
     std::uint32_t timebase_denom{0};
+    /// The agent runs under translation: it is told a 1/1 timebase while the kernel counts in its own.
+    bool translated{false};
 };
 
 inline constexpr std::int32_t kMacCpuX86 = 7, kMacCpuArm = 12, kMacCpuX86_64 = 0x01000007,
@@ -665,58 +863,126 @@ inline ProcArch macos_proc_arch(std::int32_t cputype) {
     }
 }
 
-/// One macOS row, every read between two rusage calls.
+namespace detail {
+
+/// The row fields a BSD info record gives.
+inline void set_bsd_fields(const MacBsd& info, ProcessDetail& row) {
+    row.name = proc_perf::sanitize_comm(info.name);
+    row.ppid = info.ppid;
+    const std::uint64_t start_ms = proc_perf::detail::sat_add(
+        proc_perf::detail::sat_mul(info.start_sec, 1000), info.start_usec / 1000);
+    if (start_ms <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        row.start_unix_ms = static_cast<std::int64_t>(start_ms);
+    row.state = macos_proc_state(info.status);
+    row.controlling_tty = info.tdev == kMacNoDevice ? std::uint64_t{0} : std::uint64_t{info.tdev};
+    row.real_uid = info.ruid;
+    row.effective_uid = info.uid;
+}
+
+} // namespace detail
+
+/// One macOS row. Every read lies between two rusage calls or, where the first rusage call does not
+/// answer, between two BSD info reads.
 inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& source,
                                      const MacHostFacts& host, ProcessDetail& row,
                                      ProcAccessTally& tally) {
     const MacRusage first = source.rusage(pid);
-    if (first.err != 0)
-        return settle_unidentified(pid, classify_macos_errno(first.err), row, tally);
-    const MacTaskAll task = source.taskall(pid);
-    if (task.err == ESRCH)
-        return RowOutcome::exited; // a zombie: rusage still answers it, the task read does not
+    std::optional<MacBsd> bsd;
+    MacTaskAll task;
+    if (first.err == 0) {
+        // With an exit stamp the task has been torn down: the process is read as a zombie.
+        if (first.exit_abstime != 0)
+            task.err = ESRCH;
+        else
+            task = source.taskall(pid);
+        if (task.err == ESRCH || task.err == EPERM) // a zombie, or another account's process
+            if (MacBsd answer = source.bsd(pid); answer.err == 0)
+                bsd = std::move(answer);
+        if (task.err == ESRCH && !bsd)
+            return RowOutcome::exited;
+    } else {
+        if (first.err == ESRCH || first.err == EPERM) {
+            MacBsd answer = source.bsd(pid);
+            if (answer.err == ESRCH)
+                return RowOutcome::exited;
+            if (answer.err == 0)
+                bsd = std::move(answer);
+        }
+        if (!bsd)
+            return settle_unidentified(pid, classify_macos_errno(first.err), row, tally);
+        task.err = first.err; // no task read without a stamp: its fields share that answer
+    }
     // Each refusal is counted straight after its read: the closing read can end the row.
     tally.note(task.err);
     const MacFdList fds = source.fds(pid);
     tally.note(fds.err);
     const MacArch arch = source.arch(pid);
     tally.note(arch.err);
-    const MacRusage last = source.rusage(pid);
-    if (last.err != 0)
-        return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
-    if (last.start_abstime != first.start_abstime)
-        return RowOutcome::torn;
+    std::optional<MacSessionId> session;
+    if (source.session && pid != 0) {
+        session = source.session(pid);
+        tally.note(session->err);
+    }
+    if (first.err == 0) {
+        const MacRusage last = source.rusage(pid);
+        if (last.err != 0)
+            return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
+        if (last.start_abstime != first.start_abstime)
+            return RowOutcome::torn;
+        if (last.exit_abstime != 0 && first.exit_abstime == 0)
+            return RowOutcome::exited; // it exited while the row was read
+    } else {
+        const MacBsd last = source.bsd(pid);
+        if (last.err != 0)
+            return settle_unidentified(pid, classify_macos_errno(last.err), row, tally);
+        if (last.start_sec != bsd->start_sec || last.start_usec != bsd->start_usec)
+            return RowOutcome::torn;
+    }
 
     row = ProcessDetail{};
     row.pid = pid;
-    row.start_token = first.start_abstime;
-    row.private_bytes = first.phys_footprint;
-    row.io_read_bytes = first.diskio_read;
-    row.io_write_bytes = first.diskio_written;
-    row.session_id = std::unexpected(FieldCause::unsupported);
+    if (first.err == 0) {
+        row.start_token = first.start_abstime;
+        row.private_bytes = first.phys_footprint;
+        row.io_read_bytes = first.diskio_read;
+        row.io_write_bytes = first.diskio_written;
+    } else {
+        const std::unexpected cause{classify_macos_errno(first.err)};
+        row.start_token = cause;
+        row.private_bytes = cause;
+        row.io_read_bytes = cause;
+        row.io_write_bytes = cause;
+    }
+    if (!session)
+        row.session_id = std::unexpected(FieldCause::unsupported);
+    else if (session->err != 0)
+        row.session_id = std::unexpected(classify_macos_errno(session->err));
+    else
+        row.session_id = session->id;
     row.integrity_rid = std::unexpected(FieldCause::unsupported);
     row.elevated = std::unexpected(FieldCause::unsupported);
     row.owner_sid = std::unexpected(FieldCause::unsupported);
 
     if (task.err != 0) {
-        const FieldCause cause = classify_macos_errno(task.err);
-        row.ppid = std::unexpected(cause);
-        row.start_unix_ms = std::unexpected(cause);
-        row.cpu_time_100ns = std::unexpected(cause);
-        row.resident_bytes = std::unexpected(cause);
-        row.threads = std::unexpected(cause);
-        row.state = std::unexpected(cause);
-        row.controlling_tty = std::unexpected(cause);
-        row.real_uid = std::unexpected(cause);
-        row.effective_uid = std::unexpected(cause);
+        const std::unexpected cause{classify_macos_errno(task.err)};
+        row.cpu_time_100ns = cause;
+        row.resident_bytes = cause;
+        row.threads = cause;
+        if (bsd) {
+            detail::set_bsd_fields(*bsd, row);
+        } else {
+            row.ppid = cause;
+            row.start_unix_ms = cause;
+            row.state = cause;
+            row.controlling_tty = cause;
+            row.real_uid = cause;
+            row.effective_uid = cause;
+        }
     } else {
-        row.name = proc_perf::sanitize_comm(task.name);
-        row.ppid = task.ppid;
-        const std::uint64_t start_ms = proc_perf::detail::sat_add(
-            proc_perf::detail::sat_mul(task.start_sec, 1000), task.start_usec / 1000);
-        if (start_ms <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-            row.start_unix_ms = static_cast<std::int64_t>(start_ms);
-        if (host.timebase_denom != 0)
+        detail::set_bsd_fields(task, row);
+        if (host.translated)
+            row.cpu_time_100ns = std::unexpected(FieldCause::unsupported);
+        else if (host.timebase_denom != 0)
             row.cpu_time_100ns =
                 proc_perf::detail::sat_mul(
                     proc_perf::detail::sat_add(task.total_user, task.total_system),
@@ -725,11 +991,6 @@ inline RowOutcome assemble_macos_row(std::uint32_t pid, const MacProcSource& sou
         row.resident_bytes = task.resident;
         if (task.threadnum >= 0)
             row.threads = static_cast<std::uint32_t>(task.threadnum);
-        row.state = macos_proc_state(task.status);
-        row.controlling_tty =
-            task.tdev == kMacNoDevice ? std::uint64_t{0} : std::uint64_t{task.tdev};
-        row.real_uid = task.ruid;
-        row.effective_uid = task.uid;
     }
 
     if (fds.err != 0) {

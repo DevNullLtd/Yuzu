@@ -40,6 +40,7 @@
 
 #include "certificates_keystore_pkcs.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 
 #include "cert_corpus_fixtures.hpp"
 #include "certificates_keystore_fixtures.hpp"
@@ -101,18 +102,18 @@ bool has_gap(const cd::ParsedFile& f, std::string_view state, std::string_view r
 struct Read {
     cd::ParsedFile file;
     std::size_t derivations = 0;
-    std::optional<ks::KdfBudget::Verdict> refused;
+    sc::BudgetStop refused = sc::BudgetStop::none;
     yuzu::shared::SecretBytes scratch;
 };
 
 Read read_p12(const std::string& bytes, std::function<bool()> stop = {}, const char* operator_password = nullptr) {
-    ks::KdfBudget budget(std::move(stop));
+    auto budget = sc::production_budget({}, std::move(stop));
     Read r;
     auto parsed = ks::parse_pkcs12(bytes, budget, r.scratch, operator_password);
     REQUIRE(parsed.has_value());
     r.file = std::move(*parsed);
     r.derivations = budget.derivations();
-    r.refused = budget.refused();
+    r.refused = budget.stopped();
     return r;
 }
 
@@ -229,11 +230,10 @@ TEST_CASE("pkcs12 budget: an iteration count above the per-call limit is kdf_ove
     const Read ok = read_p12(build_p12("changeit", 1000, {{kLeaf, -1}}));
     CHECK(ok.file.objects.size() == 1);
     CHECK(ok.derivations == 3);
-    const Read over = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations) + 1, {{kLeaf, -1}}));
+    const Read over = read_p12(build_p12("changeit", static_cast<int>(sc::kKdfMaxIterations) + 1, {{kLeaf, -1}}));
     CHECK(has_gap(over.file, "partial", "kdf_over_bound"));
     CHECK(over.derivations == 0);
-    REQUIRE(over.refused.has_value());
-    CHECK(*over.refused == ks::KdfBudget::Verdict::over_bound);
+    CHECK(over.refused == sc::BudgetStop::kdf_call);
 }
 
 TEST_CASE("pkcs12 budget: a PBMAC1 MAC is admitted by its own PBKDF2 count, never by MacData's",
@@ -245,29 +245,29 @@ TEST_CASE("pkcs12 budget: a PBMAC1 MAC is admitted by its own PBKDF2 count, neve
     CHECK(ok.derivations == 3);
     CHECK(ok.file.gaps.empty());
     // the negative: MacData says 1 iteration, the nested PBKDF2 count is past the bound: nothing is derived
-    const Read over = read_p12(build_p12("changeit", -1, {{kLeaf, -1}}, nullptr, static_cast<int>(ks::kKdfMaxIterations) + 1));
+    const Read over = read_p12(build_p12("changeit", -1, {{kLeaf, -1}}, nullptr, static_cast<int>(sc::kKdfMaxIterations) + 1));
     CHECK(has_gap(over.file, "partial", "kdf_over_bound"));
     CHECK(over.derivations == 0);
-    REQUIRE(over.refused.has_value());
-    CHECK(*over.refused == ks::KdfBudget::Verdict::over_bound);
+    CHECK(over.refused == sc::BudgetStop::kdf_call);
 }
 
 TEST_CASE("pkcs12 budget: many encrypted safes below the per-call limit stop at the file's total", "[certificates_keystore][kdf_budget]") {
     // 40 safes of 200,000 iterations, opened with no password (the MAC is the first derivation): the MAC (2,048) and
     // 14 safes fit 3,000,000, the 15th does not
     const Read r = read_p12(build_p12(nullptr, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 200'000, 40}}));
-    CHECK(has_gap(r.file, "partial", "kdf_over_bound"));
+    CHECK(has_gap(r.file, "partial", "resource_exhausted")); // the total ran out: no one derivation was too large
+    CHECK_FALSE(has_gap(r.file, "partial", "kdf_over_bound"));
     CHECK(r.file.objects.size() == 14); // the certificates of the safes already opened are emitted
     CHECK(r.derivations == 1 + 14);     // and no derivation ran after the refusal
-    REQUIRE(r.refused.has_value());
-    CHECK(*r.refused == ks::KdfBudget::Verdict::over_bound);
+    CHECK(r.refused == sc::BudgetStop::kdf_total);
 }
 
 TEST_CASE("pkcs12 budget: the 17th encrypted safe is refused by the safe limit", "[certificates_keystore][kdf_budget]") {
     const Read r = read_p12(build_p12(nullptr, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 1000, 20}}));
-    CHECK(has_gap(r.file, "partial", "kdf_over_bound"));
-    CHECK(r.file.objects.size() == ks::kKdfMaxEncryptedSafes);
-    CHECK(r.derivations == 1 + ks::kKdfMaxEncryptedSafes);
+    CHECK(has_gap(r.file, "partial", "resource_exhausted"));
+    CHECK(r.refused == sc::BudgetStop::kdf_safes);
+    CHECK(r.file.objects.size() == sc::kKdfMaxEncryptedSafes);
+    CHECK(r.derivations == 1 + sc::kKdfMaxEncryptedSafes);
     // the control: exactly the limit is complete
     const Read exact = read_p12(build_p12(nullptr, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 1000, 16}}));
     CHECK(exact.file.objects.size() == 16);
@@ -277,14 +277,15 @@ TEST_CASE("pkcs12 budget: the 17th encrypted safe is refused by the safe limit",
 TEST_CASE("pkcs12 budget: the stop predicate ends the file between two derivations and what was read is kept",
           "[certificates_keystore][kdf_budget]") {
     int asked = 0;
+    // the stop is asked before each derivation and before each bag read: the MAC, then per safe its derivation and its one
+    // bag, so the sixth question is the third safe's derivation
     const Read r = read_p12(build_p12(nullptr, 2048, {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 1000, 5}}),
-                            [&] { return ++asked > 2; }); // true from the third derivation on
+                            [&] { return ++asked > 5; });
     CHECK(has_gap(r.file, "partial", "deadline_exceeded"));
-    CHECK(r.derivations == 2); // the MAC and one safe: nothing derived after the stop
-    CHECK(r.file.objects.size() == 1);
-    CHECK(asked == 3); // asked before each derivation, and not once more after the refusal
-    REQUIRE(r.refused.has_value());
-    CHECK(*r.refused == ks::KdfBudget::Verdict::stopped);
+    CHECK(r.derivations == 3); // the MAC and two safes: nothing derived after the stop
+    CHECK(r.file.objects.size() == 2);
+    CHECK(asked == 6); // and not once more after the refusal
+    CHECK(r.refused == sc::BudgetStop::stop);
 }
 
 TEST_CASE("pkcs12 legacy: a PBES2 safe whose encryption scheme needs the legacy provider is reported, never derived, and a later safe is still read",
@@ -412,28 +413,26 @@ TEST_CASE("pkcs12 budget: three MAC candidates at the per-call limit spend the f
           "[certificates_keystore][kdf_budget]") {
     // the MAC at 1,000,000 iterations: none, empty and the default are each one derivation of that size, which is the
     // whole 3,000,000 of the file; the safe that follows then has nothing left to be derived with
-    const Read r = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations),
+    const Read r = read_p12(build_p12("changeit", static_cast<int>(sc::kKdfMaxIterations),
                                       {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 2048}}));
     CHECK(r.derivations == 3);
-    CHECK(has_gap(r.file, "partial", "kdf_over_bound"));
+    CHECK(has_gap(r.file, "partial", "resource_exhausted"));
     CHECK(r.file.objects.empty());
-    REQUIRE(r.refused.has_value());
-    CHECK(*r.refused == ks::KdfBudget::Verdict::over_bound);
+    CHECK(r.refused == sc::BudgetStop::kdf_total);
     // with an operator password the same file takes four candidates: three spend the file's total and the fourth is
     // refused (the default, last in the order, is never tried), and the safe is never derived
-    const Read with_operator = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations),
+    const Read with_operator = read_p12(build_p12("changeit", static_cast<int>(sc::kKdfMaxIterations),
                                                   {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 2048}}),
                                         {}, op::kWrongPassword);
     CHECK(with_operator.derivations == 3);
-    CHECK(has_gap(with_operator.file, "partial", "kdf_over_bound"));
+    CHECK(has_gap(with_operator.file, "partial", "resource_exhausted"));
     CHECK(with_operator.file.objects.empty());
-    REQUIRE(with_operator.refused.has_value());
-    CHECK(*with_operator.refused == ks::KdfBudget::Verdict::over_bound);
+    CHECK(with_operator.refused == sc::BudgetStop::kdf_total);
     // the control: a MAC at half that count leaves room (at most two derivations of 500,000), and the safe is decrypted
-    const Read fits = read_p12(build_p12("", static_cast<int>(ks::kKdfMaxIterations / 2),
+    const Read fits = read_p12(build_p12("", static_cast<int>(sc::kKdfMaxIterations / 2),
                                          {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 2048}}));
     CHECK(fits.file.objects.size() == 1);
-    CHECK_FALSE(has_gap(fits.file, "partial", "kdf_over_bound"));
+    CHECK(fits.file.gaps.empty());
 }
 
 namespace {
@@ -516,8 +515,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
         c.stamp.mtime_s = 1;
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::now(); };
-    leg.fs.now = leg.now;
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
     std::size_t parses = 0, derivations = 0;
     cd::FileRoot root;
     root.id = "scan:/r";
@@ -525,8 +523,7 @@ TEST_CASE("pkcs12 resume: a resume inside a file parses it again with a fresh bu
     root.root = "/r";
     root.store_id = "/r";
     root.admit = yuzu::certificates_scan::candidate;
-    root.parse = [&](const std::string& name, std::string_view file_bytes) {
-        ks::KdfBudget budget; // what scan_parser builds per call: a fresh one for each parse of a file
+    root.parse = [&](const std::string& name, std::string_view file_bytes, yuzu::shared::cert::Budget& budget) {
         yuzu::shared::SecretBytes scratch;
         auto parsed = yuzu::certificates_scan::parse_scan_file(name, file_bytes, budget, scratch, nullptr);
         ++parses;
@@ -558,7 +555,7 @@ TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a mi
     int parsed = 0;
     // sampled, not every prefix: a cut that still decodes runs the real key derivations, so each cut costs a MAC check
     for (std::size_t cut = 0; cut < whole.size(); cut += whole.size() / 24) {
-        ks::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         if (ks::parse_pkcs12(std::string_view(whole).substr(0, cut), budget, scratch, nullptr))
             ++parsed;
@@ -567,14 +564,14 @@ TEST_CASE("pkcs12 hardening: truncated and corrupted input ends as a gap or a mi
     for (std::size_t at = 0; at < whole.size(); at += 37) {
         std::string flipped = whole;
         flipped[at] = static_cast<char>(flipped[at] ^ 0x5a);
-        ks::KdfBudget budget;
+        auto budget = sc::production_budget({}, {});
         yuzu::shared::SecretBytes scratch;
         (void)ks::parse_pkcs12(flipped, budget, scratch, nullptr);
     }
     // every scratch block the loops held left all zero (a cut or flipped file mostly ends before a safe is decrypted)
     CHECK(yuzu::test::WipeProbe::every_record_zero());
     // the control: the whole file reads
-    ks::KdfBudget budget;
+    auto budget = sc::production_budget({}, {});
     yuzu::shared::SecretBytes scratch;
     const auto ok = ks::parse_pkcs12(whole, budget, scratch, nullptr);
     REQUIRE(ok.has_value());
@@ -603,23 +600,27 @@ TEST_CASE("pkcs12 key answer: a key bag with no localKeyID, a safe of another ty
     CHECK(has_gap(enveloped.file, "partial", "format_unsupported"));
 }
 
-TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the cap is complete", "[certificates_keystore][pkcs12][cap]") {
-    const int cap = static_cast<int>(cd::kMaxCertsPerContainer);
+TEST_CASE("pkcs12 cap: the certificate cap holds across safes as the file's budget, and exactly the cap is complete",
+          "[certificates_keystore][pkcs12][cap][budget]") {
+    const int cap = static_cast<int>(sc::kMaxCertsPerSource);
     // the control: exactly the cap in one safe is complete and every key answer is `none`
     SafeSpec exact{kLeaf, -1};
     exact.bags = cap;
     const Read at_cap = read_p12(build_p12("changeit", 2048, {exact}));
-    CHECK(at_cap.file.objects.size() == cd::kMaxCertsPerContainer);
-    CHECK_FALSE(has_gap(at_cap.file, "partial", "walk_budget"));
+    CHECK(at_cap.file.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(at_cap.file.gaps.empty());
+    CHECK(at_cap.refused == sc::BudgetStop::none);
     CHECK(at_cap.file.objects.at(0).key_association == "none");
-    // one more is left out, the file says so, and no key answer claims `none` for what was never read
+    // one more is left out, the file says so with the budget's reason, and no key answer claims `none` for what was never read
     SafeSpec over{kLeaf, -1};
     over.bags = cap + 1;
     SafeSpec key_after{kCa, -1};
     key_after.key_bag = true; // a key safe the capped walk never reaches
     const Read capped = read_p12(build_p12("changeit", 2048, {over, key_after}));
-    CHECK(capped.file.objects.size() == cd::kMaxCertsPerContainer);
-    CHECK(has_gap(capped.file, "partial", "walk_budget"));
+    CHECK(capped.file.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(has_gap(capped.file, "partial", "resource_exhausted"));
+    CHECK_FALSE(has_gap(capped.file, "partial", "walk_budget"));
+    CHECK(capped.refused == sc::BudgetStop::objects);
     CHECK(capped.file.objects.at(0).key_association == "unknown");
     // the cap is for the whole file, not each safe: 4095 and 2 certificates in two encrypted safes emit 4096, not 4097
     SafeSpec big{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC};
@@ -627,13 +628,50 @@ TEST_CASE("pkcs12 cap: the certificate cap holds across safes and exactly the ca
     SafeSpec small{kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC};
     small.bags = 2;
     const Read two_safes = read_p12(build_p12("changeit", 2048, {big, small}));
-    CHECK(two_safes.file.objects.size() == cd::kMaxCertsPerContainer);
-    CHECK(has_gap(two_safes.file, "partial", "walk_budget"));
+    CHECK(two_safes.file.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(has_gap(two_safes.file, "partial", "resource_exhausted"));
+    CHECK_FALSE(has_gap(two_safes.file, "partial", "walk_budget"));
     // the control: 4095 and 1 fit exactly and are complete
     small.bags = 1;
     const Read fits = read_p12(build_p12("changeit", 2048, {big, small}));
-    CHECK(fits.file.objects.size() == cd::kMaxCertsPerContainer);
-    CHECK_FALSE(has_gap(fits.file, "partial", "walk_budget"));
+    CHECK(fits.file.objects.size() == sc::kMaxCertsPerSource);
+    CHECK(fits.file.gaps.empty());
+}
+
+TEST_CASE("pkcs12 budget: a plaintext safe with no MAC is read under the file's budget, and a stopped or an exhausted one ends it with its reason",
+          "[certificates_keystore][pkcs12][budget]") {
+    SafeSpec plain{kLeaf, -1};
+    plain.bags = 3;
+    const std::string file = build_p12(nullptr, 2048, {plain});
+    yuzu::shared::SecretBytes scratch;
+    // the control: three certificates, three bags, nothing refused
+    auto open = sc::production_budget({}, {});
+    const auto whole = ks::parse_pkcs12(file, open, scratch, nullptr);
+    REQUIRE(whole.has_value());
+    CHECK(whole->objects.size() == 3);
+    CHECK(whole->gaps.empty());
+    // the action's stop already raised: no bag is read, no object stands, and the reason is the deadline
+    auto stopped = sc::production_budget({}, [] { return true; });
+    const auto cut = ks::parse_pkcs12(file, stopped, scratch, nullptr);
+    REQUIRE(cut.has_value());
+    CHECK(cut->objects.empty());
+    CHECK(has_gap(*cut, "partial", "deadline_exceeded"));
+    CHECK(stopped.stopped() == sc::BudgetStop::stop);
+    // a budget with room for two certificates: two are delivered, the third is refused and the reason is resource_exhausted
+    auto two = sc::budget_with_cap(2);
+    const auto part = ks::parse_pkcs12(file, two, scratch, nullptr);
+    REQUIRE(part.has_value());
+    CHECK(part->objects.size() == 2);
+    CHECK(has_gap(*part, "partial", "resource_exhausted"));
+    CHECK(two.stopped() == sc::BudgetStop::objects);
+    // and one with no nested read left reads nothing at all
+    sc::BudgetLimits none;
+    none.steps = 0;
+    sc::Budget no_steps(none, {}, std::nullopt, {});
+    const auto empty = ks::parse_pkcs12(file, no_steps, scratch, nullptr);
+    REQUIRE(empty.has_value());
+    CHECK(empty->objects.empty());
+    CHECK(has_gap(*empty, "partial", "resource_exhausted"));
 }
 
 TEST_CASE("pkcs12 certificates of another type: an sdsi certificate bag is a gap, never a clean empty answer",
@@ -665,7 +703,7 @@ TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusa
         const void* block = nullptr;
         std::size_t cap = 0;
         {
-            ks::KdfBudget budget;
+            auto budget = sc::production_budget({}, {});
             yuzu::shared::SecretBytes scratch;
             REQUIRE(ks::parse_pkcs12(whole, budget, scratch, nullptr).has_value());
             REQUIRE(scratch.size() > 100); // the control: it held the decrypted safe
@@ -680,7 +718,7 @@ TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusa
         const void* block = nullptr;
         std::size_t cap = 0;
         {
-            ks::KdfBudget budget([asked = 0]() mutable { return ++asked >= 3; });
+            auto budget = sc::production_budget({}, [asked = 0]() mutable { return ++asked >= 3; });
             yuzu::shared::SecretBytes scratch;
             (void)ks::parse_pkcs12(whole, budget, scratch, nullptr);
             block = scratch.data();
@@ -696,7 +734,7 @@ TEST_CASE("pkcs12 wipe: the scratch block is wiped after a normal exit, a refusa
         const void* block = nullptr;
         std::size_t cap = 0;
         try {
-            ks::KdfBudget budget([asked = 0]() mutable -> bool {
+            auto budget = sc::production_budget({}, [asked = 0]() mutable -> bool {
                 if (++asked == 3)
                     throw std::runtime_error("stop");
                 return false;
@@ -769,7 +807,7 @@ TEST_CASE("pkcs12 wipe: cleanse_safes zeroes the octets of every plaintext safe 
     CHECK(plaintext[0]->length > 100);
     CHECK(all_zero_octets(plaintext[0]));
     // a refused file is still a gap with nothing delivered (it asserts the gap, not the cleanse on that exit)
-    const Read refused = read_p12(build_p12("changeit", static_cast<int>(ks::kKdfMaxIterations) + 1, {{kLeaf, -1}}));
+    const Read refused = read_p12(build_p12("changeit", static_cast<int>(sc::kKdfMaxIterations) + 1, {{kLeaf, -1}}));
     CHECK(has_gap(refused.file, "partial", "kdf_over_bound"));
     CHECK(refused.file.objects.empty());
 }
@@ -886,15 +924,14 @@ TEST_CASE("pkcs12 operator password: every attempt is charged to the budget befo
     CHECK(has_gap(stopped.file, "partial", "deadline_exceeded"));
     CHECK(stopped.derivations == 0);
     // an iteration count over the per-call limit: refused for the delivered password too, nothing derived
-    const Read over = read_p12(build_p12(op::kPassword, static_cast<int>(ks::kKdfMaxIterations) + 1, {{kLeaf, -1}}), {},
+    const Read over = read_p12(build_p12(op::kPassword, static_cast<int>(sc::kKdfMaxIterations) + 1, {{kLeaf, -1}}), {},
                                op::kPassword);
     CHECK(has_gap(over.file, "partial", "kdf_over_bound"));
     CHECK(over.derivations == 0);
-    REQUIRE(over.refused.has_value());
-    CHECK(*over.refused == ks::KdfBudget::Verdict::over_bound);
+    CHECK(over.refused == sc::BudgetStop::kdf_call);
 }
 
-TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and after a throw while the delivered password is live",
+TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and after a stop that throws while the delivered password is live",
           "[certificates_keystore][wipe][operator]") {
     const std::vector<SafeSpec> safes = {{kLeaf, NID_pbe_WithSHA1And3_Key_TripleDES_CBC},
                                          {kCa, NID_pbe_WithSHA1And3_Key_TripleDES_CBC}};
@@ -912,18 +949,19 @@ TEST_CASE("pkcs12 operator password: scratch is wiped after a normal exit and af
         }
         CHECK(yuzu::test::WipeProbe::wiped_once(block, cap));
     }
-    // the stop throws at its third ask: the MAC (delivered password) and the first safe were derived, the second throws
+    // the stop throws at its third ask: the MAC (delivered password) and the first safe were derived, the second ask is a stop
     const yuzu::test::WipeProbe probe;
     const void* block = nullptr;
     std::size_t cap = 0;
     {
-        ks::KdfBudget budget([asked = 0]() mutable -> bool {
+        auto budget = sc::production_budget({}, [asked = 0]() mutable -> bool {
             if (++asked == 3)
                 throw std::runtime_error("stop");
             return false;
         });
         yuzu::shared::SecretBytes scratch;
-        CHECK_THROWS_AS(ks::parse_pkcs12(bytes, budget, scratch, op::kPassword), std::runtime_error);
+        CHECK_NOTHROW(ks::parse_pkcs12(bytes, budget, scratch, op::kPassword)); // a stop that throws is contained in the budget
+        CHECK(budget.stopped() == sc::BudgetStop::stop);
         CHECK(budget.derivations() == 2);
         CHECK(scratch.size() > 100); // the control: the first safe had been held in it
         block = scratch.data();

@@ -379,8 +379,8 @@ TEST_CASE("file_search execute_search contains a slice that throws under sustain
     int rc = -1;
     try {
         rc = yuzu::file_search::execute_search(ctx, "search", "/", "yuzu-fs-control-*.bin", "", "",
-                                               &yuzu::shared::file_search::byte_exact, &oom_slice, {},
-                                               "linux:file_search:exception");
+                                               &yuzu::shared::file_search::byte_exact, &oom_slice,
+                                               {}, "linux:files:exception");
     } catch (...) {
         escaped = true;
     }
@@ -411,8 +411,8 @@ TEST_CASE("file_search execute_search never rewrites a written answer when its a
     int rc = -1;
     try {
         rc = yuzu::file_search::execute_search(ctx, "search", "/", "yuzu-fs-control-*.bin", "", "",
-                                               &yuzu::shared::file_search::byte_exact, slice, throwing_hook,
-                                               "linux:file_search:exception");
+                                               &yuzu::shared::file_search::byte_exact, slice,
+                                               throwing_hook, "linux:files:exception");
     } catch (...) {
         escaped = true;
     }

@@ -536,6 +536,51 @@ TEST_CASE("POST /api/v1/bundles holds a service-scoped token to the ITServiceOwn
     }
 }
 
+TEST_CASE("POST /api/v1/bundles: the dry run answers the two four-eyes reasons by cause, the "
+          "unreadable-state one retryable with retry_after_ms 5000, and sends nothing",
+          "[pg][bundle][rest][four_eyes]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    struct Row {
+        Reason reason;
+        int status;
+        const char* token;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {Reason::SecondPersonRequired, 403, "second_person_required", false},
+        {Reason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
+    };
+    for (const auto& row : rows) {
+        INFO(row.token);
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        BundleHarness h(pool);
+        h.real_authorizer = [&row](const yuzu::server::DispatchCaller&, std::string_view,
+                                   std::string_view)
+            -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+            return std::unexpected(yuzu::server::detail::DispatchDenial{
+                row.reason, "Execution", yuzu::server::authz::Operation::Execute});
+        };
+        int status = 0;
+        const auto j = h.post(
+            "/api/v1/bundles",
+            R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"}]})", status);
+        CHECK(status == row.status);
+        REQUIRE(j.contains("error"));
+        CHECK(j["error"]["reason"] == row.token);
+        if (row.retryable)
+            CHECK(j["error"]["retry_after_ms"] == 5000);
+        else
+            CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK_FALSE(j["error"].contains("permission"));
+        CHECK(h.calls.empty());
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].verb == "bundle.dispatch");
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail.find(std::string("reason=") + row.token) != std::string::npos);
+    }
+}
+
 TEST_CASE("POST /api/v1/bundles denies an out-of-scope target agent, no dispatch (K-R6-01)",
           "[pg][bundle][rest][scope]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

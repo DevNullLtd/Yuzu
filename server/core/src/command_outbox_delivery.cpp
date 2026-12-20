@@ -506,8 +506,8 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     // #2673: a target list that could not be read reached nobody for a reason that can clear,
     // like the three below: re-drive it, never settle it as "no agents reached".
     //
-    // ADR-3011: a chokepoint denial that is a failed READ of the secret store
-    // (`zero_reach_denial(...).retryable`, today `secret_unavailable` only) is the same kind of
+    // ADR-3011: a chokepoint denial that is a failed READ (`zero_reach_denial(...).retryable`,
+    // today `secret_unavailable` and the four-eyes `four_eyes_state_unknown`) is the same kind of
     // transient: the schedule's stored parameters name a secret the creator was allowed to name
     // at arming (`schedule_arming_permitted` judges the same escalated securable), and the store
     // being down at THIS tick says nothing about the occurrence. It is re-driven with back-off
@@ -537,13 +537,18 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                                         ? std::string(detail::to_string(outcome.denied->reason))
                                         : "target_resolution_failed"}})
                 .increment();
+        // The retryable denial is named by its own reason token (a closed set), never by one
+        // cause: today it is a secret that could not be read or the four-eyes state.
+        const std::string why =
+            outcome.containment_unreadable ? "containment unreadable"
+            : outcome.route_unreadable     ? "gateway route directory unreadable"
+            : outcome.resolution_failed    ? "target list unreadable"
+            : denial_retryable
+                ? "dispatch denied, retryable (" +
+                      std::string(detail::to_string(outcome.denied->reason)) + ")"
+                : "agent presence unreadable (per-OS kill switch set)";
         spdlog::warn("command_outbox_delivery: occurrence '{}' {} — rescheduling",
-                     c.occurrence_id,
-                     outcome.containment_unreadable ? "containment unreadable"
-                     : outcome.route_unreadable     ? "gateway route directory unreadable"
-                     : outcome.resolution_failed    ? "target list unreadable"
-                     : denial_retryable ? "dispatch denied, retryable (a secret could not be read)"
-                                        : "agent presence unreadable (per-OS kill switch set)");
+                     c.occurrence_id, why);
         // R4 (#3678): when THIS call wrote the stamp and the attempt provably reached no agent
         // (`sent == 0`), no earlier attempt can have sent either, so the stamp guards nothing:
         // clear it in the same fenced write and let the next attempt re-stamp. Otherwise a row

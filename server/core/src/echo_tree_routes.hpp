@@ -227,6 +227,14 @@ public:
     using DenialStatusFn = std::function<int(const ConfinedDispatchOutcome&)>;
     void set_denial_status_fn(DenialStatusFn fn) { denial_status_fn_ = std::move(fn); }
 
+    /// The cause wording ("message. remediation", shared with the other surfaces) of a refusal
+    /// that is NOT a grant verdict (the two four-eyes reasons), so the push does not say "Not
+    /// permitted" about a caller who holds every grant. Returns an empty string for a grant
+    /// verdict, which keeps the "Not permitted: <reason>" sentence. Injected for the same reason
+    /// as `DenialStatusFn`; server.cpp binds it. Unset = the "Not permitted" sentence.
+    using DenialTextFn = std::function<std::string(const ConfinedDispatchOutcome&)>;
+    void set_denial_text_fn(DenialTextFn fn) { denial_text_fn_ = std::move(fn); }
+
     /// The result polls (`/result`, `/device-net`, `/capture-sources/load`) read a stored row only
     /// for a command id whose SERVER dispatch record names the plugin and the action THAT card
     /// dispatched (echo/sql for the tree and the DNS/ARP panels, echo/status and echo/compatibility
@@ -393,6 +401,7 @@ private:
     yuzu::MetricsRegistry* metrics_{nullptr};
     AuditAsSessionFn audit_as_session_fn_;
     DenialStatusFn denial_status_fn_;
+    DenialTextFn denial_text_fn_;
     CommandRecordLookupFn command_record_fn_;               // see set_command_record_fn
     SessionRecordOwnerAdmitsFn record_owner_admits_fn_;     // see set_record_owner_admits_fn
     live::PollRecordDegradeFn poll_record_degrade_fn_;      // see set_poll_record_degrade_fn

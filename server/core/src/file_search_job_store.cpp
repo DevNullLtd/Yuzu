@@ -459,11 +459,13 @@ FileSearchJobStore::get_job_view(const std::string& job_id) {
 std::expected<FileSearchJobStore::ResultsPage, FileSearchJobStore::StoreReadError>
 FileSearchJobStore::read_results_page(const std::string& job_id,
                                       const std::optional<ResultsCursor>& after, int limit,
-                                      std::size_t max_row_bytes) {
+                                      std::size_t max_row_bytes, const authz::VisibleSet& devices) {
     if (!open_) {
         note_degrade(Dir::read, kReasonNotOpen);
         return std::unexpected(StoreReadError::store_not_open);
     }
+    if (devices && devices->empty())
+        return ResultsPage{}; // visible to no one: nothing to ask the database
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease) {
         note_degrade(Dir::read, kReasonPoolTimeout);
@@ -475,15 +477,26 @@ FileSearchJobStore::read_results_page(const std::string& job_id,
     max_row_bytes = std::max(max_row_bytes, file_search_job::kMaxMatchRowBytes);
     // ONE statement, so the page is one snapshot. `dev` takes the devices from the cursor's device
     // on, `entry` joins each to its match rows after the cursor (a device with none is one entry
-    // with a NULL row) and cuts at limit + 1 entries, so the caller can tell a last page from a full
-    // one. The only device candidate the join can drop is the cursor's own, once it has nothing
-    // after the cursor, so limit + 2 candidates always leave limit + 1 entries when that many
-    // exist. The outer SELECT keeps the entries whose running stored-row bytes stay within the cap:
-    // a prefix, since the running sum only grows. $2 is the cursor's device ('' = the first page)
-    // and $3 its last served seq (-1 = none).
-    static constexpr const char* kPageSql =
+    // with a NULL row) and cuts at limit + 1 entries, so the caller can tell a last page from a
+    // full one. The only device candidate the join can drop is the cursor's own, once it has
+    // nothing after the cursor, so limit + 2 candidates always leave limit + 1 entries when that
+    // many exist. The outer SELECT keeps the entries whose running stored-row bytes stay within the
+    // cap: a prefix, since the running sum only grows. $2 is the cursor's device ('' = the first
+    // page) and $3 its last served seq (-1 = none). A device scope ($6) is applied to `dev`, so the
+    // cursor, the limit and `more` are all computed inside it.
+    std::vector<std::string> params{job_id, after ? after->agent_id : std::string(),
+                                    std::to_string(after ? after->after_seq : -1),
+                                    std::to_string(limit), std::to_string(max_row_bytes)};
+    std::string scope_clause;
+    if (devices) {
+        const std::vector<std::string_view> ids(devices->begin(), devices->end());
+        params.push_back(pg::to_text_array(ids));
+        scope_clause = "AND agent_id = ANY($6::text[]) ";
+    }
+    const std::string page_sql =
         "WITH dev AS (SELECT agent_id, state, left(reason, 256) AS reason, coverage, matches, "
-        "row_capped FROM file_search_job_store.job_device WHERE job_id = $1 AND agent_id >= $2 "
+        "row_capped FROM file_search_job_store.job_device WHERE job_id = $1 AND agent_id >= $2 " +
+        scope_clause +
         "ORDER BY agent_id LIMIT $4::int + 2), "
         "entry AS (SELECT dev.*, m.seq, m.\"row\", coalesce(octet_length(m.\"row\"), 0) AS len "
         "FROM dev LEFT JOIN file_search_job_store.job_match m ON m.job_id = $1 "
@@ -494,10 +507,7 @@ FileSearchJobStore::read_results_page(const std::string& job_id,
         "FROM (SELECT entry.*, sum(len) OVER (ORDER BY agent_id, seq) AS run, "
         "count(*) OVER () AS fetched FROM entry) t "
         "WHERE run <= $5::bigint ORDER BY agent_id, seq";
-    const std::vector<std::string> params{job_id, after ? after->agent_id : std::string(),
-                                          std::to_string(after ? after->after_seq : -1),
-                                          std::to_string(limit), std::to_string(max_row_bytes)};
-    pg::PgResult res = pg::exec_params(lease.get(), kPageSql, params);
+    pg::PgResult res = pg::exec_params(lease.get(), page_sql.c_str(), params);
     if (!checked(Dir::read, "read_results_page", res))
         return std::unexpected(StoreReadError::query_error);
     const int rows = PQntuples(res.get());

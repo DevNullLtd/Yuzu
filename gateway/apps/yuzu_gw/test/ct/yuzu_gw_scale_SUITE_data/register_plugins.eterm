@@ -68,7 +68,7 @@
   #{name => <<"execution_artifacts"/utf8>>, version => <<"1.0.0"/utf8>>,
     description => <<"Windows execution-evidence sources: ShimCache, Amcache InventoryApplicationFile, and Prefetch. Forensics-gated, single-target, default-off"/utf8>>,
     capabilities => [<<"shimcache"/utf8>>, <<"amcache"/utf8>>, <<"prefetch"/utf8>>]},
-  #{name => <<"filesystem"/utf8>>, version => <<"0.4.0"/utf8>>,
+  #{name => <<"files"/utf8>>, version => <<"0.4.0"/utf8>>,
     description => <<"Filesystem operations — exists, list_dir, file_hash, search_dir, text ops (admin-only)"/utf8>>,
     capabilities => [<<"exists"/utf8>>, <<"list_dir"/utf8>>, <<"file_hash"/utf8>>, <<"create_temp"/utf8>>, <<"create_temp_dir"/utf8>>, <<"read"/utf8>>, <<"get_acl"/utf8>>, <<"get_signature"/utf8>>, <<"find_by_hash"/utf8>>, <<"search_dir"/utf8>>, <<"get_version_info"/utf8>>, <<"search"/utf8>>, <<"replace"/utf8>>, <<"write_content"/utf8>>, <<"append"/utf8>>, <<"delete_lines"/utf8>>]},
   #{name => <<"filesystem_posture"/utf8>>, version => <<"1.0.0"/utf8>>,

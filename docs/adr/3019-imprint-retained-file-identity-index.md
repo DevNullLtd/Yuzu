@@ -17,7 +17,7 @@ builds-on: >-
   ADR-3006 (plugin enablement defaults), ADR-3008 (bounded OS calls in agent core), ADR-3009 (capabilities of the packaged Linux agent),
   ADR-0033 (access-control spine)
 related: ["3007-os-activated-read-helpers", "3010-on-demand-certificate-discovery", "0016-agent-daily-sync-framework"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/echo/README.md", "docs/agent-privilege-model.md"]
+context-refs: ["agents/plugins/files/README.md", "agents/plugins/echo/README.md", "docs/agent-privilege-model.md"]
 ---
 
 # ADR-3019: Imprint — a retained file identity index on every device

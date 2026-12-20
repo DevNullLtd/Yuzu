@@ -66,7 +66,7 @@
 #include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "command_capability.hpp"
 #include "dispatch_caller.hpp"
@@ -454,13 +454,13 @@ TEST_CASE("remote_access_audit: the REAL catalogue fragment is Forensics-securab
     }
 }
 
-TEST_CASE("file_search: the REAL catalogue fragment is NOT single-target — its stored rows are "
-          "Forensics-tier through the stored-row flag, but its dispatch securable is FileRetrieval, so "
-          "a multi-target, group or fleet dispatch is not refused for targeting",
-          "[server][dispatch][security]") {
+TEST_CASE(
+    "files: the REAL catalogue fragment is NOT single-target — its dispatch securable is "
+    "FileRetrieval, so a multi-target, group or fleet dispatch is not refused for targeting",
+    "[server][dispatch][security]") {
     CommandCapabilityRegistry registry{
-        yuzu::server::capdecls::plugin_action_catalogue_file_search()};
-    auto classified = registry.classify("file_search", "search");
+        yuzu::server::capdecls::plugin_action_catalogue_files()};
+    auto classified = registry.classify("files", "search");
     REQUIRE(classified.has_value());
     CHECK(classified->securable != kForensicsSecurable);
     CHECK(classified->dispatch_class == DispatchClass::ReadOnly);
@@ -736,6 +736,7 @@ TEST_CASE("catalogue-consistency tripwire: the live Destructive row count is 21,
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_certificates(),
         capdecls::plugin_action_catalogue_interaction(),
+        capdecls::plugin_action_catalogue_files(),
         capdecls::core_dispatch_capabilities(),
     });
 

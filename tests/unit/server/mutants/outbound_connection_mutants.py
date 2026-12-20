@@ -96,6 +96,23 @@ MUTANTS = [
     ("17-idle-bound-removed", "outbound_connection_store.cpp", [
         ("std::to_string(kIdleInWriteTimeout.count())",
          'std::string{"0"}')]),
+    ("18-schema-probe-removed", "outbound_connection_store.cpp", [
+        ("if (!schema_readable(lease.get()))", "if (false && !schema_readable(lease.get()))")]),
+    ("19-lock-wait-bound-removed", "outbound_connection_store.cpp", [
+        ("std::to_string(kLockWaitInWriteTimeout.count())", 'std::string{"600000"}')]),
+    ("20-lock-wait-answered-as-db-error", "outbound_connection_store.cpp", [
+        ("return state != nullptr && kLockNotAvailable == state;", "return false;")]),
+    ("21-looser-setting-kept", "outbound_connection_store.cpp", [
+        ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
+         "(CASE WHEN s.cur > 0 THEN s.cur ELSE s.cap ")]),
+    ("22-lock-wait-not-mapped-in-statement-helper", "outbound_connection_store.cpp", [
+        ("    if (lock_wait_expired(res)) {\n        spdlog::warn(\"outbound_connection_store: connection {}: gave up",
+         "    if (false && lock_wait_expired(res)) {\n        spdlog::warn(\"outbound_connection_store: connection {}: gave up")]),
+    ("24-statement-bound-removed", "outbound_connection_store.cpp", [
+        ("std::to_string(kStatementInWriteTimeout.count())", 'std::string{"0"}')]),
+    ("23-stricter-lock-timeout-replaced", "outbound_connection_store.cpp", [
+        ("(CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ",
+         "(CASE WHEN s.name <> 'lock_timeout' AND s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap ")]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),

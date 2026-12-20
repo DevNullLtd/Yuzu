@@ -6,73 +6,23 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.search_dir
+  id: crossplatform.files.search_dir
   displayName: Search Directories by Name Pattern
-  version: 0.5.0
+  version: 1.0.0
   description: >
-    Search a directory tree for files or directories matching a name pattern.
-    Supports both glob matching (default) and regex. Walks the tree recursively
-    up to max_depth with configurable result limits. Paths are canonicalized;
-    optional base_dir restricts the search scope. The walk is bounded: it stops
-    after 20 seconds, 400,000 directory entries visited, or max_results matches
-    (a search ordinarily ends within 20 seconds; a single blocked read or
-    directory listing is not interrupted). Only the shutdown signal cancels a
-    running search; there is no per-command cancel. Entries at depth 1 to
-    max_depth are examined and a directory at max_depth is matched but not
-    opened. Below the search root a symlink or junction is never followed and
-    never matches (it is counted), a FIFO, device or socket is never matched,
-    on Linux pseudo-filesystems such as /proc and /sys are never entered (one
-    the walk would open counts as unreadable, so that search is reported
-    constrained), and on macOS and Linux a subtree on a network mount is
-    skipped before anything under it is read; a root (or base_dir) on a network
-    mount is refused on its spelling before it is touched. A refused root is
-    not an error: the run returns 0 with skipped_network_mount=1 in the
-    truncated row, total_matches|0 and a constrained result. On Windows that
-    covers a UNC share, a drive that is not a fixed disk and a root written
-    with a \\?\ or \\.\ prefix (pass the plain drive spelling); a host whose /
-    is itself a network or paravirtual mount (9p, virtiofs) refuses every root.
-    The root itself is resolved through any symlink, as before. When
-    the mount table cannot be read the walk runs without that guard, says so
-    with a network_mount_guard|unavailable row ahead of the count, and is
-    reported constrained and partial. When anything was skipped or the walk
-    stopped early, one trailing row
-    truncated|reason|visited=N|hashed=N|skipped_unreadable=N|skipped_symlink=N|skipped_not_regular=N|skipped_oversize=N|skipped_network_mount=N
-    says what was not examined (reason is deadline, file_cap, cancelled or
-    max_results; none means no bound tripped and the counters say what was
-    skipped; hashed and skipped_oversize are always 0 for this action); a clean
-    run writes no such row. The result is reported as constrained and partial
-    when a bound tripped, an entry could not be read, or a network mount was
-    skipped, but only the status number is stored on the server: the truncated
-    and network_mount_guard rows are the operator-visible signal, and
-    total_matches|0 beside either means not found in the part examined. Only
-    result rows are data rows to a column matcher. A device whose constrained
-    answer holds no row that satisfies a result-set column matcher on a
-    declared column is not left out as a plain non-match: the set counts it in
-    agents_failed and reads partial (a constrained answer with a matching row
-    is a member).
-    The bounds are fixed: when the reason is deadline, file_cap or max_results,
-    search a narrower root or lower max_depth; max_results means the cap was
-    reached while entries remained, whether or not any of them would have
-    matched. Regex mode uses the platform's standard-library engine and refuses
-    a lookahead ((?= or (?!: any (? group other than the non-capturing (?:)
-    with error|regex lookahead is not supported (use (?: to group), because no
-    engine bounds one and a match over one name cannot be interrupted. With no
-    lookahead, on Linux the time for one match grows with the name's length and
-    with the size of the compiled pattern, which can be far larger than the
-    pattern's text; a compiled pattern over the engine's own limit, and a
-    back-reference, are refused; on macOS and Windows a pattern too costly for a
-    name ends the run with an error row: the rows already written stay, no
-    total_matches row follows and the run fails with return code 1, so the
-    device counts as failed. An unexpected failure ends a run the same way on
-    any OS (error|search_dir failed: <cause>). A pattern over 256 bytes and an
-    unknown match_type are refused. In a result path a CR or LF is shown as a
-    space, a pipe is escaped, a name byte that is not valid UTF-8 is shown as
-    '?' and a last character that is a backslash is shown as a forward slash,
-    so two names that differ only in such characters can read alike. To find a
-    file by content hash use device.filesystem.find_by_hash; to search inside
-    one file use device.filesystem.search. An agent older than this release
-    still runs the earlier walk: unbounded, and it reported a link to a
-    matching file or directory by its target's type.
+    Finds the directories (or files, or both) under one absolute root whose name matches a glob or a
+    bounded regular expression. It is the walk of crossplatform.files.search (the same roots, *
+    included, mounts, volumes, slices, cursor, budgets, match and coverage rows, links never
+    followed) with kinds defaulting to directories and no header filter. Names, types, sizes, times
+    and extents are all that is returned; no file content is read. One call is one slice; repeat it
+    with the cursor row of the previous answer until a slice answers without one. An answer with no
+    match means not found only when its coverage reads complete. A slice that did not search
+    everything (one that carries a cursor, has a gap or a refused mount, or left folders past
+    max_depth unentered) answers a constrained status, so a result set counts a device with no match
+    there in agents_failed instead of reading it as not found. On by default (an operator can switch
+    it off with the plugin kill switch); a non-administrator needs an approval, and over the MCP
+    execute_instruction tool one approval covers the whole search as for search. Stored results are
+    read at Response:Read within the reader's device scope.
   tags: [filesystem, search, diagnostics, inventory]
 
 spec:
@@ -80,7 +30,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: search_dir
     concurrency: per-device
 
@@ -90,108 +40,124 @@ spec:
     properties:
       root:
         type: string
-        displayName: Root Directory
-        description: The root directory to search from.
+        displayName: Search Root
+        description: >
+          The absolute directory to search from, or * alone for every local volume of the device,
+          read exactly as the root of crossplatform.files.search.
         validation:
           maxLength: 4096
+          pattern: '^(\*$|/|[A-Za-z]:[\\/]|\\\\\?\\[Vv][Oo][Ll][Uu][Mm][Ee]\{)'
       pattern:
         type: string
         displayName: Name Pattern
         description: >
-          Glob pattern (default) or regex to match against entry names.
-          Examples: "*.log", "config*", "^backup-\d+$" (with regex=true).
-          Matching is case-sensitive on every OS.
+          A leaf-name glob, or with regex "true" a regular expression, matched against each entry
+          name by the pattern and regex rules of crossplatform.files.search.
         validation:
-          maxLength: 256
+          maxLength: 128
+      kinds:
+        type: string
+        displayName: Entry Kinds
+        description: >
+          What to match: "directories" (default), "files" or "both".
+        default: "directories"
+        validation:
+          enum: ["files", "directories", "both"]
       regex:
         type: string
         displayName: Use Regex
         description: >
-          If "true", interpret the pattern as an ECMAScript regex instead
-          of a glob. A lookahead ((?= or (?!) is refused. Default: "false".
+          "true" reads pattern as a bounded regular expression matched against the whole entry name;
+          "false" (the default) reads it as a glob.
         default: "false"
         validation:
           enum: ["true", "false"]
-      match_type:
-        type: string
-        displayName: Match Type
-        description: >
-          What to match: "directories" (default), "files", or "both".
-        default: "directories"
-        validation:
-          enum: ["directories", "files", "both"]
       max_depth:
         type: int32
         displayName: Maximum Depth
         description: >
-          Maximum directory recursion depth. Default: 5, max: 20.
-          Out-of-range values are rejected with a 400 by POST /api/instructions/{id}/execute.
-        default: 5
+          Optional. How many levels of folders below the root are entered, as for
+          crossplatform.files.search; a folder past it is a depth gap.
         validation:
           minimum: 1
-          maximum: 20
-      max_results:
-        type: int32
-        displayName: Maximum Results
-        description: >
-          Maximum number of matching entries to return. Default: 100, max: 1000.
-          Out-of-range values are rejected with a 400 by POST /api/instructions/{id}/execute.
-        default: 100
-        validation:
-          minimum: 1
-          maximum: 1000
+          maximum: 61
       base_dir:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts the search root to paths within this directory.
+          Optional. The root must be this directory or lie under it, as for
+          crossplatform.files.search.
         validation:
           maxLength: 4096
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same search; leave empty for the
+          first slice. A token is refused with bad_cursor, before anything is read, unless this agent
+          process issued it for the same root, pattern, kinds, regex, max_depth and base_dir.
+        validation:
+          maxLength: 65536
 
   result:
-    # result|<path>|<directory|file>
-    # network_mount_guard|unavailable   (only when the mount table could not be read in full or, on Linux, has a row that does not parse)
-    # truncated|<reason>|visited=N|hashed=N|skipped_unreadable=N|skipped_symlink=N|skipped_not_regular=N|skipped_oversize=N|skipped_network_mount=N   (only when something was skipped or the walk stopped early)
-    # total_matches|<count>   (the last row of every run that returns 0)
-    # error|<message>   (a failed run, return code 1, in place of total_matches; a run that fails part-way -- a regex too costly for a name on macOS and Windows, or an unexpected failure on any OS -- writes it after result rows already written, with no truncated row)
-    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose CONSTRAINED answer
-    # satisfies no result-set column matcher on a declared column is counted in the set's agents_failed.
+    # The rows of crossplatform.files.search. Read by the server (docs/yaml-dsl-spec.md, spec.result):
+    # a device whose CONSTRAINED answer satisfies no result-set column matcher on a declared column is
+    # counted in the set's agents_failed.
     partialWhenConstrained: true
     columns:
       - name: row_kind
         type: string
         discriminator: true
-        description: "Row shape discriminator (the wire row's leading tag). Values: result (one per matched entry), truncated (at most one, only when something was skipped or the walk stopped early), total_matches (exactly one, and last, on every run that returns 0; a failed run instead ends with a two-field error|<message> row, which is never a data row), network_mount_guard (at most one, after any result rows and ahead of the other two, only when the mount table could not be read in full or, on Linux, has a row that does not parse). Only result rows are data rows to column matchers; the other kinds have a different field count and never match."
-        values: [result, truncated, total_matches, network_mount_guard]
-        example: result
+        values: [match, extents, volume, gap, gaps_dropped, volumes_dropped, coverage, cursor, search]
+        description: 'Row shape discriminator (field 0). The rows are those of crossplatform.files.search; there is no version row. The search row is the last row of every slice.'
+        example: match
         platforms: [windows, linux, darwin]
-      - name: path
+      - name: field_1
         type: string
-        description: "result rows: absolute path of a matched file or directory. (A truncated row carries its stop reason in this position -- deadline, file_cap, cancelled, max_results, or none when no bound tripped -- and a total_matches row the count; neither is a data row to a column matcher.)"
-        example: "/var/log/system.log"
+        description: 'match: the path of a matched directory or file, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents: the file identity. volume: the mount point. gap: the path not searched. coverage: complete or partial. cursor: the token to pass back. search: ok, invalid, busy or failed.'
+        example: /var/log
         platforms: [windows, linux, darwin]
-      - name: entry_type
+      - name: field_2
         type: string
-        description: "result rows: whether the matched entry is a file or a directory, as classified by match_type. (A truncated row carries its counters here and in the fields after it; neither it nor total_matches|N is a data row to a column matcher.)"
-        values: [file, directory]
+        description: 'match: file or directory. extents: the extents state. volume: the filesystem type. gap: the cause (the causes of search). coverage: slices=<n>. search: the reason, a closed token.'
         example: directory
         platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'match: the file identity, device:file id in 16 hex digits each, or "-"; the key of the extents row. extents: the extent count. volume: complete, partial or not_searched. coverage: prior_gaps=<n>. search: the name rule that ran, or "-".'
+        example: 00000000000000fd:0000000000a1b2c3
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'match: the size in bytes, or "-" (a directory). extents: the extents, each logical:physical:length:flags. volume: the reason the volume was not fully searched. coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
+        example: '48213'
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'match: the modification time in seconds since the epoch, or "-". volume: extents=collected or not_collected. coverage: load_busy=<set>. search: q=<8 hex>, a short name for this query.'
+        example: '1763251200'
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'match: system, or user for a path under a user profile directory. volume: entries=<n>. coverage: load_unchecked=<set>. search: links_skipped=<n>.'
+        example: system
+        platforms: [windows, linux, darwin]
 
-  readablePayload: "Search for ${match_type} matching '${pattern}' in ${root}"
+  readablePayload: "Search for {{kinds}} matching {{pattern}} under {{root}}"
 
   gather:
-    ttlSeconds: 120
+    ttlSeconds: 300
 
   approval:
-    mode: auto
+    mode: role-gated
 
   permissions:
     executeRoles: [endpoint-admin, endpoint-operator]
     authorRoles: [content-author]
 
   compatibility:
-    minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    minAgentVersion: 1.0.0
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -200,14 +166,16 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.search
+  id: crossplatform.files.search_content
   displayName: Search File Contents
-  version: 0.4.0
+  version: 0.5.0
   description: >
     Search a text file's contents for lines matching a literal string or
     regex pattern. Returns matching line numbers and content. Supports
     case-insensitive search, regex mode with backtracking protection, and
-    configurable maximum match count. Files larger than 100 MB are rejected.
+    configurable maximum match count. Files larger than 100 MB are rejected,
+    and a read not finished within 120 seconds answers timed_out. A link
+    anywhere in the path is refused (on macOS name /private/tmp, not /tmp).
     In regex mode a line longer than 64 KiB is not searched: it is reported
     as a skipped row instead. The 64 KiB figure is a size limit, not a
     guarantee against stack exhaustion or slow patterns.
@@ -218,8 +186,8 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
-    action: search
+    plugin: files
+    action: search_content
     concurrency: per-device
 
   parameters:
@@ -273,7 +241,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -309,7 +278,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -318,17 +287,19 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.replace
+  id: crossplatform.files.replace
   displayName: Find and Replace in File
   version: 0.4.0
   description: >
     Find and replace text in a file using literal string matching or regex.
     Supports case-insensitive mode, dry-run (preview without writing), and
-    a maximum replacement count. The write is atomic (temp file + rename)
-    to prevent corruption. Files larger than 100 MB are rejected. Regex
-    patterns with nested quantifiers are rejected for safety, and in regex
-    mode a file larger than 64 KiB is refused (error row, rc 1, file
-    unchanged); use a literal replace for larger files.
+    a maximum replacement count. The write is atomic (temp file + rename),
+    and a file changed since it was read is not replaced (target_changed).
+    A link anywhere in the path is refused (on macOS name /private/tmp, not
+    /tmp); optional base_dir restricts access. Files larger than 100 MB are
+    rejected. Regex patterns with nested quantifiers are rejected for safety,
+    and in regex mode a file larger than 64 KiB is refused (error row, rc 1,
+    file unchanged); use a literal replace for larger files.
   tags: [filesystem, action, configuration, remediation]
 
 spec:
@@ -336,7 +307,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: replace
     concurrency: per-device
 
@@ -400,7 +371,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -441,7 +413,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -450,15 +422,17 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.write_content
+  id: crossplatform.files.write_content
   displayName: Write File Contents
   version: 0.4.0
   description: >
     Write or create a file with the specified content. If the file exists,
     overwrite must be true. If the file does not exist, create must be true.
-    Content is written atomically for existing files (temp + rename) to
-    prevent corruption. Maximum content size is 100 MB. Paths are
-    canonicalized; optional base_dir restricts access.
+    With overwrite the content is written atomically (temp file + rename).
+    Maximum content size is 100 MB. A link anywhere in the path is refused (on
+    macOS name /private/tmp, not /tmp); optional base_dir restricts access. A
+    write not answered within its deadline answers deadline_exceeded, after
+    which the file holds the old or the new content.
   tags: [filesystem, action, configuration, deployment]
 
 spec:
@@ -466,7 +440,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: write_content
     concurrency: per-device
 
@@ -506,7 +480,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -525,7 +500,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: path
         type: string
-        description: "Canonicalized path that was written."
+        description: "The path that was written, as the caller spelled it."
         example: "C:\\Windows\\Temp\\yuzu_capture_bs7ucomo\\yuzu_capture_tmp.txt"
         platforms: [windows, linux, darwin]
 
@@ -543,7 +518,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -552,14 +527,17 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.append
+  id: crossplatform.files.append
   displayName: Append to File
   version: 0.4.0
   description: >
     Append text content to the end of an existing file. Optionally adds a
     newline separator if the file does not end with one. The file must already
-    exist and be a regular file. Paths are canonicalized; optional base_dir
-    restricts access.
+    exist and be a regular file. A link anywhere in the path is refused (on
+    macOS name /private/tmp, not /tmp); optional base_dir restricts access.
+    Maximum content size is 100 MB. Not atomic: an append that fails part
+    way answers partial with bytes_appended, and one not answered within its deadline may have appended
+    some or all of the bytes, or may still append them: read the file before repeating it.
   tags: [filesystem, action, logging, configuration]
 
 spec:
@@ -567,7 +545,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: append
     concurrency: per-device
 
@@ -599,7 +577,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -636,7 +615,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active
@@ -645,13 +624,15 @@ status:
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: device.filesystem.delete_lines
+  id: crossplatform.files.delete_lines
   displayName: Delete Line Range from File
   version: 0.4.0
   description: >
     Delete a range of lines (1-based, inclusive) from a text file. Reads the
-    entire file, removes the specified lines, and writes it back atomically.
-    Files larger than 100 MB are rejected. The start_line must not exceed
+    entire file, removes the specified lines, and writes it back atomically,
+    keeping the line endings; a file changed since it was read is not replaced
+    (target_changed). A link anywhere in the path is refused. Files larger
+    than 100 MB are rejected. The start_line must not exceed
     the total number of lines; end_line is clamped if it goes past the end.
   tags: [filesystem, action, configuration, remediation]
 
@@ -660,7 +641,7 @@ spec:
   platforms: [windows, linux, darwin]
 
   execution:
-    plugin: filesystem
+    plugin: files
     action: delete_lines
     concurrency: per-device
 
@@ -693,7 +674,8 @@ spec:
         type: string
         displayName: Base Directory
         description: >
-          Optional. Restricts access to files within this directory.
+          Optional. The path must be this directory or below it. Both are absolute, with no . or .. part,
+          and are compared as written.
         validation:
           maxLength: 4096
 
@@ -706,12 +688,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: lines_before
         type: int32
-        description: "Declared here as lines_before, but the plugin's actual wire field is total_lines_before (filesystem_plugin.cpp:1998) — the file's total line count before the deletion. The emitted key does not match this column's declared name; see the filesystem plugin README Caveats. Values: integer."
+        description: "Declared here as lines_before, but the plugin's actual wire field is total_lines_before (files_actions.cpp) — the file's total line count before the deletion. The emitted key does not match this column's declared name; see the files plugin README Caveats. Values: integer."
         example: 2
         platforms: [windows, linux, darwin]
       - name: lines_after
         type: int32
-        description: "Declared here as lines_after, but the plugin's actual wire field is total_lines_after (filesystem_plugin.cpp:1999) — the file's total line count after the deletion. Same name mismatch as lines_before. Values: integer."
+        description: "Declared here as lines_after, but the plugin's actual wire field is total_lines_after (files_actions.cpp) — the file's total line count after the deletion. Same name mismatch as lines_before. Values: integer."
         example: 1
         platforms: [windows, linux, darwin]
 
@@ -729,7 +711,7 @@ spec:
 
   compatibility:
     minAgentVersion: 0.4.0
-    requiredPlugins: [filesystem]
+    requiredPlugins: [files]
 
 status:
   phase: active

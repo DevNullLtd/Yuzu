@@ -3,7 +3,6 @@
 #include "body_cap_policy.hpp" // resolve_body_cap (the pre-routing twin of the request's bounds)
 #include "file_search_job_api.hpp"
 #include "file_search_job_rules.hpp"
-#include "forensics_read_audit.hpp" // ForensicsSurface
 #include "http_route_sink.hpp"
 #include "instruction_execute.hpp"   // kSubmitterPendingCap and the approval-refused tokens
 #include "model_param_helpers.hpp"    // to_params
@@ -107,6 +106,28 @@ void send_unconfigured(httplib::Response& res) {
     };
 }
 
+/// A later resolution of this request named `other`, not the principal it was gated as: one denied
+/// row on the gated principal and 401 `principal_changed`.
+void refuse_changed(const Deps::AuditFn& audit, const httplib::Request& req, httplib::Response& res,
+                    const char* verb, const std::string& target_id, const std::string& other) {
+    (void)detail::emit_behavioral_audit(audit, req, res, verb, "denied", kTargetType, target_id,
+                                        "reason=principal_changed now=" + audit_token(other));
+    res.status = 401;
+    res.set_content(
+        detail::a4_denial(res, 401, "the authenticated principal changed during the request",
+                          {.remediation = "retry the request", .reason = "principal_changed"}),
+        "application/json");
+}
+
+/// The request pin answers 401 to another account's credential before a comparison can see it
+/// (`request_credential_pin.hpp`): this gives that exit the answer and row `refuse_changed` gives.
+void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
+                       httplib::Response& res, const char* verb, const std::string& target_id) {
+    const std::string& other = request_pin::refused_principal();
+    if (res.status == 401 && !other.empty())
+        refuse_changed(audit, req, res, verb, target_id, other);
+}
+
 /// The session a handler runs for, or nullopt once a refusal has been written. The order is the
 /// contract: authenticate; a service-scoped token; an engine principal; `Execution:Execute`; the
 /// same principal on a second resolution; and, for a POST, the same-site write gate.
@@ -128,25 +149,8 @@ void send_unconfigured(httplib::Response& res) {
     if (detail::deny_engine_session(*first, req, res, audit_first, verb, kTargetType,
                                     target_id.c_str()))
         return std::nullopt;
-    const auto refuse_changed = [&](const std::string& other) {
-        (void)detail::emit_behavioral_audit(audit_first, req, res, verb, "denied", kTargetType,
-                                            target_id,
-                                            "reason=principal_changed now=" + audit_token(other));
-        res.status = 401;
-        res.set_content(
-            detail::a4_denial(res, 401, "the authenticated principal changed during the request",
-                              {.remediation = "retry the request", .reason = "principal_changed"}),
-            "application/json");
-    };
-    // The request pin answers 401 to another account's credential before the comparison below can
-    // see it (`request_credential_pin.hpp`), so both exits give the answer it would have given.
-    const auto refuse_pinned_out = [&]() {
-        const std::string& other = request_pin::refused_principal();
-        if (res.status == 401 && !other.empty())
-            refuse_changed(other);
-    };
     if (!d.perm_fn(req, res, "Execution", "Execute")) {
-        refuse_pinned_out();
+        refuse_pinned_out(audit_first, req, res, verb, target_id);
         return std::nullopt;
     }
     // The second resolution must name the SAME principal as the first: a request whose credentials
@@ -154,11 +158,11 @@ void send_unconfigured(httplib::Response& res) {
     // names the first, the principal the request was gated as.
     const auto second = d.auth_fn(req, res);
     if (!second) {
-        refuse_pinned_out();
+        refuse_pinned_out(audit_first, req, res, verb, target_id);
         return std::nullopt;
     }
     if (second->username != first->username) {
-        refuse_changed(second->username);
+        refuse_changed(audit_first, req, res, verb, target_id, second->username);
         return std::nullopt;
     }
     // The same-site refusal is labelled by the route's own verb.
@@ -369,7 +373,7 @@ void handle_status(const Deps& d, const httplib::Request& req, httplib::Response
 
 void handle_results(const Deps& d, const httplib::Request& req, httplib::Response& res) {
     detail::ensure_correlation_id(res);
-    if (!wired(d) || !d.forensics_visibility_fn || !d.ports.results) {
+    if (!wired(d) || !d.fleet_read_fn || !d.ports.results) {
         count_results(d.metrics, "unavailable");
         return send_unconfigured(res);
     }
@@ -387,10 +391,14 @@ void handle_results(const Deps& d, const httplib::Request& req, httplib::Respons
                         "application/json");
         return;
     }
-    // The route decides no authority: the resolver's answer, whichever of its three, reaches the
-    // runner, which reads no row without a grant.
-    const ForensicsVisibility visible = d.forensics_visibility_fn(req);
-    const auto page = d.ports.results(id, session->username, visible, *query, ForensicsSurface::kRest,
+    // Response:Read, asked once: the gate writes its own refusal, and its device scope bounds the
+    // rows the runner reads.
+    const authz::FleetReadGate gate = d.fleet_read_fn(req, res, "Response", "Read");
+    if (!gate.admitted) {
+        refuse_pinned_out(bind_audit(d, *session), req, res, kResultsVerb, id);
+        return;
+    }
+    const auto page = d.ports.results(id, session->username, gate.scope, *query, "rest",
                                       make_origin(d.event_for_session, req, *session));
     if (!page) {
         count_results(d.metrics, page.error());
@@ -442,9 +450,9 @@ Ports make_ports(FileSearchJobRunner* runner, FileSearchJobStore* store, Approva
             return runner->cancel(job_id, actor, origin);
         };
         p.results = [runner](const std::string& job_id, const std::string& actor,
-                             const ForensicsVisibility& reader, const ResultsRequest& request,
-                             ForensicsSurface surface, const FileSearchJobRunner::Origin& origin) {
-            return runner->results(job_id, actor, reader, request, surface, origin);
+                             const authz::VisibleSet& devices, const ResultsRequest& request,
+                             std::string_view surface, const FileSearchJobRunner::Origin& origin) {
+            return runner->results(job_id, actor, devices, request, surface, origin);
         };
         p.view = [runner](const std::string& job_id, const std::string& actor) {
             return runner->view(job_id, actor);

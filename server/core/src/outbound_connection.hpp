@@ -11,7 +11,7 @@
 /// (DestinationPolicy::public_only, outbound_destination_guard.hpp). A literal host is judged here,
 /// when the connection is written; a name is not looked up, so a sender must judge every resolved
 /// answer. The pause flag and the allowed list are stored data: nothing here enforces them at send
-/// time.
+/// time (the sender repeats them, outbound_sender.hpp).
 
 #include <compare>
 #include <cstddef>
@@ -70,7 +70,7 @@ struct Connection {
     std::int64_t id = 0;
     ConnectionSpec spec; ///< a store read returns `allowed` sorted by pack, then id
     bool paused = false;
-    std::int64_t revision = 0; ///< moves with every update; update takes the one the caller read
+    std::int64_t revision = 0;   ///< moves with every update; update takes the one the caller read
     std::int64_t created_at = 0; ///< seconds since the epoch, written by the database
     std::int64_t updated_at = 0;
 
@@ -78,6 +78,8 @@ struct Connection {
     [[nodiscard]] std::string host_port() const;
     /// The address tier a sender must vet this connection's addresses under.
     [[nodiscard]] DestinationPolicy destination_policy() const;
+    /// Is (pack, id) in the allowed list? An empty list allows nothing.
+    [[nodiscard]] bool allows(std::string_view pack, std::string_view id) const;
 };
 
 /// A credential as given to one call: the user name (Basic only) and the secret. Borrowed.
@@ -105,9 +107,13 @@ enum class ConnectionError : std::uint8_t {
     SlugImmutable,
     TooManyConnections,
     NotFound,
-    Changed, ///< the stored row differs from what the caller read
+    Changed, ///< an update committed since the caller read the row (its revision moved); pause and
+             ///< resume also change the row but do not move the revision
     StoreUnavailable,
     DbError,
+    CredentialUnavailable, ///< the sealed credential could not be opened (decrypt failure)
+    CredentialMismatch,    ///< opened, but sealed for another destination than the row names
+    CredentialMissing,     ///< a scheme other than none, and no sealed credential in the row
     kCount,
 };
 
@@ -155,6 +161,12 @@ enum class ConnectionError : std::uint8_t {
         return "store_unavailable";
     case E::DbError:
         return "db_error";
+    case E::CredentialUnavailable:
+        return "credential_unavailable";
+    case E::CredentialMismatch:
+        return "credential_mismatch";
+    case E::CredentialMissing:
+        return "credential_missing";
     case E::kCount:
         break;
     }

@@ -86,7 +86,7 @@ These commercial-peer features have functional equivalents in Yuzu that are as g
 | Content staging | `content_dist` plugin (stage + execute) |
 | HTTP client | `http_client` plugin (GET/POST/HEAD + download) |
 | Script execution | `script_exec` plugin (PowerShell + bash) |
-| File operations | `filesystem` plugin (17 actions) |
+| File operations | `files` plugin (18 actions) |
 | Registry | `registry` plugin (CRUD + per-user) |
 | WMI | `wmi` plugin (query + instance) |
 | Policy engine — server-side compliance | PolicyStore + CEL + 6 trigger types (poll-based desired-state evaluation; this is the *server* half of guaranteed state — see "Major Gaps" G14 for the agent-side real-time half delivered by System Guardian) |
@@ -410,7 +410,7 @@ Each connector is a self-contained class implementing the Connector interface:
 - Returns: hwnd, title, process_name, pid, visible, minimized
 
 **12.6 — Directory Hash**
-- New action in `filesystem` plugin: `hash_directory`
+- New action in `files` plugin: `hash_directory`
 - Recursive SHA-256 of all file contents, sorted by relative path
 - Returns: directory_hash, file_count, total_bytes, elapsed_ms
 

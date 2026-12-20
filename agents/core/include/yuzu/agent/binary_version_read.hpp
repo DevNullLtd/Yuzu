@@ -2,7 +2,7 @@
 
 /**
  * binary_version_read.hpp -- bounded read of the version and product an executable's own header declares,
- * for the file_search plugin's `version` and `product` filters.
+ * for the files plugin's `version` and `product` filters.
  *
  * WHY THIS LIVES IN AGENT-CORE
  * ----------------------------

@@ -1,0 +1,146 @@
+# Outbound connections
+
+An outbound connection is one HTTPS destination the server may send requests to, with the
+authentication it uses and the request definitions that may be sent through it. **Nothing can submit a
+request yet, so nothing is sent.** This page covers administering connections. There is no dashboard page.
+
+## Permissions
+
+The securable is `OutboundConnection`. Only the `Administrator` role holds it by default; a custom
+role may be granted it, and there is no further administrator check.
+
+| Operation | Allows |
+|---|---|
+| `Read` | list and read connections (REST and MCP). With RBAC disabled this read needs an administrator session |
+| `Write` | create, replace, pause, resume |
+| `Delete` | delete |
+
+A `Write` holder cannot read a stored credential, and cannot move one to another destination without
+supplying it again. A `Write` holder can widen the allowed definitions of a connection that already
+holds a credential.
+
+A service-scoped API token is refused. An MCP-tier token can read over REST or MCP and is refused
+`403` on every write. **Over REST an MCP-tier token gets the fuller view** (path prefix, header name,
+`has_credential`, `revision`), not the narrower MCP projection; neither carries a secret or a user
+name. This is accepted: the read is gated by the same permission as the MCP tools.
+
+## REST
+
+Base path `/api/v1/outbound/connections`. Errors use the standard A4 envelope; responses are
+`Cache-Control: no-store, private`.
+
+| Call | Does |
+|---|---|
+| `GET /api/v1/outbound/connections` | list all (at most 1000, not paged) |
+| `GET /api/v1/outbound/connections/{id}` | one connection |
+| `POST /api/v1/outbound/connections` | create (`201`, `Location`) |
+| `PUT /api/v1/outbound/connections/{id}` | replace |
+| `DELETE /api/v1/outbound/connections/{id}` | delete |
+| `POST /api/v1/outbound/connections/{id}/pause` | set the pause flag |
+| `POST /api/v1/outbound/connections/{id}/resume` | clear it |
+
+Every write needs MFA step-up for a session with an enrolled factor. **An API token is not asked for
+MFA** (as on every step-up route), so an administrator's API token can write a connection and its
+credential with no second factor. A cookie session's write must be same-site.
+
+A create or replace body is at most 96 KiB and needs a `Content-Length` (`411` without one). Pause
+and resume have no body and must still send `Content-Length: 0`.
+
+### Fields
+
+| Field | Create | Replace |
+|---|---|---|
+| `slug` | required | required, unchanged |
+| `host` | required | required |
+| `port` | default 443 | required |
+| `path_prefix` | default `""` | required |
+| `auth_scheme` (`none`, `basic`, `bearer_static`, `api_key_header`) | required | required |
+| `api_key_header` | required for `api_key_header`, otherwise absent | same |
+| `allowed_definitions` (list of `{pack, definition_id}`) | default `[]` | required |
+| `revision` | not accepted | required |
+| `credential` (`{secret, user?}`) | required unless `none` | optional |
+
+Unknown fields and duplicate keys are refused. The rules for each value are in
+[outbound-connections.md](../outbound-connections.md). Example:
+
+```json
+{
+  "slug": "ticketing",
+  "host": "api.example.com",
+  "path_prefix": "/v1",
+  "auth_scheme": "bearer_static",
+  "allowed_definitions": [],
+  "credential": { "secret": "..." }
+}
+```
+
+The credential is write-only. A replace that omits it keeps the stored one, which is allowed only
+when host, port, path prefix, scheme and key header are unchanged; `none` drops it.
+
+A read and a write reply return `id`, `slug`, `host`, `port`, `path_prefix`, `auth_scheme`,
+`api_key_header`, `has_credential`, `paused`, `revision`, `allowed_definitions` (each with
+`available`, false once this build no longer ships it), `created_at` and `updated_at` (seconds since
+the epoch). No secret, user name or sealed value is returned. If a write was stored but cannot be
+read back, `data` holds only `id`.
+
+`revision` moves with each replace. A replace that states a stale one is refused `409`; read the
+connection again. Pause and resume do not move it.
+
+### The host check
+
+When a connection is created, or a replace changes its host, the host must be public:
+
+- an IP literal is judged as written;
+- a DNS name is looked up once (at most three seconds, at most four such lookups at a time) and is
+  refused if any answer is not public, or if it does not resolve. The reply does not say which
+  address or class was refused.
+
+A server with no working name resolution cannot create a connection to a named host. A replace that
+keeps the host, and pause, resume and delete, look nothing up. **The check is advisory**: it catches
+mistakes and obvious internal names when a connection is written. A name can resolve differently
+later; a sender must judge every address again when it sends.
+
+### Errors
+
+| Status | When |
+|---|---|
+| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination |
+| `401` | not authenticated, or MFA step-up required |
+| `403` | missing permission, service-scoped or MCP-tier token, cross-site cookie write |
+| `404` | no such connection |
+| `409` | slug taken, connection limit reached, or a stale `revision` |
+| `411` / `413` | no declared body length / body over 96 KiB |
+| `503` | store unavailable or failed, a KEK operation running during a credential write, the audit log unavailable, or too many host lookups in progress; retry. After a failed store write, read the connection to see whether it was applied |
+
+## MCP
+
+`list_outbound_connections` and `get_outbound_connection` only. Each returns `id`, `slug`,
+`paused`, `auth_scheme`, `origin` (scheme, host and port) and `allowed_definitions`. No path prefix,
+header name, `has_credential` or credential. MCP has no tool that creates, changes, pauses or deletes
+a connection (recorded in the ADR-1005 exception ledger).
+
+## Audit
+
+Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.pause` and `.resume`
+(`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
+change), then `success`, `denied` or `failure`. A request refused for its body, values,
+destination or id before that writes one `denied` or `failure` row; the permission, same-site and
+step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
+of an attempted or success row holds the correlation id, slug, destination origin with a
+fingerprint of the full URL, scheme name, whether the credential was set, kept or absent, the number
+of definitions and, on a replace, up to eight added and eight removed. It never holds a secret, a
+user name or the path prefix in clear. If a success row is lost the reply keeps its status, with
+`Sec-Audit-Failed: true` and `audit_persisted: false`. Successful REST reads write no row; each MCP
+call writes its `mcp.<tool>` row.
+
+## Known limits
+
+- Public HTTPS destinations only; no private-network approval and no proxy.
+- The host check at write time is advisory, as above.
+- No MCP create or replace, and API tokens skip MFA.
+- No test call, and nothing can submit a request, so nothing is sent.
+- **The plaintext credential stays in memory after a write.** A create or replace body arrives as
+  the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
+  copied it while reading. The server copies the user name and secret into wiping buffers and zeroes
+  the parsed `credential` strings, but cannot wipe the library's buffer. Anyone who can read this
+  process's memory can read a credential written recently.

@@ -53,7 +53,7 @@
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
 #include "capability_decls/plugin_action_catalogue_certificates.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
@@ -187,7 +187,7 @@ struct LabeledSpan {
         {"shares", capdecls::plugin_action_catalogue_shares(), false},
         {"remote_access_audit", capdecls::plugin_action_catalogue_remote_access_audit(), false},
         {"process_introspect", capdecls::plugin_action_catalogue_process_introspect(), false},
-        {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
+        {"files", capdecls::plugin_action_catalogue_files(), false},
         {"interaction", capdecls::plugin_action_catalogue_interaction(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
@@ -234,7 +234,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_shares(),
         capdecls::plugin_action_catalogue_remote_access_audit(),
         capdecls::plugin_action_catalogue_process_introspect(),
-        capdecls::plugin_action_catalogue_file_search(),
+        capdecls::plugin_action_catalogue_files(),
         capdecls::plugin_action_catalogue_interaction(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
@@ -785,22 +785,21 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
-/// Exact-row pin for `file_search.search` and `.package_files`: dispatched under the existing
+/// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
-/// search stays launchable at a group or the fleet), High risk, and their stored rows in the Forensics
-/// read tier through the catalogue flag. The generic invariants accept ANY seeded securable and ANY
-/// stored-row tier, so without this pin a silent re-typing, or a dropped flag that would make the stored
-/// file names readable at Response:Read, ships green. The two rows differ in the continuation parameter
-/// only: `package_files` declares none, so each of its calls is approved on its own. Checked on the
-/// fragment AND as the composed registry classifies it. One row covers each action at the top tier;
-/// contents or a hash would be a new action.
-TEST_CASE("capability catalogue: file_search.search and .package_files pin their exact classification",
+/// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
+/// generic invariants accept ANY seeded securable and ANY stored-row tier, so without this pin a
+/// silent re-typing or a changed tier ships green. The two rows differ in the continuation
+/// parameter only: `package_files` declares none, so each of its calls is approved on its own.
+/// Checked on the fragment AND as the composed registry classifies it. One row covers each action
+/// at the top tier; contents or a hash would be a new action.
+TEST_CASE("capability catalogue: the files rows pin their exact classification",
           "[server][dispatch][capability]") {
-    const auto rows = capdecls::plugin_action_catalogue_file_search();
-    REQUIRE(rows.size() == 2);
+    const auto rows = capdecls::plugin_action_catalogue_files();
+    REQUIRE(rows.size() == 18);
     const auto check_row = [](const CommandCapability& r, std::string_view action,
                               std::string_view continuation) {
-        CHECK(r.plugin == "file_search");
+        CHECK(r.plugin == "files");
         CHECK(r.action == action);
         CHECK(r.dispatch_class == DispatchClass::ReadOnly);
         CHECK(r.mutability == Mutability::None);
@@ -809,7 +808,7 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
         CHECK(r.operation == authz::Operation::Read);
         CHECK(r.risk_tier == authz::RiskTier::High);
         CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
-        CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+        CHECK(r.stored_rows == StoredRowTier::Ordinary);
         // The resume parameter that lets ONE approval cover every slice of a search.
         CHECK(r.continuation_param == continuation);
         CHECK(approval_continuation::covered_param(r) == continuation);
@@ -822,9 +821,26 @@ TEST_CASE("capability catalogue: file_search.search and .package_files pin their
         const auto [action, continuation] = expected[i];
         INFO("action=" << action);
         check_row(rows[i], action, continuation);
-        const auto classified = registry.classify("file_search", action);
+        const auto classified = registry.classify("files", action);
         REQUIRE(classified.has_value());
         check_row(*classified, action, continuation);
+    }
+    // The actions on one path: the same securable and tier; the ones that create, change or hash a
+    // set of files wait for an administrator or an approval.
+    const std::array<std::string_view, 8> gated{"create_temp", "create_temp_dir", "find_by_hash",
+                                                "search_dir",  "replace",         "write_content",
+                                                "append",      "delete_lines"};
+    for (std::size_t i = expected.size(); i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        INFO("action=" << r.action);
+        CHECK(r.plugin == "files");
+        CHECK(r.securable == "FileRetrieval");
+        CHECK(r.stored_rows == StoredRowTier::Ordinary);
+        const bool walks = r.action == "find_by_hash" || r.action == "search_dir";
+        CHECK(r.continuation_param == (walks ? "cursor" : ""));
+        CHECK(approval_continuation::covered_param(r) == (walks ? "cursor" : ""));
+        CHECK((r.execute_gate == ExecuteGate::AdminOrApproval) ==
+              (std::ranges::find(gated, r.action) != gated.end()));
     }
 }
 
@@ -956,8 +972,8 @@ TEST_CASE("capability catalogue: the interaction rows pin their exact classifica
 /// AlwaysApproval row would be dead text that reads as a promise), and every declared parameter
 /// must be one the server never retains (`kUnretainedInstructionParamKeys`), so a request copy
 /// never holds a resume token.
-TEST_CASE("capability catalogue: only file_search.search and certificates.walk declare a continuation parameter, "
-          "and every declaring row is one the cover honours and the server never retains",
+TEST_CASE("capability catalogue: only the files walker actions and certificates.walk declare a continuation "
+          "parameter, and every declaring row is one the cover honours and the server never retains",
           "[server][dispatch][capability]") {
     std::size_t declaring = 0;
     for (const auto& source : all_labeled_sources()) {
@@ -967,15 +983,16 @@ TEST_CASE("capability catalogue: only file_search.search and certificates.walk d
             ++declaring;
             INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
                            << " continuation_param=" << row.continuation_param);
-            CHECK(((row.plugin == "file_search" && row.action == "search") ||
-                   (row.plugin == "certificates" && row.action == "walk")));
+            const bool files_walk = row.plugin == "files" && (row.action == "search" ||
+                                    row.action == "find_by_hash" || row.action == "search_dir");
+            CHECK((files_walk || (row.plugin == "certificates" && row.action == "walk")));
             CHECK(approval_continuation::covered_param(row) == row.continuation_param);
             CHECK(is_unretained_instruction_param_key(row.continuation_param));
             // Never a secret key: a resume token must not make a form mask its field.
             CHECK_FALSE(is_redacted_instruction_param_key(row.continuation_param));
         }
     }
-    CHECK(declaring == 2);
+    CHECK(declaring == 4);
 }
 
 /// ADR-3011: a row that takes a delivered secret declares `secret_param`, and every such row must
@@ -1457,15 +1474,15 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `file_search`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on
-    // their rows (their dispatch securables are FileRetrieval, Infrastructure and Security, so none is
-    // one of the `forensics_rows` counted above). Every certificates result, already stored ones
-    // included, is read under the tier from this build on: docs/user-manual/upgrading.md records it.
+    // `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are Infrastructure and Security, so neither is one of the
+    // `forensics_rows` counted above). Every certificates result, already stored ones
+    // included, is read under the tier from this build on: docs/user-manual/upgrading.md records
+    // it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
-                                                   "execution_artifacts", "file_search",
-                                                   "interaction", "privacy_permissions",
-                                                   "process_introspect", "remote_access_audit",
-                                                   "~unverified"});
+                                                   "execution_artifacts", "interaction",
+                                                   "privacy_permissions", "process_introspect",
+                                                   "remote_access_audit", "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
     // Every plugin whose row asks for the Forensics read tier is in the set too, and its dispatch
@@ -1484,9 +1501,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // file_search.search and .package_files (2), the seven certificates rows and the seven interaction
-    // rows (the tier is per plugin).
-    CHECK(flagged_rows == 16);
+    // The seven certificates rows and the seven interaction rows (the tier is per plugin).
+    CHECK(flagged_rows == 14);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

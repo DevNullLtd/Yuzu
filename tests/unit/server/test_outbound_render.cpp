@@ -1456,3 +1456,19 @@ TEST_CASE("contract rows: render tables are complete and name real tests", "[out
           "T-SWEEP body encoding: every encoding sets its content type");
     CHECK(kRowsBodyEncoding[0].negative_test == "T-ENC body encoding: no body, no content type");
 }
+
+TEST_CASE("decode_canonical_variables: the inverse of canonical_variable_bytes, strict",
+          "[outbound_render]") {
+    const std::string one = std::string{"\0\0\0\1a\0\0\0\6string\0\0\0\2hi", 21};
+    const auto decoded = decode_canonical_variables(one);
+    REQUIRE(decoded.has_value());
+    CHECK(*decoded == VariableValues{{"a", "hi"}});
+    CHECK(decode_canonical_variables("") == VariableValues{});
+    CHECK_FALSE(decode_canonical_variables(one.substr(0, one.size() - 1)).has_value());
+    CHECK_FALSE(decode_canonical_variables(one + "x").has_value());
+    // names must strictly increase: the same name twice, or out of order, is refused
+    CHECK_FALSE(decode_canonical_variables(one + one).has_value());
+    const std::string b = std::string{"\0\0\0\1b\0\0\0\6string\0\0\0\2hi", 21};
+    CHECK(decode_canonical_variables(one + b).has_value());
+    CHECK_FALSE(decode_canonical_variables(b + one).has_value());
+}

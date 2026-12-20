@@ -27,6 +27,7 @@
 #include <cert_jwk.hpp>
 #include <cert_openpgp.hpp>
 #include <cert_request.hpp>
+#include "cert_budget_shims.hpp"
 #include <cert_revocation.hpp>
 #include <cert_signed_relatives.hpp>
 #include <cert_ssh.hpp>
@@ -135,7 +136,7 @@ std::string kind_of(const std::string& row) {
 
 cert::ObjectRecord decode(const std::string& hex, std::optional<std::int64_t> as_of = std::nullopt) {
     const Bytes b = from_hex(hex);
-    return yuzu::certificates_x509::decode_x509({b.data(), b.size()}, as_of);
+    return yuzu::cert_x509::decode_x509({b.data(), b.size()}, as_of);
 }
 
 cert::Occurrence an_occurrence() {
@@ -537,7 +538,7 @@ TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "
         for (const auto& c : split.certs)
             for (const auto& f : cert::decode_openpgp({reinterpret_cast<const unsigned char*>(c.bytes.data()), c.bytes.size()},
                                                       [](std::span<const unsigned char> d) {
-                                                          return yuzu::certificates_x509::detail::digest_hex(EVP_sha1(), d);
+                                                          return yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
                                                       }).fields)
                 emitted.insert(f.key);
     }

@@ -35,6 +35,7 @@
 
 #include "certificates_discover.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_walk.hpp"
 
@@ -276,6 +277,7 @@ struct Tree {
     std::function<std::optional<cd::rd::ReadStatus>(std::uint64_t offset, std::size_t before)> fail;
     /// Added to the leg's clock: a test moves time on by setting it, so no case sleeps or reads a real deadline.
     std::chrono::steady_clock::duration skew{};
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     /// What a read's stamp and a listing report as the owner and (for a read) the link count; none: not reported. `owner_at` and
     /// `nlink_at` give one path its own value. Nothing but the delivering read or listing carries them: `opens` counts the
     /// other way a leg could be asked about a path, which no reader of a store may use.
@@ -386,8 +388,7 @@ struct Tree {
             reads.push_back({offset, c.bytes.size()});
             return c;
         };
-        l.now = [this] { return std::chrono::steady_clock::now() + skew; };
-        l.fs.now = l.now;
+        l.fs.now = [this] { return start + skew; };
         return l;
     }
 };
@@ -396,7 +397,7 @@ struct Tree {
 /// The parser of a signature blob in the ranged cases: one object, the blob's own bytes, so that only the reads are under
 /// test. The cases that read a real signature use scan::signature_parser, through scan::scan_source.
 cd::SignatureParser blob_parser() {
-    return [](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    return [](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         cd::ParsedFile out;
         cd::FileObject o;
         cd::assign_der(o, blob);
@@ -412,7 +413,7 @@ cd::FileRoot carried_root(const std::string& root, const cd::FileLeg&) {
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string&, std::string_view) { return cd::ParsedFile{}; };
+    r.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) { return cd::ParsedFile{}; };
     r.parse_signature = blob_parser();
     r.admit = [](const std::string&) { return cd::Admit::sniff; };
     r.sniff_hit = [](std::string_view) { return false; };
@@ -449,29 +450,6 @@ Walked walk_all(const cd::ReadFn& read) {
 Walked walk_root(Tree& tree, const std::string& root = "/r") {
     const cd::FileLeg leg = tree.leg();
     return walk_all(cd::file_reader(carried_root(root, leg), leg));
-}
-
-/// The walk of a root whose signature blobs are read by `parser` instead of the one-object stand-in.
-Walked walk_root_parsed(Tree& tree, cd::SignatureParser parser) {
-    const cd::FileLeg leg = tree.leg();
-    cd::FileRoot root = carried_root("/r", leg);
-    root.parse_signature = std::move(parser);
-    return walk_all(cd::file_reader(root, leg));
-}
-
-/// A stand-in signature parser that yields `n` objects from every blob, each its own (a SignedData holding many certificates).
-cd::SignatureParser many_objects_parser(std::size_t n) {
-    return [n](const std::string&, cd::BinaryFormat, std::string_view blob) {
-        cd::ParsedFile out;
-        for (std::size_t i = 0; i < n; ++i) {
-            cd::FileObject o;
-            const std::string text = std::string(blob) + "#" + std::to_string(i);
-            cd::assign_der(o, text);
-            o.offset = i;
-            out.objects.push_back(std::move(o));
-        }
-        return out;
-    };
 }
 
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
@@ -902,31 +880,50 @@ TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the f
     CHECK(tree.reads_at(img.blob_offs[16]) == 0);
 }
 
-TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerContainer",
+/// A SignedData of `n` distinct synthetic certificates (serials `first` to `first + n - 1`) and no signer: what a real
+/// parser of the image's regions reads, and charges to the image's budget one certificate at a time.
+Bytes certs_blob(std::size_t n, std::size_t first = 0) {
+    cmsfx::SdSpec sd;
+    sd.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
+    sd.econtent = cmsfx::bytes("indirect-data-content");
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t serial = first + i;
+        cmsfx::CertSpec c;
+        c.issuer = "Region CA";
+        c.subject = "Region leaf";
+        c.serial = {0x01, static_cast<unsigned char>(serial >> 16), static_cast<unsigned char>(serial >> 8),
+                    static_cast<unsigned char>(serial)};
+        sd.certs.push_back(cmsfx::certificate(c));
+    }
+    return text_of(cmsfx::signed_data(sd));
+}
+
+TEST_CASE("carried ranged: the certificates of every signature region together are the one cap of the image's budget",
           "[certificates_carried][ranged][cert_bounds]") {
-    constexpr std::size_t kCap = cd::kMaxCertsPerContainer;
-    const auto blob = [](std::size_t i) { return kBlob + std::to_string(i); };
+    constexpr std::size_t kCap = sc::kMaxCertsPerSource;
     Tree tree;
-    SECTION("two regions that fill the bound exactly are complete") {
-        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+    SECTION("two regions that fill the cap exactly are complete") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2, kCap / 2)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
+        CHECK_FALSE(has_gap(w, "partial", "resource_exhausted"));
         CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
     }
-    SECTION("a region that would pass the bound keeps what fits and is partial walk_budget") {
-        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+    SECTION("a region that would pass the cap keeps what fits and is partial resource_exhausted") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2 + 1, kCap / 2)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2 + 1));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
-        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(has_gap(w, "partial", "resource_exhausted"));
+        CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
     }
-    SECTION("a region after the bound is reached is never read") {
-        const Image img = build_pe_blobs({blob(0), blob(1), blob(2)}, 1024);
+    SECTION("a region after the cap is reached is never read") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2 + 1, kCap / 2), certs_blob(1, kCap + 1)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
-        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(has_gap(w, "partial", "resource_exhausted"));
         CHECK(tree.reads_at(img.blob_offs[1]) == 2);
         CHECK(tree.reads_at(img.blob_offs[2]) == 0);
     }
@@ -941,7 +938,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         c.bytes = yuzu::shared::SecretBytes(n, 'x');
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::time_point{}; };
+    leg.fs.now = [] { return std::chrono::steady_clock::time_point{}; };
     const std::string path = "/r/app.exe";
     const cd::rd::FileStamp stamp{};
     const auto deadline = std::chrono::steady_clock::time_point::max();
@@ -1030,7 +1027,7 @@ TEST_CASE("carried ranged: every exit of a ranged read wipes the blocks it held"
             blocks.push_back(c.bytes.data());
             return c;
         };
-        leg.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
+        leg.fs.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
         e.shape(leg);
         const std::string path = "/r/app.exe";
         {
@@ -1069,7 +1066,7 @@ TEST_CASE("carried ranged: a second region that cannot be read, and a parser tha
     // the blocks the parser sees: the region's own block (a view of it is what the parser gets) and the block of the object it makes
     std::vector<const void*> blocks;
     bool throws = false;
-    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         blocks.push_back(blob.data());
         cd::ParsedFile out;
         cd::FileObject o;
@@ -1302,12 +1299,14 @@ TEST_CASE("carried roles: the zero padding of a PE table entry is not read as a 
     }
     SECTION("a Mach-O blob is read as it is: one trailing zero byte is still the gap") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob);
+        auto budget = yuzu::shared::cert::production_budget({}, {});
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob, budget);
         CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     }
     SECTION("the same one byte after a PE blob is not") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob);
+        auto budget = yuzu::shared::cert::production_budget({}, {});
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob, budget);
         CHECK(parsed.gaps.empty());
         CHECK(parsed.objects.size() == 4);
     }

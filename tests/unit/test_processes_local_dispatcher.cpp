@@ -1,0 +1,296 @@
+/**
+ * test_processes_local_dispatcher.cpp -- loads the ACTUAL built processes plugin via
+ * PluginHandle::load and drives its filtered actions through yuzu::agent::LocalDispatcher, so the
+ * real per-OS shell runs on the build host. Modelled on
+ * test_process_introspect_local_dispatcher.cpp.
+ *
+ * UNGUARDED TU on all three platforms; only per-OS assertions inside a test body are #if'd. The
+ * cases filter to the test's OWN pid, except the one unfiltered `detail` case, which lists the
+ * host. Nothing is spawned, and the cases assert shape, never host values.
+ *
+ * Tagged [processes].
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/plugin_loader.hpp>
+#include "plugin_pin.hpp"
+#include <yuzu/plugin.h>
+#include <yuzu/plugin.hpp>
+
+#include <processes_detail_rows.hpp> // kDetailColumns
+
+#include "local_dispatcher.hpp"
+#include "pkg_inventory_test_support.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(_WIN32)
+#include <process.h> // _getpid
+#else
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using yuzu::test::pkg_inventory_support::captured_rows;
+
+namespace {
+
+#if defined(_WIN32)
+constexpr const char* kPluginExt = ".dll";
+#elif defined(__APPLE__)
+constexpr const char* kPluginExt = ".dylib";
+#else
+constexpr const char* kPluginExt = ".so";
+#endif
+
+fs::path find_plugin() {
+    const std::string lib_name = std::string{"processes"} + kPluginExt;
+    std::vector<fs::path> roots;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+        roots.emplace_back(build_root);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    for (const char* root : {"", "..", "build-macos", "build-linux", "build-windows"})
+        roots.emplace_back(root);
+    for (const auto& root : roots) {
+        const auto candidate = root / "agents" / "plugins" / "processes" / lib_name;
+        if (std::error_code ec; fs::exists(candidate, ec))
+            return candidate;
+    }
+    return {};
+}
+
+struct LoadedPlugin {
+    yuzu::agent::PluginHandle handle;
+    const YuzuPluginDescriptor* descriptor{nullptr};
+    explicit operator bool() const { return descriptor != nullptr; }
+};
+
+std::optional<LoadedPlugin> load_plugin() {
+    auto path = find_plugin();
+    if (path.empty())
+        return std::nullopt;
+    auto loaded = yuzu::agent::PluginHandle::load(path);
+    if (!loaded)
+        return std::nullopt;
+    yuzu::test::pin_loaded_plugin(*loaded); // #7872: bounded helpers can outlive dlclose
+    const auto* d = loaded->descriptor();
+    if (!d)
+        return std::nullopt;
+    return LoadedPlugin{std::move(*loaded), d};
+}
+
+/// Under `meson test` (MESON_BUILD_ROOT is set) a missing plugin means the build is broken and must
+/// not report "All tests passed".
+void require_plugin_or_skip() {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        FAIL("processes plugin library not found under meson test -- the plugin did not build");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    WARN("processes plugin library not found -- skipping the LocalDispatcher round-trip");
+}
+
+using Params = std::map<std::string, std::string>;
+
+yuzu::agent::LocalDispatcher::Result run(const LoadedPlugin& plugin, const std::string& action,
+                                         const Params& params) {
+    std::vector<YuzuParam> raw;
+    for (const auto& [key, value] : params)
+        raw.push_back({key.c_str(), value.c_str()});
+    yuzu::agent::LocalDispatcher dispatcher;
+    return dispatcher.run(plugin.descriptor, action, raw);
+}
+
+/// One row's fields, split on every '|' that is not escaped.
+std::vector<std::string> fields_of(std::string_view row) {
+    std::vector<std::string> out(1);
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '\\' && i + 1 < row.size() && row[i + 1] == '|')
+            out.back() += row[++i];
+        else if (row[i] == '|')
+            out.emplace_back();
+        else
+            out.back() += row[i];
+    }
+    return out;
+}
+
+std::string own_pid() {
+#if defined(_WIN32)
+    return std::to_string(_getpid());
+#else
+    return std::to_string(static_cast<long>(::getpid()));
+#endif
+}
+
+} // namespace
+
+TEST_CASE("processes plugin: list with a pid filter answers that one process", "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "list", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].starts_with("proc|" + own_pid() + "|"));
+
+    const auto none = run(*plugin, "list", {{"pid", own_pid()}, {"name", "|no process has this|"}});
+    CHECK(none.rc == 0);
+    CHECK(captured_rows(none.captured).empty());
+}
+
+TEST_CASE("processes plugin: a filter an action does not take, or cannot parse, is refused",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    struct Case {
+        std::string action;
+        Params params;
+        std::string row;
+    };
+    const Case cases[] = {
+        {"list", {{"user", "root"}}, "error|filter_not_supported|user"},
+        {"list", {{"min_age", "60"}}, "error|filter_not_supported|min_age"},
+        {"list", {{"pid", "first"}}, "error|filter_invalid|pid"},
+        {"query", {{"name", "x"}, {"pid", own_pid()}}, "error|filter_not_supported|pid"},
+        {"query", {{"name", "x"}, {"path", "/"}}, "error|filter_not_supported|path"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.action << " -> " << c.row);
+        const auto result = run(*plugin, c.action, c.params);
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) == std::vector<std::string>{c.row});
+    }
+}
+
+// Shape only: this test binary's own image can be over the hash cap or be replaced by a rebuild.
+TEST_CASE("processes plugin: list_hashed and list_tree with a pid filter answer that one process",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto hashed = run(*plugin, "list_hashed", {{"pid", own_pid()}});
+    CHECK(hashed.rc == 0);
+    const auto hashed_rows = captured_rows(hashed.captured);
+    REQUIRE(hashed_rows.size() == 1);
+    CHECK(hashed_rows[0].starts_with("proc|" + own_pid() + "|"));
+
+    const auto tree = run(*plugin, "list_tree", {{"pid", own_pid()}});
+    CHECK(tree.rc == 0);
+    const auto tree_rows = captured_rows(tree.captured);
+    REQUIRE(tree_rows.size() == 1);
+    CHECK(tree_rows[0].starts_with("proc|" + own_pid() + "|"));
+
+    for (const char* action : {"list_hashed", "list_tree"}) {
+        const auto refused = run(*plugin, action, {{"user", "root"}});
+        CHECK(refused.rc == 1);
+        CHECK(captured_rows(refused.captured) ==
+              std::vector<std::string>{"error|filter_not_supported|user"});
+    }
+}
+
+TEST_CASE("processes plugin: detail with a pid filter answers that process and a summary",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    INFO(result.captured);
+    REQUIRE(rows.size() == 2);
+    const auto process = fields_of(rows[0]);
+    const auto summary = fields_of(rows[1]);
+    REQUIRE(process.size() == yuzu::processes::kDetailColumns.size());
+    REQUIRE(summary.size() == yuzu::processes::kDetailColumns.size());
+    CHECK(process[0] == "process");
+    CHECK(process[1] == own_pid());
+    const std::string owner = process[4];
+#if defined(_WIN32)
+    CHECK(owner.starts_with("S-1-"));
+#else
+    CHECK(owner == std::to_string(::geteuid()));
+#endif
+    CHECK(summary[0] == "summary");
+    CHECK(summary[28] == "1"); // rows_written
+
+    // The id the row carries selects the row again through the user filter.
+    const auto owned = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
+    const auto owned_rows = captured_rows(owned.captured);
+    REQUIRE(owned_rows.size() == 2);
+    CHECK(fields_of(owned_rows[0])[1] == own_pid());
+}
+
+TEST_CASE("processes plugin: detail with no filter ends in one summary that agrees with its status",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {});
+    CHECK(result.rc == 0);
+    REQUIRE_FALSE(result.truncated);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 2);
+    for (const auto& row : rows) {
+        const auto fields = fields_of(row);
+        INFO(row);
+        REQUIRE(fields.size() == yuzu::processes::kDetailColumns.size());
+        CHECK(fields[0] == (&row == &rows.back() ? "summary" : "process"));
+    }
+    const auto summary = fields_of(rows.back());
+    CHECK(summary[28] == std::to_string(rows.size() - 1));
+    if (summary[24] == "complete") {
+        CHECK(result.result_provenance.empty());
+        CHECK(result.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+    } else {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(result.result_provenance == "processes:detail:" + summary[25]);
+    }
+}
+
+TEST_CASE("processes plugin: detail refuses a filter it does not take before it reads anything",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    for (const char* key : {"sha256", "path"}) {
+        const auto result = run(*plugin, "detail", {{key, "x"}});
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) ==
+              std::vector<std::string>{std::string{"error|filter_not_supported|"} + key});
+    }
+    const auto invalid = run(*plugin, "detail", {{"min_age", "soon"}});
+    CHECK(invalid.rc == 1);
+    CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|min_age"});
+}

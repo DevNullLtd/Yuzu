@@ -1,5 +1,6 @@
 #include "plugin_config_routes.hpp"
 
+#include "capability_fragments.hpp"
 #include "plugin_config_parsers.hpp"
 #include "plugin_config_store.hpp"
 #include "rest_a4_envelope.hpp"
@@ -207,6 +208,12 @@ const std::string& actor(const auth::Session& session) { return session.username
 
 } // namespace
 
+bool kill_switch_target_is_catalogued(const KillSwitchScope& scope) {
+    static const CommandCapabilityRegistry catalogue{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    return scope.action.empty() ? catalogue.knows_plugin(scope.plugin)
+                                : catalogue.classify(scope.plugin, scope.action).has_value();
+}
+
 void register_plugin_config_routes(HttpRouteSink& sink, Deps deps) {
     spdlog::info("plugin config routes: registering /api/v1/plugin-config/*");
 
@@ -335,6 +342,13 @@ void register_plugin_config_routes(HttpRouteSink& sink, Deps deps) {
                     !plugin_config::is_valid_reason(reason) ||
                     !plugin_config::is_valid_actor(actor(*session))) {
                     write_store_error(res, PluginConfigStore::Error::InvalidInput);
+                    return;
+                }
+                if (!kill_switch_target_is_catalogued(*scope)) {
+                    res.status = 400;
+                    res.set_content(error_json_a4(400, std::string(kUncataloguedKillSwitchTarget),
+                                                  make_correlation_id()),
+                                    kJson);
                     return;
                 }
 

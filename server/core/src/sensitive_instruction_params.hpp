@@ -70,26 +70,25 @@
 /// request carries no use and only widens what a reader of the history can see. They are erased
 /// from the execution record (every create-before-dispatch site calls the redactor below) and
 /// refused in a schedule exactly like the secrets above; every approval's bound subject leaves them
-/// out too, at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a bundle
-/// step and a definition run alike; `approval_continuation.hpp`'s `ticket_subject` is the covered
-/// rows' own form of the same rule).
-/// They are deliberately NOT in `kRedactedInstructionParamKeys`: that list is the SECRET
-/// classification, and four other consumers read it (the Console mask `YUZU_OX_SECRET_PARAMS`, the
-/// `secret_params` hint in `instruction_definition_model.cpp`, the sensitive flag in
-/// `hardware_action_form.hpp`, and the wording of the schedule refusal). A resume token must not
-/// make a form mask its field or a definition advertise a secret. Every `continuation_param` the
-/// catalogue declares MUST be listed here (`test_capability_catalogue.cpp` pins it). A name on this
-/// second list is reserved for every plugin: it is keyed by bare parameter name, so any instruction
-/// parameter with that name is erased from the execution record and refused in a schedule,
-/// whichever plugin declares it.
+/// out too, at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a
+/// bundle step and a definition run alike; `approval_continuation.hpp`'s `ticket_subject` is the
+/// covered rows' own form of the same rule). They are deliberately NOT in
+/// `kRedactedInstructionParamKeys`: that list is the SECRET classification, and four other
+/// consumers read it (the Console mask `YUZU_OX_SECRET_PARAMS`, the `secret_params` hint in
+/// `instruction_definition_model.cpp`, the sensitive flag in `hardware_action_form.hpp`, and the
+/// wording of the schedule refusal). A resume token must not make a form mask its field or a
+/// definition advertise a secret. Every `continuation_param` the catalogue declares MUST be listed
+/// here (`test_capability_catalogue.cpp` pins it). A name on this second list is reserved for every
+/// plugin: it is keyed by bare parameter name, so any instruction parameter with that name is
+/// erased from the execution record and refused in a schedule, whichever plugin declares it.
 ///
-/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an approval-gated tool
-/// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
-/// in it bind one subject. Add a name here only knowing that.
+/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an
+/// approval-gated tool argument named `cursor` that is not an instruction parameter (a paging
+/// argument): two calls that differ only in it bind one subject. Add a name here only knowing that.
 ///
-/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row (in the
-/// Forensics tier for `file_search` and `certificates`, outside it for `components`, whose rows are not in that tier).
-/// The agent seals the token, so no stored copy of it shows a name the search found.
+/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row (in
+/// the Forensics tier for `certificates`, outside it for `files` and `components`). The agent
+/// seals the token, so no stored copy of it shows a name the search found.
 
 #include "sha256_hex.hpp"
 

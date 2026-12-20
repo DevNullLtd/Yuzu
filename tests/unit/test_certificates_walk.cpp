@@ -20,6 +20,9 @@
 
 #include "certificates_walk.hpp"
 
+#include "certificates_governor.hpp"
+#include <yuzu/agent/action_slot.hpp>
+
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
@@ -32,16 +35,14 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
-#include <future>
 #include <map>
-#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace cw = yuzu::certificates_walk;
+namespace cg = yuzu::certificates_governor;
 namespace cd = yuzu::certificates_discover;
 namespace scan = yuzu::certificates_scan;
 namespace sc = yuzu::shared::cert;
@@ -183,7 +184,6 @@ struct Rig {
             c.stamp.mtime_s = 1;
             return c;
         };
-        l.now = [this] { return mem.clock; }; // one clock: the walker's deadline is set and checked on the tree's own
         return l;
     }
 };
@@ -261,8 +261,9 @@ std::vector<std::string> coverage_ids(const Answer& a) {
     return ids;
 }
 
-sc::ObjectRecord real_decode(sc::Kind kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
-    return yuzu::certificates_ssh_openpgp::decode_object(kind, der, as_of);
+sc::ObjectRecord real_decode(sc::Kind kind, std::span<const unsigned char> der, std::optional<std::int64_t> as_of,
+                             sc::Budget& budget) {
+    return yuzu::certificates_ssh_openpgp::decode_object(kind, der, as_of, budget);
 }
 
 cd::SliceEnv walk_env(const cd::Request& req, std::vector<cd::Stage> stages, std::function<bool()> stop = {},
@@ -796,6 +797,26 @@ TEST_CASE("walk windows: the profile list is judged whole before any record is d
     CHECK_FALSE(walks_no_drive(cw::windows_volumes(drives(), good_list())));
 }
 
+TEST_CASE("walk windows: an unanswered ProfileList read walks no drive, and the disk stage carries its cause",
+          "[certificates_walk][profiles]") {
+    auto facts = good_list();
+    facts.cause = "call_in_progress";
+    const auto v = cw::windows_volumes(drives(), facts);
+    CHECK(walks_no_drive(v));
+    cw::WalkCtx ctx;
+    ctx.view_ok = true;
+    auto stages = cw::walk_stages(ctx, no_sources(), no_sources(), [v] { return v; },
+                                  [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
+    const std::vector<cd::Source> disk = stages[3].make_plan();
+    REQUIRE(disk.size() == 1);
+    CHECK(disk[0].id == "walk:disks");
+    CHECK(disk[0].unanswered == "call_in_progress"); // a resumed disk stage answers busy with it, not bad_cursor
+    // the control: a list that answered, and failed, carries no cause
+    auto failed = good_list();
+    failed.root_rc = 5;
+    CHECK(cw::windows_volumes(drives(), failed).unanswered.empty());
+}
+
 TEST_CASE("walk windows: a profile path that is not the walker's spelling (an empty, dot or dot-dot component) walks no drive",
           "[certificates_walk][profiles]") {
     // the controls: the plain path, with or without a trailing separator, is the walker's own label
@@ -1252,7 +1273,7 @@ TEST_CASE("walk key directories: a .ssh directory on a disk is read by file name
     }
 }
 
-TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook is never a clean answer",
+TEST_CASE("walk pace: the governor's pace runs before every listing, page and read; a throwing hook ends the slice, never a clean answer",
           "[certificates_walk][pace]") {
     Rig rig;
     rig.add("/r/a/one.pem", leaf_pem());
@@ -1291,9 +1312,9 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
             CHECK(log[i - 1] == "pace"); // each call is preceded by the pace hook
         }
 
-    // a hook that throws in a listing is that directory's gap, never a clean answer and never a failed slice with the
-    // cursor it was given: the root cannot be listed, so the unit reads partial|unreadable_directory at once and the
-    // slice finishes
+    // a hook that throws is contained: it ends the slice as the action's stop does (an interrupted answer with a cursor), it
+    // is never a clean answer, never a gap on a directory or a file that was not at fault and never a failed slice. The
+    // root's listing is the first paced call: the slice ends at once, reads nothing, and the unit is partial|slice_continues
     Rig throwing;
     throwing.add("/r/a.pem", leaf_pem());
     cw::WalkCtx ctx;
@@ -1301,15 +1322,16 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     const auto req = request_of();
     const Answer listing = run(walk_env(req, stages_over(throwing, "/r", ctx)), req);
     CHECK(listing.trailer().find("slice_failed") == std::string::npos);
-    CHECK(listing.cursor().empty());
-    CHECK(listing.trailer().find("coverage=partial") != std::string::npos);
+    CHECK_FALSE(listing.cursor().empty()); // the next slice starts where this one ended
+    CHECK(listing.count("cert") == 0);
+    CHECK(throwing.reads_from_zero == 0);
     std::string unit_state;
     for (const auto& row : listing.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             unit_state = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(unit_state == "partial|unreadable_directory");
-    // a hook that throws only in a content read is that file's gap: the unit is partial|unreadable_file and the slice
-    // finishes with no certificate (the root's listing is the first paced call, the read of a.pem the second)
+    CHECK(unit_state == "partial|slice_continues");
+    // a hook that throws only in a content read cuts that file's read: the file is read again by the next slice, it is no
+    // gap, and the slice ends with no certificate (the root's listing is the first paced call, the read of a.pem the second)
     Rig reads;
     reads.add("/r/a.pem", leaf_pem());
     cw::WalkCtx read_ctx;
@@ -1320,14 +1342,14 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     };
     const Answer read_answer = run(walk_env(req, stages_over(reads, "/r", read_ctx)), req);
     CHECK(read_answer.trailer().find("slice_failed") == std::string::npos);
-    CHECK(read_answer.cursor().empty()); // a finished slice
+    CHECK_FALSE(read_answer.cursor().empty()); // an unfinished slice
     CHECK(read_answer.count("cert") == 0);
     CHECK(reads.reads_from_zero == 0); // the throw came before the read reached the file
     std::string read_unit;
     for (const auto& row : read_answer.rows)
         if (row.starts_with("coverage|") && columns(row)[1] == "walk:/r")
             read_unit = columns(row)[3] + "|" + columns(row)[4];
-    CHECK(read_unit == "partial|unreadable_file");
+    CHECK(read_unit == "partial|slice_continues");
     // the control: the same walk with a hook that does not throw delivers the file and the unit is complete
     Rig fine;
     fine.add("/r/a.pem", leaf_pem());
@@ -1336,6 +1358,98 @@ TEST_CASE("walk pace: the governor's pace runs before every listing, page and re
     const Answer fine_answer = run(walk_env(req, stages_over(fine, "/r", fine_ctx)), req);
     CHECK(fine_answer.count("cert") == 1);
     CHECK(fine_answer.trailer().find("coverage=complete") != std::string::npos);
+}
+
+TEST_CASE("walk pace: a stop raised during the pace reads nothing further, and the next slice reads the file",
+          "[certificates_walk][pace]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    bool stop_up = false;
+    int paced_calls = 0;
+    cd::FileLeg leg = rig.leg();
+    leg.stop = [&] { return stop_up; };
+    // the root's listing is the first paced call, the read of a.pem the second: the stop comes up while the pace is
+    // sleeping before that read
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, cd::paced(leg, [&] {
+                                                   if (++paced_calls == 2)
+                                                       stop_up = true;
+                                               }),
+                                               false);
+    const cd::Chunk cut = source.read("", 256, 1u << 24);
+    REQUIRE(cut.ok);
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.finished);
+    CHECK(cut.items.empty());
+    CHECK(cut.gaps.empty()); // the stop is no verdict on the file
+    CHECK(cut.unanswered.empty());
+    CHECK(rig.reads_from_zero == 0); // the content read was never made
+    stop_up = false;
+    std::string position = cut.end_position;
+    std::size_t items = 0;
+    std::size_t gaps = 0;
+    for (int guard = 0; guard < 20; ++guard) {
+        const cd::Chunk next = source.read(position, 256, 1u << 24);
+        REQUIRE(next.ok);
+        items += next.items.size();
+        gaps += next.gaps.size();
+        if (next.finished)
+            break;
+        position = next.end_position;
+    }
+    CHECK(items == 1); // the next slice reads the file the stop had cut
+    CHECK(gaps == 0);
+    CHECK(rig.reads_from_zero >= 1);
+}
+
+TEST_CASE("walk pace: a hook that throws ends the leg through its stop, and no read follows", "[certificates_walk][pace]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    int calls = 0;
+    const cd::FileLeg leg = cd::paced(rig.leg(), [&] {
+        ++calls;
+        throw std::runtime_error("pace");
+    });
+    REQUIRE(leg.stop);
+    CHECK_FALSE(leg.stop()); // nothing has run yet
+    CHECK(leg.read_chunk("/r/a.pem", 0, 16).status == cd::rd::ReadStatus::busy);
+    CHECK(rig.reads_from_zero == 0);
+    CHECK(leg.stop()); // the slice is over
+    CHECK(leg.read_chunk("/r/a.pem", 0, 16).status == cd::rd::ReadStatus::busy);
+    CHECK(calls == 1); // a halted leg does not ask the hook again
+}
+
+TEST_CASE("walk pace: a source read the stop cuts after the pace, or whose pace threw, is not made", "[certificates_walk][pace]") {
+    int inner = 0;
+    cd::Source source;
+    source.id = "s";
+    source.kind = "machine";
+    source.read = [&](const std::string&, std::size_t, std::size_t) {
+        ++inner;
+        return cd::Chunk{};
+    };
+    const auto read_once = [&](const std::function<void()>& pace, const std::function<bool()>& stop) {
+        return cw::paced_sources({source}, pace, stop).front().read("p7", 4, 100);
+    };
+    bool stop_up = false;
+    const cd::Chunk cut = read_once([&] { stop_up = true; }, [&] { return stop_up; });
+    CHECK(cut.ok);
+    CHECK(cut.interrupted);
+    CHECK_FALSE(cut.finished);
+    CHECK(cut.end_position == "p7"); // the next slice asks for the same position
+    CHECK(cut.items.empty());
+    CHECK(inner == 0);
+    const cd::Chunk thrown = read_once([] { throw std::runtime_error("pace"); }, {});
+    CHECK(thrown.interrupted);
+    CHECK_FALSE(thrown.finished);
+    CHECK(thrown.end_position == "p7");
+    CHECK(inner == 0);
+    // the controls: no stop, or a stop that stays down, reads
+    const cd::Chunk fine = read_once([] {}, [] { return false; });
+    CHECK_FALSE(fine.interrupted);
+    CHECK(inner == 1);
+    const cd::Chunk no_stop = read_once([] {}, {});
+    CHECK_FALSE(no_stop.interrupted);
+    CHECK(inner == 2);
 }
 
 TEST_CASE("walk links: a link the walk skips makes its unit partial|reparse_point_not_read when the shell says so, and the file beside it is read",
@@ -1397,7 +1511,7 @@ std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::
                                       },
                                       [&](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
                                           cd::FileLeg l = rig.leg();
-                                          l.now = [&] { return now; };
+                                          l.fs.now = [&] { return now; };
                                           l.stop = unit_stop;
                                           return l;
                                       });
@@ -1518,7 +1632,7 @@ Governed governed_slice(Rig& rig, FakeDevice& device, std::chrono::seconds slice
                                   },
                                   [&](const cw::WalkUnit&, const std::function<bool()>& unit_stop) {
                                       cd::FileLeg l = rig.leg();
-                                      l.now = [&] { return device.now; };
+                                      l.fs.now = [&] { return device.now; };
                                       l.stop = unit_stop;
                                       return l;
                                   });
@@ -2054,56 +2168,53 @@ TEST_CASE("walk cursor: a cursor of another action or another source_kinds is ba
 
 // ---- one walk at a time, and the busy answers ----
 
-TEST_CASE("walk slot: the slot is released when a slice throws, and a held slot answers busy with the cursor it was given",
+TEST_CASE("walk slot: a held walk slot answers call_in_progress with the cursor it was given, building no plan and reading no load",
           "[certificates_walk][slot]") {
-    std::mutex slot;
-    CHECK_THROWS_AS(cw::with_walk_slot(slot, [](bool) -> int { throw std::runtime_error("slice"); }), std::runtime_error);
-    CHECK_FALSE(cw::with_walk_slot(slot, [](bool in_progress) { return in_progress; })); // the next call runs
-
-    std::promise<void> held, release;
-    std::thread holder([&] {
-        std::lock_guard<std::mutex> hold(slot);
-        held.set_value();
-        release.get_future().wait();
-    });
-    held.get_future().wait();
-    int plans = 0;
-    cw::WalkCtx ctx;
-    const auto req = request_of();
-    cd::CursorState good;
-    good.query = req.query_hash;
-    const std::string token = cd::encode_cursor(good, test_key(), cw::kWalkCursor);
-    const auto resume = request_of({{"cursor", token}});
-    const Answer busy = cw::with_walk_slot(slot, [&](bool in_progress) {
+    // the slot is the action slot of the walk family; a hold is released by its destructor, a throw included
+    CHECK_THROWS_AS(([] {
+                        const auto hold = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+                        throw std::runtime_error("slice");
+                    })(),
+                    std::runtime_error);
+    {
+        const auto held = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+        REQUIRE(held); // the next walk runs
+        const auto second = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk);
+        CHECK_FALSE(second);
+        int plans = 0;
+        int readings = 0;
+        cw::WalkCtx ctx;
+        const auto req = request_of();
+        cd::CursorState good;
+        good.query = req.query_hash;
+        const std::string token = cd::encode_cursor(good, test_key(), cw::kWalkCursor);
+        const auto resume = request_of({{"cursor", token}});
         cd::SliceEnv env = walk_env(resume, cw::walk_stages(ctx, [&] { ++plans; return std::vector<cd::Source>{}; }, no_sources(),
                                                             [&] { ++plans; return cw::WalkVolumes{}; },
                                                             [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; }));
-        env.busy_reason = [&] { return cw::walk_busy(in_progress, {}); };
-        return run(env, resume);
-    });
-    release.set_value();
-    holder.join();
-    CHECK(busy.trailer().starts_with("discover|busy|walk_in_progress|"));
-    CHECK(busy.cursor() == token); // the cursor it was given, untouched
-    CHECK(plans == 0);             // no plan was built
+        env.busy_reason = [&] {
+            return cg::admit(static_cast<bool>(second), [&] {
+                ++readings;
+                return false;
+            });
+        };
+        const Answer busy = run(env, resume);
+        CHECK(busy.trailer().starts_with("discover|busy|call_in_progress|"));
+        CHECK(busy.cursor() == token); // the cursor it was given, untouched
+        CHECK(plans == 0);             // no plan was built
+        CHECK(readings == 0);          // and no load was read
+    }
     // the slot is free again
-    CHECK_FALSE(cw::with_walk_slot(slot, [](bool in_progress) { return in_progress; }));
+    CHECK(yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_walk));
 }
 
-TEST_CASE("walk busy: a walk in progress takes no load reading, a busy device answers device_busy, and neither builds a plan",
+TEST_CASE("walk busy: a busy device answers device_busy once the slot admits, and neither busy answer builds a plan",
           "[certificates_walk][busy]") {
     int readings = 0;
     const auto device = [&] {
         ++readings;
         return true;
     };
-    CHECK(cw::walk_busy(true, device) == "walk_in_progress");
-    CHECK(readings == 0); // no load reading was taken
-    CHECK(cw::walk_busy(false, device) == "device_busy");
-    CHECK(readings == 1);
-    CHECK(cw::walk_busy(false, [] { return false; }).empty());
-    CHECK(cw::walk_busy(false, {}).empty());
-
     int plans = 0;
     cw::WalkCtx ctx;
     const auto stages = [&] {
@@ -2112,24 +2223,25 @@ TEST_CASE("walk busy: a walk in progress takes no load reading, a busy device an
                                [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
     };
     const auto req = request_of();
-    for (const bool in_progress : {true, false}) {
+    for (const bool slot_admitted : {false, true}) {
         readings = 0;
         cd::SliceEnv env = walk_env(req, stages());
-        env.busy_reason = [&] { return cw::walk_busy(in_progress, device); };
+        env.busy_reason = [&] { return cg::admit(slot_admitted, device); };
         const Answer a = run(env, req);
-        CHECK(a.trailer().starts_with(in_progress ? "discover|busy|walk_in_progress|" : "discover|busy|device_busy|"));
+        CHECK(a.trailer().starts_with(slot_admitted ? "discover|busy|device_busy|" : "discover|busy|call_in_progress|"));
+        CHECK(readings == (slot_admitted ? 1 : 0));
         CHECK(plans == 0); // the discover plan, the scan plan and read_volumes: none ran
     }
     // a refused cursor answers bad_cursor and takes no load reading
     readings = 0;
     const auto bad = request_of({{"cursor", "cd1.garbage.00000000000000000000000000000000"}});
     cd::SliceEnv env = walk_env(bad, stages());
-    env.busy_reason = [&] { return cw::walk_busy(false, device); };
+    env.busy_reason = [&] { return cg::admit(true, device); };
     CHECK(run(env, bad).trailer().starts_with("discover|invalid|bad_cursor|"));
     CHECK(readings == 0);
     // the control: neither busy, the slice runs
     cd::SliceEnv free_env = walk_env(req, stages());
-    free_env.busy_reason = [&] { return cw::walk_busy(false, [] { return false; }); };
+    free_env.busy_reason = [&] { return cg::admit(true, [] { return false; }); };
     const Answer ran = run(free_env, req);
     CHECK(ran.trailer().starts_with("discover|ok|"));
     CHECK(plans > 0);
@@ -2181,7 +2293,7 @@ TEST_CASE("walk acceptance: the disk unit opens only the files scan's candidate 
     root.kind = "disk";
     root.root = "/r";
     root.store_id = "/r";
-    root.parse = scan::scan_parser({}, nullptr);
+    root.parse = scan::scan_parser(nullptr);
     const cd::ReadFn read_all = cd::file_reader(root, open.leg());
     for (std::string position;;) {
         const cd::Chunk c = read_all(position, 256, 1u << 24);
@@ -2688,6 +2800,12 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
     };
     const std::vector<Row> rows = {
         {"a whole list", [](scan::ProfileListFacts&) {}, std::nullopt},
+        {"a bounded read that gave no answer in time", [](scan::ProfileListFacts& f) { f.cause = "deadline_exceeded"; },
+         cd::SourceStatus{"inaccessible", "deadline_exceeded"}},
+        {"a bounded read that met a read in flight", [](scan::ProfileListFacts& f) { f.cause = "call_in_progress"; },
+         cd::SourceStatus{"inaccessible", "call_in_progress"}},
+        {"a bounded read whose worker is still blocked", [](scan::ProfileListFacts& f) { f.cause = "abandoned_call_pending"; },
+         cd::SourceStatus{"inaccessible", "abandoned_call_pending"}},
         {"the key did not open", [](scan::ProfileListFacts& f) { f.root_rc = 5; }, cd::SourceStatus{"inaccessible", "read_failed"}},
         {"the walk ended on another code", [](scan::ProfileListFacts& f) { f.last_rc = 5; }, cd::SourceStatus{"inaccessible", "read_failed"}},
         {"a failed SID key or path read", [](scan::ProfileListFacts& f) { f.record_failures = 1; }, cd::SourceStatus{"inaccessible", "read_failed"}},
@@ -2742,8 +2860,7 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
                 return r;
             };
             leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
-            leg.now = [] { return std::chrono::steady_clock::now(); };
-            leg.fs.now = leg.now;
+            leg.fs.now = [] { return std::chrono::steady_clock::now(); };
             return leg;
         };
         std::optional<cd::SourceStatus> scanned;
@@ -2783,4 +2900,30 @@ TEST_CASE("walk profile list: the drive plan and the scan plan judge every Profi
             CHECK(scanned->reason == walked->reason);
         }
     }
+}
+
+TEST_CASE("walk pace: a paced source is the same kind of read as the one it wraps", "[certificates_walk][unanswered]") {
+    cd::FileRoot root;
+    root.id = "walk:/r";
+    root.kind = "disk";
+    root.root = "/r";
+    root.store_id = "/r";
+    root.parse = scan::scan_parser(nullptr);
+    cd::Source file;
+    file.id = "walk:/r";
+    file.kind = "disk";
+    file.read = cd::file_reader(root, cd::FileLeg{});
+    cd::Source store;
+    store.id = "store";
+    store.kind = "machine";
+    store.read = [](const std::string&, std::size_t, std::size_t) { return cd::Chunk{}; };
+    REQUIRE(file.content_reader());
+    REQUIRE_FALSE(store.content_reader());
+    int paces = 0;
+    const std::vector<cd::Source> paced = cw::paced_sources({file, store}, [&] { ++paces; }, {});
+    REQUIRE(paced.size() == 2);
+    CHECK(paced[0].content_reader());
+    CHECK_FALSE(paced[1].content_reader());
+    (void)paced[1].read("", 1, 1);
+    CHECK(paces == 1); // the wrapper still paces
 }

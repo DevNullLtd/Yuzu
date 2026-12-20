@@ -13,6 +13,7 @@
 #include "authz_gates.hpp" // authz::FleetReadGate (#4027 fix round, CDX-P1-01/K4)
 #include "authz_model.hpp"
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the mapping server.cpp injects
+#include "dispatch_zero_reach.hpp"  // is_grant_verdict: the split the injected text keeps
 #include "secure_random.hpp"
 #include "echo_tree_routes.hpp"
 #include "execution_scope_rules.hpp" // execution_owner_key: the owner-admits closure server.cpp builds
@@ -378,6 +379,14 @@ struct EchoHarness {
                                                       *o.denied, DenialSurface::kRest)
                                  .cls;
             return cls == DispatchDenialClass::kPermissionDenied ? 403 : 500;
+        });
+        // The cause wording server.cpp injects for a refusal that is not a grant verdict.
+        routes.set_denial_text_fn([](const ConfinedDispatchOutcome& o) {
+            if (is_grant_verdict(o.denied->reason))
+                return std::string{};
+            const auto text = describe_dispatch_denial(o.denied->reason, "echo", "configure",
+                                                       *o.denied, DenialSurface::kRest);
+            return text.message + ". " + text.remediation;
         });
         routes.set_metrics(&metrics);
         // The three poll-binding seams, wired as server.cpp wires them: the record lookup, ONE
@@ -2450,9 +2459,21 @@ TEST_CASE("capture-sources push: a chokepoint refusal is a dispatch_denied failu
     EchoHarness h;
     int status = 403;
     SECTION("approval_required answers 403") { h.dispatch_denied = Reason::ApprovalRequired; }
-    SECTION("unclassified is a server catalogue fault: 500") {
+    // Every refusal that is not a grant verdict is worded by its cause, never as a missing grant.
+    std::string cause_wording; // set: the toast must hold it and must not say "Not permitted"
+    SECTION("unclassified is a server catalogue fault: 500, worded as one") {
         h.dispatch_denied = Reason::Unclassified;
         status = 500;
+        cause_wording = "unknown or ambiguous plugin.action";
+    }
+    SECTION("second_person_required answers 403 and says four-eyes, not a missing grant") {
+        h.dispatch_denied = Reason::SecondPersonRequired;
+        cause_wording = "second person required for echo.configure";
+    }
+    SECTION("four_eyes_state_unknown answers 500 and says the state could not be read") {
+        h.dispatch_denied = Reason::FourEyesStateUnknown;
+        status = 500;
+        cause_wording = "could not read its four-eyes state";
     }
     const std::string token{yuzu::server::detail::to_string(*h.dispatch_denied)};
     auto r = push(h, "process%3Don,tcp%3Doff");
@@ -2469,8 +2490,14 @@ TEST_CASE("capture-sources push: a chokepoint refusal is a dispatch_denied failu
     const auto toast = toast_of(*r);
     REQUIRE(toast.is_object());
     CHECK(toast.at("level") == "error");
-    CHECK(toast.at("message").get<std::string>().find("Not permitted: " + token) !=
-          std::string::npos);
+    const auto message = toast.at("message").get<std::string>();
+    if (cause_wording.empty()) {
+        CHECK(message.find("Not permitted: " + token) != std::string::npos);
+    } else {
+        CHECK(message.find(cause_wording) != std::string::npos);
+        CHECK(message.find("Not permitted") == std::string::npos);
+        CHECK(message.find("0 of 2 change(s) were sent") != std::string::npos);
+    }
     CHECK(h.metric(kSourcesPushMetric, "dispatch_denied") == 1);
     for (const char* result : {"pushed", "none_applied", "permission_revoked"})
         CHECK(h.metric(kSourcesPushMetric, result) == 0);

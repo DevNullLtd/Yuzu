@@ -179,7 +179,7 @@ compile-time assertion or a test checks the list against the catalogue's `ReadOn
 
 **Proposed:**
 - **A new action, `certificates.list_inventory`.** It is not a change to `list`, which is a stable
-  contract with day-granular dates and SHA-1 identity (`certificates_x509.hpp:140-148`, `:187-197`).
+  contract with day-granular dates and SHA-1 identity (`agents/shared/cert_x509.hpp`, the field table and the SHA-1 thumbprint).
   The precedent is `installed_apps.list_inventory`. It has a catalogue row
   (`capability_decls/plugin_action_catalogue_b.hpp:490-499`) but no instruction definition under
   `content/definitions/`, and the sync source calls it through `LocalDispatcher`
@@ -221,7 +221,7 @@ compile-time assertion or a test checks the list against the catalogue's `ReadOn
   reaches no write, delete or key-opening call. That is stricter than D6's wording (the action
   cannot be dispatched at all), and the 2a-2e PR records it as such.
 - **One parser on every OS.** Every leg gets each certificate's DER and parses it with the plugin's
-  libcrypto parser. `certificates_x509.hpp:325` already has `parse_der_cert`, which refuses a
+  libcrypto parser. `agents/shared/cert_x509.hpp` already has `parse_der_cert`, which refuses a
   buffer it did not wholly consume. Today the Windows build does not link OpenSSL
   (`agents/plugins/certificates/meson.build:3-10`) and uses CryptoAPI's simple display name instead
   (`certificates_plugin.cpp:264-271`). Linking OpenSSL there is a build-graph change, owed to
@@ -345,7 +345,7 @@ bit length of the curve's group order n is known (ADR-0070 §D12, "Raw fields D1
 
 Today's plugin collects none of key algorithm, size, signature algorithm, SANs, EKU, basic
 constraints or a SHA-256 fingerprint, and keeps dates as `YYYY-MM-DD`
-(`certificates_x509.hpp:140-148`). That is the D6 field gap (ADR-0070 §D6, "Fields").
+(`agents/shared/cert_x509.hpp`, the field table). That is the D6 field gap (ADR-0070 §D6, "Fields").
 
 **The DER budget (Proposed).** DER is shipped for a certificate that is not self-signed and whose
 DER is at most 16 KiB, up to 1 MiB of DER per blob. A self-signed root is not shipped, because no

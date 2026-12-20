@@ -93,7 +93,8 @@ std::vector<Fixture> fixtures() {
 }
 
 sc::ObjectRecord decode(sc::Kind kind, const Bytes& bytes) {
-    return so::decode_object(kind, span_of(bytes), std::nullopt);
+    auto budget = sc::production_budget({}, {});
+    return so::decode_object(kind, span_of(bytes), std::nullopt, budget);
 }
 
 /// The columns of a row, split on a pipe that is not escaped.

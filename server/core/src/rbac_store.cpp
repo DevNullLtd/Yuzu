@@ -566,7 +566,7 @@ void RbacStore::seed_defaults() {
          "ON CONFLICT (key) DO NOTHING");
 
     // Securable types.
-    const std::array<std::string_view, 39> types = {
+    const std::array<std::string_view, 40> types = {
         "Infrastructure",  "UserManagement",  "InstructionDefinition",
         "InstructionSet",  "Execution",       "Schedule",
         "Approval",        "Tag",             "AuditLog",
@@ -685,7 +685,12 @@ void RbacStore::seed_defaults() {
         // is ALSO gated on the durable-administrator predicate (revocation_source_admin_gate.hpp),
         // so a custom role granted it under RBAC on is still refused, and `Read` is in the
         // topology floor so an RBAC-off install stays admin-only.
-        "RevocationSource"
+        "RevocationSource",
+        // Outbound connections (PR 1.4): egress targets that hold a sealed credential. The
+        // Administrator loop below grants every operation (Read, Write and Delete are consumed)
+        // and NO other role is seeded; a custom role may be granted it. `Read` is in the topology
+        // floor, so an RBAC-off install stays admin-only.
+        "OutboundConnection"
     };
     for (auto t : types)
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "

@@ -22,6 +22,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/action_slot.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -164,6 +165,30 @@ TEST_CASE("certificates plugin: protocols is declared on all three legs and list
         CHECK(std::string_view{leg->mechanism}.size() > 20);
         REQUIRE(leg->fallback != nullptr); // each leg names what it does not read
     }
+}
+
+TEST_CASE("certificates plugin: protocols answers busy|call_in_progress while its family slot is held, reading nothing",
+          "[protocols][dispatcher]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    {
+        const yuzu::agent::ActionSlotHold held =
+            yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_protocols);
+        REQUIRE(held);
+        const auto r = run(*plugin, "protocols", {{"family", "ssh"}});
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1); // the trailer alone: no boundary was built, nothing was read
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("protocols|busy|call_in_progress|seq=0|q="));
+        CHECK(rows[0].ends_with("|coverage=partial"));
+    }
+    plugin->descriptor->shutdown(ctx.get());
 }
 
 TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed vocabularies, and its cursor leads to an answer",

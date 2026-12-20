@@ -26,6 +26,8 @@
  *  - the resume by index and occurrence (the object id alone skips an owner): "resume".
  *  - an over-bound object carrying no bytes: "over object bound".
  *  - the unsupported builders: "the unsupported builders".
+ *  - the action's stop carried into each variable's budget (a budget built with no stop): "the action's stop reaches
+ *    each variable's budget".
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -286,13 +288,13 @@ TEST_CASE("firmware sources: over-cap variable is partial", "[cert][firmware]") 
         CHECK(c.gaps[0].reason == "walk_budget");
     }
     SECTION("a variable of more certificates than the framing keeps") {
-        std::vector<unsigned char> tags(sc::efi::kMaxSigListCerts + 1, 1);
+        std::vector<unsigned char> tags(sc::kMaxCertsPerSource + 1, 1);
         fake.set(EfiVar::db, ok(x509_variable(tags)));
         const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
-        CHECK(c.items.size() == sc::efi::kMaxSigListCerts); // what framed is kept
+        CHECK(c.items.size() == sc::kMaxCertsPerSource); // what framed is kept
         REQUIRE(c.gaps.size() == 1);
         CHECK(c.gaps[0].state == "partial");
-        CHECK(c.gaps[0].reason == "walk_budget");
+        CHECK(c.gaps[0].reason == "resource_exhausted"); // the one per-source cap, named for what it is
     }
 }
 
@@ -412,6 +414,24 @@ TEST_CASE("firmware sources: a source with no variable read or absent answers wi
     const cd::Chunk partial = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
     CHECK(partial.ok);
     CHECK(partial.gaps.size() == 3);
+}
+
+TEST_CASE("firmware sources: the action's stop reaches each variable's budget, and the lists read before it are kept",
+          "[cert][firmware][budget]") {
+    Fake fake;
+    for (const EfiVar var : {EfiVar::pk, EfiVar::kek, EfiVar::db, EfiVar::dbx})
+        fake.set(var, ok(x509_variable({static_cast<unsigned char>(0x10 + static_cast<unsigned char>(var))})));
+    // the stop is asked once per signature list: it fires at the third ask, which is the third variable's list
+    int asked = 0;
+    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader(), [&asked] { return ++asked >= 3; }), "firmware:secure_boot"));
+    CHECK(c.ok);
+    REQUIRE(c.items.size() == 2); // PK and KEK, read before the stop
+    CHECK(prop(c.items[0], "efi.variable") == "PK");
+    CHECK(prop(c.items[1], "efi.variable") == "KEK");
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].state == "partial");
+    CHECK(c.gaps[0].reason == "deadline_exceeded");
+    check_vocabulary(c);
 }
 
 TEST_CASE("firmware sources: one unread variable makes the source partial and keeps the others' rows", "[cert][firmware]") {

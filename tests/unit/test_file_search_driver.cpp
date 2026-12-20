@@ -1,6 +1,6 @@
 /**
  * test_file_search_driver.cpp -- the request parser, the in-memory state and the one-slice driver of the
- * on-demand file search plugin (agents/plugins/file_search/src/file_search_{request,state,driver}.hpp),
+ * on-demand file search plugin (agents/plugins/files/src/file_search_{request,state,driver}.hpp),
  * proven over fakes only: an in-memory tree with a fake clock (MemTree), a mount table parsed from text, a
  * fake bounded runner and fake legs. No real filesystem, process, clock or sleep is used; a "worker that never
  * returns" is a work function the fake runner keeps and never calls or, where it must be inside a call when it
@@ -54,6 +54,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <future>
 #include <map>
@@ -71,6 +72,7 @@ using namespace yuzu::shared::fs_walk::fixture;
 using namespace yuzu::file_search_test;
 namespace fsr = yuzu::shared::file_search;
 namespace bv = yuzu::shared::binary_version;
+namespace fr = yuzu::shared::fs_read;
 using Type = yuzu::shared::fs_walk::DirEntry::Type;
 using yuzu::shared::fs_walk::DirEntry;
 using yuzu::shared::fs_walk::ListResult;
@@ -122,6 +124,12 @@ struct Rig {
     std::function<VersionFacts(const std::string& path)> version_override;
     std::vector<std::string> version_calls;
     std::map<std::string, fsr::FileIdentity> version_ids;
+    // The digest of a name match: what the leg answers for a path the slice's reserved check let through (default:
+    // a file whose SHA-256 is all zeros), every path it read, the paths that check refuses and how many were made.
+    std::function<fr::DigestResult(const std::string& path)> digest_override;
+    std::vector<std::string> digest_calls;
+    std::set<std::string> reserved_paths;
+    int reserved_made{0};
     std::function<std::vector<std::string>(const Unit&)> user_roots_fn;
     int user_root_reads{0};
     bool bump_root_identity{false};
@@ -142,6 +150,10 @@ struct Rig {
         b.now = [this] { return fs.clock; };
         b.sleep = [this](std::chrono::milliseconds d) { fs.clock += d; };
         b.cursor_key = test_key();
+        b.make_reserved_check = [this] {
+            ++reserved_made;
+            return ReservedCheck{[this](const std::string& p) { return reserved_paths.contains(p); }};
+        };
         fs.add_dir("/r");
         mounts.add("/", "ext4", "8:1");
     }
@@ -226,6 +238,17 @@ struct Rig {
                 return version_override(p);
             return VersionFacts{true, {.outcome = bv::Outcome::not_binary}};
         };
+        l.digest = [this](const std::string& dir, const DirEntry& entry, fsr::FileIdentity,
+                          const ReservedCheck& reserved, const std::function<bool()>&) {
+            const std::string p = yuzu::shared::fs_walk::walk_detail::join(dir, entry.name);
+            if (!reserved || reserved(p))
+                return DigestFacts{.reserved = true, .digest = {}};
+            digest_calls.push_back(p);
+            fr::DigestResult zeros;
+            zeros.read.end = fr::StreamEnd::ok;
+            zeros.sha256.assign(64, '0');
+            return DigestFacts{.reserved = false, .digest = digest_override ? digest_override(p) : zeros};
+        };
         l.root_state = [this](const std::string& path) {
             if (link_paths.contains(path))
                 return yuzu::shared::fs_walk::RootState::is_link;
@@ -276,6 +299,22 @@ Request make_filtered(const std::string& pattern, const std::string& version, co
     auto r = parse_request(root, pattern, "files", cursor, fsr::byte_exact(), &normalise_root, version, product, true);
     REQUIRE(r.has_value());
     return std::move(*r);
+}
+
+/// The control request that asks for the files with this digest (64 lower-case hex digits).
+Request make_digest(const std::string& hex = std::string(64, 'a'), const std::string& cursor = "") {
+    Request r = make_request("yuzu-fs-control-*.bin", "/r", "files", cursor);
+    r.query.sha256 = hex;
+    return r;
+}
+
+/// A digest answer that ended as `end`, every byte of its SHA-256 `fill`.
+fr::DigestResult hashed(fr::StreamEnd end, unsigned char fill) {
+    fr::DigestResult d;
+    d.read.end = end;
+    for (int i = 0; i < 32; ++i)
+        d.sha256 += std::format("{:02x}", fill);
+    return d;
 }
 
 /// What a leg answers for a file whose header declares `version` and `product`.
@@ -452,6 +491,31 @@ TEST_CASE("file_search request: every refusal is a closed token and costs no sys
     CHECK(std::string(to_token(RequestError::root_not_a_directory)) == "root_not_a_directory");
 }
 
+TEST_CASE("file_search request: a digest request needs 64 hex digits and takes no pattern",
+          "[file_search][file_search_driver][request]") {
+    const auto parse = [](std::string_view pattern, std::string_view kinds, std::string_view sha) {
+        return parse_request("/r", pattern, kinds, "", fsr::byte_exact(), &normalise_root, {}, {}, false, sha);
+    };
+    const std::string digest(64, 'a');
+    const auto upper = parse("", "", std::string(64, 'A'));
+    const auto lower = parse("", "", digest);
+    REQUIRE(upper.has_value());
+    REQUIRE(lower.has_value());
+    CHECK(upper->query.sha256 == digest); // held in lower case
+    CHECK(fsr::query_hash(upper->query) == fsr::query_hash(lower->query));
+    CHECK(fsr::query_hash(upper->query) != fsr::query_hash(parse("", "", std::string(64, 'b'))->query));
+    CHECK(fsr::evaluate(upper->query.pattern, "x") == fsr::Match::yes); // no pattern: every name
+    CHECK(parse("abc*", "", digest).has_value());
+    for (const std::string& bad : {std::string{}, std::string(63, 'a'), std::string(65, 'a'), std::string(63, 'a') + "g"}) {
+        const auto r = parse("abc*", "", bad);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(std::string_view{to_token(r.error())} == "bad_sha256");
+    }
+    CHECK(parse("", "directories", digest).error() == RequestError::filter_kinds);
+    // A request with no digest still needs its pattern.
+    CHECK(parse_request("/r", "", "", "", fsr::byte_exact()).error() == RequestError::missing_pattern);
+}
+
 TEST_CASE("file_search request: a good request is normalised", "[file_search][file_search_driver][request]") {
     const auto ok = [](std::string root, std::string kinds = "") {
         const auto r = parse_request(root, "abc*", kinds, "", fsr::byte_exact());
@@ -465,8 +529,113 @@ TEST_CASE("file_search request: a good request is normalised", "[file_search][fi
     CHECK(ok("/a", "files").query.kinds == fsr::Kinds::files);
     CHECK(ok("/a", "directories").query.kinds == fsr::Kinds::directories);
     CHECK(ok("/a", "both").query.kinds == fsr::Kinds::both);
-    CHECK(ok("/a").query.pattern.semantics_id() == "bytes");
+    CHECK(fsr::semantics_id(ok("/a").query.pattern) == "bytes");
     CHECK(ok("/a").cursor.empty());
+}
+
+TEST_CASE("file_search request: the path front door holds a direct action to its base_dir",
+          "[file_search][file_search_driver][request]") {
+    static std::vector<std::string> seen; // every text the front door hands its normaliser
+    const RootNormaliser recording = [](std::string_view raw) {
+        seen.emplace_back(raw);
+        return normalise_root(raw);
+    };
+    const auto judge = [&](std::string_view path, std::string_view base) {
+        seen.clear();
+        const auto r = judge_action_path(path, base, recording);
+        return r ? r->path : std::string("!") + std::string(r.error());
+    };
+
+    CHECK(judge("/var/log/a", "/var/log") == "/var/log/a");
+    CHECK(seen == std::vector<std::string>{"/var/log/a", "/var/log"}); // the two spellings, nothing else
+    CHECK(judge("/var/log", "/var/log") == "/var/log");
+    CHECK(judge("/var/log/", "/var/log") == "/var/log");
+    CHECK(judge("/var/log/a", "/var/log/") == "/var/log/a");
+    CHECK(judge("/var/log/a", "/") == "/var/log/a");
+    CHECK(judge("/var/log/a", "") == "/var/log/a");
+    CHECK(seen == std::vector<std::string>{"/var/log/a"});
+
+    CHECK(judge("/etc/passwd", "/var/log") == "!base_dir_outside");
+    CHECK(judge("/var", "/var/log") == "!base_dir_outside");
+    CHECK(judge("/var/logbackup/a", "/var/log") == "!base_dir_outside"); // a prefix sibling
+    CHECK(judge("/var/LOG/a", "/var/log") == "!base_dir_outside");       // a case variant
+    CHECK(judge("/caf\xC3\xA9/a", "/cafe\xCC\x81") == "!base_dir_outside"); // NFC against NFD
+
+    for (const std::string_view bad : {std::string_view{}, std::string_view{"var/log"}, std::string_view{"/var/../etc"},
+                                       std::string_view{"/var/./log"}, std::string_view{"/var//log"},
+                                       std::string_view{"/var/log\0x", 10}}) {
+        INFO(bad);
+        CHECK(judge(bad, "") == "!bad_path");
+        CHECK(judge(bad, "/var") == "!bad_path");
+    }
+    CHECK(judge("/var/log", "var") == "!bad_base_dir");
+    CHECK(judge("/var/log", "/var/..") == "!bad_base_dir");
+
+    // Windows: the labels of the two spellings are compared, the long-path prefix before a drive letter dropped.
+    const RootNormaliser windows = &win_rules::normalise_windows_root;
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:/Logs", windows)->path == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(\\?\C:\Logs\a.txt)", R"(c:\Logs\)", windows)->path == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", R"(\\?\C:\Logs)", windows)->base_dir == "/C:/Logs");
+    CHECK(judge_action_path(R"(C:\Logs\a.txt)", "C:\\", windows)->path == "/C:/Logs/a.txt");
+    CHECK(judge_action_path(R"(C:\Logs2\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
+    CHECK(judge_action_path(R"(C:\logs\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
+    CHECK(judge_action_path(R"(D:\Logs\a.txt)", "C:/Logs", windows).error() == "base_dir_outside");
+    for (const char* bad : {R"(C:\Logs\..\a)", R"(C:\Logs\.\a)", R"(C:a)", R"(\a)", R"(\\server\share\a)",
+                            R"(\\.\C:\a)", R"(C:\a.txt:stream)", R"(C:\a. )"}) {
+        INFO(bad);
+        CHECK(judge_action_path(bad, "", windows).error() == "bad_path");
+    }
+}
+
+TEST_CASE("file_search request: regex, max_depth and base_dir are parsed and bounded",
+          "[file_search][file_search_driver][request]") {
+    const auto parse = [](std::string_view root, std::string_view pattern, WalkOptions options) {
+        return parse_request(root, pattern, "", "", fsr::byte_exact(), &normalise_root, {}, {}, false, std::nullopt,
+                             options);
+    };
+    const auto token = [&](std::string_view root, std::string_view pattern, WalkOptions options) {
+        const auto r = parse(root, pattern, options);
+        return r ? std::string("ok") : std::string(to_token(r.error()));
+    };
+
+    const auto full = parse("/var/log/app/", "a.*z", {.regex = "true", .max_depth = "61", .base_dir = "/var/log/"});
+    REQUIRE(full.has_value());
+    CHECK(std::holds_alternative<fsr::Regex>(full->query.pattern));
+    CHECK(full->query.max_depth == 61);
+    CHECK(full->query.base_dir == "/var/log");
+    CHECK(full->query.root == "/var/log/app");
+    const auto plain = parse("/var/log", "abc*", {.regex = "false"});
+    REQUIRE(plain.has_value());
+    CHECK(std::holds_alternative<fsr::Pattern>(plain->query.pattern));
+    CHECK(plain->query.max_depth == 0); // no bound of its own
+
+    CHECK(token("/a", "(", {.regex = "true"}) == "bad_regex");
+    CHECK(token("/a", "abc", {.regex = "yes"}) == "bad_regex");
+    CHECK(token("/a", "", {.regex = "true"}) == "missing_pattern");
+    CHECK(token("/a", std::string(129, 'a'), {.regex = "true"}) == "regex_too_large");
+    CHECK(token("/a", "(a{255}){255}", {.regex = "true"}) == "regex_too_large");
+    for (const char* bad : {"0", "62", "-1", "+1", " 1", "1 ", "1.5", "x", "99999999999999999999"}) {
+        INFO(bad);
+        CHECK(token("/a", "abc*", {.max_depth = bad}) == "bad_max_depth");
+    }
+    CHECK(token("/a", "abc*", {.max_depth = "1"}) == "ok");
+
+    CHECK(token("/var/log", "abc*", {.base_dir = "/var/log"}) == "ok");
+    CHECK(token("/var/log/app", "abc*", {.base_dir = "/"}) == "ok");
+    for (const char* base : {"/var/log", "/var/LOG", "/var/logbackup", "/System/Volumes/Data/var"}) {
+        INFO(base);
+        CHECK(token("/var", "abc*", {.base_dir = base}) == "base_dir_outside");
+    }
+    CHECK(token("/var/logbackup", "abc*", {.base_dir = "/var/log"}) == "base_dir_outside");
+    CHECK(token("/System/Volumes/Data/Users/a", "abc*", {.base_dir = "/Users"}) == "base_dir_outside");
+    CHECK(token("/caf\xC3\xA9", "abc*", {.base_dir = "/cafe\xCC\x81"}) == "base_dir_outside");
+    CHECK(token("*", "abc*", {.base_dir = "/"}) == "base_dir_outside");
+    for (const char* bad : {"var", "/var/..", "/var/./log", "/var//log"}) {
+        INFO(bad);
+        CHECK(token("/var/log", "abc*", {.base_dir = bad}) == "bad_base_dir");
+    }
+    // the root keeps its own tokens, whatever base_dir says
+    CHECK(token("/var/../etc", "abc*", {.base_dir = "/var"}) == "root_bad_component");
 }
 
 TEST_CASE("file_search request: the all-volumes root is accepted alike by both normalisers, near misses are refused",
@@ -475,9 +644,9 @@ TEST_CASE("file_search request: the all-volumes root is accepted alike by both n
         const auto all = parse_request("*", "abc*", "", "", fsr::byte_exact(), normalise);
         REQUIRE(all.has_value());
         CHECK(all->query.root == fsr::kAllVolumesRoot);
-        for (const char* near : {"**", "* ", " *", "*/x", "*x", "a*"}) {
-            INFO(near);
-            const auto r = parse_request(near, "abc*", "", "", fsr::byte_exact(), normalise);
+        for (const char* miss : {"**", "* ", " *", "*/x", "*x", "a*"}) {
+            INFO(miss);
+            const auto r = parse_request(miss, "abc*", "", "", fsr::byte_exact(), normalise);
             REQUIRE_FALSE(r.has_value());
             CHECK(r.error() == RequestError::root_not_absolute);
         }
@@ -704,6 +873,7 @@ TEST_CASE("file_search driver: the governor limits map to the walk limits in one
     fsr::GovernorLimits small;
     small.max_entries = 7;
     small.max_rows = 3;
+    CHECK(walk_limits_for(defaults, 2).max_depth == 2); // the request's own bound
     const auto v = walk_limits_for(small);
     CHECK(v.max_entries == 7);
     CHECK(v.max_rows == 3);
@@ -1223,6 +1393,12 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
     static_cast<void>(checked_slice(make_filtered(kCtl, "", "YUZU fixture"), filtered.b)); // a product alone too
     CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
+    Rig digests; // and a digest slice's adds one file's digest limit, which no other slice's does
+    digests.b.digest_limit = std::chrono::milliseconds{125'000};
+    static_cast<void>(checked_slice(make_request(kCtl), digests.b));
+    CHECK(digests.last_timeout == digests.b.limits.slice + kSliceGrace);
+    static_cast<void>(checked_slice(make_digest(), digests.b));
+    CHECK(digests.last_timeout == digests.b.limits.slice + digests.b.digest_limit + kSliceGrace);
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key0));
     CHECK_FALSE(rig.slot.load());
@@ -2076,6 +2252,59 @@ std::string nest(Rig& rig, std::string base, std::size_t levels, const std::stri
 }
 
 } // namespace
+
+TEST_CASE("file_search driver: a request's regex and max_depth steer the walk; nothing past the depth is read",
+          "[file_search][file_search_driver][depth]") {
+    Rig rig;
+    for (const char* dir : {"/r/a", "/r/a/b"})
+        rig.fs.add_dir(dir);
+    rig.fs.add_file("/r/a/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/a/b/yuzu-fs-control-2.bin", "");
+    const WalkOptions options{.regex = "true", .max_depth = "1"};
+    auto req = parse_request("/r", "yuzu-fs-control-[0-9].*", "files", "", fsr::byte_exact(), &normalise_root, {}, {},
+                             false, std::nullopt, options);
+    REQUIRE(req.has_value());
+    const Run run{{checked_slice(*req, rig.b)}};
+    CHECK(found(run) == Strs{"/r/a/yuzu-fs-control-1.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/r/a/b|depth"});
+    CHECK(rig.facts_calls == Strs{"/r/a/yuzu-fs-control-1.bin"});
+    CHECK_FALSE(complete(run));
+    req->query.sha256 = std::string(64, 'a'); // the digest is taken at the same depth, and no further
+    static_cast<void>(checked_slice(*req, rig.b));
+    CHECK(rig.digest_calls == Strs{"/r/a/yuzu-fs-control-1.bin"});
+}
+
+TEST_CASE("file_search driver: a name past the regex's bound is a name_too_long gap",
+          "[file_search][file_search_driver]") {
+    // every letter five times: a long name's canonical form is past the matcher's bound
+    const fsr::NameSemantics expand{"expand5", [](std::string_view s) {
+                                        std::string out;
+                                        for (const char c : s)
+                                            out.append(c >= 'a' && c <= 'z' ? 5 : 1, c);
+                                        return out;
+                                    }};
+    Rig rig;
+    rig.fs.add_file("/r/" + std::string(255, 'z'), "");
+    const WalkOptions options{.regex = "true"};
+    const auto req = parse_request("/r", ".*", "files", "", expand, &normalise_root, {}, {}, false, std::nullopt,
+                                   options);
+    REQUIRE(req.has_value());
+    const SliceResult res = checked_slice(*req, rig.b);
+    CHECK(row_of(res, "match|").empty());
+    CHECK(row_of(res, "gap|").find("name_too_long") != std::string::npos);
+    CHECK(row_of(res, "coverage|").find("partial") != std::string::npos);
+}
+
+TEST_CASE("file_search driver: a folder whose name is not valid UTF-8 is matched and carried percent-encoded",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_dir("/r/yuzu-fs-control-\xff");
+    const Run run = search(rig, "yuzu-fs-control-*", "/r", "directories");
+    const Strs matches = rows_of_kind(run, "match|");
+    REQUIRE(matches.size() == 1);
+    CHECK(starts(matches[0], "match|/r/yuzu-fs-control-%FF|directory|"));
+    CHECK(complete(run));
+}
 
 TEST_CASE("file_search driver: an entry at the depth limit is visited and one depth gap names it, a walk or a records read alike",
           "[file_search][file_search_driver][depth]") {
@@ -3014,6 +3243,88 @@ TEST_CASE("file_search driver: a non-satisfying file, a file that declares nothi
     CHECK(count_rows(run, "version|") == 0);
     CHECK(count_rows(run, "gap|") == 0);
     CHECK(complete(run));
+}
+
+TEST_CASE("file_search driver: a digest search reports a match, says nothing of a mismatch and reads each file once",
+          "[file_search][file_search_driver][digest]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-match.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-other.bin", "");
+    rig.digest_override = [](const std::string& p) {
+        return hashed(fr::StreamEnd::ok, p.ends_with("-match.bin") ? 0xaa : 0xbb);
+    };
+    const Run run{{checked_slice(make_digest(), rig.b)}};
+    CHECK(found(run) == Strs{"/r/yuzu-fs-control-match.bin"});
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
+    CHECK(rig.digest_calls.size() == 2);
+    CHECK(rig.version_calls.empty()); // no header is read for a digest
+    CHECK(rig.reserved_made == 1);
+    Rig plain; // a search with no digest makes no check and asks for none
+    plain.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    static_cast<void>(checked_slice(make_request(kCtl), plain.b));
+    CHECK(plain.reserved_made == 0);
+    CHECK(plain.digest_calls.empty());
+}
+
+TEST_CASE("file_search driver: every other end of a digest is a gap, never a silent miss",
+          "[file_search][file_search_driver][digest]") {
+    using End = fr::StreamEnd;
+    const std::vector<std::pair<End, const char*>> ends{
+        {End::changed, "hash_unreadable"},   {End::unreadable, "hash_unreadable"}, {End::stopped, "hash_unreadable"},
+        {End::too_large, "hash_too_large"},  {End::timed_out, "hash_timed_out"},   {End::busy, "hash_busy"}};
+    for (const auto& [end, token] : ends) {
+        Rig rig;
+        rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+        rig.digest_override = [end](const std::string&) { return hashed(end, 0xaa); }; // a match's digest, unread
+        const SliceResult r = checked_slice(make_digest(), rig.b);
+        const Run run{{r}};
+        CAPTURE(token);
+        CHECK(r.status == Status::ok); // a busy content reader never makes the slice busy
+        CHECK(found(run).empty());
+        CHECK(count_rows(run, "gap|/r/yuzu-fs-control-1.bin|" + std::string(token)) == 1);
+        CHECK_FALSE(complete(run));
+    }
+}
+
+TEST_CASE("file_search driver: a reserved file is a reserved gap and is never read, by one check per slice",
+          "[file_search][file_search_driver][digest]") {
+    Rig rig;
+    for (const char* name : {"/r/yuzu-fs-control-1.bin", "/r/yuzu-fs-control-2.bin", "/r/yuzu-fs-control-3.bin"})
+        rig.fs.add_file(name, "");
+    rig.reserved_paths = {"/r/yuzu-fs-control-2.bin"};
+    rig.digest_override = [](const std::string&) { return hashed(fr::StreamEnd::ok, 0xaa); };
+    const Run run{{checked_slice(make_digest(), rig.b)}};
+    CHECK(sorted(found(run)) == Strs{"/r/yuzu-fs-control-1.bin", "/r/yuzu-fs-control-3.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/r/yuzu-fs-control-2.bin|reserved"});
+    CHECK(sorted(rig.digest_calls) == Strs{"/r/yuzu-fs-control-1.bin", "/r/yuzu-fs-control-3.bin"});
+    CHECK(rig.reserved_made == 1);
+    Rig unset; // with no check at all, every file is refused
+    unset.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    unset.b.make_reserved_check = {};
+    const Run refused{{checked_slice(make_digest(), unset.b)}};
+    CHECK(rows_of_kind(refused, "gap|") == Strs{"gap|/r/yuzu-fs-control-1.bin|reserved"});
+    CHECK(unset.digest_calls.empty());
+}
+
+TEST_CASE("file_search driver: a digest gap is carried by the cursor, so a later slice still reads partial",
+          "[file_search][file_search_driver][digest]") {
+    Rig rig;
+    for (int i = 1; i <= 4; ++i)
+        rig.fs.add_file("/r/yuzu-fs-control-" + std::to_string(i) + ".bin", "");
+    rig.b.limits.max_entries = 2;
+    rig.digest_override = [](const std::string& p) {
+        return hashed(p.ends_with("-1.bin") ? fr::StreamEnd::busy : fr::StreamEnd::ok, 0);
+    };
+    Run run;
+    std::string cursor;
+    do {
+        run.slices.push_back(checked_slice(make_digest(std::string(64, 'a'), cursor), rig.b));
+        cursor = run.last().cursor;
+    } while (!cursor.empty() && run.slices.size() < 20);
+    REQUIRE(run.slices.size() > 1);
+    CHECK(count_rows(run, "gap|") == 1);
+    CHECK_FALSE(complete(run));
 }
 
 TEST_CASE("file_search driver: a file whose header gave no verdict is a version_unreadable gap, never a silent miss",

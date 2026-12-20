@@ -273,6 +273,22 @@ TEST_CASE("file content read: chunk_of moves the chunk of a completed call, and 
     CHECK(WipeProbe::wiped_once(held, 4));
 }
 
+TEST_CASE("file content read: chunk_of gives an unanswered chunk the cause of the call that did not complete",
+          "[fs_read][file_content_read]") {
+    // the three causes a plugin reports (bounded_cause): a deadline or a refused call, a call in flight, an abandoned worker
+    for (const auto& [status, cause] : {std::pair{BoundedStatus::TimedOut, std::string_view("deadline_exceeded")},
+                                        std::pair{BoundedStatus::Rejected, std::string_view("deadline_exceeded")},
+                                        std::pair{BoundedStatus::Busy, std::string_view("call_in_progress")},
+                                        std::pair{BoundedStatus::Abandoned, std::string_view("abandoned_call_pending")}}) {
+        agent::FileContentRead none{status, fixed_chunk({}, 0, 0)};
+        const fr::Chunk c = agent::chunk_of(std::move(none));
+        CHECK(c.status == fr::ReadStatus::unanswered);
+        CHECK(c.cause == cause);
+    }
+    agent::FileContentRead done{BoundedStatus::Completed, fixed_chunk({}, 0, 0)};
+    CHECK(agent::chunk_of(std::move(done)).cause.empty()); // a call that completed has no cause
+}
+
 #if !defined(_WIN32)
 
 TEST_CASE("file content read: a regular file is read at offsets, eof only on a short read, with its own stamp",

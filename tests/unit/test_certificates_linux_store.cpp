@@ -26,7 +26,7 @@
 
 #include <certificates_linux_store.hpp>
 
-#include "certificates_pem_fixtures.hpp" // kRealSystemDefaultCertPem (shared with test_certificates_x509.cpp)
+#include "certificates_pem_fixtures.hpp" // kRealSystemDefaultCertPem (shared with test_cert_x509.cpp)
 #include "test_helpers.hpp"              // yuzu::test::TempDir
 
 #include <fcntl.h>

@@ -1303,11 +1303,11 @@ class BroadcastGrading(unittest.TestCase):
         schema = {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}
         with tempfile.TemporaryDirectory(prefix="yuzu_test_seedcase_") as base, \
                 ir.seeded_directory(base) as seed:
-            self.grade([row()], def_id="device.filesystem.list_dir", parameters=schema)
-            self.grade([row()], def_id="device.filesystem.read", parameters=schema)
-            self.grade([row()], def_id="device.filesystem.exists", parameters=schema)
-        self.assertEqual(self.sent[0], ("device.filesystem.list_dir", {"path": seed}))
-        self.assertEqual(self.sent[1], ("device.filesystem.read", {"path": os.path.join(seed, "a.txt")}))
+            self.grade([row()], def_id="crossplatform.files.list_dir", parameters=schema)
+            self.grade([row()], def_id="crossplatform.files.read", parameters=schema)
+            self.grade([row()], def_id="crossplatform.files.exists", parameters=schema)
+        self.assertEqual(self.sent[0], ("crossplatform.files.list_dir", {"path": seed}))
+        self.assertEqual(self.sent[1], ("crossplatform.files.read", {"path": os.path.join(seed, "a.txt")}))
         self.assertEqual(self.sent[2][1]["path"], ir._HOST_PATHS[ir.HOST]["file"])  # per definition
 
     def test_named_skips_dispatch_nothing_and_say_why(self):

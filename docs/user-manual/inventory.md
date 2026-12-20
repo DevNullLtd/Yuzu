@@ -442,7 +442,7 @@ cadences.
   `oversized`, `row_cap`, `byte_cap`, `timeout` and `busy` (a limit was reached),
   `symlink_refused` and `not_regular` (the database, its directory or its
   `.rpm.lock` is a link, or not a regular file or directory), and `unreadable` (a permission or I/O error).
-  The read of one package's file lists (`file_search`'s `package_files` action,
+  The read of one package's file lists (`files`' `package_files` action,
   which writes the token as its `search` row's reason, with no
   `installed_apps:` prefix) uses the same sources and causes, and two more
   cases. It also reads each dpkg package's list file under
@@ -1533,7 +1533,7 @@ place, **Hardware** and **Software**, each its own page:
     documented inputs, each of default, description and choices is kept only where the plugin's
     definitions agree on it (a dropped description is empty); an input is marked required only if
     all of them require it, and one that only some declare has no default. Among the built-in
-    definitions this applies to `echo.sql`, `filesystem.get_version_info`, `filesystem.replace`
+    definitions this applies to `echo.sql`, `files.get_version_info`, `files.replace`
     and `windows_updates.patch_connectivity`. On the Actions tab, a plugin with more than 500
     enabled definitions uses the built-in documentation, as do the plugins after it.
 

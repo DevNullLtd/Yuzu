@@ -364,7 +364,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
   4. an H7 control that proves the management address was the only difference; advanced, not proven, in `ws13-0-h7-control.md` (one host, 3 runs in each of the two main arms, one shuffled-zone run in each of arms A and B at 100 agents (300 here), the arms not randomised);
   5. a re-run of the early-harness runs on the corrected clock, to replace the corrections described above;
   6. the finding 10 experiment, with the management address on a node other than the victim, repeated
-     several times (a verification, since the loss is intermittent).
+     several times (a verification, since the loss is intermittent); advanced, not proven, in `ws13-0-f10-lost-command-repeat.md` (12 runs, one host, 100 agents (300 here), the runs not randomised): the loss followed whether the gateway holding the server's management connection was the partitioned one, and the mechanism was not shown; #7051 stays open;
 - **Not run:** H6, H9, fixed-order DNS (apart from six runs in `ws13-0-h7-control.md`, with every agent on one node), a static endpoint list with no DNS (13.2's case), a real
   resolver with TTLs, a multi-replica server, PROXY-protocol / client-address attribution behind a VIP, and
   TLS session resumption across nodes.
@@ -395,7 +395,7 @@ could not resolve, so both of its probes failed); they were not used for any cla
   `mode tcp` every agent's peer address is the proxy.
 - **WS-15:** finding 6.
 - **Candidate issues (not filed):** finding 7 (agent teardown latency after a clean reset), and finding 10
-  (commands lost after the agent-port-only fault: a verification first, then a defect if confirmed).
+  (commands lost after the agent-port-only fault: a verification first, then a defect if confirmed; see item 6 above for the repeat in `ws13-0-f10-lost-command-repeat.md`).
 
 ## Run configurations (operator-supplied)
 

@@ -30,7 +30,9 @@ namespace yuzu::server::command_v1 {
 
 namespace {
 
-constexpr std::int64_t kRetryAfterMs = 5000;
+// The shared retry hint (`dispatch_zero_reach.hpp`): a retryable denial and every other retryable
+// answer on this route carry the same 5 s.
+constexpr std::int64_t kRetryAfterMs = kRetryableDenialRetryAfterMs;
 
 [[nodiscard]] std::string lowered(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
@@ -190,7 +192,8 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
     // counter. The row's persist outcome does not change the refusal's status (a correct 400 must
     // not become an outage); emit_behavioral_audit sets Sec-Audit-Failed when it fails.
     const auto refuse = [&](int status, std::string_view reason, std::string_view message,
-                            std::string_view remediation = {}) {
+                            std::string_view remediation = {},
+                            std::optional<std::int64_t> retry_after_ms = std::nullopt) {
         if (is_targeting_reason(reason) || reason == kReasonDestructiveUntargeted ||
             reason == kReasonForensicUntargeted || reason == kReasonDestructiveNoVisibleTarget ||
             reason == kReasonBodyType || reason == kReasonParamKeyInvalid)
@@ -198,7 +201,8 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
         (void)detail::emit_behavioral_audit(audit, req, res, "command.dispatch", "denied",
                                             "command", "", detail_of(reason));
         res.status = status;
-        res.set_content(error_body(res, status, message, reason, {.remediation = remediation}),
+        res.set_content(error_body(res, status, message, reason,
+                                   {.retry_after_ms = retry_after_ms, .remediation = remediation}),
                         "application/json");
     };
 
@@ -326,7 +330,12 @@ void handle_post(const Deps& d, const auth::Session& first, const httplib::Reque
         count_dispatch_denied(d.metrics, reason);
         // No `.permission`: a chokepoint denial (approval, identity, kill switch) is not cured by
         // granting one securable, so the field would claim a false self-remediation.
-        refuse(status, reason, text.message, text.remediation);
+        // A retryable class (a failed read: `secret_unavailable`, `four_eyes_state_unknown`) carries
+        // the same hint the send-time answer carries; a permanent one carries none.
+        refuse(status, reason, text.message, text.remediation,
+               zero_reach_denial(denial.reason).retryable
+                   ? std::optional<std::int64_t>(kRetryAfterMs)
+                   : std::nullopt);
     };
     if (!decision) {
         refuse_denial(decision.error());
@@ -748,7 +757,7 @@ ZeroReachReply zero_reach_reply(ZeroReachCause cause, std::string_view scope_err
         // keeps the 403 `dispatch_denied`, never "unreachable".
         if (denial != nullptr) {
             const auto z = zero_reach_denial(denial->reason);
-            if (z.cls != DispatchDenialClass::kPermissionDenied) {
+            if (!is_grant_verdict(denial->reason)) {
                 const auto text = describe_dispatch_denial(denial->reason, plugin, action, *denial,
                                                            DenialSurface::kRest);
                 r.status = z.status;

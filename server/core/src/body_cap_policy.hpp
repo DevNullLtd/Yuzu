@@ -62,7 +62,7 @@
 /// cap. Chunked request bodies are legal HTTP, and this repo does not
 /// control every client that will ever talk to these routes, so the bit
 /// DEFAULTS OFF and is opted into per class, not per table. It is ON for
-/// nine classes: `/mcp/` (that surface's own protocol/client contract already requires
+/// ten classes: `/mcp/` (that surface's own protocol/client contract already requires
 /// `Content-Length` on every framed body - see `web_utils.hpp:577`'s
 /// `mcp_body_unmeasurable` rationale - so refusing an unmeasurable MCP body
 /// costs a conforming client nothing), `upload_session`, `upload_commit` (a carve-out of
@@ -73,9 +73,10 @@
 /// (`POST /api/v1/commands`, a new route whose MCP twin `execute_instruction` already requires a
 /// measurable body, so a REST caller is held to the same contract) and `removals_epoch_bump`
 /// (`POST /api/v1/inventory/removals/epoch-bump`, a tiny destructive-to-consumers admin action whose
-/// gates run in the handler, after httplib has buffered the body) and `file_search_jobs` (the file
+/// gates run in the handler, after httplib has buffered the body) `file_search_jobs` (the file
 /// search job routes, whose create body names up to 10000 device ids and whose gates run in the
-/// handler, after httplib has buffered the body). Every other
+/// handler, after httplib has buffered the body) and `outbound_connections` (the body holds a
+/// secret and the gates run in the handler, after httplib has buffered the body). Every other
 /// class below — public REST (bundles), SCIM, certificate import (REST + dashboard), the
 /// plugin trust bundle, product-pack/workflow authoring, and the OTA upload — keeps it
 /// OFF and falls back to httplib's 100 MiB backstop for a body it cannot
@@ -86,10 +87,10 @@
 /// KNOWN LIMITATION, recorded deliberately, not implied away: because of the
 /// default above, a chunked or Content-Length-less body is NOT refused BEFORE
 /// BEING READ on any class that keeps `requires_measurable` off (all but the
-/// nine listed above); this table's pre-routing chokepoint
+/// ten listed above); this table's pre-routing chokepoint
 /// admits it, up to httplib's own 100 MiB backstop, without checking this
 /// table's cap at all. A comment or doc that says chunked bodies are
-/// "refused" without naming all nine classes that require a measurable body is wrong.
+/// "refused" without naming all ten classes that require a measurable body is wrong.
 /// This is a recorded adjudication, not an oversight — see the paragraph
 /// above for why — kept in sync with `docs/user-manual/rest-api.md` "Pre-Auth
 /// Request Body Caps".
@@ -734,6 +735,13 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // a verb-scoped row would drop the whole prefix to the shorter row (rule 4).
     {kBodyCapAnyMethod, "/api/v1/crypto/revocation-sources", 192u * 1024, false,
      "crypto_revocation_sources", kJsonValuesOff},
+    // /api/v1/outbound/connections (outbound_connection_routes.cpp): a create or replace body
+    // holds a secret and at most 256 definition references, so 96 KiB mirrors
+    // outbound::kConnectionBodyMaxBytes (a static_assert in the routes TU pins the pair). The
+    // gates run in the handler after httplib buffered the body, so the body must be measurable:
+    // the bodiless pause and resume POSTs send Content-Length: 0. ANY method.
+    {kBodyCapAnyMethod, "/api/v1/outbound/connections", 96u * 1024, true, "outbound_connections",
+     2'000},
 
     // The catch-all default. ANY method, empty prefix — always matches, and
     // always loses a longest-match comparison against every entry above.

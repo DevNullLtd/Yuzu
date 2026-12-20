@@ -15,7 +15,8 @@ namespace yuzu::agent {
 
 enum class BoundedStatus {
     Completed, ///< the call returned within the deadline (it may still report an OS error)
-    TimedOut,  ///< deadline hit (or the call threw, or the budget was already spent): no answer
+    TimedOut,  ///< no answer: the deadline was hit, the budget was already spent, or the call threw
+               ///< (BoundedFlight::threw tells the last one apart)
     Busy,      ///< another call is in flight and healthy; none was started by this call
     Abandoned, ///< an earlier call hit its deadline and its worker is still blocked; none started
     Rejected,  ///< the outstanding-call ceiling refused, or setup failed: the worker never ran

@@ -12,11 +12,14 @@ The reader looks at EVERY process on the host, so what it may do is pinned in so
     read;
   * Linux: /proc is walked through enumerate_proc_pids and read through the no-follow, descriptor
     relative route; no exe, cmdline, environ, maps or mem;
-  * the core TU calls no Nt*/Zw* function and no sysctl, and makes one bounded read, on its own slot,
-    with the caller's deadline;
+  * the core TU calls no Nt*/Zw* function and reads one sysctl by name (whether the agent runs
+    translated), and makes one bounded read, on its own slot, with the caller's deadline and a time
+    budget counted from the call with that deadline;
   * the public header includes exactly the four headers named here and keeps std::function, default
     arguments and test seams out;
-  * neither agent core nor the shared headers include a plugin header.
+  * neither agent core nor the shared headers include a plugin header;
+  * one plugin file names the reader: the shell of processes.detail. Another plugin that reads every
+    process on the host is a new action with its own review.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -54,24 +57,41 @@ TOKEN_READ_CALL = re.compile(r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s
 TOKEN_CLASSES_READ = ["TokenElevation", "TokenIntegrityLevel", "TokenUser"]
 # What the call shapes above cannot see: what `token` is bound to, and where the owner SID is from.
 TOKEN_BINDING = re.compile(r"\btoken\s*\{\s*opened\s*\?\s*raw_token\s*:\s*nullptr\s*\}")
-OWNER_SID = re.compile(r"\bTOKEN_USER\s*\*\s*>\s*\(\s*token_user\s*\)\s*->\s*User\.Sid\b")
+OWNER_SID = re.compile(r"\bowner_sid_from_token_user\s*\(\s*got_user\s*!=\s*0\s*,\s*user_err\s*,"
+                       r"\s*token_user\s*,\s*facts\s*\)")
 BANS = re.compile(
     r"\b(AdjustTokenPrivileges|LookupPrivilegeValue\w*|SeDebugPrivilege|SE_DEBUG_NAME|"
     r"DuplicateHandle|ReadProcessMemory|VirtualQueryEx|OpenThread|CreateRemoteThread\w*|"
     r"TerminateProcess|QueryFullProcessImageName\w*|GetProcessImageFileName\w*|"
     r"GetModuleFileNameEx\w*|CreateFile\w*|K32\w+|EnumProcess\w*|"
-    r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|"
+    r"LookupAccountSid\w*|LookupAccountName\w*|LsaLookup\w*|ConvertSidToStringSid\w*|getpwuid\w*|"
+    r"NtQueryInformationToken|ZwQueryInformationToken|RtlConvertSidToUnicodeString|"
     r"GetCurrent\w*Token|OpenThreadToken|SetThreadToken|Impersonate\w+|"
     r"task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
     r"processor_set_tasks\w*|task_threads|task_info|(?:mach_)?vm_\w+|ptrace|"
     r"proc_pidpath|proc_regionfilename|proc_pidfdinfo|proc_fd|proc_fdtype|pbi_nfiles)\b")
+# The token user query fills this buffer, by its own size: the SID check reads nothing outside it.
+TOKEN_USER_CALL = re.compile(
+    r"\bGetTokenInformation\s*\(\s*token\.get\(\)\s*,\s*TokenUser\s*,\s*token_user\s*,\s*"
+    r"sizeof\s+token_user\s*,\s*&size\s*\)")
+TOKEN_USER_BUFFER = re.compile(
+    r"\btoken_user\s*\[\s*sizeof\s*\(\s*TOKEN_USER\s*\)\s*\+\s*SECURITY_MAX_SID_SIZE\s*\]")
+# The pid the handle is opened on is the listed one, and nothing reassigns it.
+CONST_PID = re.compile(r"\bread_handle_facts\s*\(\s*const\s+std::uint32_t\s+pid\s*\)\s*\{")
+# The one Rtl function, resolved by name in the Windows header: the Win32 code of a failed snapshot
+# query. Matched with strings kept, because GetProcAddress takes the name as one.
+RTL_NAME = re.compile(r"\bRtl[A-Z]\w*")
+RTL_ALLOWED = {"RtlNtStatusToDosError"}
 # The core TU only: the Windows header names the ntdll listing call by design.
-TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl|sysctlbyname|KERN_PROC\w*)\b")
+TU_BANS = re.compile(r"\b((?:Nt|Zw)[A-Z]\w*|sysctl(?!\.h)|KERN_PROC\w*)\b")
+# The one sysctl: whether the agent itself runs translated. Matched with strings kept.
+SYSCTL_NAME = re.compile(r"\bsysctlbyname\b")
+SYSCTL_CALL = re.compile(r'\bsysctlbyname\s*\(\s*"sysctl\.proc_translated"\s*,')
 MACH_INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"](mach/[^>\"]*)[>\"]")
 MACH_ALLOWED = {"mach/mach_time.h", "mach/machine.h"}
 PROC_PID = re.compile(r"\bPROC_PID\w*")
-PROC_PID_ALLOWED = {"PROC_PIDTASKALLINFO", "PROC_PIDARCHINFO", "PROC_PIDLISTFDS",
-                    "PROC_PIDLISTFD_SIZE"}
+PROC_PID_ALLOWED = {"PROC_PIDTASKALLINFO", "PROC_PIDTBSDINFO", "PROC_PIDARCHINFO",
+                    "PROC_PIDLISTFDS", "PROC_PIDLISTFD_SIZE"}
 RUSAGE = re.compile(r"\bRUSAGE_INFO_\w+")
 RUSAGE_ALLOWED = {"RUSAGE_INFO_V2"}
 # Every use of a libproc read is a call whose second argument is an allowed flavour, so a number, a
@@ -81,11 +101,22 @@ PID_ARGUMENT = r"(?:static_cast\s*<\s*int\s*>\s*\(\s*\w+\s*\)|\w+)"
 LIBPROC_CALL = {
     "proc_pidinfo": re.compile(
         rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*"
-        r"(?:PROC_PIDTASKALLINFO|PROC_PIDARCHINFO|PROC_PIDLISTFDS)\s*,"),
+        r"(?:PROC_PIDTASKALLINFO|PROC_PIDTBSDINFO|PROC_PIDARCHINFO|PROC_PIDLISTFDS)\s*,"),
     "proc_pid_rusage": re.compile(
         rf"proc_pid_rusage\s*\(\s*{PID_ARGUMENT}\s*,\s*RUSAGE_INFO_V2\s*,"),
 }
+# One session read, on the row's own pid; the assembly calls it inside the identity bracket.
+GETSID = re.compile(r"\bgetsid\b")
+GETSID_CALL = re.compile(r"\bgetsid\s*\(\s*static_cast\s*<\s*pid_t\s*>\s*\(\s*pid\s*\)\s*\)")
+# The BSD info flavour answers for a zombie only with the argument 1.
+BSD_CALL = re.compile(
+    rf"proc_pidinfo\s*\(\s*{PID_ARGUMENT}\s*,\s*PROC_PIDTBSDINFO\s*,\s*1\s*,")
 LINUX_BANS = re.compile(r"\b(ifstream|fopen|readlink)\b")
+# A thread is reached from the held /proc/<pid> descriptor, task/ first, neither hop by path.
+TASK_LITERAL = re.compile(r'"task"')
+TASK_ROUTE = re.compile(r'\bopen_dir_no_follow_at\s*\(\s*pid_dirfd\s*,\s*"task"\s*\)')
+TID_ROUTE = re.compile(
+    r"\bopen_dir_no_follow_at\s*\(\s*task\.dir\.fd\(\)\s*,\s*entry->d_name\s*\)")
 # A literal that is one of these /proc entries, or a path that ends in one.
 LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem)"')
 OWN_WALK = re.compile(r"\b(readdir|fdopendir|closedir)\b")
@@ -98,6 +129,38 @@ BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
                                r"g_process_detail_slot\s*,\s*deadline\s*,")
 SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*=")
+# The time budget starts at the call, on the calling thread, and is asked with the unscaled deadline.
+TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
+BUDGET_STARTED_AT_CALL = re.compile(
+    r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
+    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*started\s*,\s*deadline\s*\]")
+PLUGINS = "agents/plugins"
+PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".cc", ".mm", ".m"}
+READER = re.compile(r"\bread_process_details\b|\bprocess_detail_read\.hpp\b")
+READER_ALLOWED = "agents/plugins/processes/src/processes_plugin.cpp"
+
+
+def plugin_findings(plugins: dict[str, str]) -> list[str]:
+    """One message per plugin file that names the reader. `plugins` maps a path to its text."""
+    out = []
+    named = {name for name, src in plugins.items() if READER.search(lexh.lex(src))}
+    for name in sorted(named - {READER_ALLOWED}):
+        out.append(f"{name}: a plugin names the process reader; only {READER_ALLOWED} may")
+    if READER_ALLOWED not in named:
+        out.append(f"{READER_ALLOWED}: does not name the process reader: the gate would pass vacuously")
+    return out
+
+
+def plugin_texts() -> dict[str, str]:
+    """The plugin sources that mention the reader at all."""
+    found = {}
+    for path in sorted((ROOT / PLUGINS).rglob("*")):
+        if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "process_detail" in text:
+            found[path.relative_to(ROOT).as_posix()] = text
+    return found
 
 
 def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
@@ -109,6 +172,9 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ident = lexh.lex(src, keep_strings=False)
         for m in BANS.finditer(ident):
             out.append(f"{name}: names {m.group(1)}")
+        for m in RTL_NAME.finditer(code):
+            if m.group(0) not in RTL_ALLOWED or name != SHARED[2]:
+                out.append(f"{name}: names {m.group(0)}")
         for m in MACH_INCLUDE.finditer(code):
             if m.group(1) not in MACH_ALLOWED:
                 out.append(f"{name}: includes <{m.group(1)}>")
@@ -161,17 +227,40 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         out.append(f"{TU}: walks a directory itself ({m.group(1)})")
     for m in TU_BANS.finditer(ident):
         out.append(f"{TU}: names {m.group(1)}")
+    code = lexh.lex(tu)
+    if len(SYSCTL_NAME.findall(code)) != 1 or not SYSCTL_CALL.search(code):
+        out.append(f"{TU}: names sysctlbyname other than once for sysctl.proc_translated")
+    if len(GETSID.findall(ident)) != 1 or not GETSID_CALL.search(ident):
+        out.append(f"{TU}: the session id is not read by one getsid call on the row's pid")
+    if len(BSD_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: the BSD info record is not read once with the zombie argument")
     if not TOKEN_BINDING.search(ident):
         out.append(f"{TU}: `token` is not bound to the opened token handle")
     if not OWNER_SID.search(ident):
         out.append(f"{TU}: the owner SID is not read from the TokenUser answer")
+    if not TOKEN_USER_CALL.search(ident) or not TOKEN_USER_BUFFER.search(ident):
+        out.append(f"{TU}: the TokenUser query does not fill token_user by its own size")
+    if not CONST_PID.search(ident):
+        out.append(f"{TU}: read_handle_facts does not take the listed pid as a const")
     if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_process_detail_slot is not defined exactly once")
+    if len(TIME_BUDGET_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: time_budget_spent(started, deadline, ...) must be asked exactly once, "
+                   "with the caller's deadline")
+    if len(BUDGET_STARTED_AT_CALL.findall(ident)) != 1:
+        out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
+                   "steady_clock::now() in read_process_details straight before `return run(deadline, ...)`")
     for needed in NEEDED:
         if not re.search(rf"\b{needed}\b", ident):
             out.append(f"{TU}: does not contain {needed}: the gate would pass vacuously")
+
+    detail_code = lexh.lex(shared[SHARED[1]])
+    if len(TASK_LITERAL.findall(detail_code)) != 1 or not TASK_ROUTE.search(detail_code):
+        out.append(f"{SHARED[1]}: task/ is not opened no-follow from the held pid descriptor")
+    if not TID_ROUTE.search(detail_code):
+        out.append(f"{SHARED[1]}: a thread is not opened no-follow from the held task/ descriptor")
 
     included = set(INCLUDE.findall(lexh.lex(public)))
     if included != PUBLIC_INCLUDES:
@@ -185,6 +274,21 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
 
 def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     """Every planted mutant must be flagged by the check it is planted for."""
+    shell = {READER_ALLOWED: "#include <yuzu/agent/process_detail_read.hpp>\n"}
+    second = "agents/plugins/x/src/x.cpp"
+    for name, plugins, expected in (
+            ("a second plugin including the header",
+             {**shell, second: '#include "yuzu/agent/process_detail_read.hpp"\n'}, f"{second}: a plugin"),
+            ("a second plugin calling the reader",
+             {**shell, second: "auto r = yuzu::agent::read_process_details(d);\n"}, f"{second}: a plugin"),
+            ("a header of the processes plugin",
+             {**shell, "agents/plugins/processes/src/x.hpp": "auto p = &read_process_details;\n"},
+             "x.hpp: a plugin"),
+            ("no reader in the shell", {READER_ALLOWED: "int f();\n"}, "vacuously")):
+        if not any(expected in f for f in plugin_findings(plugins)):
+            return [f"self-check: did not flag the plugin mutant: {name}"]
+    if plugin_findings({**shell, second: "// read_process_details is agent-core's\nint f();\n"}):
+        return ["self-check: flagged a comment that names the reader"]
     win = SHARED[2]
     detail = SHARED[1]
 
@@ -216,10 +320,21 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("an extra ptrace flavour", add("proc_pidinfo(1, PROC_PIDVNODEPATHINFO, 0, 0, 0);"),
          "PROC_PIDVNODEPATHINFO"),
         ("a descriptor flavour", add("int f = PROC_PIDFDVNODEINFO;"), "PROC_PIDFDVNODEINFO"),
+        ("a second session read", add("auto s = getsid(0);"), "one getsid call"),
+        ("a session read of another pid",
+         swap("getsid(static_cast<pid_t>(pid))", "getsid(0)"), "one getsid call"),
+        ("another BSD info flavour", add("int f = PROC_PIDT_SHORTBSDINFO;"),
+         "PROC_PIDT_SHORTBSDINFO"),
+        ("a BSD read without the zombie argument",
+         swap("PROC_PIDTBSDINFO, 1,", "PROC_PIDTBSDINFO, 0,"), "zombie argument"),
         ("another rusage flavour", swap("RUSAGE_INFO_V2", "RUSAGE_INFO_V4"), "RUSAGE_INFO_V4"),
         ("a /mem literal", add('open("/proc/1/mem", 0);'), 'entry "mem"'),
         ("a /proc path to environ", add('open("/proc/1/environ", 0);'), 'entry "environ"'),
         ("a mach VM include", add("#include <mach/mach_vm.h>"), "mach/mach_vm.h"),
+        ("another sysctl name", swap('"sysctl.proc_translated"', '"kern.procargs2"'),
+         "names sysctlbyname other than once"),
+        ("an Rtl name in the core TU", add('resolve("RtlNtStatusToDosError");'),
+         "names RtlNtStatusToDosError"),
         ("a stream read", add('std::ifstream f("/proc/1/stat");'), "names ifstream"),
         ("a path readlink", add("readlink(p, b, n);"), "names readlink"),
         ("the cmdline entry", add('read(fd, "cmdline");'), 'entry "cmdline"'),
@@ -266,8 +381,14 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         ("another pid opened", swap("FALSE, pid)", "FALSE, self_pid)"),
          "OpenProcess is not called with the limited right"),
         ("the owner SID taken from the label",
-         swap("TOKEN_USER*>(token_user)->User.Sid",
-              "TOKEN_MANDATORY_LABEL*>(label)->Label.Sid"), "owner SID is not read"),
+         swap("user_err, token_user, facts", "user_err, label, facts"), "owner SID is not read"),
+        ("a TokenUser answer of another size",
+         swap("sizeof token_user, &size", "4096, &size"), "by its own size"),
+        ("a shorter TokenUser buffer",
+         swap("sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]", "sizeof(TOKEN_USER)]"), "by its own size"),
+        ("a pid that can be reassigned",
+         swap("read_handle_facts(const std::uint32_t pid)", "read_handle_facts(std::uint32_t pid)"),
+         "as a const"),
         ("a constant deadline",
          swap("g_process_detail_slot, deadline,",
               "g_process_detail_slot, kProcessDetailDeadline,"), "one bounded read"),
@@ -275,6 +396,22 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          swap("g_process_detail_slot, deadline,", "g_other_slot, deadline,"), "one bounded read"),
         ("a second slot definition",
          add("SingleFlightSlot& g_process_detail_slot = other;"), "defined exactly once"),
+        ("a halved time budget",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(started, deadline / 2,"),
+         "asked exactly once"),
+        ("the budget arguments swapped",
+         swap("time_budget_spent(started, deadline,", "time_budget_spent(deadline, started,"),
+         "asked exactly once"),
+        ("a second budget check", add("bool x = time_budget_spent(started, deadline, now);"),
+         "asked exactly once"),
+        ("the budget started inside the worker",
+         swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
+              "[started, deadline] {",
+              "return run(deadline, [deadline] {\n        const auto started = "
+              "std::chrono::steady_clock::now();"), "not counted from the call"),
+        ("a halved deadline for the driver",
+         swap("return run(deadline, [started", "return run(deadline / 2, [started"),
+         "not counted from the call"),
     ]
     tu_mutants += [(f"core TU names {n}", add(f"{n}(x);"), f"names {n}") for n in (
         "NtReadVirtualMemory", "ZwReadVirtualMemory", "sysctl", "sysctlbyname", "KERN_PROCARGS2")]
@@ -287,7 +424,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         "task_inspect_for_pid", "task_name_for_pid", "processor_set_tasks", "task_threads",
         "task_info", "mach_vm_read", "vm_region", "ptrace", "proc_pidpath", "proc_regionfilename",
         "proc_pidfdinfo", "proc_fd", "proc_fdtype", "pbi_nfiles", "LookupAccountSidW",
-        "LookupAccountNameW", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
+        "LookupAccountNameW", "getpwuid", "getpwuid_r", "LsaLookupSids2", "ConvertSidToStringSidW", "OpenThreadToken",
+        "NtQueryInformationToken", "ZwQueryInformationToken", "RtlConvertSidToUnicodeString",
         "SetThreadToken", "ImpersonateLoggedOnUser")]
 
     errs = []
@@ -316,6 +454,15 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
              "plugin header"),
             ("open in a header", win, add("OpenProcess(0, FALSE, pid);"),
              "OpenProcess must appear exactly 0"),
+            ("task/ opened by path", detail,
+             swap('open_dir_no_follow_at(pid_dirfd, "task")', 'open_dir_no_follow("task")'),
+             "task/ is not opened"),
+            ("a second task/ name", detail, add('auto p = base + "task";'), "task/ is not opened"),
+            ("a thread opened by path", detail,
+             swap("open_dir_no_follow_at(task.dir.fd(), entry->d_name)",
+                  "open_dir_no_follow(entry->d_name)"), "a thread is not opened"),
+            ("another Rtl name in a header", win,
+             add('resolve("RtlAdjustPrivilege");'), "names RtlAdjustPrivilege"),
             ("token query in a header", win,
              add("GetTokenInformation(t, TokenElevation, &e, sizeof e, &n);"),
              "GetTokenInformation must appear exactly 0")):
@@ -336,7 +483,8 @@ def main() -> int:
 
     tu, public = read(TU), read(PUBLIC)
     shared = {p: read(p) for p in SHARED}
-    errs = findings(tu, public, shared) or self_check(tu, public, shared)
+    errs = findings(tu, public, shared) + plugin_findings(plugin_texts())
+    errs = errs or self_check(tu, public, shared)
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0

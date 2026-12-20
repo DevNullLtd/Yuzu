@@ -5,9 +5,11 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <file_search_cursor.hpp>
 #include <file_search_query.hpp>
 #include <wire_utf8.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -288,6 +290,40 @@ TEST_CASE("file_search query_hash: stable, field-sensitive, length-prefixed", "[
           fs::query_hash(q("abc*d", fs::Kinds::files, "")));
     CHECK(fs::query_hash(q("abcd", fs::Kinds::files, "ef")) !=
           fs::query_hash(q("abcde", fs::Kinds::files, "f")));
+}
+
+TEST_CASE("file_search query_hash: a regex, a depth, a base directory and a digest bind the cursor",
+          "[file_search][query]") {
+    const fs::Query plain = q("abcd", fs::Kinds::files, "/var");
+    fs::Query regex = plain; // the same pattern text, matched as a regex
+    regex.pattern = *fs::Regex::compile("abcd", fs::byte_exact());
+    fs::Query deep = plain;
+    deep.max_depth = 2;
+    fs::Query based = plain;
+    based.base_dir = "/var";
+    fs::Query digest = plain;
+    digest.sha256 = std::string(64, 'a');
+
+    const auto base = fs::query_hash(plain);
+    std::vector<fs::QueryHash> seen{base};
+    for (const fs::Query* other : {&regex, &deep, &based, &digest}) {
+        const auto h = fs::query_hash(*other);
+        CHECK(std::ranges::find(seen, h) == seen.end());
+        seen.push_back(h);
+        // A cursor issued for the plain query is refused by the other one.
+        fs::Cursor c;
+        c.query_hash = base;
+        const auto decoded = fs::decode_cursor(fs::encode_cursor(c), h);
+        REQUIRE_FALSE(decoded.has_value());
+        CHECK(decoded.error() == fs::CursorError::query_mismatch);
+    }
+    fs::Query deeper = deep;
+    deeper.max_depth = 3;
+    CHECK(fs::query_hash(deep) != fs::query_hash(deeper));
+
+    fs::Query upper = digest;
+    upper.sha256 = std::string(64, 'A');
+    CHECK(fs::query_hash(upper) == fs::query_hash(digest));
 }
 
 TEST_CASE("file_search query_hash: pinned serialisation vectors", "[file_search][query]") {

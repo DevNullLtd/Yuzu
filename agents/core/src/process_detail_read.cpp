@@ -9,11 +9,13 @@
 
 #include <yuzu/agent/process_detail_read.hpp>
 
+#include "process_detail_read_seam.hpp"
 #include "win_bounded_run.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -32,6 +34,8 @@
 #include <mach/mach_time.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <unistd.h> // getsid
 #else
 #include <cerrno>
 #include <ctime>
@@ -60,6 +64,9 @@ static_assert(sh::kWinAccessDenied == ERROR_ACCESS_DENIED);
 static_assert(sh::kWinInvalidParameter == ERROR_INVALID_PARAMETER);
 static_assert(sh::kWinInvalidData == ERROR_INVALID_DATA);
 static_assert(sh::kMaxSidBytes == SECURITY_MAX_SID_SIZE);
+static_assert(sh::kWinInvalidSid == ERROR_INVALID_SID);
+// owner_sid_from_token_user reads the SID pointer from the first bytes of the answer.
+static_assert(offsetof(TOKEN_USER, User) == 0 && offsetof(SID_AND_ATTRIBUTES, Sid) == 0);
 #if defined(NTDDI_WIN10_CO) && NTDDI_VERSION >= NTDDI_WIN10_CO && !defined(__MINGW32__)
 static_assert(sh::kProcessMachineTypeInfo == ProcessMachineTypeInfo);
 #endif
@@ -68,7 +75,7 @@ using KernelHandle = detail::ScopedWinHandle<&detail::close_handle_>;
 
 /// The handle-only facts of one pid. Each failed call keeps its own error; deciding what a
 /// failure means, and whether the handle names the listed process, is settle_windows_row.
-sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
+sh::WinHandleFacts read_handle_facts(const std::uint32_t pid) {
     sh::WinHandleFacts facts;
     const KernelHandle process{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
     if (!process) {
@@ -112,18 +119,10 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
             facts.elevated = elevation.TokenIsElevated != 0;
         // The largest answer a TOKEN_USER can have: the struct, then the SID it points into.
         alignas(TOKEN_USER) unsigned char token_user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
-        if (!::GetTokenInformation(token.get(), TokenUser, token_user, sizeof token_user, &size)) {
-            facts.owner_err = ::GetLastError();
-        } else {
-            const PSID sid = reinterpret_cast<const TOKEN_USER*>(token_user)->User.Sid;
-            const DWORD length = ::IsValidSid(sid) ? ::GetLengthSid(sid) : 0;
-            if (length == 0 || length > facts.owner_sid.size()) {
-                facts.owner_err = ERROR_INVALID_SID;
-            } else {
-                std::memcpy(facts.owner_sid.data(), sid, length);
-                facts.owner_sid_len = length;
-            }
-        }
+        const BOOL got_user =
+            ::GetTokenInformation(token.get(), TokenUser, token_user, sizeof token_user, &size);
+        const DWORD user_err = got_user ? 0 : ::GetLastError();
+        sh::owner_sid_from_token_user(got_user != 0, user_err, token_user, facts);
     }
 
     // IsWow64Process2 is resolved at run time: a static import of an export that kernel32 does not
@@ -171,13 +170,9 @@ sh::WinHandleFacts read_handle_facts(std::uint32_t pid) {
     return facts;
 }
 
-sh::ProcessDetailList read_all() {
-    // A failed fetch is an empty buffer, which the walker calls malformed: not listed.
-    const std::vector<unsigned char> buf = sh::fetch_system_process_snapshot();
-    return sh::assemble_windows_list(
-        sh::parse_system_process_buffer(buf, reinterpret_cast<std::uintptr_t>(buf.data()),
-                                        sh::kMaxProcessDetailRows),
-        read_handle_facts);
+sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
+    return sh::assemble_windows_list(sh::fetch_process_snapshot(), out_of_time,
+                                     read_handle_facts);
 }
 
 #elif defined(__APPLE__)
@@ -189,6 +184,20 @@ static_assert(sh::kMacCpuArm64 == CPU_TYPE_ARM64);
 
 /// errno of a libproc call that failed or answered short; EIO when it set none.
 int failed_errno() { return errno != 0 ? errno : EIO; }
+
+void copy_bsd_info(const proc_bsdinfo& info, sh::MacBsd& out) {
+    out.ppid = info.pbi_ppid;
+    out.uid = info.pbi_uid;
+    out.ruid = info.pbi_ruid;
+    out.status = info.pbi_status;
+    out.tdev = info.e_tdev;
+    out.start_sec = info.pbi_start_tvsec;
+    out.start_usec = info.pbi_start_tvusec;
+    // The registered name is longer than comm and empty when none is registered.
+    out.name.assign(info.pbi_name, ::strnlen(info.pbi_name, sizeof info.pbi_name));
+    if (out.name.empty())
+        out.name.assign(info.pbi_comm, ::strnlen(info.pbi_comm, sizeof info.pbi_comm));
+}
 
 /// The libproc reads. `descriptors` is one buffer reused across pids; its entries are counted and
 /// never read. Every call clears errno first and takes it straight after.
@@ -207,6 +216,7 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         out.phys_footprint = info.ri_phys_footprint;
         out.diskio_read = info.ri_diskio_bytesread;
         out.diskio_written = info.ri_diskio_byteswritten;
+        out.exit_abstime = info.ri_proc_exit_abstime;
         return out;
     };
     source.taskall = [](std::uint32_t pid) {
@@ -218,23 +228,24 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
             out.err = failed_errno();
             return out;
         }
-        out.ppid = info.pbsd.pbi_ppid;
-        out.uid = info.pbsd.pbi_uid;
-        out.ruid = info.pbsd.pbi_ruid;
-        out.status = info.pbsd.pbi_status;
-        out.tdev = info.pbsd.e_tdev;
-        out.start_sec = info.pbsd.pbi_start_tvsec;
-        out.start_usec = info.pbsd.pbi_start_tvusec;
+        copy_bsd_info(info.pbsd, out);
         out.resident = info.ptinfo.pti_resident_size;
         out.total_user = info.ptinfo.pti_total_user;
         out.total_system = info.ptinfo.pti_total_system;
         out.threadnum = info.ptinfo.pti_threadnum;
-        // The registered name is longer than comm and empty when none is registered.
-        out.name.assign(info.pbsd.pbi_name,
-                        ::strnlen(info.pbsd.pbi_name, sizeof info.pbsd.pbi_name));
-        if (out.name.empty())
-            out.name.assign(info.pbsd.pbi_comm,
-                            ::strnlen(info.pbsd.pbi_comm, sizeof info.pbsd.pbi_comm));
+        return out;
+    };
+    source.bsd = [](std::uint32_t pid) {
+        sh::MacBsd out;
+        proc_bsdinfo info{};
+        errno = 0;
+        // The argument 1 asks for a zombie too: with 0 this flavour answers "no such process" for one.
+        if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 1, &info, sizeof info) <
+            static_cast<int>(sizeof info)) {
+            out.err = failed_errno();
+            return out;
+        }
+        copy_bsd_info(info, out);
         return out;
     };
     source.fds = [&descriptors](std::uint32_t pid) {
@@ -242,10 +253,8 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         errno = 0;
         const int size =
             ::proc_pidinfo(static_cast<int>(pid), PROC_PIDLISTFDS, 0, nullptr, 0);
-        if (size <= 0) {
-            out.err = failed_errno();
-            return out;
-        }
+        if (size <= 0)
+            return sh::settle_mac_fd_probe(size, errno);
         const std::size_t capacity = std::min(
             static_cast<std::size_t>(size) / PROC_PIDLISTFD_SIZE, sh::kFdCountCap);
         descriptors.resize(capacity);
@@ -275,10 +284,20 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         out.cputype = info.p_cputype;
         return out;
     };
+    source.session = [](std::uint32_t pid) {
+        sh::MacSessionId out;
+        errno = 0;
+        const pid_t id = ::getsid(static_cast<pid_t>(pid));
+        if (id < 0)
+            out.err = failed_errno();
+        else
+            out.id = static_cast<std::uint32_t>(id);
+        return out;
+    };
     return source;
 }
 
-sh::ProcessDetailList read_all() {
+sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
     // One call, no size probe: a full buffer is then exactly the row cap.
     std::vector<int> pids(sh::kMaxProcessDetailRows + 1);
     errno = 0;
@@ -289,22 +308,29 @@ sh::ProcessDetailList read_all() {
 
     mach_timebase_info_data_t timebase{};
     ::mach_timebase_info(&timebase);
-    const sh::MacHostFacts host{timebase.numer, timebase.denom};
+    // A name the kernel does not hold, or any other failure, means not translated.
+    int translated = 0;
+    std::size_t translated_size = sizeof translated;
+    if (::sysctlbyname("sysctl.proc_translated", &translated, &translated_size, nullptr, 0) != 0)
+        translated = 0;
+    const sh::MacHostFacts host{timebase.numer, timebase.denom, translated == 1};
 
     std::vector<proc_fdinfo> descriptors;
     const sh::MacProcSource source = bind_libproc(descriptors);
     return sh::assemble_posix_list(
-        listed, [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
+        listed, out_of_time,
+        [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
             return sh::assemble_macos_row(pid, source, host, row, tally);
         });
 }
 
 #else // Linux
 
-sh::ProcessDetailList read_all() {
+sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
     const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
     if (!proc.opened()) {
         sh::ProcessDetailList failed;
+        failed.fault = sh::ListFault::os_error;
         failed.list_error = proc.err;
         return failed;
     }
@@ -320,29 +346,55 @@ sh::ProcessDetailList read_all() {
                             (real.tv_nsec - boot.tv_nsec) / 1'000'000;
 
     return sh::assemble_posix_list(
-        listed, [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
+        listed, out_of_time,
+        [&](std::uint32_t pid, sh::ProcessDetail& row, sh::ProcAccessTally& tally) {
             // Everything below is read through this one descriptor, so a recycled pid cannot mix in.
             const sh::DirOpen dir =
                 sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
             if (!dir.opened())
                 return sh::settle_unidentified(pid, sh::linux_errno_cause(dir.err), row, tally);
-            return sh::assemble_linux_row(pid, sh::bind_proc_dir(dir.dir.fd()), host, row, tally);
+            return sh::assemble_linux_row(pid, sh::bind_proc_dir(dir.dir.fd(), out_of_time), host,
+                                          row, tally);
         });
 }
 
 #endif
 
-} // namespace
-
 // The driver is instantiated here so every byte the detached thread runs is agent-core text. The
-// worker captures nothing, so nothing of the caller's frame is touched after it returns.
-ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
+// worker owns the reader it is handed, so nothing of the caller's frame is touched after it
+// returns. A reader that throws answers a completed read that is not a listing: fault exception.
+ProcessDetailRead run(std::chrono::milliseconds deadline,
+                      std::function<sh::ProcessDetailList()> reader) {
     return win::detail::run_bounded_read<ProcessDetailRead>(
-        g_process_detail_slot, deadline, "process_detail", [] {
+        g_process_detail_slot, deadline, "process_detail", [owned = std::move(reader)] {
             ProcessDetailRead out;
-            out.list = read_all();
+            try {
+                out.list = owned();
+            } catch (...) {
+                out.list = {};
+                out.list.fault = sh::ListFault::exception;
+            }
             return out;
         });
+}
+
+} // namespace
+
+ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
+    // Read on the calling thread, so the wait for the slot counts against the budget as it does
+    // against the deadline. The worker captures both values: it can outlive this frame.
+    const auto started = std::chrono::steady_clock::now();
+    return run(deadline, [started, deadline] {
+        return read_all([started, deadline] {
+            return sh::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
+        });
+    });
+}
+
+ProcessDetailRead
+read_process_details_for_test(std::chrono::milliseconds deadline,
+                              const std::function<sh::ProcessDetailList()>& reader) {
+    return run(deadline, reader);
 }
 
 } // namespace yuzu::agent

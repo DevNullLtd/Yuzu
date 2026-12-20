@@ -3,7 +3,7 @@
  * pipe/newline-delimited result rows must never add columns or forge rows, and
  * the network_config `proxy` row must not carry URL userinfo (credentials).
  *
- * The pure formatters are exercised on every OS; filesystem list_dir/search_dir
+ * The pure formatters are exercised on every OS; filesystem list_dir
  * run the real built plugin through LocalDispatcher on POSIX (a Windows file
  * name cannot hold '|' or LF).
  */
@@ -22,7 +22,7 @@
 #include <vector>
 
 #ifndef _WIN32
-#include "filesystem_dispatcher_test_support.hpp"
+#include "files_dispatcher_test_support.hpp"
 #include "local_dispatcher.hpp"
 #include <yuzu/plugin.h>
 #include <vector>
@@ -328,7 +328,7 @@ TEST_CASE("update_source_trust redaction still forwards to the shared logic", "[
 #ifndef _WIN32
 namespace fsd = yuzu::test::filesystem_dispatcher_support;
 
-TEST_CASE("filesystem list_dir/search_dir neutralise hostile file names", "[filesystem][wp11]") {
+TEST_CASE("filesystem list_dir neutralises hostile file names", "[filesystem][wp11]") {
     auto plugin = fsd::load_or_fail();
     if (!plugin)
         return;
@@ -343,17 +343,6 @@ TEST_CASE("filesystem list_dir/search_dir neutralise hostile file names", "[file
         REQUIRE(rows.size() == 1);
         CHECK(delimiters(rows[0]) == 3);
         CHECK(rows[0].rfind("entry|", 0) == 0);
-    }
-    {
-        std::vector<YuzuParam> params{{"root", t.root.c_str()},
-                                      {"pattern", "*"},
-                                      {"match_type", "files"}};
-        yuzu::agent::LocalDispatcher d;
-        const auto r = d.run(plugin->descriptor, "search_dir", params);
-        const auto rows = fsd::captured_rows(r.captured);
-        REQUIRE(rows.size() == 2);
-        CHECK(rows[0].rfind("result|", 0) == 0);
-        CHECK(rows[1] == "total_matches|1");
     }
 }
 #endif
