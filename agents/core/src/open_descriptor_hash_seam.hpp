@@ -5,7 +5,7 @@
  * operation: the lexical gate fails on any plugin text that does. Same driver, deadline clamp and request clamp
  * as the production function; the injected body replaces the worker's whole flow, and it must own everything it
  * touches (it runs on a worker that can outlive the call). The slot is the test's own and must outlive any
- * abandoned worker: never destroy it (win::detail::new_slot()).
+ * abandoned worker: never destroy it (bounded_run::new_slot()).
  */
 
 #include <chrono>

@@ -8,7 +8,7 @@
 #include <yuzu/agent/open_descriptor_hash.hpp>
 
 #include "open_descriptor_hash_seam.hpp"
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <image_hash_cache.hpp>
 
@@ -74,7 +74,7 @@ namespace {
 namespace sh = yuzu::shared;
 
 // Process-wide: one hash in flight.
-SingleFlightSlot& g_descriptor_hash_slot = win::detail::new_slot();
+SingleFlightSlot& g_descriptor_hash_slot = bounded_run::new_slot();
 
 // The macOS test switch: the worker behaves as if switching dataless materialisation off had failed.
 std::atomic<bool> g_dataless_guard_failure{false};
@@ -308,7 +308,7 @@ private:
         rusage_info_v0 info{};
         errno = 0;
         if (::proc_pid_rusage(pid_, RUSAGE_INFO_V0, reinterpret_cast<rusage_info_t*>(&info)) != 0)
-            return {win::detail::failed_errno(), 0, 0};
+            return {bounded_run::failed_errno(), 0, 0};
         return {0, info.ri_proc_start_abstime, info.ri_proc_exit_abstime};
     }
 
@@ -352,7 +352,7 @@ private:
         vnode_fdinfowithpath info{};
         errno = 0;
         const int got = ::proc_pidfdinfo(pid_, fd, PROC_PIDFDVNODEPATHINFO, &info, sizeof info);
-        int err = got >= static_cast<int>(sizeof info) ? 0 : win::detail::failed_errno();
+        int err = got >= static_cast<int>(sizeof info) ? 0 : bounded_run::failed_errno();
         if (err == EBADF && lists_non_file(fd))
             err = ENXIO; // not a file: the flow answers `not_regular`
         const Life after = life();
@@ -551,7 +551,7 @@ DescriptorHashRead run(SingleFlightSlot& slot, std::chrono::steady_clock::time_p
     deadline = std::clamp(deadline, std::chrono::milliseconds{0}, kDescriptorHashDeadlineCeiling);
     request.max_bytes = (std::min)(request.max_bytes, kDescriptorHashByteCeiling);
     const auto stop_at = started + deadline;
-    return win::detail::run_bounded_read<DescriptorHashRead>(
+    return bounded_run::run_bounded_read<DescriptorHashRead>(
         slot, deadline, "descriptor_hash",
         [request, stop_at, owned = std::move(body)] { return owned(request, stop_at); });
 }

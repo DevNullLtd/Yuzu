@@ -24,18 +24,8 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     // and an overlay over a network mount, are refused too). A table that cannot be had in full, or has a row the
     // parser cannot take, refuses every read and listing (mount_table_unreadable): it is not an empty host.
     const RefusedMounts mounts = yuzu::shared::fs_walk::read_strict_network_mounts(16 * 1024 * 1024);
-    const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(
-        yuzu::shared::fs_walk::make_fs_ops(mounts.value_or(std::vector<std::string>{})));
-    Boundaries b;
-    b.read_file = [mounts, deadline](const std::string& path) {
-        return read_config_file(path, mounts, deadline, read_chunk_call, steady_now);
-    };
-    b.list_dir = [ops, mounts](const std::string& dir, std::size_t max) {
-        return list_config_dir(*ops, dir, max, mounts, read_chunk_call);
-    };
-    b.read_cert_file = make_cert_file_reader(mounts, deadline);
-    b.out_of_time = [deadline] { return steady_now() >= deadline; };
-    return b;
+    return make_posix_boundaries(mounts, yuzu::shared::fs_walk::make_fs_ops(mounts.value_or(std::vector<std::string>{})),
+                                 deadline);
 }
 
 #endif // defined(__linux__)

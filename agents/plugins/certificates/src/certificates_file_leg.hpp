@@ -109,16 +109,18 @@ struct SmallFileRead {
     std::string cause;
 };
 
-/// A file of at most `cap` bytes read whole through `read_chunk`, one deadline over all its chunks. A read that is
-/// partial, over the cap or failed returns no text: a part of the file is never an answer.
+/// A file of at most `cap` bytes read whole through `read_chunk`, one deadline over all its chunks and the action's
+/// `stop` asked before each chunk. A read that is partial, over the cap or failed returns no text: a part of the file is
+/// never an answer. A read the stop cut did not answer: its cause is `deadline_exceeded`, the action's own deadline.
 [[nodiscard]] inline SmallFileRead read_small_file(const std::string& path, std::size_t cap, const ChunkReadFn& read_chunk,
-                                                   const std::function<std::chrono::steady_clock::time_point()>& now) {
+                                                   const std::function<std::chrono::steady_clock::time_point()>& now,
+                                                   const std::function<bool()>& stop) {
     rd::ReadBudget budget;
     budget.max_bytes = cap + 1; // one byte past the cap: its arrival proves the file is over it
     budget.chunk_bytes = kFileChunkBytes;
     budget.deadline = now() + kFileReadDeadline;
     const rd::ReadResult r = rd::read_bounded(
-        [&](std::uint64_t offset, std::size_t n) { return read_chunk(path, offset, n); }, 0, budget, now);
+        [&](std::uint64_t offset, std::size_t n) { return read_chunk(path, offset, n); }, 0, budget, now, stop);
     SmallFileRead out;
     switch (r.stop) {
     case rd::ReadStop::complete:
@@ -129,9 +131,9 @@ struct SmallFileRead {
         if (r.status == rd::ReadStatus::unanswered)
             out.cause = std::string(r.cause);
         break;
-    case rd::ReadStop::budget_time: out.cause = "deadline_exceeded"; break;
-    case rd::ReadStop::budget_bytes:
-    case rd::ReadStop::stopped: break;
+    case rd::ReadStop::budget_time:
+    case rd::ReadStop::stopped: out.cause = "deadline_exceeded"; break;
+    case rd::ReadStop::budget_bytes: break;
     }
     return out;
 }
@@ -151,6 +153,7 @@ template <class PosixOf>
     };
     leg.fs.open_file = [posix_of](const std::string& path) { return posix_of().open_file(path); };
     leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    leg.fs.read_link = [posix_of](const std::string& dir, const std::string& name) { return posix_of().read_link(dir, name); };
     leg.root_state = [posix_of](const std::string& path) { return posix_of().root_state(path); };
     leg.read_chunk = bounded_chunk_reader(std::move(mounts));
     leg.stop = std::move(stop);
@@ -165,21 +168,29 @@ template <class PosixOf>
                                   std::move(stop));
 }
 
-/// The same leg over the PosixFs walk_held_leg() keeps between slices, keyed by the plan it was built for (the unit's root
-/// and refused mounts). The PosixFs is looked up on every listing and open, never at build time, so a plan that builds the
+/// The same leg over the PosixFs walk_held_leg() keeps between slices, keyed by the plan it was built for (the unit's root,
+/// refused mounts and folded network mounts). `folded` is the plan's network spellings of the unit (Unit::network), which
+/// the walk compares in the judged spelling: on a case-insensitive volume a share listed as `/Volumes/NAS` and met as `nas`
+/// is still the share. The PosixFs is looked up on every listing and open, never at build time, so a plan that builds the
 /// legs of every unit and walks one of them holds only that unit's PosixFs (and its cut directory pass) between slices.
 /// Called only inside the walk slot, which is the holder's only lock.
 [[nodiscard]] inline FileLeg make_held_posix_file_leg(const std::string& root, std::vector<std::string> mounts,
-                                                      std::function<bool()> stop) {
+                                                      std::vector<std::string> folded, std::function<bool()> stop) {
     namespace fsw = ::yuzu::shared::fs_walk;
     std::string key = root;
-    for (const std::string& mount : mounts) {
-        key += '\0'; // no path holds a NUL: another root or another mount table is another plan
-        key += mount;
+    for (const std::vector<std::string>* list : {&mounts, &folded}) {
+        for (const std::string& mount : *list) {
+            key += '\0'; // no path holds a NUL: another root or another mount table is another plan
+            key += mount;
+        }
+        key += '\1'; // the two lists never run into one another
     }
-    auto posix_of = [key = std::move(key), mounts]() -> const fsw::PosixFs& {
-        std::shared_ptr<void>& leg = walk_held_leg().take(key, HeldLeg::Clock::now(),
-                                               [&mounts] { return std::static_pointer_cast<void>(std::make_shared<fsw::PosixFs>(mounts)); });
+    auto posix_of = [key = std::move(key), mounts, folded]() -> const fsw::PosixFs& {
+        std::shared_ptr<void>& leg = walk_held_leg().take(key, HeldLeg::Clock::now(), [&mounts, &folded] {
+            fsw::PosixFsOptions opts;
+            opts.folded_mounts = folded;
+            return std::static_pointer_cast<void>(std::make_shared<fsw::PosixFs>(mounts, fsw::AccessLog{}, std::move(opts)));
+        });
         return *static_cast<const fsw::PosixFs*>(leg.get());
     };
     return detail::posix_file_leg(std::move(posix_of), std::move(mounts), std::move(stop));
@@ -197,8 +208,8 @@ template <class PosixOf>
 
 namespace yuzu::certificates_discover {
 
-/// The Windows file leg and the ProgramData known folder, defined in certificates_scan_win.cpp (the one file that holds the
-/// bounded content read and the known-folder lookups); the `discover` shell reads the machine's SSH directory through them.
+/// The Windows file leg and the known-folder lookup, defined in certificates_file_leg_win.cpp (the one file that holds the
+/// bounded content read and the known-folder API); the `discover` shell reads the machine's SSH directory through them.
 /// The leg is the shared no-reparse listing of fixed drives only, the bounded content read, and the root-state answer that
 /// judges a bare drive root as well as a path below one; the `scan` plan and the `walk` shell (certificates_walk_win.cpp)
 /// build their legs from it too.
@@ -206,7 +217,10 @@ namespace yuzu::certificates_discover {
 /// The same leg over the volume legs walk_held_leg() keeps between slices (one set for the whole walk: every volume's
 /// directory leg, and the pass a slice cut in one of them).
 [[nodiscard]] FileLeg make_held_win_file_leg(std::function<bool()> stop);
-[[nodiscard]] std::optional<std::string> known_folder_program_data();
+/// The known folders a Windows shell asks for: the machine's data and program roots and the Windows directory.
+enum class KnownFolder { program_data, program_files, program_files_x86, windows };
+/// A known folder as a walk path (`C:/Program Files`), or nothing when the lookup failed.
+[[nodiscard]] std::optional<std::string> known_folder(KnownFolder which);
 
 } // namespace yuzu::certificates_discover
 

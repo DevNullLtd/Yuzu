@@ -140,13 +140,6 @@ namespace detail {
            std::ranges::all_of(s, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
 }
 
-[[nodiscard]] inline std::string lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
-
 /// Whether `value` is a value this key's type can be compared with (a known key only).
 [[nodiscard]] inline bool value_fits(FieldType type, std::string_view value) noexcept {
     switch (type) {
@@ -399,7 +392,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::boolean: {
-            const std::string l = detail::lower(v);
+            const std::string l = ascii_lower(v);
             if (l != "true" && l != "false") {
                 out.error = "bad_value";
                 return out;
@@ -408,7 +401,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::eku: {
-            const std::string l = detail::lower(v);
+            const std::string l = ascii_lower(v);
             const auto named = std::ranges::find(kEkuNames, l, &std::pair<std::string_view, std::string_view>::first);
             if (named != std::end(kEkuNames)) {
                 p.value = std::string(named->second);
@@ -448,7 +441,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::kind: {
-            const auto k = kind_from_name(detail::lower(v));
+            const auto k = kind_from_name(ascii_lower(v));
             if (!k) {
                 out.error = "bad_value";
                 return out;
@@ -457,7 +450,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::key_present: {
-            const std::string l = detail::lower(v);
+            const std::string l = ascii_lower(v);
             if (l == "true" || l == "present") p.value = "present";
             else if (l == "false" || l == "none") p.value = "none";
             else if (l == "unknown") p.value = "unknown";
@@ -533,7 +526,7 @@ namespace detail {
             const auto a = parse_i64(v), b = parse_i64(want);
             return a && b && *a == *b;
         }
-        case FieldType::bytes: return v == lower(want);
+        case FieldType::bytes: return v == ascii_lower(want);
         default: return v == want;
         }
     };
@@ -542,7 +535,7 @@ namespace detail {
     case Op::in: return std::ranges::any_of(p.list, [&](const std::string& e) { return eq(e); });
     case Op::contains:
         if (type == FieldType::bytes)
-            return hex_contains(v, lower(p.value));
+            return hex_contains(v, ascii_lower(p.value));
         if (type == FieldType::text || type == FieldType::oid)
             return contains_ascii_ci(v, p.value);
         return false;

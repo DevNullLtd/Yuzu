@@ -51,7 +51,7 @@ std::string prop(const cd::FileObject& o, std::string_view key) {
 }
 
 bool has_gap(const cd::ParsedFile& f, std::string_view reason) {
-    return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == reason; });
+    return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == reason; });
 }
 
 const std::string& cert9() {
@@ -193,7 +193,7 @@ TEST_CASE("cert9: the read budget's stop is the scan's deadline_exceeded, with t
     const auto reasons = [](const cd::ParsedFile& f) {
         std::vector<std::string> out;
         for (const cd::SourceStatus& g : f.gaps)
-            out.push_back(g.state + "|" + g.reason);
+            out.push_back(std::string(sc::token(g.state)) + "|" + std::string(g.reason.view()));
         return out;
     };
     // the control: no stop reads the three rows and says nothing
@@ -227,12 +227,21 @@ TEST_CASE("cert9: the reader's own time limit under a live budget is resource_ex
     CHECK(got->certs.empty());
     CHECK(budget.ok());
     // so the file's gap is a limit's, which the slice driver delivers at once and never retries
-    namespace d = scan::detail;
-    CHECK(std::string_view(d::nss_end_reason(ks::NssEnd::stopped, true)) == "resource_exhausted");
-    CHECK(d::nss_end_reason(ks::NssEnd::stopped, false) == nullptr); // a halted budget names its own reason
-    CHECK(d::nss_end_reason(ks::NssEnd::complete, true) == nullptr);
-    CHECK(std::string_view(d::nss_end_reason(ks::NssEnd::over_cap, true)) == "resource_exhausted");
-    CHECK(std::string_view(d::nss_end_reason(ks::NssEnd::unreadable, true)) == "unreadable_file");
+    const auto gap_reasons = [](ks::NssEnd end, bool budget_ok) {
+        cd::ParsedFile out;
+        scan::detail::gap_of_end(out, end, budget_ok);
+        std::vector<std::string> reasons;
+        for (const cd::SourceStatus& g : out.gaps) {
+            CHECK(g.state == cd::CoverageState::partial);
+            reasons.emplace_back(g.reason.view());
+        }
+        return reasons;
+    };
+    CHECK(gap_reasons(ks::NssEnd::stopped, true) == std::vector<std::string>{"resource_exhausted"});
+    CHECK(gap_reasons(ks::NssEnd::stopped, false).empty()); // a halted budget names its own reason
+    CHECK(gap_reasons(ks::NssEnd::complete, true).empty());
+    CHECK(gap_reasons(ks::NssEnd::over_cap, true) == std::vector<std::string>{"resource_exhausted"});
+    CHECK(gap_reasons(ks::NssEnd::unreadable, true) == std::vector<std::string>{"unreadable_file"});
 }
 
 TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file that is not NSS is a gap", "[certificates_keystore][cert9][bounds]") {
@@ -259,7 +268,7 @@ TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file 
     const auto no = scan::parse_scan_file("cert9.db", not_sqlite);
     CHECK(no.objects.empty());
     REQUIRE(no.gaps.size() == 1);
-    CHECK(no.gaps[0].reason == "format_unsupported");
+    CHECK(no.gaps[0].reason.view() == "format_unsupported");
 }
 
 TEST_CASE("cert9: a view over a computed table is refused and no value it would compute is copied", "[certificates_keystore][cert9][bounds]") {
@@ -383,6 +392,6 @@ TEST_CASE("unsupported formats: recognised by name and reported without a read, 
     const auto got = scan::parse_scan_file("store.sst", sst);
     CHECK(got.objects.empty());
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "unsupported");
-    CHECK(got.gaps[0].reason == "format_unsupported");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "format_unsupported");
 }

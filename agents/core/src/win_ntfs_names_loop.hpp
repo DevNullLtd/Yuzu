@@ -4,7 +4,7 @@
  * win_ntfs_names_loop.hpp -- the per-id loop of read_file_names_by_id, the answer for a whole call
  * that fails, and the link-path join of one entry. Internal to agent-core. Portable, with no
  * Windows type, so the completeness contract of FileNames is tested on every OS (the precedent is
- * the page loop in win_bounded_run.hpp).
+ * the page loop in bounded_run.hpp).
  */
 
 #include <chrono>

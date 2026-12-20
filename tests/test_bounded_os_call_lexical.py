@@ -31,7 +31,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
       .claude/routed-concerns-software-estate.md). The certificates plugin has three: the POSIX leg
-      `discover` and `scan` share (certificates_file_leg.hpp), the Windows shell of `scan` (certificates_scan_win.cpp) and
+      `discover` and `scan` share (certificates_file_leg.hpp), the Windows leg they share (certificates_file_leg_win.cpp) and
       protocols_reader.cpp, the one reader TU of the protocols report on every OS;
   (h) no spelling of `read_efi_variable` (agents/core/include/yuzu/agent/efi_variable_read.hpp) in a plugin except
       certificates/src/certificates_discover_linux.cpp, the one caller: it reads firmware variables, which have no
@@ -70,8 +70,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       same open and access-right spellings, since it opens nothing of its own (DuplicateHandle with
       DUPLICATE_SAME_ACCESS);
   (m) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
-      files/src/file_search_win.cpp, the one caller: the listing of every Windows volume for the all-volumes
-      root, which a plugin reaches only through the bounded agent-core function;
+      files/src/file_search_win.cpp (the listing of every Windows volume for the all-volumes root) and
+      certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units), which a
+      plugin reaches only through the bounded agent-core function;
   (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
       except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
@@ -145,15 +146,17 @@ BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTF
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
            # the consumers of the bounded content read (ADR-3010): certificates `discover` and `scan` (the POSIX leg
-           # both shells share, and the Windows leg of `scan`; one file at a time through fs_read::read_bounded), and
+           # and the Windows leg both shells share; one file at a time through fs_read::read_bounded), and
            # the config files and directory typing byte of the certificates protocols report (one reader TU for every OS)
            ("certificates/src/certificates_file_leg.hpp", "read_file_content_chunk"),
-           ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk"),
+           ("certificates/src/certificates_file_leg_win.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
-           # the one consumer of the bounded Windows volume-names listing (the all-volumes root of file_search)
+           # the two consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, and the
+           # Windows facts of the certificates walk (the volume behind each drive letter)
            ("files/src/file_search_win.cpp", "read_volume_names"),
+           ("certificates/src/certificates_scan_win.cpp", "read_volume_names"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
            ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
            # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
@@ -246,11 +249,11 @@ WIRED = (
      r"[^{}]*\breturn\s+plan\s*;", 1),
     ("certificates/src/certificates_scan_win.cpp", r"\bread_profile_list\s*\(",
      r"[^;]*;\s*if\s*\(\s*const\s+auto\s+gap\s*=\s*cd::bounded_gap\s*\(\s*listing\.status\s*\)\s*\)\s*\{"
-     r"\s*out\.profiles\.cause\s*=\s*gap->reason\s*;\s*return\s+out\s*;", 1),
-    # A source of `discover` that did not answer carries the cause a continued call answers `busy` with.
-    *((f"certificates/src/certificates_discover_{leg}.cpp", r"\bSource\s+failing_source\s*\(",
-       r"[^{}]*\{[^{}]*\bs\.unanswered\s*=\s*unanswered_cause\s*\(\s*status\s*\)\s*;", 1)
-      for leg in ("win", "macos")),
+     r"\s*out\.profiles\.cause\s*=\s*gap->reason\.str\(\)\s*;\s*return\s+out\s*;", 1),
+    # A source that did not answer carries the cause a continued call answers `busy` with: the one status source every
+    # shell builds its failed sources with.
+    ("certificates/src/certificates_discover.hpp", r"\bSource\s+status_source\s*\(",
+     r"[^{}]*\{[^{}]*\bs\.unanswered\s*=\s*unanswered_cause\s*\(\s*status\s*\)\s*;", 1),
     # The Linux leg of `scan` reads /etc/passwd through the bounded content read only, whole or not at all: the file
     # names no other reader.
     ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
@@ -428,7 +431,7 @@ def scan(name, raw, seam):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, a bounded agent-core read with one allowed plugin caller: only the "
                          "files in ALLOWED here may (the Linux shell of the certificates `discover` action for the "
-                         "firmware variable read, the Windows shell of file_search for the volume names, the POSIX shell of "
+                         "firmware variable read, the Windows shells of file_search and of the certificates scan for the volume names, the POSIX shell of "
                          "file_search for the macOS firmlinks); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     for m in HANDLE_HASH.finditer(code):
@@ -773,7 +776,7 @@ class BoundedOsCall(unittest.TestCase):
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
-        certs_discover_mac = "certificates/src/certificates_discover_macos.cpp"
+        certs_discover_hpp = "certificates/src/certificates_discover.hpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
         certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
@@ -801,11 +804,10 @@ class BoundedOsCall(unittest.TestCase):
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
             (certs_discover, r"if \(const auto gap = bounded_gap\(listing\.status\)\) \{", "if (false) {", 1),
             (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
-            (certs_scan, r"out\.profiles\.cause = gap->reason;", "", 1),
+            (certs_scan, r"out\.profiles\.cause = gap->reason\.str\(\);", "", 1),
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
-            (certs_discover, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
-            (certs_discover_mac, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
+            (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
@@ -850,17 +852,23 @@ class BoundedOsCall(unittest.TestCase):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
-    def test_selftest_the_volume_names_read_has_one_allowed_caller(self):
+    def test_selftest_the_volume_names_read_has_two_allowed_callers(self):
         win = "files/src/file_search_win.cpp"
-        self.assertIn(win, self.srcs)  # else the allowance below is vacuous
+        facts = "certificates/src/certificates_scan_win.cpp"
+        for allowed in (win, facts):
+            self.assertIn(allowed, self.srcs)  # else the allowance below is vacuous
         line = "auto r = yuzu::agent::win::read_volume_names(d);"
         self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
-        # the same line anywhere else in the plugin tree is the planted second caller
-        for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp"):
+        self.assertEqual(self.run_gate(edits=self.append(facts, line)), [])
+        # the same line anywhere else in the plugin tree is the planted extra caller
+        for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp",
+                      "certificates/src/certificates_walk_win.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
-        self.assert_flagged("files/src/file_search_win.cpp", "seam for test binaries",
-                            edits=self.append(win, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
+        for allowed in (win, facts):
+            with self.subTest(file=allowed):
+                self.assert_flagged(allowed, "seam for test binaries",
+                                    edits=self.append(allowed, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
 
     def test_selftest_the_firmlinks_read_has_one_allowed_caller(self):
         posix = "files/src/file_search_posix.cpp"

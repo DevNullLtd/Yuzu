@@ -5,7 +5,7 @@
 #include <yuzu/agent/win_file_hash.hpp>
 
 #include "hash_pacer.hpp"
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 #include "win_held_file.hpp" // duplicate_held, facts_of (Windows only)
 
 #include <bounded_file_hash.hpp>
@@ -192,7 +192,7 @@ static_assert(kErrorLockViolation == ERROR_LOCK_VIOLATION);
 namespace fsw = yuzu::shared::fs_walk;
 
 // Process-wide: one hash in flight.
-SingleFlightSlot& g_hash_slot = detail::new_slot();
+SingleFlightSlot& g_hash_slot = bounded_run::new_slot();
 
 /// The handles of one call. The ops hold the only references to it, so what it owns closes when the ops end:
 /// on the worker, inside its body (so before the slot is freed, however late the OS returns), or on the
@@ -304,7 +304,7 @@ HandleHashResult run_setup(SingleFlightSlot& slot, Make&& make, std::uint64_t ma
                            std::chrono::milliseconds deadline, std::shared_ptr<const std::atomic<bool>> cancel,
                            HashIoMode io_mode, const yuzu::shared::file_search::GovernorLimits& pace,
                            std::shared_ptr<const detail::HeldHashCache> cache = nullptr) {
-    auto ops = detail::contained_setup(make);
+    auto ops = bounded_run::contained_setup(make);
     if (!ops || !*ops)
         return HandleHashResult{};
     return run(slot, std::move(*ops), max_bytes, deadline, std::move(cancel), io_mode, pace, std::move(cache));

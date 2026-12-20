@@ -608,6 +608,10 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(std::move(*f));
         if (auto f = read_evidence(pack.receiver_dedup_evidence_, root, pack.definitions_))
             return std::unexpected(std::move(*f));
+        const auto digest = sha256_bytes(bytes);
+        if (!digest)
+            return std::unexpected(PackFault{Code::Internal, std::string{}, std::string{}});
+        pack.digest_ = *digest;
         return pack;
     } catch (const std::exception&) {
         return std::unexpected(PackFault{Code::Internal, std::string{}, std::string{}});
@@ -633,13 +637,20 @@ load_packs(std::span<const std::pair<std::string, std::string>> embedded) {
 
 const RequestDefinition* DefinitionCatalogue::find(std::string_view pack,
                                                    std::string_view id) const noexcept {
+    const Pack* found = find_pack(pack);
+    if (found == nullptr)
+        return nullptr;
+    for (const auto& def : found->definitions()) {
+        if (def.id == id)
+            return &def;
+    }
+    return nullptr;
+}
+
+const Pack* DefinitionCatalogue::find_pack(std::string_view name) const noexcept {
     for (const auto& p : packs_) {
-        if (p.name() != pack)
-            continue;
-        for (const auto& def : p.definitions()) {
-            if (def.id == id)
-                return &def;
-        }
+        if (p.name() == name)
+            return &p;
     }
     return nullptr;
 }

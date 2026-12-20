@@ -16,7 +16,7 @@
 #include <yuzu/agent/open_descriptor_read.hpp>
 
 #include "open_descriptor_read_seam.hpp"
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 #include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 
 #include <chrono>
@@ -55,10 +55,10 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one listing in flight.
-SingleFlightSlot& g_open_descriptor_slot = win::detail::new_slot();
+SingleFlightSlot& g_open_descriptor_slot = bounded_run::new_slot();
 
 namespace sh = yuzu::shared;
-using win::detail::failed_errno;
+using bounded_run::failed_errno;
 
 #if defined(_WIN32)
 
@@ -360,7 +360,7 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
 // worker owns the reader it is handed and nothing of the caller's frame is touched after it returns.
 OpenDescriptorRead run(std::chrono::milliseconds deadline,
                        std::function<sh::OpenDescriptorList()> reader) {
-    return win::detail::run_bounded_read<OpenDescriptorRead>(
+    return bounded_run::run_bounded_read<OpenDescriptorRead>(
         g_open_descriptor_slot, deadline, "open_descriptors", [owned = std::move(reader)] {
             OpenDescriptorRead out;
             out.list = owned();

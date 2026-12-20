@@ -1,7 +1,7 @@
 /**
  * test_open_descriptor_hash.cpp -- yuzu::agent::hash_open_descriptor (open_descriptor_hash.hpp).
  *
- * The injected-body cases run on every OS over a slot of their own (win::detail::new_slot(), never
+ * The injected-body cases run on every OS over a slot of their own (bounded_run::new_slot(), never
  * destroyed), so the case that blocks a body opens its gate with a ScopeExit and waits for the slot
  * to recover. Ordering comes from promises; anything an abandonable body touches is captured BY
  * VALUE. The cache cases run the real flow and the real cache over an injected source. The cases at
@@ -34,7 +34,7 @@
 #include <yuzu/agent/open_descriptor_read.hpp>
 
 #include "open_descriptor_hash_seam.hpp"
-#include "win_bounded_run.hpp" // new_slot (agents/core/src)
+#include "bounded_run.hpp" // new_slot (agents/core/src)
 #include "test_helpers.hpp"
 #include "trusted_scratch_dir.hpp"
 
@@ -96,7 +96,7 @@ static_assert(yuzu::agent::kDescriptorHashDeadlineCeiling == 130000ms);
 namespace {
 
 SingleFlightSlot& fresh_slot() {
-    return yuzu::agent::win::detail::new_slot();
+    return yuzu::agent::bounded_run::new_slot();
 }
 
 DescriptorHashRead completed_with(DescriptorHashOutcome outcome) {
