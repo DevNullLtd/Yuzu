@@ -56,11 +56,9 @@ inline std::string value_after_colon(const std::string& line) {
 
 // Parses `dmidecode -t memory` text into 8-field
 // "dimm|slot|size_mb|type|speed_mhz|manufacturer|part_number|serial" rows (the last three are
-// always "-" until a leg reads them). Returns {} both when dmi is unusable (empty, or no
-// "Size:" field -- the same gate do_memory() used inline pre-Wave-3 to decide whether to fall
-// back to /proc/meminfo) and when it parses to zero installed-module rows;
-// callers distinguish those the same way the original code did (an empty
-// result triggers the /proc/meminfo fallback).
+// always "-" until a leg reads them). Returns {} when the text is empty or has no "Size:" field,
+// and when no installed module parses; the memory ladder (memory_rows_linux) then falls to the
+// /proc/meminfo total.
 inline std::vector<std::string> parse_dmidecode_memory(const std::string& dmi) {
     std::vector<std::string> rows;
     if (dmi.empty() || dmi.find("Size:") == std::string::npos)
