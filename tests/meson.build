@@ -2314,6 +2314,7 @@ if build_server
       'unit/server/test_dispatch_chokepoint.cpp',
       'unit/server/test_four_eyes_gate.cpp', # four-eyes P1: the chokepoint matrix while enforcing (pure)
       'unit/server/test_four_eyes_state.cpp', # four-eyes P1: durable flag state (PG-executed) + boot/stale rules
+      'unit/server/test_four_eyes_automation.cpp', # four-eyes P2: the automation refusal header (pure)
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
@@ -7029,6 +7030,22 @@ test('policy dispatch wiring lexical',
 test('policy dispatch wiring lexical selftest',
   _python3_test,
   args: [files('test_policy_dispatch_wiring_lexical_selftest.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam (an
+# automation built without one is never refused, and every unit test builds its own seam). The
+# --selftest run removes each required statement in memory; both also run in docs-lint.yml.
+test('four-eyes automation wiring lexical',
+  _python3_test,
+  args: [files('test_four_eyes_automation_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('four-eyes automation wiring lexical selftest',
+  _python3_test,
+  args: [files('test_four_eyes_automation_wiring_lexical.py'), '--selftest'],
   suite: 'docs',
   timeout: 30,
 )

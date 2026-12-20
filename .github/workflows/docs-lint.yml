@@ -302,6 +302,14 @@ jobs:
       - name: Policy dispatch wiring gate self-test (G01)
         run: python3 -I tests/test_policy_dispatch_wiring_lexical_selftest.py
 
+      # Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam
+      # (an automation built without one is never refused, and no unit test builds ServerImpl).
+      - name: Four-eyes automation wiring gate (P2)
+        run: python3 -I tests/test_four_eyes_automation_wiring_lexical.py
+
+      - name: Four-eyes automation wiring gate self-test (P2)
+        run: python3 -I tests/test_four_eyes_automation_wiring_lexical.py --selftest
+
       # WP01: the agent re-registration proof gate stays wired into the direct and gateway ingest
       # paths (unit tests use fake hooks, so a deleted wiring line would leave them green).
       - name: Re-registration gate wiring gate (WP01)

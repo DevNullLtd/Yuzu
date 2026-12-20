@@ -2409,10 +2409,15 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a refused pair enqueues nothing, submit
           "advances, counts and audits the typed cause",
           "[schedule][runner][four_eyes][pg]") {
     using Reason = yuzu::server::detail::DispatchDenialReason;
+    YUZU_REQUIRE_PG_DB_TPL(db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
     yuzu::MetricsRegistry metrics;
     Harness h([](const std::string&, const std::string&, const std::string&,
                  const std::unordered_map<std::string, std::string>&) { return true; },
-              nullptr, &metrics);
+              &audit, &metrics);
     std::vector<std::string> asked;
     h.four_eyes_hook = [&asked](const std::string& plugin,
                                 const std::string& action) -> std::optional<Reason> {
@@ -2433,13 +2438,30 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a refused pair enqueues nothing, submit
               .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
                        {{"automation", "schedule"}, {"reason", "second_person_required"}})
               .value() == 2.0);
+    // One denied instruction.schedule_fired row per refused schedule, naming the typed cause.
+    auto rows = audit.query({.action = "instruction.schedule_fired"});
+    REQUIRE(rows.has_value());
+    int refused_rows = 0;
+    for (const auto& e : *rows)
+        if (e.result == "denied" &&
+            e.detail.find(std::string(yuzu::server::kFourEyesScheduleRefused)) != std::string::npos)
+            ++refused_rows;
+    CHECK(refused_rows == 2);
 }
 
 TEST_CASE("ScheduleRunner: four-eyes P2: an unreadable four-eyes state holds the schedule (not "
           "advanced, nothing enqueued) and the next readable tick fires it",
           "[schedule][runner][four_eyes][pg]") {
     using Reason = yuzu::server::detail::DispatchDenialReason;
-    Harness h;
+    YUZU_REQUIRE_PG_DB_TPL(db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &audit, &metrics);
     std::optional<Reason> answer = Reason::FourEyesStateUnknown;
     h.four_eyes_hook = [&answer](const std::string&, const std::string&) {
         return answer;
@@ -2450,6 +2472,14 @@ TEST_CASE("ScheduleRunner: four-eyes P2: an unreadable four-eyes state holds the
     h.runner.tick();
     CHECK(h.enqueues.empty());
     CHECK(h.get(id).next_execution_at == before);
+    // Counted, never audited as a refusal: a failed read is not a verdict on the schedule.
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule"}, {"reason", "four_eyes_state_unknown"}})
+              .value() == 1.0);
+    auto held = audit.query({.action = "instruction.schedule_fired"});
+    REQUIRE(held.has_value());
+    CHECK(held->empty());
 
     answer.reset(); // readable again, not enforcing: the schedule fires as before P2
     h.runner.tick();

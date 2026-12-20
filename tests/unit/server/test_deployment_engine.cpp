@@ -947,6 +947,35 @@ TEST_CASE("deployment engine: four-eyes P2 holds the stage and execute claims, s
     CHECK(h.dispatch_count("execute_staged", "a2") == 1);
 }
 
+TEST_CASE("deployment engine: four-eyes P2 asks about execute_staged on its own: a refusal of the "
+          "execute alone holds the whole run, stage included",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-exec";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1")}));
+    Harness h{store};
+    std::vector<std::string> asked;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [&](const std::string& plugin,
+                                 const std::string& action) -> std::optional<Reason> {
+        asked.push_back(plugin + "." + action);
+        if (plugin == "content_dist" && action == "execute_staged")
+            return Reason::SecondPersonRequired;
+        return std::nullopt;
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto r = advance(deps, id, cfg, {"a1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::SecondPersonRequired);
+    CHECK(asked == std::vector<std::string>{"content_dist.stage", "content_dist.execute_staged"});
+    CHECK(h.dispatched.empty()); // the stage is not sent either: one run is one decision
+    CHECK(step_of(store, id, "a1") == "pending");
+}
+
 TEST_CASE("deployment engine: four-eyes P2 is not asked when nothing is left to claim",
           "[pg][deployment][engine][four_eyes]") {
     YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);

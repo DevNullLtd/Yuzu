@@ -20,6 +20,7 @@
  */
 
 #include "deployment_routes.hpp"
+#include "four_eyes_automation.hpp" // four-eyes P2: the automation refusal metric
 #include "deployment_run_store.hpp"
 #include "preflight_run_store.hpp"
 #include "pg/pg_pool.hpp"
@@ -962,4 +963,99 @@ TEST_CASE("deployment routes: POST run with an invalid run id is refused, nothin
     auto listing = deploy_store.list_deployments_checked("alice", /*is_admin=*/false, 10);
     REQUIRE(listing.has_value());
     CHECK(listing->rows.size() == 1);
+}
+
+// Four-eyes P2 (OD-19, QE F2): the hold reaches the REST detail and the deploy result page.
+TEST_CASE("deployment routes: four-eyes P2: GET /api/v1/deployments/{id} names the hold on a "
+          "running deployment, by reason, and null when nothing holds it",
+          "[pg][deployment][routes][rest][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(depdb, deprun_routes_tpl);
+    PgPool pool{{.conninfo = depdb.dsn(), .size = 4}};
+    DeploymentRunStore store(pool);
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_deployment(make_dep(hex_id(40), "run-h", "alice", now_ms()), {tgt("a1")}));
+
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    ReadRig rig;
+    rig.routes.set_four_eyes_refusal(
+        [&](const std::string&, const std::string&) { return answer; }, nullptr);
+    rig.wire(nullptr, &store);
+
+    auto held = rig.sink.Get("/api/v1/deployments/" + hex_id(40));
+    REQUIRE(held);
+    REQUIRE(held->status == 200);
+    auto j = nlohmann::json::parse(held->body);
+    REQUIRE(j["data"]["four_eyes_hold"].is_object());
+    CHECK(j["data"]["four_eyes_hold"]["reason"] == "second_person_required");
+    CHECK_FALSE(j["data"]["four_eyes_hold"]["message"].get<std::string>().empty());
+
+    answer = Reason::FourEyesStateUnknown;
+    j = nlohmann::json::parse(rig.sink.Get("/api/v1/deployments/" + hex_id(40))->body);
+    CHECK(j["data"]["four_eyes_hold"]["reason"] == "four_eyes_state_unknown");
+
+    answer.reset();
+    j = nlohmann::json::parse(rig.sink.Get("/api/v1/deployments/" + hex_id(40))->body);
+    REQUIRE(j["data"].contains("four_eyes_hold"));
+    CHECK(j["data"]["four_eyes_hold"].is_null());
+    CHECK(rig.dispatches == 0); // a read never advances the engine
+}
+
+TEST_CASE("deployment routes: four-eyes P2: the deploy result page says why a held run sends "
+          "nothing, and sends nothing",
+          "[pg][deployment][routes][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(depdb, deprun_routes_tpl);
+    PgPool pool{{.conninfo = depdb.dsn(), .size = 4}};
+    DeploymentRunStore store(pool);
+    REQUIRE(store.is_open());
+    const std::string dep_id = "dep-4eyes-page";
+    REQUIRE(store.create_deployment(make_dep(dep_id, "run-p", "alice", now_ms()),
+                                    {tgt("agent-1")}));
+
+    auto okAuth = [](const httplib::Request&, httplib::Response&) {
+        auth::Session s;
+        s.username = "alice";
+        return std::optional<auth::Session>(s);
+    };
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) { return true; };
+    auto devices = [](const std::string&) {
+        DeviceRow d;
+        d.agent_id = "agent-1";
+        return std::vector<DeviceRow>{d};
+    };
+    int sends = 0;
+    auto dispatch = [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                        const std::string&, const std::unordered_map<std::string, std::string>&,
+                        const std::string&,
+                        const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        ++sends;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    auto poll = [](const std::string&) {
+        return std::unordered_map<std::string, deployment::AgentResponse>{};
+    };
+    auto audit = [](const httplib::Request&, const std::string&, const std::string&,
+                    const std::string&, const std::string&, const std::string&) { return true; };
+
+    yuzu::MetricsRegistry metrics;
+    DeploymentRoutes routes;
+    routes.set_four_eyes_refusal(
+        [](const std::string&, const std::string&) {
+            return std::optional<yuzu::server::detail::DispatchDenialReason>{
+                yuzu::server::detail::DispatchDenialReason::SecondPersonRequired};
+        },
+        &metrics);
+    yuzu::server::test::TestRouteSink sink;
+    routes.register_routes(sink, okAuth, okPerm, devices, dispatch, poll, audit, nullptr, &store);
+
+    auto result = sink.Get("/fragments/auto/deploy/result?dep=" + dep_id);
+    REQUIRE(result);
+    CHECK(result->status == 200);
+    CHECK(result->body.find("four-eyes is enforcing") != std::string::npos);
+    CHECK(sends == 0);
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "deployment"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
 }

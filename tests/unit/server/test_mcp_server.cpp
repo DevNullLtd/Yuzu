@@ -1283,6 +1283,8 @@ struct McpTestServer {
     /// wire a real DeploymentRunStore, same idiom as above. Default nullptr keeps every
     /// pre-existing test on the "store unavailable" path.
     yuzu::server::DeploymentRunStore* deployment_run_store_for_test{nullptr};
+    /// Four-eyes P2: the seam get_deployment's read-time hold asks. Empty = never held.
+    yuzu::server::FourEyesRefusalFn four_eyes_refusal_for_test{};
     /// Network discovery read twin (list_discovered_devices) — optionally
     /// inject the read seam so the tool runs against fixtures, no Postgres.
     /// Empty keeps every other test on the "discovery store unavailable" path.
@@ -2041,6 +2043,8 @@ private:
         if (preflight_run_store_for_test)
             mcp.set_preflight_run_store(preflight_run_store_for_test);
         mcp.set_deployment_run_store(deployment_run_store_for_test);
+        if (four_eyes_refusal_for_test)
+            mcp.set_four_eyes_refusal_fn(four_eyes_refusal_for_test);
         if (discovered_devices_reader_for_test)
             mcp.set_discovered_devices_reader(discovered_devices_reader_for_test);
         if (software_sync_runner_for_test)
@@ -75097,4 +75101,48 @@ TEST_CASE("MCP streams: a streamed POST recheck runs pinned to the attach creden
     const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
     CHECK(run.body.find("credential_revoked") != std::string::npos);
     CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}
+
+TEST_CASE("MCP get_deployment: four-eyes P2: a running deployment names its hold by reason, and "
+          "the schema declares it with the closed reason set",
+          "[pg][mcp][integration][operator_surface][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_deprun_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_deployment(mcp_dep("00000000000000c1", "run-4e", "test-user", 2000),
+                                    {{"ag1", "host-1", "windows"}}));
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    McpTestServer ts;
+    ts.deployment_run_store_for_test = &store;
+    ts.four_eyes_refusal_for_test = [&](const std::string&, const std::string&) { return answer; };
+    ts.start();
+
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_deployment",)"
+        R"("arguments":{"deployment_id":"00000000000000c1"}}})";
+    auto held = ts.call(call);
+    REQUIRE(held);
+    auto hp = operator_surface_payload(held);
+    REQUIRE(hp["data"]["four_eyes_hold"].is_object());
+    CHECK(hp["data"]["four_eyes_hold"]["reason"] == "second_person_required");
+
+    answer = Reason::FourEyesStateUnknown;
+    auto unknown = operator_surface_payload(ts.call(call));
+    CHECK(unknown["data"]["four_eyes_hold"]["reason"] == "four_eyes_state_unknown");
+
+    answer.reset();
+    auto free = operator_surface_payload(ts.call(call));
+    CHECK(free["data"]["four_eyes_hold"].is_null());
+
+    auto tl = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":9})");
+    REQUIRE(tl);
+    for (const auto& t : nlohmann::json::parse(tl->body)["result"]["tools"]) {
+        if (t["name"] != "get_deployment")
+            continue;
+        const auto& hold = t["outputSchema"]["properties"]["data"]["properties"]["four_eyes_hold"];
+        CHECK(hold["properties"]["reason"]["enum"] ==
+              nlohmann::json::array({"second_person_required", "four_eyes_state_unknown"}));
+    }
 }
