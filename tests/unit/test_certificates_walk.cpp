@@ -2001,6 +2001,80 @@ TEST_CASE("walk stages: a changed note list never refuses the cursor, a unit bef
     CHECK_FALSE(same.trailer().starts_with("discover|invalid|"));
 }
 
+namespace {
+
+/// The slices that follow `cursor` over `units`, to the end of the run.
+std::vector<Answer> walk_on(Rig& rig, const std::vector<cw::WalkUnit>& units, std::string cursor) {
+    bool park = false; // never turns true: a slice ends only when its room does
+    std::vector<Answer> out;
+    for (int i = 0; !cursor.empty() && i < 50; ++i) {
+        const auto req = request_of({{"cursor", cursor}});
+        out.push_back(run(walk_env(req, parked_stages(rig, park, units, {}, false), [&park] { return park; }), req));
+        cursor = out.back().cursor();
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("walk stages: a mount that appears between two slices is read when it sorts after the unit walked and reported when it sorts before",
+          "[certificates_walk][stages]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    rig.add("/r/b.pem", leaf_pem());
+    rig.add("/s/c.pem", leaf_pem());
+    rig.add("/a/d.pem", leaf_pem());
+    bool park = false;
+    const cw::WalkUnit r{"/r", "/r", {}}, s{"/s", "/s", {}}, a{"/a", "/a", {}};
+    const auto req = request_of();
+    const Answer first = run(walk_env(req, parked_stages(rig, park, {r}), [&] { return park; }), req);
+    REQUIRE_FALSE(first.cursor().empty());
+
+    // /s sorts after the unit being walked: the walk resumes /r and reads /s too, and nothing is reported
+    rig.touched.clear();
+    const auto above = walk_on(rig, {r, s}, first.cursor());
+    std::size_t plan_rows = 0;
+    for (const auto& ans : above)
+        plan_rows += static_cast<std::size_t>(std::ranges::count(coverage_ids(ans), "plan"));
+    CHECK(plan_rows == 0);
+    CHECK(std::ranges::find(rig.touched, "/s/c.pem") != rig.touched.end());
+    CHECK(above.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+
+    // /a sorts before it: the sources before the cursor's are not the ones it saw, which is one counted row, and /a is not read
+    rig.touched.clear();
+    const auto below = walk_on(rig, {a, r}, first.cursor());
+    plan_rows = 0;
+    for (const auto& ans : below)
+        plan_rows += static_cast<std::size_t>(std::ranges::count(coverage_ids(ans), "plan"));
+    CHECK(plan_rows == 1);
+    CHECK(std::ranges::find(rig.touched, "/a/d.pem") == rig.touched.end());
+    CHECK(below.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
+TEST_CASE("walk stages: the unit being walked unmounted between two slices ends with its own plan_changed row and the next unit is walked",
+          "[certificates_walk][stages]") {
+    Rig rig;
+    rig.add("/r/a.pem", leaf_pem());
+    rig.add("/r/b.pem", leaf_pem());
+    rig.add("/s/c.pem", leaf_pem());
+    bool park = false;
+    const cw::WalkUnit r{"/r", "/r", {}}, s{"/s", "/s", {}};
+    const auto req = request_of();
+    const Answer first = run(walk_env(req, parked_stages(rig, park, {r, s}), [&] { return park; }), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key(), cw::kWalkCursor)->key == "walk:/r");
+
+    rig.touched.clear();
+    const auto rest = walk_on(rig, {s}, first.cursor());
+    std::set<std::string> covered;
+    for (const auto& ans : rest)
+        for (const auto& id : coverage_ids(ans))
+            covered.insert(id);
+    CHECK(covered == std::set<std::string>{"walk:/r", "walk:/s"});
+    CHECK(std::ranges::find(rig.touched, "/s/c.pem") != rig.touched.end());
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
 TEST_CASE("walk stages: a read_volumes that throws leaves a cursor with no plan set, and a later slice walks the units from the first",
           "[certificates_walk][stages]") {
     Rig rig;

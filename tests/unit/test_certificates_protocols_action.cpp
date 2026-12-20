@@ -931,9 +931,8 @@ struct World {
     }
 
     /// Every slice by cursor to the answer that has none; the rows (not coverage, cursor, trailer) in order.
-    std::vector<Answer> run_all(std::size_t max_slices = 200) {
+    std::vector<Answer> run_all(std::size_t max_slices = 200, std::string cursor = {}) {
         std::vector<Answer> slices;
-        std::string cursor;
         for (std::size_t i = 0; i < max_slices; ++i) {
             slices.push_back(run(cursor));
             cursor = slices.back().cursor;
@@ -1094,6 +1093,37 @@ TEST_CASE("protocols request: sources are selected by their family and implement
     (void)f.run();
     CHECK(skipped->reads == 0);
     CHECK(wanted->reads == 1);
+}
+
+TEST_CASE("protocols cursor: a source removed between two slices ends with its plan_changed row and the report continues",
+          "[protocols][action]") {
+    World w;
+    auto big = rows_script(40), next = rows_script(3, "n");
+    w.plan = {scripted("t.big", Family::tls, "a", big), scripted("t.next", Family::tls, "b", next)};
+    w.small_slice(5);
+    const auto first = w.run();
+    REQUIRE_FALSE(first.cursor.empty());
+    const cd::CursorShape shape{.label = kProtocolsCursorLabel, .max_token = kMaxProtocolsCursorBytes};
+    REQUIRE(cd::decode_cursor(first.cursor, w.key, shape)->key == "t.big");
+
+    w.plan = {scripted("t.next", Family::tls, "b", next)}; // the source the report stood in is gone
+    const auto big_reads = big->reads;
+    const auto rest = w.run_all(200, first.cursor);
+    CHECK(big->reads == big_reads); // it is not asked again
+    std::size_t settings = 0, gone_rows = 0, gaps = 0;
+    for (const auto& a : rest) {
+        CHECK(a.exit_code == 0);
+        settings += a.with("proto|").size();
+        gone_rows += a.with("coverage|t.big|file|partial|plan_changed|").size();
+        gaps += a.slice_gap ? 1u : 0u;
+    }
+    CHECK(settings == 3); // the next source is reported whole
+    CHECK(gone_rows == 1);
+    CHECK(gaps == 1);
+    CHECK(rest.back().trailer.starts_with("protocols|ok|"));
+    CHECK(rest.back().trailer.ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    CHECK(rest.back().cursor.empty());
+    CHECK(w.run(first.cursor).lines == rest.front().lines); // a replay answers the same rows
 }
 
 TEST_CASE("protocols cursor: a forged, foreign or other-query cursor is bad_cursor before any boundary call",
