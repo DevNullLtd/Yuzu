@@ -414,6 +414,7 @@ struct RequestRecord {
     std::optional<std::string> outcome_reason;
     std::optional<std::string> external_ref;
     bool audit_owed = false;
+    bool submit_audit_owed = false; ///< the submit success row was lost; independent of audit_owed
     std::optional<std::string> token_id; ///< see NewRequest::token_id; NULL for rows before v2
 };
 

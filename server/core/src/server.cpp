@@ -9634,6 +9634,10 @@ public:
                 // Administrator role" wiring is gone: this is the only path.
                 {
                     outbound::SubmitterAuthorityReads reads;
+                    // rbac_enforcement_label() is read-only here: it only chooses which send-time
+                    // check applies (the grant under enforcement, the Administrator role when it
+                    // is off) and grants nothing. The check fails closed: a degraded read is
+                    // Unknown, and Unknown holds the request instead of sending it.
                     reads.enforcement = [this] {
                         switch (rbac_enforcement_label(rbac_store_.get())) {
                         case RbacEnforcementLabel::kEnabled:
@@ -27645,15 +27649,6 @@ private:
                 if (!outbound_enqueue_service_)
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->submit(request);
-            };
-            tool_deps.outbound_request_ports.ticket_created_at =
-                [this](std::string_view approval_id) -> std::optional<std::int64_t> {
-                if (!approval_manager_)
-                    return std::nullopt;
-                const auto read = approval_manager_->get_checked(std::string{approval_id});
-                if (!read || !*read)
-                    return std::nullopt;
-                return (*read)->submitted_at;
             };
             tool_deps.outbound_request_ports.list =
                 [this](const outbound::ListFilter& filter,

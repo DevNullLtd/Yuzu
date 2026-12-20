@@ -23,10 +23,13 @@ constexpr const char* kOutcomeAction = "outbound.request.outcome";
 constexpr const char* kSubmitAction = "outbound.request.submit";
 constexpr std::size_t kDigestPrefixChars = 16; ///< as the enqueue service's own submit row
 
-/// The submit success row of a new request whose own row was lost at enqueue (the enqueue service
-/// flags such a request while it is still `pending` with no attempt). Built from stored columns
-/// only: the keys of the live submit row that the store holds, then `reconciled=true`. The surface
-/// and the approval id are not stored, so they are not in it.
+/// The submit success row of a request whose own row is still owed: the insert sets
+/// `submit_audit_owed` and the enqueue service clears it once its own row is stored, so a request
+/// that still has it set lost the row, whatever state the request is in by the time this runs.
+/// Built from stored columns only: the keys of the live submit row that the store holds, with the
+/// stored submitter named (the live row's principal is the submitting caller; this row's is the
+/// system principal), then `reconciled=true`. The surface and the approval id are not stored, so
+/// they are not in it. The state is the request's state now, not its state at submit.
 SubmitAuditRow build_submit_row(const RequestRecord& r) {
     SubmitAuditRow row;
     row.principal = kPrincipal;
@@ -39,18 +42,17 @@ SubmitAuditRow build_submit_row(const RequestRecord& r) {
                  " digest=" + r.payload_digest_hex.substr(0, kDigestPrefixChars);
     if (r.token_id)
         row.detail += " token=" + audit_token(*r.token_id);
+    row.detail += " submitter=" + audit_token(r.submitter);
     row.detail += " state=" + std::string{state_name(r.state)} + " existing=false keyed=" +
                   (r.caller_key ? "true" : "false") + " reconciled=true";
     return row;
 }
 
-/// The row of one request, from its stored columns only; nullopt when the columns do not say what
-/// to record. A new `pending` request (no attempt yet) is owed its submit row. A request that is
-/// `sending`, or `pending` after an attempt, has nothing to record yet, and a settled one with no
-/// reason is not one the sender settled.
-std::optional<SubmitAuditRow> build_row(const RequestRecord& r) {
-    if (r.state == RequestState::Pending && r.attempt_no == 0)
-        return build_submit_row(r);
+/// The outcome row of one request, from its stored columns only; nullopt when the columns do not
+/// say what to record. A request that is `pending` or `sending` has no outcome to record yet, and
+/// a settled one with no reason is not one the sender settled. (The submit row is separate: see
+/// build_submit_row.)
+std::optional<SubmitAuditRow> build_outcome_row(const RequestRecord& r) {
     if (r.state == RequestState::Pending || r.state == RequestState::Sending ||
         r.state == RequestState::kCount)
         return std::nullopt;
@@ -86,6 +88,10 @@ StoreReconcilerBackend::list_audit_owed(std::size_t limit, std::chrono::seconds 
 ReconcilerBackend::RequestResult<bool>
 StoreReconcilerBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no) {
     return requests_.mark_audit_written(id, attempt_no);
+}
+ReconcilerBackend::RequestResult<bool>
+StoreReconcilerBackend::mark_submit_audit_written(std::string_view id) {
+    return requests_.mark_submit_audit_written(id);
 }
 
 OutboundAuditReconciler::OutboundAuditReconciler(ReconcilerDeps deps) : deps_(std::move(deps)) {}
@@ -123,7 +129,47 @@ ReconcileCounts OutboundAuditReconciler::pass() {
     for (const auto& request : page->rows) {
         if (deps_.stop_requested && deps_.stop_requested())
             break;
-        const auto row = build_row(request);
+        // Two independent debts: the submit success row (its own flag) and the outcome row (the
+        // sender's flag). Each is written, then its own flag is cleared and no other.
+        const auto write_one = [&](const SubmitAuditRow& row, bool submit) {
+            bool stored = false;
+            try {
+                stored = deps_.audit && deps_.audit(row);
+            } catch (...) {
+                stored = false;
+            }
+            if (!stored) {
+                // The audit store is down or refusing: stop here and try again at the next pass.
+                ++counts.failed;
+                count("failed");
+                spdlog::warn(
+                    "outbound_reconciler: the audit store did not take a row; the pass stops");
+                return false;
+            }
+            const auto marked = submit
+                                    ? deps_.backend.mark_submit_audit_written(request.id)
+                                    : deps_.backend.mark_audit_written(request.id,
+                                                                       request.attempt_no);
+            if (!marked) {
+                // The row is written but the flag stays: the next pass writes it again, marked.
+                ++counts.failed;
+                count("failed");
+                spdlog::warn("outbound_reconciler: request {}: the flag was not cleared ({})",
+                             request.id, request_error_name(marked.error()));
+                return false;
+            }
+            // The row is stored, so it is counted `written`, whatever the flag answer: false
+            // means the flag was already clear or another attempt's (nothing owed); true means
+            // this call cleared it.
+            ++counts.written;
+            count("written");
+            return true;
+        };
+        if (request.submit_audit_owed && !write_one(build_submit_row(request), true))
+            break;
+        if (!request.audit_owed)
+            continue;
+        const auto row = build_outcome_row(request);
         if (!row) {
             // Never deleted and its flag never cleared: an operator can see it in the gauge.
             ++counts.skipped;
@@ -132,33 +178,8 @@ ReconcileCounts OutboundAuditReconciler::pass() {
                          request.id);
             continue;
         }
-        bool stored = false;
-        try {
-            stored = deps_.audit && deps_.audit(*row);
-        } catch (...) {
-            stored = false;
-        }
-        if (!stored) {
-            // The audit store is down or refusing: stop here and try again at the next pass.
-            ++counts.failed;
-            count("failed");
-            spdlog::warn("outbound_reconciler: the audit store did not take a row; the pass stops");
+        if (!write_one(*row, false))
             break;
-        }
-        const auto marked = deps_.backend.mark_audit_written(request.id, request.attempt_no);
-        if (!marked) {
-            // The row is written but the flag stays: the next pass writes it again, marked.
-            ++counts.failed;
-            count("failed");
-            spdlog::warn("outbound_reconciler: request {}: the flag was not cleared ({})",
-                         request.id, request_error_name(marked.error()));
-            break;
-        }
-        // The row is stored, so it is counted `written`, whatever the flag answer: false means the
-        // flag was already clear or another attempt's (nothing owed); true means this call cleared
-        // it.
-        ++counts.written;
-        count("written");
     }
     return counts;
 }

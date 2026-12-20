@@ -83,7 +83,9 @@ inline constexpr std::string_view kNeutralCredentialReason = "credential_problem
     return reason;
 }
 
-/// The advisory text of `audit_pending` (an `audit_owed` request), shown with it on a read.
+/// The wording of `audit_pending` (the sender's `audit_owed` flag). A read carries the flag only;
+/// this text is given in the REST OpenAPI description and the MCP output schema and tool
+/// description, and is not added to a view.
 inline constexpr std::string_view kAuditPendingNote =
     "the audit row for the latest finished attempt is not yet confirmed; rows for earlier "
     "attempts may be missing";

@@ -65,7 +65,13 @@ ticket; a larger value is refused, not shortened. The approver must hold
 `OutboundRequest:Execute` and, because an approver cannot be the requester, a second administrator
 with MFA is needed. A call that would be refused anyway (paused connection, queue full, audit
 store down, key conflict, unknown definition, bad variables) is refused before a ticket is made,
-and again before the approval is used, so a refusal does not use up an approval. Operator-tier
+and again before the approval is used, so a refusal does not use up an approval. An approval
+older than the lifetime asked for is refused the same way. The checks are advisory: the submit
+decides again, and a refusal it makes after the approval is consumed (the queue filled, the caller
+key was taken by a concurrent request, the connection was paused, the audit store failed) does use
+the approval up; retry with the same caller key, which answers the stored request if one was made.
+A lost commit (`outcome_unknown`) writes a `failure` audit row although the request may exist; the
+same caller key answers it. Operator-tier
 tokens cannot submit; a supervised or lower tier token that calls the REST submit is refused with
 a `403` that names the MCP tool.
 
@@ -101,13 +107,18 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 | `409` | the key was used with a different payload, the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
-| `503` `outcome_unknown` | the commit was lost: the request may or may not be queued | no hint: repeat with the same caller key only |
+| `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |
 
 A queue held by stuck rows (requests waiting for an operator) needs an operator, not a retry. A
 submit whose success audit row could not be stored still answers `202` or `200`, with
-`audit_persisted: false`; the request is queued and the missing row is repaired later.
+`audit_persisted: false`; the request is queued and the missing row is repaired later: the
+reconciler writes an `outbound.request.submit` `success` row for it (`reconciled=true`, with the
+submitter named), whatever state the request has reached by then. This repair is for a new request
+only: the lost row of an `existing: true` re-post is not repaired, and the first submit's own row
+stands for that request.
 
-Every `429` and `503` carries the `Retry-After` header and the same value in the body; the MCP
+Every `429`, and every `503` in the table except `outcome_unknown`, carries the `Retry-After`
+header and the same value in the body (a `503` answered because a gate is not wired carries none); the MCP
 tools carry `retry_after_ms` on a store fault, and a caller fault is an invalid-params error.
 
 ## What a submit checks
@@ -115,7 +126,7 @@ tools carry `retry_after_ms` on a store fault, and a caller fault is an invalid-
 The enqueue service refuses a submit, and stores nothing, when:
 
 1. the request store or the connection store is not open;
-2. the submitter is empty, over 256 bytes or a federated principal (an id containing a colon), the caller key is not 1 to 128 characters of letters,
+2. the submitter is empty or over 256 bytes, the caller key is not 1 to 128 characters of letters,
    digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
 3. no loaded pack has the definition;
 4. the connection does not exist (a connection store failure is an error, never "no such
@@ -187,6 +198,9 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   submitter uses a new caller key: a repeat of the old key returns the first request.
 
 ## Audit
+
+The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
+colon).
 
 A submit writes `outbound.request.submit` rows: `attempted` first, then `success` or `failure`.
 The detail names the connection id, pack, definition and the first 16

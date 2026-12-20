@@ -117,13 +117,17 @@ const std::vector<pg::PgMigration>& migrations() {
          "  PRIMARY KEY (request_id, attempt_token),"
          "  CONSTRAINT attempt_result_has_time CHECK ((result IS NULL) = (settled_at IS NULL))"
          ");"},
-        // v2 (PR 1.8): the id of the API token a submit came in with (recorded only), the list
+        // v2 (PR 1.8): the id of the API token a submit came in with (recorded only), the
+        // `submit_audit_owed` flag (set by the insert of a new request and cleared once its submit
+        // success row is stored; independent of `audit_owed`), the list
         // order index (newest first, on the same millisecond-truncated time `list` compares and
         // returns) and the per-submitter queue count index. A NULL token id is a row from before v2
         // or a submit without a token.
         {2,
          "ALTER TABLE request ADD COLUMN token_id TEXT "
          "CHECK (token_id IS NULL OR length(token_id) BETWEEN 1 AND 128);"
+         "ALTER TABLE request ADD COLUMN submit_audit_owed BOOLEAN NOT NULL DEFAULT FALSE;"
+         "CREATE INDEX request_submit_audit_owed_idx ON request (id) WHERE submit_audit_owed;"
          "CREATE INDEX request_list_idx ON request "
          "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC);"
          "CREATE INDEX request_submitter_queue_idx ON request (submitter) "
@@ -217,7 +221,7 @@ std::string ms(const char* column) {
 }
 
 /// The select list of one request. Column 24 is the variables as hex, or NULL; column 25 is the
-/// token id.
+/// token id; column 26 is `submit_audit_owed`.
 std::string record_columns(bool with_variables) {
     return "id::text, connection_id, pack, pack_version, encode(pack_digest, 'hex'), "
            "definition_id, submitter, encode(namespace_key, 'hex'), caller_key, "
@@ -226,7 +230,8 @@ std::string record_columns(bool with_variables) {
            ms("claim_expires_at") + ", " + ms("next_attempt_at") + ", " + ms("expires_at") + ", " +
            ms("created_at") + ", " + ms("updated_at") +
            ", outcome, outcome_reason, external_ref, audit_owed, " +
-           (with_variables ? "encode(variables, 'hex')" : "NULL::text") + ", token_id";
+           (with_variables ? "encode(variables, 'hex')" : "NULL::text") +
+           ", token_id, submit_audit_owed";
 }
 
 std::optional<std::string> optional_text(const pg::PgResult& res, int row, int column) {
@@ -287,6 +292,7 @@ std::optional<RequestRecord> parse_record(const pg::PgResult& res, int row) {
         r.variables = std::move(*bytes);
     }
     r.token_id = optional_text(res, row, 25);
+    r.submit_audit_owed = text_at(res, row, 26) == "t";
     return r;
 }
 
@@ -298,7 +304,7 @@ struct ColumnSpec {
     const char* column;
     const char* type;
 };
-constexpr std::array<ColumnSpec, 33> kColumns{{
+constexpr std::array<ColumnSpec, 34> kColumns{{
     {"request", "id", "uuid"},
     {"request", "connection_id", "bigint"},
     {"request", "pack", "text"},
@@ -325,6 +331,7 @@ constexpr std::array<ColumnSpec, 33> kColumns{{
     {"request", "external_ref", "text"},
     {"request", "audit_owed", "boolean"},
     {"request", "token_id", "text"},
+    {"request", "submit_audit_owed", "boolean"},
     {"attempt", "request_id", "uuid"},
     {"attempt", "attempt_token", "uuid"},
     {"attempt", "attempt_no", "integer"},
@@ -596,10 +603,11 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
             conn,
             "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
             "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
-            "variables, body_bytes, state, expires_at, token_id) VALUES ($1::bigint, $2, "
+            "variables, body_bytes, state, expires_at, token_id, submit_audit_owed) VALUES "
+            "($1::bigint, $2, "
             "$3::integer, decode($4, 'hex'), $5, $6, decode($7, 'hex'), $8, decode($9, 'hex'), "
             "decode($10, 'hex'), $11::integer, 'pending', "
-            "now() + make_interval(secs => $12::double precision), $13) "
+            "now() + make_interval(secs => $12::double precision), $13, true) "
             "ON CONFLICT (namespace_key, caller_key) DO NOTHING RETURNING id::text",
             std::vector<std::optional<std::string>>{
                 std::to_string(req.connection_id), req.pack, std::to_string(req.pack_version),
@@ -1011,8 +1019,7 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
         // for); a release to dead always writes its own reason.
         const std::string sql =
             "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = CASE WHEN "
-            "r.audit_owed AND $3 = 'retry_wait' AND r.outcome_reason IS NOT NULL THEN "
-            "r.outcome_reason ELSE $4 END, "
+            "r.audit_owed AND $3 = 'retry_wait' THEN r.outcome_reason ELSE $4 END, "
             "next_attempt_at = CASE WHEN $3 = 'retry_wait' THEN now() + make_interval(secs => "
             "$5::double precision) ELSE r.next_attempt_at END, audit_owed = r.audit_owed OR "
             "$6::boolean, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
@@ -1108,8 +1115,7 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
             kHadIntent +
             " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN " +
             kHadIntent +
-            " THEN 'claim_lost_after_intent' WHEN r.audit_owed AND r.outcome_reason IS NOT NULL "
-            "THEN r.outcome_reason ELSE "
+            " THEN 'claim_lost_after_intent' WHEN r.audit_owed THEN r.outcome_reason ELSE "
             "'claim_lost_before_intent' END, next_attempt_at = CASE WHEN " +
             kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
             kHadIntent +
@@ -1172,6 +1178,32 @@ OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attem
     return cleared;
 }
 
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::mark_submit_audit_written(std::string_view id) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    bool cleared = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.request SET submit_audit_owed = false WHERE id = "
+            "$1::uuid AND submit_audit_owed RETURNING id",
+            std::vector<std::string>{std::string{id}});
+        const auto rows = returning_rows(res, "submit audit flag failed", fault);
+        if (!rows)
+            return false;
+        cleared = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (cleared)
+        refresh_gauges();
+    return cleared;
+}
+
 OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owed() const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
@@ -1212,7 +1244,8 @@ OutboundRequestStore::list_audit_owed(std::size_t limit, std::chrono::seconds mi
     // one changed a moment ago is probably still having its audit row written by the sender.
     const std::string sql =
         "SELECT " + record_columns(false) +
-        " FROM outbound_request_store.request WHERE audit_owed AND state <> 'sending' AND "
+        " FROM outbound_request_store.request WHERE (audit_owed OR submit_audit_owed) AND "
+        "state <> 'sending' AND "
         "updated_at <= now() - make_interval(secs => $2::double precision) ORDER BY updated_at, "
         "id LIMIT $1::bigint";
     const pg::PgResult res = pg::exec_params(
@@ -1376,8 +1409,8 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_owed(std::st
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         const pg::PgResult res = pg::exec_params(
             conn,
-            "UPDATE outbound_request_store.request SET audit_owed = true WHERE id = $1::uuid AND "
-            "state = 'pending' AND attempt_no = 0 AND NOT audit_owed RETURNING id",
+            "UPDATE outbound_request_store.request SET submit_audit_owed = true WHERE id = $1::uuid "
+            "AND NOT submit_audit_owed RETURNING id",
             std::vector<std::string>{std::string{id}});
         const auto rows = returning_rows(res, "audit flag failed", fault);
         if (!rows)

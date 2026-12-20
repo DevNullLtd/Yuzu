@@ -19,6 +19,8 @@
 #include "mcp_jsonrpc.hpp"
 #include "mcp_policy.hpp"
 #include "outbound_submit_ticket.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
 #include "test_approval_manager_pg_helper.hpp"
 #include "test_json_schema_subset.hpp"
 
@@ -26,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include <httplib.h>
+#include <libpq-fe.h>
 
 #include <algorithm>
 #include <chrono>
@@ -405,8 +408,6 @@ struct Harness {
     std::optional<ob::RequestError> submit_error;
     std::optional<ob::KeyMatch> existing;
     ob::SubmitRequest last_submit;
-    std::optional<std::int64_t> ticket_created; // default: now
-    bool ticket_unreadable{false};
     std::vector<ob::RequestRecord> records;
     std::optional<ob::RequestError> read_error;
     ob::ListFilter last_filter;
@@ -476,15 +477,6 @@ struct Harness {
                 a.request_id = kRequestId;
                 a.state = ob::RequestState::Pending;
                 return a;
-            };
-            p.ticket_created_at = [this](std::string_view) -> std::optional<std::int64_t> {
-                if (ticket_unreadable)
-                    return std::nullopt;
-                if (ticket_created)
-                    return *ticket_created;
-                return std::chrono::duration_cast<std::chrono::seconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                    .count();
             };
             p.list = [this](const ob::ListFilter& f, const std::optional<ob::ListCursor>& after,
                             std::size_t limit) -> std::expected<ob::ListPage, ob::RequestError> {
@@ -839,6 +831,18 @@ struct Supervised {
         return static_cast<std::size_t>(*count);
     }
 
+    /// Makes the approval `id` look `seconds` older than it is (its creation time moves back).
+    void age(const std::string& id, std::int64_t seconds) {
+        auto lease = appr.pool().acquire();
+        REQUIRE(lease);
+        const auto res = yuzu::server::pg::exec_params(
+            lease.get(),
+            "UPDATE approval_manager.approvals SET submitted_at = submitted_at - $1::bigint "
+            "WHERE id = $2",
+            std::vector<std::string>{std::to_string(seconds), id});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+
     [[nodiscard]] std::optional<Approval> ticket(const std::string& id) const {
         const auto r = appr->get_checked(id);
         REQUIRE(r.has_value());
@@ -884,10 +888,7 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
 
     // The approval was created an hour ago: 23 hours are left of the 24 asked for.
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    s.h.ticket_created = now - 3600;
+    s.age(id, 3600);
     auto args = submit_args();
     args["approval_id"] = id;
     const auto reply = s.h.call(kSubmit, args);
@@ -915,7 +916,7 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     CHECK(s.h.submit_calls == 1);
 }
 
-TEST_CASE("outbound submit ticket[pg]: an approval that outlived the lifetime asked for queues nothing",
+TEST_CASE("outbound submit ticket[pg]: an approval that outlived the lifetime asked for is refused before it is consumed",
           "[pg][mcp][outbound_request]") {
     Supervised s;
     auto args = submit_args();
@@ -923,28 +924,19 @@ TEST_CASE("outbound submit ticket[pg]: an approval that outlived the lifetime as
     const auto id = s.mint(args);
     REQUIRE_FALSE(id.empty());
     REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    s.h.ticket_created = now - 120;
+    s.age(id, 120);
     args["approval_id"] = id;
     const auto e = error_of(s.h.call(kSubmit, args));
     CHECK(e["code"] == kInvalidParams);
+    CHECK(e["data"]["reason"] == "ticket_ttl_elapsed");
     CHECK(e["data"]["retry_after_ms"].is_null());
     CHECK(s.h.submit_calls == 0);
-
-    // An approval whose creation time cannot be read fails closed with a hint, and queues nothing.
-    Supervised t;
-    const auto id2 = t.mint(submit_args());
-    REQUIRE_FALSE(id2.empty());
-    REQUIRE(t.appr->approve(id2, "reviewer-bob", "ok"));
-    t.h.ticket_unreadable = true;
-    auto args2 = submit_args();
-    args2["approval_id"] = id2;
-    const auto e2 = error_of(t.h.call(kSubmit, args2));
-    CHECK(e2["code"] == kInternalError);
-    CHECK(e2["data"]["retry_after_ms"] == 5000);
-    CHECK(t.h.submit_calls == 0);
+    // Refused before the ticket was consumed: it is not spent.
+    const auto after = s.ticket(id);
+    REQUIRE(after.has_value());
+    CHECK(after->consumed_at == 0);
+    REQUIRE_FALSE(s.h.audit_rows_of("submit_outbound_request").empty());
+    CHECK(s.h.audit_rows_of("submit_outbound_request").back() == "denied");
 }
 
 TEST_CASE("outbound submit ticket[pg]: a lifetime over 24 hours is refused and no ticket is minted",

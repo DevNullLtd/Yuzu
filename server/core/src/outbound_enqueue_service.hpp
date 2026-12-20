@@ -18,8 +18,12 @@
 ///
 /// An audit sink that throws is a sink that could not store: before the request is stored that
 /// refuses the submit (AuditUnavailable); after it, the request stays queued and `audit_persisted`
-/// is false. A submit whose outcome row could not be stored also raises the request's `audit_owed`
-/// flag, so the reconciler writes the row later.
+/// is false. The insert of a new request sets its `submit_audit_owed` flag (a column of its own, so
+/// the sender's flag is not involved) in the same statement; the service clears it once the success
+/// row is stored. A request whose success row was not stored keeps the flag, so the reconciler
+/// writes the row later. A process that stops between the insert and the clear leaves the flag set
+/// and the row can then be written twice (the second is marked `reconciled=true`), never lost.
+/// That repair is for a new request only: the lost row of an `existing` re-post is not repaired.
 
 #include <chrono>
 #include <cstdint>
@@ -128,9 +132,10 @@ public:
                                                                      std::int32_t) const {
         return std::unexpected(RequestError::Unavailable);
     }
-    /// Raises the repair flag of a pending request (see OutboundRequestStore::mark_audit_owed).
-    /// The default does nothing and says so.
-    [[nodiscard]] virtual std::expected<bool, RequestError> mark_audit_owed(std::string_view) {
+    /// Clears the submit-row repair flag of a new request once its success row is stored (see
+    /// OutboundRequestStore::mark_submit_audit_written). The default does nothing and says so.
+    [[nodiscard]] virtual std::expected<bool, RequestError>
+    mark_submit_audit_written(std::string_view) {
         return false;
     }
 };
@@ -193,7 +198,8 @@ public:
     find_by_key(const Sha256Digest& namespace_key, std::string_view caller_key) const override;
     [[nodiscard]] std::expected<bool, RequestError> has_room(std::string_view submitter,
                                                              std::int32_t body_bytes) const override;
-    [[nodiscard]] std::expected<bool, RequestError> mark_audit_owed(std::string_view id) override;
+    [[nodiscard]] std::expected<bool, RequestError>
+    mark_submit_audit_written(std::string_view id) override;
 
 private:
     OutboundRequestStore& requests_;

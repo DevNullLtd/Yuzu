@@ -262,21 +262,23 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
                                          " existing=" + (outcome->existing ? "true" : "false") +
                                          " keyed=" + (request.caller_key ? "true" : "false"));
     if (!accepted.audit_persisted) {
+        // The request keeps the `submit_audit_owed` flag its insert set, so the reconciler writes
+        // the row later; nothing more to do here, and never an error of the submit.
         spdlog::warn("outbound_enqueue_service: the outcome audit row of request {} was not stored",
                      accepted.request_id);
-        // Ask the reconciler to write the row later. The flag is advisory and one per request
-        // (see the store): a failure here is logged, never an error of the submit.
-        if (!outcome->existing) {
-            try {
-                const auto raised = backend_.mark_audit_owed(outcome->id);
-                if (!raised)
-                    spdlog::warn("outbound_enqueue_service: request {}: the repair flag was not "
-                                 "set ({})",
-                                 accepted.request_id, request_error_name(raised.error()));
-            } catch (...) {
-                spdlog::warn("outbound_enqueue_service: request {}: the repair flag threw",
-                             accepted.request_id);
-            }
+    } else if (!outcome->existing) {
+        // The row is stored: lower the flag the insert set. An `existing` outcome set none. A
+        // failure here leaves the flag, and the reconciler then writes the row once more, marked
+        // `reconciled=true`; it is logged, never an error of the submit.
+        try {
+            const auto cleared = backend_.mark_submit_audit_written(outcome->id);
+            if (!cleared)
+                spdlog::warn("outbound_enqueue_service: request {}: the repair flag was not "
+                             "cleared ({})",
+                             accepted.request_id, request_error_name(cleared.error()));
+        } catch (...) {
+            spdlog::warn("outbound_enqueue_service: request {}: clearing the repair flag threw",
+                         accepted.request_id);
         }
     }
     return accepted;
@@ -305,8 +307,8 @@ std::expected<bool, RequestError> StoreSubmitBackend::has_room(std::string_view 
     return requests_.has_room(submitter, body_bytes);
 }
 
-std::expected<bool, RequestError> StoreSubmitBackend::mark_audit_owed(std::string_view id) {
-    return requests_.mark_audit_owed(id);
+std::expected<bool, RequestError> StoreSubmitBackend::mark_submit_audit_written(std::string_view id) {
+    return requests_.mark_submit_audit_written(id);
 }
 
 } // namespace yuzu::server::outbound

@@ -40,6 +40,18 @@ RequestRecord owed(const std::string& id, S state, const std::string& why, std::
     return r;
 }
 
+/// A request whose only debt is its submit success row: the sender's flag is clear, whatever
+/// state the request has reached.
+RequestRecord submit_owed(const std::string& id, S state, std::int32_t attempt = 0,
+                          std::optional<std::string> reason = std::nullopt) {
+    auto r = owed(id, state, "unused", attempt);
+    r.audit_owed = false;
+    r.submit_audit_owed = true;
+    r.outcome_reason = std::move(reason);
+    r.payload_digest_hex = "0123456789abcdef0123456789abcdef";
+    return r;
+}
+
 class FakeStore final : public ReconcilerBackend {
 public:
     bool is_open = true;
@@ -50,6 +62,8 @@ public:
     std::chrono::seconds asked_age{0};
     int lists = 0;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    std::vector<std::string> marked_submit;
+    std::optional<RequestError> mark_submit_error;
     std::vector<std::string>* log = nullptr;
 
     bool open() const override { return is_open; }
@@ -69,7 +83,26 @@ public:
             return std::unexpected(*mark_error);
         marked.emplace_back(std::string{id}, attempt);
         // The flag is cleared: a later list no longer holds the request.
-        std::erase_if(page.rows, [&](const RequestRecord& r) { return r.id == id; });
+        for (auto& r : page.rows)
+            if (r.id == id)
+                r.audit_owed = false;
+        std::erase_if(page.rows, [&](const RequestRecord& r) {
+            return !r.audit_owed && !r.submit_audit_owed;
+        });
+        return true;
+    }
+    RequestResult<bool> mark_submit_audit_written(std::string_view id) override {
+        if (log)
+            log->push_back("mark_submit");
+        if (mark_submit_error)
+            return std::unexpected(*mark_submit_error);
+        marked_submit.emplace_back(id);
+        for (auto& r : page.rows)
+            if (r.id == id)
+                r.submit_audit_owed = false;
+        std::erase_if(page.rows, [&](const RequestRecord& r) {
+            return !r.audit_owed && !r.submit_audit_owed;
+        });
         return true;
     }
 };
@@ -226,6 +259,7 @@ TEST_CASE("reconciler: a flag that was cleared meanwhile is not an error",
         RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
             return false;
         }
+        RequestResult<bool> mark_submit_audit_written(std::string_view) override { return false; }
     } store;
     store.page.rows = {owed("a", S::Dead, "rejected_by_vendor")};
     std::vector<SubmitAuditRow> rows;
@@ -263,14 +297,12 @@ TEST_CASE("reconciler: a request that cannot be built into a row is counted, ski
     CHECK(rig.store.page.rows.size() == 4);
 }
 
-TEST_CASE("reconciler: a new pending request is owed its submit success row, then the flag clears",
+TEST_CASE("reconciler: a request owed its submit row gets one submit row, and only its own flag "
+          "is cleared",
           "[outbound_reconciler]") {
     Rig rig;
-    auto fresh = owed("p", S::Pending, "x", 0);
-    fresh.outcome_reason.reset();
-    fresh.payload_digest_hex = "0123456789abcdef0123456789abcdef";
+    auto fresh = submit_owed("p", S::Pending);
     fresh.token_id = "tok-1";
-    fresh.caller_key = "CALLER-KEY-MUST-NOT-APPEAR";
     rig.store.page.rows = {fresh};
     const auto counts = rig.rec->pass();
     CHECK(counts.written == 1);
@@ -281,26 +313,74 @@ TEST_CASE("reconciler: a new pending request is owed its submit success row, the
     CHECK(rig.rows[0].target_id == "p");
     CHECK(rig.rows[0].detail ==
           "connection=7 pack=example_api definition=create_record digest=0123456789abcdef "
-          "token=tok-1 state=pending existing=false keyed=true reconciled=true");
+          "token=tok-1 submitter=alice state=pending existing=false keyed=true reconciled=true");
     CHECK(rig.rows[0].detail.find("CALLER-KEY-MUST-NOT-APPEAR") == std::string::npos);
-    CHECK(rig.store.marked == std::vector<std::pair<std::string, std::int32_t>>{{"p", 0}});
+    CHECK(rig.store.marked_submit == std::vector<std::string>{"p"});
+    CHECK(rig.store.marked.empty()); // the sender's flag and attempt guard are never used
     CHECK(rig.store.page.rows.empty());
 }
 
-TEST_CASE("reconciler: a pending request with no token or key writes a row without them, and a "
-          "second pass writes nothing more",
+TEST_CASE("reconciler: a submit row is written for a request the sender has already claimed and "
+          "settled, with no extra outcome row",
           "[outbound_reconciler]") {
     Rig rig;
-    auto fresh = owed("p", S::Pending, "x", 0);
-    fresh.caller_key.reset();
-    rig.store.page.rows = {fresh};
-    rig.rec->pass();
+    // Claimed and delivered since the submit: attempt 1, a reason stored, the sender's flag clear.
+    rig.store.page.rows = {submit_owed("d", S::Delivered, 1, "delivered")};
+    const auto counts = rig.rec->pass();
+    CHECK(counts.written == 1);
     REQUIRE(rig.rows.size() == 1);
-    CHECK(rig.rows[0].detail.find("token=") == std::string::npos);
-    CHECK(rig.rows[0].detail.find("keyed=false") != std::string::npos);
-    const auto again = rig.rec->pass();
-    CHECK(again.written == 0);
+    CHECK(rig.rows[0].action == "outbound.request.submit");
+    CHECK(rig.rows[0].detail.find("state=delivered") != std::string::npos);
+    CHECK(rig.rows[0].detail.find("reason=") == std::string::npos);
+    CHECK(rig.store.marked_submit == std::vector<std::string>{"d"});
+    CHECK(rig.store.marked.empty());
+    // A second pass writes nothing more.
+    CHECK(rig.rec->pass().written == 0);
     CHECK(rig.rows.size() == 1);
+}
+
+TEST_CASE("reconciler: a held request (retry_wait with a hold reason) still gets only a submit row",
+          "[outbound_reconciler]") {
+    Rig rig;
+    rig.store.page.rows = {submit_owed("h", S::RetryWait, 1, "paced")};
+    const auto counts = rig.rec->pass();
+    CHECK(counts.written == 1);
+    CHECK(counts.skipped == 0);
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].action == "outbound.request.submit");
+    CHECK(rig.rows[0].detail.find("state=retry_wait") != std::string::npos);
+    CHECK(rig.store.marked_submit == std::vector<std::string>{"h"});
+    CHECK(rig.store.marked.empty());
+}
+
+TEST_CASE("reconciler: a request owed both rows gets both, each flag cleared by its own call",
+          "[outbound_reconciler]") {
+    Rig rig;
+    auto both = owed("b", S::Dead, "rejected_by_vendor", 1);
+    both.submit_audit_owed = true;
+    rig.store.page.rows = {both};
+    const auto counts = rig.rec->pass();
+    CHECK(counts.written == 2);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].action == "outbound.request.submit");
+    CHECK(rig.rows[1].action == "outbound.request.outcome");
+    CHECK(rig.store.marked_submit == std::vector<std::string>{"b"});
+    CHECK(rig.store.marked == std::vector<std::pair<std::string, std::int32_t>>{{"b", 1}});
+}
+
+TEST_CASE("reconciler: a stop between the submit row and its flag writes the submit row again",
+          "[outbound_reconciler]") {
+    Rig rig;
+    rig.store.page.rows = {submit_owed("p", S::Pending)};
+    rig.store.mark_submit_error = RequestError::DbError;
+    const auto first = rig.rec->pass();
+    CHECK(first.written == 0);
+    CHECK(first.failed == 1);
+    rig.store.mark_submit_error.reset();
+    CHECK(rig.rec->pass().written == 1);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].detail == rig.rows[1].detail);
+    CHECK(rig.rows[1].detail.find("reconciled=true") != std::string::npos);
 }
 
 TEST_CASE("reconciler: a pass asks for at most the batch, of settled requests only",
@@ -352,8 +432,8 @@ TEST_CASE("reconciler: a stop request ends a pass between rows", "[outbound_reco
 TEST_CASE("reconciler: it can only list and clear a flag; it holds no way to send or to change a "
           "request",
           "[outbound_reconciler]") {
-    // The seam is two functions. This case pins that the interface has nothing else: a backend
-    // that counts every call sees only these two, whatever the page holds.
+    // The seam is the list and the two flag clears. This case pins that the interface has nothing
+    // else: a backend that counts every call sees only these, whatever the page holds.
     struct Counting final : ReconcilerBackend {
         int lists = 0;
         int marks = 0;
@@ -366,6 +446,10 @@ TEST_CASE("reconciler: it can only list and clear a flag; it holds no way to sen
             return p;
         }
         RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+            ++marks;
+            return true;
+        }
+        RequestResult<bool> mark_submit_audit_written(std::string_view) override {
             ++marks;
             return true;
         }

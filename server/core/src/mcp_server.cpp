@@ -11373,6 +11373,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     "application/json");
             };
 
+            // submit_outbound_request only: what is left of the requested lifetime when its approval
+            // is used, worked out by the approval gate below BEFORE the ticket is consumed and
+            // handed to the handler in the context. Empty for every other call.
+            std::optional<std::chrono::seconds> submit_remaining_ttl;
+
             // ── C8: Generic tier + approval checks via catalogue().security ──
             // Look up the tool's (securable_type, operation) pair and run
             // tier_allows() / requires_approval() generically.  This fires
@@ -12779,6 +12784,59 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
+                    // submit_outbound_request: the lifetime is counted from the creation of the
+                    // approval, so an approval older than the lifetime asked for is refused HERE,
+                    // before the ticket is consumed, from the creation time of the approval read
+                    // above (not a second read after the consume). The lifetime that remains is
+                    // handed to the handler. An already-spent ticket is left to the uniform
+                    // replay refusal at the consume.
+                    if (tool_name == "submit_outbound_request" && appr->consumed_at == 0) {
+                        namespace ob = yuzu::server::outbound;
+                        const std::string ttl_cid =
+                            yuzu::server::detail::ensure_correlation_id(res);
+                        const auto parsed = ob::parse_submit_arguments(args);
+                        if (!parsed) {
+                            // The gate accepted these arguments a moment ago: failing here is a
+                            // fault, and nothing is consumed.
+                            const bool audit_ok = mcp_audit(
+                                "denied", "reason=" + std::string{parsed.error().reason} +
+                                              " approval_id=" + supplied_id +
+                                              " refused: the arguments are not valid (ticket not "
+                                              "consumed) correlation_id=" + ttl_cid);
+                            res.set_content(
+                                a4_error(kInvalidParams, std::string{parsed.error().message},
+                                         "correct the arguments and re-call; the approval was "
+                                         "not consumed",
+                                         -1, ttl_cid, audit_ok), // retry-hint-exempt: caller fault
+                                "application/json");
+                            return;
+                        }
+                        const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                               std::chrono::system_clock::now().time_since_epoch())
+                                               .count();
+                        const auto left = ob::remaining_ttl(
+                            ob::requested_ttl(*parsed),
+                            std::chrono::seconds{now_s - appr->submitted_at});
+                        if (!left) {
+                            const bool audit_ok = mcp_audit(
+                                "denied", "reason=ticket_ttl_elapsed approval_id=" + supplied_id +
+                                              " refused: the lifetime asked for ended before the "
+                                              "approval was used (ticket not consumed) "
+                                              "correlation_id=" + ttl_cid);
+                            res.set_content(
+                                a4_error(kInvalidParams,
+                                         "the lifetime asked for ended before the approval was "
+                                         "used",
+                                         "the approval was not consumed but cannot be used for "
+                                         "this lifetime; call again without approval_id and with "
+                                         "a larger ttl_seconds (at most 86400)",
+                                         -1, ttl_cid, audit_ok,
+                                         "ticket_ttl_elapsed"), // retry-hint-exempt: the lifetime has ended
+                                "application/json");
+                            return;
+                        }
+                        submit_remaining_ttl = *left;
+                    }
                     // CONTINUATION COVER (approval_continuation.hpp). A row that declares a
                     // continuation parameter lets ONE approval cover every slice of a read: the
                     // first call spends the ticket as always, and a later call that carries a token
@@ -13323,7 +13381,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     };
                 const ToolCallContext ctx{req,     res,       id,           args,
                                           tier,    perm_fn,   ctx_audit,    ctx_a4_error,
-                                          &tool_result, &tool_deps_};
+                                          &tool_result, &tool_deps_, submit_remaining_ttl};
                 dispatch_registry_handler(registry_handler, tool_name, ctx);
                 return;
             }
