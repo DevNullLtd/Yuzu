@@ -610,10 +610,10 @@ split_lvm_name(std::string_view dm_name) {
         constexpr std::size_t kLvmUuid = 32; // each half of an LVM- uuid
         const impl::Index ix{s.devs};
         struct Group {
-            std::string uuid;
+            std::set<std::string> names; // every parsed vg name the group's volumes carry
             std::set<std::string> members;
         };
-        std::map<std::string, Group> groups; // vg name -> group
+        std::map<std::string, Group> groups; // 32-character vg uuid -> group
         bool unresolved = false;
         bool unlisted_layer = false;
         for (const BlockDev& d : s.devs) {
@@ -633,8 +633,9 @@ split_lvm_name(std::string_view dm_name) {
                 rep.data_rows.push_back(impl::row(
                     "topology", {"lvm_lv", names ? names->second : std::string{name}, lv_uuid,
                                  impl::join(members), "vg=" + vg}));
-                Group& g = groups[vg];
-                g.uuid = std::string{vg_uuid};
+                Group& g = groups[std::string{vg_uuid}];
+                if (names)
+                    g.names.insert(names->first);
                 g.members.insert(members.begin(), members.end());
             } else if (d.dm_uuid.read == Read::ok && uuid.substr(0, kMpath.size()) == kMpath &&
                        uuid.size() > kMpath.size() && d.dm_name.read == Read::ok) {
@@ -649,8 +650,10 @@ split_lvm_name(std::string_view dm_name) {
                      "level=" + std::string{impl::trim(d.md_level.text)}}));
             }
         }
-        for (const auto& [vg, g] : groups)
-            rep.data_rows.push_back(impl::row("topology", {"lvm_vg", vg, g.uuid, impl::join(g.members), "-"}));
+        for (const auto& [vg_uuid, g] : groups)
+            rep.data_rows.push_back(impl::row(
+                "topology", {"lvm_vg", g.names.empty() ? "-" : *g.names.begin(), vg_uuid,
+                             impl::join(g.members), "-"}));
         std::sort(rep.data_rows.begin(), rep.data_rows.end());
         if (unresolved)
             acc.add_failure(impl::token("topology", "unresolved_member"));

@@ -945,3 +945,43 @@ TEST_CASE("linux topology: a chain of 31, 32 and 33 devices", "[disk_actions_lin
                                       (n > ll::kMaxLayerDepth ? "-" : "sda1") + "|vg=vg0");
     }
 }
+
+TEST_CASE("linux topology: volume groups are keyed by uuid, whatever order they arrive in",
+          "[disk_actions_linux]") {
+    const auto build = [](bool a_first) {
+        auto s = sda_with_two_partitions();
+        // Two groups whose volume names cannot be split: neither has a parsed name.
+        const std::string uuid_a = "LVM-" + std::string(32, 'A') + std::string(32, '1');
+        const std::string uuid_b = "LVM-" + std::string(32, 'B') + std::string(32, '2');
+        auto lv_a = dm("dm-0", "253:0", "512", "unsplittable", uuid_a, {"sda1"});
+        auto lv_b = dm("dm-1", "253:1", "512", "unsplittable", uuid_b, {"sda2"});
+        if (a_first) {
+            s.devs.push_back(lv_a);
+            s.devs.push_back(lv_b);
+        } else {
+            s.devs.push_back(lv_b);
+            s.devs.push_back(lv_a);
+        }
+        return ll::build_topology(s);
+    };
+    const auto forward = build(true);
+    const auto reverse = build(false);
+    REQUIRE(forward.data_rows.size() == 4);
+    CHECK(forward.data_rows == reverse.data_rows);
+    const auto has = [&](const std::string& row) {
+        return std::find(forward.data_rows.begin(), forward.data_rows.end(), row) !=
+               forward.data_rows.end();
+    };
+    CHECK(has("topology|lvm_vg|-|" + std::string(32, 'A') + "|sda1|-"));
+    CHECK(has("topology|lvm_vg|-|" + std::string(32, 'B') + "|sda2|-"));
+}
+
+TEST_CASE("linux topology: a group's row name is the smallest name its volumes carry",
+          "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.devs.push_back(dm("dm-0", "253:0", "512", "zeta-one", lvm_uuid('1'), {"sda1"}));
+    s.devs.push_back(dm("dm-1", "253:1", "512", "alpha-two", lvm_uuid('2'), {"sda2"}));
+    const auto rep = ll::build_topology(s);
+    REQUIRE(rep.data_rows.size() == 3);
+    CHECK(rep.data_rows.back() == "topology|lvm_vg|alpha|" + kVgUuid + "|sda1,sda2|-");
+}
