@@ -67240,8 +67240,8 @@ TEST_CASE("MCP fleet-read gate refusal: a JSON-RPC error with the request id and
         CHECK(res->body.find(r.ids.in_a) == std::string::npos);
     }
 
-    // The same gate on a REST request answers REST's A4 envelope, byte for byte as before: the
-    // body carries the numeric HTTP code, no `jsonrpc` key and no request id.
+    // The same gate on a REST request answers REST's A4 envelope: the body carries the numeric
+    // HTTP code, no `jsonrpc` key and no request id.
     httplib::Request rest;
     rest.path = "/api/v1/executions/" + r.ids.in_a;
     rest.headers.emplace("Authorization", "Bearer " + r.creds.dan);
