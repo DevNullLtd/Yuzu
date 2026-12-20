@@ -4400,8 +4400,11 @@ appends (`registration_replay_queue_max`, 10000 by default). The cap bounds only
 verdict appends: a full replay walks the registry in chunks of 500 and is not
 capped (it is bounded by the number of agents the node holds), and while a chunk
 of the walk drains, every verdict id for an agent not already queued may count
-as `queue_full` once the queue is at its cap. The circuit breaker policy is unchanged, but replay
-failures count toward the breaker of the upstream endpoint that answered (one breaker per endpoint; see below).
+as `queue_full` once the queue is at its cap. The circuit breaker policy is unchanged, but there is one breaker per upstream endpoint (see
+[Per-endpoint circuit breakers](#per-endpoint-circuit-breakers)). A replay failure counts toward the breaker of the
+endpoint that answered that attempt. A replayed `ProxyRegister` is retried once on another closed endpoint, so one
+replay can charge two breakers: the first endpoint for the failed attempt, then the second for the retry's result. A
+failure with no endpoint to blame is charged to every endpoint the call was allowed to use.
 
 **What it does not promise.**
 
