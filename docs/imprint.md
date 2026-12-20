@@ -534,8 +534,8 @@ files. A volume still being walked, or one the index does not cover, is one volu
 state as the reason. The index finds only a file the device finished hashing, so a file waiting for a hash is
 in the remainder. A volume the answer cannot show, or whose scopes do not fit its share of the gap rows, turns
 its scopes into one volume-wide row, and a volume dropped from the answer makes the remainder the whole
-device: the answer names a larger scope, never a narrower one. A stopped baseline does not make an answer
-partial by itself; the scopes it has not covered do.
+device, as does a store that holds no volume at all: the answer names a larger scope, never a narrower one. A
+stopped baseline does not make an answer partial by itself; the scopes it has not covered do.
 
 **Bounds.** At most 200 match and `unverified` rows are shown, shared equally among the digests asked for (at
 least 3 each). Rows of an answer: 200 + 16 volume + 24 gap + the two dropped counts, the `coverage` row and the
