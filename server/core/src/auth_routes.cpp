@@ -38,9 +38,9 @@
 #include "request_activity.hpp"      // session_touch_for_request: is this the operator's activity
 #include "saml_principal.hpp"  // saml_principal_id / is_valid_saml_component — ADR-2001 PR4a
 #include "saml_scim_link.hpp"  // link_saml_login_to_scim — ADR-2001 PR4a login-site orchestration
-#include "unauthenticated_response.hpp" // respond_session_unreadable
 #include "service_scope_policy.hpp" // authz::service_scope_global_safe — #2298 PR 3 default-deny table
 #include "session_store.hpp" // LocalMfaProof: the verified {generation, instant} a mint or stamp carries (#6079)
+#include "unauthenticated_response.hpp" // respond_session_unreadable
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for the audit-failure warn
 
 #include <yuzu/version.hpp> // kVersionString — the version on the landing page's slim bar
