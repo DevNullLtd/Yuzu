@@ -11,13 +11,15 @@ session without sliding its idle window. This test pins two things:
   worker, socket, meta refresh), every EventSource URL is a listed stream path, and no new call
   to `validate_session` can slide a session without being reviewed here.
 * BEHAVIOUR: the script itself, run under node against fakes. Without node the lexical half
-  still runs and can fail; if it passes the test reports skipped (77).
+  still runs and can fail; if it passes the test reports skipped (77), unless YUZU_REQUIRE_NODE=1
+  is set (docs-lint.yml sets it), in which case a missing node fails (exit 1).
 
 A new timer poll needs nothing: it goes through XHR or fetch on a shell page. A failure here
 means a change found another way, or a page without the shell. Stdlib only.
 """
 import pathlib
 import re
+import os
 import shutil
 import subprocess
 import sys
@@ -269,6 +271,11 @@ def main() -> int:
         print("\n".join(failures), file=sys.stderr)
         return 1
     if not ran_node:
+        if os.environ.get("YUZU_REQUIRE_NODE") == "1":
+            # docs-lint.yml runs this on a hosted image that ships node: a missing node there
+            # must fail, not skip the behaviour half of the check.
+            print("YUZU_REQUIRE_NODE=1 but node is not on PATH", file=sys.stderr)
+            return 1
         print("node not found: lexical checks passed, script behaviour not run")
         return 77  # meson reports a skip
     return 0
