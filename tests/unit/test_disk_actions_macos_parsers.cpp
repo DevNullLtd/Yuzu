@@ -276,6 +276,16 @@ TEST_CASE("macos topology: an APFS partition no container claims is uncovered",
     }
 }
 
+TEST_CASE("macos topology: no partitions and an uncovered store give both tokens in order",
+          "[disk_actions][macos_parsers]") {
+    // A disk with no partition at all, and a container whose store is that whole disk.
+    const auto r = build_topology_report({{"disk3", "U", {"disk0"}}}, {{"disk0", {}}}, "");
+    CHECK(r.level == partitions::Level::Constrained);
+    CHECK(r.reason == "macos:topology:no_partitions," + kUncovered);
+    CHECK(r.status_row == "status|topology|constrained|macos:topology:no_partitions," + kUncovered);
+    CHECK(r.data_rows.empty());
+}
+
 TEST_CASE("macos topology: one visible container cannot hide a missing one",
           "[disk_actions][macos_parsers]") {
     const auto r = build_topology_report({boot_containers()[1]}, boot_disk(), "");
@@ -658,5 +668,73 @@ TEST_CASE("macos plist: a deadline run never reaches the parser and gives the bo
     REQUIRE_FALSE(disks.has_value());
     CHECK(disks.error() == "macos:diskutil_list:deadline_exceeded");
     CHECK(parsed == 0);
+}
+namespace {
+
+std::string apfs_with_container(std::string_view member) {
+    return "<plist version=\"1.0\"><dict><key>Containers</key><array><dict>" + std::string{member} +
+           "</dict></array></dict></plist>";
+}
+
+} // namespace
+
+TEST_CASE("macos plist: each wrong-typed member of a container rejects the document",
+          "[disk_actions][macos_plist]") {
+    struct Case {
+        const char* name;
+        std::string bytes;
+    };
+    const Case cases[] = {
+        {"ContainerReference not a string", apfs_with_container("<key>ContainerReference</key><integer>1</integer>")},
+        {"APFSContainerUUID not a string", apfs_with_container("<key>APFSContainerUUID</key><true/>")},
+        {"PhysicalStores not an array", apfs_with_container("<key>PhysicalStores</key><string>x</string>")},
+        {"a PhysicalStores entry not a dict", apfs_with_container("<key>PhysicalStores</key><array><string>x</string></array>")},
+        {"a store DeviceIdentifier not a string", apfs_with_container("<key>PhysicalStores</key><array><dict><key>DeviceIdentifier</key><array/></dict></array>")},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.name);
+        const auto containers = macos::parse_apfs_containers(c.bytes);
+        REQUIRE_FALSE(containers.has_value());
+        CHECK(containers.error() == "shape_unrecognised");
+    }
+}
+
+TEST_CASE("macos plist: a container with no PhysicalStores has no stores and is not reported",
+          "[disk_actions][macos_plist]") {
+    const auto containers = macos::parse_apfs_containers(apfs_with_container(
+        "<key>ContainerReference</key><string>disk7</string>"));
+    REQUIRE(containers.has_value());
+    REQUIRE(containers->size() == 1);
+    CHECK((*containers)[0].reference == "disk7");
+    CHECK((*containers)[0].stores.empty());
+    const auto r = build_topology_report(*containers, boot_disk(), "");
+    CHECK(r.level == partitions::Level::Constrained); // boot_disk's APFS stores have no container
+    CHECK(r.data_rows.empty());
+}
+
+TEST_CASE("macos plist: the apfs fixture through the runner mapping and the composition",
+          "[disk_actions][macos_plist]") {
+    const auto run_of = [](const char* bytes) {
+        yuzu::agent::SubprocessResult run;
+        run.termination_reason = yuzu::agent::TerminationReason::exited;
+        run.tool_ran = true;
+        run.exit_code = 0;
+        run.output = bytes;
+        return run;
+    };
+    const auto r = macos::topology_report(
+        [&] {
+            return macos::diskutil_run_result(run_of(kApfsPlist), "macos:diskutil_apfs_list:",
+                                              macos::parse_apfs_containers);
+        },
+        [&] {
+            return macos::diskutil_run_result(run_of(kListPlist), "macos:diskutil_list:",
+                                              macos::parse_physical_disks);
+        });
+    // disk0s2 is the fixture's EFI partition, so no APFS store is left uncovered.
+    CHECK(r.status_row == kStatusTopologyOk);
+    REQUIRE(r.data_rows.size() == 1);
+    CHECK(r.data_rows[0] == "topology|apfs_container|disk1|00000000-0000-4000-8000-000000000001|"
+                            "disk0s1|diskutil");
 }
 #endif // __APPLE__
