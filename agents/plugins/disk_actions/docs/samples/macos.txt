@@ -1,7 +1,8 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash 5b6db5aeda83
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-20 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash d1679b0ee3e2
 == action=smart
 smart|disk0|APPLE SSD AP0512Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
 smart|disk4|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
+smart|disk5|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
 [result_status] CONSTRAINED / PARTIAL / macos:iokit:health_unread
 
 == action=volumes
@@ -26,6 +27,8 @@ volume|disk3s6|/System/Volumes/VM|disk0|apfs|494384795648|-
 volume|disk3s1s1|/|disk0|apfs|494384795648|-
 volume|disk4s1|-|disk4|-|209715200|-
 volume|disk4s2|/private/var/folders/example|disk4|hfs|2441043968|-
+volume|disk5s1|-|disk5|-|209715200|-
+volume|disk5s2|/private/var/folders/example2|disk5|hfs|2462015488|-
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=partitions
