@@ -1206,7 +1206,8 @@ The replies are safe from any sender: a fixed word, the caller's id, no paramete
 id keeps them out of the Guardian event path.
 
 **Old agents.** An agent that answers a signal with one of the two no-copy failures is recorded
-`no_custody` for the session; what the gateway gives up on for it afterwards is counted lost
+`no_custody` for the session (a row that named no session is bound to the session that answered, so its end
+deletes the row); what the gateway gives up on for it afterwards is counted lost
 (`no_custody`, `no_custody_refused`), because there is no copy to ask for. Those two reasons are kept
 out of the paging alerts only while no released agent keeps a copy (every released agent answers this
 way today); the exemption ends when the agent build that keeps one is released, see

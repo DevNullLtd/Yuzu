@@ -1189,6 +1189,40 @@ no_custody_for_a_reply_is_fenced_by_id_and_session_test() ->
         ?assertMatch({ok, #{state := no_custody}}, S:no_custody(d, <<"gwg-hold-d">>, undefined))
     end).
 
+%% COD-R01: a row that names no session (adopt_row/3 made it) and then proves, by a no-copy reply of
+%% session s1, that s1 keeps no copy, is s1's from then on. Left sessionless it matched every later
+%% session's give-up (same_session/2) and outlived s1's end (only a row that names the ending
+%% session is deleted), so a later session was told "keeps no custody" of an agent that never said so.
+no_custody_reply_binds_a_sessionless_row_to_the_proving_session_test() ->
+    with_store([], fun() ->
+        S = yuzu_gw_guardian_store,
+        None = #{session => undefined, peer => <<"p">>, from => session},
+        {ok, created, _} = S:mark(a, None, 0, <<"gwg-hold-a">>),
+        ?assertMatch({ok, #{state := no_custody, session := <<"s1">>}},
+                     S:no_custody(a, <<"gwg-hold-a">>, <<"s1">>)),
+        ?assertMatch(#{state := no_custody, session := <<"s1">>}, S:owed(a)),
+        %% the proving session's own give-up keeps no custody ...
+        ?assertMatch({ok, no_custody, none}, S:mark(a, #{session => <<"s1">>}, 5, undefined)),
+        %% ... another session's is another session's to decide (the registry does, owe_other_session/5)
+        ?assertMatch({ok, other_session, #{state := no_custody, session := <<"s1">>}},
+                     S:mark(a, #{session => <<"s2">>}, 5, undefined)),
+        Stale = S:owed(a),
+        {ok, replaced, _} = S:replace_row(Stale, #{session => <<"s2">>}, 9, <<"gwg-h2">>),
+        ?assertMatch(#{state := owed, session := <<"s2">>}, S:owed(a)),
+        %% an asked sessionless row is bound the same way
+        {ok, created, _} = S:mark(b, None, 0, <<"gwg-hold-b">>),
+        {ok, _} = S:ask(b, <<"gwg-ask-b">>, 10),
+        ?assertMatch({ok, #{state := no_custody, session := <<"s1">>}},
+                     S:no_custody(b, <<"gwg-ask-b">>, <<"s1">>)),
+        %% a row that already names its session keeps it; a proof from a session with no id binds nothing
+        {ok, created, _} = S:mark(c, #{session => <<"s9">>}, 0, <<"gwg-hold-c">>),
+        ?assertMatch({ok, #{state := no_custody, session := <<"s9">>}},
+                     S:no_custody(c, <<"gwg-hold-c">>, undefined)),
+        {ok, created, _} = S:mark(d, None, 0, <<"gwg-hold-d">>),
+        ?assertMatch({ok, #{state := no_custody, session := undefined}},
+                     S:no_custody(d, <<"gwg-hold-d">>, undefined))
+    end).
+
 %% R2: `infinity' reads every ready row (the tick walks them until its room is spent), and the
 %% no_custody rows can be read for the absence pass as exactly the rows they are.
 owed_ready_has_no_window_and_no_custody_rows_are_readable_test() ->

@@ -2708,6 +2708,10 @@ read "What can still be lost" below before you rely on it.
   counted in `yuzu_gw_guardian_owed_dropped_total{reason="session_ended"}` (a `settled` or `no_custody`
   row goes uncounted: it owes nothing). A row that names no session (it was kept for whichever
   session returns, see above) is not deleted by the end of any session: it is left to the 120 second rule below.
+  That holds for a row that is still owed (`owed`, `asked` or `settled`: each is moved on by the signal tick,
+  its replay timeout or the 30 minute sweep). A row that has become `no_custody` is not sessionless any more: the
+  answer that made it names the session that gave it, so that session's end deletes it (a session with no id
+  cannot be named, and its row is left to the 120 second rule).
   The row also goes when the agent registers again on a new connection (an agent
   build that keeps its own copy sends it then, so there is nothing left to ask), and that deletion is not counted. A row whose agent
   has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
@@ -2791,7 +2795,9 @@ read "What can still be lost" below before you rely on it.
     copy for the gateway to ask for only when ALL of these hold: it names the CURRENT hold or replay
     id of the agent's row, it comes from the session the row belongs to, and its text begins with
     `unknown __guard__ action` or `guardian engine not initialised` (a prefix match). Then the row
-    becomes `no_custody` for the rest of the session, the agent is sent no further hold or replay, one
+    becomes `no_custody` for the rest of that session (a row that named no session is bound to the session that gave
+    the answer in the same write, so the end of that session deletes it and another session's give-up is not read as
+    its own), the agent is sent no further hold or replay, one
     rate-limited line is logged and `yuzu_gw_guardian_no_custody_total` and
     `yuzu_gw_guardian_no_custody_agents` count it. Any other failure changes nothing and the agent keeps
     being asked: a failure whose text is not one of the two (a transient one such as the agent's own

@@ -109,6 +109,8 @@ agent_test_() ->
        fun a_transient_failure_for_the_current_id_changes_nothing/0},
       {"plan v3 row 7 (R1, sec2-1): a failure for the current id of a row that belongs to ANOTHER session changes nothing",
        fun a_failure_for_another_sessions_row_changes_nothing/0},
+      {"COD-R01: a no-copy answer on a row that names no session makes the row that session's: another session's give-up does not read it as its own, and the session's end deletes it",
+       fun a_no_custody_row_ends_with_the_session_that_proved_it/0},
       {"plan v3 row 9: a replay that reaches a session that is not streaming returns the round to owed, not before 5 s",
        fun a_replay_to_a_session_not_streaming_is_released/0},
       {"plan v3 row 14: a session entering streaming sends the hold of an owed row not yet acknowledged, once, with a new id on the row; an acknowledged or absent row sends nothing",
@@ -820,6 +822,49 @@ a_failure_for_the_current_hold_is_no_custody() ->
          end || {Name, Text} <- [{<<"nc-h-1">>, <<"unknown __guard__ action: hold">>},
                                  {<<"nc-h-2">>, <<"guardian engine not initialised">>}]]
     end).
+
+%% COD-R01 (adversarial review, round H). A row an owner restart left with no session (adopt_row/3)
+%% was left sessionless by the no-copy answer too: it then matched every later session's give-up,
+%% which was counted lost{no_custody} for an agent that never answered, and no session's end
+%% deleted it. Now the answer binds it to the session that gave it.
+a_no_custody_row_ends_with_the_session_that_proved_it() ->
+    with_store(fun() ->
+        meck:expect(yuzu_gw_upstream, forward_guardian_message, fun(_, _, _) -> ok end),
+        {Pid, AgentId} = start_agent(<<"r01-1">>, self()),
+        Session = <<"sess-r01-1">>,
+        Other = <<"sess-r01-other">>,
+        HoldId = yuzu_gw_guardian_signal:new_id(),
+        {ok, created, _} = yuzu_gw_guardian_store:mark(AgentId, #{session => undefined, peer => <<"p">>,
+                                                                   from => session}, 0, HoldId),
+        meck:reset(telemetry),
+        Pid ! {stream_data, failure_frame(HoldId, <<"unknown __guard__ action: hold">>)},
+        {ok, _} = yuzu_gw_agent:get_info(Pid),
+        ?assertMatch(#{state := no_custody, session := Session}, yuzu_gw_guardian_store:owed(AgentId)),
+        %% another session's give-up is not read as the proving session's own: the row is left
+        %% (the registry names this session, not that one) and the report is returned, not lost
+        Row = yuzu_gw_guardian_store:owed(AgentId),
+        meck:reset(telemetry),
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, #{session => Other, peer => <<"p">>,
+                                                         from => upstream}),
+        ?assertEqual(Row, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([{forward_returned, ttl}], forward_counts()),
+        %% the session ends: the row goes with it, owing nothing and counting nothing
+        meck:reset(telemetry),
+        Pid ! stream_closed,
+        ok = wait_for_death(Pid, 2000),
+        ?assertEqual(none, owed_state(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
+        %% a later session's give-up owes the agent a replay, as it would for a fresh agent
+        ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, #{session => Other, peer => <<"p">>,
+                                                         from => upstream}),
+        ?assertEqual([{forward_returned, ttl}], forward_counts()),
+        ?assertMatch(#{state := owed, session := Other}, yuzu_gw_guardian_store:owed(AgentId))
+    end).
+
+forward_counts() ->
+    [{Event, maps:get(reason, Meta)}
+     || {_, {telemetry, execute, [[yuzu, gw, guardian, Event], _, Meta]}, _} <- meck:history(telemetry),
+        Event =:= forward_lost orelse Event =:= forward_returned].
 
 a_failure_for_a_stale_id_changes_nothing() ->
     with_store(fun() ->

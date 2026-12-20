@@ -838,7 +838,8 @@ no_custody(AgentId) ->
 
 %% @doc no_custody/1 for a reply: only when SignalId is the row's CURRENT hold id or ask id
 %% and the row is Session's (a row of another session is that session's to answer for; either
-%% side unknown matches, as for every session fence). The whole check and the write are ONE swap
+%% side unknown matches, as for every session fence); a row that named no session is written
+%% naming Session (COD-R01, see to_no_custody/2). The whole check and the write are ONE swap
 %% of the row read, so an answer to a signal the row has since replaced, or one that crosses a
 %% reconnect, changes nothing. `skip' for any other row, id or session, or a row that already is
 %% `no_custody', `gone' with no row.
@@ -847,16 +848,35 @@ no_custody(AgentId, SignalId, Session) when is_binary(SignalId) ->
     update(AgentId, fun(#{session := RowSession, hold_id := HoldId, ask_id := AskId} = Row) ->
                             case same_session(RowSession, Session)
                                  andalso (SignalId =:= HoldId orelse SignalId =:= AskId) of
-                                true  -> to_no_custody(Row);
+                                true  -> to_no_custody(Row, Session);
                                 false -> keep
                             end
                     end).
 
+%% The row that keeps no custody is the proving session's (COD-R01). A row that named no session
+%% (adopt_row/3 made it) is taken for Session in the same swap, when Session is known: left
+%% sessionless it matches every session's give-up (same_session/2), so a later session that never
+%% answered would be told its reports are lost, and no session's end would delete it (only a row
+%% that names the ending session goes). Bound, it ends with Session (drop_row_of_session) or by
+%% the absence reaper, and another session's give-up is decided by the registry like any other
+%% row's. A row that names a session keeps it; a proof from a session with no id binds nothing.
+to_no_custody(#{state := no_custody}, _Session) ->
+    keep;
+to_no_custody(#{session := RowSession} = Row, Session) ->
+    Bound = case RowSession of
+                undefined -> Session;
+                _         -> RowSession
+            end,
+    {write, to_no_custody_row(Row#{session := Bound})}.
+
+%% The unconditional form's write: nothing asks or holds the row again.
 to_no_custody(#{state := no_custody}) ->
     keep;
 to_no_custody(Row) ->
-    {write, Row#{state := no_custody, ask_id := undefined, ask_ms := undefined,
-                 ask_gen := undefined}}.
+    {write, to_no_custody_row(Row)}.
+
+to_no_custody_row(Row) ->
+    Row#{state := no_custody, ask_id := undefined, ask_ms := undefined, ask_gen := undefined}.
 
 %% @doc The hold with id HoldId is being sent for the row as it was read (state `owed'): the
 %% row takes HoldId and HoldMs NowMs, by a swap of exactly that row. `stale' when the row
