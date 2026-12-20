@@ -517,6 +517,23 @@ TEST_CASE("device_ci v2 row projection", "[sync][device_ci][v2]") {
         CHECK(p.rows.at("volume").size() == 1);
         CHECK(p.rows.at("partition").size() == 1);
     }
+    SECTION("a sysctl swap row carries no total; two totals give one blob") {
+        in.swap = cap("swap|/System/Volumes/VM/swapfile|4096|3044|sysctl");
+        const auto blob_a = device_ci_canonical_blob_v2(sample(), in);
+        const auto p = parse_blob(blob_a);
+        REQUIRE(p.rows.at("swap").size() == 1);
+        CHECK(p.rows.at("swap")[0] == Rec{"/System/Volumes/VM/swapfile", "-", "sysctl"});
+        in.swap = cap("swap|/System/Volumes/VM/swapfile|0|0|sysctl");
+        CHECK(device_ci_canonical_blob_v2(sample(), in) == blob_a); // a zero total is the same row
+        in.swap = cap("swap|/System/Volumes/VM/swapfile|1024|5|sysctl");
+        CHECK(device_ci_canonical_blob_v2(sample(), in) == blob_a);
+    }
+    SECTION("a /proc/swaps row keeps its total") {
+        in.swap = cap("swap|/swapfile|2048|0|proc_swaps");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("swap").size() == 1);
+        CHECK(p.rows.at("swap")[0] == Rec{"/swapfile", "2048", "proc_swaps"});
+    }
     SECTION("fc_hba and iscsi keep the stored columns and drop the volatile ones") {
         const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
         REQUIRE(p.rows.at("fc_hba").size() == 1);

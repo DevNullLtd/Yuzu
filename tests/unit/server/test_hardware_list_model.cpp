@@ -801,6 +801,26 @@ TEST_CASE("hardware_ci_json: a clean ok list section serves its rows keyed by th
     CHECK(section_of(j, "disk")["rows"][0]["interface"] == "nvme");
 }
 
+// The daily swap row of a Mac stores `-` for the total; the read model serves it as null.
+TEST_CASE("hardware_ci_json: a swap row with a `-` total serves total_mb null and keeps the rest",
+          "[hardware][model][json][sections]") {
+    auto d = v2_detail({make_section("swap", "ok", "",
+                                     {{"/System/Volumes/VM/swapfile", "-", "sysctl"}})});
+    const auto j = hardware_ci_json(d, 0);
+    const auto& swap = section_of(j, "swap");
+    REQUIRE(swap["rows"].size() == 1);
+    CHECK(swap["rows"][0]["device"] == "/System/Volumes/VM/swapfile");
+    CHECK(swap["rows"][0]["total_mb"].is_null());
+    CHECK(swap["rows"][0]["source"] == "sysctl");
+}
+
+TEST_CASE("hardware_ci_json: a swap row with a numeric total serves it as that string",
+          "[hardware][model][json][sections]") {
+    auto d = v2_detail({make_section("swap", "ok", "", {{"/swapfile", "2048", "proc_swaps"}})});
+    const auto j = hardware_ci_json(d, 0);
+    CHECK(section_of(j, "swap")["rows"][0]["total_mb"] == "2048");
+}
+
 // Kills: serving a constrained section as complete, or dropping its rows.
 TEST_CASE("hardware_ci_json: a constrained section is incomplete and keeps its rows",
           "[hardware][model][json][sections]") {
