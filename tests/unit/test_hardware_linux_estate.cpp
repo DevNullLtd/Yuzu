@@ -713,8 +713,8 @@ TEST_CASE("linux estate: cpu rows read the table once and fill the sockets when 
     });
     CHECK(reads == 1);
     REQUIRE(r.rows.size() == 2);
-    CHECK(r.rows[0].find("|CPU0|") != std::string::npos);
-    CHECK(r.rows[1].find("|CPU1|") != std::string::npos);
+    CHECK(r.rows[0] == "cpu|0|Test CPU @ 2.00GHz|4|8|2000|CPU0|3");
+    CHECK(r.rows[1] == "cpu|1|Test CPU @ 2.00GHz|4|8|2000|CPU1|3");
     CHECK(r.skipped.empty());
 }
 
@@ -722,14 +722,16 @@ TEST_CASE("linux estate: cpu rows keep '-' and name the skip when the table is u
           "[hardware_linux_estate][cpu_ladder]") {
     const auto unread = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [] { return std::nullopt; });
     REQUIRE(unread.rows.size() == 2);
-    CHECK(unread.rows[0].find("|-|") != std::string::npos);
+    CHECK(unread.rows[0] == "cpu|0|Test CPU @ 2.00GHz|4|8|2000|-|3");
+    CHECK(unread.rows[1] == "cpu|1|Test CPU @ 2.00GHz|4|8|2000|-|3");
     CHECK(skip_pairs(unread.skipped) == std::vector<std::string>{"table:table_unread"});
 
     smbios::SmbiosTable one;
     one.processors = {cpu(true, "CPU0")};
     const auto differs = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [&] { return table_read(one); });
     REQUIRE(differs.rows.size() == 2);
-    CHECK(differs.rows[1].find("CPU0") == std::string::npos);
+    CHECK(differs.rows[0] == "cpu|0|Test CPU @ 2.00GHz|4|8|2000|-|3");
+    CHECK(differs.rows[1] == "cpu|1|Test CPU @ 2.00GHz|4|8|2000|-|3");
     CHECK(skip_pairs(differs.skipped) == std::vector<std::string>{"table:sockets_unmatched"});
 }
 
