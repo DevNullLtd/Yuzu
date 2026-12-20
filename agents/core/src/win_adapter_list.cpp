@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_adapter_list.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -30,7 +30,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_adapter_slot = detail::new_slot();
+SingleFlightSlot& g_adapter_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -137,13 +137,13 @@ AdapterList read_raw() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 AdapterList read_adapters(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<AdapterList>(g_adapter_slot, deadline, "adapter_list",
+    return bounded_run::run_bounded_read<AdapterList>(g_adapter_slot, deadline, "adapter_list",
                                                  [] { return read_raw(); });
 }
 
 AdapterList read_adapters_for_test(std::chrono::milliseconds deadline,
                                    const std::function<AdapterList()>& reader) {
-    return detail::run_bounded_read<AdapterList>(g_adapter_slot, deadline, "adapter_list", reader);
+    return bounded_run::run_bounded_read<AdapterList>(g_adapter_slot, deadline, "adapter_list", reader);
 }
 
 } // namespace yuzu::agent::win

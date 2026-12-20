@@ -8,7 +8,7 @@
 
 #include <yuzu/agent/win_cert_store_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -30,9 +30,9 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read of each kind in flight, each in a slot of its own.
-SingleFlightSlot& g_cert_names_slot = detail::new_slot();
-SingleFlightSlot& g_cert_page_slot = detail::new_slot();
-SingleFlightSlot& g_cert_find_slot = detail::new_slot();
+SingleFlightSlot& g_cert_names_slot = bounded_run::new_slot();
+SingleFlightSlot& g_cert_page_slot = bounded_run::new_slot();
+SingleFlightSlot& g_cert_find_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -274,7 +274,7 @@ CertStorePage read_page_raw(CertStoreLocation, const std::string&, const std::st
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 CertStoreNames read_cert_store_names(CertStoreLocation location, std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names",
+    return bounded_run::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names",
                                                     [location] { return read_names_raw(location); });
 }
 
@@ -282,7 +282,7 @@ CertStorePage read_cert_store_page(CertStoreLocation location, const std::string
                                    const std::string& floor_id, std::size_t max_items, std::size_t max_bytes,
                                    std::chrono::milliseconds deadline) {
     // The worker owns copies of the request: it can outlive this call.
-    return detail::run_bounded_read<CertStorePage>(
+    return bounded_run::run_bounded_read<CertStorePage>(
         g_cert_page_slot, deadline, "cert_store_page",
         [location, store = store_name, floor = floor_id, max_items, max_bytes] {
             return read_page_raw(location, store, floor, max_items, max_bytes);
@@ -298,24 +298,24 @@ CertStoreFind read_cert_store_item_by_sha1(CertStoreLocation location, const std
         refused.open_error = kStoreNameRefusedError;
         return refused;
     }
-    return detail::run_bounded_read<CertStoreFind>(
+    return bounded_run::run_bounded_read<CertStoreFind>(
         g_cert_find_slot, deadline, "cert_store_find",
         [location, store = store_name, sha1] { return find_by_sha1_raw(location, store, sha1); });
 }
 
 CertStoreNames read_cert_store_names_for_test(std::chrono::milliseconds deadline,
                                               const std::function<CertStoreNames()>& reader) {
-    return detail::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names", reader);
+    return bounded_run::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names", reader);
 }
 
 CertStorePage read_cert_store_page_for_test(std::chrono::milliseconds deadline,
                                             const std::function<CertStorePage()>& reader) {
-    return detail::run_bounded_read<CertStorePage>(g_cert_page_slot, deadline, "cert_store_page", reader);
+    return bounded_run::run_bounded_read<CertStorePage>(g_cert_page_slot, deadline, "cert_store_page", reader);
 }
 
 CertStoreFind read_cert_store_item_by_sha1_for_test(std::chrono::milliseconds deadline,
                                                     const std::function<CertStoreFind()>& reader) {
-    return detail::run_bounded_read<CertStoreFind>(g_cert_find_slot, deadline, "cert_store_find", reader);
+    return bounded_run::run_bounded_read<CertStoreFind>(g_cert_find_slot, deadline, "cert_store_find", reader);
 }
 
 } // namespace yuzu::agent::win

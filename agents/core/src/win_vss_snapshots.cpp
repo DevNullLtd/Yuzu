@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_vss_snapshots.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -36,7 +36,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_vss_slot = detail::new_slot();
+SingleFlightSlot& g_vss_slot = bounded_run::new_slot();
 
 #ifdef YUZU_AGENT_HAVE_VSS
 
@@ -241,14 +241,14 @@ VssSnapshotsRead read_raw() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 VssSnapshotsRead read_vss_snapshots(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<VssSnapshotsRead>(g_vss_slot, deadline, "vss_snapshots",
+    return bounded_run::run_bounded_read<VssSnapshotsRead>(g_vss_slot, deadline, "vss_snapshots",
                                                       [] { return read_raw(); });
 }
 
 VssSnapshotsRead
 read_vss_snapshots_for_test(std::chrono::milliseconds deadline,
                             const std::function<VssSnapshotsRead()>& reader) {
-    return detail::run_bounded_read<VssSnapshotsRead>(g_vss_slot, deadline, "vss_snapshots",
+    return bounded_run::run_bounded_read<VssSnapshotsRead>(g_vss_slot, deadline, "vss_snapshots",
                                                       reader);
 }
 

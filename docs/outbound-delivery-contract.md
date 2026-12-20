@@ -462,7 +462,8 @@ secret; this is the one place a credential is put into a request.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
   as to an `https` one. A connection has no scheme field and is `https` by rule
   (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
-  that yet, since there is no sender.
+  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender has no caller until the
+  submit surface exists, so nothing is sent by a running server yet.
 
 ## Known limits
 

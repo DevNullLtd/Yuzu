@@ -94,7 +94,7 @@ struct BackgroundJobDecl {
     std::string_view mechanism;     ///< why the class holds (the recorded rationale)
 };
 
-/// The exhaustive inventory (60 passes). Verified against the source sweep
+/// The exhaustive inventory (61 passes). Verified against the source sweep
 /// 2026-09-07 per the SWEEP METHODOLOGY above (plus the WS-4 4.2a addition of
 /// `gateway_route_store.reap_stale_routes`, 2026-09-11, the HA WS-8 addition
 /// of `pg_reachability_probe.tick`, 2026-09-24, and the #4982 Part B addition
@@ -255,6 +255,13 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "side-effecting wire dispatch of pending command-outbox occurrences (WS-3 3.3); "
      "effectively-once holds via the stable command_id + agent dedup, but the leader gate keeps a "
      "second replica from redundantly re-driving"},
+    // ---- outbound_sender_thread_ (1 s idle tick; a send can hold it for the whole deadline) ----
+    {"outbound_request.deliver", "outbound_sender_thread_", BackgroundJobClass::FencedLeaderOnly,
+     "side-effecting outbound HTTP send of queued requests (PR 1.6, ADR-0079): a claim, a send "
+     "intent, a settle and a reclaim are each one write fenced on the leader epoch "
+     "(OutboundRequestStore embeds LeaderElector::epoch_fence_sql), so a stale ex-leader claims, "
+     "records and settles nothing; it has its own thread because a send holds the worker for the "
+     "whole send deadline and schedule_tick_thread_ would stall the schedules behind it"},
     {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
      "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
      "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "
