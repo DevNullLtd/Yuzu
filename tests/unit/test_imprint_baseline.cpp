@@ -3086,3 +3086,126 @@ TEST_CASE("imprint baseline: a lookup that cannot be hashed for lack of a scope 
     queue.close();
     (void)queue.wait(ticket, std::chrono::steady_clock::now());
 }
+
+// ---- a lookup's rehash ----
+
+namespace {
+
+/// Walks one file and lets the pass hash it, so the store holds it as hashed under 0x11.
+Rig& one_hashed_file(Rig& r) {
+    r.add_file("/r/a", 1, 5);
+    walk_by_steps(r);
+    for (int i = 0; i < 5 && file_state(r, "a") != "hashed//0"; ++i)
+        (void)r.step();
+    REQUIRE(file_state(r, "a") == "hashed//0");
+    r.hashed_paths.clear();
+    return r;
+}
+
+int64_t row_of(Rig& r, const char* name) {
+    return std::stoll(r.text(("SELECT file_row FROM paths WHERE name = '" + std::string{name} + "'").c_str()));
+}
+
+RehashRow sought(int64_t file_row, std::uint8_t byte) {
+    RehashRow row{file_row, {}};
+    row.digest.fill(byte);
+    return row;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a rehash reads the file again and confirms the digest it was found under",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    CHECK(file_state(r, "a") == "hashed//0");
+    (void)r.step(); // nothing is left to read: the ticket ends
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    CHECK(answer.end == TicketEnd::finished);
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome.empty());
+}
+
+TEST_CASE("imprint baseline: a rehash of a file whose bytes changed stores the fresh digest and answers mismatch",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x22);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    (void)r.step();
+    (void)r.step();
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "mismatch");
+    CHECK(r.text("SELECT hex(sha256) FROM files") == std::string(64, '2'));
+}
+
+TEST_CASE("imprint baseline: a rehash of a row that holds another digest is answered without a read",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x33), sought(99999, 0x11)});
+    (void)r.step();
+    CHECK(r.hashed_paths.empty());
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 2);
+    CHECK(answer.results[0].outcome == "mismatch");
+    CHECK(answer.results[1].outcome == "mismatch");
+    CHECK(r.text("SELECT hex(sha256) FROM files") == std::string(64, '1')); // the row was not re-armed
+}
+
+TEST_CASE("imprint baseline: a stop in the middle of a rehash hash ends the step, stores nothing and answers interrupted",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    r.hasher = [&r](const std::string&, std::chrono::milliseconds) {
+        r.stop = [] { return true; }; // what a committed configure's flag does to a hash in flight
+        HashAnswer a;
+        a.kind = HashKind::interrupted;
+        return a;
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1"); // re-armed, nothing stored from the interrupted read
+    r.stop = [] { return false; };
+    queue.release_through(ticket);
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "interrupted");
+}
+
+TEST_CASE("imprint baseline: a rehash that cannot make its filesystem scope answers scope_unavailable",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    // the volumes are synced before the store is asked to admit: the scope is lost between the two
+    r.boundary.free_disk = [&r] {
+        r.scope_refused = true;
+        return r.free_bytes;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "scope_unavailable");
+    CHECK(r.hashed_paths.empty());
+}

@@ -348,7 +348,10 @@ using DigestVolumes = std::map<int64_t, DigestVolume>;
 /// transaction. Answers the batch's outcome when it ends here, and nothing when the next file is to be taken.
 std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                        const ExclusionPolicy& policy, const fsr::GovernorLimits& paced_limits,
-                                       DigestVolumes& volumes, const PendingFile& file, const DigestPosition& next) {
+                                       DigestVolumes& volumes, const PendingFile& file, const DigestPosition& next,
+                                       DigestOutcome* seen) {
+    if (seen != nullptr)
+        *seen = DigestOutcome{file.file_row, false, Verdict::Kind::interrupted, {}, {}};
     auto at = volumes.find(file.volume_id);
     if (at == volumes.end()) {
         DigestVolume found;
@@ -391,6 +394,8 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         }
         verdict = early ? *early : classify(file, answer, at->second.dev);
     }
+    if (seen != nullptr)
+        *seen = DigestOutcome{file.file_row, true, verdict.kind, verdict.reason, answer.sha256};
     if (verdict.kind == Verdict::Kind::interrupted)
         return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
     if (verdict.kind == Verdict::Kind::busy)
@@ -442,7 +447,8 @@ std::optional<BatchOutcome> digest_files(const StepCtx& ctx, const std::vector<S
                                          const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
                                          fsr::LoadTracker* load, const std::vector<PendingFile>& files,
                                          const std::function<DigestPosition(const PendingFile&)>& position_of,
-                                         const std::function<void(const PendingFile&)>& done) {
+                                         const std::function<void(const PendingFile&)>& done,
+                                         DigestOutcome* last = nullptr) {
     fsr::GovernorLimits paced_limits = limits;
     paced_limits.slice = fsr::kMaxSlice; // a batch can outlast a listing slice, and pace() does nothing past its deadline
     fsr::SliceGovernor governor(paced_limits, {ctx.boundary.now, ctx.boundary.nap}, load);
@@ -457,11 +463,63 @@ std::optional<BatchOutcome> digest_files(const StepCtx& ctx, const std::vector<S
             return BatchOutcome::yielded;
         if (ctx.boundary.now() - begun >= kDigestBatchWindow)
             return BatchOutcome::more;
-        if (const auto ended = digest_one(ctx, synced, policy, paced_limits, volumes, file, position_of(file)))
+        if (const auto ended =
+                digest_one(ctx, synced, policy, paced_limits, volumes, file, position_of(file), last))
             return ended;
         done(file);
     }
     return std::nullopt;
+}
+
+/// One batch of a lookup's rows, read again: each is re-armed (behind the settings fence) and hashed through the same
+/// body as the pass, and what came of each is reported to the ticket. A row that no longer holds the digest it was found
+/// under, and is not waiting for a hash, is answered `mismatch` without a read. The digest position stays where it was.
+TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
+                         const fsr::GovernorLimits& limits, fsr::LoadTracker* load, const LookupWork& work,
+                         const std::vector<RehashRow>& todo, const DigestPosition& held) {
+    std::vector<TicketRowResult> results;
+    std::vector<int64_t> rows;
+    for (const RehashRow& row : todo) {
+        if (ctx.stop())
+            return TickOutcome::more;
+        const auto armed = ctx.db.rearm_hashed(ctx.fence, row.file_row, row.digest);
+        if (!armed) {
+            spdlog::warn("Imprint: a file could not be re-armed for a lookup: {}", armed.error());
+            return TickOutcome::store_error;
+        }
+        if (*armed == Rearm::stale)
+            return TickOutcome::more;
+        rows.push_back(row.file_row); // one already pending (re-armed by an earlier step) is read through
+    }
+    const auto pending = ctx.db.pending_of_rows(rows);
+    if (!pending) {
+        spdlog::warn("Imprint: the files of a lookup could not be read: {}", pending.error());
+        return TickOutcome::store_error;
+    }
+    for (const RehashRow& row : todo) {
+        if (std::ranges::find(*pending, row.file_row, &PendingFile::file_row) == pending->end())
+            results.push_back({row.file_row, "mismatch"});
+    }
+    const auto sought = [&](int64_t file_row) -> const Sha256Digest& {
+        return std::ranges::find(todo, file_row, &RehashRow::file_row)->digest;
+    };
+    DigestOutcome last;
+    const auto ended = digest_files(
+        ctx, synced, policy, limits, load, *pending, [&](const PendingFile&) { return held; },
+        [&](const PendingFile& file) { results.push_back({file.file_row, rehash_token(last, sought(file.file_row))}); },
+        &last);
+    // A turn the batch ended on is answered for too, unless it was cut by a stop or a deadline before it was judged.
+    if (ended && last.judged) {
+        if (last.kind == Verdict::Kind::busy)
+            results.push_back({last.file_row, "busy"});
+        else if (last.kind == Verdict::Kind::interrupted)
+            results.push_back({last.file_row, "interrupted"});
+    } else if (ended && *ended == BatchOutcome::yielded && !last.judged &&
+               std::ranges::find(*pending, last.file_row, &PendingFile::file_row) != pending->end()) {
+        results.push_back({last.file_row, "scope_unavailable"});
+    }
+    ctx.lookups->report(work.ticket, work.after_size, work.after_row, std::move(results));
+    return TickOutcome::more;
 }
 
 /// The head lookup ticket, when there is one: hashes a batch of the pending files of the sizes it names, past the
@@ -481,6 +539,17 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
         spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
         return TickOutcome::store_error;
     }
+    const DigestPosition held{cursor->after_size, cursor->after_row};
+    // The rows to read again come first: a batch of those the worker has not answered for.
+    std::vector<RehashRow> todo;
+    for (const RehashRow& row : work->rows) {
+        if (todo.size() == static_cast<std::size_t>(kDigestBatchFiles))
+            break;
+        if (std::ranges::find(work->results, row.file_row, &TicketRowResult::file_row) == work->results.end())
+            todo.push_back(row);
+    }
+    if (!todo.empty())
+        return serve_rehash(ctx, synced, policy, limits, load, *work, todo, held);
     const auto pending = ctx.db.pending_of_sizes(work->sizes, work->after_size, work->after_row, kDigestBatchFiles);
     if (!pending) {
         spdlog::warn("Imprint: the pending files of a lookup could not be read: {}", pending.error());
@@ -492,7 +561,7 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
     }
     const auto ended = digest_files(
         ctx, synced, policy, limits, load, *pending,
-        [&](const PendingFile&) { return DigestPosition{cursor->after_size, cursor->after_row}; },
+        [&](const PendingFile&) { return held; },
         [&](const PendingFile& file) { ctx.lookups->report(work->ticket, file.size, file.file_row, {}); });
     if (!ended)
         return TickOutcome::more; // a batch of the ticket's files was taken; the next step reads on
@@ -1022,7 +1091,9 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     // interval has passed.
     const bool digest_due = state.entries_since_pass || !state.pass_ended_at ||
                             ctx.boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
-    if (walking.empty() && !digest_due)
+    // A lookup waiting for the worker is a reason to go on whatever the pass is due for.
+    const bool lookup_waiting = ctx.lookups != nullptr && ctx.lookups->next().has_value();
+    if (walking.empty() && !digest_due && !lookup_waiting)
         return TickOutcome::idle;
     const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
 
