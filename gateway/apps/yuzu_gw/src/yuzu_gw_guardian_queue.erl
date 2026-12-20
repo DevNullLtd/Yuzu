@@ -21,7 +21,9 @@
 %%% - Round robin. Agents that are ready (a non-empty FIFO, nothing in flight,
 %%%   backoff elapsed) sit in a ring; `next/2' pops the front agent and an agent
 %%%   that still has entries after a result goes to the BACK of the ring, so one
-%%%   agent with a deep backlog cannot starve the others.
+%%%   agent with a deep backlog cannot starve the others. The ring is an ordered set of
+%%%   {ticket, agent}, the ticket a counter that only rises, so the front is the smallest
+%%%   and an agent can be taken out of the middle (`remove/2' does).
 %%% - A retried entry goes back to the HEAD of its agent's FIFO with its attempts
 %%%   counter raised by one, so a failed head is the next thing that agent sends
 %%%   and per-agent order is never broken. The consequence is deliberate: an entry
@@ -53,8 +55,14 @@
 %%%   nothing while its breaker is open and only removes), so the FIFO is compacted
 %%%   by `remove/2' itself once more than half of it is dead (and at least 8 entries,
 %%%   or all of it): O(1) amortized, and the garbage an agent holds is bounded by its
-%%%   live entries. An agent left with nothing queued stays where it is until
-%%%   `next/2' reaches it and forgets it.
+%%%   live entries. An agent that `remove/2' leaves with nothing queued and nothing in
+%%%   flight is forgotten THERE, out of the map and out of the ring or the waiting set
+%%%   (O(log n)), so the index never keeps an agent only because it once held an entry:
+%%%   after an outage in which every held entry of N agents expired it holds no agent, and
+%%%   `next/2' has nothing to walk. (It used to be forgotten when `next/2' reached it, and
+%%%   `next/2' threw away the cleaned index when it answered `empty' or `wait', so the
+%%%   caller kept N agents and walked them on every quiet drain.) An agent with a send in
+%%%   flight stays until its result arrives, and `done/3' forgets it then.
 %%% - Ids are unique across the index. `put/5' of an id that is already held
 %%%   (queued or in flight) is reported `duplicate' and changes nothing, so a
 %%%   recovery scan and a late wake-up that name the same entry cannot queue it
@@ -62,19 +70,19 @@
 %%%
 %%% Internally a map AgentId => agent record (a `queue' of {Id, Attempts}, the
 %%% in-flight entry, the failure count, the due time and where the agent sits),
-%%% a `queue' of ready agents, a `gb_sets' of {Due, AgentId} for agents in
-%%% backoff, a map Id => AgentId for the duplicate check, and a map
+%%% a `gb_sets' of {Ticket, AgentId} for ready agents, a `gb_sets' of {Due, AgentId} for
+%%% agents in backoff, a map Id => AgentId for the duplicate check, and a map
 %%% {AgentId, Id} => count of tombstones for entries `remove/2' left in a FIFO. An agent with
-%%% nothing queued, nothing in flight and no failure count to keep is removed
-%%% from the map. Every operation is O(1) amortized except the movement of agents
-%%% out of the waiting set, which is O(log n) each.
+%%% nothing queued and nothing in flight is removed from the map. Every operation is O(1)
+%%% amortized except the placement of an agent (into the ring or the waiting set), its
+%%% movement out of the waiting set and its removal, which are O(log n) each.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_queue).
 
 -export([new/0, new/1, put/5, next/2, retry/3, done/3, remove/2, next_due/1, backoff_ms/2,
          size/1, queued/1, in_flight/1, agent_entries/2, agent_in_flight/2, fails/2,
-         contains/2, internal_size/1]).
+         contains/2, internal_size/1, agent_count/1, placed_count/1]).
 
 -export_type([t/0, agent/0, id/0]).
 
@@ -99,12 +107,15 @@
     inflight = none :: none | entry(),
     fails    = 0 :: non_neg_integer(),
     due      = ?READY :: integer(),
-    loc      = none :: none | ring | waiting
+    loc      = none :: none | ring | waiting,
+    %% the ring ticket while loc = ring (the agent's key in the ring), else unused
+    ticket   = 0 :: non_neg_integer()
 }).
 
 -record(gq, {
     agents  = #{} :: #{agent() => #ag{}},
-    ring    :: queue:queue(agent()),
+    ring    :: gb_sets:set({non_neg_integer(), agent()}),
+    next_ticket = 0 :: non_neg_integer(),
     waiting :: gb_sets:set({integer(), agent()}),
     ids     = #{} :: #{id() => agent()},
     %% {AgentId, Id} => how many entries of that id still sit in that agent's FIFO
@@ -126,7 +137,7 @@ new() ->
 -spec new(#{rand => fun(() -> float())}) -> t().
 new(Opts) when is_map(Opts) ->
     Rand = maps:get(rand, Opts, fun rand:uniform/0),
-    #gq{ring = queue:new(), waiting = gb_sets:new(), rand = Rand}.
+    #gq{ring = gb_sets:new(), waiting = gb_sets:new(), rand = Rand}.
 
 %% @doc Append an entry for AgentId at the tail of its FIFO with the given
 %% attempts counter (0 for a fresh entry; a recovered entry carries its stored
@@ -154,12 +165,16 @@ put(AgentId, Id, Attempts, Now, #gq{agents = Agents, ids = Ids} = Q)
           {ok, agent(), id(), non_neg_integer(), t()} | {wait, integer()} | empty.
 next(Now, Q0) when is_integer(Now) ->
     #gq{ring = Ring, waiting = Waiting, agents = Agents} = Q = promote(Now, Q0),
-    case queue:out(Ring) of
-        {{value, AgentId}, Ring1} ->
+    case gb_sets:is_empty(Ring) of
+        false ->
+            {{_Ticket, AgentId}, Ring1} = gb_sets:take_smallest(Ring),
             #ag{fifo = Fifo} = Ag = maps:get(AgentId, Agents),
             case pop_live(AgentId, Fifo, Q#gq.tombs, 0) of
                 {empty, Tombs1, _Dropped} ->
-                    %% Emptied by remove/2 while it waited: forget the agent.
+                    %% Not reached: remove/2 forgets an agent whose last live entry it took out,
+                    %% so no agent in the ring has none. Kept so that a broken invariant costs a
+                    %% walk past the agent and not a crash; each pass forgets one agent, so the
+                    %% walk is bounded by the agents that broke it, and there are none.
                     next(Now, Q#gq{ring = Ring1, agents = maps:remove(AgentId, Agents),
                                    tombs = Tombs1});
                 {{Id, Attempts} = Entry, Fifo1, Tombs1, Dropped} ->
@@ -169,7 +184,7 @@ next(Now, Q0) when is_integer(Now) ->
                      Q#gq{ring = Ring1, agents = Agents#{AgentId := Ag1}, tombs = Tombs1,
                           inflight_n = Q#gq.inflight_n + 1}}
             end;
-        {empty, _} ->
+        true ->
             case gb_sets:is_empty(Waiting) of
                 true ->
                     empty;
@@ -235,9 +250,15 @@ remove(Id, #gq{ids = Ids, agents = Agents, tombs = Tombs} = Q) ->
                     Key = {AgentId, Id},
                     Tombs1 = Tombs#{Key => maps:get(Key, Tombs, 0) + 1},
                     {Ag1, Tombs2} = maybe_compact(AgentId, Ag#ag{dead = Dead + 1}, Tombs1),
-                    {ok, AgentId,
-                     Q#gq{ids = maps:remove(Id, Ids), tombs = Tombs2,
-                          agents = Agents#{AgentId := Ag1}}}
+                    Q1 = Q#gq{ids = maps:remove(Id, Ids), tombs = Tombs2,
+                              agents = Agents#{AgentId := Ag1}},
+                    %% Its last live entry: with all of it dead the FIFO was compacted away
+                    %% above (dead = len), so an empty FIFO and no send in flight is exactly
+                    %% an agent with nothing left to offer.
+                    case Ag1#ag.inflight =:= none andalso queue:is_empty(Ag1#ag.fifo) of
+                        true  -> {ok, AgentId, forget(AgentId, Ag1, Q1)};
+                        false -> {ok, AgentId, Q1}
+                    end
             end;
         _ ->
             {error, unknown}
@@ -314,6 +335,18 @@ contains(Id, #gq{ids = Ids}) ->
 internal_size(#gq{agents = Agents, tombs = Tombs}) ->
     maps:fold(fun(_, #ag{len = Len}, Acc) -> Acc + Len end, 0, Agents) + map_size(Tombs).
 
+%% @doc The agents the index keeps a record of (queued, in flight or in backoff). For tests and
+%% diagnostics.
+-spec agent_count(t()) -> non_neg_integer().
+agent_count(#gq{agents = Agents}) ->
+    map_size(Agents).
+
+%% @doc The agents placed to be offered: in the ring plus in the waiting set. For tests and
+%% diagnostics.
+-spec placed_count(t()) -> non_neg_integer().
+placed_count(#gq{ring = Ring, waiting = Waiting}) ->
+    gb_sets:size(Ring) + gb_sets:size(Waiting).
+
 %%%===================================================================
 %%% Internal
 %%%===================================================================
@@ -370,8 +403,7 @@ place(AgentId, #ag{inflight = none, loc = none, fifo = Fifo, due = Due} = Ag, No
         true ->
             Q#gq{agents = Agents#{AgentId => Ag}};
         false when Due =< Now ->
-            Q#gq{agents = Agents#{AgentId => Ag#ag{loc = ring}},
-                 ring = queue:in(AgentId, Q#gq.ring)};
+            ring_in(AgentId, Ag, Q);
         false ->
             Q#gq{agents = Agents#{AgentId => Ag#ag{loc = waiting}},
                  waiting = gb_sets:add({Due, AgentId}, Q#gq.waiting)}
@@ -386,8 +418,21 @@ settle_agent(AgentId, #ag{fifo = Fifo} = Ag, #gq{agents = Agents} = Q) ->
         true ->
             Q#gq{agents = maps:remove(AgentId, Agents)};
         false ->
-            Q#gq{agents = Agents#{AgentId := Ag#ag{loc = ring}},
-                 ring = queue:in(AgentId, Q#gq.ring)}
+            ring_in(AgentId, Ag, Q)
+    end.
+
+%% Put the agent at the back of the ring: its ticket is higher than every ticket given before.
+ring_in(AgentId, Ag, #gq{agents = Agents, ring = Ring, next_ticket = T} = Q) ->
+    Q#gq{agents = Agents#{AgentId => Ag#ag{loc = ring, ticket = T}},
+         ring = gb_sets:add({T, AgentId}, Ring), next_ticket = T + 1}.
+
+%% Take an agent with nothing left to offer out of the map and out of wherever it is placed.
+forget(AgentId, #ag{loc = Loc, ticket = Ticket, due = Due}, #gq{agents = Agents} = Q) ->
+    Q1 = Q#gq{agents = maps:remove(AgentId, Agents)},
+    case Loc of
+        ring    -> Q1#gq{ring = gb_sets:delete({Ticket, AgentId}, Q1#gq.ring)};
+        waiting -> Q1#gq{waiting = gb_sets:delete({Due, AgentId}, Q1#gq.waiting)};
+        none    -> Q1
     end.
 
 %% Move every agent whose due time has been reached from the waiting set to the
@@ -400,11 +445,10 @@ promote(Now, #gq{waiting = Waiting} = Q) ->
             {Due, AgentId} = gb_sets:smallest(Waiting),
             case Due =< Now of
                 true ->
-                    #gq{agents = Agents, ring = Ring} = Q,
+                    #gq{agents = Agents} = Q,
                     Ag = maps:get(AgentId, Agents),
-                    promote(Now, Q#gq{waiting = gb_sets:delete({Due, AgentId}, Waiting),
-                                      ring = queue:in(AgentId, Ring),
-                                      agents = Agents#{AgentId := Ag#ag{loc = ring}}});
+                    promote(Now, ring_in(AgentId, Ag,
+                                         Q#gq{waiting = gb_sets:delete({Due, AgentId}, Waiting)}));
                 false ->
                     Q
             end

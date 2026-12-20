@@ -472,3 +472,117 @@ compaction_keeps_order_and_a_retried_head_test() ->
     {ok, 1, Due, Q3} = yuzu_gw_guardian_queue:retry(a, 0, Q2),
     {a, 1, 1, Q4} = take(Due, Q3),
     {a, 31, 0, _} = take(Due, deliver(a, Q4)).
+
+%%--------------------------------------------------------------------
+%% K5 (COD-03): an agent whose entries are all removed is forgotten at once
+%%--------------------------------------------------------------------
+
+%% remove/2 used to leave an agent whose last entry it took out in the map and in the ring (or
+%% the waiting set) until next/2 reached it, and next/2 dropped the cleaned index again when it
+%% answered `empty' or `wait', so the upstream process kept the old one: after an outage in which
+%% every held entry of N departed agents expired, the index held N agents and every quiet drain
+%% walked them (about 4 ms and 4 MB per 20,000 agents). remove/2 now forgets the agent when its
+%% last live entry goes, from the ring or the waiting set too.
+
+removing_every_entry_of_n_agents_leaves_no_trace_test() ->
+    Q0 = q(),
+    Q1 = lists:foldl(fun(I, Acc) ->
+                         {queued, A1} = yuzu_gw_guardian_queue:put({agent, I}, {id, I}, 0, 0, Acc),
+                         {ok, {agent, I}, A2} = yuzu_gw_guardian_queue:remove({id, I}, A1),
+                         A2
+                     end, Q0, lists:seq(1, 5000)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:agent_count(Q1)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:placed_count(Q1)),
+    ?assertEqual(0, yuzu_gw_guardian_queue:internal_size(Q1)),
+    ?assertEqual(erts_debug:flat_size(Q0), erts_debug:flat_size(Q1)),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, Q1)),
+    ?assertEqual(none, yuzu_gw_guardian_queue:next_due(Q1)),
+    %% what a quiet drain costs does not depend on the agents that came and went
+    ?assert(reductions(fun() -> yuzu_gw_guardian_queue:next(0, Q1) end)
+                =< 2 * reductions(fun() -> yuzu_gw_guardian_queue:next(0, Q0) end) + 50).
+
+reductions(Fun) ->
+    {reductions, R0} = process_info(self(), reductions),
+    _ = [Fun() || _ <- lists:seq(1, 20)],
+    {reductions, R1} = process_info(self(), reductions),
+    R1 - R0.
+
+an_agent_in_the_ring_waiting_or_in_flight_is_handled_by_where_it_is_test() ->
+    %% in the ring: gone from it
+    {queued, Q1} = yuzu_gw_guardian_queue:put(ring, 1, 0, 0, q()),
+    {ok, ring, Q2} = yuzu_gw_guardian_queue:remove(1, Q1),
+    ?assertEqual({0, 0}, {yuzu_gw_guardian_queue:agent_count(Q2), yuzu_gw_guardian_queue:placed_count(Q2)}),
+    %% in the waiting set (a retry put it there): gone from it, no timer to arm
+    {queued, W1} = yuzu_gw_guardian_queue:put(wait, 2, 0, 0, q()),
+    {ok, wait, 2, 0, W2} = yuzu_gw_guardian_queue:next(0, W1),
+    {ok, _, _Due, W3} = yuzu_gw_guardian_queue:retry(wait, 0, W2),
+    ?assertEqual(1, yuzu_gw_guardian_queue:placed_count(W3)),
+    {ok, wait, W4} = yuzu_gw_guardian_queue:remove(2, W3),
+    ?assertEqual({0, 0}, {yuzu_gw_guardian_queue:agent_count(W4), yuzu_gw_guardian_queue:placed_count(W4)}),
+    ?assertEqual(none, yuzu_gw_guardian_queue:next_due(W4)),
+    %% with a send in flight and its other entry removed: the agent stays (the result is still
+    %% to come) and goes when the result arrives
+    F0 = put_all(fl, [3, 4], q()),
+    {fl, 3, 0, F1} = take(0, F0),
+    {ok, fl, F2} = yuzu_gw_guardian_queue:remove(4, F1),
+    ?assertEqual({1, 0}, {yuzu_gw_guardian_queue:agent_count(F2), yuzu_gw_guardian_queue:placed_count(F2)}),
+    ?assertEqual({3, 0}, yuzu_gw_guardian_queue:agent_in_flight(fl, F2)),
+    F3 = deliver(fl, F2),
+    ?assertEqual({0, 0}, {yuzu_gw_guardian_queue:agent_count(F3), yuzu_gw_guardian_queue:placed_count(F3)}),
+    ?assertEqual(0, yuzu_gw_guardian_queue:internal_size(F3)).
+
+an_agent_put_again_after_it_was_forgotten_is_offered_once_test() ->
+    {queued, Q1} = yuzu_gw_guardian_queue:put(a, 1, 0, 0, q()),
+    {ok, a, Q2} = yuzu_gw_guardian_queue:remove(1, Q1),
+    {queued, Q3} = yuzu_gw_guardian_queue:put(a, 2, 0, 0, Q2),
+    ?assertEqual(1, yuzu_gw_guardian_queue:placed_count(Q3)),
+    {a, 2, 0, Q4} = take(0, Q3),
+    %% one send in flight, nothing else to offer: the old placement left nothing behind
+    ?assertEqual(1, yuzu_gw_guardian_queue:in_flight(Q4)),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, Q4)),
+    ?assertEqual({2, 0}, yuzu_gw_guardian_queue:agent_in_flight(a, Q4)),
+    %% and the same through a backoff: removed while waiting, put again, due again
+    {ok, _, Due, Q5} = yuzu_gw_guardian_queue:retry(a, 0, Q4),
+    {ok, a, Q6} = yuzu_gw_guardian_queue:remove(2, Q5),
+    {queued, Q7} = yuzu_gw_guardian_queue:put(a, 3, 0, 0, Q6),
+    {a, 3, 0, Q8} = take(Due, Q7),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(Due, Q8)),
+    ?assertEqual(1, yuzu_gw_guardian_queue:in_flight(Q8)).
+
+%% A random run of put, next, retry, done and remove against the number of agents with
+%% something held: the index never keeps an agent that has nothing queued, in flight or in backoff.
+the_index_keeps_only_agents_with_something_to_offer_under_a_random_run_test() ->
+    rand:seed(exsss, {5, 11, 29}),
+    Q = lists:foldl(fun(I, Acc) -> random_step(I, Acc) end, q(), lists:seq(1, 3000)),
+    Held = held_by_agent(Q),
+    ?assertEqual(maps:size(Held), yuzu_gw_guardian_queue:agent_count(Q)),
+    ?assert(yuzu_gw_guardian_queue:placed_count(Q) =< yuzu_gw_guardian_queue:agent_count(Q)).
+
+held_by_agent(Q) ->
+    %% the agents a drain could still touch: queued entries or a send in flight
+    Agents = [A || A <- lists:seq(1, 12),
+                   yuzu_gw_guardian_queue:agent_entries(A, Q) =/= []
+                       orelse yuzu_gw_guardian_queue:agent_in_flight(A, Q) =/= none],
+    maps:from_list([{A, true} || A <- Agents]).
+
+random_step(I, Q) ->
+    A = rand:uniform(12),
+    case rand:uniform(5) of
+        1 -> {_, Q1} = yuzu_gw_guardian_queue:put(A, {I, A}, 0, I, Q), Q1;
+        2 -> case yuzu_gw_guardian_queue:next(I, Q) of
+                 {ok, _, _, _, Q1} -> Q1;
+                 _                 -> Q
+             end;
+        3 -> case yuzu_gw_guardian_queue:retry(A, I, Q) of
+                 {ok, _, _, Q1}         -> Q1;
+                 {error, not_in_flight} -> Q
+             end;
+        4 -> case yuzu_gw_guardian_queue:done(A, delivered, Q) of
+                 {ok, Q1}               -> Q1;
+                 {error, not_in_flight} -> Q
+             end;
+        5 -> case yuzu_gw_guardian_queue:agent_entries(A, Q) of
+                 [{Id, _} | _] -> {ok, A, Q1} = yuzu_gw_guardian_queue:remove(Id, Q), Q1;
+                 []            -> Q
+             end
+    end.
