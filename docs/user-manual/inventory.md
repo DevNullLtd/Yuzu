@@ -2371,9 +2371,8 @@ and levels the agent sends.
   software only and do not repair a section, and there is no MCP tool that does: an agentic
   client should ask an operator to run Sync now on the device, or call
   `POST /api/v1/hardware/{id}/sync` if it holds REST access. Otherwise it clears on the device's next hardware
-  change or its weekly full report (at most 7 days). A section stored before these checks existed
-  (before migration 3) has neither a recorded count nor a digest and is not verified until that
-  device's next full sync, so a freshly upgraded server verifies a device only after that sync.
+  change or its weekly full report (at most 7 days). A section with neither a recorded count nor a
+  digest is not verified; the device's next full sync stores both.
   The digest is computed by the server from the rows it was about to insert (the same projection
   that is stored; never taken from the agent) and is an integrity check against accident and
   non-malicious drift, not tamper resistance: someone who can write the table can rewrite the
@@ -2384,7 +2383,7 @@ and levels the agent sends.
   by a colon and a non-empty remainder). Any other stored value that is not the current form (an
   empty or damaged value, `V1:`, a bare hex string, a malformed version) is compared as a
   mismatch and reported as `server:content_digest_mismatch`, so a damaged column cannot let an
-  edited section read as complete. Only an absent value (a section stored before migration 3, or
+  edited section read as complete. Only an absent value (a section with no stored digest, or
   a status-only kind) or a well-formed digest of another layout version is left unchecked (no
   token). A section
   whose row count already disagrees reports the count token alone, and an `unavailable` or

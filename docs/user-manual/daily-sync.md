@@ -686,8 +686,8 @@ sync, defeating the hash-skip protocol.
   break in those fields changes the device's record once: it re-uploads with the corrected figures.
   Known limit: a pipe in a disk model, adapter or the scalar fields of the record is still
   split on every pipe, so a disk model with one reads wrongly (#7957).
-- **What the agent sends.** An agent that carries this change always sends the versioned
-  record; there is no flag to fall back to the earlier format, and `--inventory-disable`
+- **What the agent sends.** The agent always sends the versioned
+  record; there is no flag that selects another format, and `--inventory-disable`
   still stops the collection. Each section reports one of four levels:
   `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
   read on this host) and `permission_denied` (the agent was refused). A section that is
