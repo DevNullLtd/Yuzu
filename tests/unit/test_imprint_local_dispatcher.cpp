@@ -1117,20 +1117,23 @@ TEST_CASE("imprint plugin: find reports a stored match whatever size it names", 
     CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|", 0) == 0);
 }
 
-TEST_CASE("imprint plugin: a lookup naming sizes while the switch is off is answered at once, not after its wait",
+TEST_CASE("imprint plugin: a lookup made while the index is paused is released by the worker's tick, not by its wait",
           "[imprint][actions][find]") {
     Running r;
     r.seed_roots = false;
     exclude_host_roots(r.store());
     seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
     r.start();
-    REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
-    // the worker's tick ends without going on, which ends the ticket; a lookup that waited on it would take 30 s
-    const auto begun = std::chrono::steady_clock::now();
-    const auto result = r.find(repeated_digest("07"), nullptr, "48213");
-    CHECK(std::chrono::steady_clock::now() - begun < std::chrono::seconds{20});
+    // a floor no disk meets: the switch is on, the index is paused, and the tick ends without going on, which
+    // releases the ticket. A lookup that waited its time out would read `budget`, not `not_running`.
+    REQUIRE(r.run({{"free_disk_floor_bytes", "4611686018427387904"}}).rc == 0);
+    const auto result = r.find(repeated_digest("07"), nullptr, "48213", "true");
     CHECK(result.rc == 0);
     CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; }) == 1);
+    const auto& unverified = *std::ranges::find_if(rows, [](const std::string& row) { return row.rfind("unverified|", 0) == 0; });
+    CHECK(unverified.find("|not_running|more=") != std::string::npos);
 }
 
 TEST_CASE("imprint plugin: find refuses a rehash value it cannot read with the trailer alone", "[imprint][actions][find]") {
