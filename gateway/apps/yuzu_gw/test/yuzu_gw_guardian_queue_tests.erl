@@ -586,3 +586,108 @@ random_step(I, Q) ->
                  []            -> Q
              end
     end.
+
+%%--------------------------------------------------------------------
+%% F-2: an agent whose FIFO holds only removed entries is forgotten
+%%--------------------------------------------------------------------
+
+%% Entries 1, 2, 3 of one agent; 1 is sent and 3 is removed while it waits (two sessions' wake-ups
+%% can enqueue one agent's entries out of order, and the TTL sweep removes the oldest first, so
+%% the last-queued entry can be the one that expires). When 1 and 2 are delivered the FIFO holds
+%% only the removed 3: the agent has nothing to offer and must be forgotten THEN, with its
+%% tombstone, not when next/2 walks to it (next/2 returns no index on `empty', so the caller
+%% would keep the agent).
+an_agent_left_with_only_removed_entries_is_forgotten_when_its_last_send_ends_test() ->
+    Q0 = put_all(a, [1, 2, 3], q()),
+    {a, 1, 0, Q1} = take(0, Q0),
+    {ok, a, Q2} = yuzu_gw_guardian_queue:remove(3, Q1),
+    {a, 2, 0, Q3} = take(0, deliver(a, Q2)),
+    Q4 = deliver(a, Q3),
+    ?assertEqual(0, yuzu_gw_guardian_queue:size(Q4)),
+    ?assertEqual({0, 0, 0}, {yuzu_gw_guardian_queue:agent_count(Q4),
+                             yuzu_gw_guardian_queue:placed_count(Q4),
+                             yuzu_gw_guardian_queue:internal_size(Q4)}),
+    ?assertEqual(empty, yuzu_gw_guardian_queue:next(0, Q4)),
+    %% the same when the last send is a retired one (a give-up keeps the failure count, and the
+    %% agent goes with its entries)
+    R0 = put_all(b, [1, 2], q()),
+    {b, 1, 0, R1} = take(0, R0),
+    {ok, b, R2} = yuzu_gw_guardian_queue:remove(2, R1),
+    {ok, R3} = yuzu_gw_guardian_queue:done(b, retired, R2),
+    ?assertEqual({0, 0, 0}, {yuzu_gw_guardian_queue:agent_count(R3),
+                             yuzu_gw_guardian_queue:placed_count(R3),
+                             yuzu_gw_guardian_queue:internal_size(R3)}).
+
+%% A random run of put, next, retry, done and remove of ANY queued entry (the tail and the
+%% middle too, which the run above only removes from the head), checking after EVERY step that the
+%% index holds exactly the agents that have a live entry or a send in flight, and at the end,
+%% after a drain of everything, that it holds nothing at all: no agent, no placement, no
+%% tombstone. Several seeds, so a trace the first one misses is found by another.
+a_random_run_with_removals_anywhere_never_keeps_an_agent_with_nothing_test_() ->
+    [{"seed " ++ integer_to_list(Seed),
+      fun() -> random_run_with_removals(Seed) end} || Seed <- lists:seq(1, 12)].
+
+random_run_with_removals(Seed) ->
+    rand:seed(exsss, {Seed, Seed * 7 + 1, Seed * 13 + 3}),
+    {Q, Now} = lists:foldl(fun(I, {Acc, _}) ->
+                               Acc1 = random_step_anywhere(I, Acc),
+                               ok = assert_only_agents_with_something(Acc1),
+                               {Acc1, I}
+                           end, {q(), 0}, lists:seq(1, 1500)),
+    %% the sends still in flight end first (an agent offers nothing while one is out)
+    Settled = lists:foldl(fun(A, Acc) ->
+                              case yuzu_gw_guardian_queue:done(A, delivered, Acc) of
+                                  {ok, Acc1}             -> Acc1;
+                                  {error, not_in_flight} -> Acc
+                              end
+                          end, Q, lists:seq(1, 8)),
+    Drained = drain(Now + 1000000, Settled),
+    ?assertEqual(0, yuzu_gw_guardian_queue:size(Drained)),
+    ?assertEqual({0, 0, 0}, {yuzu_gw_guardian_queue:agent_count(Drained),
+                             yuzu_gw_guardian_queue:placed_count(Drained),
+                             yuzu_gw_guardian_queue:internal_size(Drained)}).
+
+random_step_anywhere(I, Q) ->
+    A = rand:uniform(8),
+    case rand:uniform(6) of
+        1 -> {_, Q1} = yuzu_gw_guardian_queue:put(A, {I, A}, 0, I, Q), Q1;
+        2 -> {_, Q1} = yuzu_gw_guardian_queue:put(A, {I, A}, 0, I, Q), Q1;
+        3 -> case yuzu_gw_guardian_queue:next(I, Q) of
+                 {ok, _, _, _, Q1} -> Q1;
+                 _                 -> Q
+             end;
+        4 -> case yuzu_gw_guardian_queue:retry(A, I, Q) of
+                 {ok, _, _, Q1}         -> Q1;
+                 {error, not_in_flight} -> Q
+             end;
+        5 -> case yuzu_gw_guardian_queue:done(A, case rand:uniform(2) of 1 -> delivered; 2 -> retired end, Q) of
+                 {ok, Q1}               -> Q1;
+                 {error, not_in_flight} -> Q
+             end;
+        6 -> case yuzu_gw_guardian_queue:agent_entries(A, Q) of
+                 [] -> Q;
+                 Entries ->
+                     {Id, _} = lists:nth(rand:uniform(length(Entries)), Entries),
+                     {ok, A, Q1} = yuzu_gw_guardian_queue:remove(Id, Q),
+                     Q1
+             end
+    end.
+
+assert_only_agents_with_something(Q) ->
+    With = [A || A <- lists:seq(1, 8),
+                 yuzu_gw_guardian_queue:agent_entries(A, Q) =/= []
+                     orelse yuzu_gw_guardian_queue:agent_in_flight(A, Q) =/= none],
+    ?assertEqual(length(With), yuzu_gw_guardian_queue:agent_count(Q)),
+    ok.
+
+%% Take and deliver everything, at a time past every backoff, until next/2 says `empty'.
+drain(Now, Q) ->
+    case yuzu_gw_guardian_queue:next(Now, Q) of
+        {ok, Agent, _Id, _Attempts, Q1} ->
+            {ok, Q2} = yuzu_gw_guardian_queue:done(Agent, delivered, Q1),
+            drain(Now, Q2);
+        {wait, _Due} ->
+            erlang:error(drain_waits_past_every_due_time);
+        empty ->
+            Q
+    end.

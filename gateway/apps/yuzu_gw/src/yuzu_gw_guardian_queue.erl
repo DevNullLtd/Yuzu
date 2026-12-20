@@ -62,7 +62,10 @@
 %%%   `next/2' has nothing to walk. (It used to be forgotten when `next/2' reached it, and
 %%%   `next/2' threw away the cleaned index when it answered `empty' or `wait', so the
 %%%   caller kept N agents and walked them on every quiet drain.) An agent with a send in
-%%%   flight stays until its result arrives, and `done/3' forgets it then.
+%%%   flight stays until its result arrives, and `done/3' forgets it then if what is left
+%%%   in its FIFO is only entries `remove/2' took out (it counts the LIVE entries, the
+%%%   FIFO's length less the dead, never whether the FIFO is empty), tombstones included.
+%%%   So no agent in the ring or the waiting set lacks a live entry, and `next/2' relies on it.
 %%% - Ids are unique across the index. `put/5' of an id that is already held
 %%%   (queued or in flight) is reported `duplicate' and changes nothing, so a
 %%%   recovery scan and a late wake-up that name the same entry cannot queue it
@@ -170,13 +173,13 @@ next(Now, Q0) when is_integer(Now) ->
             {{_Ticket, AgentId}, Ring1} = gb_sets:take_smallest(Ring),
             #ag{fifo = Fifo} = Ag = maps:get(AgentId, Agents),
             case pop_live(AgentId, Fifo, Q#gq.tombs, 0) of
-                {empty, Tombs1, _Dropped} ->
-                    %% Not reached: remove/2 forgets an agent whose last live entry it took out,
-                    %% so no agent in the ring has none. Kept so that a broken invariant costs a
-                    %% walk past the agent and not a crash; each pass forgets one agent, so the
-                    %% walk is bounded by the agents that broke it, and there are none.
-                    next(Now, Q#gq{ring = Ring1, agents = maps:remove(AgentId, Agents),
-                                   tombs = Tombs1});
+                {empty, _Tombs, _Dropped} ->
+                    %% Unreachable, and not handled: an agent is in the ring only with a live
+                    %% entry (remove/2 and done/3 forget one that has none), so a walk here that
+                    %% finds none is a broken index. Answering `empty' or `{wait, Due}' would
+                    %% hand the caller no index (the cleaned one would be thrown away: the leak
+                    %% this module's header describes), so the broken index is not run on.
+                    erlang:error({guardian_queue_invariant, ring_agent_without_a_live_entry});
                 {{Id, Attempts} = Entry, Fifo1, Tombs1, Dropped} ->
                     Ag1 = Ag#ag{fifo = Fifo1, inflight = Entry, loc = none,
                                 len = Ag#ag.len - Dropped - 1, dead = Ag#ag.dead - Dropped},
@@ -252,11 +255,11 @@ remove(Id, #gq{ids = Ids, agents = Agents, tombs = Tombs} = Q) ->
                     {Ag1, Tombs2} = maybe_compact(AgentId, Ag#ag{dead = Dead + 1}, Tombs1),
                     Q1 = Q#gq{ids = maps:remove(Id, Ids), tombs = Tombs2,
                               agents = Agents#{AgentId := Ag1}},
-                    %% Its last live entry: with all of it dead the FIFO was compacted away
-                    %% above (dead = len), so an empty FIFO and no send in flight is exactly
-                    %% an agent with nothing left to offer.
-                    case Ag1#ag.inflight =:= none andalso queue:is_empty(Ag1#ag.fifo) of
-                        true  -> {ok, AgentId, forget(AgentId, Ag1, Q1)};
+                    %% Its last live entry: no send in flight and nothing live in the FIFO is an
+                    %% agent with nothing left to offer (the FIFO was compacted away above when
+                    %% all of it was dead).
+                    case Ag1#ag.inflight =:= none andalso live(Ag1) =:= 0 of
+                        true  -> {ok, AgentId, forget_idle(AgentId, Ag1, Q1)};
                         false -> {ok, AgentId, Q1}
                     end
             end;
@@ -413,13 +416,30 @@ place(AgentId, Ag, _Now, #gq{agents = Agents} = Q) ->
 
 %% After a result: an agent with entries left goes to the back of the ring (its
 %% due time was already reached when it was taken); one with none is forgotten.
-settle_agent(AgentId, #ag{fifo = Fifo} = Ag, #gq{agents = Agents} = Q) ->
-    case queue:is_empty(Fifo) of
-        true ->
-            Q#gq{agents = maps:remove(AgentId, Agents)};
-        false ->
-            ring_in(AgentId, Ag, Q)
+%% It is the entries the agent still has LIVE that decide, not the FIFO: one that holds only
+%% entries remove/2 took out (the last-queued entry expired while an earlier one was in flight)
+%% has nothing to offer, and next/2 would only find that out later and could not hand the
+%% cleaned index back.
+settle_agent(AgentId, Ag, Q) ->
+    case live(Ag) of
+        0 -> forget_idle(AgentId, Ag, Q);
+        _ -> ring_in(AgentId, Ag, Q)
     end.
+
+%% The entries of the agent's FIFO that are still held (the FIFO's length less the dead ones).
+live(#ag{len = Len, dead = Dead}) ->
+    Len - Dead.
+
+%% Forget an agent that has nothing live and nothing in flight, and the tombstones of the
+%% removed entries still in its FIFO (a walk that follows at least as many removals as it
+%% visits entries).
+forget_idle(AgentId, #ag{fifo = Fifo, dead = Dead} = Ag, #gq{tombs = Tombs} = Q) ->
+    Q1 = case Dead of
+             0 -> Q;
+             _ -> {[], Tombs1} = live_entries(AgentId, queue:to_list(Fifo), Tombs),
+                  Q#gq{tombs = Tombs1}
+         end,
+    forget(AgentId, Ag, Q1).
 
 %% Put the agent at the back of the ring: its ticket is higher than every ticket given before.
 ring_in(AgentId, Ag, #gq{agents = Agents, ring = Ring, next_ticket = T} = Q) ->
