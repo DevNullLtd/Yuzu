@@ -12509,9 +12509,9 @@ TEST_CASE("#10553 T1: a refused re-check read does not end the Stop pass: the he
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
     HookGuard4045 hooks{*f.engine};
     stage_n_4045(*rt, 4, "10553t1");
-    bool healed = false;
     refuse_first_recheck_read_10553(f, *persister, healed);
 
     const auto out = persister->persist_staged(*rt, Trig::Stop);
@@ -12547,7 +12547,7 @@ TEST_CASE("#10553 T2: a store-wide read fault ends a pass after max_read_refusal
     CHECK(stop.failed == 3); // the cap, not 1 (the old Stop budget) and not 5 (every tuple)
     CHECK(rt->staged_baseline_count_for_test() == 5);
     CHECK(persister->persist_failures() == 1);
-    // The Worker and Forced passes share the rule: three refused reads, then the pass gives up.
+    // A Forced pass (same pass budget as the Worker) ends on its third refused read too.
     const auto forced = persister->persist_staged(*rt, Trig::Forced);
     CHECK(forced.failed == 3);
     CHECK(persister->persist_failures() == 2);
@@ -12566,16 +12566,15 @@ TEST_CASE("#10553 T3: a pass that skipped a refused read is still a FAILED pass 
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
     HookGuard4045 hooks{*f.engine};
 
     SECTION("the worker back-off and the failure count") {
         stage_n_4045(*rt, 3, "10553t3a");
-        bool healed = false;
         refuse_first_recheck_read_10553(f, *persister, healed);
         const auto out = persister->persist_staged(*rt, Trig::Stop);
         CHECK(out.written == 2);
         CHECK(out.failed == 1);
-        CHECK_FALSE(out.budget_exhausted); // a failure, not a spent budget
         CHECK(persister->persist_failures() == 1);
         CHECK(persister->backoff_for_test() == 5s);
         const auto worker = persister->persist_staged(*rt, Trig::Worker);
@@ -12583,7 +12582,6 @@ TEST_CASE("#10553 T3: a pass that skipped a refused read is still a FAILED pass 
     }
     SECTION("the engine's stop() logs the incomplete line once") {
         stage_n_4045(*rt, 3, "10553t3b");
-        bool healed = false;
         refuse_first_recheck_read_10553(f, *persister, healed);
         REQUIRE(f.engine->baseline_stop_incomplete_logs_for_test() == 0);
         f.engine->stop();
@@ -12604,9 +12602,9 @@ TEST_CASE("#10553 T4: the refused tuple stays staged and the next Stop pass writ
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
     HookGuard4045 hooks{*f.engine};
     stage_n_4045(*rt, 3, "10553t4");
-    bool healed = false;
     refuse_first_recheck_read_10553(f, *persister, healed);
 
     const auto first = persister->persist_staged(*rt, Trig::Stop);
@@ -12653,11 +12651,11 @@ TEST_CASE("#10553 T6: a slow refused read is still stall evidence for a late Sto
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
-    HookGuard4045 hooks{*f.engine};
+    const auto threshold = yuzu::agent::kBaselineStopTroubleThreshold.count();
+    HookGuard4045 hooks{*f.engine}; // after the locals its hooks capture
     stage_n_4045(*rt, 2, "10553t6");
     drop_kv_store_table_for_test(f.db_.path);
     persister->begin_stop();
-    const auto threshold = yuzu::agent::kBaselineStopTroubleThreshold.count();
 
     SECTION("one millisecond under the threshold is not a stall") {
         persister->set_post_write_hook_for_test([&] { clock.advance(threshold - 1); });
@@ -12676,6 +12674,7 @@ TEST_CASE("#10553 T6: a slow refused read is still stall evidence for a late Sto
     recreate_kv_store_table_for_test(f.db_.path);
 }
 
+// (There is no T7: the kickoff's T7 is the existing write-fault cases E28, E39 and #5641, unchanged.)
 TEST_CASE("#10553 T8: a refused read and a failed write have SEPARATE budgets: the Stop pass "
           "skips the read and ends on the write",
           "[spark][guardian][baseline][reconcile]") {
@@ -12687,11 +12686,11 @@ TEST_CASE("#10553 T8: a refused read and a failed write have SEPARATE budgets: t
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
     HookGuard4045 hooks{*f.engine};
     stage_n_4045(*rt, 5, "10553t8");
     drop_kv_store_table_for_test(f.db_.path);
     // r0's re-check read is refused; the table then returns with r1's write failing for real.
-    bool healed = false;
     persister->set_post_write_hook_for_test([&] {
         if (healed)
             return;

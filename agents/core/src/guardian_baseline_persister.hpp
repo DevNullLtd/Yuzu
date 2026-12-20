@@ -42,9 +42,9 @@
  * staged after that wait up to about 65 s (the cap plus the worker's 5 s backstop) for their
  * write, while apply_rules and stop() are not delayed by it. apply_rules (Trigger::Forced)
  * attempts regardless of the backoff. stop() (Trigger::Stop) attempts regardless too, with the
- * stop budget (no tuple cap: its 1 s wall and its single failure already bound it, and a cap
- * would abandon a healthy store's remaining captures; the 1 s wall does end it, with captures
- * left, once roughly 2,000 to 3,000 are staged, since a healthy write costs about a third of a
+ * stop budget (no tuple cap: its 1 s wall, its single failed write and its three refused
+ * re-check reads already bound it, and a cap would abandon a healthy store's remaining
+ * captures; the 1 s wall does end it, with captures left, once roughly 2,000 to 3,000 are staged, since a healthy write costs about a third of a
  * millisecond), and SKIPS its pass in ONE case: it would start kBaselineStopLatestStart (18 s)
  * or more after the first begin_stop() AND there is evidence that the store is slow. Its first
  * write always runs, and one write against a BUSY store costs a busy budget
@@ -53,8 +53,8 @@
  * that ran SLOW, at least kBaselineStopTroubleThreshold (750 ms: the stop busy budget less a
  * measurement slack; note_stop_store_trouble(); sticky), or the last persist pass of this
  * persister that recorded a result (the worker's, an apply_rules Forced pass still running at the
- * mark, or an earlier Stop pass) having a failed write that took that long and ENDED at or after
- * begin_stop(): a BUSY store burns a whole busy budget per write. A stall that ended before the
+ * mark, or an earlier Stop pass) having a failed write or refused re-check read that took that
+ * long and ENDED at or after begin_stop(): a BUSY store burns a whole busy budget per write. A stall that ended before the
  * mark spent none of the time counted from the mark, so it is not evidence. A stage that failed
  * fast is not evidence either (a BUSY store cannot fail fast, so it shows up as a slow stage),
  * and neither is a fast failure of a write (a dropped table, a read-only file). A slow failure
@@ -123,8 +123,8 @@
  * apply_rules pass leaves the rest staged: attach_core still inherits it for a re-armed rule
  * and the worker persists it on its next cycle (an apply_rules leftover waits for the worker's
  * re-check or its next wake or 5 s backstop). A stop() pass that ends on its wall budget with
- * captures left, or on its single failure, leaves them for the pass of a later stop() call
- * (#5641), and the engine logs once that the flush was incomplete; what the last call leaves is
+ * captures left, or on its single failed write or third refused re-check read, leaves them
+ * for the pass of a later stop() call (#5641), and the engine logs once that the flush was incomplete; what the last call leaves is
  * lost to this process. A pass that is skipped (see BOUNDED PASSES) is skipped again by every
  * later call, and the persister logs its own, different line (once per reason). A stop() call
  * made under one of AgentImpl's shutdown deadlines and still running when it expires is ended
@@ -373,7 +373,8 @@ public:
     /// A Stop pass skips only when it could not start within kBaselineStopLatestStart of the
     /// mark AND there is evidence that the store is slow: a stop stage of any stop() call so far
     /// that ran slow (note_stop_store_trouble, sticky), or the last persist pass that recorded a
-    /// result having a failed write that took at least kBaselineStopTroubleThreshold and ended
+    /// result having a failed write or refused re-check read that took at least
+    /// kBaselineStopTroubleThreshold and ended
     /// at or after this mark (a stall that ended before the mark spent none of the time counted
     /// from it, so it is no evidence). A stall alone does not
     /// skip an early pass. A Stop pass with no begin_stop() never skips. Lock-free, so it
@@ -417,7 +418,8 @@ public:
     /// erase after its write threw.
     [[nodiscard]] static std::string stop_skip_log_line(StopSkip why);
     /// The exact ERROR line GuardianEngine::stop() logs, at most once, when a Stop pass ran but
-    /// left captures behind (a failed write or the wall budget); a later stop() call's pass may
+    /// left captures behind (a failed write, three refused re-check reads or the wall
+    /// budget); a later stop() call's pass may
     /// reach them. The figures are those of the pass that logged it. Pure and static, like
     /// stop_skip_log_line.
     [[nodiscard]] static std::string stop_incomplete_log_line(std::size_t failed,
@@ -705,7 +707,8 @@ private:
     /// Rotating start cursor: the rule_id of the last tuple a pass attempted (persist_mu_-guarded).
     /// The next pass begins at the first staged rule_id AFTER it, wrapping.
     std::string cursor_;
-    /// The last pass that attempted anything saw a failed write that took at least
+    /// The last pass that attempted anything saw a failed write or refused re-check read that
+    /// took at least
     /// kBaselineStopTroubleThreshold (a BUSY store burns a busy budget per write), and
     /// `stalled_at_` is when it ended (steady_clock rep). persist_mu_-guarded. A LATE Stop pass
     /// reads it as slow-store evidence iff stalled_at_ is at or after begin_stop()'s mark (see

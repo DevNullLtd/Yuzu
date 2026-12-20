@@ -375,8 +375,8 @@ std::optional<std::string> guardian_seed_baseline(IJournalStore& kv, const std::
 /// drift. A genuinely ABSENT record, a malformed one (self-heals — it was
 /// already unrecoverable), or one for a DIFFERENT fingerprint (a genuine
 /// retarget) all still write normally. A read failure on THIS (persist-side) re-
-/// read REFUSES the write and returns RecheckReadFailed (#9077, owner ruling 2026-12-15, reversing the
-/// earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
+/// read REFUSES the write and returns RecheckReadFailed (#9077, owner ruling 2026-12-15,
+/// reversing the earlier "write anyway" decision of #8019): the seed read and this re-check both failing is
 /// exactly the case the guard exists for, and the write that would follow is the
 /// one that can permanently replace a good record with drifted content. On Spark
 /// nothing is lost by refusing: the persister keeps a RecheckReadFailed capture staged and
@@ -784,8 +784,8 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
         // which would then end past kBaselineShutdownGrace counted from the mark. Two kinds of
         // evidence count: a stop stage of any stop() call so far that ran at least
         // kBaselineStopTroubleThreshold, 750 ms (note_stop_store_trouble, sticky), or the last
-        // persist pass that recorded a result had a failed write that took at least that long
-        // and ended at or after the mark (`stalled_`: a later pass that attempts a write
+        // persist pass that recorded a result had a failed write or refused re-check read that
+        // took at least that long and ended at or after the mark (`stalled_`: a later pass that attempts a write
         // overwrites it and one that finds nothing staged clears it; a stall that ended before
         // the mark spent none of the time counted from it). Neither elapsed time alone nor a
         // FAST failure is evidence of a slow store (an apply_rules can hold the engine mutex that
@@ -862,7 +862,7 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     std::size_t last_idx = start;
     bool stopped = false;
     bool logged_throw = false;
-    bool slow_failure = false; // some failed write or refused read took at least the trouble threshold
+    bool slow_failure = false; // a failed write or refused read took >= the trouble threshold
     Clock::rep slow_failure_at = 0;
     // out.failed counts BOTH kinds of failed tuple (it drives the failed-pass bookkeeping below);
     // the budget is checked against these two, each with its own limit (#10553).
@@ -934,7 +934,7 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
                 info_logs_.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {
             }
-        } else {
+        } else if (r == BaselinePersistOutcome::Refused) {
             ++out.refused;
             persist_refusals_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -954,11 +954,11 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
         persist_failures_.fetch_add(1, std::memory_order_relaxed); // one per FAILED PASS
 
     // Bookkeeping BEFORE the erase, so a throwing erase cannot skip it. "Stalled" = some failed
-    // write (or refused re-check read, #10553) in the pass took at least kBaselineStopTroubleThreshold: a SLOW failure (a BUSY store
-    // burns a busy budget per write) is the evidence a LATE Stop pass reads, whether or not an
-    // earlier tuple of the pass succeeded; a fast one (a dropped table, a read-only file) costs
-    // nothing to retry, so stop still tries. `stalled_at_` is when the slow failure ended (see
-    // begin_stop()).
+    // write (or refused re-check read, #10553) in the pass took at least
+    // kBaselineStopTroubleThreshold: a SLOW failure (a BUSY store burns a busy budget per
+    // write) is the evidence a LATE Stop pass reads, whether or not an earlier tuple of the
+    // pass succeeded; a fast one (a dropped table, a read-only file) costs nothing to retry,
+    // so stop still tries. `stalled_at_` is when the slow failure ended (see begin_stop()).
     stalled_ = slow_failure;
     if (slow_failure)
         stalled_at_ = slow_failure_at;
@@ -986,8 +986,8 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
     // record with the same fingerprint (it is erased then); with the record absent or malformed
     // the capture is written again; after a read error nothing is written and it stays staged
-    // (RecheckReadFailed, #9077): a persistent per-key read fault keeps it staged, retried under the
-    // worker back-off and counted in persist_failures_.
+    // (RecheckReadFailed, #9077): a persistent per-key read fault keeps it staged, retried
+    // under the worker back-off and counted in persist_failures_.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
     return out;
@@ -1513,9 +1513,9 @@ void GuardianEngine::stop() {
     // refused read skips its tuple and the pass goes on) and 1 s of wall between tuples (so at
     // most that plus one in-flight write). Each later stop() call runs another pass under the
     // same rule, which MAY reach a capture still unpersisted (a failed write, three refused
-    // reads or 1 s of wall ends a pass, so a later call need not try every capture). A capture that no pass saves is lost to
-    // this process (next boot recaptures): the engine logs the shortfall and the persister
-    // counts each failed pass. A pass is SKIPPED, with its own line (logged once per reason),
+    // reads or 1 s of wall ends a pass, so a later call need not try every capture). A
+    // capture that no pass saves is lost to this process (next boot recaptures): the engine
+    // logs the shortfall and the persister counts each failed pass. A pass is SKIPPED, with its own line (logged once per reason),
     // only when BOTH hold:
     //  (1) it would start at or after kBaselineStopLatestStart (18 s) past the begin_stop() mark
     //      taken at the top of the first stop() call, and
@@ -1523,8 +1523,8 @@ void GuardianEngine::stop() {
     //      so far ran at least 750 ms (sticky: the two journal flushes and the loss-ledger write
     //      feed note_stop_store_trouble(); the worker join does not, it is a thread join and not
     //      a store stage). Or the last persist pass that recorded a result (it attempted a
-    //      write, or found nothing staged) had a failed write that took at least that long and
-    //      ended at or after the mark (a later pass overwrites this one). The pass's first write
+    //      write, or found nothing staged) had a failed write or refused re-check read that
+    //      took at least that long and ended at or after the mark (a later pass overwrites this one). The pass's first write
     //      always runs, and on a BUSY store one write costs a whole 1 s stop busy budget. A fast
     //      failure of a stage is not evidence (a BUSY store cannot fail fast).
     // A late start with no slow evidence (an apply_rules that held mtx_ for 18 s on a healthy

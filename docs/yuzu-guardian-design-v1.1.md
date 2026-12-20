@@ -2819,7 +2819,8 @@ Guardian ladder must check these.
   `GuardianBaselinePersister` writes it through `guardian_persist_baseline`'s
   overwrite guard by snapshot and erase-by-identity: a pass copies staging, writes
   in rotation order under a budget (at most 64 tuples, 3 failed writes and 2 s of
-  wall between tuples; stop() has no tuple cap, 1 failure and 1 s), and erases only the
+  wall between tuples; stop() has no tuple cap, 1 failed write, 3 refused re-check reads and
+  1 s), and erases only the
   entries whose write returned Written or Refused and that are still identical, so
   nothing is ever "out" of staging and a throw cannot lose a capture. The rotation
   cursor (the last attempted rule_id) makes the next pass start after it, so a
@@ -2935,7 +2936,7 @@ Guardian ladder must check these.
   license scan's writes. TARGET, per stop call: at most seven stop budgets (7 s): six enumerated waits plus
   one budget of allowance for sleep overshoot and a queued caller. The six are journal flush
   1, the loss ledger, journal flush 2, the Stop pass (its wall is checked only from the
-  second tuple on, so it can make two 1 s writes, a slow success followed by a failing one,
+  second tuple on, so it can make two 1 s writes, a slow success or refused read followed by a failing write,
   because the stop budget allows one failed write; a refused re-check read is skipped, up to three per pass, #10553) and an in-flight worker write; the
   enumeration (3 + 2 + 1) is not enforced by code and assumes WAL, the mode `open()` always
   requests (in the rollback-journal fallback `del_keys`, `insert_if_absent` and `rename_key`
@@ -3069,7 +3070,7 @@ Guardian ladder must check these.
   legacy's synchronous write and wake-driven rather than clocked), including
   captures an `apply_rules` pass left for the worker; a shutdown that loses waiting
   captures that none of its stop calls (usually two or three) saves (a call's single allowed
-  write failing, its 1 s wall budget running out, on a
+  write failing or its third refused re-check read, its 1 s wall budget running out, on a
   slow store or on a healthy one holding more than roughly 2,000 to 3,000 captures,
   its flush skipped because it could not start within 18 s of the start of the first stop call, with a slow failure during that
   shutdown or an earlier stop stage that ran slow (later calls then skip it too), an allocation or lock failure
