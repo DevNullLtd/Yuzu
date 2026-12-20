@@ -466,24 +466,21 @@ int do_system(yuzu::CommandContext& ctx) {
 int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
     // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
-    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
+    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn. The
+    // socket designation comes from the SMBIOS type 4 structures, read once, paired by ordinal with the
+    // packages (cpu_rows_linux: every socket "-" when the two lists do not agree).
     const auto read_file_fn = [](const std::string& path) -> std::string {
         std::ifstream f(path, std::ios::binary);
         return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
                  : std::string{};
     };
-    const std::string cpuinfo_text = read_file_fn("/proc/cpuinfo");
-    // The socket designation comes from the SMBIOS type 4 structures, paired by ordinal with the
-    // packages; socket_designations answers {} (every socket "-") when the two lists do not agree.
-    std::vector<std::string> sockets;
-    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
-        sockets = yuzu::hardware::linuxestate::socket_designations(
-            table->table, yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo_text).size());
-    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, sockets);
-    if (rows.empty()) {
+    namespace lx = yuzu::hardware::linuxestate;
+    const auto ladder = lx::cpu_rows_linux(read_file_fn("/proc/cpuinfo"), read_file_fn,
+                                           [&] { return lx::read_system_dmi_table(data_dir); });
+    if (ladder.rows.empty()) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
-        for (const auto& row : rows)
+        for (const auto& row : ladder.rows)
             ctx.write_output(row);
     }
 

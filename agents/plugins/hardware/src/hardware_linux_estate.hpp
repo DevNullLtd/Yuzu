@@ -254,6 +254,7 @@ inline constexpr std::string_view kSkipTableIncomplete = "table_incomplete";
 inline constexpr std::string_view kSkipNoDimmRows = "no_dimm_rows";
 inline constexpr std::string_view kSkipToolAbsent = "tool_absent";
 inline constexpr std::string_view kSkipTotalUnread = "total_unread";
+inline constexpr std::string_view kSkipSocketsUnmatched = "sockets_unmatched";
 
 /// What the dmidecode rung answers. `cause` is the one failure token of the run (empty for a run that
 /// exited 0 with its whole output): a cut-short run is never parsed.
@@ -327,6 +328,33 @@ memory_rows_linux(const std::function<std::optional<TableRead>()>& table_fn,
     } else {
         out.skipped.push_back({kRungMeminfo, std::string{kSkipTotalUnread}});
     }
+    return out;
+}
+
+struct CpuLadder {
+    std::vector<std::string> rows;
+    std::vector<Skip> skipped;
+};
+
+/// The Linux `processors` rows. The SMBIOS table is read once, and only when /proc/cpuinfo gave a
+/// package; the socket column is filled when the table's type 4 list agrees with the packages, else
+/// it is '-' and the skip names why.
+[[nodiscard]] inline CpuLadder
+cpu_rows_linux(std::string_view cpuinfo, const yuzu::hardware::linuxutil::ReadFileFn& read_file,
+               const std::function<std::optional<TableRead>()>& table_fn) {
+    CpuLadder out;
+    std::vector<std::string> sockets;
+    const std::size_t packages = yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo).size();
+    if (packages != 0) {
+        if (const auto table = table_fn()) {
+            sockets = socket_designations(table->table, packages);
+            if (sockets.empty())
+                out.skipped.push_back({kRungTable, std::string{kSkipSocketsUnmatched}});
+        } else {
+            out.skipped.push_back({kRungTable, std::string{kSkipTableUnread}});
+        }
+    }
+    out.rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo, read_file, sockets);
     return out;
 }
 

@@ -683,3 +683,57 @@ TEST_CASE("linux estate: parse_meminfo_total_mb reads the MemTotal line only", "
     CHECK_FALSE(lx::parse_meminfo_total_mb("MemTotalX: 2048 kB\n"));
     CHECK_FALSE(lx::parse_meminfo_total_mb(""));
 }
+
+// -- the processors rows ---------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kCpuinfoTwoPackages =
+    "processor\t: 0\nmodel name\t: Test CPU @ 2.00GHz\nphysical id\t: 0\nsiblings\t: 8\ncpu cores\t: 4\nstepping\t: 3\n\n"
+    "processor\t: 1\nmodel name\t: Test CPU @ 2.00GHz\nphysical id\t: 1\nsiblings\t: 8\ncpu cores\t: 4\nstepping\t: 3\n";
+
+std::string no_file(const std::string&) { return {}; }
+
+} // namespace
+
+TEST_CASE("linux estate: cpu rows read the table once and fill the sockets when the counts agree",
+          "[hardware_linux_estate][cpu_ladder]") {
+    int reads = 0;
+    smbios::SmbiosTable t;
+    t.processors = {cpu(true, "CPU0"), cpu(true, "CPU1")};
+    const auto r = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [&] {
+        ++reads;
+        return table_read(t);
+    });
+    CHECK(reads == 1);
+    REQUIRE(r.rows.size() == 2);
+    CHECK(r.rows[0].find("|CPU0|") != std::string::npos);
+    CHECK(r.rows[1].find("|CPU1|") != std::string::npos);
+    CHECK(r.skipped.empty());
+}
+
+TEST_CASE("linux estate: cpu rows keep '-' and name the skip when the table is unread or disagrees",
+          "[hardware_linux_estate][cpu_ladder]") {
+    const auto unread = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [] { return std::nullopt; });
+    REQUIRE(unread.rows.size() == 2);
+    CHECK(unread.rows[0].find("|-|") != std::string::npos);
+    CHECK(skip_pairs(unread.skipped) == std::vector<std::string>{"table:table_unread"});
+
+    smbios::SmbiosTable one;
+    one.processors = {cpu(true, "CPU0")};
+    const auto differs = lx::cpu_rows_linux(kCpuinfoTwoPackages, no_file, [&] { return table_read(one); });
+    REQUIRE(differs.rows.size() == 2);
+    CHECK(differs.rows[1].find("CPU0") == std::string::npos);
+    CHECK(skip_pairs(differs.skipped) == std::vector<std::string>{"table:sockets_unmatched"});
+}
+
+TEST_CASE("linux estate: cpu rows with no usable cpuinfo never read the table", "[hardware_linux_estate][cpu_ladder]") {
+    int reads = 0;
+    const auto r = lx::cpu_rows_linux("", no_file, [&] {
+        ++reads;
+        return std::optional<lx::TableRead>{};
+    });
+    CHECK(r.rows.empty());
+    CHECK(r.skipped.empty());
+    CHECK(reads == 0);
+}
