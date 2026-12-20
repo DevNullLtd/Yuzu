@@ -52,7 +52,7 @@ struct AuditRow {
     r.generation = 2;
     r.attempt_no = 4;
     r.attempt_token = "ATTEMPTTOKENMARKER";
-    r.claim_expires_at_ms = 1234567;
+    r.claim_expires_at_ms = 7351946280;
     r.next_attempt_at_ms = 1700000003000;
     r.expires_at_ms = 1700000009000;
     r.created_at_ms = 1700000001000;
@@ -68,7 +68,7 @@ struct AuditRow {
 struct Harness {
     // The session and the gates.
     std::string username{"alice"};
-    std::string auth_source{"local"};
+    std::string auth_source{"api_token"}; // a token write needs no same-site Origin
     std::string principal_kind{"human"};
     std::string mcp_tier;
     std::string api_token_id;
@@ -654,6 +654,10 @@ TEST_CASE("submit: each refusal of the service answers its status, reason and hi
         INFO(request_error_name(error));
         CHECK(res->status == expected.status);
         const auto j = body_of(*res);
+        REQUIRE(j.contains("error"));
+        REQUIRE(j["error"].contains("reason"));
+        REQUIRE(j["error"].contains("message"));
+        REQUIRE(j["error"].contains("retry_after_ms"));
         CHECK(j["error"]["reason"] == std::string{request_error_name(error)});
         CHECK(j["error"]["message"] == std::string{request_error_message(error)});
         if (expected.retry_after_seconds > 0) {
@@ -736,12 +740,14 @@ TEST_CASE("list: no parameters is the first page of the default size; the last p
 
 TEST_CASE("list: a bad query is 400 and never reaches the store, never the first page",
           "[outbound_request_routes][list]") {
+    // httplib drops an exactly repeated name=value pair while parsing the query, so the route
+    // sees one parameter for ?state=dead&state=dead; a repeat with another value is the case.
     Harness h;
     h.start();
     for (const char* q : {"?state=bogus", "?state=", "?connection_id=0", "?connection_id=x",
                           "?connection_id=-1", "?limit=0", "?limit=101", "?limit=x",
                           "?cursor=garbage", "?cursor=", "?cursor=01.0b9b1f0e", "?unknown=1",
-                          "?limit=1&limit=2", "?state=dead&state=dead"}) {
+                          "?limit=1&limit=2", "?state=dead&state=pending"}) {
         INFO(q);
         CHECK(h.call("GET", std::string{kBase} + q)->status == 400);
     }
@@ -791,7 +797,7 @@ TEST_CASE("views: no variable, token, claim, namespace key or caller key ever; t
     REQUIRE(one->status == 200);
     for (const auto* res : {list.get(), one.get()}) {
         for (const char* marker : {"VARIABLESMARKER", "ATTEMPTTOKENMARKER", "NSKEYHEXMARKER",
-                                   "CALLERKEYMARKER", "TOKENIDMARKER", "1234567"}) {
+                                   "CALLERKEYMARKER", "TOKENIDMARKER", "7351946280"}) {
             INFO(marker);
             CHECK_FALSE(has(res->body, marker));
         }
