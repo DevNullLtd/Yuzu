@@ -754,6 +754,10 @@ private:
                                                              int64_t now);
     std::expected<std::optional<VolumeRecord>, std::string> find_volume_locked(std::string_view volume_key);
     std::expected<VolumeRecord, std::string> volume_locked(int64_t volume_id);
+    /// The bodies of volumes(), coverage() and device_facts(), for a caller that holds the store call.
+    std::expected<std::vector<VolumeRecord>, std::string> volumes_locked();
+    std::expected<std::vector<CoverageRow>, std::string> coverage_locked(int64_t volume_id);
+    std::expected<DeviceFacts, std::string> device_facts_locked();
     IndexingState indexing_state_locked(const Settings& settings,
                                         std::optional<int64_t> free_disk_bytes);
     std::expected<int64_t, std::string> apply_budget_locked(int64_t budget_bytes);

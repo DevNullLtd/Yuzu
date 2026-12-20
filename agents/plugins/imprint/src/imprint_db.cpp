@@ -949,6 +949,10 @@ std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes() {
     const StoreCall call{*this};
     if (!call)
         return std::unexpected(call.refusal());
+    return volumes_locked();
+}
+
+std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes_locked() {
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
@@ -1183,6 +1187,10 @@ std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage(int64_t
     const StoreCall call{*this};
     if (!call)
         return std::unexpected(call.refusal());
+    return coverage_locked(volume_id);
+}
+
+std::expected<std::vector<CoverageRow>, std::string> ImprintDb::coverage_locked(int64_t volume_id) {
     auto stmt = prepare(db_.get(), "SELECT scope_path, kind, reason, entries, recorded_at, pass FROM "
                                    "coverage WHERE volume_id = ?1 ORDER BY scope_path, kind, reason");
     if (!stmt)
@@ -1393,8 +1401,15 @@ ImprintDb::settle_volume_state(const WriteFence& fence, int64_t volume_id, int64
 }
 
 std::expected<DeviceFacts, std::string> ImprintDb::device_facts() {
+    const StoreCall call{*this};
+    if (!call)
+        return std::unexpected(call.refusal());
+    return device_facts_locked();
+}
+
+std::expected<DeviceFacts, std::string> ImprintDb::device_facts_locked() {
     DeviceFacts facts;
-    const auto stored = volumes();
+    const auto stored = volumes_locked();
     if (!stored)
         return std::unexpected(stored.error());
     for (const VolumeRecord& v : *stored) {
@@ -1402,7 +1417,7 @@ std::expected<DeviceFacts, std::string> ImprintDb::device_facts() {
         // A volume the index does not walk is the reason it reads so; its rows are not counted again.
         if (v.state == VolumeState::unsupported || v.state == VolumeState::detached)
             continue;
-        const auto rows = coverage(v.volume_id);
+        const auto rows = coverage_locked(v.volume_id);
         if (!rows)
             return std::unexpected(rows.error());
         for (const CoverageRow& row : *rows) {
@@ -1413,9 +1428,6 @@ std::expected<DeviceFacts, std::string> ImprintDb::device_facts() {
             }
         }
     }
-    const StoreCall call{*this};
-    if (!call)
-        return std::unexpected(call.refusal());
     const auto pending = select_pairs(db_.get(), "SELECT count(*), 0 FROM files WHERE hash_state = 'pending'");
     // The list is the one the partial index `files_left_out` holds, so the scan reads that index alone.
     const auto left_out = prepare(db_.get(),
