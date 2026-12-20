@@ -7,7 +7,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::imprint;
@@ -872,4 +874,101 @@ TEST_CASE("imprint status: a store that cannot be read answers the failed traile
     REQUIRE(a.rows.size() == 1);
     CHECK(a.rows[0] == "status|failed|store_unavailable|volumes=0|gaps=0|exclusions=0|rows=0");
     CHECK_FALSE(answer_state(a.rows).known);
+}
+
+// ---- the hand-off to the worker ------------------------------------------------------------------------------
+
+namespace {
+using Clock = std::chrono::steady_clock;
+const auto kFar = [] { return Clock::now() + std::chrono::hours{1}; };
+
+/// A waiter on its own thread, joined when the test ends; the ticket is ended by the test thread.
+struct Waiter {
+    LookupQueue& queue;
+    std::uint64_t ticket;
+    LookupAnswer answer;
+    std::thread thread{[this] { answer = queue.wait(ticket, kFar()); }};
+    ~Waiter() {
+        if (thread.joinable())
+            thread.join();
+    }
+    LookupAnswer take() {
+        thread.join();
+        return std::move(answer);
+    }
+};
+} // namespace
+
+TEST_CASE("imprint lookup queue: finish, release and close each end a waiting ticket", "[imprint][find][queue]") {
+    for (const auto how : {TicketEnd::finished, TicketEnd::released, TicketEnd::closed}) {
+        LookupQueue q;
+        const auto id = q.post({7}, {});
+        REQUIRE(id.has_value());
+        Waiter waiter{q, *id, {}};
+        q.report(*id, 7, 3, {{3, ""}});
+        if (how == TicketEnd::finished)
+            q.finish(*id);
+        else if (how == TicketEnd::released)
+            q.release_through(*id);
+        else
+            q.close();
+        const auto answer = waiter.take();
+        CHECK(answer.end == how);
+        REQUIRE(answer.results.size() == 1);
+        CHECK(answer.results[0].file_row == 3);
+    }
+}
+
+TEST_CASE("imprint lookup queue: a past deadline answers at once and the ticket is gone", "[imprint][find][queue]") {
+    LookupQueue q;
+    const auto id = q.post({}, {4, 5});
+    REQUIRE(id.has_value());
+    const auto answer = q.wait(*id, Clock::now() - std::chrono::seconds{1});
+    CHECK(answer.end == TicketEnd::timed_out);
+    CHECK_FALSE(q.next().has_value()); // the waiter left: the worker is never handed a ticket nobody reads
+    q.report(*id, 0, 0, {{4, ""}});    // and what it reports for it is ignored
+    q.finish(*id);
+    CHECK(q.wait(*id, Clock::now()).end == TicketEnd::closed);
+}
+
+TEST_CASE("imprint lookup queue: at most four tickets wait and the fifth is refused", "[imprint][find][queue]") {
+    LookupQueue q;
+    std::vector<std::uint64_t> ids;
+    for (std::size_t i = 0; i < kMaxLookupTickets; ++i) {
+        const auto id = q.post({static_cast<int64_t>(i)}, {});
+        REQUIRE(id.has_value());
+        ids.push_back(*id);
+    }
+    CHECK_FALSE(q.post({9}, {}).has_value());
+    // a ticket whose waiter has taken its answer frees its place
+    q.finish(ids[0]);
+    CHECK(q.wait(ids[0], kFar()).end == TicketEnd::finished);
+    CHECK(q.post({9}, {}).has_value());
+    q.close();
+    CHECK_FALSE(q.post({10}, {}).has_value());
+}
+
+TEST_CASE("imprint lookup queue: the worker takes tickets in order and a tick releases only what preceded it",
+          "[imprint][find][queue]") {
+    LookupQueue q;
+    const auto first = *q.post({1}, {});
+    const auto mark = q.posted();
+    CHECK(mark == first);
+    const auto later = *q.post({2}, {8});
+    q.release_through(mark);
+    CHECK(q.wait(first, kFar()).end == TicketEnd::released);
+    const auto head = q.next();
+    REQUIRE(head.has_value());
+    CHECK(head->ticket == later);
+    CHECK(head->sizes == std::vector<int64_t>{2});
+    CHECK(head->rows == std::vector<int64_t>{8});
+    CHECK(head->after_size == -1);
+    q.report(later, 2, 11, {{8, "mismatch"}});
+    CHECK(q.next()->after_row == 11);
+    q.finish(later);
+    CHECK_FALSE(q.next().has_value());
+    const auto answer = q.wait(later, kFar());
+    CHECK(answer.end == TicketEnd::finished);
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "mismatch");
 }

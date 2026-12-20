@@ -13,11 +13,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <format>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -220,5 +224,163 @@ using FindAnswer = Answer;
         answer.rows.size()));
     return answer;
 }
+
+/// Lookups waiting on, or being served by, the maintenance worker at one time.
+inline constexpr std::size_t kMaxLookupTickets = 4;
+
+/// How a lookup's ticket ended. `open` is a ticket still being served.
+enum class TicketEnd : std::uint8_t {
+    open,
+    finished,  ///< the worker did everything the ticket asked
+    released,  ///< a tick ended without going on to the ticket's work
+    closed,    ///< the plugin is shutting down
+    timed_out, ///< the waiter's deadline passed first
+};
+
+/// What the worker did with one row a rehash named: empty is a hash made for this ticket, else a closed token.
+struct TicketRowResult {
+    int64_t file_row{0};
+    std::string outcome;
+};
+
+/// The work of the head ticket: the sizes whose pending files are to be hashed past the position, and the rows to
+/// be re-hashed. A copy: the ticket may end, or its waiter leave, while the worker holds it.
+struct LookupWork {
+    std::uint64_t ticket{0};
+    std::vector<int64_t> sizes;
+    std::vector<int64_t> rows;
+    int64_t after_size{-1};
+    int64_t after_row{0};
+};
+
+/// What a waiter takes away when its ticket ends.
+struct LookupAnswer {
+    TicketEnd end{TicketEnd::closed};
+    std::vector<TicketRowResult> results;
+};
+
+/**
+ * The hand-off from a lookup to the one maintenance worker (ADR-3019 D11, D12): at most kMaxLookupTickets tickets,
+ * served in order, each ended by exactly one of finish, release_through, close or its waiter leaving. The waiter
+ * sleeps on a condition variable until its ticket ends or its deadline passes: there is no poll and no sleep, and
+ * no thread is made here. A waiter that leaves takes its ticket with it, so the worker never serves one nobody reads.
+ */
+class LookupQueue {
+public:
+    /// The ticket's sequence, or nothing when kMaxLookupTickets are waiting or the queue is closed.
+    [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<int64_t> rows) {
+        const std::scoped_lock lock{mu_};
+        if (closed_ || slots_.size() >= kMaxLookupTickets)
+            return std::nullopt;
+        Slot slot;
+        slot.work.ticket = ++last_;
+        slot.work.sizes = std::move(sizes);
+        slot.work.rows = std::move(rows);
+        slots_.push_back(std::move(slot));
+        return last_;
+    }
+
+    /// The sequence of the last ticket posted: a tick notes it when it begins.
+    [[nodiscard]] std::uint64_t posted() const {
+        const std::scoped_lock lock{mu_};
+        return last_;
+    }
+
+    /// The first ticket still open, as the worker is to serve it.
+    [[nodiscard]] std::optional<LookupWork> next() const {
+        const std::scoped_lock lock{mu_};
+        for (const Slot& slot : slots_) {
+            if (slot.end == TicketEnd::open)
+                return slot.work;
+        }
+        return std::nullopt;
+    }
+
+    /// Notes what the worker did for a ticket and where it stands. A ticket whose waiter has left is ignored.
+    void report(std::uint64_t ticket, int64_t after_size, int64_t after_row, std::vector<TicketRowResult> results) {
+        const std::scoped_lock lock{mu_};
+        if (Slot* slot = find(ticket); slot != nullptr && slot->end == TicketEnd::open) {
+            slot->work.after_size = after_size;
+            slot->work.after_row = after_row;
+            for (auto& r : results)
+                slot->results.push_back(std::move(r));
+        }
+    }
+
+    void finish(std::uint64_t ticket) { end(ticket, TicketEnd::finished); }
+
+    /// Ends every open ticket posted up to `sequence`: a tick that stops without going on does not leave them
+    /// waiting, and one posted after it began is left for the next tick.
+    void release_through(std::uint64_t sequence) {
+        {
+            const std::scoped_lock lock{mu_};
+            for (Slot& slot : slots_) {
+                if (slot.end == TicketEnd::open && slot.work.ticket <= sequence)
+                    slot.end = TicketEnd::released;
+            }
+        }
+        ended_.notify_all();
+    }
+
+    /// Ends every open ticket and refuses every later post.
+    void close() {
+        {
+            const std::scoped_lock lock{mu_};
+            closed_ = true;
+            for (Slot& slot : slots_) {
+                if (slot.end == TicketEnd::open)
+                    slot.end = TicketEnd::closed;
+            }
+        }
+        ended_.notify_all();
+    }
+
+    /// Sleeps until the ticket ends or `deadline` passes, then takes the ticket away with what was reported.
+    [[nodiscard]] LookupAnswer wait(std::uint64_t ticket, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock lock{mu_};
+        ended_.wait_until(lock, deadline, [&] {
+            const Slot* slot = find(ticket);
+            return slot == nullptr || slot->end != TicketEnd::open;
+        });
+        LookupAnswer out;
+        const auto at = std::ranges::find(slots_, ticket, [](const Slot& s) { return s.work.ticket; });
+        if (at == slots_.end())
+            return out;
+        out.end = at->end == TicketEnd::open ? TicketEnd::timed_out : at->end;
+        out.results = std::move(at->results);
+        slots_.erase(at);
+        return out;
+    }
+
+private:
+    struct Slot {
+        LookupWork work;
+        std::vector<TicketRowResult> results;
+        TicketEnd end{TicketEnd::open};
+    };
+
+    Slot* find(std::uint64_t ticket) {
+        const auto at = std::ranges::find(slots_, ticket, [](const Slot& s) { return s.work.ticket; });
+        return at == slots_.end() ? nullptr : &*at;
+    }
+    const Slot* find(std::uint64_t ticket) const {
+        const auto at = std::ranges::find(slots_, ticket, [](const Slot& s) { return s.work.ticket; });
+        return at == slots_.end() ? nullptr : &*at;
+    }
+    void end(std::uint64_t ticket, TicketEnd how) {
+        {
+            const std::scoped_lock lock{mu_};
+            if (Slot* slot = find(ticket); slot != nullptr && slot->end == TicketEnd::open)
+                slot->end = how;
+        }
+        ended_.notify_all();
+    }
+
+    mutable std::mutex mu_;
+    std::condition_variable ended_;
+    std::deque<Slot> slots_;
+    std::uint64_t last_{0};
+    bool closed_{false};
+};
 
 } // namespace yuzu::imprint
