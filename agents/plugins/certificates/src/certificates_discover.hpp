@@ -688,6 +688,9 @@ inline constexpr std::size_t kSniffBytes = 64 * 1024;
 /// One position is tried this often before what is in the way is given up: a read the action's stop cut is read again
 /// by the next slice, and the third cut consumes the file with a gap.
 inline constexpr std::uint32_t kMaxReadTries = 3;
+/// Slices that end in one source with nothing moved, one after the other, before the source ends with `no_progress`: the
+/// fourth slice does not read it.
+inline constexpr std::uint8_t kMaxSliceStalls = 3;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
@@ -2113,6 +2116,15 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
     s.ended = true;
 }
 
+/// True when a slice that ends with cursor `next` (in plan index `next_index`) moved nothing past the cursor `cur` it was given:
+/// the stage, the source (its key, and the digest of the keys before it), the position, the half-written object and the miss
+/// flag are as they were. A first slice, or one resumed between two stages, began at the start of its stage's first source.
+[[nodiscard]] inline bool unmoved(const CursorState& next, std::size_t next_index, const CursorState& cur) {
+    const bool same_source = cur.key.empty() ? next_index == 0 : next.key == cur.key && next.done_digest == cur.done_digest;
+    return next.stage == cur.stage && same_source && next.position == cur.position && next.pending_occ == cur.pending_occ &&
+           next.pending_row == cur.pending_row && next.missed == cur.missed;
+}
+
 /// The request, the key, the cursor and the busy answer, before any plan is built or any source read. Fills `cur`;
 /// returns the finished answer when the slice is already answered.
 [[nodiscard]] inline std::optional<SliceResult> open_slice(const SliceEnv& env, SliceAnswer& ans, const std::vector<Stage>& stages,
@@ -2252,6 +2264,10 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         at.position = resume->position;
         at.pending = resume->pending_occ;
         at.pending_row = resume->pending_row;
+    }
+    if (resume && resume->stalls >= kMaxSliceStalls) { // slices in a row moved nothing here: the source ends, the cursor moves on
+        run.tally.add(CoverageState::partial, "no_progress");
+        return;
     }
     bool source_done = false;
     bool first_read = true; // this slice's first read of the source: the one a missed read of the last slice is asked again by
@@ -2441,6 +2457,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     s.next.prior_not_attempted = s.not_attempted;
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
+        s.next.stalls = unmoved(s.next, s.next_index, cur) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             ans.trailer("internal_error", "cursor_unavailable", cur.sequence);

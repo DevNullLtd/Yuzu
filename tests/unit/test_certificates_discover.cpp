@@ -3071,6 +3071,99 @@ TEST_CASE("discover slices: an interrupted chunk ends the slice where it says, a
     CHECK(col(none.rows[0])[4] == "no_progress");
 }
 
+namespace {
+
+/// A source whose read the action's stop always cuts where it began, except at the reads named in `moves`: those end at a
+/// position of their own. Every read of it is counted in `reads`.
+cd::Source cut_source(int& reads, std::set<int> moves = {}) {
+    cd::Source src;
+    src.id = "fake:cut";
+    src.kind = "machine";
+    src.read = [&reads, moves = std::move(moves)](const std::string& position, std::size_t, std::size_t) {
+        ++reads;
+        cd::Chunk c;
+        c.finished = false;
+        c.interrupted = true;
+        c.end_position = moves.contains(reads) ? "moved-" + std::to_string(reads) : position;
+        return c;
+    };
+    return src;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: three slices that move nothing end their source on the fourth, and the next source is read",
+          "[certificates_discover][interrupted]") {
+    int reads = 0;
+    FakeStore b = store_of("b", 2);
+    std::vector<cd::Source> plan = {cut_source(reads), keyed("fake:next", "machine", b)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    std::string cursor;
+    for (int call = 1; call <= 3; ++call) { // fails without the stall count: the source is cut for ever
+        const Answer a = run(env, request_of(cursor.empty() ? std::map<std::string, std::string>{} : std::map<std::string, std::string>{{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        CHECK(a.count("cert") == 0);
+        CHECK(reads == call);
+        CHECK(cd::decode_cursor(cursor, test_key())->key == "fake:cut");
+        CHECK(cd::decode_cursor(cursor, test_key())->stalls == call);
+    }
+    const Answer fourth = run(env, request_of({{"cursor", cursor}}));
+    CHECK(reads == 3); // the fourth slice read nothing of it
+    CHECK(fourth.count("cert") == 2); // and read the next source
+    const auto cov = coverage_by_source(fourth);
+    REQUIRE(cov.contains("fake:cut"));
+    CHECK(cov.at("fake:cut")[1] == "partial");
+    CHECK(cov.at("fake:cut")[2] == "no_progress");
+    CHECK(fourth.cursor().empty());
+    CHECK(fourth.result.slice_gap);
+}
+
+TEST_CASE("discover slices: a slice that moved the position resets the stall count", "[certificates_discover][interrupted]") {
+    int reads = 0;
+    std::vector<cd::Source> plan = {cut_source(reads, {3})}; // the third read ends at a position of its own
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    std::string cursor;
+    std::vector<int> stalls;
+    for (int call = 1; call <= 6; ++call) {
+        const Answer a = run(env, request_of(cursor.empty() ? std::map<std::string, std::string>{} : std::map<std::string, std::string>{{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        stalls.push_back(cd::decode_cursor(cursor, test_key())->stalls);
+    }
+    CHECK(stalls == std::vector<int>{1, 2, 0, 1, 2, 3}); // the moved read is the third
+    const Answer last = run(env, request_of({{"cursor", cursor}}));
+    CHECK(reads == 6);
+    CHECK(coverage_by_source(last).at("fake:cut")[2] == "no_progress");
+}
+
+TEST_CASE("discover slices: a slice with no time counts as one that moved nothing", "[certificates_discover][interrupted]") {
+    int reads = 0;
+    FakeStore b = store_of("b", 1);
+    std::vector<cd::Source> plan = {cut_source(reads), keyed("fake:next", "machine", b)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.stop = [] { return true; }; // no slice has any time: nothing is read
+    std::string cursor;
+    for (int call = 1; call <= 3; ++call) {
+        const Answer a = run(env, request_of(cursor.empty() ? std::map<std::string, std::string>{} : std::map<std::string, std::string>{{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        CHECK(cd::decode_cursor(cursor, test_key())->stalls == call);
+    }
+    const Answer fourth = run(env, request_of({{"cursor", cursor}}));
+    CHECK(reads == 0);
+    const auto cov = coverage_by_source(fourth);
+    REQUIRE(cov.contains("fake:cut"));
+    CHECK(cov.at("fake:cut")[2] == "no_progress");
+    REQUIRE_FALSE(fourth.cursor().empty()); // still no time: the cursor stands in the next source, with nothing counted
+    const auto stands = cd::decode_cursor(fourth.cursor(), test_key());
+    CHECK(stands->key == "fake:next");
+    CHECK(stands->stalls == 0);
+}
+
 TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer or status step changes neither",
           "[certificates_discover]") {
     int trailers = 0, statuses = 0;
