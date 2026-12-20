@@ -148,6 +148,12 @@ std::optional<int64_t> free_disk_bytes(const std::filesystem::path& store,
 
 /// What the worker keeps between ticks, in memory only. The boundary is built on the first tick that
 /// needs it, so a throw while building it is contained by the worker like any other tick failure.
+/// The latest baseline step's note, shared between the plugin and the worker's tick. A cell of its own, so the plugin
+/// makes no shared atomic flag (the bounded-call gate reserves that for agent-core's cancel flags).
+struct NoteCell {
+    std::atomic<imprint::BaselineNote> value{imprint::BaselineNote::starting};
+};
+
 struct BaselineRun {
     std::optional<std::vector<std::string>> store_dirs;
     imprint::StepState step;
@@ -319,7 +325,7 @@ private:
         steps_ = make_steps(); // the steps of this load are not the latched ones
         lookups_->close();
         lookups_ = std::make_shared<imprint::LookupQueue>();
-        note_ = std::make_shared<std::atomic<imprint::BaselineNote>>(imprint::BaselineNote::starting);
+        note_ = std::make_shared<NoteCell>();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -335,7 +341,7 @@ private:
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
             [db = db_, steps = steps_, note = note_, lookups = lookups_, run = std::make_shared<BaselineRun>()](
                 const imprint::TickEnv& env) {
-                return run_baseline_tick(*db, *run, *steps, *note, *lookups, env);
+                return run_baseline_tick(*db, *run, *steps, note->value, *lookups, env);
             },
             imprint::kTickInterval);
     }
@@ -496,7 +502,7 @@ private:
     int do_status(yuzu::CommandContext& ctx) {
         std::shared_ptr<imprint::ImprintDb> db;
         std::shared_ptr<imprint::StepFlags> steps;
-        std::shared_ptr<std::atomic<imprint::BaselineNote>> note;
+        std::shared_ptr<NoteCell> note;
         {
             std::lock_guard lock(mu_);
             db = db_;
@@ -507,7 +513,7 @@ private:
             return finish_answer(ctx, imprint::status_failed("store_unavailable"), "store_unavailable");
         const auto snapshot = db->answer_snapshot({}, imprint::AnswerRead{.seen_exclusions = true});
         imprint::StatusFacts facts;
-        facts.note = note->load();
+        facts.note = note->value.load();
         if (snapshot) {
             facts.state = db->indexing_state_now(snapshot->settings, free_disk_bytes(db->path(), steps->shutdown_flag()));
             const auto bytes = db->storage_bytes();
@@ -557,8 +563,7 @@ private:
     std::shared_ptr<imprint::ImprintDb> db_;
     std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
-    std::shared_ptr<std::atomic<imprint::BaselineNote>> note_{
-        std::make_shared<std::atomic<imprint::BaselineNote>>(imprint::BaselineNote::starting)};
+    std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
     /// The lookups waiting for the worker; one queue to a load, closed when the load ends.
     std::shared_ptr<imprint::LookupQueue> lookups_{std::make_shared<imprint::LookupQueue>()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
