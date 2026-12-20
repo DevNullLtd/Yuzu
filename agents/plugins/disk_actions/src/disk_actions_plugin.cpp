@@ -120,7 +120,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "partitions",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition}",
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,dm/uuid,slaves}",
          "one row per block device that has a partition number, and per device-mapper partition map "
          "(uuid part<N>-, listed under its one underlying device; one with none or several "
          "underlying devices has disk '-' and constrains the answer), with its disk, size, the "
