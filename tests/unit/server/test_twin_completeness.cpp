@@ -65,13 +65,16 @@ namespace {
 //  - `list_outbound_connections` and `get_outbound_connection` (REST twins
 //    GET /api/v1/outbound/connections[/{id}]): the same reason. The owner of the outbound REST
 //    engine work approved both names on 2026-12-18, recorded on #6700.
-// The change that lands #6700's row shape deletes all seven names and lowers the cap back to 0.
-const std::set<std::string> kLedgerBackfill{"export_crypto_cbom", "list_crypto_widgets",
-                                            "set_crypto_dashboard_layout",
-                                            "list_hardware_ci_records", "list_device_removals",
-                                            "list_outbound_connections",
-                                            "get_outbound_connection"};
-constexpr std::size_t kLedgerBackfillCap = 7;
+//  - `submit_outbound_request`, `list_outbound_requests` and `get_outbound_request` (REST twins
+//    POST and GET /api/v1/outbound/requests and GET /api/v1/outbound/requests/{id}): the same
+//    reason, v1-only routes with no legal ledger row yet.
+// The change that lands #6700's row shape deletes all ten names and lowers the cap back to 0.
+const std::set<std::string> kLedgerBackfill{
+    "export_crypto_cbom",       "list_crypto_widgets",     "set_crypto_dashboard_layout",
+    "list_hardware_ci_records", "list_device_removals",    "list_outbound_connections",
+    "get_outbound_connection",  "submit_outbound_request", "list_outbound_requests",
+    "get_outbound_request"};
+constexpr std::size_t kLedgerBackfillCap = 10;
 
 // Registry tools with no kExpectedTwins row yet. discover_routes is ledgered (settings.json) but
 // its gate is not pinned in the twin table. Shrink-only: delete the entry when the row lands.

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "outbound_request.hpp"
+#include "outbound_request_types.hpp"
 
 namespace yuzu {
 class MetricsRegistry;
@@ -41,9 +42,6 @@ class PgPool;
 }
 
 namespace yuzu::server::outbound {
-
-/// Most requests one list_by_state or expire_due call returns.
-inline constexpr std::size_t kMaxRequestPage = 1000;
 
 class OutboundRequestStore {
 public:
@@ -79,6 +77,35 @@ public:
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
                                                                    std::size_t limit) const;
     [[nodiscard]] Result<QueueCounts> count_queue() const;
+
+    /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
+    /// that match `filter`, after `after` when given. Never variables. The rows and the cursor
+    /// use the same millisecond-truncated creation time, so a page boundary never repeats or
+    /// skips a row. An unreadable row fails the whole call (DbError), as for `get`.
+    [[nodiscard]] Result<ListPage>
+    list(const ListFilter& filter, const std::optional<ListCursor>& after, std::size_t limit) const;
+
+    /// Read-only: the request stored under (`namespace_key`, `caller_key`), or nullopt. Takes no
+    /// lock and writes nothing; the answer can be out of date by the time the caller acts on it.
+    [[nodiscard]] Result<std::optional<KeyHit>> find_by_key(const Sha256Digest& namespace_key,
+                                                            std::string_view caller_key) const;
+
+    /// Read-only: would a new request of `body_bytes` rendered bytes from `submitter` fit under
+    /// the global and per-submitter caps now? QueueFull when not. Advisory (no lock): `enqueue`
+    /// decides.
+    [[nodiscard]] Result<bool> has_room(std::string_view submitter, std::int32_t body_bytes) const;
+
+    /// Sets `submit_audit_owed` of a request, in any state, so the reconciler writes its submit
+    /// success row. `enqueue` already sets it in the insert of a new request, so this is only
+    /// needed to raise it again. It is a column of its own: the sender's `audit_owed` flag and its
+    /// attempt guard are never read or changed by it or by mark_submit_audit_written. false when
+    /// the flag is set already or no row has that id. Not fenced: it only raises a flag.
+    [[nodiscard]] Result<bool> mark_audit_owed(std::string_view id);
+
+    /// Clears `submit_audit_owed` once the submit success row is stored (by the enqueue service or
+    /// the reconciler). false when it was not set. Not fenced: it only lowers a flag, and touches
+    /// no other column.
+    [[nodiscard]] Result<bool> mark_submit_audit_written(std::string_view id);
 
     /// Moves up to `limit` pending or retry_wait requests whose `expires_at` has passed to
     /// `expired` (reason `expired_unsent`, or the stored reason while `audit_owed` is set) and
@@ -133,9 +160,9 @@ public:
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
     /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
     [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
-    /// Up to `limit` (at most kMaxRequestPage) requests whose outcome audit row is owed, oldest
-    /// first: not `sending`, and last changed at least `min_age` ago by the database's clock.
-    /// Never with variables. A row the checked parser refuses is counted, not returned.
+    /// Up to `limit` (at most kMaxRequestPage) requests with an audit row owed (either flag),
+    /// oldest first: not `sending`, and last changed at least `min_age` ago by the database's
+    /// clock. Never with variables. A row the checked parser refuses is counted, not returned.
     [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
                                                         std::chrono::seconds min_age) const;
 

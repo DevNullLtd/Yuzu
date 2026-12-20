@@ -1361,6 +1361,22 @@ TEST_CASE("outbound sender submitter check: holds_active_administrator_grant ans
     }
 }
 
+TEST_CASE("outbound sender submitter check: account_is_active answers by the active-only account "
+          "predicate",
+          "[pg][auth_db][lifecycle_guard][outbound_sender]") {
+    ManagerFx f;
+    seed(f.db, "live_user", Role::user);
+    CHECK(f.mgr.account_is_active("live_user") == std::optional<bool>{true});
+    CHECK(f.mgr.account_is_active("nobody") == std::optional<bool>{false});
+    exec_raw(f.db.pool(), "UPDATE auth.users SET is_active = FALSE WHERE username = $1",
+             {"live_user"});
+    CHECK(f.mgr.account_is_active("live_user") == std::optional<bool>{false});
+    yuzu::test::SqlFault accounts(f.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
+                                  "ALTER TABLE auth.users_gone RENAME TO users");
+    accounts.arm();
+    CHECK_FALSE(f.mgr.account_is_active("live_user").has_value());
+}
+
 TEST_CASE("lifecycle guard: both guarded transactions run under the lock and idle-in-transaction "
           "bounds, transaction-locally",
           "[pg][auth_db][lifecycle_guard]") {

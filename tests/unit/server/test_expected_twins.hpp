@@ -124,9 +124,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // #2146: the Actions lens twin (GET /api/v1/hardware/{id}/actions): the route's first gate is
     // the scoped Inventory:Read, the handler also decides the scoped Execution:Execute.
     {"list_device_actions", "Inventory", "Read", true},
-    // #2146 PR D: the two per-device DEX echo read twins (POST /api/v1/dex/devices/{id}/perf-live and
-    // /procperf-live): the route's first gate is the scoped GuaranteedState:Read, the handler also decides
-    // the scoped Execution:Execute.
+    // #2146 PR D: the two per-device DEX echo read twins (POST /api/v1/dex/devices/{id}/perf-live
+    // and /procperf-live): the route's first gate is the scoped GuaranteedState:Read, the handler
+    // also decides the scoped Execution:Execute.
     {"get_dex_device_perf_live", "GuaranteedState", "Read", true},
     {"get_dex_device_procperf_live", "GuaranteedState", "Read", true},
     // #4035: the 8 genuinely-new REST+MCP twins from the same issue.
@@ -261,8 +261,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"query_software_components", "Inventory", "Read", true},
     {"get_software_sync_status", "Execution", "Read", true},
     // The file search job twins, pinned against file_search_job_routes.cpp. All four REST routes
-    // gate on Execution:Execute through perm_fn; the two reads are declared (Execution, Read) so the
-    // supervised tier asks no ticket for them, and the handler checks Execution:Execute itself.
+    // gate on Execution:Execute through perm_fn; the two reads are declared (Execution, Read) so
+    // the supervised tier asks no ticket for them, and the handler checks Execution:Execute itself.
     {"create_file_search_job", "Execution", "Execute", false},
     {"cancel_file_search_job", "Execution", "Execute", false},
     {"get_file_search_job", "Execution", "Read", true},
@@ -279,8 +279,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // The bulk CI page, pinned against GET /api/v1/hardware-ci (hardware_routes.cpp): the same
     // Inventory:Read gate through fleet_read_fn.
     {"list_hardware_ci_records", "Inventory", "Read", true},
-    // The device removals feed, pinned against GET /api/v1/inventory/removals (hardware_routes.cpp):
-    // the same Inventory:Read gate through fleet_read_fn, global read only.
+    // The device removals feed, pinned against GET /api/v1/inventory/removals
+    // (hardware_routes.cpp): the same Inventory:Read gate through fleet_read_fn, global read only.
     {"list_device_removals", "Inventory", "Read", true},
     // Seam PR2: list_quarantined_devices, pinned against GET /api/v1/quarantine
     // (rest_api_v1.cpp): the same Security:Read gate through require_fleet_read.
@@ -296,8 +296,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_crypto_dashboard_layout", "Infrastructure", "Read", true},
     {"set_crypto_dashboard_layout", "Infrastructure", "Write", false},
     {"get_crypto_ca_stats", "Inventory", "Read", true},
-    // Runtime configuration: GET/PUT /api/v1/config gate on Infrastructure Read/Write, as the legacy
-    // /api/config routes do. The per-key administrator-only refusal is config::write_refusal's.
+    // Runtime configuration: GET/PUT /api/v1/config gate on Infrastructure Read/Write, as the
+    // legacy /api/config routes do. The per-key administrator-only refusal is
+    // config::write_refusal's.
     {"get_runtime_config", "Infrastructure", "Read", true},
     {"set_runtime_config", "Infrastructure", "Write", false},
     // DEX score policy (#6087): twins of GET/PUT/DELETE /api/v1/dex/score-policy. reset is the
@@ -328,6 +329,12 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // no tool that changes a connection.
     {"list_outbound_connections", "OutboundConnection", "Read", true},
     {"get_outbound_connection", "OutboundConnection", "Read", true},
+    // The outbound request surface (PR 1.8): twins of POST and GET
+    // /api/v1/outbound/requests[/{id}]. The submit is Execute, which makes it a write tool and, at
+    // the supervised tier, approval-gated.
+    {"submit_outbound_request", "OutboundRequest", "Execute", false},
+    {"list_outbound_requests", "OutboundRequest", "Read", true},
+    {"get_outbound_request", "OutboundRequest", "Read", true},
 };
 
 } // namespace yuzu::server::twin_table
