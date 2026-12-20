@@ -43,10 +43,19 @@ struct ProcessInfo {
     std::string exec_path;
 };
 
-/**
- * Enumerate all running processes on the current host.
- * Returns an empty vector on unsupported platforms or on failure.
- */
+/// One enumeration and the code of the call that starts it. A non-zero `error` means that call
+/// failed and `processes` is empty: errno on Linux and macOS, GetLastError on Windows. An
+/// unsupported platform reports 0 and no process.
+struct ProcessEnumeration {
+    std::vector<ProcessInfo> processes;
+    int error{0};
+};
+
+/// Enumerate all running processes on the current host, with the error of the call that starts
+/// the enumeration.
+YUZU_EXPORT ProcessEnumeration enumerate_processes_checked();
+
+/// The processes of enumerate_processes_checked() alone: a failure reads as an empty vector.
 YUZU_EXPORT std::vector<ProcessInfo> enumerate_processes();
 
 namespace detail {

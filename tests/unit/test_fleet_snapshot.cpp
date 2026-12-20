@@ -518,3 +518,12 @@ TEST_CASE("parse_proc_status: a stream that throws part-way keeps what parsed", 
 }
 
 #endif // __linux__ || __APPLE__
+
+// One real listing: the failure branches need an injected seam the enumerator does not have.
+TEST_CASE("enumerate_processes_checked: a real listing has no error and holds a process",
+          "[echo][fleet][procread]") {
+    const auto listing = yuzu::agent::enumerate_processes_checked();
+    CHECK(listing.error == 0);
+    CHECK_FALSE(listing.processes.empty());
+    CHECK_FALSE(yuzu::agent::enumerate_processes().empty());
+}
