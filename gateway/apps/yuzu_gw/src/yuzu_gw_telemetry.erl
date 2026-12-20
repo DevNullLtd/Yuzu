@@ -65,7 +65,6 @@
     [yuzu, gw, guardian, signal_sent],
     [yuzu, gw, guardian, signal_not_sent],
     [yuzu, gw, guardian, signal_reply_dropped],
-    [yuzu, gw, guardian, brake_unrecorded],
     [yuzu, gw, guardian, signal_unanswered],
     [yuzu, gw, guardian, owed_dropped],
     [yuzu, gw, guardian, hold_acked],
@@ -371,7 +370,7 @@ handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Conf
 
 %% Guardian side-channel forwarding (the hold, yuzu_gw_upstream). `forward_accepted`
 %% counts a forward admitted to the hold table; every admitted forward ends as
-%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, server_rejecting, crashed: handed back to the agent,
+%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, crashed: handed back to the agent,
 %% which can send it again only if it keeps its own copy, the agent half of this work) or `forward_lost` (reason rejected, no_custody: gone) or is still
 %% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
 %% admission is counted too, but was never accepted: queue_full, bytes_full,
@@ -459,12 +458,6 @@ handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config
     prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
                            N);
-
-%% The INVALID_ARGUMENT brake's window was full with no entry of the answer's own kind to replace,
-%% and the answer could not be recorded (yuzu_gw_guardian_brake), by the kind of answer.
-handle_event([yuzu, gw, guardian, brake_unrecorded], #{count := N}, Meta, _Config) ->
-    prometheus_counter:inc(yuzu_gw_guardian_brake_unrecorded_total,
-                           [closed(maps:get(kind, Meta, unknown), guardian_brake_unrecorded_kinds())], N);
 
 handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
@@ -901,7 +894,6 @@ guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming].
-guardian_brake_unrecorded_kinds() -> [rejected, delivered].
 guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
 guardian_replay_answers() -> [done, unclean, busy].
 
@@ -1136,7 +1128,7 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_accepted_total},
             {labels, []},
             {help, "Guardian drift-event forwards admitted to the gateway's hold. "
-                   "Each ends as delivered, returned (ttl, attempts, poison, server_rejecting, crashed), lost "
+                   "Each ends as delivered, returned (ttl, attempts, poison, crashed), lost "
                    "(rejected, no_custody) or is still held: accepted = delivered + held + "
                    "returned + lost over those reasons. A refusal at admission is "
                    "counted too, but was never accepted"}]},
@@ -1162,12 +1154,7 @@ metric_specs() ->
                    "while other agents' forwards were delivered after the entry's first "
                    "failed try: the gateway's inference that the report itself is the "
                    "problem; the agent is owed, so it is not a loss by itself, but for an agent "
-                   "that keeps no copy it is as gone as any returned report), server_rejecting "
-                   "(the server answered INVALID_ARGUMENT to at least three agents and a quarter of "
-                   "those that answered in the last minute, which is read as a fault of the server "
-                   "and not of the reports; while that lasts such an answer is returned, and one "
-                   "agent's reports at most 1152 times until it has had no return for 30 to 60 "
-                   "minutes, and then lost as rejected) and crashed (the send's worker died, or "
+                   "that keeps no copy it is as gone as any returned report) and crashed (the send's worker died, or "
                    "this process restarted with the send in flight, twice over), which "
                    "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
                    "(one agent's entries or its share of the bytes; one source address's share "
@@ -1216,13 +1203,6 @@ metric_specs() ->
             {help, "The signals counted in yuzu_gw_guardian_signal_sent_total that the "
                    "gateway had already sent to that agent in the same owed period: a "
                    "second or later hold, a replay sent again after the agent was silent"}]},
-        {counter, [
-            {name, yuzu_gw_guardian_brake_unrecorded_total},
-            {labels, [kind]},
-            {help, "Guardian forward answers the INVALID_ARGUMENT brake could not record because "
-                   "its window was full and held no entry of the answer's own kind to replace, by "
-                   "kind: rejected or delivered. Not 0 means the node answers more agents in a "
-                   "minute than the brake holds"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_not_sent_total},
             {labels, [reason]},
@@ -1294,9 +1274,7 @@ metric_specs() ->
                    "stopping), breaker (the circuit breaker is open, or half open with no "
                    "recent Guardian delivery), no_recent_success (no upstream call succeeded in "
                    "the last 30 s), shared_failure (several agents fail with no delivery "
-                   "after them: one probe replay every 30 s), server_rejecting (at least three agents and a quarter of those that "
-                   "answered in the last minute were answered INVALID_ARGUMENT: one probe replay "
-                   "every 30 s until two agents have a report the gateway returned accepted), no_table (no hold table). "
+                   "after them: one probe replay every 30 s), no_table (no hold table). "
                    "Sampled once a second"}]},
         {gauge, [
             {name, yuzu_gw_guardian_sessions_without_peer_key},
@@ -2139,8 +2117,6 @@ seed_metrics() ->
     [prometheus_counter:inc(C, [atom_to_binary(S, utf8)], 0)
      || C <- [yuzu_gw_guardian_signal_sent_total, yuzu_gw_guardian_signal_resent_total],
         S <- guardian_signals()],
-    [prometheus_counter:inc(yuzu_gw_guardian_brake_unrecorded_total, [atom_to_binary(K, utf8)], 0)
-     || K <- guardian_brake_unrecorded_kinds()],
     [prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_signal_not_sent_reasons()],
     [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)

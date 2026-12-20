@@ -59,7 +59,7 @@
 %% the balance accepted = delivered + held + returned + lost keeps its terms. They owe nothing:
 %% there is no copy to ask for.
 -type reason() :: ttl | attempts | crashed | queue_full | bytes_full | agent_full |
-                  peer_full | poison | server_rejecting | rejected | too_large | unavailable |
+                  peer_full | poison | rejected | too_large | unavailable |
                   no_custody | no_custody_refused.
 -type counter() :: returned | lost.
 -type disposition() :: #{counter := counter(), owed := boolean(), after_acceptance := boolean()}.
@@ -74,7 +74,6 @@
     {agent_full,  returned, true,  false},
     {peer_full,   returned, true,  false},
     {poison,      returned, true,  true},
-    {server_rejecting, returned, true, true},
     {rejected,    lost,     false, true},
     {too_large,   lost,     false, false},
     {unavailable, lost,     false, false},

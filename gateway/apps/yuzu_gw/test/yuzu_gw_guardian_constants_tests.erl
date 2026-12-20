@@ -25,19 +25,6 @@ the_values_are_pinned_test() ->
     ?assertEqual(384, C:min_per_agent_entries()),
     ?assertEqual(600000, C:backoff_max_ms()),
     ?assertEqual(30000, C:backoff_base_ms()),
-    %% the brake: the per-agent return cap (3 returns of each of the tail's 384 reports) is the loop
-    %% bound; the per-report cap of 3 is paused while it is ON and only sizes it; one bound for its
-    %% three maps, clamped to an eighth of the hold's bytes a map at 150 B an entry
-    ?assertEqual(1152, C:invalid_returns_per_agent()),
-    ?assertEqual(3, C:invalid_returns_per_report()),
-    ?assertEqual(3 * C:tail_entries(), C:invalid_returns_per_agent()),
-    ?assertEqual(250000, C:invalid_tracked_max()),
-    ?assertEqual(150, C:invalid_entry_bytes()),
-    ?assertEqual(8, C:invalid_budget_share()),
-    ?assertEqual(3600000, C:invalid_return_memory_ms()),
-    ?assertEqual(3, C:invalid_burst_agents()),
-    ?assertEqual(60000, C:invalid_burst_ms()),
-    ?assertEqual({1, 4}, C:invalid_burst_fraction()),
     ?assertEqual(<<"gwg-">>, C:id_prefix()),
     ?assertEqual({<<"held">>, <<"done">>, <<"busy">>}, C:reply_words()),
     ?assertEqual({<<"hold">>, <<"replay">>}, C:signal_actions()),

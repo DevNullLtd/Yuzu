@@ -138,7 +138,7 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
 
--export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, frame_fingerprint/1, take/1, release/2, delete/1,
+-export([note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
          ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
@@ -496,16 +496,6 @@ origin(Seq) ->
         Session -> {ok, #{session => Session, peer => ets:lookup_element(?TABLE, Seq, 9)}}
     catch
         error:badarg -> gone
-    end.
-
-%% @doc A fingerprint of the frame of the entry Seq (the same report sent again has the same one),
-%% or `undefined' when the entry is gone. It reads the frame, so it is for the rare paths only.
--spec frame_fingerprint(pos_integer()) -> binary() | undefined.
-frame_fingerprint(Seq) ->
-    try ets:lookup_element(?TABLE, Seq, 3) of
-        Frame -> yuzu_gw_guardian_brake:report_fingerprint(Frame)
-    catch
-        error:badarg -> undefined
     end.
 
 %%--------------------------------------------------------------------

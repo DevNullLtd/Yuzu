@@ -72,12 +72,8 @@
 %%%       (the decoder reads an absent field as false, so only a test double can
 %%%       reach the classifier with no field; every server success path must set it)
 %%%     INVALID_ARGUMENT (status 3) or a local encode
-%%%       error                                             lost, reason rejected; while the
-%%%       (ONLY these: see "The server contract (PR 3)" below)  brake is ON (yuzu_gw_guardian_brake)
-%%%                                                         an INVALID_ARGUMENT report is returned
-%%%                                                         (server_rejecting; an agent at most 1152
-%%%                                                         times until it has had no return for 30
-%%%                                                         to 60 minutes, then lost)
+%%%       error                                             lost, reason rejected
+%%%       (ONLY these: see "The server contract (PR 3)" below)
 %%%     transport failure (refused, lost connection,
 %%%       stream limit, UNAVAILABLE, RESOURCE_EXHAUSTED)    held again; TTL only
 %%%     a timeout (DEADLINE_EXCEEDED), or an answered
@@ -127,12 +123,12 @@
 %%%   failure on it) does not halve it: that endpoint's breaker owns it.
 %%%   Counters: every end other than delivery is a give-up, counted by
 %%%   yuzu_gw_guardian:give_up/2 on the counter its reason has in the give-up table
-%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, server_rejecting, crashed, and the
+%%%   (yuzu_gw_guardian): `returned' (ttl, attempts, poison, crashed, and the
 %%%   refusals queue_full, bytes_full, agent_full, peer_full: handed back to the agent, which
 %%%   sends it again only if it keeps its own copy) or `lost' (rejected, too_large, unavailable,
 %%%   and no_custody, no_custody_refused for an agent that proved it keeps no copy). accepted
 %%%   (admitted) = delivered + held + the give-ups after acceptance (ttl, attempts, poison,
-%%%   server_rejecting, crashed returned; rejected, no_custody lost). A refused admission
+%%%   crashed returned; rejected, no_custody lost). A refused admission
 %%%   (queue_full, bytes_full, agent_full, peer_full, too_large, unavailable, no_custody_refused)
 %%%   is counted too but was never accepted.
 %%%   `poison' is the retirement label of an entry the fleet shows to be the problem (see
@@ -1134,9 +1130,7 @@
     gweak = #{} :: #{pos_integer() => true},
     %% What the signal tick keeps between ticks (memory only; see yuzu_gw_guardian_signal):
     %% the replays in the air, the holds' stamps and the agents' silent counts.
-    gsig = yuzu_gw_guardian_signal:new() :: yuzu_gw_guardian_signal:state(),
-    %% The brake on INVALID_ARGUMENT (memory only; yuzu_gw_guardian_brake).
-    ginval = yuzu_gw_guardian_brake:new() :: yuzu_gw_guardian_brake:mem()
+    gsig = yuzu_gw_guardian_signal:new() :: yuzu_gw_guardian_signal:state()
 }).
 
 %%%===================================================================
@@ -1894,7 +1888,6 @@ init_state(ClusterId) ->
         gq              = yuzu_gw_guardian_queue:new(),
         gwin_max        = GuardianLimit,
         gwin            = GuardianLimit,
-        ginval          = yuzu_gw_guardian_brake:new(brake_max()),
         cluster_id      = ClusterId,
         unacked_base_ms = UnackedBase,
         unacked_max_ms  = UnackedMax,
@@ -2855,8 +2848,7 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
                 #{}, [],                            %% gfirst, gdeliv
                 undefined,                          %% gowed_swept_ms
                 #{},                                %% gweak
-                yuzu_gw_guardian_signal:new(),      %% gsig
-                yuzu_gw_guardian_brake:new(brake_max())],  %% ginval
+                yuzu_gw_guardian_signal:new()],     %% gsig
     Missing = record_info(size, state) - tuple_size(State),
     case Missing > 0 andalso Missing =< length(Defaults) of
         true  -> settle_upgraded(list_to_tuple(tuple_to_list(State) ++
@@ -2964,7 +2956,7 @@ redact_state(#state{replay_queue = Queue, recent_replays = Recent,
     (maps:without([replay_queue, recent_replays, notify_pending, notify_probe,
                    replay_pids, replay_walk, notify_pids, settle_waiters, notify_unacked,
                    notify_unacked_ready, notify_unacked_pids, notify_unacked_cancelled,
-                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak, gsig, ginval],
+                   guardian_pids, gq, gfails, gtimer, gfirst, gdeliv, gweak, gsig],
                   Fields))#{
         guardian_inflight => map_size(GPids),
         guardian_held => guardian_index_size(maps:get(gq, Fields, undefined)),
@@ -4637,80 +4629,23 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
     case classify_guardian_result(Result) of
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
-            %% the report's fingerprint is read before its entry is deleted, and only when some
-            %% report has a return count to clear (a delivery must not copy a frame out of the hold)
-            Fp = delivered_fingerprint(Seq, State#state.ginval),
             State1 = guardian_leave(AgentId, Seq, delivered, State),
-            Mem = State1#state.ginval,
-            Mem1 = yuzu_gw_guardian_brake:answer_delivered(AgentId, Fp, Now, Mem),
-            note_brake_unrecorded(Mem, Mem1),
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
-                         gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv),
-                         ginval = Mem1};
+                         gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
         {retire, rejected} ->
+            %% The one terminal (plan v3 section 8 decision 4): INVALID_ARGUMENT or a local encode
+            %% error ends the report as lost{rejected}, counted, with the rate-limited WARN of
+            %% log_guardian_failure/2. The gateway holds no memory of rejections and does not
+            %% read a run of them as a server fault: mass rejection is not defended here, and the
+            %% server answers INVALID_ARGUMENT on this call only once PR 3's gate is met (design
+            %% doc 7.4).
             log_guardian_failure(AgentId, Result),
-            guardian_rejected(AgentId, Seq, Result, Now, State);
+            guardian_lost(AgentId, Seq, rejected, State);
         {retry, Reason, Kind} ->
             log_guardian_failure(AgentId, Result),
             guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
                            guardian_endpoint_local(Reason, Info, State), State)
     end.
-
-%% The one bound of the brake's three maps (yuzu_gw_guardian_brake:bound/2): the larger of its
-%% default and the hold's own entry cap, clamped to the hold's byte budget.
-brake_max() ->
-    #{max := Entries, max_bytes := Bytes} = yuzu_gw_guardian_store:limits(),
-    yuzu_gw_guardian_brake:bound(Entries, Bytes).
-
-delivered_fingerprint(Seq, Mem) ->
-    case yuzu_gw_guardian_brake:returns_tracked(Mem) of
-        0 -> undefined;
-        _ -> yuzu_gw_guardian_store:frame_fingerprint(Seq)
-    end.
-
-%% An answer the brake could not record is counted, by kind.
-note_brake_unrecorded(Before, After) ->
-    #{rejected := R0, delivered := D0} = yuzu_gw_guardian_brake:unrecorded(Before),
-    #{rejected := R1, delivered := D1} = yuzu_gw_guardian_brake:unrecorded(After),
-    [telemetry:execute([yuzu, gw, guardian, brake_unrecorded], #{count => N}, #{kind => Kind})
-     || {Kind, N} <- [{rejected, R1 - R0}, {delivered, D1 - D0}], N > 0],
-    ok.
-
-%% A report the server rejected as invalid (plan v3 section 8 decision 4, with the owner's brake of
-%% 2026-12-17 and its latch of 2026-12-19). A local encode error is the report's own: lost{rejected},
-%% never part of the brake. INVALID_ARGUMENT is lost{rejected} too, EXCEPT while the brake is ON
-%% (yuzu_gw_guardian_brake: turned ON when, among the agents that answered in the last minute, at
-%% least three and a quarter of them have INVALID_ARGUMENT as their latest answer, and then kept ON
-%% until two agents have a report the brake returned accepted): then the report is returned and its agent
-%% owed (reason `server_rejecting'). Only the per-agent cap bounds the loop: one agent is returned at
-%% most 1152 times until it has had no return for 30 to 60 minutes, and then its reports are lost.
-%% The replay gate is a probe (one replay per 30 s) while it stays ON. The reports lost before it
-%% was ON were each refused on their own and are counted lost{rejected}: the verdict is not held
-%% back. Until an agent build that keeps a copy is released, an agent recorded as keeping none ends a
-%% brake-returned report as lost{no_custody} (yuzu_gw_guardian:give_up/4): the brake then changes the
-%% label and the replay gate, not the outcome. A full map of report keys does not lose a report: only
-%% the agent's own count does.
-guardian_rejected(AgentId, Seq, {error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _}}, Now,
-                  #state{ginval = Mem} = State) ->
-    Fp = yuzu_gw_guardian_store:frame_fingerprint(Seq),
-    {Reason, Mem1} = yuzu_gw_guardian_brake:answer_invalid(AgentId, Fp, Now, Mem),
-    note_brake_unrecorded(Mem, Mem1),
-    State1 = State#state{ginval = Mem1},
-    case Reason of
-        server_rejecting ->
-            yuzu_gw_safe_call:warn_limited(guardian_invalid_argument_burst,
-                "The server answered INVALID_ARGUMENT to Guardian forwards of ~b or more agents "
-                "and of at least a quarter of those that answered within ~b s: read as a server fault; "
-                "the reports are returned and their agents owed, and one replay is probed every 30 s "
-                "until the server accepts reports it had rejected, from two agents",
-                [yuzu_gw_guardian_constants:invalid_burst_agents(),
-                 yuzu_gw_guardian_constants:invalid_burst_ms() div 1000]),
-            guardian_lost(AgentId, Seq, server_rejecting, State1);
-        rejected ->
-            guardian_lost(AgentId, Seq, rejected, State1)
-    end;
-guardian_rejected(AgentId, Seq, _LocalError, _Now, State) ->
-    guardian_lost(AgentId, Seq, rejected, State).
 
 %% Whether a failed send is the fault of ONE endpoint, not of the server as a whole:
 %% a timeout that went to a known endpoint while another endpoint's breaker is closed
@@ -4916,7 +4851,7 @@ entry_origin(Seq) ->
 %%% The owed rows (yuzu_gw_guardian_store) follow the same disposition: only monotonic readings
 %%% are compared, in this VM, nothing is persisted (a node restart empties the rows and their
 %%% stamps together), and a pass is bounded by the number of agents (one row per agent), so no
-%%% cap on a pass is needed. Four things delete or end a row, each recorded in
+%%% cap on a pass is needed. Three clocks act on a row, each recorded in
 %%% docs/clock-guarded-retention.md:
 %%%   - every 30 s from the tick, sweep_owed/1 deletes a `settled' row whose last round began 30
 %%%     minutes ago (backoff memory; no other state is swept);
@@ -4926,11 +4861,7 @@ entry_origin(Seq) ->
 %%%     it); an `asked' row reaches this by its own timeout first, 60 to 180 s after its replay;
 %%%   - the ask timeout (60 s with no reply and no admitted report of the agent, 180 s at most) and
 %%%     the hold renewal (60 s) are retry clocks: they delete nothing and change a row only to
-%%%     `owed', never because of silence from a live session;
-%%%   - the brake (yuzu_gw_guardian_brake, memory only) keeps each agent's latest INVALID_ARGUMENT
-%%%     or delivered answer for 30 to 60 s (two generations of half a window) and a report's key and
-%%%     an agent's return count for 30 to 60 minutes after their last return, then forgets them; its
-%%%     ON/OFF latch is kept until a release (see the module); its three maps share one bound.
+%%%     `owed', never because of silence from a live session.
 %%% A row of a LIVE session is never deleted because of time or silence: it ends with a `done',
 %%% the session's end, a re-registration, or the settled sweep.
 %%% Single writer: not a concern; this process is the only deleter by sweep, and the
@@ -5081,15 +5012,12 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
 %%   3. some upstream call succeeded in the last 30 s, a heartbeat flush included (guardian_last_ok/1);
 %%   4. no failure is SHARED: no failing head classifies `none' (guardian_try_class/4). A head that
 %%      others deliver around (strong) or the only failing agent (weak) is that agent's own fault
-%%      and does not shut the gate for the node (perf-1, UP-28);
-%%   5. the server is not rejecting reports as invalid for several agents (the brake,
-%%      guardian_rejecting/2): turned ON when, among the agents that answered in the last minute,
-%%      at least three and a quarter of them were answered INVALID_ARGUMENT as their latest answer,
-%%      and kept ON until two agents have a report the brake returned accepted.
-%% When only condition 4 or 5 fails the gate is `probe': one replay in 30 s, so two failing agents on
+%%      and does not shut the gate for the node (perf-1, UP-28).
+%% When only condition 4 fails the gate is `probe': one replay in 30 s, so two failing agents on
 %% a quiet node cannot hold it shut by themselves (the probe's own delivery turns their heads
-%% strong) and a server that rejects every report is asked by one agent at a time. A rejecting
-%% server is reported ahead of a shared failure. A closed gate sends no replay; holds are not gated. Closed too without a hold table.
+%% strong). A closed gate sends no replay; holds are not gated. Closed too without a hold table.
+%% An INVALID_ARGUMENT answer is not a condition: it ends its own report (lost{rejected}) and
+%% leaves the gate as it was.
 -spec guardian_signal_gate(#state{}, integer()) ->
     {yuzu_gw_guardian_signal:gate(), yuzu_gw_guardian_signal:gate_reason()}.
 guardian_signal_gate(#state{mode = running} = State, Now) ->
@@ -5105,10 +5033,9 @@ guardian_signal_gate(#state{mode = running} = State, Now) ->
                         #{count := Held, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
                         #{max := Max, max_bytes := MaxBytes} = yuzu_gw_guardian_store:limits(),
                         Open = #{held => Held, bytes => Bytes, max => Max, max_bytes => MaxBytes},
-                        case {guardian_rejecting(State, Now), guardian_shared_failure(State)} of
-                            {true, _}      -> {Open#{probe => true}, server_rejecting};
-                            {false, true}  -> {Open#{probe => true}, shared_failure};
-                            {false, false} -> {Open, open}
+                        case guardian_shared_failure(State) of
+                            true  -> {Open#{probe => true}, shared_failure};
+                            false -> {Open, open}
                         end
                     catch error:badarg -> {closed, no_table}
                     end
@@ -5123,12 +5050,6 @@ guardian_gate_breaker(#state{cb_state = half_open, gdeliv = [{Ms, _Agent} | _]},
     Now - Ms =< ?GUARDIAN_HEALTHY_WINDOW_MS;
 guardian_gate_breaker(_State, _Now) ->
     false.
-
-%% Whether the brake is ON (yuzu_gw_guardian_brake): a latch, set by an INVALID_ARGUMENT answer and
-%% cleared by a delivery that shows the server accepts what it rejected. The replay of one agent
-%% every 30 s is the probe that shows whether it still rejects.
-guardian_rejecting(#state{ginval = Mem}, Now) ->
-    yuzu_gw_guardian_brake:active(Now, Mem).
 
 %% Whether any failing head's failure is shared (classifies `none'): the replay of one agent
 %% would not show the others' failures to be their own.

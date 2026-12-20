@@ -658,8 +658,8 @@ code_change_reads_the_configured_slow_phase() ->
     PreSlow = list_to_tuple(lists:sublist(tuple_to_list(Old1),
                                           field_index(unacked_slow_after_ms) - 1)),
     %% The four slow-phase fields, `eps' (#5648, appended after them) and every field appended
-    %% after `eps' (the Guardian hold's, gq .. gsig, and then the brake's ginval, and whatever is
-    %% appended next) are cut off. The count is derived from the record, not written down: the cut
+    %% after `eps' (the Guardian hold's, gq .. gsig, and whatever is appended next) are cut off.
+    %% The count is derived from the record, not written down: the cut
     %% runs from the first slow-phase field to the LAST field of the record (PreSlow below ends
     %% before the first slow-phase field, and the live tuple's size is the record's, asserted from
     %% the source), and `eps' sits between the slow phase and the hold. A field appended
@@ -670,7 +670,6 @@ code_change_reads_the_configured_slow_phase() ->
     ?assert(field_index(eps) < field_index(gq)),
     ?assert(field_index(gq) < field_index(gsig)),
     ?assert(field_index(gsig) =< Size),
-    ?assert(field_index(ginval) =< Size),
     ?assertEqual(field_index(unacked_slow_after_ms) - 1, tuple_size(PreSlow)),
     application:set_env(yuzu_gw, notify_unacked_slow_after_ms, 1000),
     application:set_env(yuzu_gw, notify_unacked_slow_max_ms, 700),
@@ -695,11 +694,6 @@ code_change_reads_the_configured_slow_phase() ->
     ?assertEqual(#{}, element(field_index(gweak), Up1)),
     %% and the replay signal state starts empty
     ?assertEqual(yuzu_gw_guardian_signal:new(), element(field_index(gsig), Up1)),
-    %% and the brake on INVALID_ARGUMENT starts empty and OFF
-    #{max := HoldMax, max_bytes := HoldBytes} = yuzu_gw_guardian_store:limits(),
-    ?assertEqual(yuzu_gw_guardian_brake:new(yuzu_gw_guardian_brake:bound(HoldMax, HoldBytes)),
-                 element(field_index(ginval), Up1)),
-    ?assertNot(yuzu_gw_guardian_brake:active(0, element(field_index(ginval), Up1))),
     ?assertEqual(1000, element(field_index(unacked_slow_after_ms), Up1)),
     ?assertEqual(900, element(field_index(unacked_slow_max_ms), Up1)),
     ?assertEqual(1, element(field_index(notify_unacked_slow), Up1)),

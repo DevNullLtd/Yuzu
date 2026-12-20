@@ -59,7 +59,7 @@
 %%%                  frames and sends them when the server answers again. The case
 %%%                  samples the gateway's hold counters every 200 ms with its
 %%%                  upstream process suspended and checks accepted = delivered +
-%%%                  returned (ttl, attempts, poison, server_rejecting, crashed) + lost
+%%%                  returned (ttl, attempts, poison, crashed) + lost
 %%%                  (rejected, no_custody) + held at each sample (within N: an agent's process
 %%%                  can be between its table insert and its count), exactly at the
 %%%                  end, and that nothing was given up, returned or lost
@@ -1668,10 +1668,10 @@ invariants(guardian_burst, R) ->
      inv(outage_held_frames, maps:get(server_refused, G) > 0 andalso maps:get(peak_held, G) > 0,
          "the server refused at least one forward and the gateway held frames meanwhile"),
      inv(accounting_at_every_sample, maps:get(max_sample_skew, G) =< maps:get(sample_slack, G),
-         "at every sample, accepted = delivered + returned (ttl, attempts, poison, server_rejecting, crashed) + lost "
+         "at every sample, accepted = delivered + returned (ttl, attempts, poison, crashed) + lost "
          "(rejected, no_custody) + held, within the number of agents that can be between a table insert and its count"),
      inv(accounting_exact_at_rest, maps:get(final_skew, G) =:= 0,
-         "after the run, accepted = delivered + returned (ttl, attempts, poison, server_rejecting, crashed) + lost "
+         "after the run, accepted = delivered + returned (ttl, attempts, poison, crashed) + lost "
          "(rejected, no_custody) + held exactly"),
      inv(nothing_given_up, maps:get(given_up_total, G) =:= 0,
          "no Guardian frame was given up, returned or lost, for any reason (the burst is inside every bound)"),

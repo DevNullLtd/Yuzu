@@ -89,8 +89,7 @@
 %% Why the gate reads as it does (plan v3 3.1, sre-1), in precedence order: a stopping process, then
 %% the breaker, no recent upstream success, no hold table, a failure the node shares (the gate is
 %% open for one probe replay only) and `open'. The closed label set of the gate gauge.
--type gate_reason() :: open | stopping | breaker | no_recent_success | shared_failure |
-                       server_rejecting | no_table.
+-type gate_reason() :: open | stopping | breaker | no_recent_success | shared_failure | no_table.
 -record(sig, {
     %% AgentId => the monotonic ms of the last frame of the agent admitted since its row was
     %% asked (tick memory: only agents with an `asked' row are in it, and a restart loses it,
@@ -202,8 +201,7 @@ new() -> #sig{}.
 
 %% @doc The reasons the replay gate reads as it does, as the closed label set of its gauge.
 -spec gate_reasons() -> [gate_reason()].
-gate_reasons() -> [open, stopping, breaker, no_recent_success, shared_failure, server_rejecting,
-                   no_table].
+gate_reasons() -> [open, stopping, breaker, no_recent_success, shared_failure, no_table].
 
 %% @doc The settings, for the tests and the docs.
 absent_ms()        -> ?ABSENT_MS.
