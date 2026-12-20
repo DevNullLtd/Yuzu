@@ -2691,7 +2691,10 @@ read "What can still be lost" below before you rely on it.
   whichever session it names, is kept owed for whichever session returns: it takes no session (one
   more report is counted on it, as for any give-up) and no signal for either session deletes it. A signal or a session that
   finds a row naming another session deletes it, counted in
-  `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`. A report that cannot be sent again
+  `yuzu_gw_guardian_owed_dropped_total{reason="stale_session"}`, only while the registry names that
+  session: a session that a newer one superseded before it registered, reached streaming or handled the
+  signal leaves the row, and so does one that finds the registry naming nobody (the row may be the live
+  session's, and a row is never deleted on inference). A report that cannot be sent again
   (`lost`) marks nobody. The row also holds the backoff for asking the agent to replay: an agent
   marked owed again within 20 minutes of its last replay waits `min(10 minutes, 30 s * 2^rounds)`
   more. A report of that agent that gets through does not reset the rounds: the backoff only

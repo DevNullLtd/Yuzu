@@ -157,6 +157,12 @@ agent_test_() ->
        fun entering_streaming_drops_a_row_of_an_older_session/0},
       {"plan v3 12: the end of a session deletes a row of its own session, not another's",
        fun session_end_deletes_only_its_own_sessions_row/0},
+      {"F-3: a session superseded before its stream is ready leaves the live session's row, and a live one still drops an older session's",
+       fun entering_streaming_drops_a_row_only_while_the_registry_names_the_session/0},
+      {"F-3: a session superseded while it registers leaves the live session's row, and a live one still clears an earlier one's",
+       fun registering_drops_a_row_only_while_the_registry_names_the_session/0},
+      {"F-3: a signal that reaches a superseded session for another session's row deletes nothing, a live one deletes it",
+       fun a_signal_for_another_sessions_row_deletes_it_only_in_the_live_session/0},
       {"stream handler death triggers disconnect", fun stream_handler_death/0},
       {"stream handler death in connecting state", fun stream_handler_death_connecting/0},
       {"HA WS-4 4.4: reannounce for the CURRENT session re-sends CONNECTED",
@@ -1411,6 +1417,125 @@ entering_streaming_drops_a_row_of_an_older_session() ->
                                                           from => session}, 0),
         ?assertEqual(owed, owed_state(AgentId)),
         stop_agent(Pid)
+    end).
+
+%% A session of the agent with an explicit session id (start_agent/2 gives every session of an agent
+%% the same one, which cannot tell two sessions apart).
+start_session(AgentId, SessionId, StreamPid) ->
+    Args = #{agent_id   => AgentId,
+             session_id => SessionId,
+             stream_pid => StreamPid,
+             agent_info => #{plugins => [#{name => <<"svc">>}]},
+             peer_addr  => <<"127.0.0.1">>},
+    {ok, Pid} = yuzu_gw_agent:start_link(Args),
+    unlink(Pid),
+    Pid.
+
+mark_row_for(AgentId, SessionId) ->
+    ok = yuzu_gw_guardian_store:mark_owed(AgentId, #{session => SessionId, peer => <<"p">>,
+                                                      from => session}, 0).
+
+%% Both orders. A session A that a newer session B superseded while A was still connecting
+%% reaches streaming with B's row on the table: the row is B's debt, A is not the session the
+%% registry names, and deleting it would owe the agent nothing (design doc section 24: never
+%% delete on inference). A session that IS the one the registry names deletes an older session's row.
+entering_streaming_drops_a_row_only_while_the_registry_names_the_session() ->
+    with_store(fun() ->
+        AgentId = <<"f3-stream-1">>,
+        %% A is superseded by B before its stream is ready
+        A = start_session(AgentId, <<"sess-A">>, undefined),
+        B = start_session(AgentId, <<"sess-B">>, self()),
+        mark_row_for(AgentId, <<"sess-B">>),
+        meck:reset(telemetry),
+        gen_statem:cast(A, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(A),
+        ?assertMatch(#{session := <<"sess-B">>, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
+        stop_agent(A), stop_agent(B),
+        %% the other order: C is the session the registry names and the row is an older one's
+        _ = yuzu_gw_guardian_store:delete_owed(yuzu_gw_guardian_store:owed(AgentId)),
+        C = start_session(AgentId, <<"sess-C">>, undefined),
+        mark_row_for(AgentId, <<"sess-old">>),
+        meck:reset(telemetry),
+        gen_statem:cast(C, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(C),
+        ?assertEqual(none, owed_state(AgentId)),
+        ?assertEqual([stale_session], owed_dropped_reasons()),
+        stop_agent(C),
+        %% and when the registry names nobody (the session was deregistered before it reached
+        %% streaming) nothing is known about whose the row is: it stays, never deleted on inference
+        D = start_session(AgentId, <<"sess-D">>, undefined),
+        mark_row_for(AgentId, <<"sess-old">>),
+        yuzu_gw_registry:deregister_agent(AgentId, D, <<"sess-D">>),
+        _ = sys:get_state(yuzu_gw_registry),
+        ?assertEqual(error, yuzu_gw_registry:lookup_local_session(AgentId)),
+        meck:reset(telemetry),
+        gen_statem:cast(D, {stream_ready, self()}),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(D),
+        ?assertMatch(#{session := <<"sess-old">>}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
+        stop_agent(D)
+    end).
+
+%% The same at registration, where the race is between the registry call that names the session
+%% and the deletion that follows it: a newer session registers (and marks its own row) in between.
+%% The registry call of A is held after it answers, so B can register before A goes on.
+registering_drops_a_row_only_while_the_registry_names_the_session() ->
+    with_store(fun() ->
+        Test = self(),
+        AgentId = <<"f3-reg-1">>,
+        meck:new(yuzu_gw_registry, [passthrough, no_link]),
+        try
+            meck:expect(yuzu_gw_registry, register_agent,
+                        fun(Agent, Pid, <<"sess-A">> = Session, Plugins, Host, Req, Key) ->
+                                Res = meck:passthrough([Agent, Pid, Session, Plugins, Host, Req, Key]),
+                                Test ! {a_registered, Pid},
+                                receive go -> ok after 5000 -> ok end,
+                                Res;
+                           (Agent, Pid, Session, Plugins, Host, Req, Key) ->
+                                meck:passthrough([Agent, Pid, Session, Plugins, Host, Req, Key])
+                        end),
+            %% start_link waits for the registration answer, which A's hook holds: start A from a
+            %% process of its own
+            spawn(fun() -> Test ! {started, start_session(AgentId, <<"sess-A">>, Test)} end),
+            A = receive {a_registered, APid} -> APid after 5000 -> erlang:error(a_not_registered) end,
+            B = start_session(AgentId, <<"sess-B">>, self()),
+            mark_row_for(AgentId, <<"sess-B">>),
+            A ! go,
+            receive {started, A} -> ok after 5000 -> erlang:error(a_not_started) end,
+            {ok, _} = yuzu_gw_agent:get_info(A),
+            ?assertMatch(#{session := <<"sess-B">>, state := owed}, yuzu_gw_guardian_store:owed(AgentId)),
+            stop_agent(A), stop_agent(B)
+        after
+            meck:unload(yuzu_gw_registry)
+        end,
+        %% the other order (a session the registry names clears an earlier one's row) is
+        %% new_session_clears_the_owed_row/0, and it must still hold
+        ok
+    end).
+
+%% A signal cast for another session's row reaches the session that is not the one the registry
+%% names (a cast is a second step, the session was superseded since): it leaves the row. A live
+%% session deletes it, as before.
+a_signal_for_another_sessions_row_deletes_it_only_in_the_live_session() ->
+    with_store(fun() ->
+        AgentId = <<"f3-sig-1">>,
+        A = start_session(AgentId, <<"sess-A">>, self()),
+        B = start_session(AgentId, <<"sess-B">>, self()),
+        mark_row_for(AgentId, <<"sess-old">>),
+        meck:reset(telemetry),
+        Id = yuzu_gw_guardian_signal:new_id(),
+        %% to the superseded session A, straight to its process
+        gen_statem:cast(A, {guardian_signal, hold, Id, false, <<"sess-old">>}),
+        {ok, _} = yuzu_gw_agent:get_info(A),
+        ?assertMatch(#{session := <<"sess-old">>}, yuzu_gw_guardian_store:owed(AgentId)),
+        ?assertEqual([], owed_dropped_reasons()),
+        %% to the live session B
+        gen_statem:cast(B, {guardian_signal, hold, Id, false, <<"sess-old">>}),
+        {ok, _} = yuzu_gw_agent:get_info(B),
+        ?assertEqual(none, owed_state(AgentId)),
+        ?assertEqual([stale_session], owed_dropped_reasons()),
+        stop_agent(A), stop_agent(B)
     end).
 
 session_end_deletes_only_its_own_sessions_row() ->
