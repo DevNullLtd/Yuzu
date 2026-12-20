@@ -92,7 +92,8 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
 
 } // namespace detail
 
-[[nodiscard]] inline std::string encode_cursor(const CursorState& c, const st::Key& key, const CursorShape& shape = {}) {
+/// The plaintext body of a state, before the seal. Empty when the position is over the shape's bound.
+[[nodiscard]] inline std::string encode_cursor_body(const CursorState& c, const CursorShape& shape = {}) {
     if (c.position.size() > shape.max_position)
         return {};
     std::string body;
@@ -111,10 +112,65 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     body += c.position;
     body.append(reinterpret_cast<const char*>(c.pending_occ.data()), c.pending_occ.size());
     detail::put_be(body, c.pending_row, 4);
+    return body;
+}
+
+[[nodiscard]] inline std::string encode_cursor(const CursorState& c, const st::Key& key, const CursorShape& shape = {}) {
+    const std::string body = encode_cursor_body(c, shape);
+    if (body.empty())
+        return {};
     std::string token = st::seal(kCursorPrefix, shape.label, body, key);
     if (token.size() > shape.max_token) // a token open() would refuse is never issued
         return {};
     return token;
+}
+
+/// The state a body carries, or nullopt for a body that is not one this build writes.
+[[nodiscard]] inline std::optional<CursorState> decode_cursor_body(std::string_view body, const CursorShape& shape = {}) {
+    std::size_t at = 0;
+    if (body.empty() || static_cast<unsigned char>(body[at++]) != kCursorVersion)
+        return std::nullopt;
+    CursorState c;
+    const auto stage = detail::get_be(body, at, 1);
+    const auto plan_set = detail::get_be(body, at, 1);
+    const auto counted = detail::get_be(body, at, 1);
+    if (!stage || !plan_set || *plan_set > 1 || !counted || *counted > 3)
+        return std::nullopt;
+    c.stage = static_cast<std::uint8_t>(*stage);
+    c.plan_set = *plan_set == 1;
+    c.source_counted = (*counted & 1) != 0;
+    c.missed = (*counted & 2) != 0;
+    if (body.size() - at < c.query.size() + c.plan.size())
+        return std::nullopt;
+    std::copy_n(body.data() + at, c.query.size(), c.query.begin());
+    at += c.query.size();
+    std::copy_n(body.data() + at, c.plan.size(), c.plan.begin());
+    at += c.plan.size();
+    const auto seq = detail::get_be(body, at, 8);
+    const auto gen = detail::get_be(body, at, 4);
+    const auto gaps = detail::get_be(body, at, 4);
+    const auto untried = detail::get_be(body, at, 4);
+    const auto idx = detail::get_be(body, at, 4);
+    const auto plen = detail::get_be(body, at, 2);
+    if (!seq || !gen || !gaps || !untried || !idx || !plen || *plen > shape.max_position || body.size() - at < *plen + 16 + 4)
+        return std::nullopt;
+    c.sequence = *seq;
+    c.generation = static_cast<std::uint32_t>(*gen);
+    c.prior_gaps = static_cast<std::uint32_t>(*gaps);
+    c.prior_not_attempted = static_cast<std::uint32_t>(*untried);
+    c.source_index = static_cast<std::uint32_t>(*idx);
+    c.position = std::string(body.substr(at, *plen));
+    at += *plen;
+    std::copy_n(body.data() + at, c.pending_occ.size(), c.pending_occ.begin());
+    at += c.pending_occ.size();
+    const auto row = detail::get_be(body, at, 4);
+    if (!row || at != body.size())
+        return std::nullopt;
+    c.pending_row = static_cast<std::uint32_t>(*row);
+    if (!c.plan_set && (c.source_counted || c.missed || !detail::all_zero(c.pending_occ) || c.pending_row != 0 || c.source_index != 0 ||
+                        !c.position.empty() || std::ranges::any_of(c.plan, [](unsigned char b) { return b != 0; })))
+        return std::nullopt; // a stage whose plan was not built has no hash, index, position or pending row
+    return c;
 }
 
 /// The state a token carries, when it is a token this process issued (its mac). nullopt otherwise. The caller
@@ -124,50 +180,7 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     const auto body = st::open(kCursorPrefix, shape.label, token, key, shape.max_token);
     if (!body)
         return std::nullopt;
-    std::size_t at = 0;
-    if (body->empty() || static_cast<unsigned char>((*body)[at++]) != kCursorVersion)
-        return std::nullopt;
-    CursorState c;
-    const auto stage = detail::get_be(*body, at, 1);
-    const auto plan_set = detail::get_be(*body, at, 1);
-    const auto counted = detail::get_be(*body, at, 1);
-    if (!stage || !plan_set || *plan_set > 1 || !counted || *counted > 3)
-        return std::nullopt;
-    c.stage = static_cast<std::uint8_t>(*stage);
-    c.plan_set = *plan_set == 1;
-    c.source_counted = (*counted & 1) != 0;
-    c.missed = (*counted & 2) != 0;
-    if (body->size() - at < c.query.size() + c.plan.size())
-        return std::nullopt;
-    std::copy_n(body->data() + at, c.query.size(), c.query.begin());
-    at += c.query.size();
-    std::copy_n(body->data() + at, c.plan.size(), c.plan.begin());
-    at += c.plan.size();
-    const auto seq = detail::get_be(*body, at, 8);
-    const auto gen = detail::get_be(*body, at, 4);
-    const auto gaps = detail::get_be(*body, at, 4);
-    const auto untried = detail::get_be(*body, at, 4);
-    const auto idx = detail::get_be(*body, at, 4);
-    const auto plen = detail::get_be(*body, at, 2);
-    if (!seq || !gen || !gaps || !untried || !idx || !plen || *plen > shape.max_position || body->size() - at < *plen + 16 + 4)
-        return std::nullopt;
-    c.sequence = *seq;
-    c.generation = static_cast<std::uint32_t>(*gen);
-    c.prior_gaps = static_cast<std::uint32_t>(*gaps);
-    c.prior_not_attempted = static_cast<std::uint32_t>(*untried);
-    c.source_index = static_cast<std::uint32_t>(*idx);
-    c.position = body->substr(at, *plen);
-    at += *plen;
-    std::copy_n(body->data() + at, c.pending_occ.size(), c.pending_occ.begin());
-    at += c.pending_occ.size();
-    const auto row = detail::get_be(*body, at, 4);
-    if (!row || at != body->size())
-        return std::nullopt;
-    c.pending_row = static_cast<std::uint32_t>(*row);
-    if (!c.plan_set && (c.source_counted || c.missed || !detail::all_zero(c.pending_occ) || c.pending_row != 0 || c.source_index != 0 ||
-                        !c.position.empty() || std::ranges::any_of(c.plan, [](unsigned char b) { return b != 0; })))
-        return std::nullopt; // a stage whose plan was not built has no hash, index, position or pending row
-    return c;
+    return decode_cursor_body(*body, shape);
 }
 
 } // namespace yuzu::certificates_discover
