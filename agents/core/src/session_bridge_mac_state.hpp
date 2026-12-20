@@ -17,6 +17,7 @@
 #include "session_bridge.hpp" // ChannelStatus, ChannelRead
 
 #include <session_bridge_wire.hpp>
+#include <contained.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -237,19 +238,6 @@ private:
     std::shared_ptr<Shared> shared_{std::make_shared<Shared>()};
 };
 
-/// Run `body`; if it throws, run `on_fail`; nothing escapes. The body of every block and handler the
-/// XPC library calls goes through this: an exception that reached the library's frames would end the
-/// process.
-template <typename Body, typename OnFail>
-void contained(Body&& body, OnFail&& on_fail) noexcept {
-    try {
-        body();
-    } catch (...) {
-        try {
-            on_fail();
-        } catch (...) { // NOLINT(bugprone-empty-catch) -- the failure action itself failed: nothing left to do
-        }
-    }
-}
+using shared::contained; // agents/shared/contained.hpp: the body of every XPC block and handler goes through it
 
 } // namespace yuzu::agent

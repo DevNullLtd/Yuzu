@@ -33,6 +33,8 @@
 
 #include <yuzu/plugin.h>
 
+#include <contained.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -55,19 +57,7 @@ using Clock = std::chrono::steady_clock;
 /// main thread that is stuck.
 constexpr std::chrono::seconds kFormCloseBound{5};
 
-/// Run `body`; if it throws, run `on_fail`; nothing escapes. The same contract as agent-core's
-/// contained() (session_bridge_mac_state.hpp, which is not a plugin header). An Objective-C exception
-/// is caught by catch (...) as well.
-template <typename Body, typename OnFail> void contained(Body&& body, OnFail&& on_fail) noexcept {
-    try {
-        body();
-    } catch (...) {
-        try {
-            on_fail();
-        } catch (...) { // NOLINT(bugprone-empty-catch) -- the failure action itself failed: nothing left to do
-        }
-    }
-}
+using yuzu::shared::contained; // agents/shared/contained.hpp, the one copy agent-core also uses
 
 /// Set once, from any thread, when a form or a notice is first asked for in this process: a process that
 /// never showed one (the daemon) has nothing to release.
