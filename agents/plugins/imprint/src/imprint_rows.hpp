@@ -8,7 +8,9 @@
  */
 #pragma once
 
+#include "imprint_baseline.hpp"
 #include "imprint_db.hpp"
+#include "imprint_exclusions.hpp"
 #include "imprint_verdict.hpp"
 
 #include <file_search_names.hpp> // encode_name: the one canonical spelling of a name in a row
@@ -18,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <charconv>
+#include <expected>
 #include <format>
 #include <initializer_list>
 #include <map>
@@ -50,6 +53,13 @@ inline constexpr std::size_t kStoreBytesPerRow = 2ull * 1024 * 1024;
 /// Bytes of one answer at most: every row at its line limit, and a newline after each.
 inline constexpr std::size_t kMaxAnswerBytes = kMaxAnswerRows * (kMaxLineBytes + 1);
 
+/// Rows of an `imprint.status` answer at most: indexing, three store figures and the baseline note, the capped kinds
+/// (exclusions, volumes, gaps), the three dropped counts, the coverage row and the trailer.
+inline constexpr std::size_t kMaxExclusionRows = 32;
+inline constexpr std::size_t kMaxStatusRows = 5 + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1;
+static_assert(kMaxStatusRows < kStoreRowsPerAgent && kMaxStatusRows * (kMaxLineBytes + 1) <= 1024 * 1024,
+              "a status answer fits the store's row and byte caps");
+
 static_assert(kMaxAnswerRows < kStoreRowsPerAgent, "the trailer is never the row the store's row cap drops");
 static_assert(kMaxAnswerBytes <= 1024 * 1024, "an answer is at most 1 MiB, so no row is ever cut for bytes");
 static_assert(kMaxAnswerBytes < kStoreBytesPerRow, "the whole answer fits the store's per-row byte cap");
@@ -58,7 +68,7 @@ static_assert(kMaxGapRows >= kMaxVolumeRows, "every shown volume can fold to one
 
 /// The kinds of row an answer counts, each with its own cap. `fixed` rows are the few the action always writes
 /// (the dropped counts, the coverage row, the trailer).
-enum class RowKind : std::uint8_t { match, volume, gap, fixed };
+enum class RowKind : std::uint8_t { match, volume, gap, fixed, exclusion };
 
 /// Rows of an answer by kind, each kind held to its cap. A row past its kind's cap, or longer than a line, is
 /// not added and is counted as cut: there is no byte budget, because the caps make one unnecessary.
@@ -89,15 +99,25 @@ public:
             return kMaxGapRows;
         case RowKind::fixed:
             return 4;
+        case RowKind::exclusion:
+            return kMaxExclusionRows;
         }
         return 0;
     }
 
 private:
     static constexpr std::size_t index(RowKind kind) noexcept { return static_cast<std::size_t>(kind); }
-    std::array<std::size_t, 4> kept_{};
-    std::array<std::size_t, 4> cut_{};
+    std::array<std::size_t, 5> kept_{};
+    std::array<std::size_t, 5> cut_{};
     std::vector<std::string> rows_;
+};
+
+/// How an answer ends: its rows (the trailer last), whether it is the failed answer, and whether its coverage row
+/// reads complete.
+struct Answer {
+    std::vector<std::string> rows;
+    bool failed{false};
+    bool complete{false};
 };
 
 // ---- shared rows ----
@@ -267,6 +287,74 @@ inline void add_gap_rows(AnswerBuilder& out, const Remainder& remainder) {
     for (const auto& row : remainder.rows)
         out.add(RowKind::gap, row);
     out.add(RowKind::fixed, std::format("gaps_dropped|{}", remainder.dropped));
+}
+
+// ---- the status answer ----
+
+/// What a status answer holds that the snapshot does not: the shell reads these, so each is as read, or unknown.
+struct StatusFacts {
+    IndexingState state{IndexingState::off};
+    std::optional<int64_t> data_bytes;
+    std::optional<int64_t> physical_bytes;
+    std::optional<int64_t> entries;
+    BaselineNote note{BaselineNote::starting};
+};
+
+/// The failed status answer: the store could not be read, so there is no row but the trailer.
+[[nodiscard]] inline Answer status_failed(std::string_view reason) {
+    Answer a;
+    a.failed = true;
+    a.rows.push_back(trailer_row("status", "failed", reason, {{"volumes", 0}, {"gaps", 0}, {"exclusions", 0}}, 0));
+    return a;
+}
+
+/// Whether a walk has met the excluded directory `dir`: a scope a walk recorded as operator-excluded is `dir`, or
+/// lies below it (a directory that holds a volume's mount is recorded as the mount).
+[[nodiscard]] inline bool exclusion_seen(const std::string& dir, const std::vector<std::string>& seen,
+                                         const FoldFn& fold) {
+    const ExclusionPolicy policy{{dir}, {}, fold};
+    return std::ranges::any_of(seen, [&policy](const std::string& path) { return policy.reason_for(path).has_value(); });
+}
+
+/// The answer to `imprint.status` from `snapshot`, which was read in one store call with the seen exclusions:
+///   indexing|state|<state>, store|data_bytes|<n|unknown>, store|physical_bytes|..., store|entries|...,
+///   baseline|<note>, exclusion|<dir>|not_seen (an excluded directory no walk has reached, at most
+///   kMaxExclusionRows, then `exclusions_dropped|<n>`), the volume and gap rows of `imprint.find`, the coverage
+///   row (`off=1` while the switch is off), and `status|ok|-|volumes=|gaps=|exclusions=|rows=` last.
+[[nodiscard]] inline Answer answer_status(const std::expected<AnswerSnapshot, std::string>& snapshot,
+                                          const StatusFacts& facts, const FoldFn& fold) {
+    if (!snapshot)
+        return status_failed("store_unavailable");
+    const AnswerSnapshot& snap = *snapshot;
+    const auto figure = [](std::string_view name, const std::optional<int64_t>& n) {
+        return n ? std::format("store|{}|{}", name, *n) : std::format("store|{}|unknown", name);
+    };
+    AnswerBuilder out;
+    std::vector<std::string> rows{std::format("indexing|state|{}", to_string(facts.state)),
+                                  figure("data_bytes", facts.data_bytes), figure("physical_bytes", facts.physical_bytes),
+                                  figure("entries", facts.entries), std::format("baseline|{}", to_string(facts.note))};
+    for (const auto& dir : snap.settings.excluded_dirs) {
+        if (!exclusion_seen(dir, snap.seen_exclusions, fold))
+            out.add(RowKind::exclusion, std::format("exclusion|{}|not_seen", field(dir)));
+    }
+    out.add(RowKind::fixed, std::format("exclusions_dropped|{}", out.cut(RowKind::exclusion)));
+    const ShownVolumes shown = shown_volumes(snap.volumes);
+    add_volume_rows(out, snap.volumes, shown);
+    add_gap_rows(out, remainder_rows(snap, shown));
+    AnswerReasons reasons;
+    reasons.off = !snap.settings.enabled;
+    const CoverageVerdict verdict = verdict_of(snap.facts);
+    out.add(RowKind::fixed, coverage_row(verdict, reasons));
+    Answer answer;
+    answer.complete = verdict_with(verdict, reasons).complete;
+    answer.rows = std::move(rows);
+    answer.rows.insert(answer.rows.end(), out.rows().begin(), out.rows().end());
+    answer.rows.push_back(trailer_row("status", "ok", "",
+                                      {{"volumes", static_cast<int64_t>(out.kept(RowKind::volume))},
+                                       {"gaps", static_cast<int64_t>(out.kept(RowKind::gap))},
+                                       {"exclusions", static_cast<int64_t>(out.kept(RowKind::exclusion))}},
+                                      answer.rows.size()));
+    return answer;
 }
 
 // ---- reading an answer back ----

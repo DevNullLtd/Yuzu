@@ -120,11 +120,7 @@ struct FindRequest {
 using ExcludedFn = std::function<bool(const std::string& path)>;
 
 /// How an answer ends: its rows (the trailer last), and whether it is the failed answer.
-struct FindAnswer {
-    std::vector<std::string> rows;
-    bool failed{false};
-    bool complete{false}; ///< the coverage row reads complete
-};
+using FindAnswer = Answer;
 
 /// `match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<generation>|at=<file row>.<path row>|<indexed|verified>|more=<0|1>`
 /// A path that does not fit a line is the empty field: the match is still shown, with the position that finds it.

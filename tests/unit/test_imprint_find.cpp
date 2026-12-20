@@ -738,3 +738,138 @@ TEST_CASE("imprint answer state: the remainder is the whole device when a volume
 TEST_CASE("imprint answer state: a failed answer is never known", "[imprint][find][state]") {
     CHECK_FALSE(answer_state(find_failed("store_unavailable").rows).known);
 }
+
+// ---- imprint.status ----
+
+namespace {
+
+StatusFacts facts_of(IndexingState state = IndexingState::active) {
+    StatusFacts f;
+    f.state = state;
+    f.data_bytes = 4096;
+    f.physical_bytes = 8192;
+    f.entries = 7;
+    f.note = BaselineNote::running;
+    return f;
+}
+
+std::vector<std::string> lines_starting(const Answer& a, std::string_view prefix) {
+    std::vector<std::string> out;
+    for (const auto& row : a.rows)
+        if (row.starts_with(prefix))
+            out.push_back(row);
+    return out;
+}
+
+const FoldFn kFold = fold_for(Os::linux_os);
+
+} // namespace
+
+TEST_CASE("imprint status: the figures, the baseline note and the counted trailer, last", "[imprint][find][status]") {
+    auto snap = snapshot_of({{in_state("/a", VolumeState::current), {}}});
+    const auto a = answer_status(snap, facts_of(), kFold);
+    REQUIRE_FALSE(a.failed);
+    REQUIRE(a.rows.size() >= 7);
+    CHECK(a.rows[0] == "indexing|state|active");
+    CHECK(a.rows[1] == "store|data_bytes|4096");
+    CHECK(a.rows[2] == "store|physical_bytes|8192");
+    CHECK(a.rows[3] == "store|entries|7");
+    CHECK(a.rows[4] == "baseline|running");
+    CHECK(a.rows.back() == "status|ok|-|volumes=1|gaps=0|exclusions=0|rows=" + std::to_string(a.rows.size() - 1));
+    CHECK(a.complete);
+    const auto state = answer_state(a.rows);
+    CHECK(state.known);
+    CHECK(state.complete);
+}
+
+TEST_CASE("imprint status: a figure that could not be read is unknown, never zero", "[imprint][find][status]") {
+    auto facts = facts_of();
+    facts.data_bytes.reset();
+    facts.physical_bytes.reset();
+    facts.entries.reset();
+    const auto a = answer_status(snapshot_of({{in_state("/a", VolumeState::current), {}}}), facts, kFold);
+    CHECK(a.rows[1] == "store|data_bytes|unknown");
+    CHECK(a.rows[2] == "store|physical_bytes|unknown");
+    CHECK(a.rows[3] == "store|entries|unknown");
+}
+
+TEST_CASE("imprint status: the volume and gap rows are the lookup's", "[imprint][find][status]") {
+    auto snap = snapshot_of({{in_state("/a", VolumeState::building, 1), {}},
+                             {in_state("/b", VolumeState::current, 2), {stored("/b/x")}}});
+    const auto a = answer_status(snap, facts_of(IndexingState::active), kFold);
+    const auto found_rows = answer_find(request_of({1}), [&] { auto f = snap; f.matches = {{}}; return f; }(),
+                                        kNothingExcluded);
+    for (const char* kind : {"volume|", "gap|", "volumes_dropped|", "gaps_dropped|", "coverage|"})
+        CHECK(lines_starting(a, kind) == lines_starting(found_rows, kind));
+    CHECK(answer_state(a.rows).known);
+}
+
+TEST_CASE("imprint status: a switch that is off reads partial with off=1 and the whole device", "[imprint][find][status]") {
+    auto snap = snapshot_of({{in_state("/a", VolumeState::current), {}}});
+    snap.settings.enabled = false;
+    const auto a = answer_status(snap, facts_of(IndexingState::off), kFold);
+    CHECK(a.rows[0] == "indexing|state|off");
+    CHECK_FALSE(a.complete);
+    const auto coverage = lines_starting(a, "coverage|");
+    REQUIRE(coverage.size() == 1);
+    CHECK(coverage[0] == "coverage|partial|off=1");
+    const auto state = answer_state(a.rows);
+    CHECK(state.known);
+    CHECK(state.whole_device);
+}
+
+TEST_CASE("imprint status: an excluded directory no walk has reached is named, one that has is not",
+          "[imprint][find][status]") {
+    auto snap = snapshot_of({{in_state("/a", VolumeState::current), {}}});
+    snap.settings.excluded_dirs = {"/srv/backups", "/srv/scratch", "/mnt", "/with|pipe"};
+    snap.seen_exclusions = {"/srv/scratch", "/mnt/usb"}; // a directory itself; a mount below another excluded one
+    const auto a = answer_status(snap, facts_of(), kFold);
+    const auto named = lines_starting(a, "exclusion|");
+    REQUIRE(named.size() == 2);
+    CHECK(named[0] == "exclusion|/srv/backups|not_seen");
+    CHECK(named[1] == "exclusion|/with%7Cpipe|not_seen");
+    CHECK(lines_starting(a, "exclusions_dropped|") == std::vector<std::string>{"exclusions_dropped|0"});
+    CHECK(a.rows.back().find("|exclusions=2|") != std::string::npos);
+    CHECK(answer_state(a.rows).known);
+    // a directory is seen by one of its own descendants, never by a sibling that shares a prefix
+    snap.settings.excluded_dirs = {"/srv/back"};
+    snap.seen_exclusions = {"/srv/backups"};
+    CHECK(lines_starting(answer_status(snap, facts_of(), kFold), "exclusion|").size() == 1);
+}
+
+TEST_CASE("imprint status: exclusion rows stop at their cap and the rest are counted", "[imprint][find][status]") {
+    auto snap = snapshot_of({{in_state("/a", VolumeState::current), {}}});
+    for (int i = 0; i < 100; ++i)
+        snap.settings.excluded_dirs.push_back("/x" + std::to_string(i));
+    const auto a = answer_status(snap, facts_of(), kFold);
+    CHECK(lines_starting(a, "exclusion|").size() == kMaxExclusionRows);
+    CHECK(lines_starting(a, "exclusions_dropped|") == std::vector<std::string>{"exclusions_dropped|68"});
+    CHECK(answer_state(a.rows).known);
+}
+
+TEST_CASE("imprint status: the largest answer stays inside the row and byte bounds", "[imprint][find][status]") {
+    std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+    for (int64_t i = 1; i <= 40; ++i)
+        vols.push_back({in_state("/v" + std::string(200, 'x') + std::to_string(i), VolumeState::current, i),
+                        {stored("/v/" + std::string(300, 'y'))}});
+    auto snap = snapshot_of(std::move(vols));
+    for (int i = 0; i < 300; ++i)
+        snap.settings.excluded_dirs.push_back("/" + std::string(1000, 'd') + std::to_string(i));
+    const auto a = answer_status(snap, facts_of(), kFold);
+    CHECK(a.rows.size() <= kMaxStatusRows);
+    std::size_t bytes = 0;
+    for (const auto& row : a.rows) {
+        CHECK(row.size() <= kMaxLineBytes);
+        bytes += row.size() + 1;
+    }
+    CHECK(bytes <= 1024 * 1024);
+    CHECK(answer_state(a.rows).known);
+}
+
+TEST_CASE("imprint status: a store that cannot be read answers the failed trailer alone", "[imprint][find][status]") {
+    const auto a = answer_status(std::unexpected(std::string{"x"}), facts_of(), kFold);
+    CHECK(a.failed);
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0] == "status|failed|store_unavailable|volumes=0|gaps=0|exclusions=0|rows=0");
+    CHECK_FALSE(answer_state(a.rows).known);
+}
