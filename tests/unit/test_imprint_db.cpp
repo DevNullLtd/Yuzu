@@ -2506,13 +2506,64 @@ TEST_CASE("imprint db: pending files are read smallest first and resume after th
     CHECK(s.db->pending_batch(9, all.back().file_row, 5)->empty());
 }
 
+TEST_CASE("imprint db: the pending files of named sizes and rows are read by index and resume after a position",
+          "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_pending_sizes_"};
+    const auto fence = fence_now(*s.db);
+    std::vector<EnumeratedFile> entries{enumerated("d", "five-a", 1, 5), enumerated("d", "five-b", 2, 5),
+                                        enumerated("d", "three", 3, 3),  enumerated("e", "nine", 4, 9),
+                                        enumerated("e", "hashed", 5, 5)};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 1) ==
+            EnumerationStore::stored);
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "UPDATE files SET hash_state = 'hashed', sha256 = zeroblob(32) WHERE file_id = (SELECT file_id FROM files ORDER BY file_row DESC LIMIT 1)");
+    }
+    const auto names = [](const std::vector<PendingFile>& v) {
+        std::string out;
+        for (const auto& f : v)
+            out += (out.empty() ? "" : ",") + std::to_string(f.size) + ":" + f.path.substr(f.path.rfind('/') + 1);
+        return out;
+    };
+    // The sizes may be named in any order and twice; a size with nothing pending adds nothing, and the hashed
+    // file of size 5 is not offered.
+    const std::vector<int64_t> sizes{9, 5, 5, 4};
+    const auto all = *s.db->pending_of_sizes(sizes, -1, 0, 100);
+    CHECK(names(all) == "5:five-a,5:five-b,9:nine");
+    CHECK(all[0].path == "/vol/a/d/five-a");
+    // The limit holds, and the position resumes inside a size and across sizes without losing or repeating one.
+    CHECK(names(*s.db->pending_of_sizes(sizes, -1, 0, 1)) == "5:five-a");
+    CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[0].file_row, 100)) == "5:five-b,9:nine");
+    CHECK(names(*s.db->pending_of_sizes(sizes, 5, all[1].file_row, 100)) == "9:nine");
+    CHECK(s.db->pending_of_sizes(sizes, 9, all[2].file_row, 100)->empty());
+    CHECK(s.db->pending_of_sizes({}, -1, 0, 100)->empty());
+    // By row: in the order asked, a row that is gone or no longer pending is left out.
+    const std::vector<int64_t> rows{all[2].file_row, 99999, all[0].file_row};
+    CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine,5:five-a");
+    CHECK(s.db->pending_of_rows({})->empty());
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), ("UPDATE files SET hash_state = 'skipped', hash_reason = 'link' WHERE file_row = " + std::to_string(all[0].file_row)).c_str());
+    }
+    CHECK(names(*s.db->pending_of_rows(rows)) == "9:nine");
+    // A pending row with no name is passed over, as in the batch.
+    {
+        auto raw = raw_open(s.db_path());
+        raw_exec(raw.get(), "DELETE FROM paths");
+    }
+    CHECK(s.db->pending_of_sizes(sizes, -1, 0, 100)->empty());
+    CHECK(s.db->pending_of_rows(rows)->empty());
+}
+
 TEST_CASE("imprint db: the pending and child directory selections use no temporary b-tree",
           "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_pending_plan_"};
     const auto fence = fence_now(*s.db);
     REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, {},
                                      position(fence, "c"), 1) == EnumerationStore::stored);
-    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kFirstNameSql}, std::string{kChildDirsPageSql}}) {
+    for (const std::string& sql : {std::string{kPendingBatchSql}, std::string{kPendingOfSizeSql},
+                                   std::string{kPendingOfRowSql}, std::string{kFirstNameSql},
+                                   std::string{kChildDirsPageSql}}) {
         std::string text = sql;
         for (const char* param : {"?1", "?2", "?3"}) {
             for (auto at = text.find(param); at != std::string::npos; at = text.find(param))
@@ -2523,6 +2574,9 @@ TEST_CASE("imprint db: the pending and child directory selections use no tempora
         CHECK(plan.find("TEMP B-TREE") == std::string::npos);
         CHECK(plan.find("SEARCH") != std::string::npos);
     }
+    CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND size = 1 AND file_row > 1 "
+                     "ORDER BY file_row LIMIT 1")
+              .find("files_pending_by_size") != std::string::npos);
     CHECK(explain(s, "SELECT file_row FROM files WHERE hash_state = 'pending' AND (size, file_row) > (1, 1) "
                      "ORDER BY size, file_row LIMIT 1")
               .find("files_pending_by_size") != std::string::npos);

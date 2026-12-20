@@ -465,6 +465,16 @@ inline constexpr const char* kCoalesceNameCountSql =
 inline constexpr const char* kPendingBatchSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
+/// The pending files of one size past a file row, in file row order: the same columns as kPendingBatchSql. ?1 the
+/// size, ?2 the file row to read after, ?3 the limit. The pending index holds each size's files in file row order,
+/// so no temporary b-tree is built.
+inline constexpr const char* kPendingOfSizeSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
+    "WHERE hash_state = 'pending' AND size = ?1 AND file_row > ?2 ORDER BY file_row LIMIT ?3";
+/// One file by row, when it reads pending: the same columns. ?1 the file row.
+inline constexpr const char* kPendingOfRowSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
+    "WHERE file_row = ?1 AND hash_state = 'pending'";
 /// The names of the files the store holds as `hashed` under one digest, in (file row, path row) order: an index
 /// scan on files_by_sha256 and paths_by_file, resumed after a position by keyset (the file row bounds the index range,
 /// the pair orders the rest; there is no OFFSET). ?1 the digest, ?2 the limit, ?3 and ?4 the file row and path row
@@ -634,6 +644,15 @@ public:
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
     pending_batch(int64_t after_size, int64_t after_row, int64_t limit);
+    /// Up to `limit` pending files of exactly the sizes named, smallest size first, resumed after the position
+    /// (`after_size`, `after_row`) as pending_batch is. Each size reads the pending index in file row order, so a
+    /// lookup's files are found without reading any other. A pending row with no name is passed over.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_of_sizes(std::span<const int64_t> sizes, int64_t after_size, int64_t after_row, int64_t limit);
+    /// The files named by row that read pending, in the order asked, each with its name; a row that is not pending,
+    /// is gone or has no name is left out.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_of_rows(std::span<const int64_t> file_rows);
     /// Keeps the digest of the file as it was hashed, and moves the digest position, in one
     /// transaction. Only a row that still reads pending with this `size` and `mtime_ns` takes it
     /// (`not_matching` otherwise, and the position moves all the same so the pass goes on); a stale
@@ -826,6 +845,8 @@ private:
     digest_matches_locked(const Sha256Digest& digest, std::size_t limit, const AnswerRead& read,
                           const std::map<int64_t, std::string>& mounts);
     std::expected<VolumeRemainder, std::string> volume_remainder_locked(int64_t volume_id);
+    /// Gives each selected file its first name's path; a file with no name is dropped.
+    std::expected<std::vector<PendingFile>, std::string> name_pending_locked(std::vector<PendingFile> selected);
     IndexingState indexing_state_locked(const Settings& settings,
                                         std::optional<int64_t> free_disk_bytes);
     std::expected<int64_t, std::string> apply_budget_locked(int64_t budget_bytes);
