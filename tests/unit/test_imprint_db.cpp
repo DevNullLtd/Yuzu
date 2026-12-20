@@ -2555,6 +2555,45 @@ TEST_CASE("imprint db: the pending files of named sizes and rows are read by ind
     CHECK(s.db->pending_of_rows(rows)->empty());
 }
 
+TEST_CASE("imprint db: a hashed file is re-armed for the digest it holds and for no other", "[imprint][db][digest]") {
+    Store s{"yuzu_test_imprint_rearm_"};
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 5), enumerated("d", "b", 2, 5)}, {},
+                                     position(fence, "c"), 1) == EnumerationStore::stored);
+    const auto both = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(both.size() == 2);
+    Sha256Digest one{};
+    one.fill(0x11);
+    Sha256Digest other{};
+    other.fill(0x22);
+    for (const auto& f : both)
+        REQUIRE(*s.db->record_digest(fence, f.file_row, f.size, f.mtime_ns, one, f.continuity,
+                                     {f.size, f.file_row}, 7) == DigestRecord::recorded);
+    const auto cursor = *s.db->digest_cursor();
+    REQUIRE(s.db->pending_batch(-1, 0, 10)->empty());
+    // another digest than the one stored: nothing is written
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, other) == Rearm::not_matching);
+    CHECK(s.db->pending_batch(-1, 0, 10)->empty());
+    // the stored digest: the row reads pending again with no digest, and its neighbour is untouched
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, one) == Rearm::rearmed);
+    const auto again = *s.db->pending_batch(-1, 0, 10);
+    REQUIRE(again.size() == 1);
+    CHECK(again[0].file_row == both[0].file_row);
+    CHECK(again[0].continuity == both[0].continuity); // the stamp is kept: the next hash is judged against it
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "1");
+    CHECK(*s.db->digest_cursor() == cursor);
+    // a row that is pending already, or gone, is not re-armed
+    CHECK(*s.db->rearm_hashed(fence, both[0].file_row, one) == Rearm::not_matching);
+    CHECK(*s.db->rearm_hashed(fence, 99999, one) == Rearm::not_matching);
+    // a stale fence writes nothing
+    SettingsChange change;
+    change.budget_bytes = 8LL << 30;
+    REQUIRE(s.db->update_settings(change).has_value());
+    CHECK(*s.db->rearm_hashed(fence, both[1].file_row, one) == Rearm::stale);
+    CHECK(count_of(s, "SELECT count(*) FROM files WHERE sha256 IS NOT NULL") == "1");
+}
+
 TEST_CASE("imprint db: the pending and child directory selections use no temporary b-tree",
           "[imprint][db][digest]") {
     Store s{"yuzu_test_imprint_pending_plan_"};

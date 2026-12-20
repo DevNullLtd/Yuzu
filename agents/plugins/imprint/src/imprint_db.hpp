@@ -254,6 +254,10 @@ struct DigestPosition {
 /// that were hashed (a refresh re-armed it), so the digest describes other bytes and is not kept.
 enum class DigestRecord { recorded, not_matching, stale };
 
+/// What rearm_hashed did. `not_matching`: the row does not read hashed under the digest asked (it was hashed
+/// again, evicted or changed since the lookup read it), so nothing was written.
+enum class Rearm { rearmed, not_matching, stale };
+
 /// The two stamps of a digest pass: when it began and when it ran off the end of the pending files.
 enum class DigestPass { started, completed };
 
@@ -674,6 +678,12 @@ public:
     /// one transaction. A stale fence stores nothing and leaves the position.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     refresh_file(const WriteFence& fence, const FileInfo& file, const DigestPosition& next);
+    /// Returns a file the store holds as `hashed` under `sha256` to `pending`, so the next hash of it is read again
+    /// from the file (ADR-3019 D12). Its stamp is kept, so the hash is judged against what the row last saw, and the
+    /// digest position is not touched. A row that holds another digest, or none, is left as it is; a stale fence
+    /// stores nothing.
+    [[nodiscard]] std::expected<Rearm, std::string> rearm_hashed(const WriteFence& fence, int64_t file_row,
+                                                                  const Sha256Digest& sha256);
     /// Stamps the digest pass with `now` (epoch seconds), behind the fence. `completed` also returns
     /// the position to the start, so the next pass begins at the smallest pending file.
     [[nodiscard]] std::expected<FencedWrite, std::string>

@@ -1999,6 +1999,32 @@ ImprintDb::set_hash_state(const WriteFence& fence, int64_t file_row, DigestState
     });
 }
 
+std::expected<Rearm, std::string> ImprintDb::rearm_hashed(const WriteFence& fence, int64_t file_row,
+                                                          const Sha256Digest& sha256) {
+    return in_write_txn([&]() -> std::expected<Rearm, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return Rearm::stale;
+        // RETURNING, never sqlite3_changes(): the answer is the row this statement updated.
+        auto stmt = prepare(db_.get(),
+                            "UPDATE files SET hash_state = 'pending', sha256 = NULL, hashed_at = 0, hash_reason = '' "
+                            "WHERE file_row = ?1 AND hash_state = 'hashed' AND sha256 = ?2 RETURNING file_row");
+        if (!stmt)
+            return std::unexpected(std::move(stmt.error()));
+        if (!bind_all(stmt->get(), file_row, std::span<const std::uint8_t>{sha256}))
+            return std::unexpected(std::format("rearm: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = sqlite3_step(stmt->get());
+        const bool matched = rc == SQLITE_ROW;
+        if (matched)
+            rc = sqlite3_step(stmt->get());
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("rearm: {}", sqlite3_errmsg(db_.get())));
+        return matched ? Rearm::rearmed : Rearm::not_matching;
+    });
+}
+
 std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const WriteFence& fence,
                                                                       const VolumeSync& sync, int64_t now) {
     return in_write_txn([&]() -> std::expected<VolumeSynced, std::string> {
