@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <iterator>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -1734,8 +1735,9 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
                 // Cannot tell which ids were left alone: report the whole chunk, so a caller keeps
                 // every lost-write note for it rather than clearing one whose row was not written.
                 spdlog::error("PolicyStore: mark_blocked could not read the left-alone ids for "
-                              "policy {}",
-                              policy_id);
+                              "policy {} (chunk at {}: {} targets, {} written, {} ids read); the "
+                              "lost-write notes for the whole chunk are kept",
+                              policy_id, off, n, written, alone.size());
                 alone = chunk;
             }
             if (progress)

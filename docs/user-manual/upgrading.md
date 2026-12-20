@@ -22,7 +22,8 @@ device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-st
   already queued, including one queued before this upgrade or before four-eyes was turned on, and one
   that carries an approval, is marked failed (`four_eyes_schedule_refused`) and not sent.
 * **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
-  `fix_blocked_four_eyes` and takes no claim; the targeted devices that no other remediation owns, and that are below the retry cap, show `blocked` with that reason.
+  `fix_blocked_four_eyes` and takes no claim; the targeted devices that no other remediation owns,
+  and that are below the retry cap, show `blocked` with that reason.
   Policy checks still run.
 * **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
   `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.

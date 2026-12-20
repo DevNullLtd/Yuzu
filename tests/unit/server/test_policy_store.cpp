@@ -2285,6 +2285,7 @@ TEST_CASE("PolicyStore: mark_blocked's unclaimed-only mode leaves fixing and liv
                                     "fix_blocked_four_eyes", std::nullopt, nullptr, 0);
     REQUIRE(stale.has_value());
     CHECK(stale->left_alone == 0);
+    CHECK(stale->left_alone_ids.empty());
     CHECK(status_of(store, pid, "agent-1") == "blocked");
 
     // The two guards cannot be combined.
@@ -3435,6 +3436,40 @@ TEST_CASE("PolicyStore mark_blocked (D7/F4-gauge): a later chunk failing still r
     CHECK(part.unwritten_ids.size() == 501);
     std::set<std::string> written_or_not(part.unwritten_ids.begin(), part.unwritten_ids.end());
     CHECK(written_or_not.size() == 501);
+}
+
+TEST_CASE("PolicyStore mark_blocked (four-eyes P2, QE8-1): in unclaimed-only mode a later chunk "
+          "failing still names the ids an earlier chunk left alone",
+          "[policy_store][pg][blocked][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 1001; ++i) // chunks of 500 after sorting: agent-0 is in chunk 0
+        ids.push_back("agent-" + std::to_string(i));
+    auto claim = store.claim_remediation(pid, {"agent-0"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+
+    store.set_chunk_fault_hook_for_test(
+        [](std::size_t chunk, std::size_t) { return chunk == 1; });
+    PolicyStore::MarkBlockedProgress part;
+    auto r = store.mark_blocked(pid, ids, "fix", "tags", "set", "fix_blocked_four_eyes",
+                                std::nullopt, &part, 1800);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(part.distinct == 1001);
+    CHECK(part.written == 499); // chunk 0 less the claimed row
+    CHECK(part.left_alone_ids == std::vector<std::string>{"agent-0"});
+    CHECK(part.unwritten_ids.size() == 501);
+    CHECK(std::find(part.unwritten_ids.begin(), part.unwritten_ids.end(), "agent-0") ==
+          part.unwritten_ids.end());
+    store.set_chunk_fault_hook_for_test(nullptr);
+
+    // On success the other two modes name none.
+    auto plain = store.mark_blocked(pid, {"agent-1"}, "fix", "tags", "set", "gated");
+    REQUIRE(plain.has_value());
+    CHECK(plain->left_alone_ids.empty());
 }
 
 // ============================================================================

@@ -249,7 +249,9 @@ public:
         /// in the other two modes.
         int64_t left_alone{0};
         /// UNCLAIMED-ONLY mode: those targets' distinct ids, so a caller that tracks lost writes
-        /// per agent keeps theirs (their row was not written). Empty in the other two modes.
+        /// per agent keeps theirs (their row was not written). If the store cannot read which
+        /// ids they were, it names the whole chunk (a superset), so no note is cleared on a
+        /// guess. Empty in the other two modes.
         std::vector<std::string> left_alone_ids;
     };
 
