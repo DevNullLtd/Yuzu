@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tripwire: the stored rows of the interaction and certificates plugins stay in the EXISTING Forensics read
+"""Tripwire: the stored rows of the interaction, certificates and imprint plugins stay in the EXISTING Forensics read
 tier, and the files rows stay ordinary.
 
 ONE catalogue flag on a row (`StoredRowTier::ForensicsRead`) makes `derive_forensics_plugin_set` put the
@@ -18,7 +18,7 @@ read) and survey_cancel (Infrastructure Write, no approval).
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
 two catalogue defect rules and the properties of each files row (the fragment holds exactly
 FILES_ROWS rows, each states its plugin and securable once, and each search row its gate), its all-Ordinary assert, the row count and the
-two new rows of the interaction fragment; the tier flag named only in the enum, the derivation and the three
+two new rows of the interaction fragment; the tier flag named only in the enum, the derivation and the four
 fragments; the plugin named by a string literal only in its fragment, the
 enablement table, the action descriptions and the result-column table (a name-keyed special case, or a seed for the plugin in
 server.cpp, is a second path around the set); no second-tier or new-audit-verb spelling. The four
@@ -56,6 +56,7 @@ SET_HPP = os.path.join(SRC, "forensics_plugin_set.hpp")
 FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_files.hpp")
 INTERACTION_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_interaction.hpp")
 CERT_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_certificates.hpp")
+IMPRINT_FRAGMENT = os.path.join(SRC, "capability_decls", "plugin_action_catalogue_imprint.hpp")
 FILTER_HPP = os.path.join(SRC, "response_tier_filter.hpp")
 ENABLEMENT = os.path.join(SRC, "enablement_units.hpp")
 STORE_CPP = os.path.join(SRC, "file_search_job_store.cpp")
@@ -122,6 +123,12 @@ REQUIRED: list[tuple[str, str, str, str]] = [
     ("cert-all-rows", CERT_FRAGMENT,
      "static_assert(all_rows_forensics_read(kPluginActionCatalogueCertificates),",
      "the tier is per plugin: one row without the flag would split the plugin across two tiers"),
+    ("imprint-rows", IMPRINT_FRAGMENT, "std::array<CommandCapability, 1> kPluginActionCatalogueImprint",
+     "the imprint plugin's rows are all in this fragment: a new row is a deliberate change here"),
+    ("imprint-all-flagged", IMPRINT_FRAGMENT,
+     "static_assert(std::ranges::all_of(kPluginActionCatalogueImprint, [](const CommandCapability& row) { "
+     "return row.stored_rows == StoredRowTier::ForensicsRead; }),",
+     "the tier is per plugin: one unflagged imprint row would put every other row's answers back at Response:Read"),
 ]
 
 # The job results reader: (id, file, snippet, expected count in that file, why). The count is over the
@@ -195,7 +202,7 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 ]
 
 # The files that may name the tier flag, and the files that may name the plugin by a string literal.
-TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT})
+TIER_FLAG_FILES = frozenset({CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT, IMPRINT_FRAGMENT})
 # The result-column table names it too: how rows are drawn, never who may read them.
 PLUGIN_NAME_FILES = frozenset({FRAGMENT, ENABLEMENT, DESCRIPTIONS, COLUMNS})
 TIER_FLAG = re.compile(r"\bStoredRowTier\b|\bstored_rows\b")
@@ -215,8 +222,8 @@ _SRC_EXTS = (".cpp", ".hpp", ".h", ".cc")
 
 def load(root: str = REPO_ROOT) -> dict[str, str]:
     """{path relative to the repo: canonical text} for every file that matters to a check."""
-    wanted = {CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT, STORE_CPP, RUNNER_CPP, ROUTES_CPP,
-              MCP_CPP}
+    wanted = {CAP_HPP, SET_HPP, FRAGMENT, INTERACTION_FRAGMENT, CERT_FRAGMENT, IMPRINT_FRAGMENT, STORE_CPP,
+              RUNNER_CPP, ROUTES_CPP, MCP_CPP}
     out: dict[str, str] = {}
     for dirpath, _dirs, files in os.walk(os.path.join(root, SRC)):
         for name in files:
@@ -282,7 +289,7 @@ def file_problems(path: str, text: str) -> list[tuple[str, str]]:
             found.append((rid, f"{path} spells a forbidden form: {why}{HINT}"))
     if path not in TIER_FLAG_FILES and TIER_FLAG.search(text):
         found.append(("tier-flag-outside", f"{path} names the stored-row tier flag; only the enum, the "
-                      f"derivation and the files, interaction and certificates fragments may{HINT}"))
+                      f"derivation and the files, interaction, certificates and imprint fragments may{HINT}"))
     if path not in PLUGIN_NAME_FILES and PLUGIN_NAME.search(KINDS_VALUE.sub("", text)):
         found.append(("plugin-name-outside", f"{path} names the files plugin by a string literal; "
                       f"a name-keyed special case is a second path around the Forensics set{HINT}"))

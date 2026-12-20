@@ -1474,14 +1474,14 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
-    // (their dispatch securables are Infrastructure and Security, so neither is one of the
+    // `imprint`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are Infrastructure, Infrastructure and Security, so none is one of the
     // `forensics_rows` counted above). Every certificates result, already stored ones
     // included, is read under the tier from this build on: docs/user-manual/upgrading.md records
     // it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
-                                                   "execution_artifacts", "interaction",
-                                                   "privacy_permissions", "process_introspect",
+                                                   "execution_artifacts", "imprint",
+                                                   "interaction", "privacy_permissions", "process_introspect",
                                                    "remote_access_audit", "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
@@ -1501,8 +1501,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // The seven certificates rows and the seven interaction rows (the tier is per plugin).
-    CHECK(flagged_rows == 14);
+    // The seven certificates rows, the seven interaction rows and the imprint rows (the tier is per plugin).
+    CHECK(flagged_rows == 15);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
@@ -1611,4 +1611,5 @@ TEST_CASE("capability catalogue: imprint.configure pins its exact classification
     CHECK(r.risk_tier == authz::RiskTier::Medium);
     CHECK_FALSE(r.system_reserved);
     CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead); // the tier is per plugin: every imprint row carries it
 }

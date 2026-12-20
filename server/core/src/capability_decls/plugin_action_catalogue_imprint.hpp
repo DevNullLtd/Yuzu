@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <span>
 
@@ -21,6 +22,10 @@
 ///                 budget. Risk is Medium: turning the index off or lowering the budget makes
 ///                 the device stop keeping what it kept; it deletes nothing the operator did not
 ///                 size away, and nothing outside the store.
+///
+/// Every row carries `StoredRowTier::ForensicsRead`: the tier is per plugin, and what the plugin's answers hold
+/// (the directories an operator excluded, the paths of files by digest) is read by a caller holding global
+/// `Forensics:Read`, like the certificates plugin's. A row without the flag next to one with it refuses the boot.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -36,6 +41,7 @@ inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueImprint{
         .risk_tier = authz::RiskTier::Medium,
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
+        .stored_rows = StoredRowTier::ForensicsRead,
     },
 }};
 
@@ -45,6 +51,15 @@ inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueImprint{
 // comment in command_capability.hpp.
 static_assert(::yuzu::server::detail::all_gates_specified(kPluginActionCatalogueImprint),
               "every row in kPluginActionCatalogueImprint must author .execute_gate");
+
+// One tier for the whole plugin: a row that drops the flag would put that action's stored output in the ordinary
+// tier while the plugin sits in the Forensics set, and the boot derivation would refuse the catalogue. Failing here
+// names the row before any server runs.
+static_assert(std::ranges::all_of(kPluginActionCatalogueImprint,
+                                  [](const CommandCapability& row) {
+                                      return row.stored_rows == StoredRowTier::ForensicsRead;
+                                  }),
+              "every row in kPluginActionCatalogueImprint must carry .stored_rows = StoredRowTier::ForensicsRead");
 
 } // namespace detail
 
