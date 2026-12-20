@@ -187,7 +187,8 @@ std::optional<detail::DispatchDenialReason> deployment_four_eyes_hold(const Four
     return deployment::four_eyes_hold(fn);
 }
 
-nlohmann::json deployment_four_eyes_json(const std::optional<detail::DispatchDenialReason>& hold) {
+static nlohmann::json
+deployment_four_eyes_json(const std::optional<detail::DispatchDenialReason>& hold) {
     if (!hold)
         return nullptr;
     return nlohmann::json{{"reason", std::string(detail::to_string(*hold))},

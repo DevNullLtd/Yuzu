@@ -98,7 +98,7 @@ enum class DispatchOrigin : uint8_t {
         case PolicyDispatchDenialReason::SnapshotMissing: return "snapshot_missing";
         case PolicyDispatchDenialReason::FixBlockedFourEyes:
             return "fix_blocked_four_eyes";
-        }
+    }
     return "";
 }
 

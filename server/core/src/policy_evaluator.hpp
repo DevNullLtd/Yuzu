@@ -253,7 +253,7 @@ public:
         /// The dispatch dry run's reason token when it refused (`forbidden`,
         /// `second_person_required`, ...), empty otherwise. Four-eyes P2 reads it to tell a
         /// four-eyes refusal from every other one before any claim is taken.
-        std::string denial_reason;
+        std::string denial_reason{};
     };
     /// The request-bound authorisation of the FIX instruction, asked once per remediation. It is
     /// invoked after the dispatch gate (so a refusal by the gate keeps its 409 and `blocked` rows)

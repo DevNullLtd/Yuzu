@@ -3,9 +3,10 @@
 
 The five automations that four-eyes refuses while enforcing (ADR-1009, owner ruling D2 A) are each
 given the refusal seam at ONE place in server.cpp. Every unit test builds its own seam, and an
-automation built without one is never refused (`ask_four_eyes` answers nullopt for an unset seam),
-so a dropped line would let it run while four-eyes is enforcing without any test noticing. This
-gate pins the statements lexically.
+automation built without one is no longer stopped early (`ask_four_eyes` answers nullopt for an
+unset seam): only the chokepoint refuses it, at send, after any claim or state write, so a dropped
+line would lose the typed refusal without any test noticing. This gate pins the statements
+lexically.
 
 Required statements (each is one requirement id below):
   * seam-body         `four_eyes_refusal_fn()` returns the chokepoint's own refusal,

@@ -303,7 +303,8 @@ jobs:
         run: python3 -I tests/test_policy_dispatch_wiring_lexical_selftest.py
 
       # Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam
-      # (an automation built without one is never refused, and no unit test builds ServerImpl).
+      # (an automation built without one loses its early, typed refusal and is refused only at
+      # send, and no unit test builds ServerImpl).
       - name: Four-eyes automation wiring gate (P2)
         run: python3 -I tests/test_four_eyes_automation_wiring_lexical.py
 
