@@ -76,8 +76,8 @@ MUTANTS = [
     ("11-schema-probe-removed", "outbound_request_store.cpp", [
         ("if (!schema_sound(lease.get()))", "if (false && !schema_sound(lease.get()))")]),
     ("12-pack-digest-not-bound", "outbound_enqueue_service.cpp", [
-        ("out.pack->digest(),\n                       request.definition_id, request.connection_id, kOutboundRegistryVersion,\n                       *variables);",
-         "Sha256Digest{},\n                       request.definition_id, request.connection_id, kOutboundRegistryVersion,\n                       *variables);")]),
+        ("out.pack->version(), out.pack->digest(),",
+         "out.pack->version(), Sha256Digest{},")]),
     ("13-existing-key-refused-when-full", "outbound_request_store.cpp", [
         ("        if (found)\n            return answer_existing(*found);\n",
          "        if (found && false)\n            return answer_existing(*found);\n")]),

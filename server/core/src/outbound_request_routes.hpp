@@ -172,6 +172,9 @@ public:
     /// The seams of the store and the service, so the routes run without a database.
     using SubmitFn = std::function<std::expected<outbound::Accepted, outbound::RequestError>(
         const outbound::SubmitRequest&)>;
+    /// The attribution of a request (class, address, agent, session, role), as the audit rows of
+    /// the other routes carry it. Empty = none recorded (a test seam; server.cpp wires it).
+    using AttributionFn = std::function<outbound::SubmitAttribution(const httplib::Request&)>;
     using GetFn = std::function<std::expected<outbound::RequestRecord, outbound::RequestError>(
         std::string_view id)>;
     using ListFn = std::function<std::expected<outbound::ListPage, outbound::RequestError>(
@@ -195,6 +198,7 @@ public:
         /// Same-site gate of the submit.
         WriteGate write_gate;
         StepUpFn step_up_fn;
+        AttributionFn attribution_fn;
         SubmitFn submit_fn;
         GetFn get_fn;
         ListFn list_fn;

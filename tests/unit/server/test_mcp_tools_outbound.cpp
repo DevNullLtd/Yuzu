@@ -474,6 +474,9 @@ struct Harness {
                 out.existing = existing;
                 return out;
             };
+            p.attribution = [](const httplib::Request&) {
+                return ob::SubmitAttribution{"agent", "203.0.113.9", "mcp-client", "", "admin"};
+            };
             p.submit =
                 [this](
                     const ob::SubmitRequest& r) -> std::expected<ob::Accepted, ob::RequestError> {
@@ -832,7 +835,10 @@ struct Supervised {
     /// The first call of a ticketed submit: its approval id, or "" when no ticket was minted.
     std::string mint(const json& args) {
         const auto first = h.call(kSubmit, args);
-        if (!first.contains("error") || first["error"]["code"] != kApprovalRequired)
+        if (!first.contains("error") || !first["error"].contains("code") ||
+            first["error"]["code"] != kApprovalRequired)
+            return {};
+        if (!first["error"].contains("data") || !first["error"]["data"].contains("approval_id"))
             return {};
         return first["error"]["data"]["approval_id"].get<std::string>();
     }
@@ -870,7 +876,11 @@ TEST_CASE("outbound submit ticket[pg]: the ticket's subject names lengths only, 
     Supervised s;
     const auto first = s.h.call(kSubmit, submit_args());
     REQUIRE(first.contains("error"));
+    REQUIRE(first["error"].contains("code"));
     CHECK(first["error"]["code"] == kApprovalRequired);
+    REQUIRE(first["error"].contains("data"));
+    REQUIRE(first["error"]["data"].contains("approval_id"));
+    REQUIRE(first["error"]["data"].contains("remediation"));
     CHECK(s.h.submit_calls == 0);
     CHECK(s.h.dry_run_calls == 1);
     const std::string id = first["error"]["data"]["approval_id"].get<std::string>();
@@ -920,6 +930,9 @@ TEST_CASE("outbound submit ticket[pg]: the approved ticket queues the request wi
     CHECK(sent.caller_key == "CALLER-KEY-MARKER");
     CHECK(sent.approval_id == id);
     CHECK(sent.token_id == "tok-1");
+    CHECK(sent.attribution.principal_class == "agent");
+    CHECK(sent.attribution.source_ip == "203.0.113.9");
+    CHECK(sent.attribution.principal_role == "admin");
     REQUIRE(sent.ttl.has_value());
     // The remaining lifetime is taken from the aged approval at the gate, so it is within a
     // small tolerance of 23 hours on either side.

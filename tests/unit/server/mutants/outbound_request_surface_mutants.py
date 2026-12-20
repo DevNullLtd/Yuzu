@@ -3,17 +3,25 @@
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the route, authority, sender, MCP tool, policy, step-up,
-topology floor and body cap test files are compiled with the compile commands of an existing build
+topology floor test files are compiled with the compile commands of an existing build
 directory, the runner's own main, and linked against that build's libraries; only those objects
-come from the copy. The real files are only ever read: their SHA-256 is checked before and after.
+come from the copy. The runner is given the case filter CASE_FILTER, so the baseline and every
+mutant run only the cases that decide a kill; the whole server test binary is never run. The
+real files are only ever read: their SHA-256 is checked before and after.
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
-    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
-    exactly once is an ERROR, never a kill.
+    least one case fails. Two other outcomes also count as a kill, and are reported as such: a
+    compile failure of a test translation unit whose error is a static assertion in a header the
+    compile names (the patched one, or one that cross-checks it)
+    ("KILLED (compile: static_assert in <header>)"), and a run that aborts (negative
+    return code) after printing a failed Catch2 assertion or the nlohmann json index assertion
+    ("KILLED (run, aborted after a failed assertion)"). Any other build failure, a timeout, a
+    crash with no failed assertion in its output or a patch whose anchor is not found exactly
+    once is an ERROR, never a kill.
 
-The store-backed cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set
-(docs/postgres-store-playbook.md step 7).
+The outbound request submit ticket cases (mutant 10) need Postgres: YUZU_TEST_POSTGRES_DSN must
+be set (docs/postgres-store-playbook.md step 7).
 
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
@@ -43,7 +51,10 @@ SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "test_outbound_request_routes", "test_outbound_submitter_authority", "test_outbound_sender",
     "test_mcp_tools_outbound", "test_mcp_step_up_policy", "test_step_up_policy",
-    "test_authz_topology_floor", "test_body_cap_policy", "test_mcp_server"))
+    "test_authz_topology_floor"))
+# Every case that is not Postgres-backed, plus the Postgres-backed outbound request cases (the
+# submit ticket cases that kill mutant 10); the rest of the Postgres cases are not needed here.
+CASE_FILTER = "~[pg],[outbound_request]"
 
 # name, file, [(old, new)]
 MUTANTS = [
@@ -64,7 +75,7 @@ MUTANTS = [
          'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},\n',
          "")]),
     ("06-supervised-pair-removed", "mcp_policy.hpp", [
-        ('if (securable_type == "OutboundRequest" && operation == "Execute") return true;', "")]),
+        ('if (securable_type == "OutboundRequest" && operation == "Execute")\n            return true;', "")]),
     ("07-operator-tier-allowed", "mcp_policy.hpp", [
         ('    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n',
          '    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n'
@@ -158,13 +169,23 @@ class Build:
         done = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True,
                               timeout=1800)
         if done.returncode != 0:
-            raise RuntimeError(f"compile of {rel} failed:\n{done.stderr[:3000]}")
+            raise CompileFailed(rel, done.stderr)
 
     def link(self, objects, out):
         cmd = ["c++", "-o", str(out), *map(str, objects), *self.link_args]
         done = subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, timeout=1800)
         if done.returncode != 0:
             raise RuntimeError(f"link failed:\n{done.stderr[:3000]}")
+
+
+class CompileFailed(RuntimeError):
+    def __init__(self, rel, stderr):
+        super().__init__(f"compile of {rel} failed:\n{stderr[:3000]}")
+        self.rel, self.stderr = rel, stderr
+
+
+class Killed(Exception):
+    """The mutant was caught by something other than a counted failing case."""
 
 
 def build_and_run(build, args, work, name, target, patches, cache):
@@ -189,12 +210,22 @@ def build_and_run(build, args, work, name, target, patches, cache):
             todo.append((rel, out))
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for f in [pool.submit(build.compile, rel, tree, out) for rel, out in todo]:
-            f.result()
+            try:
+                f.result()
+            except CompileFailed as e:
+                text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", e.stderr)
+                # the failing static_assert may sit in a header that cross-checks the patched
+                # one (a mutated step-up table trips the MCP twin table's assert), so take the
+                # header named on the `static assertion failed` line itself
+                hit = re.search(r"([\w.-]+\.hpp):\d+:\d+: error: static assertion failed", text)
+                if target and e.rel in TESTS and hit:
+                    raise Killed(f"compile: static_assert in {hit.group(1)}") from e
+                raise
     if target is None:
         cache.update(dict(zip(SOURCES + TESTS, objects)))
     exe = tree / "t"
     build.link(objects, exe)
-    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=900)
+    run = subprocess.run([str(exe), CASE_FILTER], capture_output=True, text=True, timeout=900)
     out = run.stdout + run.stderr
     ok = re.search(r"^All tests passed \(\d+ assertions? in (\d+) test cases?\)", out, re.M)
     if ok and run.returncode == 0:
@@ -206,6 +237,9 @@ def build_and_run(build, args, work, name, target, patches, cache):
         skipped = re.search(r"(\d+) skipped", line)
         return (int(bad.group(1)), int(failed.group(1)) if failed else 0,
                 int(skipped.group(1)) if skipped else 0)
+    if target and run.returncode < 0 and (re.search(r"^.*FAILED:", out, re.M)
+                               or "it != m_data.m_value.object->end()" in out):
+        raise Killed("run, aborted after a failed assertion")
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
@@ -248,6 +282,8 @@ def main():
                     n, f, _ = build_and_run(build, args, work, name, target, patches, cache)
                     verdict = (f"KILLED (run, {f} cases failed)" if n == cases and f
                                else f"SURVIVED ({n} cases, {f} failed)")
+                except Killed as e:
+                    verdict = f"KILLED ({e})"
                 except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
                     verdict = f"ERROR: {e}"
                 ok = ok and verdict.startswith("KILLED")

@@ -218,8 +218,8 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
         if (!audit_)
             return false;
         try {
-            return audit_(
-                {principal, correlation, kSubmitAction, result, target, base_detail + more});
+            return audit_({principal, correlation, kSubmitAction, result, target,
+                           base_detail + more, request.attribution});
         } catch (...) {
             spdlog::warn("outbound_enqueue_service: the audit sink threw");
             return false;

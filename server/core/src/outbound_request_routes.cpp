@@ -406,6 +406,8 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         if (body->ttl_seconds)
             submit.ttl = std::chrono::seconds{*body->ttl_seconds};
         submit.surface = ob::SubmitSurface::Rest;
+        if (deps_.attribution_fn)
+            submit.attribution = deps_.attribution_fn(req);
         // Recorded for the day tokens can be recalled; a token id past the column is not recorded.
         if (!session->api_token_id.empty() && session->api_token_id.size() <= ob::kMaxTokenIdBytes)
             submit.token_id = session->api_token_id;

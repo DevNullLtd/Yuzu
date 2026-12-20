@@ -144,6 +144,9 @@ struct Harness {
             }
             return true;
         };
+        deps.attribution_fn = [](const httplib::Request&) {
+            return SubmitAttribution{"agent", "203.0.113.9", "test-agent", "sess-digest", "admin"};
+        };
         deps.submit_fn = [this](const SubmitRequest& request) {
             submitted.push_back(request);
             return submit_answer;
@@ -416,10 +419,14 @@ TEST_CASE("submit: a federated principal is refused 403, once audited, never sub
         h.start();
         const auto res = h.post(valid_body().dump());
         INFO(who);
+        REQUIRE(res);
         CHECK(res->status == 403);
         CHECK(h.submitted.empty());
         CHECK(h.step_up_labels.empty());
         const auto j = body_of(*res);
+        REQUIRE(j.contains("error"));
+        REQUIRE(j["error"].contains("reason"));
+        REQUIRE(j["error"].contains("remediation"));
         CHECK(j["error"]["reason"] == "federated_principal");
         CHECK(has(j["error"]["remediation"].get<std::string>(), "local administrator"));
         REQUIRE(h.audit.size() == 1);
@@ -635,6 +642,12 @@ TEST_CASE("submit: a new request is 202 with its id, state and Location",
     const auto& s = h.submitted[0];
     CHECK(s.submitter == "alice");
     CHECK(s.audit_principal == "alice");
+    // The request attribution the service puts on every submit audit row.
+    CHECK(s.attribution.principal_class == "agent");
+    CHECK(s.attribution.source_ip == "203.0.113.9");
+    CHECK(s.attribution.user_agent == "test-agent");
+    CHECK(s.attribution.session_id == "sess-digest");
+    CHECK(s.attribution.principal_role == "admin");
     CHECK_FALSE(s.correlation_id.empty());
     CHECK(s.connection_id == 7);
     CHECK(s.pack == "example_api");

@@ -58,6 +58,17 @@ class DefinitionCatalogue;
 class OutboundConnectionStore;
 class OutboundRequestStore;
 
+/// Who the request came from, as the connection routes record it. Set by the surface from its
+/// request; every submit audit row of that call carries it. Empty fields mean "no request
+/// context" (the sender and the reconciler have none).
+struct SubmitAttribution {
+    std::string principal_class; ///< "human", "agent", "engine" or "none"
+    std::string source_ip;
+    std::string user_agent;
+    std::string session_id;     ///< digest of the session cookie; empty for a token call
+    std::string principal_role; ///< the role the caller was authorised as
+};
+
 struct SubmitRequest {
     std::string submitter;       ///< root principal id; the caller authorises it
     std::string audit_principal; ///< who the audit rows show
@@ -74,6 +85,8 @@ struct SubmitRequest {
     std::optional<std::string> token_id;
     /// The approval id of an MCP submit, shown in the submit audit rows. Never stored.
     std::optional<std::string> approval_id;
+    /// Request attribution of the submit audit rows; empty when the caller has none.
+    SubmitAttribution attribution;
 };
 
 /// A request already stored under the submit's caller key and the same payload.
@@ -105,6 +118,8 @@ struct SubmitAuditRow {
     std::string result;
     std::string target_id;
     std::string detail;
+    /// Request attribution; empty for the sender and the reconciler (no request context).
+    SubmitAttribution attribution;
 };
 
 /// Where the rows go. server.cpp wires it to the audit store; a test passes a fake. A false return

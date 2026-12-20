@@ -49,6 +49,10 @@
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request.hpp"
 
+namespace httplib {
+struct Request;
+}
+
 namespace yuzu::server::outbound {
 
 /// The longest lifetime an MCP submit may ask for, counted from the creation of its approval.
@@ -192,8 +196,12 @@ struct OutboundRequestPorts {
     /// The slug of a connection, for a read; nullopt when it cannot be found.
     using ConnectionSlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
 
+    /// The attribution of the MCP request, for the submit audit rows. Unset = none recorded.
+    using AttributionFn = std::function<SubmitAttribution(const httplib::Request&)>;
+
     DryRunFn dry_run;
     SubmitFn submit;
+    AttributionFn attribution;
     ListFn list;
     GetFn get;
     ConnectionSlugFn connection_slug;

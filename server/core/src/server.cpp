@@ -9609,12 +9609,16 @@ public:
                         return audit_store_->log(
                             {.timestamp = std::time(nullptr),
                              .principal = row.principal,
-                             .principal_role = "",
+                             .principal_role = row.attribution.principal_role,
                              .action = row.action,
                              .target_type = "OutboundRequest",
                              .target_id = row.target_id,
                              .detail = row.detail + " correlation_id=" + row.correlation_id,
-                             .result = row.result});
+                             .source_ip = row.attribution.source_ip,
+                             .user_agent = row.attribution.user_agent,
+                             .session_id = row.attribution.session_id,
+                             .result = row.result,
+                             .principal_class = row.attribution.principal_class});
                     });
                 outbound_enqueue_service_->set_metrics(&metrics_);
                 // A dry run (the MCP approval ticket) asks whether the audit store can take a row.
@@ -17699,6 +17703,14 @@ private:
         return auth_routes_->make_audit_event(req, action, result);
     }
 
+    /// The request attribution of an outbound submit row: the fields the audit rows of the other
+    /// routes get from `make_audit_event`.
+    outbound::SubmitAttribution outbound_attribution_of(const httplib::Request& req) {
+        const auto event = make_audit_event(req, {}, {});
+        return {event.principal_class, event.source_ip, event.user_agent, event.session_id,
+                event.principal_role};
+    }
+
     // `[[nodiscard]]` per #1073 R2 governance / PR #883 SOC 2 CC7.2 pattern:
     // callers on security-relevant paths MUST inspect the return and signal
     // audit-write failure to the operator (e.g. `Sec-Audit-Failed: true`
@@ -24239,6 +24251,8 @@ private:
                 .perm_fn = perm_fn,
                 .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                 .step_up_fn = step_up_fn,
+                .attribution_fn =
+                    [this](const httplib::Request& req) { return outbound_attribution_of(req); },
                 .submit_fn = [this](const outbound::SubmitRequest& request)
                     -> std::expected<outbound::Accepted, outbound::RequestError> {
                     if (!outbound_enqueue_service_)
@@ -27726,6 +27740,9 @@ private:
                 if (!outbound_enqueue_service_)
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->dry_run(request);
+            };
+            tool_deps.outbound_request_ports.attribution = [this](const httplib::Request& req) {
+                return outbound_attribution_of(req);
             };
             tool_deps.outbound_request_ports.submit = [this](const outbound::SubmitRequest& request)
                 -> std::expected<outbound::Accepted, outbound::RequestError> {
