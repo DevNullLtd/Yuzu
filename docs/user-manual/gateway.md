@@ -3778,7 +3778,9 @@ requested nor checked. The move to client certificates has three stages. Only th
    (expired, wrong CA) still aborts the handshake under `verify_peer`, whatever
    `fail_if_no_peer_cert` says, so an agent with a stale leaf would be locked out: check
    that before using this stage on a fleet.
-3. **Enforcement (not built; needs a design and its own ADR).** An `auth_fun` refuses
+3. **Enforcement (not built; designed in ADR-0074's update of 2026-12-06 and ADR-0077).** In that
+   design every agent carries an enrollment package certificate and the listener requires one. Until
+   ADR-0074's S8 flip, the rest of this stage describes the code. An `auth_fun` refuses
    every peer without a certificate, and the agents that have not enrolled have none, so
    enforcing certificates needs more than configuration: enrollment has to be separated
    from the enforced surface (a listener that serves only `Register`, and a per-listener
