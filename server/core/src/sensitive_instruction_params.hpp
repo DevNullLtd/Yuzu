@@ -65,8 +65,9 @@
 /// widening the matcher itself (case folding, separators, substrings) is a security decision.
 ///
 /// A SECOND list, `kUnretainedInstructionParamKeys`, holds parameters that are NOT secrets but are
-/// never kept: an agent-issued resume token (`cursor`, the continuation parameter the capability
-/// catalogue declares) is meaningful only to the dispatch it continues, so a stored copy of a
+/// never kept: an agent-issued resume token (`cursor`, the resume parameter of every paged action of
+/// the `files`, `certificates` and `components` plugins, whether or not the action's catalogue row
+/// declares it as its `continuation_param`) is meaningful only to the dispatch it continues, so a stored copy of a
 /// request carries no use and only widens what a reader of the history can see. They are erased
 /// from the execution record (every create-before-dispatch site calls the redactor below) and
 /// refused in a schedule exactly like the secrets above; every approval's bound subject leaves them
