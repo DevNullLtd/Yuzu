@@ -171,21 +171,40 @@
  *     OPENS, READS THE NAME AND CLOSES: it registers no notification on the target or
  *     shelter handle it opened (#9604; ProbeResult::armed, and commit_locked refuses a
  *     result without it). A handle's first registration is what writes the event under
- *     Registry auditing alone, so a periodic check that succeeds and does not move a watch
- *     with a complete chain is DERIVED to write 0 events there (per-operation
- *     measurement with an audit rule for the Notify right only, one box, 2026-12-13,
- *     not of this code; a check that faults the watch is re-established by the retry,
- *     which writes events); with Handle Manipulation also on the open, the close and the
- *     duplicate of the held handle still write events (new total not measured). A check
- *     of a partial chain and every event verification still register on the chain nodes,
- *     and a verdict that moves the shelter opens a second time, in the re-arm it stages,
- *     which registers on the new shelter and arms the chain again.
+ *     Registry auditing alone. MEASURED on this code (one box, Windows 11 build
+ *     26100.2605, 2026-12-20, one run per cell, by the author; a debug build of
+ *     yuzu_agent_core only; the real mechanism driven through its test controls; a
+ *     success-and-failure audit rule for the Notify right only on a scratch hive root,
+ *     inherited by the keys under it; 10 watches at depth 8, interval 5 s, a 30 s window,
+ *     so 60 checks per cell; a record is a Security-log record 4656, 4658, 4663 or 4690
+ *     written by the probe's own process): records per verification, with Registry
+ *     auditing alone / with Handle Manipulation also on, before (plain dev 553604cdec)
+ *     then after this fix. Periodic check of a healthy complete-chain watch: 1.00 / 8.60
+ *     then 0.00 / 7.60. Of an Ancestor-mode watch (target absent, holding the nearest
+ *     existing ancestor): 7.00 / 38.60 then 0.00 / 7.60. Of a watch whose chain is partial
+ *     (a denied ancestor): 7.00 / 39.60 then 6.00 / 38.60, because the repair path
+ *     reinstalls the chain on every check. Event verification of the chain under sibling
+ *     churn (all 60 resolved "same" and reinstalled the chain at depth 8): 8.00 / 42.27
+ *     then 7.00 / 41.27, which saves exactly the one record of arming the target; the
+ *     other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456
+ *     records over 60 checks: 60 opens (4656), 228 closes (4658), 168 duplicate-handle
+ *     records (4690) and no object-access record (4663), so the fix removes exactly one
+ *     4663 per check, and with Handle Manipulation on the open, the close and the
+ *     duplicate of the held handle still write records. A check that finds a moved
+ *     shelter or an appeared target re-establishes the watch, and a check that faults
+ *     the watch is followed by a retry that re-establishes it; both write events. NOT
+ *     measured: the fall-through rate of event verification, real fleet SACLs (other
+ *     rights), many keys, checks that start together after a boot, the second confirming
+ *     open below, and a release build. A check of a partial chain and every event
+ *     verification still register on the chain nodes, and a verdict that moves the
+ *     shelter opens a second time, in the re-arm it stages, which registers on the new
+ *     shelter and arms the chain again.
  *     With the check ON, every establishment, re-arm and
  *     retry of a non-root Target watch (not a verification) whose first name read succeeds
  *     also opens the key by path a second time for the commit-capture confirmation (no
  *     event with Registry auditing alone, about four with Handle Manipulation also on:
- *     DERIVED from that peer per-operation measurement of an open, name read and close,
- *     not measured for the confirming read itself). With
+ *     DERIVED from the 2026-12-13 per-operation measurement of an open, name read and
+ *     close, and still not measured on this code for the confirming read itself). With
  *     the check OFF (the default) the only addition of the name check is ONE NtQueryKey
  *     per establishment or re-arm on the handle the probe already holds (a peer measured
  *     no audit event for a name query): no second open, no duplicate, no warn. The
