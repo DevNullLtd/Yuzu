@@ -6475,8 +6475,10 @@ a device (`error.reason` `fix_blocked_four_eyes`). It is decided before any targ
 nothing is sent. The targeted devices that no other remediation owns and that are below the retry
 cap show `blocked`, phase `fix`, reason `fix_blocked_four_eyes`; a device with a remediation in
 flight, or at its retry cap, keeps its status. A fix the dispatch gate refuses for another reason
-(the `409` below) and an operator refused for another reason (the `401`/`403` above) keep those
-answers. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
+(the `409` below), an operator refused for another reason (the `401`/`403` above), and a
+fix whose stored pair does not match or is missing (`instruction_pair_mismatch` /
+`snapshot_missing`, the `409` below, still decided before any claim) keep those answers. An
+operator route with no authoriser wired answers `503` and writes no status. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 **Response (404):** policy not found. **Response (409):** the fix names an action
 that policy evaluation does not run, or an instruction whose approval mode is not `auto` (a refused dispatch, with the same error body
 as `/evaluate` above; the targets become `blocked` and their claims are released;
@@ -8224,7 +8226,10 @@ and `error.correlation_id`, and an error toast. No execution row exists yet, so 
 `reason=<token> step=<instruction id> action=<plugin>.<action> sent=none`. This check is part of the
 targeting pre-check, which runs after the per-step approval check and only when the instruction
 store is wired and open and the capability registry is set; a step whose instruction no longer
-exists is skipped here, not refused.
+exists is skipped here, not refused. When four-eyes refuses a step, the caller's own dispatch
+answer for it is asked first: a caller who may not run the step gets that refusal instead (for
+example `403` `forbidden`), with the same body and audit row. Every refusal here is counted in
+`yuzu_server_dispatch_denied_total{reason}`.
 The send-time refusal below still applies to a run that passed it.
 
 A step refused at send time by the targeting gate is recorded failed at once, with no retry and no
