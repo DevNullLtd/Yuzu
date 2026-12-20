@@ -2336,6 +2336,20 @@ only call it can resume.
   `coverage|complete` row beside a cursor is a malformed answer, which is status-only.
 - **No operator root.** The sync passes no `root`; the roots are the plugin's machine roots.
 
+### 2026-12-20 -- the macOS swap row, and the required `memory` action
+
+**Decision.** A Mac answers `swap` with exactly one row, whatever the total (device, total, used, source
+`sysctl`). The daily record sends that row without its sizes: the `used_mb` column is not part of any daily
+`swap` row, and a row whose source is `sysctl` writes its `total_mb` as `-`, because macOS grows swap on demand
+and the total moves between collections. The server stores the literal `-` and serves `total_mb` as null.
+Windows and Linux rows keep their total, which is stable between collections.
+
+- **`memory` is a required action.** `device_ci` skips the cycle when the answer of `memory` carries a bounded
+  cause (ADR-3008 D4), as it does for a section action, so the stored record stands. On a Mac the cause is the
+  `system_profiler` run that passed its deadline or was cancelled (`macos:system_profiler_memory:deadline_exceeded`),
+  and it is reported ahead of an unread `hw.memsize`. A `system_profiler` run that completes and fails is not a
+  skip: the row is sent, `constrained`, with the cause and the type `unknown`.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
