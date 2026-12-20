@@ -201,6 +201,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
             // Logged here on purpose: agent core's refusal of the scope is silent, so this line is the one record
             // that nothing was read.
             spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
+            note_stop(ctx, BaselineNote::fs_scope_unavailable);
             return SliceOutcome::store_error;
         }
         walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
@@ -434,6 +435,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
                 const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (!hold) { // logged here for the same reason as the walk's: agent core's refusal is silent
                     spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
+                    note_stop(ctx, BaselineNote::fs_scope_unavailable);
                     return BatchOutcome::yielded;
                 }
                 // The file is stamped first: what the stored row says must still hold before a byte is read.
@@ -564,6 +566,8 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                 const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (hold)
                     root = fs.ops.list(unit.walk_root, 1);
+                else
+                    note_stop(ctx, BaselineNote::fs_scope_unavailable);
                 // A read that never started says nothing about the disk: nothing is written for the volume.
                 if (!hold || (fs.unanswered && fs.unanswered() == Unanswered::not_asked))
                     continue;
@@ -859,6 +863,10 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     const ExclusionPolicy policy{settings.excluded_dirs, ctx.boundary.store_dirs, fold};
 
     ImprintPlan plan = ctx.boundary.plan();
+    if (!plan.ok)
+        note_stop(ctx, BaselineNote::plan_unreadable);
+    else if (plan.partial)
+        note_stop(ctx, BaselineNote::plan_partial);
     plan_out_own_store(plan, policy);
     // Nothing is walked until what the list covers is removed, from every stored volume: one the device no
     // longer shows, or whose root cannot be read this step, is brought to the list by row like any other.
@@ -1018,17 +1026,23 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     const auto read = db.fenced_settings();
     if (!read) {
         spdlog::warn("Imprint: the settings could not be read: {}", read.error());
+        state.note = BaselineNote::store_error;
         return TickOutcome::store_error;
     }
     const auto* settings = &read->settings;
-    if (!settings->enabled)
+    if (!settings->enabled) {
+        state.note = BaselineNote::off;
         return TickOutcome::idle;
+    }
+    state.note = BaselineNote::running;
     // The device's load is the only pace: a busy device ends the step before anything is listed.
     const fsr::GovernorLimits limits = pace_limits();
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
     if (!load.precheck(boundary.nap))
-        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop}, state, load, *settings);
+        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop, &state.note}, state, load, *settings);
+    if (outcome == TickOutcome::store_error && state.note == BaselineNote::running)
+        state.note = BaselineNote::store_error; // a scope or plan note says more than the store's failure does
     state.latched = load.report().latched;
     return outcome;
 }

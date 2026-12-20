@@ -2943,3 +2943,64 @@ TEST_CASE("imprint baseline: a digest pass is not begun again inside the hour un
     CHECK(r.step() == TickOutcome::idle);
     CHECK(r.hashed_paths.size() == 3);
 }
+
+// ---- why the baseline is not indexing: a diagnostic `imprint.status` reports, an input to no verdict ----
+
+TEST_CASE("imprint baseline: a step records that it is running, and the switch off", "[imprint][baseline][note]") {
+    Rig r;
+    CHECK(r.step_state.note == BaselineNote::starting); // before any step
+    r.add_file("/r/a", 1);
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running);
+    SettingsChange off;
+    off.enabled = false;
+    REQUIRE(r.db->update_settings(off).has_value());
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.step_state.note == BaselineNote::off);
+    SettingsChange on;
+    on.enabled = true;
+    REQUIRE(r.db->update_settings(on).has_value());
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running); // the next step clears it
+}
+
+TEST_CASE("imprint baseline: an unreadable plan and a partial plan are noted apart", "[imprint][baseline][note]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.plan.ok = false;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::plan_unreadable);
+    r.plan.ok = true;
+    r.plan.partial = true;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::plan_partial);
+    r.plan.partial = false;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running);
+}
+
+TEST_CASE("imprint baseline: a filesystem scope the shell cannot make is noted, and is not a store error",
+          "[imprint][baseline][note]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.scope_refused = true;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::fs_scope_unavailable);
+    CHECK(r.step_state.note != BaselineNote::store_error);
+    r.scope_refused = false;
+    r.enumerate_all();
+    r.scope_refused = true;
+    (void)r.step(); // the hash batch is refused its scope too
+    CHECK(r.step_state.note == BaselineNote::fs_scope_unavailable);
+    r.scope_refused = false;
+    (void)r.step();
+    CHECK(r.step_state.note == BaselineNote::running);
+}
+
+TEST_CASE("imprint baseline: a store that cannot be read is noted as a store error", "[imprint][baseline][note]") {
+    Rig r;
+    r.db->request_stop(); // every later store call is refused
+    CHECK(r.step() == TickOutcome::store_error);
+    CHECK(r.step_state.note == BaselineNote::store_error);
+    CHECK(std::string{to_string(BaselineNote::store_dir_unnamed)} == "store_dir_unnamed");
+}

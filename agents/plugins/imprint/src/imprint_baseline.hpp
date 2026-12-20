@@ -423,6 +423,41 @@ enum class Continuity { same, replaced, unknown };
 
 // ---- one step's context ----
 
+/// Why the baseline is not indexing, as the latest step found it. It is a diagnostic for `imprint.status` and an input
+/// to nothing: a verdict is read from the stored counts (ADR-3019 D13), never from this.
+enum class BaselineNote : std::uint8_t {
+    starting,            ///< no step has run since the plugin loaded
+    running,             ///< the latest step went through
+    off,                 ///< the switch is off
+    store_dir_unnamed,   ///< the store's own directory cannot be named, so no volume is walked
+    fs_scope_unavailable, ///< the shell could not make filesystem work safe, so nothing was read
+    plan_unreadable,     ///< the device's volumes could not be read
+    plan_partial,        ///< the device's mount table was read in part
+    store_error,         ///< the store failed
+};
+
+[[nodiscard]] constexpr const char* to_string(BaselineNote n) noexcept {
+    switch (n) {
+    case BaselineNote::starting:
+        return "starting";
+    case BaselineNote::running:
+        return "running";
+    case BaselineNote::off:
+        return "off";
+    case BaselineNote::store_dir_unnamed:
+        return "store_dir_unnamed";
+    case BaselineNote::fs_scope_unavailable:
+        return "fs_scope_unavailable";
+    case BaselineNote::plan_unreadable:
+        return "plan_unreadable";
+    case BaselineNote::plan_partial:
+        return "plan_partial";
+    case BaselineNote::store_error:
+        return "store_error";
+    }
+    return "store_error";
+}
+
 /// What every baseline step reads and writes through: the store, the boundary, the settings fence it holds, the
 /// clock reading it began at and its stop test. It lives for one step and owns nothing.
 struct StepCtx {
@@ -431,7 +466,14 @@ struct StepCtx {
     const WriteFence& fence;
     int64_t now;
     const std::function<bool()>& stop;
+    BaselineNote* note{nullptr}; ///< where a step that cannot go on says why (diagnostic only); null records nothing
 };
+
+/// Records why a step could not go on, when the step has somewhere to record it.
+inline void note_stop(const StepCtx& ctx, BaselineNote note) {
+    if (ctx.note != nullptr)
+        *ctx.note = note;
+}
 
 // ---- enumerating one volume ----
 
@@ -566,12 +608,13 @@ enum class PolicyChange {
 /// has stored new entries since.
 inline constexpr std::chrono::hours kDigestRetryInterval{1};
 
-/// What the baseline keeps between steps, in memory only: the device-load hysteresis, and when a digest
-/// pass last ended. A restart begins with a pass due.
+/// What the baseline keeps between steps, in memory only: the device-load hysteresis, when a digest
+/// pass last ended, and why the latest step could not go on. A restart begins with a pass due.
 struct StepState {
     yuzu::shared::file_search::LoadSignals latched{0};
     bool entries_since_pass{true};
     std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
+    BaselineNote note{BaselineNote::starting};
 };
 
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing

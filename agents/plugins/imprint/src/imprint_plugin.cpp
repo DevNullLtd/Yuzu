@@ -157,7 +157,7 @@ std::expected<std::vector<std::string>, std::string> store_dirs_of(const imprint
 /// One tick: the byte budget's own maintenance, then one step of the baseline. A budget that still has
 /// batches to run, or a store error, ends the tick before the baseline starts.
 imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run, imprint::StepFlags& flags,
-                                       const imprint::TickEnv& env) {
+                                       std::atomic<imprint::BaselineNote>& note, const imprint::TickEnv& env) {
     // The step's flag is published before anything reads the settings: a configure that commits after that read
     // finds it and ends the step. The agent core makes it: a hash worker can outlive this plugin.
     const imprint::CancelFlag cancel = flags.begin(yuzu::agent::win::make_hash_cancel_flag());
@@ -170,6 +170,7 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
         auto named = store_dirs_of(db);
         if (!named) {
             spdlog::warn("Imprint: the baseline is off: the store's directory cannot be named: {}", named.error());
+            note = imprint::BaselineNote::store_dir_unnamed;
             return imprint::TickOutcome::store_error;
         }
         run.store_dirs = std::move(*named);
@@ -178,7 +179,9 @@ imprint::TickOutcome run_baseline_tick(imprint::ImprintDb& db, BaselineRun& run,
     const imprint::Boundary boundary = imprint::make_boundary(
         *run.store_dirs, [env](std::chrono::milliseconds time) { (void)env.nap(time); },
         [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
-    return imprint::baseline_step(db, boundary, run.step, stop, now);
+    const auto stepped = imprint::baseline_step(db, boundary, run.step, stop, now);
+    note = run.step.note;
+    return stepped;
 }
 
 } // namespace
@@ -274,6 +277,7 @@ private:
         std::lock_guard lock(mu_);
         steps_->latch();
         steps_ = make_steps(); // the steps of this load are not the latched ones
+        note_ = std::make_shared<std::atomic<imprint::BaselineNote>>(imprint::BaselineNote::starting);
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -287,8 +291,9 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, run = std::make_shared<BaselineRun>()](const imprint::TickEnv& env) {
-                return run_baseline_tick(*db, *run, *steps, env);
+            [db = db_, steps = steps_, note = note_, run = std::make_shared<BaselineRun>()](
+                const imprint::TickEnv& env) {
+                return run_baseline_tick(*db, *run, *steps, *note, env);
             },
             imprint::kTickInterval);
     }
@@ -457,6 +462,9 @@ private:
     std::mutex mu_; // guards db_, worker_, steps_ and open_error_ against shutdown racing an action
     std::shared_ptr<imprint::ImprintDb> db_;
     std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
+    /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
+    std::shared_ptr<std::atomic<imprint::BaselineNote>> note_{
+        std::make_shared<std::atomic<imprint::BaselineNote>>(imprint::BaselineNote::starting)};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
 };
