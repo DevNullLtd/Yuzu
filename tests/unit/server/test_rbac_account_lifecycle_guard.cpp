@@ -152,8 +152,12 @@ std::expected<std::vector<int>, std::string> blocked_backend_pids(PGconn* probe,
                                      "current_database() AND wait_event_type = 'Lock' AND pid <> $1 "
                                      "ORDER BY pid",
                                      std::vector<std::string>{std::to_string(own_pid)});
-    if (!r.ok())
-        return std::unexpected(std::string("query: ") + PQerrorMessage(probe));
+    if (!r.ok()) {
+        std::string err = std::string("query: ") + PQerrorMessage(probe);
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r'))
+            err.pop_back(); // libpq ends its message with a newline
+        return std::unexpected(std::move(err));
+    }
     std::vector<int> pids;
     for (int i = 0; i < PQntuples(r.get()); ++i)
         pids.push_back(std::atoi(PQgetvalue(r.get(), i, 0)));
@@ -181,7 +185,8 @@ std::vector<int> wait_for_blocked_backends(const std::string& dsn, int own_pid, 
             probe = pg::PgConn{PQconnectdb(dsn.c_str())};
             if (PQstatus(probe.get()) != CONNECTION_OK) {
                 ++failed;
-                last_error = std::string("connect: ") + PQerrorMessage(probe.get());
+                last_error = std::string("connect: ") +
+                             pg::connect_failure_cause(PQerrorMessage(probe.get()));
                 probe = pg::PgConn{};
                 std::this_thread::sleep_for(yuzu::test::kLockWaitPoll);
                 continue;
@@ -201,8 +206,8 @@ std::vector<int> wait_for_blocked_backends(const std::string& dsn, int own_pid, 
         }
         std::this_thread::sleep_for(yuzu::test::kLockWaitPoll);
     }
-    UNSCOPED_INFO("wait_for_blocked_backends: wanted " << n << ", peak seen " << peak << ", last "
-                  << pids.size() << ", " << polls << " poll(s) completed, " << failed
+    UNSCOPED_INFO("wait_for_blocked_backends: wanted " << n << ", peak seen " << peak
+                  << ", last successful poll saw " << pids.size() << ", " << polls << " poll(s) completed, " << failed
                   << " probe failure(s)" << (last_error.empty() ? "" : "; last error: ")
                   << last_error);
     return pids;
@@ -215,7 +220,8 @@ std::vector<int> wait_for_blocked_backends(const std::string& dsn, int own_pid, 
 // for N workers to be parked AT ONCE therefore needs each worker's bound to outlive the poll, or
 // a slow sanitizer runner whose second worker arrives more than 2 s after the first sees both
 // expire and then 0 for the rest of the wait (TSan nightly 50621023458: `0 >= 2`). A failing
-// parked case never waits this out: `Workers` rolls the held lock back before it joins.
+// parked case does not wait this out: `Workers`' `before_join` rolls the held lock back before
+// it joins.
 // The effective bound is min(lock_timeout, statement_timeout), and the pool's statement_timeout
 // is 30 s (`PgPool::Options`), so raising this past 30 s would NOT park a worker any longer.
 constexpr std::chrono::milliseconds kParkedLockTimeout = 3 * yuzu::test::kLockWaitDeadline;
@@ -411,7 +417,7 @@ TEST_CASE("lifecycle guard: two deactivations of the last two column admins seri
 TEST_CASE("lifecycle guard: a parked worker outlives the production lock bound under the parked "
           "fixture, so a poll for it cannot race an expiry (#10713)",
           "[pg][auth_db][lifecycle_guard]") {
-    // The fixture property every parked case above and below relies on. With the production
+    // The fixture property every parked case in this file relies on. With the production
     // 2 s bound a worker parked behind the held lock leaves the queue (a store failure) after
     // 2 s; the lock-timeout case further down pins that half. Here the same wait, under
     // `LIFECYCLE_FIXTURE_PARKED`, must still be parked well past 2 s, timed from the moment the
@@ -692,7 +698,7 @@ TEST_CASE("lifecycle guard: the lifecycle lock timeout is clamped into [1 ms, 60
         });
         workers.join_all();
         CHECK(dres.kind == DKind::kStoreFailure);
-        // Unclamped, lock_timeout=0 waits for the pool's 10 s statement bound; clamped, it is 1 ms.
+        // Unclamped, lock_timeout=0 waits for the pool's 30 s statement bound; clamped, it is 1 ms.
         CHECK(elapsed < std::chrono::milliseconds(3000));
         CHECK(account_active(auth_db.pool(), "cl_a"));
     }
@@ -729,7 +735,8 @@ TEST_CASE("lifecycle guard: a connection lost mid-transaction rolls back cleanly
     workers.add([&] { got = store.deactivate_account("k1", kNoSessionStore); });
     const auto pids = wait_for_blocked_backends(auth_db.dsn(), hold.pid(), 1);
     REQUIRE(pids.size() >= 1);
-    hold.run("SELECT pg_terminate_backend(" + std::to_string(pids.front()) + ")");
+    // 1/false is a division-by-zero ERROR, so hold.run's REQUIRE fails if the pid was gone.
+    hold.run("SELECT 1 / pg_terminate_backend(" + std::to_string(pids.front()) + ")::int");
     workers.join_all();
 
     CHECK(got.kind == DKind::kStoreFailure);
@@ -1075,7 +1082,9 @@ TEST_CASE("AuthManager lifecycle guard: a store failure inside the guard is Stor
     // saw), THEN join, and only then release the held lock. Never roll back before the join:
     // termination is asynchronous, and a waiter released first could take the lock and commit.
     for (const int pid : parked)
-        hold.run("SELECT pg_terminate_backend(" + std::to_string(pid) + ")");
+        // 1/false is a division-by-zero ERROR, so hold.run's REQUIRE fails if the pid was gone
+        // (otherwise the join would wait out the parked bound and pass on a lock timeout).
+        hold.run("SELECT 1 / pg_terminate_backend(" + std::to_string(pid) + ")::int");
     workers.join_all();
     CHECK(removed == RemoveUserOutcome::StoreFailure);
     CHECK(updated == UpdateRoleOutcome::StoreFailure);
