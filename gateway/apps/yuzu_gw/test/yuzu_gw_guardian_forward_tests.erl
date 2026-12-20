@@ -81,7 +81,7 @@ guardian_forward_test_() ->
        {timeout, 30, fun request_fault_is_rejected/0}},
       {"a local encode error is retired as rejected",
        {timeout, 30, fun local_error_is_rejected/0}},
-      {"R4 (owner ruling 2026-12-20): INVALID_ARGUMENT from many agents is lost{rejected} per report, none returned or owed, and the replay gate stays open",
+      {"design doc 7.4 (owner ruling 2026-12-20): INVALID_ARGUMENT from many agents is lost{rejected} per report, none returned or owed, and the replay gate stays open",
        {timeout, 60, fun invalid_argument_is_lost_and_leaves_the_gate_open/0}},
       {"transport failures are held with no attempt limit, even while others deliver",
        {timeout, 60, fun transport_failures_have_no_attempt_limit/0}},
@@ -909,7 +909,7 @@ request_fault_is_rejected() ->
     assert_balanced().
 
 %%--------------------------------------------------------------------
-%% R4: INVALID_ARGUMENT ends its own report (plan v3 section 8 decision 4; owner ruling 2026-12-20)
+%% INVALID_ARGUMENT ends its own report (design doc 7.4, rule 2; owner ruling 2026-12-20)
 %%--------------------------------------------------------------------
 
 %% The gateway holds no memory of rejections and reads no run of them as a server fault: mass

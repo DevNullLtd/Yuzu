@@ -1147,7 +1147,7 @@ metric_specs() ->
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on and handed back to the agent, "
                    "by reason: ttl (held too long), attempts (8 counted failures: "
-                   "an answered error other than UNAVAILABLE and RESOURCE_EXHAUSTED, a timeout or an unacknowledged answer, counted "
+                   "an answered error other than INVALID_ARGUMENT, UNAVAILABLE and RESOURCE_EXHAUSTED, a timeout or an unacknowledged answer, counted "
                    "while some upstream call was succeeding and either another agent's "
                    "forward was delivered after the entry's first failed try or no other "
                    "agent has a failing head), poison (the same eight counted failures "

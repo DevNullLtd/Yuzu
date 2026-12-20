@@ -93,7 +93,7 @@
 %%%   Every worker is linked to this process, so none outlives it: a kill of this
 %%%   process takes them down, and a restart then recovers their entries.
 %%%
-%%% The server contract (PR 3), which this classifier leans on (plan v3 section 8):
+%%% The server contract (PR 3), which this classifier leans on (docs/yuzu-guardian-design-v1.1.md 7.4):
 %%%   1. A failure that might pass later (a pool timeout, the database down, a lock) is answered
 %%%      `acknowledged = false'. The gateway retries, then returns the report.
 %%%   2. A report the server can never store (a NUL in a text field, a malformed event) is
@@ -4596,7 +4596,7 @@ classify_guardian_result({error, too_many_streams}) ->
 classify_guardian_result({error, {connection_lost, _}}) ->
     {retry, transport, uncounted};
 classify_guardian_result({error, {?GRPC_STATUS_BIN_INVALID_ARGUMENT, _Message}}) ->
-    %% The one terminal (plan v3 section 8): the server's own statement that this report can
+    %% The one terminal (design doc 7.4, rule 2): the server's own statement that this report can
     %% never be stored. The other four request-fault statuses (NOT_FOUND, ALREADY_EXISTS,
     %% FAILED_PRECONDITION, OUT_OF_RANGE) fall to the counted retry below: the contract never
     %% answers them on this call, so one that arrives is a server mistake, which must return the
@@ -4633,7 +4633,7 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
         {retire, rejected} ->
-            %% The one terminal (plan v3 section 8 decision 4): INVALID_ARGUMENT or a local encode
+            %% The one terminal (design doc 7.4, rule 2): INVALID_ARGUMENT or a local encode
             %% error ends the report as lost{rejected}, counted, with the rate-limited WARN of
             %% log_guardian_failure/2. The gateway holds no memory of rejections and does not
             %% read a run of them as a server fault: mass rejection is not defended here, and the

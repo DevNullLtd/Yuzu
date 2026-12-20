@@ -316,7 +316,7 @@ guardian_hold_series_test_() ->
            telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 0}, #{}),
            ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, []))
        end},
-      {"plan v3 row 10 (sre-1): the replay gate reason gauge exists at 0 for each of its six reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
+      {"the replay gate reason gauge exists at 0 for each of its six reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
        fun() ->
            Reasons = [<<"open">>, <<"stopping">>, <<"breaker">>, <<"no_recent_success">>,
                       <<"shared_failure">>, <<"no_table">>],
