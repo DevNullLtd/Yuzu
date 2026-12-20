@@ -341,6 +341,8 @@ struct VolumeRemainder {
 /// What an answer reads from the store besides the digests: how many matches each digest may show.
 struct AnswerRead {
     std::size_t quota{0}; ///< a digest's read stops one past it, so the answer can tell that it was cut
+    int64_t after_file{0}; ///< each digest's read resumes after the name at (after_file, after_path): 0 and 0 start
+    int64_t after_path{0};
 };
 
 /// Everything an answer is built from, read in ONE store call, so the rows, the verdict, the switch and the
@@ -458,11 +460,13 @@ inline constexpr const char* kPendingBatchSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND (size, file_row) > (?1, ?2) ORDER BY size, file_row LIMIT ?3";
 /// The names of the files the store holds as `hashed` under one digest, in (file row, path row) order: an index
-/// scan on files_by_sha256 and paths_by_file. ?1 the digest, ?2 the limit.
+/// scan on files_by_sha256 and paths_by_file, resumed after a position by keyset (the file row bounds the index range,
+/// the pair orders the rest; there is no OFFSET). ?1 the digest, ?2 the limit, ?3 and ?4 the file row and path row
+/// of the last name already read (0 and 0 read from the start).
 inline constexpr const char* kDigestMatchSql =
     "SELECT f.file_row, p.path_row, f.size, f.hashed_at, f.volume_id, p.dir_row, p.name "
     "FROM files f JOIN paths p ON p.file_row = f.file_row "
-    "WHERE f.sha256 = ?1 AND f.hash_state = 'hashed' "
+    "WHERE f.sha256 = ?1 AND f.hash_state = 'hashed' AND f.file_row >= ?3 AND (f.file_row, p.path_row) > (?3, ?4) "
     "ORDER BY f.file_row, p.path_row LIMIT ?2";
 /// One page of a directory's child directories in name order, resumed after the last name read: an
 /// index scan on the dirs table's UNIQUE (volume_id, parent_dir_row, name). ?1 volume, ?2 parent
@@ -813,7 +817,7 @@ private:
     std::expected<DeviceFacts, std::string> device_facts_locked();
     std::expected<FencedSettings, std::string> fenced_read_locked();
     std::expected<std::vector<DigestMatch>, std::string>
-    digest_matches_locked(const Sha256Digest& digest, std::size_t limit,
+    digest_matches_locked(const Sha256Digest& digest, std::size_t limit, const AnswerRead& read,
                           const std::map<int64_t, std::string>& mounts);
     std::expected<VolumeRemainder, std::string> volume_remainder_locked(int64_t volume_id);
     IndexingState indexing_state_locked(const Settings& settings,

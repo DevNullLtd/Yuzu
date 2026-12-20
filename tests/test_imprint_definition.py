@@ -105,12 +105,15 @@ class ImprintDefinition(unittest.TestCase):
         spec = _definitions()[FIND_ID]["spec"]
         self.assertEqual(spec["parameters"]["required"], ["digests"])
         props = spec["parameters"]["properties"]
-        self.assertEqual(list(props), ["digests"])
+        self.assertEqual(list(props), ["digests", "after"])
         header = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_find.hpp").read_text(encoding="utf-8")
         self.assertRegex(header, rf"kMaxDigests\s*=\s*{MAX_DIGESTS}\b")
         validation = props["digests"]["validation"]
         self.assertEqual(validation["minLength"], 64)
         self.assertEqual(validation["maxLength"], MAX_DIGESTS * 64)
+        after = props["after"]["validation"]
+        self.assertEqual(after["pattern"], r"^[0-9]+\.[0-9]+$")
+        self.assertNotIn("after", spec["parameters"]["required"])
 
     def test_find_result_columns_cover_every_row_the_plugin_writes(self):
         columns = _definitions()[FIND_ID]["spec"]["result"]["columns"]

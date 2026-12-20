@@ -398,7 +398,7 @@ private:
 
     /// `find`: the stored answer to the digests asked for. It reads the store in one call and never starts a walk.
     int do_find(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto request = imprint::parse_find_request(params.get("digests"));
+        const auto request = imprint::parse_find_request(params.get("digests"), params.has("after") ? params.get("after") : std::string_view{});
         if (!request) {
             const auto answer = imprint::find_invalid(request.error());
             return finish_find(ctx, answer, imprint::to_string(request.error()));
@@ -414,7 +414,7 @@ private:
         if (!store_dirs)
             return finish_find(ctx, imprint::find_failed("store_dir_unnamed"), "store_dir_unnamed");
         const auto snapshot =
-            db->answer_snapshot(request->digests, imprint::AnswerRead{.quota = imprint::find_quota(*request)});
+            db->answer_snapshot(request->digests, imprint::answer_read_of(*request));
         std::optional<imprint::ExclusionPolicy> policy;
         if (snapshot)
             policy.emplace(snapshot->settings.excluded_dirs, *store_dirs, imprint::fold_for(imprint::kHostOs));

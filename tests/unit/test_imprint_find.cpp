@@ -80,6 +80,48 @@ TEST_CASE("imprint find: upper and lower case name one digest and a repeated dig
     CHECK(repeated->digests[1][0] == 0x01);
 }
 
+TEST_CASE("imprint find: after names the position a lone digest resumes from", "[imprint][find]") {
+    const auto none = parse_find_request(hex_of_byte(1));
+    REQUIRE(none);
+    CHECK(none->after_file == 0);
+    CHECK(none->after_path == 0);
+    CHECK(answer_read_of(*none).after_file == 0);
+
+    const auto at = parse_find_request(hex_of_byte(1), "412.3");
+    REQUIRE(at);
+    CHECK(at->after_file == 412);
+    CHECK(at->after_path == 3);
+    const auto read = answer_read_of(*at);
+    CHECK(read.quota == kMaxMatchRows);
+    CHECK(read.after_file == 412);
+    CHECK(read.after_path == 3);
+
+    const auto empty = parse_find_request(hex_of_byte(1), "");
+    REQUIRE(empty);
+    CHECK(empty->after_file == 0);
+}
+
+TEST_CASE("imprint find: an after that is not one position of one digest is refused as bad_after", "[imprint][find]") {
+    for (const char* after : {"412", "412.", ".3", "0.3", "3.0", "-1.3", "+1.3", "1.3.4", "a.b", " 1.2", "1.2 ", "1,2",
+                              "99999999999999999999.1", "1.99999999999999999999"}) {
+        INFO(after);
+        const auto parsed = parse_find_request(hex_of_byte(1), after);
+        REQUIRE_FALSE(parsed);
+        CHECK(parsed.error() == FindFault::bad_after);
+    }
+    // more than one digest, or none, never resumes
+    const auto two = parse_find_request(hex_of_byte(1) + hex_of_byte(2), "1.1");
+    REQUIRE_FALSE(two);
+    CHECK(two.error() == FindFault::bad_after);
+    const auto repeated = parse_find_request(hex_of_byte(1) + hex_of_byte(1), "1.1"); // the same digest twice is one digest
+    CHECK(repeated);
+    CHECK(std::string{to_string(FindFault::bad_after)} == "bad_after");
+    // an invalid digest list is named first
+    const auto none = parse_find_request("", "1.1");
+    REQUIRE_FALSE(none);
+    CHECK(none.error() == FindFault::no_digests);
+}
+
 TEST_CASE("imprint find: a refusal is a closed token that holds no byte of the request", "[imprint][find]") {
     const std::string secret = "zz-the-request-text-zz";
     for (const auto& text : {secret, secret + hex_of_byte(1), std::string{}}) {

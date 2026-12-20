@@ -1454,7 +1454,7 @@ std::expected<DeviceFacts, std::string> ImprintDb::device_facts_locked() {
 }
 
 std::expected<std::vector<DigestMatch>, std::string>
-ImprintDb::digest_matches_locked(const Sha256Digest& digest, std::size_t limit,
+ImprintDb::digest_matches_locked(const Sha256Digest& digest, std::size_t limit, const AnswerRead& read,
                                  const std::map<int64_t, std::string>& mounts) {
     // Only a file the store holds as hashed matches: a row that is pending, unreadable, unstable or skipped keeps
     // no digest it can be asked about. The partial index files_by_sha256 serves the lookup, and the rows come in
@@ -1462,7 +1462,8 @@ ImprintDb::digest_matches_locked(const Sha256Digest& digest, std::size_t limit,
     auto stmt = prepare(db_.get(), kDigestMatchSql);
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
-    if (!bind_all(stmt->get(), std::span<const std::uint8_t>{digest}, static_cast<int64_t>(limit)))
+    if (!bind_all(stmt->get(), std::span<const std::uint8_t>{digest}, static_cast<int64_t>(limit), read.after_file,
+                  read.after_path))
         return std::unexpected(std::format("digest matches: bind: {}", sqlite3_errmsg(db_.get())));
     std::vector<DigestMatch> out;
     std::vector<std::pair<int64_t, std::string>> names; // each match's directory row and name
@@ -1555,7 +1556,7 @@ std::expected<AnswerSnapshot, std::string> ImprintDb::answer_snapshot(std::span<
         return std::unexpected(std::move(facts.error()));
     snap.facts = *facts;
     for (const Sha256Digest& digest : digests) {
-        auto matches = digest_matches_locked(digest, read.quota + 1, mounts);
+        auto matches = digest_matches_locked(digest, read.quota + 1, read, mounts);
         if (!matches)
             return std::unexpected(std::move(matches.error()));
         snap.matches.push_back(std::move(*matches));

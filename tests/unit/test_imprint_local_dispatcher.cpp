@@ -174,8 +174,10 @@ struct Running {
         return dispatcher.run(plugin->descriptor(), "configure", params);
     }
     /// `find` for the digests named: the text outlives the call.
-    Result find(const std::string& digests) {
-        const std::vector<YuzuParam> params{{"digests", digests.c_str()}};
+    Result find(const std::string& digests, const char* after = nullptr) {
+        std::vector<YuzuParam> params{{"digests", digests.c_str()}};
+        if (after != nullptr)
+            params.push_back({"after", after});
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "find", params);
     }
@@ -938,6 +940,30 @@ TEST_CASE("imprint plugin: find refuses a request it cannot read with the traile
         REQUIRE(rows.size() == 1);
         CHECK(rows[0] == std::string{"find|invalid|"} + token +
                              "|digests=0|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=0");
+    }
+}
+
+TEST_CASE("imprint plugin: find resumes after a position and refuses one it cannot read", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    // after the only name: no further match, and the answer still ends with its trailer
+    const auto past = r.find(repeated_digest("07"), "1.1");
+    CHECK(past.rc == 0);
+    const auto rows = captured_rows(past.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+    // a malformed position, and a position with two digests
+    for (const auto& [digests, after] : std::vector<std::pair<std::string, const char*>>{
+             {repeated_digest("07"), "1"}, {repeated_digest("07") + repeated_digest("08"), "1.1"}}) {
+        const auto refused = r.find(digests, after);
+        CHECK(refused.rc == 1);
+        CHECK(refused.result_provenance == "imprint:bad_after");
+        const auto refused_rows = captured_rows(refused.captured);
+        REQUIRE(refused_rows.size() == 1);
+        CHECK(refused_rows[0].rfind("find|invalid|bad_after|digests=0|", 0) == 0);
     }
 }
 

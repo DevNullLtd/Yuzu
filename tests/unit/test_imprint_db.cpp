@@ -10,6 +10,7 @@
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_find.hpp"
 #include "imprint_maintenance.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
@@ -3845,10 +3846,87 @@ TEST_CASE("imprint db: the digest match read is an index scan on files_by_sha256
     std::string text = kDigestMatchSql;
     text.replace(text.find("?1"), 2, "x'00'");
     text.replace(text.find("?2"), 2, "5");
+    for (auto at = text.find("?3"); at != std::string::npos; at = text.find("?3"))
+        text.replace(at, 2, "7");
+    text.replace(text.find("?4"), 2, "1");
     const auto plan = explain(s, text.c_str());
     INFO(plan);
     CHECK(plan.find("files_by_sha256") != std::string::npos);
     CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+}
+
+TEST_CASE("imprint db: a lookup resumes after a position by keyset, past a file's earlier names and earlier files",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_after_"};
+    const auto first = stored_file(s, 1, 10, {"a", "b", "c"}, 7);
+    const auto second = stored_file(s, 2, 10, {"d", "e"}, 7);
+    const auto digests = asked({7});
+    const auto all = s.db->answer_snapshot(digests, {.quota = 10});
+    REQUIRE(all.has_value());
+    REQUIRE(all->matches[0].size() == 5);
+    const auto name = [](const DigestMatch& m) { return m.path.substr(m.path.rfind('/') + 1); };
+
+    // after the second name of the first file
+    const auto mid = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = first, .after_path = all->matches[0][1].path_row});
+    REQUIRE(mid.has_value());
+    REQUIRE(mid->matches[0].size() == 3);
+    CHECK(name(mid->matches[0][0]) == "c");
+    CHECK(name(mid->matches[0][1]) == "d");
+    CHECK(name(mid->matches[0][2]) == "e");
+
+    // after the last name of a file: the next file's names
+    const auto next = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = first, .after_path = all->matches[0][2].path_row});
+    REQUIRE(next.has_value());
+    REQUIRE(next->matches[0].size() == 2);
+    CHECK(next->matches[0][0].file_row == second);
+
+    // after the last name of all: nothing
+    const auto end = s.db->answer_snapshot(
+        digests, {.quota = 10, .after_file = second, .after_path = all->matches[0][4].path_row});
+    REQUIRE(end.has_value());
+    CHECK(end->matches[0].empty());
+}
+
+TEST_CASE("imprint db: one digest with 450 names is read whole in three requests, each after the last row shown",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_450_"};
+    std::vector<std::string> names;
+    for (int i = 0; i < 450; ++i)
+        names.push_back(std::format("n{:03}", i));
+    stored_file(s, 1, 10, names, 7);
+    std::string digest_hex;
+    for (int i = 0; i < 32; ++i)
+        digest_hex += "07";
+    std::vector<std::string> seen;
+    std::string after;
+    int requests = 0;
+    for (; requests < 10; ++requests) {
+        const auto request = parse_find_request(digest_hex, after);
+        REQUIRE(request.has_value());
+        const auto snapshot = s.db->answer_snapshot(request->digests, answer_read_of(*request));
+        const auto answer = answer_find(*request, snapshot, [](const std::string&) { return false; });
+        REQUIRE_FALSE(answer.failed);
+        std::string last_at;
+        bool more = false;
+        for (const auto& row : answer.rows) {
+            if (row.rfind("match|", 0) != 0)
+                continue;
+            const auto parts = detail::split_fields(row);
+            REQUIRE(parts.size() == 10);
+            seen.push_back(std::string{parts[2]});
+            last_at = std::string{parts[7].substr(3)};
+            more = parts[9] == "more=1";
+        }
+        if (!more)
+            break;
+        after = last_at;
+    }
+    CHECK(requests == 2); // the third request is the last: no row of it carries more
+    REQUIRE(seen.size() == 450);
+    for (std::size_t i = 0; i < seen.size(); ++i)
+        CHECK(seen[i] == std::format("/vol/a/n{:03}", i));
 }
 
 TEST_CASE("imprint db: the snapshot's volumes, facts, remainder and settings equal the separate reads",

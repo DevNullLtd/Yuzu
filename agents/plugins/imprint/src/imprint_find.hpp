@@ -18,8 +18,10 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::imprint {
@@ -30,7 +32,7 @@ inline constexpr std::size_t kMaxDigests = 64;
 inline constexpr std::size_t kDigestChars = 2 * std::tuple_size_v<Sha256Digest>;
 
 /// Why a request is refused: one closed token, never a word of the request.
-enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests };
+enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests, bad_after };
 
 [[nodiscard]] constexpr const char* to_string(FindFault f) noexcept {
     switch (f) {
@@ -40,6 +42,8 @@ enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests 
         return "bad_digests";
     case FindFault::too_many_digests:
         return "too_many_digests";
+    case FindFault::bad_after:
+        return "bad_after";
     }
     return "bad_digests";
 }
@@ -47,11 +51,27 @@ enum class FindFault : std::uint8_t { no_digests, bad_digests, too_many_digests 
 /// What one request asks.
 struct FindRequest {
     std::vector<Sha256Digest> digests; ///< 1..kMaxDigests, in request order, each once
+    int64_t after_file{0};             ///< with one digest: read on after the name at this position, 0 and 0 from the start
+    int64_t after_path{0};
 };
 
+/// The position `<file row>.<path row>` of a match row's `at=`: two whole numbers of at least one, nothing else.
+[[nodiscard]] inline std::optional<std::pair<int64_t, int64_t>> parse_after(std::string_view text) {
+    const auto dot = text.find('.');
+    if (dot == std::string_view::npos)
+        return std::nullopt;
+    const auto file = detail::whole_number(text.substr(0, dot));
+    const auto path = detail::whole_number(text.substr(dot + 1));
+    if (!file || !path || *file < 1 || *path < 1)
+        return std::nullopt;
+    return std::pair{*file, *path};
+}
+
 /// The digests of `text`: concatenated SHA-256 hex, no separator, either case. Every character is checked as hex
-/// before anything is decoded; a repeated digest is read once.
-[[nodiscard]] inline std::expected<FindRequest, FindFault> parse_find_request(std::string_view text) {
+/// before anything is decoded; a repeated digest is read once. `after` (empty for none) resumes one digest's names
+/// after the position of the last one read, so it is refused with more than one digest.
+[[nodiscard]] inline std::expected<FindRequest, FindFault> parse_find_request(std::string_view text,
+                                                                              std::string_view after = {}) {
     if (text.empty())
         return std::unexpected(FindFault::no_digests);
     if (text.size() % kDigestChars != 0)
@@ -76,9 +96,22 @@ struct FindRequest {
         if (std::ranges::find(request.digests, *digest) == request.digests.end())
             request.digests.push_back(*digest);
     }
+    if (!after.empty()) {
+        const auto at = parse_after(after);
+        if (!at || request.digests.size() != 1)
+            return std::unexpected(FindFault::bad_after);
+        request.after_file = at->first;
+        request.after_path = at->second;
+    }
     return request;
 }
 
+/// What the store is asked for: each digest's share of rows, and the position the names resume after.
+[[nodiscard]] inline AnswerRead answer_read_of(const FindRequest& request) {
+    return {.quota = kMaxMatchRows / std::max<std::size_t>(request.digests.size(), 1),
+            .after_file = request.after_file,
+            .after_path = request.after_path};
+}
 
 // ---- the answer ----
 
@@ -118,11 +151,6 @@ struct FindAnswer {
     return a;
 }
 
-/// How many match rows one digest may show: the answer's match rows shared equally.
-[[nodiscard]] inline std::size_t find_quota(const FindRequest& request) {
-    return kMaxMatchRows / std::max<std::size_t>(request.digests.size(), 1);
-}
-
 /// The answer to a request that could not be read: the trailer alone, naming the fault.
 [[nodiscard]] inline FindAnswer find_invalid(FindFault fault) {
     FindAnswer a;
@@ -156,7 +184,7 @@ struct FindAnswer {
         std::map<int64_t, int64_t> generation;
         for (const auto& v : snap.volumes)
             generation[v.volume_id] = v.coverage_generation;
-        const std::size_t quota = find_quota(request);
+        const std::size_t quota = answer_read_of(request).quota;
         for (const auto& window : snap.matches) {
             std::vector<const DigestMatch*> shown;
             for (const DigestMatch& m : window) {

@@ -220,6 +220,18 @@ spec:
         validation:
           minLength: 64
           maxLength: 4096
+      after:
+        type: string
+        displayName: Resume After
+        description: >
+          Optional, with exactly one digest. The at= position of the last match row of the previous
+          answer for that digest, <file row>.<path row>; the answer then holds the names that follow it.
+          Send it as a request of its own: a request that carries it is approved on its own. Anything
+          else, or a value with more than one digest, is refused with a find row reading invalid and
+          bad_after before the store is read. Leave it out for the first answer.
+        validation:
+          maxLength: 40
+          pattern: '^[0-9]+\.[0-9]+$'
 
   result:
     # match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<n>|at=<file row>.<path row>|indexed|more=<0|1>
@@ -267,7 +279,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'match: at=<file row>.<path row>, the position of this name in the index. find: unnamed=<n>, the match rows whose path is empty.'
+        description: 'match: at=<file row>.<path row>, the position of this name in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.'
         example: at=412.1
         platforms: [windows, linux, darwin]
       - name: field_8
