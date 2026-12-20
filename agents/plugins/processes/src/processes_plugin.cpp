@@ -539,7 +539,7 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
 // ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
 // `query` call the same enumerate_processes() (and, for the hashed/tree variants,
 // resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
-// + QueryFullProcessImageNameW) and macOS (yuzu::agent::enumerate_processes, sysctl
+// + QueryFullProcessImageNameW) and macOS (yuzu::agent::enumerate_processes_checked, sysctl
 // KERN_PROC_ALL). `detail` reads through agent core's bounded
 // read_process_details and read_account_names. All are native in-process reads.
 // Rung 1 everywhere.
@@ -549,13 +549,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
          "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
-         "processes:filter_unevaluated"},
+         "processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
          "CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: "
-         "processes:filter_unevaluated"},
+         "processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot",
+         "CONSTRAINED/PARTIAL when the OS gave no listing: processes:not_listed:<cause>"},
     },
     {
         /* .action      = */ "list_hashed",
@@ -563,16 +564,19 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
          "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no "
          "CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a "
-         "process: processes:filter_unevaluated"},
+         "process: processes:filter_unevaluated; when the OS gave no listing: "
+         "processes:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
          "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
-         "processes:filter_unevaluated"},
+         "processes:filter_unevaluated; when the OS gave no listing: "
+         "processes:not_listed:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
          "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
-         "processes:filter_unevaluated"},
+         "processes:filter_unevaluated; when the OS gave no listing: "
+         "processes:not_listed:<cause>"},
     },
     {
         /* .action      = */ "list_tree",
@@ -580,29 +584,38 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration + readlink(/proc/<pid>/exe) + SHA-256",
          "CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no "
          "CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a "
-         "process: processes:filter_unevaluated"},
+         "process: processes:filter_unevaluated; when the OS gave no listing: "
+         "processes:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256",
          "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
-         "processes:filter_unevaluated"},
+         "processes:filter_unevaluated; when the OS gave no listing: "
+         "processes:not_listed:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256",
          "CONSTRAINED/PARTIAL when a filter cannot be checked against a process: "
-         "processes:filter_unevaluated"},
+         "processes:filter_unevaluated; when the OS gave no listing: "
+         "processes:not_listed:<cause>"},
     },
     {
         /* .action      = */ "query",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "/proc enumeration",
          "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
-         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated"},
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the "
+         "OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: "
+         "processes:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sysctl(KERN_PROC_ALL)",
          "when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a "
-         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated"},
+         "match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the "
+         "OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: "
+         "processes:not_listed:<cause>"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot", nullptr},
+        {YUZU_SUPPORT_SUPPORTED, 1, "CreateToolhelp32Snapshot",
+         "when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: "
+         "processes:not_listed:<cause>"},
     },
     {
         /* .action      = */ "detail",
