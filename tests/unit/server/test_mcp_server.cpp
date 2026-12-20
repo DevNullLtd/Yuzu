@@ -23271,6 +23271,27 @@ TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 e
         {"get_agent_inventory", {{"agent_id", "a1"}}},
         {"get_execution_status", {{"execution_id", "exec-1"}}},
         {"get_execution_targets", {{"execution_id", "exec-1"}}},
+        // The rest of the tools whose first act is the fleet-read gate. Each answers through `a4_error` before it
+        // reads an argument, so no argument is needed; the id is passed where a tool names one.
+        {"list_echo_process_tree_devices", nlohmann::json::object()},
+        {"list_echo_capture_sources_devices", nlohmann::json::object()},
+        {"list_echo_retention_paused", nlohmann::json::object()},
+        {"query_software_components", nlohmann::json::object()},
+        {"query_software_catalogue", nlohmann::json::object()},
+        {"get_software_versions", nlohmann::json::object()},
+        {"aggregate_responses", nlohmann::json::object()},
+        {"query_inventory", nlohmann::json::object()},
+        {"get_policy_agent_statuses", nlohmann::json::object()},
+        {"get_execution_children", {{"execution_id", "exec-1"}}},
+        {"get_workflow_execution", {{"execution_id", "exec-1"}}},
+        {"list_workflow_executions", nlohmann::json::object()},
+        {"preview_scope_targets", nlohmann::json::object()},
+        {"create_result_set_from_inventory_query", nlohmann::json::object()},
+        {"list_dex_app_perf_devices", nlohmann::json::object()},
+        {"summarize_working_set", nlohmann::json::object()},
+        {"get_execution_statistics_by_agent", nlohmann::json::object()},
+        {"cancel_execution", {{"execution_id", "exec-1"}}},
+        {"record_execution_rerun", {{"execution_id", "exec-1"}}},
     };
     for (const auto& [tool, arguments] : guarded) {
         INFO(tool);
