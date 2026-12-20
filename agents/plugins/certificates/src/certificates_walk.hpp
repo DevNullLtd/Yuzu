@@ -378,16 +378,18 @@ struct WalkCtx {
 /// `plan` with `pace` run before every read of every source. A store or a keychain has no leg to pace, and a file source
 /// also paces its own listings and reads (its shell builds its leg through `cd::paced`). A read the stop cuts after the pace
 /// is not made, and one whose pace threw is not made either: both answer an interrupted chunk at the position they were
-/// asked for, so the slice ends there and the next one reads it (#9682).
+/// asked for, so the slice ends there and the next one reads it (#9682). The plan shares one latch: a hook that threw is
+/// not run again by any source of it.
 [[nodiscard]] inline std::vector<cd::Source> paced_sources(std::vector<cd::Source> plan, const std::function<void()>& pace,
                                                            const std::function<bool()>& stop) {
     if (!pace)
         return plan;
+    const auto halted = std::make_shared<bool>(false);
     for (cd::Source& s : plan)
         if (s.read) {
-            s.read = [inner = std::move(s.read), pace, stop](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
-                bool halted = false;
-                if (!cd::pace_allows(pace, stop, halted)) {
+            s.read = [inner = std::move(s.read), pace, stop, halted](const std::string& position, std::size_t max_items,
+                                                                    std::size_t max_bytes) {
+                if (*halted || !cd::pace_allows(pace, stop, *halted)) {
                     cd::Chunk cut;
                     cut.finished = false;
                     cut.interrupted = true;

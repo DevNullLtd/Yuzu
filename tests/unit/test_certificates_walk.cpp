@@ -1638,6 +1638,31 @@ TEST_CASE("walk pace: a source read the stop cuts after the pace, or whose pace 
     CHECK(inner == 2);
 }
 
+TEST_CASE("walk pace: a hook that threw is called once for a plan of three sources", "[certificates_walk][pace]") {
+    int inner = 0;
+    std::vector<cd::Source> plan(3);
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        plan[i].id = "s" + std::to_string(i);
+        plan[i].kind = "machine";
+        plan[i].read = [&](const std::string&, std::size_t, std::size_t) {
+            ++inner;
+            return cd::Chunk{};
+        };
+    }
+    int calls = 0;
+    const std::vector<cd::Source> paced = cw::paced_sources(plan, [&] {
+        ++calls;
+        throw std::runtime_error("pace");
+    }, {});
+    for (const cd::Source& s : paced) { // fails without the shared latch: every source asks the hook again
+        const cd::Chunk cut = s.read("p1", 4, 100);
+        CHECK(cut.interrupted);
+        CHECK(cut.end_position == "p1");
+    }
+    CHECK(calls == 1);
+    CHECK(inner == 0);
+}
+
 TEST_CASE("walk links: a link the walk skips makes its unit partial|reparse_point_not_read when the shell says so, and the file beside it is read",
           "[certificates_walk][links]") {
     const auto walk = [](bool links_are_gaps) {
