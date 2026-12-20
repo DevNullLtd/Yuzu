@@ -2203,3 +2203,159 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: an unreadable four-eyes stat
     CHECK(probe.calls == 1);
     CHECK(fx.raw_state("occ-4u") == "pending"); // rescheduled, as before P2
 }
+
+namespace {
+/// Four-eyes P2 (B2): a delivery loop with a REAL ExecutionTracker, enforcing four-eyes, for the
+/// exec_not_cancelled annotation cases.
+CommandOutboxDelivery four_eyes_loop_with_tracker(DeliveryPg& fx, ExecutionTracker& tracker,
+                                                  yuzu::server::AuditStore& audit,
+                                                  const yuzu::server::FourEyesMode& mode) {
+    CommandOutboxDelivery::Deps d;
+    d.audit_store = &audit;
+    d.outbox = &fx.store();
+    d.dispatch_seq_fn = fx.seq_fn();
+    d.leader = &fx.elector();
+    d.execution_tracker = &tracker;
+    d.dispatch_fn = [](const std::string&, const std::string&, const std::vector<std::string>&,
+                       const std::string&, const std::unordered_map<std::string, std::string>&,
+                       const std::string&, const DispatchCaller&, const std::string&) {
+        FAIL("a four-eyes refused occurrence must never be sent");
+        return ConfinedDispatchOutcome{};
+    };
+    d.resolve_caller = [](const std::string& principal) {
+        DispatchCaller c;
+        c.principal = principal;
+        return c;
+    };
+    d.arming_check = [](const std::string&, const std::string&, const std::string&,
+                        const std::unordered_map<std::string, std::string>&) { return true; };
+    d.four_eyes_refusal = four_eyes_seam(mode);
+    return CommandOutboxDelivery{std::move(d)};
+}
+
+std::string four_eyes_exec(ExecutionTracker& tracker) {
+    Execution exec;
+    exec.definition_id = "power_health.set_power_plan";
+    exec.status = "running";
+    exec.dispatched_by = "svc-scheduler";
+    auto id = tracker.create_execution(exec);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+std::string only_outbox_audit_detail(yuzu::server::AuditStore& audit) {
+    yuzu::server::AuditQuery q;
+    q.action = "command.outbox_delivered";
+    const auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].result == "denied");
+    return (*rows)[0].detail;
+}
+} // namespace
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (B2): a refused occurrence whose execution an "
+          "earlier attempt reached says the execution was not cancelled",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    yuzu::server::pg::PgPool tracker_pool{{.conninfo = fx.dsn(), .size = 2}};
+    REQUIRE(tracker_pool.valid());
+    ExecutionTracker tracker{tracker_pool};
+    REQUIRE(tracker.is_open());
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
+    const auto exec_id = four_eyes_exec(tracker);
+    yuzu::server::AgentExecStatus reply; // an earlier attempt reached a device
+    reply.agent_id = "a";
+    reply.status = "success";
+    reply.completed_at = 1;
+    REQUIRE(tracker.update_agent_status(exec_id, reply));
+
+    auto r = fx.req("occ-4e-resp", "cmd-4e-resp");
+    r.action = "set_power_plan";
+    r.execution_id = exec_id;
+    REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto loop = four_eyes_loop_with_tracker(fx, tracker, audit, mode);
+    loop.tick();
+
+    CHECK(fx.raw_state("occ-4e-resp") == "failed");
+    const auto detail = only_outbox_audit_detail(audit);
+    CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK(detail.find("exec_not_cancelled=prior_agent_response_or_degraded") != std::string::npos);
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (B2): a refused occurrence whose cancel is not "
+          "confirmed says so",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    yuzu::server::pg::PgPool tracker_pool{
+        {.conninfo = fx.dsn(), .size = 2, .lock_timeout_ms = 100}};
+    REQUIRE(tracker_pool.valid());
+    ExecutionTracker tracker{tracker_pool};
+    REQUIRE(tracker.is_open());
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
+    const auto exec_id = four_eyes_exec(tracker);
+    auto r = fx.req("occ-4e-lock", "cmd-4e-lock");
+    r.action = "set_power_plan";
+    r.execution_id = exec_id;
+    REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+
+    // The cancel fails: the executions table is locked (the #4982 test's technique).
+    yuzu::server::pg::PgConn locker{PQconnectdb(fx.dsn().c_str())};
+    REQUIRE(PQstatus(locker.get()) == CONNECTION_OK);
+    REQUIRE(yuzu::server::pg::exec_params(locker.get(), "BEGIN", std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+    REQUIRE(yuzu::server::pg::exec_params(
+                locker.get(), "LOCK TABLE execution_tracker.executions IN ACCESS EXCLUSIVE MODE",
+                std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto loop = four_eyes_loop_with_tracker(fx, tracker, audit, mode);
+    loop.tick();
+    REQUIRE(yuzu::server::pg::exec_params(locker.get(), "ROLLBACK", std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+
+    CHECK(fx.raw_state("occ-4e-lock") == "failed");
+    const auto detail = only_outbox_audit_detail(audit);
+    CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK(detail.find("exec_not_cancelled=mark_cancelled_failed") != std::string::npos);
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (UP-3): a state unreadable at the pre-check "
+          "and enforcing at the send is settled as the four-eyes refusal, never as no agents "
+          "reached",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::StateUnknown;
+    auto r = fx.req("occ-4e-flip", "cmd-4e-flip");
+    r.action = "set_power_plan";
+    REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    yuzu::MetricsRegistry metrics;
+    DispatchProbe probe;
+    // The chokepoint's own read, at the send, found four-eyes enforcing.
+    probe.next.denied = yuzu::server::detail::DispatchDenial{
+        yuzu::server::detail::DispatchDenialReason::SecondPersonRequired, "PowerManagement",
+        yuzu::server::authz::Operation::Write};
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands, &audit, {},
+                                 four_eyes_seam(mode));
+    loop.tick();
+
+    CHECK(probe.calls == 1);
+    CHECK(fx.raw_state("occ-4e-flip") == "failed");
+    const auto detail = only_outbox_audit_detail(audit);
+    CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK(detail.find("no_agents_reached") == std::string::npos);
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule_delivery"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
+    CHECK(metrics.counter("yuzu_server_command_outbox_deliver_no_agents_total").value() == 0.0);
+}
