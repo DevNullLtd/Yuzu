@@ -3164,6 +3164,64 @@ TEST_CASE("discover slices: a slice with no time counts as one that moved nothin
     CHECK(stands->stalls == 0);
 }
 
+namespace {
+
+/// A source the device's load cuts at position `x` while `load` is up, and which finishes when it is down.
+cd::Source loaded_source(const bool& load) {
+    cd::Source src;
+    src.id = "fake:loaded";
+    src.kind = "machine";
+    src.read = [&load](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (load) {
+            c.finished = false;
+            c.interrupted = true;
+            c.end_position = position.empty() ? "x" : position;
+        }
+        return c;
+    };
+    return src;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a slice the load cut before it moved answers busy with the cursor it was given, counts no stall, and the "
+          "next one with the load gone reads on",
+          "[certificates_discover][interrupted]") {
+    bool load = false;
+    std::vector<cd::Source> plan = {loaded_source(load)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.yield_reason = [&load]() -> std::string_view { return load ? "device_busy" : std::string_view{}; };
+    load = true;
+    const Answer first = run(env, req); // moved: the read ended at x
+    const std::string cursor = first.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    for (int call = 0; call < 5; ++call) { // fails without the busy answer: the third is a stall and the fifth ends the source
+        const Answer cut = run(env, request_of({{"cursor", cursor}}));
+        CHECK(cut.trailer().starts_with("discover|busy|device_busy|seq=1|"));
+        CHECK(cut.rows.front() == "cursor|" + cursor); // the cursor it was given, as it was
+        CHECK(cut.count("coverage") == 0);
+    }
+    CHECK(cd::decode_cursor(cursor, test_key())->stalls == 0);
+    load = false;
+    const Answer read_on = run(env, request_of({{"cursor", cursor}}));
+    CHECK(read_on.cursor().empty());
+    CHECK(coverage_by_source(read_on).at("fake:loaded")[1] == "complete");
+}
+
+TEST_CASE("discover slices: a first call the load cut before it moved answers busy with no cursor row", "[certificates_discover][interrupted]") {
+    int reads = 0;
+    std::vector<cd::Source> plan = {cut_source(reads)}; // cut where it began
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.yield_reason = []() -> std::string_view { return "device_busy"; };
+    const Answer cut = run(env, req);
+    REQUIRE(cut.rows.size() == 1);
+    CHECK(cut.rows[0].starts_with("discover|busy|device_busy|seq=0|"));
+    CHECK(cut.cursor().empty());
+}
+
 TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer or status step changes neither",
           "[certificates_discover]") {
     int trailers = 0, statuses = 0;

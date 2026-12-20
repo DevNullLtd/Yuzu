@@ -1762,6 +1762,34 @@ TEST_CASE("walk deadline: a file the device's load cut on three slices is not co
     CHECK(answers.back().trailer().find("coverage=complete") != std::string::npos);
 }
 
+TEST_CASE("walk deadline: a slice the device's load cut before it moved answers busy with device_busy and the cursor it was given, "
+          "and the next reads the file",
+          "[certificates_walk][deadline]") {
+    Rig rig;
+    rig.add("/r/app.pem", leaf_pem());
+    bool load = true;
+    const auto stop = [&] { return load && !rig.touched.empty(); }; // the load shows once the walk reaches the disk
+    cw::WalkCtx ctx;
+    ctx.platform.stop = stop;
+    ctx.yielding = stop;
+    const cd::Request first_req = request_of({});
+    cd::SliceEnv env = walk_env(first_req, stages_over(rig, "/r", ctx), stop);
+    env.yield_reason = [&] { return stop() ? cg::busy::kDevice : std::string_view{}; };
+    const Answer first = run(env, first_req); // moved: from the first stage to the disk's unit
+    const std::string cursor = first.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    const cd::Request again = request_of({{"cursor", cursor}});
+    const Answer cut = run(env, again);
+    REQUIRE(cut.rows.size() == 2);
+    CHECK(cut.rows[0] == "cursor|" + cursor); // the cursor it was given
+    CHECK(cut.trailer().find("|busy|device_busy|") != std::string::npos);
+    CHECK(rig.reads_from_zero == 0); // nothing was read
+    load = false;
+    const Answer read = run(env, again);
+    CHECK(rows_of_kind({read}, "cert") == 1);
+    CHECK(read.cursor().empty());
+}
+
 TEST_CASE("walk limits: one listing and one read fit the action budget, and the path bounds are the id's",
           "[certificates_walk][limits]") {
     CHECK(cd::kListDeadline + cd::kFileReadDeadline <= cw::kWalkActionBudget);

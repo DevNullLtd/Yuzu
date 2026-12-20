@@ -2495,6 +2495,9 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
             return yuzu::certificates_governor::refused_by_load("walk", load.precheck(sleep), watch);
         });
     };
+    env.yield_reason = [&governor] {
+        return governor.yield_due() ? yuzu::certificates_governor::busy::kDevice : std::string_view{};
+    };
     // one read of the disks per slice, shared by the scan stage (which judges the same Windows ProfileList) and the volume stage
     const cw::VolumesFn volumes = cw::read_once([] { return cw::read_walk_volumes(); });
     env.stages = cw::walk_stages(

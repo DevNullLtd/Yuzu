@@ -37,6 +37,11 @@
 // properties; the decoded model of ONE object is held in memory (bounded by kMaxObjectBytes of input), row
 // text never is.
 //
+// STALLS. A slice that ends where the cursor it was given stood (the stage, the source, the position, the half-written
+// object and the miss flag as they were) moved nothing, and the cursor counts it. At kMaxSliceStalls such slices in a row
+// the source ends with `no_progress` before any read and the cursor moves one source on. A slice the device's load cut
+// that way (SliceEnv::yield_reason) answers `busy` with the cursor it was given and counts none.
+//
 // RECOVERY. The agent keeps no cursor state: a cursor is valid only in the process that issued it (the key
 // is drawn at plugin init, never stored or logged). A token that fails its mac, names another query or is malformed
 // answers `discover|invalid|bad_cursor`. A token that stands in a source the plan holds twice is told from its twin by
@@ -2020,6 +2025,9 @@ struct SliceEnv {
     /// `busy|<token>` with the cursor it was given; an empty answer or an empty function runs the slice. The one place a
     /// call is refused for another call or for the device's load (certificates_governor.hpp).
     std::function<std::string_view()> busy_reason{};
+    /// Asked when a slice ends having moved nothing past the cursor it was given: a token means the device's load cut it, so
+    /// it ends as `busy|<token>` with that cursor, counts no stall and writes no coverage row. Empty: never.
+    std::function<std::string_view()> yield_reason{};
 };
 
 struct SliceResult {
@@ -2443,6 +2451,14 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
 
 /// The coverage rows (their room was reserved), the cursor and the trailer.
 [[nodiscard]] inline SliceResult finish_slice(SliceRun& s, SliceAnswer& ans, const CursorState& cur) {
+    if (s.ended && !s.failed && s.env.yield_reason && unmoved(s.next, s.next_index, cur)) {
+        if (const std::string_view why = s.env.yield_reason(); !why.empty()) { // the load cut it: no slice, the cursor goes back
+            if (!ans.req.cursor.empty())
+                s.write(sc::cursor_row(ans.req.cursor));
+            ans.trailer("busy", why, cur.sequence, ans.carried(cur));
+            return ans.result;
+        }
+    }
     ans.result.slice_gap = s.slice_gap;
     ans.result.unanswered = s.unanswered;
     for (const SourceRun& run : s.runs)
