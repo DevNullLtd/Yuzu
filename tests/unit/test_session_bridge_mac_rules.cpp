@@ -66,8 +66,10 @@ static_assert(kMacInboxPushBound == std::chrono::seconds{10});
 TEST_CASE("mac rules: the user key round trips and is strict", "[session_bridge][mac_rules]") {
     CHECK(user_key_of_uid(501) == "uid:501");
     CHECK(user_key_of_uid(0) == "uid:0");
-    for (const std::uint32_t uid : {0u, 1u, 501u, 4294967295u})
+    for (const std::uint32_t uid : {1u, 501u, 4294967295u})
         CHECK(uid_of_user_key(user_key_of_uid(uid)) == uid);
+    // Root is spelled, never parsed: a key naming uid 0 reaches no session.
+    CHECK_FALSE(uid_of_user_key("uid:0").has_value());
     // Delete the strict parse and a hostile key selects a uid.
     for (const char* bad :
          {"", "uid:", "uid:-1", "uid:+5", "uid:05", "uid:00", "uid:4294967296", "uid:99999999999",
