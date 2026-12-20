@@ -1211,9 +1211,7 @@ id keeps them out of the Guardian event path.
 out of the paging alerts only while no released agent keeps a copy (every released agent answers this
 way today); the exemption ends when the agent build that keeps one is released, see
 `docs/user-manual/gateway.md` "Returned and lost".
-Until PR 4 that includes a report the INVALID_ARGUMENT brake returned for such an agent: it is
-returned and the agent is owed, the agent answers the signal with a failure, and the report ends as
-`lost{no_custody}` (owner decision, 2026-12-17: these two reasons are lost, not returned).
+(Owner decision, 2026-12-17: these two reasons are lost, not returned.)
 
 ### 7.4 ForwardGuardianMessage: the server contract (PR 3)
 
@@ -1226,9 +1224,9 @@ banner of `yuzu_gw_upstream.erl`.
    `acknowledged = false`. The gateway retries, then returns the report.
 2. A report the server can never store (a NUL in a text field, a malformed event) is answered
    `INVALID_ARGUMENT`, and the server counts it. The gateway counts `lost{rejected}`: the one
-   terminal for a bad report, and the server's statement, not the gateway's guess. (While the
-   INVALID_ARGUMENT brake is on the report comes back instead: `docs/user-manual/gateway.md`, "The
-   INVALID_ARGUMENT brake".)
+   terminal for a bad report, and the server's statement, not the gateway's guess. The gateway
+   keeps no memory of rejections and does not read a run of them as a server fault: see the PR 3
+   gate below.
 3. A redelivered identical duplicate is acknowledged. Never `ALREADY_EXISTS`.
 4. `NOT_FOUND`, `FAILED_PRECONDITION`, `ALREADY_EXISTS` and `OUT_OF_RANGE` are never answered on this
    call; one that arrives is counted as a retry, so the gateway returns the report and does not lose it.
@@ -1236,8 +1234,9 @@ banner of `yuzu_gw_upstream.erl`.
 **The server answers `acknowledged = true` in every case below today** (read at this tip in
 `GatewayUpstreamServiceImpl::ForwardGuardianMessage`, `gateway_service_impl.cpp`, and in
 `ingest_guardian_response`, `guardian_ingest.cpp`, which returns nothing, so whatever it does the RPC
-is acknowledged). Nothing on this path answers `INVALID_ARGUMENT`, so `lost{rejected}` and the brake
-stay at 0 until PR 3. **PR 3 must give each case this answer (owner ruling, 2026-12-19):**
+is acknowledged). Nothing on this path answers `INVALID_ARGUMENT`, so `lost{rejected}` stays at 0
+until PR 3. **PR 3 must give each case this answer (owner ruling, 2026-12-19), and only after the
+gate below is met:**
 
 | Case at the server today | Stored? | PR 3 answer |
 |---|---|---|
@@ -1252,6 +1251,40 @@ stay at 0 until PR 3. **PR 3 must give each case this answer (owner ruling, 2026
 | No guaranteed-state store wired | no | `acknowledged = false`, not `INVALID_ARGUMENT`: a deployment state, not a property of the report, so the gateway retries and returns it |
 | The detail field is too large | yes, with the field cleared | `acknowledged = true` (correct) |
 | (the proto comment) | n/a | PR 3 also corrects the comment on the Guardian forward in `proto/yuzu/gateway/v1/gateway.proto`, which still says a forward is dropped if the upstream circuit is open; that has been wrong since the gateway began to hold forwards |
+
+**The PR 3 gate (owner ruling, 2026-12-20).** The gateway has no defence against mass rejection. A
+brake on INVALID_ARGUMENT was built in this change, and was removed again before it shipped: its
+evidence (which agents were answered INVALID_ARGUMENT) is written by the devices it must not trust,
+since after PR 3 any enrolled device can draw that answer at will; it turned a per-agent answer into
+a gateway-wide effect (a replay gate that probes at one replay in 30 s); repeated fix rounds did not give
+a rule that a few identities cannot hold on, that does not release itself in a lasting fault, and
+that loses nothing when it arms or re-arms; and today it protects nothing, because the server never
+sends INVALID_ARGUMENT on this call and no released agent keeps a copy to send again. So:
+
+- **PR 3 may not answer `INVALID_ARGUMENT` on `ForwardGuardianMessage` until a mass-rejection rule
+  has shipped and a rig run has shown "the server rejects everything for an hour, then is fixed:
+  nothing lost".** A distinct status alone is not enough: a server with a validator bug cannot label
+  its own fault.
+- Until that rule has shipped, an `INVALID_ARGUMENT` the gateway receives ends the report as
+  `lost{rejected}` and nothing else does (the classifier of this change, pinned by
+  `classification_of_every_status`). That is why the status must stay unsent until the rule exists.
+- PR 3 must also carry: `INVALID_ARGUMENT` only from a closed list of stateless checks on the frame
+  (no stored state, so a server fault cannot produce it for a valid frame); a server counter per
+  reason on that list; an acceptance test that feeds the server frames from every released agent
+  build (version skew is the likeliest cause of a mass rejection); and a counter of its own for the
+  id-collision row, the one refusal in the table that depends on stored state.
+- **A candidate rule, not a decision.** For an agent that keeps a copy, `INVALID_ARGUMENT` would end
+  the gateway's tries at once and return the report, with the agent owed, always, with no memory and
+  no change to the replay gate; only an agent that keeps no copy would lose it (`lost{no_custody}`).
+  It has no fleet statistic, so there is nothing for a hostile device to hold on or to re-arm, and
+  a mass fault of any length loses nothing at the gateway. Its weaknesses: it removes the one
+  terminal for a truly bad report (a current verdict that is rejected would cycle until superseded,
+  pinning its owed row and showing in `replay_stuck`; this design accepts that only for reports the
+  server does not refuse); in a lasting fault the agents with full tails replay about every 10
+  minutes, a load estimated, not measured, at about a third of what the gate measured for 384-frame
+  tails; and it changes the R4 clause "a single device's is still lost". The rule is decided in PR 3,
+  with PR 4 built and measured; any rule should keep its state in the per-agent owed row, not in the
+  upstream client process.
 
 Until PR 3 the gateway counts every "no" row as `delivered`, so `delivered` is an upper bound on what
 the server holds (`docs/user-manual/gateway.md` "What can still be lost"). The proto comment is a
