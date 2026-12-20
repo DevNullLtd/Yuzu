@@ -2389,6 +2389,80 @@ TEST_CASE("discover file source: a pace hook that threw reads as the device's lo
     }
 }
 
+TEST_CASE("discover file source: the action's stop, answering true on any one call of a scan root, loses no file and ends no source "
+          "in no_progress",
+          "[certificates_discover]") {
+    const std::vector<std::string> names = {"a.pem", "b.pem", "c.pem", "d.pem", "e.pem"};
+    std::size_t asked = 0; // the stop calls of one run, the driver's and the walker's alike
+    std::size_t answer_true_at = 0;
+    const auto stop = [&] { return ++asked == answer_true_at; };
+    cd::FileLeg leg;
+    leg.fs.list = [&names](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        for (const std::string& name : names) {
+            cd::fsw::DirEntry e;
+            e.name = name;
+            e.type = cd::fsw::DirEntry::Type::file;
+            r.entries.push_back(std::move(e));
+        }
+        return r;
+    };
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.read_chunk = [](const std::string&, std::uint64_t, std::size_t) {
+        cd::rd::Chunk c;
+        c.status = cd::rd::ReadStatus::ok;
+        c.bytes = yuzu::shared::SecretBytes(std::string_view("one file"));
+        c.stamp.size = 8;
+        c.eof = true;
+        return c;
+    };
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    leg.stop = stop;
+    const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                            [](const std::string& name, std::string_view, yuzu::shared::cert::Budget&) {
+                                cd::ParsedFile parsed; // one object per file, told apart by the file's name
+                                cd::FileObject o;
+                                o.der.assign(std::vector<unsigned char>(name.begin(), name.end()));
+                                parsed.objects.push_back(std::move(o));
+                                return parsed;
+                            }};
+    cd::Source src;
+    src.id = "test:/certs";
+    src.kind = "trust";
+    src.read = cd::file_reader(root, leg);
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.stop = stop;
+    std::set<std::string> wanted;
+    for (const std::string& name : names)
+        wanted.insert(sc::object_id({reinterpret_cast<const unsigned char*>(name.data()), name.size()}));
+
+    std::size_t k = 1;
+    for (; k < 200; ++k) { // fails when a stop at any call turns a cut read into a gap or ends the source
+        asked = 0;
+        answer_true_at = k;
+        const auto slices = run_all(env);
+        std::multiset<std::string> delivered;
+        for (const Answer& a : slices)
+            for (const std::string& row : a.rows) {
+                CHECK(row.find("no_progress") == std::string::npos);
+                CHECK(row.find("deadline_exceeded") == std::string::npos);
+                if (row.starts_with("cert|"))
+                    delivered.insert(col(row)[1]);
+            }
+        INFO("the stop answered true on call " << k);
+        CHECK(delivered.size() == wanted.size()); // every file's object, once
+        CHECK(std::set<std::string>(delivered.begin(), delivered.end()) == wanted);
+        CHECK(slices.size() <= 3);
+        CHECK(slices.back().cursor().empty());
+        CHECK(slices.back().trailer().find("coverage=complete") != std::string::npos);
+        if (asked < k) // the stop was never asked k times: the sweep has covered every call the run makes
+            break;
+    }
+    CHECK(k > names.size()); // the run asks the stop more than once per file
+}
+
 // ---- stages, the cursor shape and the busy hook ----
 
 namespace {
