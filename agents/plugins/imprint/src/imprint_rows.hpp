@@ -17,8 +17,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <charconv>
 #include <format>
 #include <initializer_list>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -294,6 +297,122 @@ inline void add_gap_rows(AnswerBuilder& out, const Remainder& remainder) {
     for (const auto& row : remainder.rows)
         out.add(RowKind::gap, row);
     out.add(RowKind::fixed, std::format("gaps_dropped|{}", remainder.dropped));
+}
+
+// ---- reading an answer back ----
+
+/// What a reader may conclude from an answer's rows.
+struct AnswerState {
+    bool known{false};         ///< the answer is whole: one trailer, last, and every count equals the rows present
+    bool complete{false};      ///< the coverage row reads complete
+    bool whole_device{false};  ///< the remainder is the whole device
+    std::vector<std::string> scopes; ///< the scopes of the gap rows, decoded: the rest of the remainder
+
+    /// A digest with no match row is absent only when the answer is whole AND nothing was left out.
+    [[nodiscard]] bool absent_is_certain() const noexcept { return known && complete; }
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::vector<std::string_view> split_fields(std::string_view line) {
+    std::vector<std::string_view> out;
+    for (std::size_t from = 0;;) {
+        const auto cut = line.find('|', from);
+        out.push_back(line.substr(from, cut == std::string_view::npos ? cut : cut - from));
+        if (cut == std::string_view::npos)
+            return out;
+        from = cut + 1;
+    }
+}
+
+[[nodiscard]] inline std::optional<int64_t> whole_number(std::string_view text) {
+    int64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto [p, ec] = std::from_chars(text.data(), end, value);
+    if (text.empty() || ec != std::errc{} || p != end || value < 0)
+        return std::nullopt;
+    return value;
+}
+
+} // namespace detail
+
+/// Reads an answer's rows. The answer is unknown when no trailer is last, a second trailer is present, a row holds
+/// a line break (the store's row-cap marker is appended to the newest retained row), or any count the trailer
+/// states differs from the rows present: a row the store dropped is never read as a row that was not there.
+[[nodiscard]] inline AnswerState answer_state(const std::vector<std::string>& lines) {
+    AnswerState out;
+    const auto is_trailer = [](std::string_view line) { return line.starts_with("find|") || line.starts_with("status|"); };
+    if (lines.empty() || !is_trailer(lines.back()))
+        return out;
+    std::size_t trailers = 0;
+    std::size_t matches = 0, unverified = 0, volumes = 0, gaps = 0, exclusions = 0, cut = 0, unnamed = 0, coverage = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string_view line = lines[i];
+        if (line.find('\n') != std::string_view::npos || line.find('\r') != std::string_view::npos)
+            return out;
+        const auto f = detail::split_fields(line);
+        if (is_trailer(line)) {
+            ++trailers;
+        } else if (f[0] == "match" || f[0] == "unverified") {
+            (f[0] == "match" ? matches : unverified) += 1;
+            cut += line.ends_with("|more=1") ? 1 : 0;
+            unnamed += f[0] == "match" && f.size() > 2 && f[2].empty() ? 1 : 0;
+        } else if (f[0] == "volume") {
+            ++volumes;
+        } else if (f[0] == "gap") {
+            ++gaps;
+            if (f.size() < 2)
+                return out;
+            const auto scope = yuzu::shared::file_search::decode_name(f[1]);
+            if (!scope)
+                return out;
+            out.scopes.push_back(*scope);
+        } else if (f[0] == "exclusion") {
+            ++exclusions;
+        } else if (f[0] == "coverage") {
+            ++coverage;
+            if (f.size() != 3 || (f[1] != "complete" && f[1] != "partial"))
+                return out;
+            out.complete = f[1] == "complete";
+            out.whole_device = out.whole_device || f[2] == "off=1" || f[2].find(",off=1") != std::string_view::npos;
+        } else if (f[0] == "volumes_dropped") {
+            out.whole_device = out.whole_device || f.size() != 2 || detail::whole_number(f[1]).value_or(1) > 0;
+        }
+    }
+    if (trailers != 1 || coverage != 1)
+        return AnswerState{};
+    const auto t = detail::split_fields(lines.back());
+    if (t.size() < 4 || t[1] != "ok")
+        return AnswerState{};
+    const bool find = t[0] == "find";
+    std::map<std::string_view, int64_t> stated;
+    for (std::size_t i = 3; i < t.size(); ++i) {
+        const auto eq = t[i].find('=');
+        const auto n = eq == std::string_view::npos ? std::nullopt : detail::whole_number(t[i].substr(eq + 1));
+        if (!n)
+            return AnswerState{};
+        stated[t[i].substr(0, eq)] = *n;
+    }
+    const auto count = [](std::size_t n) { return static_cast<int64_t>(n); };
+    const std::vector<std::pair<std::string_view, int64_t>> expected =
+        find ? std::vector<std::pair<std::string_view, int64_t>>{{"matches", count(matches)},
+                                                                 {"unverified", count(unverified)},
+                                                                 {"cut", count(cut)},
+                                                                 {"unnamed", count(unnamed)},
+                                                                 {"volumes", count(volumes)},
+                                                                 {"gaps", count(gaps)},
+                                                                 {"rows", count(lines.size() - 1)}}
+             : std::vector<std::pair<std::string_view, int64_t>>{{"volumes", count(volumes)},
+                                                                 {"gaps", count(gaps)},
+                                                                 {"exclusions", count(exclusions)},
+                                                                 {"rows", count(lines.size() - 1)}};
+    for (const auto& [key, value] : expected) {
+        const auto it = stated.find(key);
+        if (it == stated.end() || it->second != value)
+            return AnswerState{};
+    }
+    out.known = true;
+    return out;
 }
 
 /// A digest as lower-case hex.

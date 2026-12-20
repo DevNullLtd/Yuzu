@@ -591,3 +591,108 @@ TEST_CASE("imprint find: a path that spells a trailer cannot make a second one",
     for (const auto& row : answer.rows)
         CHECK(row.find('\n') == std::string::npos);
 }
+
+// ---- reading an answer back ----
+
+namespace {
+
+/// A whole answer: two match rows, two volumes, one gap, coverage partial, a trailer.
+std::vector<std::string> whole_answer() {
+    auto snap = snapshot_of({{in_state("/a", VolumeState::current, 1), {stored("/a/x")}},
+                             {in_state("/b", VolumeState::current, 2), {}}});
+    snap.matches = {{match_of(1, 1, 1, "/a/f1"), match_of(1, 1, 2, "/b/f1", 2)}};
+    snap.facts.add(Reason::reconciling, 2); // what the stored gap row holds
+    return answer_find(request_of({1}), snap, kNothingExcluded).rows;
+}
+
+} // namespace
+
+TEST_CASE("imprint answer state: an untouched answer is known and reads what its rows say", "[imprint][find][state]") {
+    const auto rows = whole_answer();
+    const auto state = answer_state(rows);
+    CHECK(state.known);
+    CHECK_FALSE(state.complete); // the gap row
+    CHECK_FALSE(state.whole_device);
+    REQUIRE(state.scopes.size() == 1);
+    CHECK(state.scopes[0] == "/a/x");
+    CHECK_FALSE(state.absent_is_certain());
+}
+
+TEST_CASE("imprint answer state: deleting any interior row in turn reads unknown", "[imprint][find][state]") {
+    const auto rows = whole_answer();
+    REQUIRE(rows.size() > 5);
+    for (std::size_t i = 0; i + 1 < rows.size(); ++i) {
+        auto cut = rows;
+        cut.erase(cut.begin() + static_cast<std::ptrdiff_t>(i));
+        INFO("row " << i << ": " << rows[i]);
+        CHECK_FALSE(answer_state(cut).known);
+    }
+}
+
+TEST_CASE("imprint answer state: a missing, repeated or non-final trailer, or a row-cap marker, reads unknown",
+          "[imprint][find][state]") {
+    auto rows = whole_answer();
+    auto no_trailer = rows;
+    no_trailer.pop_back();
+    CHECK_FALSE(answer_state(no_trailer).known);
+
+    auto two = rows;
+    two.push_back(rows.back());
+    CHECK_FALSE(answer_state(two).known);
+
+    auto not_last = rows;
+    std::swap(not_last[not_last.size() - 1], not_last[not_last.size() - 2]);
+    CHECK_FALSE(answer_state(not_last).known);
+
+    auto marked = rows;
+    marked.back() += "\n...[rows past per-agent cap dropped]";
+    CHECK_FALSE(answer_state(marked).known);
+
+    CHECK_FALSE(answer_state({}).known);
+}
+
+TEST_CASE("imprint answer state: a count the trailer states that the rows do not hold reads unknown",
+          "[imprint][find][state]") {
+    auto rows = whole_answer();
+    for (const char* key : {"matches=", "unverified=", "cut=", "unnamed=", "volumes=", "gaps=", "rows="}) {
+        auto edited = rows;
+        const auto at = edited.back().find(key);
+        REQUIRE(at != std::string::npos);
+        edited.back().insert(at + std::string_view{key}.size(), "9");
+        INFO(key);
+        CHECK_FALSE(answer_state(edited).known);
+    }
+}
+
+TEST_CASE("imprint answer state: a digest with no match and partial coverage never reads absent",
+          "[imprint][find][state]") {
+    auto snap = found({{}});
+    snap.facts.add(Reason::pending, 1);
+    const auto partial = answer_state(answer_find(request_of({1}), snap, kNothingExcluded).rows);
+    CHECK(partial.known);
+    CHECK_FALSE(partial.absent_is_certain());
+
+    const auto complete = answer_state(answer_find(request_of({1}), found({{}}), kNothingExcluded).rows);
+    CHECK(complete.absent_is_certain());
+}
+
+TEST_CASE("imprint answer state: the remainder is the whole device when a volume was dropped or the switch is off",
+          "[imprint][find][state]") {
+    std::vector<std::pair<VolumeRecord, std::vector<CoverageRow>>> vols;
+    for (int64_t i = 1; i <= 17; ++i)
+        vols.push_back({in_state("/v" + std::to_string(i), VolumeState::current, i), {}});
+    auto snap = snapshot_of(std::move(vols));
+    snap.matches = {{}};
+    CHECK(answer_state(answer_find(request_of({1}), snap, kNothingExcluded).rows).whole_device);
+
+    auto off = found({{}});
+    off.settings.enabled = false;
+    const auto state = answer_state(answer_find(request_of({1}), off, kNothingExcluded).rows);
+    CHECK(state.known);
+    CHECK(state.whole_device);
+    CHECK_FALSE(state.absent_is_certain());
+}
+
+TEST_CASE("imprint answer state: a failed answer is never known", "[imprint][find][state]") {
+    CHECK_FALSE(answer_state(find_failed("store_unavailable").rows).known);
+}
