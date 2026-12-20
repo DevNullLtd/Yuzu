@@ -331,7 +331,7 @@ spec:
         example: rows=7
         platforms: [windows, linux, darwin]
 
-  readablePayload: "Find files with SHA256 digests {{digests}} in the Imprint index"
+  readablePayload: "Find files by SHA256 digest in the Imprint index"
 
   gather:
     ttlSeconds: 600
