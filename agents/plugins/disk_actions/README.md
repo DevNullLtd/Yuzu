@@ -90,7 +90,7 @@ On Windows the physical drive comes from the volume's disk extents, so a spanned
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | 🟡 constrained · rung 2 · run_bounded_subprocess(diskutil list -plist internal physical) | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition} |
+| `partitions` | 🟡 constrained · rung 1 · WMI Win32_DiskPartition + Win32_LogicalDiskToPartition + Win32_LogicalDisk (bounded) | 🟡 constrained · rung 2 · run_bounded_subprocess(diskutil list -plist internal physical) | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,dm/uuid,slaves} |
 | `smart` | ✅ supported · rung 1 · IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty + StorageDeviceSeekPenaltyProperty + StorageDeviceProtocolSpecificProperty, NVMe log page 0x02) | 🟡 constrained · rung 1 · IOKit IOBlockStorageDevice device characteristics | ⛔ unsupported |
 | `topology` | 🟡 planned · rung 1 · no source ruled; stays planned | 🟡 constrained · rung 2 · run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal physical) | 🟡 constrained · rung 1 · /sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves |
 | `volumes` | 🟡 constrained · rung 1 · FindFirstVolumeW + IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + GetVolumePathNamesForVolumeNameW | 🟡 constrained · rung 1 · IOKit IOMedia provider walk + getmntinfo_r_np(3) MNT_NOWAIT | ✅ supported · rung 1 · /proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name} |
@@ -206,7 +206,7 @@ Surfaced as `plugin_result_status` on the command response.
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash 5b6db5aeda83
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · interactive user (elevated) · leg-hash d1679b0ee3e2
 
 ```
 == action=smart
@@ -231,12 +231,13 @@ status|topology|unsupported|windows:planned
 [result_status] UNAVAILABLE / UNKNOWN / windows:planned
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash 5b6db5aeda83
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-20 · euid 501; volume labels and container UUIDs replaced with synthetic values · leg-hash d1679b0ee3e2
 
 ```
 == action=smart
 smart|disk0|APPLE SSD AP0512Z|nvme|ssd|unknown|-|-|device advertises SMART; health attributes are not read on macOS (they require Apple's private IONVMeSMARTUserClient interface)
 smart|disk4|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
+smart|disk5|Disk Image|virtual|unknown|unknown|-|-|device does not advertise SMART capability
 [result_status] CONSTRAINED / PARTIAL / macos:iokit:health_unread
 
 == action=volumes
@@ -252,7 +253,7 @@ volume|disk1s3|/System/Volumes/Hardware|disk0|apfs|524288000|-
 volume|disk1s4|-|disk0|-|524288000|-
 volume|disk2s1|-|disk0|-|5368664064|-
 volume|disk2s2|-|disk0|-|5368664064|-
-… 12 of 21 rows shown
+… 12 of 23 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=partitions
@@ -270,7 +271,7 @@ topology|apfs_container|disk3|00000000-0000-4000-8000-000000000003|disk0s2|disku
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash 5b6db5aeda83
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 0; whole-disk filesystems only, so partitions and topology list no rows · leg-hash d1679b0ee3e2
 
 ```
 == action=smart

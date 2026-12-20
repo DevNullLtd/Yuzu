@@ -58,7 +58,7 @@ flowchart LR
 - **`drivers_inventory` / macOS** — no public kext/dext enumeration API
 - **`drivers_inventory` / Linux** — signed state is derived from the per-module taint flag E only; signer, INF, hardware id and date have no Linux source
 - **`machine_id` / macOS** — no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent
-- **`memory` / macOS** — one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and manufacturer are read where system_profiler reports its two top-level fields (measured on one Apple Silicon host), else unknown and - with macos:system_profiler_memory:aggregate_fields_absent; a system_profiler run that fails keeps the total and answers macos:system_profiler_memory:<cause>
+- **`memory` / macOS** — one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and manufacturer are read where system_profiler reports its two top-level fields (measured on one Apple Silicon host); when only one is reported, that field is kept, the other is unknown or - and the answer is macos:system_profiler_memory:aggregate_fields_absent; a system_profiler run that fails or whose output does not parse keeps the total, shows unknown and -, and answers macos:system_profiler_memory:<cause>
 - **`memory` / Linux** — falls back to the aggregate MemTotal from /proc/meminfo (no per-DIMM detail) when the table is unreadable or incomplete and dmidecode is unavailable or unprivileged
 <!-- END GENERATED -->
 
