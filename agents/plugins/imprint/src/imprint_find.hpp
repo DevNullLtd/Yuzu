@@ -583,20 +583,30 @@ struct LookupOutcome {
     return status;
 }
 
-/// The answer's snapshot with the names the first read found: a name of a file confirmed is the answered read's own
-/// (its hash time is the fresh one), any other is the first read's.
+/// The answer's snapshot with the names of both reads, for each digest, keyed by (file row, path row) and in that
+/// order. A name both reads hold is the answered read's own when its file was confirmed (its hash time is the fresh
+/// one), else the first read's; a name only the first read holds stays, to be shown as the rehash left it; a name only
+/// the answered read holds (a file this lookup hashed for a named size, or one the walker stored meanwhile) is added,
+/// so a match the lookup itself produced is never dropped. A digest's window is cut again to one past its `quota`, so
+/// `more` and the position a continuation resumes from stay what they are for a read of the store.
 [[nodiscard]] inline AnswerSnapshot merge_rehash(const AnswerSnapshot& first, AnswerSnapshot answered,
-                                                 const RehashStatus& status) {
+                                                 const RehashStatus& status, std::size_t quota) {
+    const auto key = [](const DigestMatch& m) { return std::pair{m.file_row, m.path_row}; };
     for (std::size_t d = 0; d < first.matches.size() && d < answered.matches.size(); ++d) {
         std::vector<DigestMatch> window;
         for (const DigestMatch& m : first.matches[d]) {
             const auto confirmed = status.find(m.file_row);
-            const auto own = std::ranges::find_if(answered.matches[d], [&](const DigestMatch& a) {
-                return a.file_row == m.file_row && a.path_row == m.path_row;
-            });
+            const auto own = std::ranges::find(answered.matches[d], key(m), key);
             const bool use_answered = confirmed != status.end() && confirmed->second.empty() && own != answered.matches[d].end();
             window.push_back(use_answered ? *own : m);
         }
+        for (DigestMatch& m : answered.matches[d]) {
+            if (std::ranges::find(window, key(m), key) == window.end())
+                window.push_back(std::move(m));
+        }
+        std::ranges::sort(window, {}, key);
+        if (window.size() > quota + 1)
+            window.erase(window.begin() + static_cast<std::ptrdiff_t>(quota + 1), window.end());
         answered.matches[d] = std::move(window);
     }
     return answered;
@@ -630,7 +640,7 @@ struct LookupOutcome {
     out.snapshot = ops.read(answer_read_of(request));
     if (out.snapshot && !rows.empty()) {
         out.rehash = rehash_status_of(rows, out.refused, out.worker, *out.snapshot, request);
-        out.snapshot = merge_rehash(*candidates, std::move(*out.snapshot), out.rehash);
+        out.snapshot = merge_rehash(*candidates, std::move(*out.snapshot), out.rehash, answer_read_of(request).quota);
     }
     return out;
 }

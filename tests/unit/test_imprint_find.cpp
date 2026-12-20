@@ -1226,6 +1226,87 @@ TEST_CASE("imprint lookup: a rehash reads the candidates, asks the worker for th
     CHECK(out.snapshot->matches[0].size() == 2); // the names the first read found are the ones answered
 }
 
+namespace {
+
+/// A rehash lookup over two reads of the store: `first` is read for the candidates, `second` after the worker's
+/// answer, and the worker confirms the files in `results`.
+LookupOutcome rehash_lookup(const AnswerSnapshot& first, const AnswerSnapshot& second, std::vector<TicketRowResult> results,
+                            FindRequest request) {
+    SteppedOps stepped;
+    int reads = 0;
+    auto ops = stepped.ops();
+    ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> { return reads++ == 0 ? first : second; };
+    ops.post = [](std::vector<int64_t>, std::vector<RehashRow>) { return std::optional<std::uint64_t>{1}; };
+    ops.wait = [&](std::uint64_t, Clock::time_point) {
+        LookupAnswer a;
+        a.end = TicketEnd::finished;
+        a.results = std::move(results);
+        return a;
+    };
+    request.rehash = true;
+    return run_lookup(request, ops);
+}
+
+} // namespace
+
+TEST_CASE("imprint lookup: a match the lookup itself hashed for a named size is kept beside the rehashed ones",
+          "[imprint][find][lookup]") {
+    // digest 7 has a stored name to read again; digest 8 had none, and the lookup's own size work hashed one
+    const auto first = found({{match_of(7, 11, 21, "/a")}, {}});
+    const auto second = found({{match_of(7, 11, 21, "/a")}, {match_of(8, 31, 41, "/new")}});
+    auto request = request_of({7, 8});
+    request.sizes = {5};
+    const auto out = rehash_lookup(first, second, {{11, ""}}, request);
+    REQUIRE(out.snapshot.has_value());
+    REQUIRE(out.snapshot->matches.size() == 2);
+    CHECK(out.snapshot->matches[0].size() == 1);
+    REQUIRE(out.snapshot->matches[1].size() == 1);
+    CHECK(out.snapshot->matches[1][0].file_row == 31);
+    const auto answer = answer_find(request, out.snapshot, kNothingExcluded, &out.rehash);
+    CHECK(rows_starting(answer, "match|" + hex_of_byte(8)) == 1); // not read as absent
+    CHECK(answer.rows.back().starts_with("find|ok|-|digests=2|matches=2|"));
+    CHECK(answer_state(answer.rows).known);
+}
+
+TEST_CASE("imprint lookup: the names of both reads are one window in keyset order, the confirmed copy where one is",
+          "[imprint][find][lookup]") {
+    auto fresh = match_of(7, 11, 21, "/a");
+    fresh.hashed_at = 9000; // the worker's read of the file
+    auto later = match_of(7, 12, 22, "/b");
+    later.hashed_at = 9000; // read again too, but not confirmed
+    const auto first = found({{match_of(7, 11, 21, "/a"), match_of(7, 12, 22, "/b")}});
+    const auto second = found({{match_of(7, 10, 20, "/new"), fresh, later}});
+    const auto out = rehash_lookup(first, second, {{11, ""}, {12, "unstable"}}, request_of({7}));
+    REQUIRE(out.snapshot.has_value());
+    const auto& window = out.snapshot->matches[0];
+    REQUIRE(window.size() == 3);
+    CHECK(window[0].file_row == 10); // a name only the answered read holds is added, in its place
+    CHECK(window[1].file_row == 11);
+    CHECK(window[1].hashed_at == 9000); // confirmed: the answered read's own copy
+    CHECK(window[2].file_row == 12);
+    CHECK(window[2].hashed_at == 5000); // not confirmed: the first read's
+}
+
+TEST_CASE("imprint lookup: a merged window is cut to one past its share, so more and the resume position hold",
+          "[imprint][find][lookup]") {
+    FindRequest request; // sixty-four digests: each is read for three names, and one past
+    std::vector<std::vector<DigestMatch>> firsts(kMaxDigests);
+    std::vector<std::vector<DigestMatch>> seconds(kMaxDigests);
+    for (unsigned i = 0; i < kMaxDigests; ++i)
+        request.digests.push_back(digest_of_byte(i));
+    REQUIRE(answer_read_of(request).quota == 3);
+    firsts[0] = {match_of(0, 11, 21, "/a"), match_of(0, 12, 22, "/b"), match_of(0, 13, 23, "/c"), match_of(0, 14, 24, "/d")};
+    seconds[0] = {match_of(0, 10, 20, "/new"), match_of(0, 11, 21, "/a"), match_of(0, 12, 22, "/b"), match_of(0, 13, 23, "/c")};
+    const auto merged = merge_rehash(found(firsts), found(seconds), {}, answer_read_of(request).quota);
+    REQUIRE(merged.matches[0].size() == 4);
+    CHECK(merged.matches[0][0].file_row == 10);
+    CHECK(merged.matches[0][3].file_row == 13);
+    const auto answer = answer_find(request, merged, kNothingExcluded);
+    // three rows are shown and the third, the one a continuation resumes after, carries `more=1`
+    CHECK(answer.rows[2] == "match|" + hex_of_byte(0) + "|/b|112|5000|vol=1|gen=3|at=12.22|indexed|more=1");
+    CHECK(answer_state(answer.rows).known);
+}
+
 TEST_CASE("imprint lookup: a rehash with the switch off asks nothing of the worker", "[imprint][find][lookup]") {
     SteppedOps stepped;
     auto off = found({{match_of(7, 11, 21, "/a")}});
