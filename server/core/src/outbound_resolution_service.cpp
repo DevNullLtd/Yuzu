@@ -8,6 +8,7 @@
 #include <array>
 #include <utility>
 
+#include "outbound_audit_reconciler.hpp" // build_outcome_row: the one owed-row builder
 #include "outbound_request_store.hpp"
 #include "outbound_url_policy.hpp" // url_has_control_bytes: the one C0/DEL rule
 #include "web_utils.hpp"           // audit_token
@@ -82,6 +83,13 @@ bool StoreResolutionBackend::open() const {
 }
 ResolutionBackend::Result<RequestHead> StoreResolutionBackend::head_of(std::string_view id) const {
     return requests_.head_of(id);
+}
+ResolutionBackend::Result<RequestRecord> StoreResolutionBackend::record_of(std::string_view id) const {
+    return requests_.get(id, false);
+}
+ResolutionBackend::Result<bool> StoreResolutionBackend::mark_audit_written(std::string_view id,
+                                                                           std::int32_t attempt_no) {
+    return requests_.mark_audit_written(id, attempt_no);
 }
 ResolutionBackend::Result<TransitionOutcome> StoreResolutionBackend::cancel(std::string_view id) {
     return requests_.cancel(id);
@@ -297,6 +305,45 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     };
     if (!write("attempted", std::string{}))
         return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+
+    // The sender's owed outcome row goes before the change. After the change the reconciler would
+    // build it from the new state and reason, and a send_again would move the attempt number on
+    // before the row exists. The row is the one the reconciler builds, from the columns as they
+    // are now; the flag of that attempt is cleared once it is stored. A reconciler that writes the
+    // same row in between leaves two rows for one attempt (the reconciler's documented
+    // at-least-once behaviour: the row is stored, then the flag is cleared), and the flag clear
+    // then answers false, which is not an error. When the row cannot be built, the row or the
+    // clear fails, nothing has changed. A request that is not owed a row is not touched here.
+    if (head->audit_owed) {
+        const auto owed = backend_.record_of(plan.id);
+        if (!owed) {
+            (void)write("failure", " reason=owed_row_read");
+            return read_failure(owed.error());
+        }
+        if (owed->audit_owed) {
+            const auto row = build_outcome_row(*owed);
+            bool stored = false;
+            if (row && audit_) {
+                try {
+                    stored = audit_(*row);
+                } catch (...) {
+                    stored = false;
+                }
+            }
+            if (!stored) {
+                spdlog::warn("outbound_resolution: the owed outcome row of request {} was not "
+                             "stored; nothing was changed",
+                             plan.id);
+                (void)write("failure", " reason=owed_row_unavailable");
+                return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+            }
+            const auto cleared = backend_.mark_audit_written(plan.id, owed->attempt_no);
+            if (!cleared) {
+                (void)write("failure", " reason=owed_flag_unavailable");
+                return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+            }
+        }
+    }
 
     // The one guarded change.
     const auto change = [&]() -> ResolutionBackend::Result<TransitionOutcome> {

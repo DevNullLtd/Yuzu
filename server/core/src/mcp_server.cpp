@@ -11616,6 +11616,28 @@ McpServer::HandlerFn McpServer::build_handler(
                         tool_name == "resolve_outbound_request") {
                         if (!perm_fn(req, res, "OutboundRequest", "Write"))
                             return;
+                        // The ticket's subject is the dedicated text of
+                        // build_operator_ticket_subject, not the canonical arguments: the note
+                        // and the external reference are bound by digest and length and never
+                        // stored in the approval (which approvals reads serve). The mint and the
+                        // recall both reach this line, so both compute the same string.
+                        const auto operator_subject =
+                            yuzu::server::outbound::build_operator_ticket_subject(tool_name, args);
+                        if (!operator_subject) {
+                            const std::string cid = yuzu::server::detail::make_correlation_id();
+                            const bool audit_ok = mcp_audit(
+                                "failure", "reason=digest_unavailable correlation_id=" + cid);
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "the approval subject could not be computed",
+                                         "retry shortly; no approval ticket was created or "
+                                         "consumed",
+                                         mcp::kMcpStoreFaultRetryMs, cid, audit_ok,
+                                         "digest_unavailable"),
+                                "application/json");
+                            return;
+                        }
+                        canon = *operator_subject;
                     }
                     if (tool_name == "submit_outbound_request") {
                         namespace ob = yuzu::server::outbound;

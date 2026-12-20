@@ -72,6 +72,7 @@ struct RequestHead {
     std::int32_t attempt_no = 0;
     std::int32_t generation = 1;
     std::optional<std::string> outcome_reason;
+    bool audit_owed = false; ///< the sender's outcome audit row for `attempt_no` is still owed
 };
 
 /// One send attempt of a request, as evidence for an operator. Times are milliseconds since the

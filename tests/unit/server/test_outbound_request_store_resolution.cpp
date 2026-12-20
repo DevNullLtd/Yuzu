@@ -8,6 +8,9 @@
  */
 #include "outbound_request_store.hpp"
 
+#include "outbound_audit_reconciler.hpp"
+#include "outbound_resolution_service.hpp"
+
 #include "outbound_request_support.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -460,12 +463,14 @@ TEST_CASE("request store[pg]: head_of answers the columns an operator action nee
     CHECK(head->generation == 1);
     REQUIRE(head->outcome_reason.has_value());
     CHECK(*head->outcome_reason == reason::kClaimLostAfterIntent);
+    CHECK(head->audit_owed);
 
     const auto pending = f.enqueue("k-head-pending");
     const auto fresh = f.store->head_of(pending);
     REQUIRE(fresh.has_value());
     CHECK(fresh->attempt_no == 0);
     CHECK_FALSE(fresh->outcome_reason.has_value());
+    CHECK_FALSE(fresh->audit_owed);
 
     CHECK(error_of(f.store->head_of("00000000-0000-0000-0000-000000000000")) == Err::NotFound);
     CHECK(error_of(f.store->head_of("x")) == Err::BadId);
@@ -553,4 +558,60 @@ TEST_CASE("request store[pg]: operator actions count the state the request enter
     CHECK(f.metrics
               .counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
               .value() == 1.0);
+}
+
+TEST_CASE("request store[pg]: an operator-resolved request still gets the sender's row for the "
+          "ambiguous attempt, and no success row",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.needs_resolution("k-owed");
+    REQUIRE(f.column(id, "audit_owed") == "true");
+
+    std::vector<SubmitAuditRow> rows;
+    const SubmitAuditSink sink = [&](const SubmitAuditRow& row) {
+        rows.push_back(row);
+        return true;
+    };
+    StoreResolutionBackend backend{*f.store};
+    ResolutionService service{backend, sink};
+    Actor actor;
+    actor.principal = "operator-1";
+    actor.correlation_id = "corr-1";
+    ResolveCommand command;
+    command.id = id;
+    command.action = ResolveAction::Delivered;
+    command.expected_attempt_no = 1;
+    const auto done = service.resolve(actor, command);
+    REQUIRE(done.has_value());
+    CHECK(f.column(id, "state") == "delivered");
+    CHECK(f.column(id, "audit_owed") == "false");
+
+    // The reconciler's pass, with the row old enough to be listed, has nothing left to write.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 hour' "
+          "WHERE id = '" + id + "'");
+    StoreReconcilerBackend reconciler_backend{*f.store};
+    std::vector<SubmitAuditRow> reconciled;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{
+        reconciler_backend,
+        [&](const SubmitAuditRow& row) {
+            reconciled.push_back(row);
+            return true;
+        },
+        [] { return false; }, [] { return true; }, nullptr}};
+    const auto counts = reconciler.pass();
+    CHECK(reconciled.empty());
+    CHECK(counts.written == 0);
+
+    // The service's rows: attempted, the sender's owed row for the ambiguous attempt, the outcome.
+    std::size_t outcome_rows = 0;
+    for (const auto& row : rows) {
+        if (row.action != "outbound.request.outcome")
+            continue;
+        ++outcome_rows;
+        CHECK(row.result == "recorded");
+        CHECK(row.detail.find("state=needs_resolution") != std::string::npos);
+        CHECK(row.detail.find("reason=claim_lost_after_intent") != std::string::npos);
+        CHECK(row.detail.find("attempt=1") != std::string::npos);
+    }
+    CHECK(outcome_rows == 1);
 }

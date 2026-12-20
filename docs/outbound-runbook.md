@@ -50,9 +50,11 @@ Two things to know:
   `yuzu_server_outbound_needs_resolution` (how many) and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (how long the oldest has waited) show it.
   Nothing resolves or expires these automatically.
-- The audit row for the sender's own outcome may still be owed (`audit_pending` in the view), so the
-  trail can show your resolve row before the sender's row for the same attempt. Read audit rows by
-  attempt number and time.
+- The audit row for the sender's own outcome may still be owed (`audit_pending` in the view). When
+  you resolve such a request, the server first writes that owed row for the earlier attempt (marked
+  `reconciled=true`, with the state and reason the request had before your action) and then makes
+  your change, so the trail shows the sender's row for the earlier attempt first, then yours. If the
+  owed row cannot be stored, nothing is changed and the call answers `503`: retry it.
 
 ## How to decide: delivered or not delivered
 
@@ -152,8 +154,9 @@ written to the audit row (only whether one was given and its length). See the
 
 - Yuzu cannot verify an operator's "delivered" or "not delivered".
 - Sending again accepts a possible duplicate (class D).
-- Operator actions and the sender's own audit rows for the same request can appear out of order
-  while `audit_pending` is set.
+- A request that still owes the sender's outcome row when you act gets that row written first, so
+  the earlier attempt's row precedes yours. The background job can write the same row at the same
+  moment, which leaves two rows for one attempt (both marked `reconciled=true`).
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry needs a new key.
 - No replay of `dead` requests.
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them

@@ -1487,7 +1487,7 @@ OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::str
     }
     const pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT state, attempt_no, generation, outcome_reason FROM "
+        "SELECT state, attempt_no, generation, outcome_reason, audit_owed FROM "
         "outbound_request_store.request WHERE id = $1::uuid",
         std::vector<std::string>{std::string{id}});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -1510,6 +1510,7 @@ OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::str
     head.attempt_no = static_cast<std::int32_t>(*attempt);
     head.generation = static_cast<std::int32_t>(*generation);
     head.outcome_reason = optional_text(res, 0, 3);
+    head.audit_owed = text_at(res, 0, 4) == "t";
     return head;
 }
 

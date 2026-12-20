@@ -201,9 +201,17 @@ may already have acted on it, and a second send is a second effect. Yuzu cannot 
 the explicit `confirm_duplicate_risk`, MFA step-up (REST) or an approval ticket (MCP), and that the
 request is in `needs_resolution`.
 
+The MCP approval ticket of `cancel_outbound_request` and `resolve_outbound_request` shows the request
+id, the action, `expected_attempt_no` and `confirm_duplicate_risk`. It shows `note` and `external_ref`
+only as present or absent with a length in bytes, never their text; the ticket binds their exact bytes
+by a SHA-256 digest, so a call that changes either does not use the approval.
+
 A repeat of an action that already took effect on the request (same end state) answers `200` and changes
 nothing; a different action on a finished request is `409` `wrong_state`. Both routes write the audit
-row `attempted` before the change (no row, no change: `503`) and the outcome row after. Neither route
+row `attempted` before the change (no row, no change: `503`) and the outcome row after. When the request
+still owes the sender's outcome row for its earlier attempt, that row is written between the two (from the
+state and reason before the change) and its flag is cleared first; if it cannot be stored, nothing changes
+(`503`). Neither route
 opens a credential, resolves a name or sends.
 
 The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator

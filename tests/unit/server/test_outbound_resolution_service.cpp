@@ -13,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server::outbound;
@@ -39,6 +40,8 @@ struct FakeBackend final : ResolutionBackend {
     std::int32_t last_attempt = -1;
     std::string last_ref;
     std::chrono::seconds last_ttl{0};
+    std::optional<RequestError> mark_error;
+    std::vector<std::pair<std::string, std::int32_t>> marked;
 
     FakeBackend() {
         head.state = S::NeedsResolution;
@@ -62,6 +65,28 @@ struct FakeBackend final : ResolutionBackend {
                 after_first_read(*self);
         }
         return answer;
+    }
+    Result<RequestRecord> record_of(std::string_view id) const override {
+        log("read:record");
+        RequestRecord r;
+        r.id = std::string{id};
+        r.connection_id = 7;
+        r.pack = "example_api";
+        r.definition_id = "create_record";
+        r.state = head.state;
+        r.attempt_no = head.attempt_no;
+        r.generation = head.generation;
+        r.outcome_reason = head.outcome_reason;
+        r.audit_owed = head.audit_owed;
+        return r;
+    }
+    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt) override {
+        log("mark");
+        if (mark_error)
+            return std::unexpected(*mark_error);
+        marked.emplace_back(std::string{id}, attempt);
+        head.audit_owed = false;
+        return true;
     }
     Result<TransitionOutcome> finish(const char* what, bool allowed, S to,
                                      std::string_view why, bool bump) {
@@ -110,6 +135,7 @@ struct Harness {
     bool audit_down = false;
     bool fail_from_second = false; ///< the first row is stored, the later ones are not
     bool audit_throws = false;
+    bool outcome_rows_refused = false; ///< the sender's outcome row (not the operator's) fails
     yuzu::MetricsRegistry metrics;
     ResolutionService service;
     Actor actor;
@@ -117,6 +143,8 @@ struct Harness {
     Harness()
         : service(backend, [this](const SubmitAuditRow& row) {
               events.push_back("audit:" + row.result);
+              if (outcome_rows_refused && row.action == "outbound.request.outcome")
+                  return false;
               if (audit_throws)
                   throw std::runtime_error("sink down");
               if (audit_down || (fail_from_second && !rows.empty()))
@@ -449,4 +477,78 @@ TEST_CASE("resolution service: action and error names are fixed", "[outbound_res
         CHECK_FALSE(resolution_error_message(error).empty());
         CHECK(retry_after_seconds(error) == (error == Err::Unavailable ? 5U : 0U));
     }
+}
+
+TEST_CASE("resolution service: an owed sender row is written, and its flag cleared, before the "
+          "change",
+          "[outbound_resolution]") {
+    for (const auto action : {ResolveAction::Delivered, ResolveAction::SendAgain,
+                              ResolveAction::Abandon}) {
+        Harness h;
+        h.backend.head.audit_owed = true;
+        const auto r = h.service.resolve(h.actor, h.command(action));
+        REQUIRE(r.has_value());
+        const std::string change = std::string{"change:"} + std::string{resolve_action_name(action)};
+        CHECK(h.events == std::vector<std::string>{"audit:attempted", "read:record",
+                                                   "audit:recorded", "mark", change,
+                                                   "audit:success"});
+        REQUIRE(h.rows.size() == 3);
+        // The owed row is the sender's outcome row for the earlier attempt, as it stood before
+        // the change: needs_resolution, its own reason, its own attempt number.
+        CHECK(h.rows[1].action == "outbound.request.outcome");
+        CHECK(h.rows[1].result == "recorded");
+        CHECK(h.rows[1].detail.find("state=needs_resolution") != std::string::npos);
+        CHECK(h.rows[1].detail.find("reason=claim_lost_after_intent") != std::string::npos);
+        CHECK(h.rows[1].detail.find("attempt=2") != std::string::npos);
+        REQUIRE(h.backend.marked.size() == 1);
+        CHECK(h.backend.marked[0].second == 2);
+        CHECK_FALSE(h.backend.head.audit_owed);
+    }
+}
+
+TEST_CASE("resolution service: a cancel of a retry_wait request that owes its row writes it first",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.state = S::RetryWait;
+    h.backend.head.outcome_reason = "upstream_unavailable";
+    h.backend.head.audit_owed = true;
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE(r.has_value());
+    CHECK(h.events == std::vector<std::string>{"audit:attempted", "read:record", "audit:recorded",
+                                               "mark", "change:cancel", "audit:success"});
+    CHECK(h.rows[1].detail.find("state=retry_wait") != std::string::npos);
+    CHECK(h.rows[1].detail.find("reason=upstream_unavailable") != std::string::npos);
+}
+
+TEST_CASE("resolution service: an owed row that cannot be stored changes nothing",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.audit_owed = true;
+    h.outcome_rows_refused = true;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::Delivered));
+    CHECK(error_of(r) == Err::Unavailable);
+    CHECK(h.backend.changes == 0);
+    CHECK(h.backend.head.state == S::NeedsResolution);
+    CHECK(h.backend.head.audit_owed);
+    CHECK(h.backend.marked.empty());
+    CHECK(h.counter("delivered", "failed") == "1");
+
+    Harness m;
+    m.backend.head.audit_owed = true;
+    m.backend.mark_error = RequestError::DbError;
+    CHECK(error_of(m.service.resolve(m.actor, m.command(ResolveAction::Abandon))) ==
+          Err::Unavailable);
+    CHECK(m.backend.changes == 0);
+    CHECK(m.backend.head.state == S::NeedsResolution);
+}
+
+TEST_CASE("resolution service: a request that owes no row gets no extra row",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.head.audit_owed = false;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::Abandon));
+    REQUIRE(r.has_value());
+    CHECK(h.events == std::vector<std::string>{"audit:attempted", "change:abandon",
+                                               "audit:success"});
+    CHECK(h.backend.marked.empty());
 }

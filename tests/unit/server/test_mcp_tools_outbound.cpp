@@ -1765,6 +1765,65 @@ TEST_CASE("outbound resolution[pg]: the permission is checked again by the handl
     CHECK(s.h.cancel_calls == 0);
 }
 
+TEST_CASE("outbound resolution[pg]: the stored ticket subject holds neither the note nor the reference",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    const std::string cancel_id = s.mint(kCancel, cancel_args());
+    REQUIRE_FALSE(cancel_id.empty());
+    auto resolve = resolve_args("delivered");
+    resolve["external_ref"] = kRefMarker;
+    resolve["note"] = kNoteMarker;
+    const std::string resolve_id = s.mint(kResolve, resolve);
+    REQUIRE_FALSE(resolve_id.empty());
+    for (const auto& id : {cancel_id, resolve_id}) {
+        const auto stored = s.appr->get(id);
+        REQUIRE(stored.has_value());
+        CHECK(stored->scope_expression.rfind("outbound_operator v1", 0) == 0);
+        CHECK(stored->scope_expression.find(kRequestId) != std::string::npos);
+        CHECK(stored->scope_expression.find("note: present, ") != std::string::npos);
+        CHECK(stored->scope_expression.find(kNoteMarker) == std::string::npos);
+        CHECK(stored->scope_expression.find(kRefMarker) == std::string::npos);
+    }
+    CHECK(s.appr->get(resolve_id)->scope_expression.find("external_ref: present, ") !=
+          std::string::npos);
+}
+
+TEST_CASE("outbound resolution[pg]: a changed note, reference or attempt number does not use the approval",
+          "[pg][mcp][outbound_resolution]") {
+    Supervised s;
+    auto first = resolve_args("delivered");
+    first["external_ref"] = kRefMarker;
+    first["note"] = kNoteMarker;
+    const std::string id = s.mint(kResolve, first);
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    for (const auto& [key, value] : {std::pair<const char*, json>{"note", "other note"},
+                                     {"external_ref", "OTHER-REF"},
+                                     {"expected_attempt_no", 3}}) {
+        INFO(key);
+        auto changed = first;
+        changed[key] = value;
+        changed["approval_id"] = id;
+        CHECK(s.h.call(kResolve, changed).contains("error"));
+        CHECK(s.h.resolve_calls == 0);
+    }
+    auto dropped = first;
+    dropped.erase("note");
+    dropped["approval_id"] = id;
+    CHECK(s.h.call(kResolve, dropped).contains("error"));
+    CHECK(s.h.resolve_calls == 0);
+
+    // The cancel's note is bound the same way.
+    const std::string cancel_id = s.mint(kCancel, cancel_args());
+    REQUIRE_FALSE(cancel_id.empty());
+    REQUIRE(s.appr->approve(cancel_id, "reviewer-bob", "ok"));
+    auto cancel = cancel_args();
+    cancel["note"] = "another note";
+    cancel["approval_id"] = cancel_id;
+    CHECK(s.h.call(kCancel, cancel).contains("error"));
+    CHECK(s.h.cancel_calls == 0);
+}
+
 TEST_CASE("outbound resolution[pg]: changed arguments do not use the approval",
           "[pg][mcp][outbound_resolution]") {
     Supervised s;

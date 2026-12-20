@@ -13,6 +13,16 @@
 /// `audit_persisted = false` and `yuzu_server_outbound_audit_failures_total` counts it; the
 /// `attempted` row is the durable record, and nothing retries the outcome row.
 ///
+/// OWED ROW. A request that reached `needs_resolution` by a lost claim, or sits in `retry_wait`
+/// after an attempt whose audit write failed, still has `audit_owed` set: the sender's outcome row
+/// for that attempt is not stored yet, and the reconciler would build it from the columns the
+/// request has when it runs. An operator action changes those columns (state, reason, attempt
+/// guard), so for every action the service first writes that owed row itself, from the columns the
+/// request has now and with the reconciler's own row builder (build_outcome_row), and clears the
+/// flag of that attempt; only then does it make the change. When the owed row or the flag clear
+/// fails, nothing is changed (Unavailable). The trail therefore shows the sender's row for the
+/// earlier attempt first, then the operator's rows.
+///
 /// REPEAT. A repeat of an action already applied (same action on a request already in that end
 /// state, with the same attempt number) answers success with `repeat = true`, changes nothing and
 /// writes no audit row, so a retried HTTP call or tool call is safe. A different action on a
@@ -211,6 +221,11 @@ public:
     virtual ~ResolutionBackend() = default;
     [[nodiscard]] virtual bool open() const = 0;
     [[nodiscard]] virtual Result<RequestHead> head_of(std::string_view id) const = 0;
+    /// The whole stored request (no variables): the columns of the sender's owed outcome row.
+    [[nodiscard]] virtual Result<RequestRecord> record_of(std::string_view id) const = 0;
+    /// Clears `audit_owed` of attempt `attempt_no` (false: already clear or another attempt's).
+    [[nodiscard]] virtual Result<bool> mark_audit_written(std::string_view id,
+                                                          std::int32_t attempt_no) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome> cancel(std::string_view id) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome>
     resolve_delivered(std::string_view id, std::int32_t attempt_no, std::string_view ref) = 0;
@@ -225,6 +240,9 @@ public:
     explicit StoreResolutionBackend(OutboundRequestStore& requests) : requests_(requests) {}
     [[nodiscard]] bool open() const override;
     [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const override;
+    [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override;
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id,
+                                                  std::int32_t attempt_no) override;
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id) override;
     [[nodiscard]] Result<TransitionOutcome>
     resolve_delivered(std::string_view id, std::int32_t attempt_no, std::string_view ref) override;
