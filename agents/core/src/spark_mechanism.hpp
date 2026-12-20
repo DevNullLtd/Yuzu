@@ -560,16 +560,17 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// 2026-12-20, debug build, measured by the author, a Notify-only audit rule on a
 /// scratch hive root, 10 watches at depth 8, 60 checks): a periodic check that succeeds
 /// and leaves the watch where it is wrote 0 Security-log records with Registry auditing
-/// alone (1 before the change for a healthy watch, 7 for an Ancestor-mode watch) and
-/// 7.6 with Handle Manipulation also on (8.6 before). A check of a watch whose chain is
-/// partial still wrote 6 (38.6 with Handle Manipulation) and an event verification of
-/// the chain 7 (41.3), because both reinstall the chain; a moved shelter or an appeared
-/// target re-establishes the watch, and a check that faults the watch is followed by a
-/// retry that re-establishes it, and all of these write events. Real fleet SACLs, many
-/// keys and boot-time bursts are not covered. Those events can evict older ones
-/// (irreversible). The operator opts
-/// in at boot with --spark-registry-path-verify-interval SECONDS; the value reaches
-/// the factory below through this pure helper. Zero is off. A non-zero value below
+/// alone (1 before #9604 for a healthy watch, 7 for an Ancestor-mode watch) and 7.6 with
+/// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
+/// duplicate-handle records (4690), and no 4663; 8.6 before #9604). A check of a watch
+/// whose chain is partial still wrote 6 (38.6 with Handle Manipulation) and an event
+/// verification of the chain 7 (41.3), because both reinstall the chain. A moved shelter
+/// or an appeared target re-establishes the watch, and a check that faults the watch is
+/// followed by a retry that re-establishes it; these write events (by construction from
+/// the code, not measured). Real fleet SACLs, many keys and boot-time bursts are not
+/// covered. Those events can evict older ones (irreversible). The operator opts in at
+/// boot with --spark-registry-path-verify-interval SECONDS; the value reaches the factory
+/// below through this pure helper. Zero is off. A non-zero value below
 /// the floor is raised to it (a 1 s setting would be five times the audit volume of
 /// the documented minimum), a value above the ceiling is lowered to it, and a
 /// negative value is treated as off (the CLI validator already refuses one). The flag
