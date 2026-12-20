@@ -217,6 +217,9 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"DELETE", R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/outbound/connections/{id}"},
     {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/pause)",                 StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/pause"},
     {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/resume)",                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/resume"},
+    // Outbound requests (outbound_request_routes.cpp): a submit can cause an external write.
+    // The reads have no row.
+    {"POST",   R"(/api/v1/outbound/requests)",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},
     // Device removals feed epoch bump (hardware_routes.cpp): every removals consumer holding the old epoch
     // is refused and re-baselines, and a bump cannot be undone by the caller alone - admin-only, kRequired.
     {"POST",   R"(/api/v1/inventory/removals/epoch-bump)",                      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/inventory/removals/epoch-bump"},

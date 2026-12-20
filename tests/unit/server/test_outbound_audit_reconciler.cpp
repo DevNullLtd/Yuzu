@@ -247,7 +247,7 @@ TEST_CASE("reconciler: a request that cannot be built into a row is counted, ski
     auto no_reason = owed("a", S::Delivered, "delivered");
     no_reason.outcome_reason.reset();
     auto empty_reason = owed("b", S::Dead, "");
-    auto pending = owed("c", S::Pending, "x");
+    auto pending = owed("c", S::Pending, "x", 1); // pending after an attempt: nothing to record
     auto sending = owed("d", S::Sending, "x");
     rig.store.page.rows = {no_reason, empty_reason, pending, sending,
                            owed("e", S::Dead, "rejected_by_vendor")};
@@ -261,6 +261,46 @@ TEST_CASE("reconciler: a request that cannot be built into a row is counted, ski
     CHECK(rig.store.marked.size() == 1);
     CHECK(rig.counter("skipped") == 6);
     CHECK(rig.store.page.rows.size() == 4);
+}
+
+TEST_CASE("reconciler: a new pending request is owed its submit success row, then the flag clears",
+          "[outbound_reconciler]") {
+    Rig rig;
+    auto fresh = owed("p", S::Pending, "x", 0);
+    fresh.outcome_reason.reset();
+    fresh.payload_digest_hex = "0123456789abcdef0123456789abcdef";
+    fresh.token_id = "tok-1";
+    fresh.caller_key = "CALLER-KEY-MUST-NOT-APPEAR";
+    rig.store.page.rows = {fresh};
+    const auto counts = rig.rec->pass();
+    CHECK(counts.written == 1);
+    CHECK(counts.skipped == 0);
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].action == "outbound.request.submit");
+    CHECK(rig.rows[0].result == "success");
+    CHECK(rig.rows[0].target_id == "p");
+    CHECK(rig.rows[0].detail ==
+          "connection=7 pack=example_api definition=create_record digest=0123456789abcdef "
+          "token=tok-1 state=pending existing=false keyed=true reconciled=true");
+    CHECK(rig.rows[0].detail.find("CALLER-KEY-MUST-NOT-APPEAR") == std::string::npos);
+    CHECK(rig.store.marked == std::vector<std::pair<std::string, std::int32_t>>{{"p", 0}});
+    CHECK(rig.store.page.rows.empty());
+}
+
+TEST_CASE("reconciler: a pending request with no token or key writes a row without them, and a "
+          "second pass writes nothing more",
+          "[outbound_reconciler]") {
+    Rig rig;
+    auto fresh = owed("p", S::Pending, "x", 0);
+    fresh.caller_key.reset();
+    rig.store.page.rows = {fresh};
+    rig.rec->pass();
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].detail.find("token=") == std::string::npos);
+    CHECK(rig.rows[0].detail.find("keyed=false") != std::string::npos);
+    const auto again = rig.rec->pass();
+    CHECK(again.written == 0);
+    CHECK(rig.rows.size() == 1);
 }
 
 TEST_CASE("reconciler: a pass asks for at most the batch, of settled requests only",

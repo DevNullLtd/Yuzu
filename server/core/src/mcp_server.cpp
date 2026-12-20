@@ -49,6 +49,7 @@
 #include "engine_principal_store.hpp"   // EnginePrincipalStore (fwd-declared only in mcp_server.hpp)
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
+#include "outbound_submit_ticket.hpp"    // submit_outbound_request: the approval gate's own checks and ticket subject
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -7409,7 +7410,9 @@ constexpr std::string_view kRbacSecurables[] = {
     // Administrator only and ALSO behind the administrator predicate.
     "RevocationSource",
     // Outbound connections (PR 1.4): mirrors rbac_store.cpp's types[] addition.
-    "OutboundConnection"};
+    "OutboundConnection",
+    // Outbound requests (PR 1.8): mirrors rbac_store.cpp's types[] addition.
+    "OutboundRequest"};
 
 // Borrowed (name, input_schema_json) row for the registration validator's
 // 4th sequence (#2405). Views are valid only for the duration of the call.
@@ -11593,6 +11596,59 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
+                    // submit_outbound_request (PR 1.8): the checks that make a refusal free, then the
+                    // ticket's own subject. RBAC FIRST (the sg-b1 order): the checks read the stores
+                    // (a key lookup, the queue size, the connection), so a token without
+                    // OutboundRequest:Execute learns nothing. Then, before any ticket is minted
+                    // or consumed: a federated principal, the arguments, the enqueue service's dry
+                    // run and the caller-key lookup (outbound_submit_ticket.hpp). A refusal
+                    // there spends no approval; a caller key already stored for this payload is
+                    // answered as that request with no ticket at all. Otherwise the ticket's
+                    // subject is the dedicated text of build_ticket_subject (names and lengths
+                    // only, never a value or the key), which binds the payload digest, the caller
+                    // key and the lifetime; the mint and the recall both reach this line, so both
+                    // compute the same string.
+                    if (tool_name == "submit_outbound_request") {
+                        namespace ob = yuzu::server::outbound;
+                        if (!perm_fn(req, res, "OutboundRequest", "Execute"))
+                            return;
+                        const std::string submit_cid =
+                            yuzu::server::detail::ensure_correlation_id(res);
+                        const auto gate = ob::evaluate_submit_gate(
+                            args, session->username, tool_deps_.outbound_request_ports);
+                        if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                            const bool audit_ok =
+                                mcp_audit(refusal->caller_fault ? "denied" : "failure",
+                                          "reason=" + refusal->reason +
+                                              " correlation_id=" + submit_cid);
+                            const int code = refusal->code == ob::GateCode::InvalidParams
+                                                 ? kInvalidParams
+                                                 : (refusal->code == ob::GateCode::PermissionDenied
+                                                        ? kPermissionDenied
+                                                        : kInternalError);
+                            res.set_content(
+                                a4_error(code, refusal->message, refusal->remediation,
+                                         refusal->retry_after_ms, submit_cid, audit_ok,
+                                         refusal->reason),
+                                "application/json");
+                            return;
+                        }
+                        if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
+                            nlohmann::json existing_body{
+                                {"request_id", existing->request_id},
+                                {"state", std::string{ob::state_name(existing->state)}},
+                                {"existing", true}};
+                            if (!mcp_audit("success", "request_id=" + existing->request_id +
+                                                          " existing=true correlation_id=" +
+                                                          submit_cid))
+                                existing_body["audit_persisted"] = false;
+                            res.set_content(success_response(id, tool_result(existing_body.dump(),
+                                                                             ob::kMcpSubmitOutputSchema)),
+                                            "application/json");
+                            return;
+                        }
+                        canon = std::get<ob::GateProceed>(gate).subject;
+                    }
                     // #2437: the two bounds the CLOSED subset cannot express
                     // (params key count, params key length) get checked HERE
                     // too, not only in the handler. A handler-only check would
@@ -12369,6 +12425,15 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
+                    // What a minted ticket tells the caller. submit_outbound_request names its
+                    // approvers (a second administrator with MFA, holding OutboundRequest:Execute).
+                    const std::string mint_remediation =
+                        tool_name == "submit_outbound_request"
+                            ? std::string{yuzu::server::outbound::kApproverRemediation}
+                            : std::string{
+                                  "an admin must approve this approval_id (see status_url), then "
+                                  "re-call this tool with the approval_id argument to execute"};
+
                     if (supplied_id.empty()) {
                         // First call → mint a ticket, but DEDUP first (governance
                         // UP-1 BLOCKING): if this principal already has a pending
@@ -12385,10 +12450,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                       mint_detail_prefix + "approval_id=" + existing->id +
                                           " (deduped)");
                             res.set_content(
-                                approval_required_error(
-                                    existing->id,
-                                    "an admin must approve this approval_id (see status_url), then "
-                                    "re-call this tool with the approval_id argument to execute"),
+                                approval_required_error(existing->id, mint_remediation),
                                 "application/json");
                             return;
                         }
@@ -12566,12 +12628,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             return;
                         }
                         mcp_audit("pending", mint_detail_prefix + "approval_id=" + *submitted);
-                        res.set_content(
-                            approval_required_error(
-                                *submitted,
-                                "an admin must approve this approval_id (see status_url), then "
-                                "re-call this tool with the approval_id argument to execute"),
-                            "application/json");
+                        res.set_content(approval_required_error(*submitted, mint_remediation),
+                                        "application/json");
                         return;
                     }
 
@@ -12639,6 +12697,35 @@ McpServer::HandlerFn McpServer::build_handler(
                                      "call again without approval_id to request approval for "
                                      "the definition as it is now",
                                      -1, moved_cid, audit_ok, "definition_changed"),
+                            "application/json");
+                        return;
+                    }
+                    // submit_outbound_request: the same tool and principal, an unspent ticket, but a
+                    // different subject: the arguments (the payload, the caller key or the lifetime)
+                    // changed after the approval was requested. Told apart from an ordinary
+                    // mismatch for the principal who requested the ticket only, while it is
+                    // unspent, as for the effect move above. The ticket is not consumed.
+                    if (tool_name == "submit_outbound_request" && appr &&
+                        appr->definition_id == definition_id &&
+                        appr->submitted_by == session->username && appr->consumed_at == 0 &&
+                        (appr->status == "pending" || appr->status == "approved") &&
+                        yuzu::server::outbound::is_submit_subject(appr->scope_expression) &&
+                        appr->scope_expression != canon) {
+                        const std::string changed_cid =
+                            yuzu::server::detail::ensure_correlation_id(res);
+                        const bool audit_ok = mcp_audit(
+                            "denied",
+                            "reason=" +
+                                std::string{yuzu::server::outbound::kDigestMismatchReason} +
+                                " approval_id=" + supplied_id +
+                                " refused: the request differs from the approved one (ticket not "
+                                "consumed) correlation_id=" + changed_cid);
+                        res.set_content(
+                            a4_error(kPermissionDenied,
+                                     yuzu::server::outbound::kDigestMismatchMessage,
+                                     yuzu::server::outbound::kDigestMismatchRemediation, -1,
+                                     changed_cid, audit_ok,
+                                     yuzu::server::outbound::kDigestMismatchReason),
                             "application/json");
                         return;
                     }

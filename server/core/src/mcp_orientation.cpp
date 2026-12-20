@@ -382,7 +382,12 @@ constexpr std::string_view kRevocationSources[] = {
 constexpr std::string_view kOutboundConnections[] = {"list_outbound_connections",
                                                      "get_outbound_connection"};
 
-constexpr std::array<ToolFamily, 44> kFamilies{{
+// Outbound requests (PR 1.8): submit one (approval-gated at the supervised tier), list them, read one.
+constexpr std::string_view kOutboundRequests[] = {"submit_outbound_request",
+                                                  "list_outbound_requests",
+                                                  "get_outbound_request"};
+
+constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
     {"Instructions & schedules", "instruction definitions (read, create, edit, delete, import, "
@@ -512,6 +517,10 @@ constexpr std::array<ToolFamily, 44> kFamilies{{
     {"Outbound connections", "read the configured outbound HTTPS destinations and what each "
                              "may be used for (creating and changing them is REST only)",
      kOutboundConnections},
+    {"Outbound requests", "queue a call to an external service through a connection (a supervised "
+                          "token needs a second administrator's approval; success means queued, "
+                          "not delivered) and read the queue",
+     kOutboundRequests},
 }};
 
 }  // namespace

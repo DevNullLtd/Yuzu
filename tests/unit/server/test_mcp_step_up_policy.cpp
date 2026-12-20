@@ -232,7 +232,7 @@ TEST_CASE("mcp step-up policy: the pinned baseline list is sorted, unique and mo
 TEST_CASE("mcp step-up policy: every post-baseline (second-list) tool is pending with a kRequired "
           "REST twin and is not in the baseline",
           "[stepup][mcp][policy]") {
-    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 7);
+    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 8);
     // The removals feed epoch bump, sorted first.
     CHECK(kMcpPendingBecauseRestTwinRequired[0] == "bump_device_removals_epoch");
     CHECK(kMcpPendingBecauseRestTwinRequired[1] == "raise_guardian_policy_generation");
@@ -241,7 +241,9 @@ TEST_CASE("mcp step-up policy: every post-baseline (second-list) tool is pending
     CHECK(kMcpPendingBecauseRestTwinRequired[3] == "remove_revocation_source");
     CHECK(kMcpPendingBecauseRestTwinRequired[4] == "reset_revocation_source_high_water");
     CHECK(kMcpPendingBecauseRestTwinRequired[5] == "set_runtime_config");
-    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "update_revocation_source");
+    // PR 1.8: the outbound request submit (REST twin POST /api/v1/outbound/requests, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "submit_outbound_request");
+    CHECK(kMcpPendingBecauseRestTwinRequired[7] == "update_revocation_source");
     std::set<std::string_view> baseline(std::begin(kBaselineMcpPending),
                                         std::end(kBaselineMcpPending));
     std::set<std::string_view> seen;
@@ -270,9 +272,9 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // Many baseline tools ALSO have a kRequired twin (they are pending because no MCP consumer
     // enforces kRequired yet), so the second list is not the only such group. What is checked here
     // is the count identity; the second-list case above checks each entry's twin.
-    // 51 pending rows = 44 baseline + 7 second-list.
+    // 52 pending rows = 44 baseline + 8 second-list.
     CHECK(pending_rows() == kMcpPendingBaselineMax + kMcpPendingBecauseRestTwinRequired.size());
-    CHECK(pending_rows() == 51);
+    CHECK(pending_rows() == 52);
     CHECK(baseline_pending_rows() + second_list_pending_rows() == pending_rows());
     CHECK(second_list_pending_rows() == kMcpPendingBecauseRestTwinRequired.size());
     // The MCP table shape: 89 rows, 38 exempt, 51 pending (#6087 added the two DEX score policy
@@ -286,7 +288,8 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // kCollectionSettings; SAM-29 added the five lifecycle-rule and curation writes, all exempt, each
     // with its REST twin's reason; the file search job create and cancel are exempt,
     // kExecutionDispatch and kCancelsRecord).
-    CHECK(std::size(kMcpStepUpPolicy) == 91);
+    // PR 1.8 added submit_outbound_request, pending (its REST twin is kRequired).
+    CHECK(std::size(kMcpStepUpPolicy) == 92);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)
         exempt += (e.cls == StepUpClass::kExempt) ? 1 : 0;

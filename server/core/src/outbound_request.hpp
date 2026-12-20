@@ -33,6 +33,13 @@ inline constexpr std::size_t kMaxVariablesBytes = 262144;
 /// The global queue cap: requests in a queued state, and the rendered body bytes they hold.
 inline constexpr std::int64_t kMaxQueuedRequests = 10000;
 inline constexpr std::int64_t kMaxQueuedBytes = 64 * 1024 * 1024;
+/// The most queued requests one submitter may hold, so one submitter cannot fill the global cap.
+inline constexpr std::int64_t kMaxQueuedPerSubmitter = 2500;
+/// Longest token id a request row records (the id of the API token a submit came in with).
+inline constexpr std::size_t kMaxTokenIdBytes = 128;
+/// Fixed retry hints (seconds) of a refused submit; see retry_after_seconds.
+inline constexpr std::uint32_t kQueueFullRetrySeconds = 30;
+inline constexpr std::uint32_t kStoreUnavailableRetrySeconds = 5;
 
 // Sender timing (PR 1.6). Named so they can be tuned later; the static_assert ties them.
 /// Longest one send may run: the transport's total deadline.
@@ -205,6 +212,9 @@ enum class RequestError : std::uint8_t {
     Unavailable,
     NotFound,
     DbError,
+    /// The enqueue transaction was sent but whether it committed is not known. The request may
+    /// exist: the caller reads it by its caller key, never resubmits without the same key.
+    OutcomeUnknown,
     kCount,
 };
 
@@ -244,6 +254,8 @@ enum class RequestError : std::uint8_t {
         return "not_found";
     case RequestError::DbError:
         return "db_error";
+    case RequestError::OutcomeUnknown:
+        return "outcome_unknown";
     case RequestError::kCount:
         break;
     }
@@ -286,6 +298,9 @@ enum class RequestError : std::uint8_t {
         return "no request has that id";
     case RequestError::DbError:
         return "the request store failed";
+    case RequestError::OutcomeUnknown:
+        return "it is not known whether the request was queued; retry only with the same caller "
+               "key";
     case RequestError::kCount:
         break;
     }
@@ -293,12 +308,19 @@ enum class RequestError : std::uint8_t {
 }
 
 /// Seconds a caller should wait before it retries after `error`; 0 when waiting does not help.
+/// Fixed values, not estimates: a full queue drains at the sender's pace (and a queue held by
+/// stuck requests needs an operator, not a retry); a store or audit fault is short-lived or it is
+/// not. OutcomeUnknown has no hint on purpose: the caller must first find out whether the request
+/// exists.
 [[nodiscard]] constexpr std::uint32_t retry_after_seconds(RequestError error) noexcept {
     switch (error) {
     case RequestError::QueueFull:
-        return 30;
+        return kQueueFullRetrySeconds;
     case RequestError::Busy:
-        return 5;
+    case RequestError::AuditUnavailable:
+    case RequestError::Unavailable:
+    case RequestError::DbError:
+        return kStoreUnavailableRetrySeconds;
     default:
         return 0;
     }
@@ -354,6 +376,9 @@ struct NewRequest {
     std::string variables; ///< canonical variable bytes, the bytes payload_digest covers
     std::int32_t body_bytes = 0;
     std::chrono::seconds ttl = kDefaultTtl;
+    /// The id of the API token the submit came in with, when there was one (at most
+    /// kMaxTokenIdBytes). Recorded only; nothing enforces it in the sender.
+    std::optional<std::string> token_id;
 };
 
 struct EnqueueOutcome {
@@ -389,6 +414,7 @@ struct RequestRecord {
     std::optional<std::string> outcome_reason;
     std::optional<std::string> external_ref;
     bool audit_owed = false;
+    std::optional<std::string> token_id; ///< see NewRequest::token_id; NULL for rows before v2
 };
 
 /// The leader fence of a write: the lock name and epoch `LeaderElector::epoch_fence_sql` embeds.

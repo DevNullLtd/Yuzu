@@ -1,0 +1,184 @@
+#pragma once
+
+/// @file outbound_request_routes.hpp
+/// `/api/v1/outbound/requests` (PR 1.8): submit (POST), list (GET) and read one (GET by id) of
+/// outbound requests. The MCP twins are mcp_tools_outbound.cpp; the request views and the refusal
+/// table are shared with them (request_item_view, request_view, outbound_submit_common.hpp).
+///
+/// GATE, in order, on a submit: `auth_fn`; an engine principal is refused; `perm_fn` for
+/// `OutboundRequest:Execute` (it also refuses a service-scoped token and, for an MCP-tier token,
+/// answers the tier policy's 403: the supervised tier must use the MCP tool and its approval
+/// ticket, every other MCP tier is refused); a federated principal (an id containing a colon,
+/// including a token owned by one) is refused; the same-site check of a cookie session; MFA
+/// step-up (`step_up_fn`; the kRequired row is in step_up_policy.hpp); then the service (503 when
+/// it or the store is not open). A read is `auth_fn` then `perm_fn` for `OutboundRequest:Read`.
+/// An unwired `auth_fn` or `perm_fn` answers 503.
+///
+/// ANSWERS of a submit: 202 new, 200 the same caller key and payload again (`existing`), 400 a
+/// caller fault (the body, a definition, a variable, the key, the lifetime, an unknown connection),
+/// 403, 404 (a read of an unknown id), 409 (the key used for another payload, a paused connection,
+/// a definition the connection does not allow), 413 (a body over the cap), 429 (the queue is full),
+/// 503 (the store, the audit store or the queue lock is unavailable). A refusal that waiting can
+/// cure carries `Retry-After` and `retry_after_ms` (outbound_submit_common.hpp: 30 seconds for a
+/// full queue, 5 for a store fault). A lost commit answers 503 with no hint: the caller reads the
+/// request by its key or submits again with the same key.
+///
+/// AUDIT: the submit itself is audited by the enqueue service (`outbound.request.submit`:
+/// attempted, then success or failure; a lost success row keeps the 2xx, sets `Sec-Audit-Failed`
+/// and `audit_persisted: false`). This route writes one row of its own only for what it refuses
+/// itself before the service runs: a federated principal, an engine principal and a body that does
+/// not parse (result `denied`); the permission and tier gates write their own. Reads write no row.
+///
+/// Reads are administrator-only for now (the securable is seeded to Administrator only). A later
+/// grant to other roles needs per-submitter scoping first (the owner filter in the store query,
+/// before paging); until then a grant of `OutboundRequest:Read` shows every request.
+///
+/// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+#include <yuzu/server/auth.hpp>
+
+#include "audited_write.hpp" // WriteGate
+#include "http_route_sink.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_registry.hpp"
+#include "outbound_request.hpp"
+#include "outbound_request_types.hpp"
+#include "outbound_submit_common.hpp"
+
+namespace yuzu {
+class MetricsRegistry;
+}
+
+namespace yuzu::server {
+
+namespace outbound {
+
+// --- the body of a submit ------------------------------------------------------------------------
+
+/// Longest variable name a definition declares (outbound_request_definition.cpp holds it as a
+/// literal; the bound here only has to be at least that).
+inline constexpr std::size_t kVariableNameBytes = 64;
+/// Bytes of a submit body that are not variables: the keys, the connection id, the pack and
+/// definition ids, a caller key and a lifetime, with room.
+inline constexpr std::size_t kSubmitEnvelopeBytes = 1024;
+/// Worst-case JSON text of one variable: its name, a value of the longest allowed length with
+/// every byte escaped as `\u00XX` (six bytes), and the quotes, colon and comma.
+inline constexpr std::size_t kSubmitVariableWorstBytes =
+    kVariableNameBytes + 6 * kMaxStringVariableBytes + 8;
+/// The largest body of a submit. 1 MiB, derived below from the variable limits.
+inline constexpr std::size_t kSubmitBodyMaxBytes = 1024u * 1024;
+static_assert(kSubmitBodyMaxBytes >=
+                  kSubmitEnvelopeBytes + kMaxVariablesPerDefinition * kSubmitVariableWorstBytes,
+              "the body cap must admit the largest legal submit: every variable of a definition at "
+              "its longest, every byte escaped");
+static_assert(kSubmitBodyMaxBytes <= 2 * (kSubmitEnvelopeBytes + kMaxVariablesPerDefinition *
+                                                                      kSubmitVariableWorstBytes),
+              "the body cap is derived from the variable limits, not a round guess above them");
+/// Most structural JSON values a submit body may hold (body_cap_policy.hpp carries the same
+/// figure). A legal body holds about 40: one object, six keys, one object of at most 32 variables.
+inline constexpr std::size_t kSubmitBodyMaxJsonValues = 1'000;
+static_assert(kSubmitBodyMaxJsonValues >= kMaxVariablesPerDefinition + 16,
+              "the value budget must admit a body with every variable");
+
+/// A body read and judged for shape. The values are judged later, by the service.
+struct SubmitBody {
+    std::int64_t connection_id = 0;
+    std::string pack;
+    std::string definition_id;
+    VariableValues variables; ///< strings on the wire; the definition gives each its type
+    std::optional<std::string> caller_key;
+    std::optional<std::int64_t> ttl_seconds;
+};
+
+/// A refused body. `message` is fixed text naming at most a field, never a value.
+struct SubmitBodyFault {
+    std::string_view message;
+};
+
+/// Read `body` strictly: one JSON object, no duplicate key at any depth, no unknown key, no wrong
+/// type (the variables are an object of strings; the connection id and the lifetime are integers),
+/// at most kSubmitBodyMaxBytes. It checks shape only; the enqueue service judges the values.
+[[nodiscard]] std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view body);
+
+// --- views ---------------------------------------------------------------------------------------
+
+/// One row of a list. Never the variables, the attempt token, the claim, the namespace key, the
+/// caller key or a vendor reference. Timestamps are milliseconds since the epoch.
+/// `connection_slug` empty = the connection is gone or could not be read: the field is omitted.
+[[nodiscard]] nlohmann::json request_item_view(const RequestRecord& record,
+                                               std::string_view connection_slug);
+
+/// The full view of one request: the list fields and `submitter`, `generation`, `pack_version`,
+/// `has_caller_key`, `payload_digest` (a prefix), `audit_pending` and, when there is one,
+/// `external_ref`: untrusted vendor text, shown here only. Still no variables, token, claim or key.
+[[nodiscard]] nlohmann::json request_view(const RequestRecord& record,
+                                          std::string_view connection_slug);
+
+} // namespace outbound
+
+class OutboundRequestRoutes {
+public:
+    using AuthFn =
+        std::function<std::optional<auth::Session>(const httplib::Request&, httplib::Response&)>;
+    using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
+                                       const std::string& result, const std::string& target_type,
+                                       const std::string& target_id, const std::string& detail)>;
+    /// The auditing permission gate (`require_permission`): writes 401/403/503 and returns false.
+    using PermFn =
+        std::function<bool(const httplib::Request&, httplib::Response&,
+                           const std::string& securable_type, const std::string& operation)>;
+    /// The MFA step-up gate: writes 401 and returns false when an enrolled caller's proof is
+    /// stale. Empty = pass-through (a test seam; server.cpp always wires the shared closure).
+    using StepUpFn = std::function<bool(const httplib::Request&, httplib::Response&,
+                                        const auth::Session&, const std::string& action_label)>;
+
+    /// The seams of the store and the service, so the routes run without a database.
+    using SubmitFn = std::function<std::expected<outbound::Accepted, outbound::RequestError>(
+        const outbound::SubmitRequest&)>;
+    using GetFn = std::function<std::expected<outbound::RequestRecord, outbound::RequestError>(
+        std::string_view id)>;
+    using ListFn = std::function<std::expected<outbound::ListPage, outbound::RequestError>(
+        const outbound::ListFilter&, const std::optional<outbound::ListCursor>&, std::size_t limit)>;
+    /// The slug of a connection id, or nullopt when it is gone or could not be read. Opens no
+    /// credential.
+    using SlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
+
+    struct Deps {
+        AuthFn auth_fn;
+        AuditFn audit_fn;
+        PermFn perm_fn;
+        /// Same-site gate of the submit.
+        WriteGate write_gate;
+        StepUpFn step_up_fn;
+        SubmitFn submit_fn;
+        GetFn get_fn;
+        ListFn list_fn;
+        SlugFn slug_fn;
+        /// Answers whether the service and the request store are open. Empty = not ready (503).
+        std::function<bool()> ready_fn;
+        /// Nullable. Counts the refusals the route makes itself under the three surface reasons of
+        /// `yuzu_server_outbound_submit_refused_total` and pre-seeds them at zero.
+        yuzu::MetricsRegistry* metrics{nullptr};
+    };
+
+    /// Production overload - wraps `httplib::Server&` in an HttplibRouteSink.
+    void register_routes(httplib::Server& svr, Deps deps);
+
+    /// Sink-based overload - used by tests (tests/unit/server/test_route_sink.hpp).
+    void register_routes(HttpRouteSink& sink, Deps deps);
+
+private:
+    Deps deps_;
+};
+
+} // namespace yuzu::server

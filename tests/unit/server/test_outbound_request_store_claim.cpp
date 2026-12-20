@@ -533,6 +533,36 @@ TEST_CASE("request store[pg]: a give-back keeps the reason of an owed audit row,
     CHECK(f.column(owed_dead.id, "audit_owed") == "true");
 }
 
+TEST_CASE("request store[pg]: a flag raised at submit does not erase the reason of a give-back or a reclaim",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("flagged_release");
+    f.enqueue("flagged_reclaim");
+    // The submit surface raised the repair flag on a request that has no outcome reason yet.
+    for (const char* key : {"flagged_release", "flagged_reclaim"})
+        REQUIRE(f.store
+                    ->mark_audit_owed(f.value("SELECT id::text FROM outbound_request_store.request "
+                                              "WHERE caller_key = '" +
+                                              std::string{key} + "'"))
+                    .value());
+    const auto released = f.claim();
+    const auto reclaimed = f.claim();
+    ReleaseSpec paced;
+    paced.to = S::RetryWait;
+    paced.reason = "paced";
+    paced.delay = std::chrono::seconds{1};
+    REQUIRE(f.store->release_unsent(released.id, *released.attempt_token, paced, fence()).value());
+    CHECK(f.column(released.id, "outcome_reason") == "paced");
+    CHECK(f.column(released.id, "audit_owed") == "true");
+    // A claim lost before intent: the reclaim writes its own reason when none is stored.
+    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
+          "WHERE id = '" +
+          reclaimed.id + "'");
+    REQUIRE(f.store->reclaim_expired(10, fence()).has_value());
+    CHECK(f.column(reclaimed.id, "state") == "retry_wait");
+    CHECK(f.column(reclaimed.id, "outcome_reason") == "claim_lost_before_intent");
+}
+
 TEST_CASE("request store[pg]: the table refuses an impossible sending row",
           "[pg][outbound_request][outbound_claim]") {
     Fixture f;

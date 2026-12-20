@@ -690,7 +690,13 @@ void RbacStore::seed_defaults() {
         // Administrator loop below grants every operation (Read, Write and Delete are consumed)
         // and NO other role is seeded; a custom role may be granted it. `Read` is in the topology
         // floor, so an RBAC-off install stays admin-only.
-        "OutboundConnection"
+        "OutboundConnection",
+        // Outbound requests (PR 1.8): submit (Execute) and read (Read) of the requests the sender
+        // delivers. Write is for the cancel and resolve routes of a later release; nothing
+        // consumes it yet. The Administrator loop below grants every operation and NO other role
+        // is seeded; a custom role may be granted it. `Read` is in the topology floor, so an
+        // RBAC-off install stays admin-only.
+        "OutboundRequest"
     };
     for (auto t : types)
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "

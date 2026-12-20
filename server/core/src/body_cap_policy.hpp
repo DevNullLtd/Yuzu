@@ -742,6 +742,15 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // the bodiless pause and resume POSTs send Content-Length: 0. ANY method.
     {kBodyCapAnyMethod, "/api/v1/outbound/connections", 96u * 1024, true, "outbound_connections",
      2'000},
+    // /api/v1/outbound/requests (outbound_request_routes.cpp): a submit body holds the variables of
+    // one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text
+    // per byte), so 1 MiB mirrors outbound::kSubmitBodyMaxBytes, derived there by a static_assert
+    // from the variable limits, and 1,000 values mirrors outbound::kSubmitBodyMaxJsonValues (a legal
+    // body holds about 40). A static_assert in the routes TU pins both. The gates run in the
+    // handler after httplib buffered the body, so the body must be measurable. ANY method: the
+    // list and get GETs carry no body.
+    {kBodyCapAnyMethod, "/api/v1/outbound/requests", 1024u * 1024, true, "outbound_requests",
+     1'000},
 
     // The catch-all default. ANY method, empty prefix — always matches, and
     // always loses a longest-match comparison against every entry above.

@@ -13,7 +13,13 @@
 ///
 /// No request is stored on a refusal, and a refusal before the attempted audit row writes no row.
 /// A request's variables and its caller key never reach an audit row or a log line (a row says only
-/// whether there was a key); the principal and correlation id reach a row through `audit_token`.
+/// whether there was a key); the principal and correlation id reach a row through `audit_token`,
+/// and the principal is cut to kMaxAuditPrincipalBytes.
+///
+/// An audit sink that throws is a sink that could not store: before the request is stored that
+/// refuses the submit (AuditUnavailable); after it, the request stays queued and `audit_persisted`
+/// is false. A submit whose outcome row could not be stored also raises the request's `audit_owed`
+/// flag, so the reconciler writes the row later.
 
 #include <chrono>
 #include <cstdint>
@@ -21,16 +27,28 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "outbound_connection.hpp"
 #include "outbound_render.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_types.hpp"
 
 namespace yuzu {
 class MetricsRegistry;
 }
 
 namespace yuzu::server::outbound {
+
+/// Longest principal an audit row shows; the rest is cut.
+inline constexpr std::size_t kMaxAuditPrincipalBytes = 128;
+
+/// Where a submit came in. Recorded in the submit audit rows as `surface=rest` or `surface=mcp`.
+enum class SubmitSurface : std::uint8_t { Rest, Mcp };
+
+[[nodiscard]] constexpr const char* surface_name(SubmitSurface surface) noexcept {
+    return surface == SubmitSurface::Mcp ? "mcp" : "rest";
+}
 
 class DefinitionCatalogue;
 class OutboundConnectionStore;
@@ -46,6 +64,25 @@ struct SubmitRequest {
     VariableValues variables;
     std::optional<std::string> caller_key;
     std::optional<std::chrono::seconds> ttl; ///< default kDefaultTtl, at most kMaxTtl
+    SubmitSurface surface = SubmitSurface::Rest;
+    /// The id of the API token the submit came in with; stored on the request row and shown (as an
+    /// audit token) in the submit audit rows. At most kMaxTokenIdBytes.
+    std::optional<std::string> token_id;
+    /// The approval id of an MCP submit, shown in the submit audit rows. Never stored.
+    std::optional<std::string> approval_id;
+};
+
+/// A request already stored under the submit's caller key and the same payload.
+struct KeyMatch {
+    std::string request_id;
+    RequestState state = RequestState::Pending;
+};
+
+/// What `dry_run` found. Nothing was written, stored or audited.
+struct DryRunResult {
+    Sha256Digest payload_digest{}; ///< the digest a ticket binds (it covers the pack)
+    std::int32_t body_bytes = 0;
+    std::optional<KeyMatch> existing; ///< set when the caller key was used for the same payload
 };
 
 struct Accepted {
@@ -80,6 +117,22 @@ public:
     connection(std::int64_t id) const = 0;
     [[nodiscard]] virtual std::expected<EnqueueOutcome, RequestError>
     enqueue(const NewRequest& request) = 0;
+    /// Read-only key lookup, for dry_run. The default answers Unavailable: a backend that cannot
+    /// look a key up fails a dry run closed.
+    [[nodiscard]] virtual std::expected<std::optional<KeyHit>, RequestError>
+    find_by_key(const Sha256Digest&, std::string_view) const {
+        return std::unexpected(RequestError::Unavailable);
+    }
+    /// Read-only cap check, for dry_run; QueueFull when full. Same default as find_by_key.
+    [[nodiscard]] virtual std::expected<bool, RequestError> has_room(std::string_view,
+                                                                     std::int32_t) const {
+        return std::unexpected(RequestError::Unavailable);
+    }
+    /// Raises the repair flag of a pending request (see OutboundRequestStore::mark_audit_owed).
+    /// The default does nothing and says so.
+    [[nodiscard]] virtual std::expected<bool, RequestError> mark_audit_owed(std::string_view) {
+        return false;
+    }
 };
 
 class OutboundEnqueueService {
@@ -98,14 +151,31 @@ public:
     /// Wire the refusal counter. Call before any submit.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
+    /// Optional: tells dry_run whether the audit store can take a row now (the service cannot
+    /// probe a sink without writing). Unset means "assume it can". Call before any submit.
+    void set_audit_ready_probe(std::function<bool()> probe);
+
     [[nodiscard]] std::expected<Accepted, RequestError> submit(const SubmitRequest& request);
+
+    /// Every refusal `submit` can make before it writes anything (syntax, definition, connection,
+    /// variables and render, digests), plus the caller-key lookup (same payload: `existing`;
+    /// another payload: KeyConflict), the cap check (QueueFull, not for an existing key) and the
+    /// audit probe (AuditUnavailable). No audit row, no store write, no refusal metric. The
+    /// answer is advisory: the state can change before `submit`, which decides. The approval
+    /// ticket of an MCP submit uses it before it is minted and before it is consumed.
+    [[nodiscard]] std::expected<DryRunResult, RequestError> dry_run(const SubmitRequest& request) const;
 
 private:
     std::expected<Accepted, RequestError> refuse(RequestError error);
 
+    /// The checks both submit and dry_run make: everything up to the digests.
+    struct Prepared;
+    [[nodiscard]] std::expected<Prepared, RequestError> prepare(const SubmitRequest& request) const;
+
     SubmitBackend& backend_;
     const DefinitionCatalogue& catalogue_;
     SubmitAuditSink audit_;
+    std::function<bool()> audit_ready_;
     yuzu::MetricsRegistry* metrics_{nullptr};
 };
 
@@ -119,6 +189,11 @@ public:
     connection(std::int64_t id) const override;
     [[nodiscard]] std::expected<EnqueueOutcome, RequestError>
     enqueue(const NewRequest& request) override;
+    [[nodiscard]] std::expected<std::optional<KeyHit>, RequestError>
+    find_by_key(const Sha256Digest& namespace_key, std::string_view caller_key) const override;
+    [[nodiscard]] std::expected<bool, RequestError> has_room(std::string_view submitter,
+                                                             std::int32_t body_bytes) const override;
+    [[nodiscard]] std::expected<bool, RequestError> mark_audit_owed(std::string_view id) override;
 
 private:
     OutboundRequestStore& requests_;

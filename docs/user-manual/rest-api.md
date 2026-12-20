@@ -122,6 +122,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [Guaranteed State](#guaranteed-state)
   - [File Search Jobs](#file-search-jobs)
   - [Outbound Connections](#outbound-connections)
+  - [Outbound Requests](#outbound-requests)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
   - [Agents](#agents)
@@ -323,7 +324,7 @@ Every request is checked against a per-route body-size cap **before authenticati
 | Status | Meaning |
 |---|---|
 | `413` | The body's **declared `Content-Length`** exceeds the resolved cap for this route's class. |
-| `411` | The body cannot be **measured** in advance **by framing** — chunked `Transfer-Encoding`, or a POST/PUT/PATCH with no `Content-Length` at all — and this route's class refuses that. **Ten classes refuse an unmeasurable body today: `/mcp/`, `upload_session` (`PUT /api/v1/uploads/{id}/chunk` and its sibling agent-facing upload routes), `upload_commit` (`POST /api/v1/uploads/{id}/commit`), `hardware`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `removals_epoch_bump`, `file_search_jobs` and `outbound_connections`** — every other class below falls through and is admitted up to httplib's own 100 MiB backstop, because chunked request bodies are legal HTTP and this repo does not control every client population talking to public REST/SCIM/upload routes. This is a deliberate per-class opt-in (`requires_measurable`), not a blanket rule. `upload_session` opts in for the same reason `/mcp/` does: its session gate lives in the route HANDLER, after httplib would otherwise buffer the body, so the pre-routing bound is what actually stops an unauthenticated caller forcing a ~100 MiB buffer per connection — the agent uploader always sends an identity-encoded body with a `Content-Length` (the protocol's `Content-Range` header requires knowing it), so this costs a conforming client nothing. A non-`identity` `Content-Encoding` is judged separately — see `415` below, not this row. |
+| `411` | The body cannot be **measured** in advance **by framing** — chunked `Transfer-Encoding`, or a POST/PUT/PATCH with no `Content-Length` at all — and this route's class refuses that. **Eleven classes refuse an unmeasurable body today: `/mcp/`, `upload_session` (`PUT /api/v1/uploads/{id}/chunk` and its sibling agent-facing upload routes), `upload_commit` (`POST /api/v1/uploads/{id}/commit`), `hardware`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `removals_epoch_bump`, `file_search_jobs`, `outbound_connections` and `outbound_requests`** — every other class below falls through and is admitted up to httplib's own 100 MiB backstop, because chunked request bodies are legal HTTP and this repo does not control every client population talking to public REST/SCIM/upload routes. This is a deliberate per-class opt-in (`requires_measurable`), not a blanket rule. `upload_session` opts in for the same reason `/mcp/` does: its session gate lives in the route HANDLER, after httplib would otherwise buffer the body, so the pre-routing bound is what actually stops an unauthenticated caller forcing a ~100 MiB buffer per connection — the agent uploader always sends an identity-encoded body with a `Content-Length` (the protocol's `Content-Range` header requires knowing it), so this costs a conforming client nothing. A non-`identity` `Content-Encoding` is judged separately — see `415` below, not this row. |
 | `415` | The request carries a `Content-Encoding` header set to anything other than `identity` (case-insensitive). Refused **unconditionally, on every route class, regardless of `requires_measurable`** — unlike the framing rule above, this does not depend on a per-class opt-in. Why: this build compiles `CPPHTTPLIB_BROTLI_SUPPORT`, httplib decompresses transparently and enforces only its 100 MiB global limit against the **decompressed** size, so `Content-Length` on a compressed body measures the wrong thing and a sub-cap compressed body can expand to ~100 MiB before anything downstream sees it. No Yuzu route accepts a compressed request body today, so this costs a conforming client nothing — send the body identity-encoded by **omitting `Content-Encoding` entirely**. An explicit `Content-Encoding: identity` is admitted by this gate and, on cpp-httplib 0.59, passed through unchanged by httplib's body reader (through 0.37.1 httplib answered it with a bare `415` of its own). Omitting the header remains the plainest way to send an identity-encoded body. |
 
 All three responses use the standard [A4 error envelope](#json-envelope) with a `remediation` hint (no `permission` field — the request is rejected before any principal is resolved) — **except the `scim` class**, which publishes SCIM's own RFC 7644 §3.12 error shape (`schemas`/`status`/`detail`) on `application/scim+json` instead of the generic envelope (`scim::error()`, `scim_json.hpp:192`; wired into all three status codes above in `server.cpp`'s pre-routing handler). This gate is separate from, and runs *before*, any route-local body check a handler may also carry (e.g. the SCIM/response-template 64 KiB checks below) — those still exist for defense-in-depth if a future edit widens this table's entry, but on the current table this pre-routing gate rejects first. **This is not purely a timing change for every affected class.** For most (response templates, CA import), an earlier rejection at the same byte count is the entire effect. SCIM is **no longer** an exception to that either (fixed as part of this change, D7): the pre-routing rejection's SCIM shape matches the wording of the handler's own (now-superseded, and unreachable — the pre-routing cap and the handler check the identical 64 KiB threshold, so the pre-routing gate always wins first) `413` check exactly, and extends the same shape to the `411`/`415` cases the handler-level check never covered.
@@ -355,7 +356,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 
 | Method | Path prefix | Cap | `path_class` | Notes |
 |---|---|---|---|---|
-| any | `/mcp/` | 4 MiB | `mcp` | One of ten classes with `requires_measurable=true` — see the 411 row above. |
+| any | `/mcp/` | 4 MiB | `mcp` | One of eleven classes with `requires_measurable=true` — see the 411 row above. |
 | POST | `/api/v1/bundles` | 70 MiB | `bundles` | Sized to the live-query bundle route's own computed 64 MiB parameter-byte floor plus JSON overhead headroom. |
 | any | `/api/v1/uploads` | 8 MiB | `upload_session` | The second `requires_measurable=true` class. Exact mirror of the PR1.6a chunked-receive protocol's own `kDefaultChunkMaxBytes` (`upload_grant_parsers.hpp`), bound to it by a `static_assert` in `file_retrieval_routes.cpp` so the two cannot drift. Any method — the session-open POST, chunk PUT, status GET and cancel DELETE share this class (the commit POST is carved out into `upload_commit`, below); only the chunk PUT carries a large body, but scoping to PUT alone would silently drop the sibling verbs to the 4 MiB catch-all. |
 | POST | `/api/v1/uploads/` | 4 KiB | `upload_commit` | The seventh `requires_measurable=true` class: the upload commit (`POST /api/v1/uploads/{id}/commit`), whose body is `{"sha256": "<hex>"}`. Its own class because the `/api/v1/uploads` row admits 8 MiB of chunk bytes for any method and matches by prefix, so the commit's JSON body would otherwise be parsed under that cap with no value budget; at 4 KiB the tree is about 100 KB. The chunk `PUT` and the session open keep the 8 MiB row. Like that row it sets `requires_measurable=true`, so a chunked or undeclared commit body is refused `411` before it is buffered. |
@@ -403,12 +404,13 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
 | any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
 | any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create or replace body holds a secret and at most 256 definition references; 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`. |
+| any | `/api/v1/outbound/requests` | 1 MiB | `outbound_requests` | The eleventh `requires_measurable=true` class: the outbound request routes (see [Outbound Requests](#outbound-requests)). A submit body holds the variables of one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text per byte), so 1 MiB mirrors the handler's `kSubmitBodyMaxBytes`, derived there by a `static_assert` from those limits; the value budget of 1,000 mirrors `kSubmitBodyMaxJsonValues` (a legal body holds about 40). Any method: the list and get `GET`s carry no body. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
 † = a reasoned margin over a real, cited handler-level check — the pre-routing gate sees the RAW body while the handler checks a DECODED/PARSED value (form-decoded, JSON-unescaped, or multipart-extracted), so the two numbers are never expected to match exactly. Reasoned headroom, not a measured worst case; getting the margin wrong rejects legitimate traffic (the `echo_dashboard_sql`/`echo_result_set_sql` history above is a shipped example).
 ‡ = a generous, explicit, judgment-call bound because no aggregate size contract exists for that class yet, reasoned against that class's OWN realistic scale rather than copy-pasted from a sibling — **not** a fixed multiple below httplib's 100 MiB backstop: it ranges from ~12.5× for the 8 MiB `nvd_match` entry (just over one order of magnitude) down to 6.25× for the five 16 MiB entries (under one order of magnitude) — none of the ‡ entries reach two orders of magnitude. Do not read either footnote as license to invent a number for a different route — see the header block of `body_cap_policy.hpp`.
 
-Counting by table **ROW** (one `BodyCapEntry` struct in `kBodyCapTable` = one row): **8 rows carry †** (`plugin_config`, `ca_import_chain_dashboard`, `plugin_trust_bundle`, `echo_dashboard_sql`, `echo_result_set_sql`, and all three `instruction_yaml` rows) and **6 rows carry ‡** (`nvd_match`, both `guardian_rule_authoring` rows, `workflow_yaml`, `product_pack_yaml`, `instruction_import`) — **14 rows total**, out of **49 rows** in the table overall (A2 added `rbac_role_assignment`, A1 `rbac_enforcement`, the policy-generation raise `guardian_policy_generation`, #5342 `users`, and then `crypto`, `config`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `crypto_revocation_sources`, `software_curation`, `software_alias_pack`, `software_collection_settings`, `software_lifecycle_rules`, `removals_epoch_bump`, `file_search_jobs` and `outbound_connections`, all unmarked — an exact reasoned-from-real-shape bound, not a measured mirror or a judgment call against an arbitrary-content class). Counting by **CLASS** (`path_class`; several classes span multiple rows) that collapses to **6 † classes and 5 ‡ classes — 11 classes total**, out of **45 classes** overall (the catch-all `default` included). Every other row/class mirrors a cited, decoded-equals-raw byte count exactly (this now includes `upload_session`, added alongside `plugin_config` in this table — an exact protocol-constant mirror, not a reasoned margin, so it carries neither footnote). A third, unmarked category is `ota_upload`, pinned at httplib's own 100 MiB backstop as an explicit, reviewed decision rather than squeezed or given a judgment-call number — it is not "reasoned" in the † /‡ sense, since an installer's size is not boundable here. `json_to_csv_export` left this category: it is capped at 16 MiB and 1,000,000 JSON values (#2146).
+Counting by table **ROW** (one `BodyCapEntry` struct in `kBodyCapTable` = one row): **8 rows carry †** (`plugin_config`, `ca_import_chain_dashboard`, `plugin_trust_bundle`, `echo_dashboard_sql`, `echo_result_set_sql`, and all three `instruction_yaml` rows) and **6 rows carry ‡** (`nvd_match`, both `guardian_rule_authoring` rows, `workflow_yaml`, `product_pack_yaml`, `instruction_import`) — **14 rows total**, out of **50 rows** in the table overall (A2 added `rbac_role_assignment`, A1 `rbac_enforcement`, the policy-generation raise `guardian_policy_generation`, #5342 `users`, and then `crypto`, `config`, `dex_score_policy`, `dex_score_policy_form`, `commands`, `crypto_revocation_sources`, `software_curation`, `software_alias_pack`, `software_collection_settings`, `software_lifecycle_rules`, `removals_epoch_bump`, `file_search_jobs`, `outbound_connections` and `outbound_requests`, all unmarked — an exact reasoned-from-real-shape bound, not a measured mirror or a judgment call against an arbitrary-content class). Counting by **CLASS** (`path_class`; several classes span multiple rows) that collapses to **6 † classes and 5 ‡ classes — 11 classes total**, out of **46 classes** overall (the catch-all `default` included). Every other row/class mirrors a cited, decoded-equals-raw byte count exactly (this now includes `upload_session`, added alongside `plugin_config` in this table — an exact protocol-constant mirror, not a reasoned margin, so it carries neither footnote). A third, unmarked category is `ota_upload`, pinned at httplib's own 100 MiB backstop as an explicit, reviewed decision rather than squeezed or given a judgment-call number — it is not "reasoned" in the † /‡ sense, since an installer's size is not boundable here. `json_to_csv_export` left this category: it is capped at 16 MiB and 1,000,000 JSON values (#2146).
 
 ### JSON value budget (#2146)
 
@@ -14684,7 +14686,8 @@ Errors: `400` (`invalid_request`), `401` (`principal_changed`), `403` (`Response
 ### Outbound Connections
 
 The HTTPS destinations the server may send to. Fields, permissions, the host check, errors and
-audit are in [Outbound connections](outbound-connections.md). Nothing sends a request yet.
+audit are in [Outbound connections](outbound-connections.md). Requests are submitted and read through
+[Outbound Requests](#outbound-requests) below.
 
 | Method and path | MCP twin | Permission |
 |---|---|---|
@@ -14752,6 +14755,77 @@ MFA step-up.
   "meta": { "api_version": "v1" }
 }
 ```
+
+### Outbound Requests
+
+Submit and read the queue of outbound requests. Background, limits and who can submit are in
+[Outbound requests](outbound-requests.md). Only local administrators can submit: a user who signed
+in through SAML or OIDC (an id containing a colon), a token owned by one, an engine principal and a
+service-scoped token are refused.
+
+| Method and path | MCP twin | Permission |
+|---|---|---|
+| `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
+| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
+| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+
+#### `POST /api/v1/outbound/requests`
+
+Queue one request. **Permission:** `OutboundRequest:Execute`, MFA step-up on a browser session. An
+API token skips MFA and needs no approval: protect it like an administrator credential. A token of
+the supervised tier or lower is refused with `403` `approval_required`; the message names
+`submit_outbound_request` and the caller key. The body (at most 1 MiB, strict JSON, every value a
+string; an unknown or repeated key is refused):
+
+| Field | Required | Notes |
+|---|---|---|
+| `connection_id` | yes | id of the connection to send through, a positive integer |
+| `pack` | yes | pack name |
+| `definition_id` | yes | request definition on the connection's allowed list |
+| `variables` | yes | object of strings; may be empty |
+| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` |
+| `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
+
+`data` is `{request_id, state, existing}` and the `Location` header names the request. When the
+success audit row could not be stored, `data` also holds `audit_persisted: false` and the response
+carries `Sec-Audit-Failed: true`; the request is queued and the row is written later.
+
+| Status | When |
+|---|---|
+| `202` | queued |
+| `200` | the same caller key and payload: the first request is returned (`existing: true`) |
+| `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad lifetime, unknown connection (the `reason` field says which) |
+| `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
+| `409` | the caller key was used with a different payload, the connection is paused, or the definition is not allowed on it |
+| `413` | the body is over 1 MiB |
+| `411`, `415` | from the pre-routing body cap |
+| `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |
+| `503` | the audit store or request store is unavailable, or busy: `Retry-After: 5` and `retry_after_ms: 5000` |
+| `503` `outcome_unknown` | the commit was lost; the request may be queued; no retry hint: repeat only with the same caller key |
+
+The retry values are fixed, not computed. A queue held by stuck requests needs an operator, not a
+retry. Audited as `outbound.request.submit`.
+
+#### `GET /api/v1/outbound/requests`
+
+List requests, newest first. **Permission:** `OutboundRequest:Read`. Query: `state`, `connection_id`,
+`limit` (1 to 100, default 50) and `cursor` (opaque, from `next_cursor`, which is `null` on the last
+page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Not audited. A snapshot, not live.
+
+#### `GET /api/v1/outbound/requests/{id}`
+
+One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id. Not audited.
+
+Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
+`outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
+`next_attempt_at_ms` (milliseconds since the epoch) and `has_ref`; a single get adds `submitter`,
+`generation`, `pack_version`, `has_caller_key`, `payload_digest` (the first 16 characters),
+`audit_pending` and `external_ref` (when held). `external_ref` is the vendor's
+reference: untrusted data, show it as text. The variables, the caller key, the attempt token and any
+vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
+one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
+`audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
+earlier attempts may be missing.
 
 ## Legacy API Endpoints
 
@@ -17424,7 +17498,7 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 48 named high-risk routes (listed below; 46 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 48 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 49 named high-risk routes (listed below; 47 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 48 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
@@ -17453,6 +17527,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/push` (fan out Guardian rules)
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
+- `POST /api/v1/outbound/requests` (queue an outbound request)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)
 - `PUT /api/v1/crypto/revocation-sources/{id}` (replace a CRL source)

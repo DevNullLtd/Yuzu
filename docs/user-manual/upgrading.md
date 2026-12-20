@@ -61,20 +61,42 @@ of waiting for another write, so it cannot hold that up), and a connection crede
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
+## Behaviour change: outbound requests can be submitted and read (REST and MCP)
+
+Administrators can now submit and read outbound requests: `POST`, `GET` list and `GET` one on
+`/api/v1/outbound/requests`, and the MCP tools `submit_outbound_request`, `list_outbound_requests`
+and `get_outbound_request`. See [outbound requests](outbound-requests.md). What changes on upgrade:
+
+- **A new securable, `OutboundRequest`** (`Read`, `Execute`, `Write`), seeded to the Administrator
+  role only. The RBAC securable count rises by one. With RBAC enforcement off, the topology floor
+  lets only administrators read requests.
+- **The request store migrates to schema version 2** at the first start: a nullable column for the
+  id of the API token that submitted a request, and an index for the list. The migration is
+  additive.
+- **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
+  request is sent only while its submitter still holds `OutboundRequest:Execute` and, for a local
+  user, an active account. A request whose submitter is a federated principal (an id with a colon)
+  ends `dead` with `submitter_not_permitted`. Only local administrators can submit.
+- **A request submit needs MFA step-up on a browser session**, and the REST body cap for
+  `/api/v1/outbound/requests` is 1 MiB.
+- **An API token that holds `OutboundRequest:Execute` can submit without MFA or an approval.**
+  Protect it like an administrator credential. Revoking a token does not recall requests it already
+  queued.
+- No outbound pack ships in this release, so there is nothing to submit until one is installed.
+
 ## Behaviour change: new `outbound_request_store` schema
 
 The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first
 start and refuses to start if the store cannot be opened. There is nothing to configure. `pg_dump`
-covers the new tables. Nothing submits a request and nothing sends one yet, so the tables stay empty
-in this release. `/health` and `/readyz` report the store as `outbound_request_store`. See
+covers the new tables. The tables stay empty until a request is submitted. `/health` and `/readyz` report the store as `outbound_request_store`. See
 [outbound requests](../outbound-requests.md).
 
 ## Behaviour change: the outbound sender starts (leader only)
 
 The server now runs two extra background threads, on the leader only: the outbound sender
 (`outbound_request.deliver`, which runs four workers) and the outbound audit reconciler
-(`outbound_request.audit_reconcile`). Nothing can submit a request yet, so a running server sends
-nothing and the queue stays empty. What changes on upgrade:
+(`outbound_request.audit_reconcile`). The sender sends only what an administrator submitted
+([outbound requests](outbound-requests.md)). What changes on upgrade:
 
 - **Metrics:** new `yuzu_server_outbound_*` series are created at 0: refusals by reason, stale
   settlements, reclaims by kind, send status classes, the `audit_owed` gauge, and the two credential
@@ -84,7 +106,7 @@ nothing and the queue stays empty. What changes on upgrade:
   and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
-  SIEM mapping. Nothing writes them until a request can be submitted. See
+  SIEM mapping. They are written once requests are submitted. See
   [audit log](audit-log.md).
 - **Behaviour:** a request that was not sent now waits a backoff (5 seconds growing to 15 minutes,
   with jitter) and a vendor's `Retry-After`; at most one request per connection is sent at a time; a

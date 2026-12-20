@@ -155,10 +155,10 @@ MUTANTS = [
         ('(r.external_ref ? " has_ref=true" : " has_ref=false")',
          '(r.external_ref ? " has_ref=true ref=" + *r.external_ref : std::string{" has_ref=false"})')]),
     ("42-release-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
-        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
+        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' AND r.outcome_reason IS NOT NULL THEN "\n            "r.outcome_reason ELSE $4 END, "',
          'outcome_reason = $4, "')]),
     ("43-reclaim-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
-        ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
+        ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed AND r.outcome_reason IS NOT NULL "\n            "THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
          '" THEN \'claim_lost_after_intent\' ELSE \'claim_lost_before_intent\' END, "\n            "next_attempt_at')]),
     ("44-expiry-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
         ('"outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN outcome_reason "\n        "ELSE \'expired_unsent\' END, updated_at = now() WHERE id IN ("',

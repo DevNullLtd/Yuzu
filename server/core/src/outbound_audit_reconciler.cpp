@@ -20,11 +20,37 @@ constexpr std::string_view kResults[] = {"written", "skipped", "failed"};
 constexpr const char* kPrincipal = "system:outbound-sender";
 constexpr const char* kCorrelation = "outbound-reconciler";
 constexpr const char* kOutcomeAction = "outbound.request.outcome";
+constexpr const char* kSubmitAction = "outbound.request.submit";
+constexpr std::size_t kDigestPrefixChars = 16; ///< as the enqueue service's own submit row
 
-/// The outcome row of one request, from its stored columns only; nullopt when the columns do not
-/// say how it ended. A request that is `pending` or `sending` has no outcome yet, and one with no
+/// The submit success row of a new request whose own row was lost at enqueue (the enqueue service
+/// flags such a request while it is still `pending` with no attempt). Built from stored columns
+/// only: the keys of the live submit row that the store holds, then `reconciled=true`. The surface
+/// and the approval id are not stored, so they are not in it.
+SubmitAuditRow build_submit_row(const RequestRecord& r) {
+    SubmitAuditRow row;
+    row.principal = kPrincipal;
+    row.correlation_id = kCorrelation;
+    row.action = kSubmitAction;
+    row.result = "success";
+    row.target_id = r.id;
+    row.detail = "connection=" + std::to_string(r.connection_id) + " pack=" + r.pack +
+                 " definition=" + r.definition_id +
+                 " digest=" + r.payload_digest_hex.substr(0, kDigestPrefixChars);
+    if (r.token_id)
+        row.detail += " token=" + audit_token(*r.token_id);
+    row.detail += " state=" + std::string{state_name(r.state)} + " existing=false keyed=" +
+                  (r.caller_key ? "true" : "false") + " reconciled=true";
+    return row;
+}
+
+/// The row of one request, from its stored columns only; nullopt when the columns do not say what
+/// to record. A new `pending` request (no attempt yet) is owed its submit row. A request that is
+/// `sending`, or `pending` after an attempt, has nothing to record yet, and a settled one with no
 /// reason is not one the sender settled.
 std::optional<SubmitAuditRow> build_row(const RequestRecord& r) {
+    if (r.state == RequestState::Pending && r.attempt_no == 0)
+        return build_submit_row(r);
     if (r.state == RequestState::Pending || r.state == RequestState::Sending ||
         r.state == RequestState::kCount)
         return std::nullopt;

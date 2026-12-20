@@ -331,8 +331,9 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     // are the two new #4031 route securables) = 36,
     // +Forensics (37th) +Decommission (38th, Wave 7 PR7.2) = 38,
     // +RevocationSource (ADR-0070 R1, slice 2b-1a) = 39,
-    // +OutboundConnection (outbound connection administration, PR 1.4) = 40.
-    REQUIRE(types.size() == 40);
+    // +OutboundConnection (outbound connection administration, PR 1.4) = 40,
+    // +OutboundRequest (outbound request submit and read, PR 1.8) = 41.
+    REQUIRE(types.size() == 41);
 
     auto has = [&](const std::string& t) {
         return std::find(types.begin(), types.end(), t) != types.end();
@@ -369,6 +370,7 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     CHECK(has("Decommission")); // Wave 7 PR7.2: whole-device erasure cascade
     CHECK(has("RevocationSource")); // ADR-0070 R1: registered CRL sources (admin-only)
     CHECK(has("OutboundConnection")); // outbound connections (egress targets)
+    CHECK(has("OutboundRequest"));    // outbound requests (submit and read)
     CHECK(has("Directory"));   // #4031 prerequisite fix — AD/Entra directory-sync
     CHECK(has("Enrollment"));  // #4031: auto-approve rules + pending-agent visibility
     CHECK(has("OidcConfig"));  // #4031: OIDC SSO config read (deliberately not "Directory")
@@ -407,6 +409,22 @@ TEST_CASE("RbacStore: OutboundConnection is seeded to Administrator only", "[rba
     }
 }
 
+// Outbound requests (PR 1.8): Execute submits and Read lists. Seeded to Administrator only; a
+// custom role may be granted either.
+TEST_CASE("RbacStore: OutboundRequest is seeded to Administrator only", "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    for (const char* op : {"Read", "Write", "Execute", "Delete"})
+        CHECK(role_grants(store, "Administrator", "OutboundRequest", op));
+    for (const auto& role : store.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        for (const char* op : {"Read", "Write", "Execute", "Delete", "Approve", "Push", "Attest"}) {
+            INFO("role=" << role.name << " op=" << op);
+            CHECK(role_denies(store, role.name, "OutboundRequest", op));
+        }
+    }
+}
+
 TEST_CASE("RbacStore: seed data — operations", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto ops = store.list_operations();
@@ -439,12 +457,12 @@ TEST_CASE("RbacStore: seeded catalogues match the MCP C8 validator mirrors",
 TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto perms = store.get_role_permissions("Administrator");
-    // 40 types * 5 CRUD ops = 200 permissions, plus a single targeted Push
-    // grant on GuaranteedState (= 201), plus a single AccessReview:Attest grant
-    // (Periodic Access Reviews, CC6.2, = 202), plus a single ApiToken:Rotate
-    // grant (P2 #11, SOC 2 CC6.3) = 203 permissions total. Push, Attest, and
+    // 41 types * 5 CRUD ops = 205 permissions, plus a single targeted Push
+    // grant on GuaranteedState (= 206), plus a single AccessReview:Attest grant
+    // (Periodic Access Reviews, CC6.2, = 207), plus a single ApiToken:Rotate
+    // grant (P2 #11, SOC 2 CC6.3) = 208 permissions total. Push, Attest, and
     // Rotate are deliberately NOT cross-seeded on other securables — see the
-    // rationale in rbac_store.cpp seed_defaults(). (40th: OutboundConnection; 39th: RevocationSource,
+    // rationale in rbac_store.cpp seed_defaults(). (41st: OutboundRequest, PR 1.8; 40th: OutboundConnection; 39th: RevocationSource,
     // ADR-0070 R1, slice 2b-1a; 38th: Decommission, Wave 7
     // PR7.2; 37th: Forensics, Wave 7 forensics class; 36th-34th: Directory/
     // Enrollment/OidcConfig, #4031; 33rd-30th: TlsConfig/PluginSigning/
@@ -455,7 +473,7 @@ TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_s
     // PluginConfig, PR1.9a peer finding PLAN-001; 23rd: EnginePrincipal,
     // #2376; 22nd: AccessReview, SOC 2 CC6.2; 21st: SoftwareLicensing,
     // ADR-3018.)
-    CHECK(perms.size() == 203);
+    CHECK(perms.size() == 208);
     for (auto& p : perms)
         CHECK(p.effect == "allow");
 

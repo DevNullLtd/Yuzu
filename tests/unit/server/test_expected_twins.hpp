@@ -328,6 +328,11 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // no tool that changes a connection.
     {"list_outbound_connections", "OutboundConnection", "Read", true},
     {"get_outbound_connection", "OutboundConnection", "Read", true},
+    // The outbound request surface (PR 1.8): twins of POST and GET /api/v1/outbound/requests[/{id}].
+    // The submit is Execute, which makes it a write tool and, at the supervised tier, approval-gated.
+    {"submit_outbound_request", "OutboundRequest", "Execute", false},
+    {"list_outbound_requests", "OutboundRequest", "Read", true},
+    {"get_outbound_request", "OutboundRequest", "Read", true},
 };
 
 } // namespace yuzu::server::twin_table

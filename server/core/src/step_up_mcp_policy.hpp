@@ -162,6 +162,10 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("create_management_group",              "POST",   R"(/api/v1/management-groups)"),
     step_up_mcp_detail::exempt ("preview_management_group_agent_count", step_up_mcp_detail::kReadOnlyOperation),
     step_up_mcp_detail::pending("update_management_group",              "PUT",    R"(/api/v1/management-groups/([a-f0-9]+))"),
+    // OutboundRequest:Execute: a submit queues a call to an external service. Data only, like every row here: the
+    // supervised tier's approval ticket is what gates the tool. The row is on kMcpPendingBecauseRestTwinRequired
+    // because the REST twin is kRequired and no MCP consumer enforces kRequired yet.
+    step_up_mcp_detail::pending("submit_outbound_request",              "POST",   R"(/api/v1/outbound/requests)"),
     // PluginConfig:Delete / Write
     step_up_mcp_detail::pending("delete_plugin_config",                 "DELETE", R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
     step_up_mcp_detail::pending("set_plugin_config",                    "PUT",    R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
@@ -227,13 +231,14 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 7> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 8> kMcpPendingBecauseRestTwinRequired = {
     "bump_device_removals_epoch",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",
     "reset_revocation_source_high_water",
     "set_runtime_config",
+    "submit_outbound_request",
     "update_revocation_source",
 };
 
