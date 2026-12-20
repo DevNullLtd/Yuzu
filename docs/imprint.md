@@ -26,14 +26,15 @@ this exact file, and where?" can be answered by lookup instead of by a walk of e
 This build holds the store, the byte budget that bounds it, the switch that controls it and the baseline:
 the first complete index of the device's local volumes, built by the device itself in the background and
 under its own load, and the reconcile pass that walks each volume again once a day and keeps the index
-accurate (section 4). It writes no tag and answers no search.
+accurate (section 4). It answers a lookup by digest, `imprint.find` (section 7.1), and states the index's own
+state, `imprint.status` (section 7.2); both read the store and start no walk. It writes no tag.
 
 **Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
-notifications, and queried for a digest.
+notifications.
 
 | It is | It is not |
 |---|---|
-| A plugin with one action, `configure`, and its own store file | A replacement for the disk walk, which stays for name, pattern and package searches |
+| A plugin with three actions, `configure`, `find` and `status`, and its own store file | A replacement for the disk walk, which stays for name, pattern and package searches |
 | On by default, with its own on/off switch per device | Part of Echo, which keeps a separate store and budget |
 | Bounded by a byte budget that evicts, never grows past it | A source of file content: it never stores or sends a file's bytes |
 
@@ -245,8 +246,8 @@ The remainder is what a search of the index would have to walk itself: excluded,
 unadmitted, unsupported, reconciling, failed and pending scopes and files. A held (`capped`) or detached
 volume, and files that are unreadable, unstable or skipped, keep an answer partial and are not in it. A file
 waiting for a hash, unreadable, unstable or skipped keeps an answer partial and never changes a volume's
-state. No action returns the verdict in this build: the agent log carries it once each time a digest pass
-ends.
+state. `imprint.find` and `imprint.status` return the verdict as their `coverage` row, with the remainder as
+`gap` rows (section 7.1); the agent log also carries it once each time a digest pass ends.
 
 **Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk or a plan writes seven reasons,
 each as a `coverage` row that keeps an answer partial:
@@ -337,8 +338,8 @@ batches, a `volume_replaced` gap row recorded and its walk begun again as the ba
 - When a volume's coverage rows reach their ceiling, merging a group of rows also removes the parent's
   remaining names (ADR-3019 D8 item 3); the next pass over the volume lists them again and stores what the
   budget admits, and names what it leaves out again.
-- Coverage rows stay in the device's own store: nothing in this build sends them to the server or shows them
-  to an operator.
+- Coverage rows stay in the device's own store; `imprint.find` and `imprint.status` answer from them as the
+  `gap` rows of an answer (section 7.1) and nothing else sends them off the device.
 - A stored name that names another object by the time its file is hashed (a file replaced by a rename-save or a
   package update) stays pending as `identity_mismatch` and is not read; the next pass over its volume lists the
   name and stores the other object.
@@ -439,7 +440,7 @@ gate, and it is separate from the server's plugin kill switch (section 7).
 
 ## 7. Configuration
 
-`configure` is the one instruction. It reads or sets five settings on a device:
+`configure` reads or sets five settings on a device:
 
 | Setting | Values | Default |
 |---|---|---|
@@ -487,7 +488,90 @@ Worked examples, each answered by the built plugin:
   (a ceiling of no pages). `enabled=false` is the setting that stops indexing and keeps the index.
 
 **The server kill switch** `PUT /api/v1/plugin-config/imprint/kill-switch?action=configure` stops the server
-sending `configure` to devices. It does not turn indexing off on a device; the `enabled` setting does.
+sending `configure` to devices. It does not turn indexing off on a device; the `enabled` setting does. The same
+call with `action=find` or `action=status` stops that action alone.
+
+### 7.1 Finding files by digest
+
+`imprint.find` answers "which files on this device have this SHA-256?" from the index, at once, with no walk.
+It needs `FileRetrieval:Read` and is approval-gated for anyone but an administrator (`AdminOrApproval`); its
+rows are stored and read at `Forensics:Read`, and a caller without it is not shown them.
+
+| Parameter | Values |
+|---|---|
+| `digests` | 1 to 64 SHA-256 digests, 64 hex digits each (either case), written one after another with no separator. A length that is not a multiple of 64, a character that is not hex or more than 64 digests is refused. A digest named twice is read once. |
+| `after` | With exactly one digest: the `at=` position of the last match row of the previous answer, `<file row>.<path row>`. The answer holds the names that follow it. |
+| `sizes` | Up to 64 file sizes in bytes, whole numbers separated by commas. The worker hashes the files of exactly these sizes that wait for a hash before the answer is read. |
+| `rehash` | `true` or `false` (default `false`). The worker reads each file held under a digest asked for again before it is reported. |
+
+Any other value is refused with a trailer reading `find|invalid|<reason>`, where the reason is one closed token
+(`no_digests`, `bad_digests`, `too_many_digests`, `bad_after`, `bad_sizes`, `too_many_sizes`, `bad_rehash`),
+before the store is read. A refusal names nothing of the request.
+
+**Rows.** Every free-text field is written through one name encoding, so a path holding `|`, a newline or an
+invalid byte is one line and cannot forge a row. A reader decides whether it holds the whole answer from the
+trailer.
+
+| Row | Meaning |
+|---|---|
+| `match\|<digest>\|<path>\|<size>\|<hashed_at>\|vol=\|gen=\|at=<file row>.<path row>\|<indexed or verified>\|more=<0 or 1>` | A stored name of a file hashed to the digest, with its size and hash time as stored. `indexed`: the digest is the one the index stored. `verified`: the device read the file again to that digest. `more=1` on the last shown row of a digest that has further stored names. The path is empty when it does not fit a row; `at=` finds it. |
+| `unverified\|<digest>\|<path>\|-\|-\|vol=\|gen=\|at=\|<reason>\|more=` | With `rehash`: a file the index holds under the digest that was not read again to it. It carries no size. The reason is one of `mismatch`, `unstable`, `unreadable`, `busy`, `timeout`, `volume_not_attached`, `scope_unavailable`, `excluded`, `budget`, `interrupted` or `not_running`. |
+| `volume\|<mount>\|<fstype>\|<state>\|gen=\|reconciled=\|changed=` | One volume the index knows, at most 16 shown, then `volumes_dropped\|<n>`. |
+| `gap\|<scope>\|<reason>\|entries=<n or unknown>` | One scope the answer cannot vouch for, at most 24 shown, then `gaps_dropped\|<n>`. |
+| `coverage\|<complete or partial>\|<reason>=<n>,...` | The verdict, with every reason and its count (`truncated`, `unverified` and `off=1` are the answer's own). |
+| `find\|<ok, invalid or failed>\|<reason>\|digests=\|matches=\|unverified=\|cut=\|unnamed=\|volumes=\|gaps=\|rows=` | The trailer: last, exactly one, and the counts of the rows before it. |
+
+**Reading an answer.** An answer is whole when its trailer reads `ok` and every count in it equals the rows
+the reader holds, `rows=` included. A reader that holds a different number holds a cut answer, and reads it as
+unknown, never as "not found". An answer with no match row means the digest is not held only when the `coverage`
+row reads `complete`; while it reads `partial`, the `gap` rows say what a search of the index would still have
+to walk: excluded, placeholder, evicted, unadmitted, unsupported, reconciling, failed and pending scopes and
+files. A volume still being walked, or one the index does not cover, is one volume-wide `gap` row with its
+state as the reason. The index finds only a file the device finished hashing, so a file waiting for a hash is
+in the remainder. A volume the answer cannot show, or whose scopes do not fit its share of the gap rows, turns
+its scopes into one volume-wide row, and a volume dropped from the answer makes the remainder the whole
+device: the answer names a larger scope, never a narrower one. A stopped baseline does not make an answer
+partial by itself; the scopes it has not covered do.
+
+**Bounds.** At most 200 match and `unverified` rows are shown, shared equally among the digests asked for (at
+least 3 each). Rows of an answer: 200 + 16 volume + 24 gap + the two dropped counts, the `coverage` row and the
+trailer, 244 at most, under the 256 rows the server keeps for one device and instruction, so the trailer is
+never the row a cap drops. A row longer than 4 KiB is not written and is counted as cut. A digest with more
+stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`).
+
+**Continuing a cut digest.** Send the request again with that one digest and `after` set to the `at=` of its
+last shown row. It is a request of its own and is approved on its own, because `after` is part of what is
+approved; this build declares no continuation parameter for `find`.
+
+**With the switch off.** While Imprint is switched off on the device (`enabled=false`) nothing is read from
+the index: the answer has no match row and its `coverage` row reads `partial` with `off=1`.
+
+**Work before the answer.** With no `sizes` and no `rehash` the call reads the store and returns; it never
+waits for the background hashing. With `sizes`, the device's one worker hashes, before the index is read, the
+pending files of exactly those sizes under the same bounds, exclusions and
+load rules; the lookup holds its place in a queue of four. With `rehash`, the worker reads each file held under
+a digest asked for again, a batch of at most 32 files, and the answer says what became of each one: a match row
+marked `verified`, or an `unverified` row with its reason. A file read again goes back to waiting for a hash
+until the device has hashed it, and the device's own pass finishes it if the lookup was cut short; an
+in-flight hash that the lookup abandons runs to its own deadline. A lookup takes 60 seconds at most: it waits
+up to 30 seconds for the worker and then reads the store, one store call of at most 30 seconds. A worker that
+does not answer in time gives `rehash` rows reading `timeout`, and the answer holds what the store held.
+
+**What is kept.** The digests of a request are never logged, echoed or stored: the server erases the parameter
+`digests` from the execution record and from an approval's recorded arguments, so one approval covers a lookup
+of any digests, and a scheduled `imprint.find` is refused, since its digests would have to be kept. `sizes`,
+`rehash` and `after` stay in the execution record.
+
+### 7.2 Reading the index's state
+
+`imprint.status` reports the index from the store, in place. It needs `FileRetrieval:Read`, no approval, and
+its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. Its rows are `indexing|state`,
+the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a figure could not be read),
+`baseline|<note>` (why the baseline is not indexing: the switch off, a volume list the device could not give or
+gave in part, a filesystem scope the agent could not make, a store failure), one `exclusion` row for each
+excluded directory no walk has reached (32 at most, then `exclusions_dropped`), the `volume`, `gap` and
+`coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
+An answer has at most 82 rows. While the switch is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
 
@@ -507,7 +591,9 @@ flowchart LR
 
 | File (under `agents/plugins/imprint/src`) | Role |
 |---|---|
-| `imprint_plugin.cpp` | The ABI shell: `init` opens the store and starts the worker, `shutdown` sets the cancel flag and joins it, `execute` answers `configure` inside one exception containment; the worker's tick runs the budget's maintenance and then one baseline step |
+| `imprint_plugin.cpp` | The ABI shell: `init` opens the store and starts the worker, `shutdown` closes the lookup queue, sets the cancel flag and joins the worker, `execute` answers `configure`, `find` and `status` inside one exception containment; the worker's tick runs the budget's maintenance and then one baseline step, serving a waiting lookup first |
+| `imprint_find.hpp` | Pure: the lookup request and its parsing, the answer built from a snapshot of the store, the bounded queue that hands a lookup's work to the worker and the one deadline a lookup is held to; no log call and no filesystem call (`tests/test_imprint_source_tripwire.py`) |
+| `imprint_rows.hpp` | Pure: the row bounds, the volume, gap, coverage and trailer rows, the remainder as scopes, the status answer and the reader's check of an answer against its trailer |
 | `imprint_budget.hpp` | Pure decisions: the ceilings, the admission target, the floor, the minimum budget, the indexing state and which sibling group to coalesce |
 | `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 2, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
 | `imprint_evidence.hpp` | Pure: the one decision that a file is unchanged since the index last saw it, and what it rested on |
@@ -546,6 +632,8 @@ flowchart LR
 
 ## 9. Capability by OS
 
+All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store alone. The `configure` leg per OS:
+
 | OS | `configure` |
 |---|---|
 | Windows | supported, rung 1, SQLite store with an owner-only access list; the baseline walks fixed NTFS drives through handle-relative opens and hashes through a held handle |
@@ -562,9 +650,11 @@ no-follow opens that the shared walker and the operating system's shell hold; a 
 cannot read is reported as unreadable or as failed coverage, never read another way. The action needs the
 same authority as other settings that change what a device keeps (`Infrastructure:Write`, approval-gated).
 The store names every file on the device and holds each file's SHA-256, so it is kept owner-only and is
-opened only when it can be made so; this build answers no search and sends none of it off the device.
-**Proposed (ADR-3019 D12 and D16, not built):** answers from the index sit behind a restricted read tier
-and an audited search.
+opened only when it can be made so. `find` and `status` answer from it; the answers are stored and read at
+`Forensics:Read` (every imprint catalogue row carries that tier, because the tier is per plugin), `find` needs
+`FileRetrieval:Read` and approval for anyone but an administrator, and nothing but those answers leaves the
+device. The digests of a lookup are never kept, and an answer's paths are written through the one name
+encoding. **Proposed (ADR-3019 D16, not built):** an audited search over the index.
 
 ## Routed-concern invariants
 
@@ -577,3 +667,5 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
 6. a volume's state and an answer's verdict come from counts the store holds, never from a clock: `volume_state_after` reads `current` only for a pass after the baseline that reached its end with no directory marked for removal and no gap, failed, evicted or unadmitted row written in it, and `reconcile_due` only schedules a pass (a clock set back starts a pass at once); a file waiting for a hash, unreadable, unstable or skipped makes an answer partial and never changes a state; ONE decision, `judge_unchanged`, says a file is unchanged, for the walk and the digest batch alike, and an answer that rests on `times_only` evidence is never described as resting on an incarnation
 7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
+8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 244 rows (`find`) or 82 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage
+9. the work a lookup hands the worker (`sizes`, `rehash`) goes through one bounded queue of four tickets served by the plugin's one worker thread, ahead of the digest pass and under the same admission, exclusions, pacing and fences as the pass; a lookup is held to one 60 s deadline (a wait of at most 30 s, then one store call of at most 30 s), a waiter that leaves abandons its ticket, and the queue is closed at shutdown; a file read again is re-armed only if it still matches the digest and fence it was found under, and its digest is recorded only from a stable hash of that file (clause 5)
