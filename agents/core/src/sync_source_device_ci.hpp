@@ -118,7 +118,7 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // the `partitions` action -> `partition`).
 //
 // Level vocabulary: `ok` | `constrained` | `unavailable` | `permission_denied`.
-// Reason tokens the agent authors: `agent:action_absent` (an older plugin answered `unknown
+// Reason tokens the agent authors: `agent:action_absent` (the plugin answered `unknown
 // action`), `agent:rc=<n>`, `agent:truncated`, `agent:plugin_not_loaded`,
 // `agent:mount_points_redacted` (a mount point under a user profile, a /Volumes label or a
 // /media or /run/media removable-media mount was replaced), and the cap disclosure

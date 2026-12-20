@@ -199,7 +199,7 @@ SectionStatus section_status_of(const CiActionResult& r, std::string_view action
     if (!plugin_loaded)
         return make(kLevelUnavailable, "agent:plugin_not_loaded");
     if (r.rc != 0) {
-        // A plugin that predates the action answers `unknown action: <name>` at rc 1. That prefix
+        // A plugin that has no such action answers `unknown action: <name>` at rc 1. That prefix
         // is the convention of the hardware and disk_actions plugins, not the plugin ABI: a plugin
         // that answers differently maps to `agent:rc=<n>` -- the section is unavailable either way,
         // only the reason token is less specific.
