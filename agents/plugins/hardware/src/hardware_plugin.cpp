@@ -461,6 +461,16 @@ int do_system(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+#ifdef __linux__
+// One info line per rung that gave no answer, so an empty or reduced result is explained. The reason
+// is a closed token; the line carries no host data.
+void log_skipped_rungs(std::string_view action,
+                       const std::vector<yuzu::hardware::linuxestate::Skip>& skipped) {
+    for (const auto& k : skipped)
+        spdlog::info("hardware: {} rung '{}' skipped ({})", action, k.rung, k.reason);
+}
+#endif
+
 // ── processors action ─────────────────────────────────────────────────────
 
 int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
@@ -477,6 +487,7 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
     namespace lx = yuzu::hardware::linuxestate;
     const auto ladder = lx::cpu_rows_linux(read_file_fn("/proc/cpuinfo"), read_file_fn,
                                            [&] { return lx::read_system_dmi_table(data_dir); });
+    log_skipped_rungs("processors", ladder.skipped);
     if (ladder.rows.empty()) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
@@ -574,6 +585,7 @@ int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_
                 return std::nullopt;
             return std::string((std::istreambuf_iterator<char>(meminfo)), std::istreambuf_iterator<char>());
         });
+    log_skipped_rungs("memory", ladder.skipped);
     for (const auto& row : ladder.rows)
         ctx.write_output(row);
 
