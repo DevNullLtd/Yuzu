@@ -2938,12 +2938,16 @@ read "What can still be lost" below before you rely on it.
   the same span the check watches), so a session killed after its event was added to the hold but before
   the wake-up leaves a held event the upstream process has not queued, and the same check finds it. When
   that check repairs anything, the upstream process queues every held event it does not already have
-  (counted in `yuzu_gw_guardian_forward_recovered_total`, with a WARN line), and the event is sent
-  within a tick. An event already queued, or whose wake-up is still on its way, is not queued twice. The
+  (counted in `yuzu_gw_guardian_forward_recovered_total`, with the WARN line `Indexed N held guardian
+  forward(s) the queue did not have, after a repair of the hold's counters`), within the tick that
+  repairs, and it is sent when the usual rules for sending allow (the breaker, the in-flight limit). It joins
+  the tail of its agent's queue, so it can be sent after events of the same agent that were admitted later.
+  An event already queued, or whose wake-up is still on its way, is not queued twice. The scan that finds
+  the unqueued events runs in the upstream process after the repair's own recount; its time at 250,000
+  held events has not been measured. The
   event was counted accepted only if the session got that far: if it was killed before counting, the event
   is delivered or given up and counted when it ends but was never counted accepted, so the balance below
-  reads above `accepted` by one for each such kill. Before this check queued such an event, it was never
-  sent: it ended at its time to live as a give-up, or at the next restart of the upstream process.
+  reads above `accepted` by one for each such kill.
   Admitting and deleting never wait in normal operation, and a check that finds nothing to repair
   takes no gate. After such a kill or error the repair makes new admissions and deletes wait while
   it runs (164 to 252 ms at 250,000 held events, measured; at most 100 ms more if a live admission has not ended, in

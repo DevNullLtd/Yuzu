@@ -1498,15 +1498,22 @@ session_killed_before_the_wake_is_indexed_and_delivered() ->
     ?assertEqual(1, c(forward_recovered)).
 
 %% Killed once the wake-up is cast and counted but before the reservation ends: the upstream
-%% already queued the row, so the repair that follows indexes nothing and the event is sent
-%% once.
+%% already queued the row (the breaker is open, so it stays queued and held), the repair that
+%% follows must index nothing and count nothing recovered, and the event is sent once.
 session_killed_after_the_wake_is_delivered_once() ->
+    trip_open(),
     forward_killed_at(admit_woken, agent(1), 1),
-    await(fun() -> c(forward_delivered) =:= 1 end),
+    barrier(),
+    ?assertEqual(1, held()),
+    ?assertEqual(1, yuzu_gw_guardian_queue:size(up_get(gq))),
+    ?assertEqual(1, c(forward_accepted)),
     yuzu_gw_upstream ! guardian_tick,
     barrier(),
-    ?assertEqual(1, c(forward_accepted)),
     ?assertEqual(0, c(forward_recovered)),
+    ?assertEqual(1, yuzu_gw_guardian_queue:size(up_get(gq))),
+    ?assertEqual(0, calls()),
+    half_open(),
+    await(fun() -> c(forward_delivered) =:= 1 end),
     await(fun() -> held() =:= 0 end),
     ?assertEqual(1, calls()),
     ?assertEqual(0, given_up()),

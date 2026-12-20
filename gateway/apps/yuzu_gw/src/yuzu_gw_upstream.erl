@@ -1250,7 +1250,7 @@ forward_guardian_message(AgentId, ResponseFrame, Origin) ->
     %% The accepted count and the wake-up run INSIDE the admit's reservation (admit_with/5): a
     %% session killed between the row and the cast leaves a dead reservation, the tick's repair
     %% finds it and indexes the row (guardian_reindex_unqueued/1). Done after the admit had
-    %% returned, a kill there would leave a reservation of nothing and a row the queue lacks.
+    %% returned, a kill there would leave no reservation at all, and a held row the queue lacks.
     Held = fun(Seq) ->
                    %% Counted before the wake-up, so accepted is never behind delivered.
                    telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
