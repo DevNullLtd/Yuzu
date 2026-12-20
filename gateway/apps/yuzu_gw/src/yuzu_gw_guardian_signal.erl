@@ -232,12 +232,14 @@ note_frame(AgentId, Seq, #sig{frames = Frames} = Sig) ->
         false -> Sig
     end.
 
-%% @doc note_frame/3 at Now (monotonic ms).
+%% @doc note_frame/3 at Now (monotonic ms): the admission time of a frame the caller found
+%% later (the recovery after a counter repair indexes a row no wake-up named, COD-R3-04). An
+%% agent's stamp never moves backwards: a frame older than the one already seen changes nothing.
 -spec note_frame(term(), pos_integer(), integer(), state()) -> state().
 note_frame(AgentId, _Seq, Now, #sig{frames = Frames} = Sig) ->
-    case maps:is_key(AgentId, Frames) of
-        true  -> Sig#sig{frames = Frames#{AgentId := Now}};
-        false -> Sig
+    case Frames of
+        #{AgentId := Seen} -> Sig#sig{frames = Frames#{AgentId := max(Seen, Now)}};
+        _                  -> Sig
     end.
 
 %% @doc One tick at Now (monotonic ms): time out the replays that got no answer, send the

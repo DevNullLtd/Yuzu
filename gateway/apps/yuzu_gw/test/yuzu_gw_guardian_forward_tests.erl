@@ -131,6 +131,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun session_killed_after_the_wake_is_delivered_once/0}},
       {"COD-R3-01: another session's give-up over a no_custody row under a silent registry leaves a sessionless owed row, and the registry coming back naming that session replays it",
        {timeout, 30, fun silent_registry_over_no_custody_is_replayed_for_the_returning_session/0}},
+      {"COD-R3-04: a row the repair's reindex finds is a frame admitted: the replay of its agent, near its inactivity limit, is not timed out the same tick",
+       {timeout, 30, fun a_reindexed_frame_extends_the_replay_deadline/0}},
       {"perf-3: a wake-up does the put and the drain only, never release_settled",
        fun wake_does_not_settle/0},
       {"the drain window halves on an unacknowledged answer and a timeout and regrows by one per delivery",
@@ -1479,6 +1481,7 @@ silent_registry_over_no_custody_is_replayed_for_the_returning_session() ->
         {ok, _} = yuzu_gw_guardian_store:no_custody(A),
         ?assertMatch(#{state := no_custody, session := <<"s1">>}, yuzu_gw_guardian_store:owed(A)),
         ok = yuzu_gw_registry:deregister_agent(A),
+        await(fun() -> yuzu_gw_registry:lookup_local_session(A) =:= error end),
         ok = yuzu_gw_guardian:give_up(A, ttl, 1, #{session => S2, peer => <<"10.0.0.1">>,
                                                    from => upstream}),
         ?assertEqual(1, c(forward_returned, ttl)),
@@ -1491,6 +1494,42 @@ silent_registry_over_no_custody_is_replayed_for_the_returning_session() ->
         ok = yuzu_gw_registry:register_agent(A, Pid, S2, [], <<>>),
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{A, replay, false}], [S || {A0, _, _} = S <- tick_signals(), A0 =:= A])
+    end).
+
+%% COD-R3-04: an `asked' agent's replayed frame is admitted 59.9 s into the 60 s inactivity window, but
+%% its session dies before the wake-up. The tick's repair indexes the frame; a wake-up would have
+%% stamped the agent's replay activity, so the same tick's timeout pass must not time the round out.
+a_reindexed_frame_extends_the_replay_deadline() ->
+    with_spy_sessions([agent(1)], fun() ->
+        A = agent(1),
+        ok = yuzu_gw_guardian_store:mark_owed(A, #{session => <<"s-", A/binary>>,
+                                                  peer => <<"10.0.0.1">>, from => session},
+                                              now_ms() - 5000),
+        up_set(glast_ok_ms, now_ms()),
+        ?assertEqual([{A, replay, false}], tick_signals()),
+        #{ask_id := AskId} = yuzu_gw_guardian_store:owed(A),
+        AgedAsk = now_ms() - 59900,
+        {ok, _} = yuzu_gw_guardian_store:release_ask(A, AskId, undefined),
+        {ok, _} = yuzu_gw_guardian_store:ask(A, AskId, AgedAsk),
+        {sig, _Frames, Absent, ProbeMs} = up_get(gsig),
+        up_set(gsig, {sig, #{A => AgedAsk}, Absent, ProbeMs}),
+        _ = drain_signals(),
+        {_, Ref} = spawn_monitor(
+                     fun() ->
+                         put({yuzu_gw_guardian_store, die_at}, admit_row),
+                         _ = yuzu_gw_upstream:forward_guardian_message(
+                               A, frame(9), #{session => <<"s-", A/binary>>, peer => <<"10.0.0.1">>})
+                     end),
+        receive {'DOWN', Ref, process, _, killed} -> ok after 5000 -> erlang:error(not_killed) end,
+        timer:sleep(150),
+        yuzu_gw_upstream ! guardian_tick,
+        await(fun() -> c(forward_delivered) =:= 1 end),
+        barrier(),
+        ?assertEqual(1, c(forward_recovered)),
+        %% still out, no timeout, no hold sent for one
+        ?assertEqual([], [S || {A0, _, _} = S <- drain_signals(), A0 =:= A]),
+        ?assertMatch(#{state := asked, unanswered := 0, ask_id := AskId},
+                     yuzu_gw_guardian_store:owed(A))
     end).
 
 %% A session killed (as a kill, no `after' runs) at Point of the admit while it forwards one

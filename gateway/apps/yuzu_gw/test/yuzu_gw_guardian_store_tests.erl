@@ -173,8 +173,9 @@ peerless_sessions_are_counted_by_the_live_process_test() ->
     ?assertEqual(#{placeholder => 0, unparsed => 0}, yuzu_gw_guardian_store:peerless_count()).
 
 %% Plan v3 row 10 (sec-4, erl-5): the index the restart rebuild reads. Every entry in admission
-%% order, each with only what the rebuild needs (seq, agent, attempts, in_flight, session, peer) and
-%% never the frame, its size or its admission time; the values are scan/0's, entry for entry.
+%% order, each with only what the rebuild needs (seq, agent, attempts, in_flight, session, peer, and
+%% the admission time the recovery stamps replay activity from) and never the frame or its size; the
+%% values are scan/0's, entry for entry.
 scan_index_is_scan_without_the_frames_test() ->
     with_store([], fun() ->
         S1 = admit_ok(a, frame(1)),
@@ -184,9 +185,9 @@ scan_index_is_scan_without_the_frames_test() ->
         _ = yuzu_gw_guardian_store:release(S3, 4),
         Index = yuzu_gw_guardian_store:scan_index(),
         ?assertEqual([S1, S2, S3], [maps:get(seq, E) || E <- Index]),
-        [?assertEqual([agent, attempts, in_flight, peer, seq, session], lists:sort(maps:keys(E)))
+        [?assertEqual([admitted_ms, agent, attempts, in_flight, peer, seq, session], lists:sort(maps:keys(E)))
          || E <- Index],
-        ?assertEqual([maps:with([seq, agent, attempts, in_flight, session, peer], E)
+        ?assertEqual([maps:with([seq, agent, attempts, in_flight, session, peer, admitted_ms], E)
                       || E <- yuzu_gw_guardian_store:scan()], Index),
         ?assertMatch([_, #{session := <<"s-b">>, peer := <<"10.0.0.2">>, in_flight := true},
                       #{attempts := 4, in_flight := false}], Index)

@@ -4987,28 +4987,35 @@ guardian_settle_counters() ->
 %% left alone. The scan copies no frame and runs only after a repair, which has just recounted
 %% every row. These rows were counted accepted if the session got that far; if it did not, the
 %% balance reads above `accepted' by one (see gateway.md).
-guardian_reindex_unqueued(#state{gq = Q0} = State) ->
+guardian_reindex_unqueued(#state{gq = Q0, gsig = Sig0} = State) ->
     Now = erlang:monotonic_time(millisecond),
     Entries = try yuzu_gw_guardian_store:scan_index()
               catch error:badarg -> []
               end,
-    {Q, Indexed} =
+    {Q, Sig, Indexed} =
         lists:foldl(
           fun(#{in_flight := true}, Acc) ->
                   Acc;
-             (#{seq := Seq, agent := AgentId, attempts := Attempts}, {QAcc, N}) ->
+             (#{seq := Seq, agent := AgentId, attempts := Attempts, admitted_ms := AdmittedMs},
+              {QAcc, SAcc, N}) ->
                   case yuzu_gw_guardian_queue:put(AgentId, Seq, Attempts, Now, QAcc) of
-                      {queued, QNext}  -> {QNext, N + 1};
-                      {duplicate, _}   -> {QAcc, N}
+                      {queued, QNext} ->
+                          %% What a wake-up does for a frame it names: an agent whose replay is
+                          %% out is still sending, so its timeout is given longer (from the
+                          %% frame's own admission time, never moving a later stamp back).
+                          {QNext, yuzu_gw_guardian_signal:note_frame(AgentId, Seq, AdmittedMs, SAcc),
+                           N + 1};
+                      {duplicate, _} ->
+                          {QAcc, SAcc, N}
                   end
-          end, {Q0, 0}, Entries),
+          end, {Q0, Sig0, 0}, Entries),
     case Indexed of
         0 -> ok;
         _ -> telemetry:execute([yuzu, gw, guardian, forward_recovered], #{count => Indexed}, #{}),
              logger:warning("Indexed ~b held guardian forward(s) the queue did not have, after a "
                             "repair of the hold's counters", [Indexed])
     end,
-    State#state{gq = Q}.
+    State#state{gq = Q, gsig = Sig}.
 
 %% init/1: index what a restarted instance finds in the table, in admission order
 %% (so each agent's order is kept). An entry that was in flight may have been sent

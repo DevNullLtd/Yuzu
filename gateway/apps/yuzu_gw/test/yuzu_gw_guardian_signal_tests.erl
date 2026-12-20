@@ -93,6 +93,8 @@ guardian_signal_test_() ->
        fun a_replay_needs_room_for_the_peers_held_frames/0},
       {"CH-22 (plan v3 row 7): a replay goes only while the agent's peer has room for another tail on top of its held frames and the tails of its asked rows",
        fun a_replay_needs_room_in_the_peers_share/0},
+      {"COD-R3-04: an older frame time (a frame a repair found later) never moves an agent's replay activity back",
+       fun an_older_frame_never_moves_the_stamp_back/0},
       {"a frame of an agent with no replay in the air changes nothing",
        fun note_frame_is_free_for_other_agents/0},
       {"CH-15 (i): a row re-marked after the timeout pass read it keeps its round, and the timeout is not applied",
@@ -926,6 +928,23 @@ no_custody_is_sent_nothing() ->
     ?assertEqual(no_custody, state_of(agent(1))),
     ?assertEqual(0, yuzu_gw_guardian_store:owed_count()),
     ?assertEqual(0, yuzu_gw_guardian_signal:reserved(S1)).
+
+%% COD-R3-04: the recovery after a counter repair notes a frame by its ADMISSION time, which can be
+%% older than a frame already seen: the stamp keeps the later one, so a round still sending is not
+%% timed out at 60 s after the older frame.
+an_older_frame_never_moves_the_stamp_back() ->
+    _ = session(agent(1)),
+    ok = yuzu_gw_guardian_store:mark_owed(agent(1), 0),
+    {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), #{payload => <<1>>}, 0),
+    T0 = ?SEC,
+    S1 = tick(T0, ?OPEN, yuzu_gw_guardian_signal:new()),
+    ?assertEqual([{agent(1), replay, false}], signals()),
+    S2 = yuzu_gw_guardian_signal:note_frame(agent(1), Seq, T0 + 50000, S1),
+    S3 = yuzu_gw_guardian_signal:note_frame(agent(1), Seq, T0 + 10000, S2),
+    S4 = tick(T0 + 70000, ?OPEN, S3),
+    ?assertEqual([], signals()),
+    ?assertEqual(asked, state_of(agent(1))),
+    ?assertEqual(1, yuzu_gw_guardian_signal:reserved(S4)).
 
 note_frame_is_free_for_other_agents() ->
     S = yuzu_gw_guardian_signal:new(),
