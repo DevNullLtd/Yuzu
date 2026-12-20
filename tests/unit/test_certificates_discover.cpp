@@ -2236,6 +2236,9 @@ struct CutRig {
     bool stop_up = false;
     bool throwing_stop = false;
     bool b_cut = true; ///< `b.pem` is the file the stop cuts
+    bool load_cut = false; ///< the device's load makes the cut: the leg reads as yielding from then on
+    bool yield_up = false;
+    std::function<void()> pace; ///< when set, the leg is paced by it
 
     [[nodiscard]] cd::FileRoot root() const {
         return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
@@ -2270,10 +2273,13 @@ struct CutRig {
             c.bytes = yuzu::shared::SecretBytes(std::string_view("0123456789"));
             c.stamp.size = 1024;
             c.eof = !(b_cut && path.ends_with("/b.pem"));
-            if (!c.eof)
+            if (!c.eof) {
                 stop_up = true; // the slice's time ends while this file is read
+                yield_up = load_cut;
+            }
             return c;
         };
+        l.yielding = [this] { return yield_up; };
         l.fs.now = [] { return std::chrono::steady_clock::now(); };
         l.stop = [this] {
             if (throwing_stop)
@@ -2286,7 +2292,8 @@ struct CutRig {
     /// One slice's read from `position`, with the stop down at its start.
     cd::Chunk slice(const std::string& position) {
         stop_up = false;
-        return cd::file_reader(root(), leg())(position, 256, 1u << 24);
+        yield_up = false;
+        return cd::file_reader(root(), pace ? cd::paced(leg(), pace) : leg())(position, 256, 1u << 24);
     }
 };
 
@@ -2351,6 +2358,35 @@ TEST_CASE("discover file source: a stop hook that throws every call skips no dir
         position = threw.end_position;
     }
     CHECK(position.empty()); // every slice began where the first did
+}
+
+TEST_CASE("discover file source: a read the device's load cut as the slice's first read spends no try", "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    rig.load_cut = true;
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third cut is a gap
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK(cut.gaps.empty());
+        CHECK(tries_at(cut) == 0);
+        position = cut.end_position;
+    }
+}
+
+TEST_CASE("discover file source: a pace hook that threw reads as the device's load, and spends no try", "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    rig.pace = [] { throw std::runtime_error("pace hook"); };
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third throw gives the root up
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK_FALSE(cut.finished);
+        CHECK(cut.gaps.empty());
+        CHECK(tries_at(cut) == 0);
+        position = cut.end_position;
+    }
 }
 
 // ---- stages, the cursor shape and the busy hook ----

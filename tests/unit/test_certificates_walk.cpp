@@ -1673,14 +1673,16 @@ std::string padded_pem(std::size_t size) {
 }
 
 /// The slices of one walk over a fake clock: every paced call (a listing, a page, a chunk read) costs `cost`, a slice
-/// ends when its own budget is spent, and each slice starts with a whole budget (`first_budget` for the first).
-std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::chrono::seconds first_budget) {
+/// ends when its own budget is spent, and each slice starts with a whole budget (`first_budget` for the first
+/// `short_slices`, whose end is the governor's yield when `by_load`).
+std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::chrono::seconds first_budget, int short_slices = 1,
+                                      bool by_load = false) {
     auto now = std::chrono::steady_clock::time_point{} + std::chrono::hours(24);
     auto slice_end = now;
     std::vector<Answer> out;
     std::string cursor;
     for (int slice = 0; slice < 10; ++slice) {
-        slice_end = now + (slice == 0 ? first_budget : cw::kWalkActionBudget);
+        slice_end = now + (slice < short_slices ? first_budget : cw::kWalkActionBudget);
         std::map<std::string, std::string> p;
         if (!cursor.empty())
             p["cursor"] = cursor;
@@ -1689,6 +1691,8 @@ std::vector<Answer> run_on_fake_clock(Rig& rig, std::chrono::seconds cost, std::
         cw::WalkCtx ctx;
         ctx.platform.stop = stop;
         ctx.platform.pace = [&] { now += cost; };
+        if (by_load && slice < short_slices)
+            ctx.yielding = stop;
         auto stages = cw::walk_stages(ctx, no_sources(), no_sources(),
                                       [] {
                                           cw::WalkVolumes v;
@@ -1743,6 +1747,19 @@ TEST_CASE("walk deadline: a file slower than a whole slice is cut on three slice
     CHECK(third.find("|partial|deadline_exceeded|") != std::string::npos);
     CHECK(rows_of_kind(answers, "cert") == 1); // zz.pem: the file after the consumed one is read
     CHECK(answers.back().cursor().empty());
+}
+
+TEST_CASE("walk deadline: a file the device's load cut on three slices is not consumed, and the fourth slice reads it",
+          "[certificates_walk][deadline]") {
+    Rig rig;
+    rig.add("/r/app.conf", padded_pem(1536 * 1024)); // cut inside the second read of its slice, as in the test above
+    const auto answers = run_on_fake_clock(rig, std::chrono::seconds(4), std::chrono::seconds(18), 3, true);
+    REQUIRE(answers.size() == 4);
+    for (const auto& a : answers)
+        for (const auto& row : a.rows)
+            CHECK(row.find("deadline_exceeded") == std::string::npos); // fails without the fix: the third cut is a gap
+    CHECK(rows_of_kind(answers, "cert") == 1);
+    CHECK(answers.back().trailer().find("coverage=complete") != std::string::npos);
 }
 
 TEST_CASE("walk limits: one listing and one read fit the action budget, and the path bounds are the id's",

@@ -745,6 +745,9 @@ struct FileLeg {
     std::function<fsw::RootState(const std::string&)> root_state;
     std::function<rd::Chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes)> read_chunk;
     std::function<bool()> stop; ///< empty: never
+    /// True while the device's load has cut the slice (the governor's yield, or a pace hook that threw): a read it cut says
+    /// nothing about the file, so it spends no try. Empty: never.
+    std::function<bool()> yielding;
 };
 
 /// Runs `pace`, the slice governor's duty cycle and yield, and says whether the read that follows may be made: false when
@@ -764,12 +767,14 @@ struct FileLeg {
 /// `pace` runs before every listing, every page and every content read: the slice governor's duty cycle and yield. A
 /// content read the stop cuts after the pace is not made: it answers `busy` at once, and the file's reader treats a failed
 /// read made while the stop is up as cut, never as a verdict on the file (the walker asks the stop before each listing and
-/// each entry, and a listing is one bounded call). A hook that throws ends the slice through the leg's stop.
-[[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace) {
+/// each entry, and a listing is one bounded call). A hook that throws ends the slice through the leg's stop, and the leg
+/// reads as yielding from then on, as it does while `yielding` (the governor's yield) says so.
+[[nodiscard]] inline FileLeg paced(FileLeg leg, std::function<void()> pace, std::function<bool()> yielding = {}) {
     if (!pace)
         return leg;
     const auto halted = std::make_shared<bool>(false);
     leg.stop = [inner = std::move(leg.stop), halted] { return *halted || (inner && inner()); };
+    leg.yielding = [inner = std::move(yielding), halted] { return *halted || (inner && inner()); };
     const auto pace_then = [pace, halted, stop = leg.stop] { return !*halted && pace_allows(pace, stop, *halted); };
     if (leg.fs.list)
         leg.fs.list = [inner = std::move(leg.fs.list), pace_then](const std::string& dir, std::size_t cap) {
@@ -1387,7 +1392,7 @@ struct Located {
         bool stop_seen = false; // the walker's own check of the stop answered true
         bool retry = false; // the action's stop cut the read of the file at this position: the next slice reads it again
         bool progressed = false; // a file of this slice before the one at hand was read and gave nothing: the cut had less than the slice
-        bool walk_threw = false; // the walk ended with an exception outside a listing
+        bool uncharged = false; // the cut at hand spends no try (progress, the device's load, or a throw)
         std::string unanswered_cause; // the cause of a read the content reader did not answer, when it is one of the closed reasons
         fsw::WalkLimits limits;
         limits.max_depth = root.depth;
@@ -1413,8 +1418,12 @@ struct Located {
         };
         // The stop predicate cut a read of the file at this position: the next slice starts at the same position. A cut that
         // had the slice's whole start raises the count, and the third such cut consumes the file as a gap; a cut after other
-        // files of the slice were read raises nothing. True: the walk stops at this file.
-        const auto tries_remain = [&] { return progressed || resume->tries + 1 < kMaxReadTries; };
+        // files of the slice were read, or one the device's load made, raises nothing. True: the walk stops at this file.
+        const auto yielded = [&] { return leg.yielding && leg.yielding(); };
+        const auto tries_remain = [&] {
+            uncharged = uncharged || progressed || yielded();
+            return uncharged || resume->tries + 1 < kMaxReadTries;
+        };
         // A read the content reader did not answer (a bounded call that timed out, was rejected, found the slot busy or
         // abandoned) is no verdict on the file: the chunk reports its cause and the driver asks this read again (below).
         const auto note_unanswered = [&](rd::ReadStatus status, std::string_view cause) {
@@ -1712,7 +1721,7 @@ struct Located {
             spdlog::warn("certificates: a walk ended with an exception outside a listing");
             found.reset();
             retry = true;
-            walk_threw = true;
+            uncharged = true;
         }
         if (found && !unanswered_cause.empty()) { // nothing from this walk is kept: the same read is asked again, at the same position
             chunk.finished = false;
@@ -1724,7 +1733,7 @@ struct Located {
             chunk.interrupted = true;
             chunk.finished = false;
             chunk.end_position = detail::encode_file_pos(
-                {resume->pos, resume->skip, resume->stamp, resume->count, resume->tries + (progressed || walk_threw ? 0 : 1)});
+                {resume->pos, resume->skip, resume->stamp, resume->count, resume->tries + (uncharged ? 0 : 1)});
             return chunk;
         }
         // A stall: the walk was cut inside a listing before it entered a directory, completed an entry or restarted, so
@@ -1733,9 +1742,10 @@ struct Located {
         // walk goes on in its parent, or, with no directory entered, the root's own listing ends the source.
         if (!found && res.stop != fsw::Stop::complete && !res.advanced && !res.restarted) {
             chunk.finished = false;
-            const std::uint32_t tries = resume->tries + 1;
+            const bool load_cut = yielded(); // the device's load cut the walk before it moved: no verdict on the position
+            const std::uint32_t tries = resume->tries + (load_cut ? 0 : 1);
             if (tries < kMaxReadTries) { // the driver reads again while the action's budget lasts
-                chunk.interrupted = stop_seen;
+                chunk.interrupted = stop_seen || load_cut;
                 chunk.end_position = detail::encode_file_pos({res.position, resume->skip, resume->stamp, resume->count, tries});
                 return chunk;
             }

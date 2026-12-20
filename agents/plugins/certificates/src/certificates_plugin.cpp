@@ -2479,6 +2479,7 @@ yuzu::certificates_discover::SliceResult run_walk(const ActionCall& call) {
     walk.platform = slice_platform(governor.deadline());
     walk.platform.stop = stop;
     walk.platform.pace = [&governor] { governor.pace(); };
+    walk.yielding = [&governor] { return governor.yield_due(); };
     walk.view_ok = view_ok;
 #if defined(_WIN32)
     walk.links_are_gaps = true; // a reparse point can be a cloud file or a volume: it is reported, never read
