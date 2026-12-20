@@ -428,7 +428,12 @@ metadata:
     Every answer ends with one discover
     row stating whether the slice ran, and every source read carries a coverage row stating whether
     all of it was read, so an empty result is never confusable with an unread one; a cursor is valid
-    only in the agent process that issued it, and a slice is not a snapshot. The same certificate
+    only in the agent process that issued it and names the source it stands in, not the list of sources: a source
+    that left the list ends with its own coverage row, partial with plan_changed, sources before the cursor's that
+    are not the ones it was issued over are one coverage row of their own (plan, partial with plan_changed, counted
+    once), and the call reads on at the next source; a source added before the cursor is read by the next
+    discovery, not this one. A source that three slices in a row leave where they found it is partial with
+    no_progress, and the next source is read. A slice is not a snapshot. The same certificate
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
@@ -496,7 +501,8 @@ spec:
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one from
           before an agent restart and one carried to a changed request are refused with bad_cursor
-          before any certificate is read.
+          before any certificate is read. A changed list of sources is not refused: the sources it
+          changed are reported as plan_changed in the coverage rows and the discovery goes on.
         validation:
           maxLength: 12288
       issuer:
@@ -738,7 +744,9 @@ metadata:
     of the cursor row of the previous slice until a slice answers without one. A second call of the action, or
     a device that reads busy, is answered busy with the reason action_in_progress or device_busy and the cursor it
     was given, and reads nothing. The report is read one source at a time, a cursor is valid only in the agent
-    process that issued it, and a slice is not a snapshot. On by default on every OS, dispatched under Security:Read with no approval;
+    process that issued it and names the source it stands in (a source that left the list ends with its own
+    coverage row, partial with plan_changed, and the report reads on), a source that three slices in a row leave
+    where they found it is partial with no_progress, and a slice is not a snapshot. On by default on every OS, dispatched under Security:Read with no approval;
     what it stores is readable only with a global Forensics:Read, as is every certificates action's
     stored result. Connection, site, instance and listener names and certificate paths appear in
     the rows as written (a profile file name of NetworkManager or OpenVPN is replaced by its
@@ -784,7 +792,8 @@ spec:
           first slice. A cursor is valid only in the agent process that issued it, for this request
           (family and implementation): a token the agent did not issue, one from before an agent
           restart and one carried to a changed request are refused with bad_cursor before anything is
-          read: start the report again with no cursor.
+          read: start the report again with no cursor. A changed list of sources is not refused: the
+          sources it changed are reported as plan_changed in the coverage rows and the report goes on.
         validation:
           maxLength: 1024
 
@@ -1015,8 +1024,10 @@ metadata:
     a cursor made while such a read was unanswered is refused with bad_cursor once the read answers.
     Every answer ends with one discover row (the row kind both actions end with) stating whether the slice ran, and every root read carries a coverage
     row stating whether all of it was read, so an empty result is never confusable with an unread one; a
-    cursor is valid only in the agent process that issued it and for the same list of local users, and a
-    slice is not a snapshot. The same certificate found in several places is one cert row with several
+    cursor is valid only in the agent process that issued it and names the root it stands in: a root added or
+    removed since it was issued (a changed list of local users) is reported as plan_changed in the coverage rows
+    and the scan reads on, and a root that three slices in a row leave where they found it is partial with
+    no_progress and the next is read. A slice is not a snapshot. The same certificate found in several places is one cert row with several
     occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read, or under PluginSecret:Read
     when keystore_secret_ref is named, and gated to an administrator or an approval; what it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and
@@ -1081,9 +1092,9 @@ spec:
           The token of the cursor row of the previous slice of this same scan; leave empty for
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one from
-          before an agent restart, one from the discover action and one carried to a changed request or to a
-          changed list of local users are refused with bad_cursor
-          before any certificate is read.
+          before an agent restart, one from the discover action and one carried to a changed request are
+          refused with bad_cursor before any certificate is read. A changed list of local users is not
+          refused: the roots it changed are reported as plan_changed in the coverage rows and the scan goes on.
         validation:
           maxLength: 12288
       keystore_secret_ref:
@@ -1403,16 +1414,21 @@ metadata:
     abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
     cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
     a cursor made while such a read was unanswered is refused as invalid once the read answers.
-    A slice ends after 60 seconds: a file the clock cut is read again by the next
-    slice, and its third cut is partial with deadline_exceeded; a directory whose listing cannot finish in
-    time is skipped after three tries: the source is partial with no_progress and a gap row names the directory. Filters run on the
+    A slice ends after 60 seconds: a file the clock cut as the first read of a slice is read again by the next
+    slice, and its third such cut is partial with deadline_exceeded (a cut after other files of the slice were read,
+    and one the device's load made, spends no try); a directory whose listing cannot finish in
+    time is skipped after three tries: the source is partial with no_progress and a gap row names the directory.
+    A source that three slices in a row leave where they found it is partial with no_progress, and the next source is
+    read; a slice the device's load cuts before it has moved is answered busy with the reason device_busy and the cursor
+    it was given, and counts toward none of the three. Filters run on the
     device (source_kinds, where and sixteen convenience parameters, all of which must hold); a filter only
     narrows what is reported and never what is read. One call is one slice of the walk: repeat the call with
     the token of the cursor row of the previous slice until a slice answers without one. Every answer ends
     with one discover row (the row kind all three actions end with) stating whether the slice ran, and every
     source read carries a coverage row stating whether all of it was read, so an empty result is never
-    confusable with an unread one; a cursor is valid only in the agent process that issued it and while the
-    list of local disks is the one it was issued for, and a slice is not a snapshot. The same certificate
+    confusable with an unread one; a cursor is valid only in the agent process that issued it and names the
+    source it stands in: a disk added or removed since it was issued is reported as plan_changed in the coverage
+    rows and the walk reads on, and a slice is not a snapshot. The same certificate
     found in several places is one cert row with several occ rows (join on id and occ_id). On by default on
     every OS; dispatched under Security:Read and gated to an administrator or an approval. Over raw MCP one
     approval covers the slices of one walk on one device for twenty-four hours from its first use or until
@@ -1486,8 +1502,9 @@ spec:
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one sealed
           under a key this agent process does not hold (an agent restart draws a new key), one from the
-          discover or scan action and one carried to a changed request or to a changed list of local
-          disks are refused with bad_cursor before any certificate is read.
+          discover or scan action and one carried to a changed request are refused with bad_cursor before
+          any certificate is read. A changed list of local disks is not refused: the units it changed are
+          reported as plan_changed in the coverage rows and the walk goes on.
         validation:
           maxLength: 65408
       issuer:
