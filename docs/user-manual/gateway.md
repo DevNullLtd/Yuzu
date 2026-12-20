@@ -3039,12 +3039,15 @@ written by the VM, and whether it contains the held frames has not been checked.
 - An event the agent has already handed to the gateway is gone from the agent. Nothing in the agent
   re-sends it after the gateway node dies; that is not covered by the hold.
 
-The counters balance on a node whose gateway process has not restarted: `accepted` = `delivered`
+The counters balance on a node whose upstream process has not been killed: `accepted` = `delivered`
 + `held` + the events returned with reason `ttl`, `attempts`, `poison` or `crashed` + the events lost with
 reason `rejected` or `no_custody` (the reasons that end an event after it was accepted, on whichever
 counter each is). The reasons `queue_full`, `bytes_full`, `agent_full`, `peer_full` (returned), `too_large` and
 `unavailable`, `no_custody_refused` (lost) are refusals at admission: counted, never accepted, so leave them out of that
-sum. The `held` gauges are sampled once a second.
+sum. A kill of the upstream process (not a stop) between the two calls that end an event for `ttl` or for `crashed` (the
+give-up is counted first, then the held entry is deleted) leaves the entry held, and the restart ends it again: one event
+can then be counted twice, so after such a kill the sum can be above `accepted`, never below it. A reading below
+`accepted` that is not explained by a restart is a real loss. The `held` gauges are sampled once a second.
 The Guardian lane counts as saturated in the backpressure series only at the compile-time limit of 50
 forwards in flight, not at a drain window the gateway has lowered (nor at a lower
 `guardian_forward_max_inflight`).

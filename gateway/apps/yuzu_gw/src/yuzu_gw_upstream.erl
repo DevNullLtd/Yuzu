@@ -4917,8 +4917,12 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
                             {done, State};
                         {ok, Q2} ->
                             Origin = entry_origin(Seq),
-                            ok = yuzu_gw_guardian_store:delete(Seq),
+                            %% Given up BEFORE the row is deleted, as guardian_lost/4 does: a kill
+                            %% between the two calls leaves the row, which the restart indexes and
+                            %% expires again (one report counted twice, an over-count), never a row
+                            %% that is gone with no count and no owed row (K3, COD-01).
                             ok = yuzu_gw_guardian:give_up(AgentId, ttl, 1, Origin),
+                            ok = yuzu_gw_guardian_store:delete(Seq),
                             State1 = State#state{gq = Q2, gfails = maps:remove(Seq, Fails),
                                                  gfirst = maps:remove(Seq, First),
                                                  gweak = maps:remove(Seq, Weak)},
@@ -4947,11 +4951,14 @@ recover_guardian(#state{gq = Q0} = State) ->
                   Attempts = case InFlight of true -> Attempts0 + 1; false -> Attempts0 end,
                   case InFlight andalso Attempts >= ?GUARDIAN_CRASH_LIMIT of
                       true ->
-                          ok = yuzu_gw_guardian_store:delete(Seq),
+                          %% Given up BEFORE the row is deleted (see guardian_sweep/4): a kill
+                          %% between the two leaves the entry in flight in the table, and the next
+                          %% start reaches this clause again and gives it up once more.
                           ok = yuzu_gw_guardian:give_up(AgentId, crashed, 1,
                                                         #{session => maps:get(session, Entry),
                                                           peer => maps:get(peer, Entry),
                                                           from => upstream}),
+                          ok = yuzu_gw_guardian_store:delete(Seq),
                           {QAcc, R, L + 1};
                       false ->
                           _ = yuzu_gw_guardian_store:release(Seq, Attempts),

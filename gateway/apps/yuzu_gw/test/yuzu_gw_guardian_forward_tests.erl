@@ -171,6 +171,18 @@ guardian_forward_test_() ->
        {timeout, 30, fun owed_at_the_sweep_site/0}},
       {"the recovery of an entry in flight at two restarts marks the agent owed",
        {timeout, 30, fun owed_at_the_recovery_site/0}},
+      {"K3: a kill just before the give-up of an expired entry loses nothing",
+       {timeout, 30, fun() -> ttl_retire_killed_at(giveup_enter) end}},
+      {"K3: a kill between the give-up and the delete of an expired entry leaves the row and the count",
+       {timeout, 30, fun() -> ttl_retire_killed_at(delete_enter) end}},
+      {"K3: a kill just after the delete of an expired entry leaves it counted",
+       {timeout, 30, fun() -> ttl_retire_killed_at(delete_exit) end}},
+      {"K3: a kill just before the give-up of an entry the restart gives up as crashed loses nothing",
+       {timeout, 30, fun() -> recovery_retire_killed_at(giveup_enter) end}},
+      {"K3: a kill between the give-up and the delete of a crashed entry leaves the row and the count",
+       {timeout, 30, fun() -> recovery_retire_killed_at(delete_enter) end}},
+      {"K3: a kill just after the delete of a crashed entry leaves it counted",
+       {timeout, 30, fun() -> recovery_retire_killed_at(delete_exit) end}},
       {"FLIPPED (plan v3 row 6): a delivered report does not reset the agent's rounds",
        {timeout, 30, fun a_delivery_does_not_reset_the_owed_rounds/0}},
       {"the tick sweeps idle replayed rows every 30 s and reports the owed gauges",
@@ -2225,6 +2237,110 @@ owed_at_the_recovery_site() ->
         ?assertMatch(#{state := _}, owed(agent(1))),
         release_blocked()
     end).
+
+%% K3 (COD-01, adversarial review of 47820727de): the two retirement paths that are not
+%% guardian_lost/4, the TTL sweep and the crash-limit arm of the restart recovery, used to
+%% delete the entry BEFORE they gave it up, so a kill between the two calls took the report
+%% out of the table with no count and no owed row: accepted = delivered + held + returned +
+%% lost no longer held. The give-up now comes first, as in guardian_lost/4, and the restart
+%% finds a row that survived the kill and gives it up again, so a kill can double-count one
+%% report (an over-count, never a loss). Each test kills the process at one boundary of the
+%% pair and reads the table and the counters at the instant of the death: the report must be
+%% in the table or counted, and after the restart it must be gone and counted once or twice.
+ttl_retire_killed_at(Boundary) ->
+    trip_open(),
+    Old = erlang:monotonic_time(millisecond) - yuzu_gw_guardian_store:ttl_ms() - 1000,
+    {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), frame(1), Old),
+    telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+    gen_server:cast(yuzu_gw_upstream, {guardian_wake, Seq, agent(1)}),
+    barrier(),
+    ?assertEqual(1, held()),
+    Up = whereis(yuzu_gw_upstream),
+    Mon = erlang:monitor(process, Up),
+    install_kill(Boundary),
+    try
+        yuzu_gw_upstream ! guardian_tick,
+        receive {'DOWN', Mon, process, Up, killed} -> ok
+        after 10000 -> erlang:error(upstream_not_killed)
+        end
+    after
+        remove_kill()
+    end,
+    assert_kill_state(Boundary, Seq),
+    start_upstream(),
+    await(fun() -> held() =:= 0 end),
+    Given = given_up(),
+    ?assert(Given >= 1 andalso Given =< 2).
+
+recovery_retire_killed_at(Boundary) ->
+    stop_upstream(),
+    {ok, Seq} = yuzu_gw_guardian_store:admit(agent(1), frame(1),
+                                             erlang:monotonic_time(millisecond)),
+    telemetry:execute([yuzu, gw, guardian, forward_accepted], #{count => 1}, #{}),
+    ok = yuzu_gw_guardian_store:release(Seq, 1),
+    {ok, _} = yuzu_gw_guardian_store:take(Seq),
+    ?assertMatch([#{attempts := 1, in_flight := true}], yuzu_gw_guardian_store:scan_index()),
+    install_kill(Boundary),
+    Test = self(),
+    try
+        Starter = spawn(fun() ->
+                            process_flag(trap_exit, true),
+                            Test ! {started, self(), (catch yuzu_gw_upstream:start_link())}
+                        end),
+        receive {started, Starter, _} -> ok after 10000 -> erlang:error(starter_timeout) end,
+        await(fun() -> whereis(yuzu_gw_upstream) =:= undefined end)
+    after
+        remove_kill()
+    end,
+    assert_kill_state(Boundary, Seq),
+    start_upstream(),
+    await(fun() -> held() =:= 0 end),
+    Given = given_up(),
+    ?assert(Given >= 1 andalso Given =< 2).
+
+%% What the table and the counters say at the moment of the kill.
+assert_kill_state(Boundary, Seq) ->
+    Present = lists:any(fun(#{seq := S}) -> S =:= Seq end, yuzu_gw_guardian_store:scan_index()),
+    Given = given_up(),
+    case Boundary of
+        %% before the first of the two calls: whichever is first has not run, so the report
+        %% is in the table (the broken order had already deleted it, with no count)
+        giveup_enter -> ?assert(Present orelse Given >= 1);
+        %% between the two: given up, still in the table
+        delete_enter -> ?assertEqual({true, 1}, {Present, Given});
+        %% after both
+        delete_exit  -> ?assertEqual({false, 1}, {Present, Given})
+    end.
+
+%% Kill the calling process once, at a boundary of the give-up and the delete. The wrapper
+%% runs in the process that makes the call (meck evaluates the expectation in the caller).
+install_kill(Boundary) ->
+    Once = atomics:new(1, []),
+    Kill = fun() ->
+               case atomics:add_get(Once, 1, 1) of
+                   1 -> exit(self(), kill), receive never -> ok end;
+                   _ -> ok
+               end
+           end,
+    meck:new(yuzu_gw_guardian_store, [passthrough, no_link]),
+    meck:new(yuzu_gw_guardian, [passthrough, no_link]),
+    case Boundary of
+        giveup_enter ->
+            meck:expect(yuzu_gw_guardian, give_up,
+                        fun(A, R, N, O) -> Kill(), meck:passthrough([A, R, N, O]) end);
+        delete_enter ->
+            meck:expect(yuzu_gw_guardian_store, delete,
+                        fun(S) -> Kill(), meck:passthrough([S]) end);
+        delete_exit ->
+            meck:expect(yuzu_gw_guardian_store, delete,
+                        fun(S) -> Res = meck:passthrough([S]), Kill(), Res end)
+    end,
+    ok.
+
+remove_kill() ->
+    catch meck:unload(yuzu_gw_guardian),
+    catch meck:unload(yuzu_gw_guardian_store),
+    ok.
 
 %% Plan v3 row 10 (sec-4, erl-5). A restarted upstream process indexes what it finds in the hold
 %% table by its sequence number, agent, attempts, in-flight flag, session and peer: it never needs a
