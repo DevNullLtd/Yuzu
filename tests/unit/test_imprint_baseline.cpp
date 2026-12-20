@@ -3209,3 +3209,85 @@ TEST_CASE("imprint baseline: a rehash that cannot make its filesystem scope answ
     CHECK(answer.results[0].outcome == "scope_unavailable");
     CHECK(r.hashed_paths.empty());
 }
+
+TEST_CASE("imprint baseline: a settings change committed inside a rehash hash is refused by the fence, not by a stop",
+          "[imprint][baseline][lookup][rehash][fence]") {
+    Rig r;
+    one_hashed_file(r);
+    const auto plain = r.hasher;
+    r.hasher = [&r, plain](const std::string& path, std::chrono::milliseconds d) {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE(r.db->update_settings(list).has_value());
+        return plain(path, d); // the read itself answers a whole, unchanged file
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1"); // the digest was not stored: the settings it was read under are gone
+    CHECK(queue.next().has_value());           // and the ticket holds no answer for the row
+    CHECK(queue.next()->results.empty());
+    r.hasher = plain;
+    for (int i = 0; i < 6 && queue.next().has_value() && queue.next()->results.empty(); ++i)
+        (void)r.step(); // the list change is applied first, then the row is read again
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome.empty()); // read again under the settings in force, the digest held
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a rehash of a row under a directory excluded after it was hashed reads no file",
+          "[imprint][baseline][lookup][rehash][policy]") {
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/keep/a"), 1);
+    r.add_file(r.at("/skip/b"), 2);
+    r.enumerate_all();
+    REQUIRE(r.batch() == BatchOutcome::pass_done);
+    REQUIRE(file_state(r, "b") == "hashed//0");
+    r.hashed_paths.clear();
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "b"), 0x11)});
+    set_excluded(r, {r.at("/skip")});
+    for (int i = 0; i < 6 && queue.next().has_value() && queue.next()->results.empty(); ++i)
+        (void)r.step(); // the list change takes effect first, then the ticket is served
+    CHECK(r.hashed_paths.empty()); // the excluded file is never opened for the lookup
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "mismatch"); // the row is gone with its directory: nothing confirms the digest
+    CHECK(names_in(r) == "a");
+}
+
+TEST_CASE("imprint baseline: a stop during a rehash ticket leaves the files it did not reach holding their digests",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    r.add_file("/r/a", 1, 5);
+    r.add_file("/r/b", 2, 6);
+    r.add_file("/r/c", 3, 7);
+    walk_by_steps(r);
+    for (int i = 0; i < 12 && r.text("SELECT count(*) FROM files WHERE hash_state = 'hashed'") != "3"; ++i)
+        (void)r.step();
+    REQUIRE(r.text("SELECT count(*) FROM files WHERE hash_state = 'hashed'") == "3");
+    r.hashed_paths.clear();
+    r.hasher = [&r](const std::string&, std::chrono::milliseconds) {
+        r.stop = [] { return true; }; // the plugin's shutdown, or a committed configure, in the first hash
+        HashAnswer a;
+        a.kind = HashKind::interrupted;
+        return a;
+    };
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11), sought(row_of(r, "b"), 0x11), sought(row_of(r, "c"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"}); // the batch ended on the first file
+    CHECK(file_state(r, "a") == "pending//1");                 // the one in flight is left waiting
+    CHECK(file_state(r, "b") == "hashed//0");                  // the others keep the digest they were found under
+    CHECK(file_state(r, "c") == "hashed//0");
+    queue.close(); // the shutdown that ends the plugin's lookups
+    const auto answer = queue.wait(ticket, std::chrono::steady_clock::now());
+    CHECK(answer.end == TicketEnd::closed);
+    REQUIRE(answer.results.size() == 1);
+    CHECK(answer.results[0].outcome == "interrupted");
+}
