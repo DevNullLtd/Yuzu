@@ -87,7 +87,16 @@ struct FakeReader {
     std::map<std::string, ll::RawRead> files; ///< "<name>/<rel>"
     std::map<std::string, ll::RawRead> links; ///< "<name>"
     std::map<std::string, ll::Listing> slave_lists;
+    ll::RawRead mountinfo_raw{ll::RawRead::Kind::ok, ""};
+    ll::Listing block_list{ll::Read::ok, {}, false};
 
+    ll::RawRead mountinfo() const { return mountinfo_raw; }
+    ll::Listing blocks(std::size_t limit) const {
+        ll::Listing out = block_list;
+        if (out.names.size() > limit)
+            out.names.resize(limit);
+        return out;
+    }
     ll::RawRead attr(const std::string& name, std::string_view rel) const {
         const auto it = files.find(name + "/" + std::string{rel});
         return it == files.end() ? ll::RawRead{} : it->second;
@@ -686,4 +695,99 @@ TEST_CASE("linux assemble_device: a failed slaves listing is unread", "[disk_act
     CHECK(ll::assemble_device(rd, "dm-0").slaves_read == ll::Read::unread);
     rd.slave_lists["dm-0"] = {ll::Read::unread, {}, false};
     CHECK(ll::assemble_device(rd, "dm-0").slaves_read == ll::Read::unread);
+}
+
+TEST_CASE("linux assemble_snapshot: the mount table and every listed device are read",
+          "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.mountinfo_raw = {ll::RawRead::Kind::ok,
+                        "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+                        "23 22 8:2 / /data rw,relatime - xfs /dev/sda2 rw\n"
+                        "24 22 0:21 / /proc rw - proc proc rw\n"};
+    rd.add_disk("sda", "8:0", "20971520");
+    rd.add_part("sda1", "8:1", "2048", "1", "sda");
+    rd.add_part("sda2", "8:2", "4096", "2", "sda");
+    rd.block_list = {ll::Read::ok, {"sda", "sda1", "sda2"}, false};
+    const auto s = ll::assemble_snapshot(rd);
+    CHECK_FALSE(s.mountinfo_unread);
+    CHECK_FALSE(s.sysfs_unread);
+    CHECK_FALSE(s.enumeration_incomplete);
+    REQUIRE(s.devs.size() == 3);
+    const auto rep = ll::build_volumes(s);
+    REQUIRE(rep.data_rows.size() == 2);
+    CHECK(rep.level == dp::Level::Ok);
+    CHECK(rep.data_rows[0] == "volume|sda1|/|sda|ext4|1048576|sysfs");
+    CHECK(rep.data_rows[1] == "volume|sda2|/data|sda|xfs|2097152|sysfs");
+}
+
+TEST_CASE("linux assemble_snapshot: 4095, 4096 and 4097 block names", "[disk_actions_linux]") {
+    struct Case {
+        std::size_t n;
+        bool incomplete;
+        std::size_t kept;
+    };
+    for (const Case c : {Case{ll::kMaxBlockDevices - 1, false, ll::kMaxBlockDevices - 1},
+                         Case{ll::kMaxBlockDevices, false, ll::kMaxBlockDevices},
+                         Case{ll::kMaxBlockDevices + 1, true, ll::kMaxBlockDevices}}) {
+        CAPTURE(c.n);
+        FakeReader rd;
+        rd.block_list = {ll::Read::ok, numbered("zz", c.n), false};
+        const auto s = ll::assemble_snapshot(rd);
+        CHECK(s.enumeration_incomplete == c.incomplete);
+        CHECK(s.devs.size() == c.kept);
+        CHECK_FALSE(s.sysfs_unread);
+    }
+}
+
+TEST_CASE("linux assemble_snapshot: a listing that fails part-way keeps the names read",
+          "[disk_actions_linux]") {
+    FakeReader rd;
+    rd.add_disk("sda", "8:0", "2048");
+    rd.block_list = {ll::Read::ok, {"sda"}, true};
+    const auto s = ll::assemble_snapshot(rd);
+    CHECK(s.enumeration_incomplete);
+    CHECK(s.devs.size() == 1);
+    for (const auto& rep : {ll::build_partitions(s), ll::build_topology(s)}) {
+        CHECK(rep.level == dp::Level::Constrained);
+    }
+    CHECK(ll::build_topology(s).reason == "linux:topology:enumeration_incomplete");
+}
+
+TEST_CASE("linux assemble_snapshot: an unlistable block directory is unavailable for volumes and "
+          "partitions",
+          "[disk_actions_linux]") {
+    for (const auto read : {ll::Read::absent, ll::Read::unread}) {
+        FakeReader rd;
+        rd.mountinfo_raw = {ll::RawRead::Kind::ok, kMountinfo};
+        rd.block_list = {read, {}, false};
+        const auto s = ll::assemble_snapshot(rd);
+        CHECK(s.sysfs_unread);
+        CHECK(s.devs.empty());
+        const auto vol = ll::build_volumes(s);
+        CHECK(vol.level == dp::Level::Unavailable);
+        CHECK(vol.reason == "linux:volumes:sysfs_unread");
+        const auto part = ll::build_partitions(s);
+        CHECK(part.level == dp::Level::Unavailable);
+        CHECK(part.reason == "linux:partitions:sysfs_unread");
+    }
+}
+
+TEST_CASE("linux assemble_snapshot: an unread mount table leaves topology unaffected",
+          "[disk_actions_linux]") {
+    for (const auto kind : {ll::RawRead::Kind::missing, ll::RawRead::Kind::failed,
+                            ll::RawRead::Kind::over_cap}) {
+        FakeReader rd;
+        rd.mountinfo_raw = {kind, {}};
+        rd.add_disk("sda", "8:0", "2048");
+        rd.block_list = {ll::Read::ok, {"sda"}, false};
+        const auto s = ll::assemble_snapshot(rd);
+        CHECK(s.mountinfo_unread);
+        const auto topo = ll::build_topology(s);
+        CHECK(topo.level == dp::Level::Ok);
+        CHECK(topo.data_rows.empty());
+        const auto vol = ll::build_volumes(s);
+        CHECK(vol.level == dp::Level::Unavailable);
+        CHECK(vol.reason == "linux:volumes:mountinfo_unread");
+        CHECK(ll::build_partitions(s).reason == "linux:partitions:mountinfo_unread");
+    }
 }

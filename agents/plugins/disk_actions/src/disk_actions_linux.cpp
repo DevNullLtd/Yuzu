@@ -51,7 +51,6 @@ namespace ll = yuzu::disk_actions::linuxleg;
 namespace fs = std::filesystem;
 
 constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
-constexpr std::size_t kMaxBlockDevices = 4096;
 constexpr std::size_t kAttrCap = 4096;
 const fs::path kSysBlock = "/sys/class/block";
 
@@ -104,29 +103,20 @@ struct SysfsReader {
     ll::Listing slaves(const std::string& name, std::size_t limit) const {
         return list(kSysBlock / name / "slaves", limit);
     }
+
+    ll::Listing blocks(std::size_t limit) const { return list(kSysBlock, limit); }
+
+    ll::RawRead mountinfo() const {
+        const auto r = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
+        if (r.ok())
+            return {ll::RawRead::Kind::ok, r.data};
+        return {ll::RawRead::Kind::failed, {}};
+    }
 };
 
 ll::Snapshot read_snapshot() {
-    ll::Snapshot s;
-    const auto mountinfo = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
-    if (mountinfo.ok())
-        s.mounts = yuzu::shared::mount_entries(mountinfo.data);
-    else
-        s.mountinfo_unread = true;
-
     const SysfsReader rd;
-    ll::Listing blocks = rd.list(kSysBlock, kMaxBlockDevices + 1);
-    if (blocks.read != ll::Read::ok) {
-        s.sysfs_unread = true;
-        return s;
-    }
-    if (blocks.incomplete || blocks.names.size() > kMaxBlockDevices)
-        s.enumeration_incomplete = true;
-    if (blocks.names.size() > kMaxBlockDevices)
-        blocks.names.resize(kMaxBlockDevices);
-    for (const std::string& name : blocks.names)
-        s.devs.push_back(ll::assemble_device(rd, name));
-    return s;
+    return ll::assemble_snapshot(rd);
 }
 
 /// Apply the report to the context. The typed status goes FIRST: if a later write throws, the result

@@ -14,6 +14,8 @@
  *   RawRead attr(name, rel)             /sys/class/block/<name>/<rel>, at most the shell's byte cap
  *   RawRead link(name)                  the target of /sys/class/block/<name>
  *   Listing slaves(name, limit)         the entry names of <name>/slaves, at most `limit` of them
+ *   Listing blocks(limit)               the entry names of /sys/class/block, at most `limit` of them
+ *   RawRead mountinfo()                 /proc/self/mountinfo, at most the shell's byte cap
  * A device name is a directory entry, never a path, and `rel` is one of the fixed attribute names
  * below.
  *
@@ -116,6 +118,8 @@ struct Listing {
 
 /// Most entries read from a device's slaves/ directory; one past it is `unread`, never a partial list.
 inline constexpr std::size_t kMaxSlaves = 256;
+/// Most devices read from /sys/class/block; one past it keeps these and sets enumeration_incomplete.
+inline constexpr std::size_t kMaxBlockDevices = 4096;
 
 struct Snapshot {
     yuzu::shared::MountTable mounts;
@@ -354,6 +358,33 @@ template <class Reader>
         d.slaves = std::move(slaves.names);
     }
     return d;
+}
+
+/// The snapshot through `rd`: the mount table once, the device listing once, then each device. An
+/// unreadable mount table sets mountinfo_unread; a block directory that cannot be listed sets
+/// sysfs_unread and reads no device; a listing that fails part-way or holds more than
+/// kMaxBlockDevices names sets enumeration_incomplete and keeps the first kMaxBlockDevices.
+template <class Reader>
+[[nodiscard]] Snapshot assemble_snapshot(Reader& rd) {
+    Snapshot s;
+    const RawRead mountinfo = rd.mountinfo();
+    if (mountinfo.kind == RawRead::Kind::ok)
+        s.mounts = yuzu::shared::mount_entries(mountinfo.text);
+    else
+        s.mountinfo_unread = true;
+
+    Listing blocks = rd.blocks(kMaxBlockDevices + 1);
+    if (blocks.read != Read::ok) {
+        s.sysfs_unread = true;
+        return s;
+    }
+    if (blocks.incomplete || blocks.names.size() > kMaxBlockDevices)
+        s.enumeration_incomplete = true;
+    if (blocks.names.size() > kMaxBlockDevices)
+        blocks.names.resize(kMaxBlockDevices);
+    for (const std::string& name : blocks.names)
+        s.devs.push_back(assemble_device(rd, name));
+    return s;
 }
 
 namespace impl {
