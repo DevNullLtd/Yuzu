@@ -23321,6 +23321,80 @@ TEST_CASE("MCP get_execution_targets: the body conforms to the advertised output
     }
 }
 
+TEST_CASE("MCP get_execution_targets: every population and target state conforms to the output "
+          "schema",
+          "[pg][mcp][integration][execution][targets]") {
+    McpTargetsRig rig;
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    auto listed = rig.ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":774})");
+    REQUIRE(listed);
+    const auto tools = nlohmann::json::parse(listed->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+
+    // Dispatched by the caller itself, so a confined call is admitted by ownership whatever the
+    // run's rows hold.
+    const auto make = [&](bool expects_targets) {
+        yuzu::server::Execution e;
+        e.definition_id = "def-mcp-targets";
+        e.dispatched_by = rig.ts.mock_username;
+        e.status = "running";
+        e.expects_targets = expects_targets;
+        const auto id = rig.tracker.create_execution(e);
+        REQUIRE(id.has_value());
+        return *id;
+    };
+    const auto none_recorded = make(false);
+    const auto being_saved = make(true);
+    const auto connected_only = make(false);
+    REQUIRE(rig.tracker.record_dispatch_targets(
+        connected_only, {{"c1", TargetDisposition::Contacted}}, /*connected_only=*/true));
+    const auto decided = make(false);
+    REQUIRE(rig.tracker.record_dispatch_targets(
+        decided, {{"d1", TargetDisposition::Contacted}, {"d2", TargetDisposition::Offline}},
+        /*connected_only=*/false));
+    yuzu::server::AgentExecStatus answered;
+    answered.agent_id = "d1";
+    answered.status = "success";
+    answered.completed_at = 1735689660;
+    REQUIRE(rig.tracker.update_agent_status(decided, answered));
+
+    struct Case {
+        const std::string& id;
+        const char* population; // as served to an unconfined caller; null for a confined one
+        const char* state;
+        std::size_t rows;
+    };
+    const Case cases[] = {{none_recorded, nullptr, "", 0},
+                          {being_saved, nullptr, "expected", 0},
+                          {connected_only, "connected_only", "recorded", 1},
+                          {decided, "listed", "recorded", 2}};
+    for (const bool confined : {false, true}) {
+        rig.scope = confined ? mcp_visible({"c1", "d1", "d2"})
+                             : yuzu::server::authz::VisibleSet{std::nullopt};
+        for (const auto& c : cases) {
+            INFO("confined=" << confined << " run=" << c.id);
+            const auto body = rig.page({{"execution_id", c.id}});
+            CHECK(yuzu::test::schema_violation(tool->at("outputSchema"), body) == "");
+            CHECK(body.at("targets_state") == c.state);
+            CHECK(body.at("targets").size() == c.rows);
+            CHECK(body.at("population") ==
+                  ((confined || c.population == nullptr) ? nlohmann::json(nullptr)
+                                                         : nlohmann::json(c.population)));
+        }
+    }
+    // A decided outcome rides next to its disposition, whoever asks.
+    rig.scope = yuzu::server::authz::VisibleSet{std::nullopt};
+    const auto body = rig.page({{"execution_id", decided}});
+    CHECK(body.at("targets").at(0).at("agent_id") == "d1");
+    CHECK(body.at("targets").at(0).at("disposition") == "contacted");
+    CHECK(body.at("targets").at(0).at("outcome") == "success");
+    CHECK(body.at("targets").at(1).at("outcome") == "");
+}
+
 // #4030 Gate 8 fix: get_workflow_execution had ZERO prior MCP-level test
 // coverage (quality-engineer + cpp-safety, Gate 3) -- the confinement fix
 // (security-guardian, Gate 2 HIGH: workflow_execution_detail_json had no
