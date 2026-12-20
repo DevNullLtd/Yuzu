@@ -1555,6 +1555,19 @@ std::expected<AnswerSnapshot, std::string> ImprintDb::answer_snapshot(std::span<
     if (!facts)
         return std::unexpected(std::move(facts.error()));
     snap.facts = *facts;
+    if (read.seen_exclusions) {
+        auto stmt = prepare(db_.get(), "SELECT DISTINCT scope_path FROM coverage WHERE kind = 'excluded' "
+                                       "AND reason = ?1 ORDER BY scope_path");
+        if (!stmt)
+            return std::unexpected(std::move(stmt.error()));
+        if (!bind_all(stmt->get(), kReasonOperator))
+            return std::unexpected(std::format("seen exclusions: bind: {}", sqlite3_errmsg(db_.get())));
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(stmt->get())) == SQLITE_ROW)
+            snap.seen_exclusions.push_back(column_text(stmt->get(), 0).value_or(""));
+        if (rc != SQLITE_DONE)
+            return std::unexpected(std::format("seen exclusions: {}", sqlite3_errmsg(db_.get())));
+    }
     for (const Sha256Digest& digest : digests) {
         auto matches = digest_matches_locked(digest, read.quota + 1, read, mounts);
         if (!matches)

@@ -3929,6 +3929,27 @@ TEST_CASE("imprint db: one digest with 450 names is read whole in three requests
         CHECK(seen[i] == std::format("/vol/a/n{:03}", i));
 }
 
+TEST_CASE("imprint db: the snapshot names each scope a walk met an operator exclusion at, once, when asked",
+          "[imprint][db][find]") {
+    Store s{"yuzu_test_imprint_snapshot_seen_"};
+    const auto second = *s.db->upsert_volume("vol-b", "/vol/b", "ext4", false, 1);
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(second, "/vol/a/skip", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(second, "/vol/b", CoverageKind::excluded, "operator_excluded", 1, 10).has_value());
+    // other rows are not an exclusion the operator named
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/net", CoverageKind::excluded, "network_mount", 1, 10).has_value());
+    REQUIRE(s.db->record_coverage(s.volume, "/vol/a/bad", CoverageKind::failed, "operator_excluded", 1, 10).has_value());
+    const auto digests = asked({1});
+
+    const auto without = s.db->answer_snapshot(digests, {.quota = 1});
+    REQUIRE(without.has_value());
+    CHECK(without->seen_exclusions.empty());
+
+    const auto asked_for = s.db->answer_snapshot(digests, {.quota = 1, .seen_exclusions = true});
+    REQUIRE(asked_for.has_value());
+    CHECK(asked_for->seen_exclusions == std::vector<std::string>{"/vol/a/skip", "/vol/b"});
+}
+
 TEST_CASE("imprint db: the snapshot's volumes, facts, remainder and settings equal the separate reads",
           "[imprint][db][find]") {
     Store s{"yuzu_test_imprint_snapshot_facts_"};

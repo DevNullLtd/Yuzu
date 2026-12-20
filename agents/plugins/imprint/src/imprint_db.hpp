@@ -343,6 +343,8 @@ struct AnswerRead {
     std::size_t quota{0}; ///< a digest's read stops one past it, so the answer can tell that it was cut
     int64_t after_file{0}; ///< each digest's read resumes after the name at (after_file, after_path): 0 and 0 start
     int64_t after_path{0};
+    /// Also read the paths the operator's exclusions have been met at (`AnswerSnapshot::seen_exclusions`).
+    bool seen_exclusions{false};
 };
 
 /// Everything an answer is built from, read in ONE store call, so the rows, the verdict, the switch and the
@@ -354,6 +356,10 @@ struct AnswerSnapshot {
     std::vector<VolumeRemainder> remainders; ///< one per volume, in the same order
     DeviceFacts facts;
     std::vector<std::vector<DigestMatch>> matches; ///< one list per digest asked for, in the same order
+    /// Each distinct scope a walk recorded as `operator_excluded`, in order: read only when `AnswerRead::seen_exclusions`.
+    /// A walk records one per excluded directory it met on a volume (a whole-volume exclusion is the mount), so the
+    /// count is bounded by the exclusion list's 256 directories for each volume.
+    std::vector<std::string> seen_exclusions;
 };
 
 /// A stored directory below a parent.
