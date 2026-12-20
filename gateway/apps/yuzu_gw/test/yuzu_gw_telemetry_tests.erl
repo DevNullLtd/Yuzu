@@ -521,6 +521,26 @@ metrics_scrape_renders_test_() ->
             || Part <- [<<"no longer names that hold or ask">>, <<"already been written">>,
                         <<"wants no signal">>]],
            ?assertEqual(nomatch, binary:match(Line, <<"later tick sends">>))
+       end},
+      %% COD-R3-05: recovery follows a counter repair as well as a restart, and a recovered report
+      %% may never have been counted accepted: the two families say so, and the scrape carries it.
+      {"forward_recovered and forward_accepted HELP name the repair and the uncounted acceptance",
+       fun() ->
+           Out = prometheus_text_format:format(),
+           Help = fun(Name) ->
+                      [Line] = [L || L <- binary:split(Out, <<"\n">>, [global]),
+                                     binary:match(L, <<"# HELP ", Name/binary, " ">>) =/= nomatch],
+                      Line
+                  end,
+           Recovered = Help(<<"yuzu_gw_guardian_forward_recovered_total">>),
+           [?assertNotEqual(nomatch, binary:match(Recovered, Part))
+            || Part <- [<<"after it restarted">>, <<"repair of the hold's counters">>,
+                        <<"may never have been counted accepted">>]],
+           ?assertEqual(nomatch, binary:match(Recovered, <<"after the upstream process restarted">>)),
+           Accepted = Help(<<"yuzu_gw_guardian_forward_accepted_total">>),
+           [?assertNotEqual(nomatch, binary:match(Accepted, Part))
+            || Part <- [<<"counter repair or a restart">>, <<"may never have been counted accepted">>,
+                        <<"read above accepted">>]]
        end}
      ]}.
 

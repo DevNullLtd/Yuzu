@@ -1133,7 +1133,10 @@ metric_specs() ->
             {help, "Guardian drift-event forwards admitted to the gateway's hold. "
                    "Each ends as delivered, returned (ttl, attempts, poison, crashed), lost "
                    "(rejected, no_custody) or is still held: accepted = delivered + held + "
-                   "returned + lost over those reasons. A refusal at admission is "
+                   "returned + lost over those reasons, while no session or upstream "
+                   "process was killed mid-admit: a report recovered after a counter "
+                   "repair or a restart may never have been counted accepted, so the "
+                   "sum can read above accepted. A refusal at admission is "
                    "counted too, but was never accepted"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_delivered_total},
@@ -1181,9 +1184,13 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_forward_recovered_total},
             {labels, []},
-            {help, "Guardian forwards indexed again after the upstream process "
+            {help, "Guardian forwards indexed again by the upstream process: after it "
                    "restarted, whether or not their send was in flight (the hold table "
-                   "survives it)"}]},
+                   "survives it), or after a repair of the hold's counters found held "
+                   "reports the queue lacked (a session killed between adding a report "
+                   "and waking the upstream process). A recovered report may never have "
+                   "been counted accepted, and one whose wake-up was still on its way is "
+                   "counted although nothing was lost"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_dropped_total},
             {labels, [reason]},

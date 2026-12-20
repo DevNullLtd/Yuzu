@@ -2945,15 +2945,20 @@ read "What can still be lost" below before you rely on it.
   the same span the check watches), so a session killed after its event was added to the hold but before
   the wake-up leaves a held event the upstream process has not queued, and the same check finds it. When
   that check repairs anything, the upstream process queues every held event it does not already have
-  (counted in `yuzu_gw_guardian_forward_recovered_total`, with the WARN line `Indexed N held guardian
+  that was admitted before the repair began (the repair reads the highest sequence number allocated
+  while it holds the gate with no admission running, and the scan stops there; a later admission is
+  queued by its own wake-up, after its own accepted count) and refreshes, for each event it queues,
+  the time its agent's replay was last seen sending, from the event's admission time, as a wake-up does
+  (counted in `yuzu_gw_guardian_forward_recovered_total`, which therefore also rises after a repair
+  with no restart, with the WARN line `Indexed N held guardian
   forward(s) the queue did not have, after a repair of the hold's counters`), within the tick that
   repairs, and it is sent when the usual rules for sending allow (the breaker, the in-flight limit). It joins
   the tail of its agent's queue, so it can be sent after events of the same agent that were admitted later.
   An event already queued, or whose wake-up is still on its way, is not queued twice. The scan that finds
   the unqueued events runs in the upstream process after the repair's own recount; at 250,000
   held events it took 76 to 109 ms and about 58 MB of transient heap in a benchmark (not on a
-  fleet). A session admitting while the scan runs can have its event counted as recovered although
-  nothing was lost. The
+  fleet). A session that finished admitting just before the repair, whose wake-up the upstream process
+  has not yet handled, can have its event counted as recovered although nothing was lost. The
   event was counted accepted only if the session got that far: if it was killed before counting, the event
   is delivered or given up and counted when it ends but was never counted accepted, so the balance below
   reads above `accepted` by one for each such kill.
@@ -3106,7 +3111,9 @@ sum. A kill of the upstream process (not a stop) between the two calls that end 
 give-up is counted first, then the held entry is deleted) leaves the entry held, and the restart ends it again: one event
 can then be counted twice, so after such a kill the sum can be above `accepted`, never below it. A session killed
 between adding an event to the hold and counting it accepted does the same by one event (see the capacity
-counters above), though its event is then sent. A reading below
+counters above), though its event is then sent: the upstream process queues it after the repair and counts it
+recovered (`recovered_total` rises after a counter repair as well as after a restart), and it ends delivered or
+given up without ever having been counted accepted. A reading below
 `accepted` that is not explained by a restart is a real loss. The `held` gauges are sampled once a second.
 The Guardian lane counts as saturated in the backpressure series only at the compile-time limit of 50
 forwards in flight, not at a drain window the gateway has lowered (nor at a lower
@@ -3201,8 +3208,9 @@ conclude that a report was delivered before step 1 has ruled out a restart**.
    time falls near either, the report is not accounted for by any series below; treat it as possibly
    lost, and ask the device for its own state.
 2. **Was the report ever held?** `yuzu_gw_guardian_forward_accepted_total` counts the reports the
-   gateway admitted. A report the agent sent that was never accepted was refused at admission:
-   look at the `reason` of `yuzu_gw_guardian_forward_returned_total` and `..._lost_total` for
+   gateway admitted. A report the agent sent that was never accepted was usually refused at admission
+   (it can also have been held and sent without an accepted count, after a session was killed mid-admission:
+   `yuzu_gw_guardian_forward_recovered_total` rose then, with or without a restart): look at the `reason` of `yuzu_gw_guardian_forward_returned_total` and `..._lost_total` for
    `queue_full`, `bytes_full`, `agent_full`, `peer_full`, `too_large`, `unavailable`, `no_custody_refused`.
 3. **Did it end after acceptance?** Compare the same two counters for `ttl`, `attempts`, `poison`,
    `crashed` (returned) and `rejected`, `no_custody` (lost). A `lost` reason means
@@ -6744,12 +6752,12 @@ that are actually emitted are listed.
 | `yuzu_gw_upstream_lane_saturated_seconds_total` | counter | The same, per lane (label `lane`: `permits` (`serial` before #5695), `notify`, `guardian`; all three created at 0 at start). The lanes overlap, so never add them: the figure for the gateway as a whole is the counter above |
 | `yuzu_gw_upstream_backpressure_duty_cycle` | gauge | The backpressure duty cycle over the last 60 s, 0 to 1. Reads low for the first minute after a start (the missing seconds count as not saturated) |
 | `yuzu_gw_upstream_slow` | gauge | 1 when the duty cycle above is 0.5 or more (a slow server, as this gateway sees it), else 0. Not a readiness input |
-| `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. Created at 0 |
+| `yuzu_gw_guardian_forward_accepted_total` | counter | Guardian forwards admitted to the hold store. A refusal at admission is never counted here. A report recovered after a counter repair or a restart may never have been counted here (it ends delivered or given up without an accepted count), so the balance in "Guardian forward hold" can read above this counter by one for each. Created at 0 |
 | `yuzu_gw_guardian_forward_delivered_total` | counter | Held forwards the server answered as delivered (`acknowledged=true`; not proof that it stored the event), and removed from the store. Created at 0 |
 | `yuzu_gw_guardian_forward_retried_total` | counter | Sends that failed and were held again, by `reason` (`transport`, `timeout`, `status`, `unacknowledged`, `stream_limit`, `crashed`; all created at 0) |
 | `yuzu_gw_guardian_forward_returned_total` | counter | Guardian forwards the gateway gave up on and handed back to the agent, by `reason` (`ttl`, `attempts`, `poison`, `crashed`, `queue_full`, `bytes_full`, `agent_full`, `peer_full`; all created at 0). The first four end a forward the gateway had accepted, the last four refuse one at arrival (never accepted). Only an agent that keeps its own copy sends the report again. See "Guardian forward hold" |
 | `yuzu_gw_guardian_forward_lost_total` | counter | Guardian forwards the gateway gave up on for good, by `reason` (`rejected`, `too_large` (a report over 128 KiB), `unavailable`, `no_custody`, `no_custody_refused`; all created at 0). `rejected` and `no_custody` end a forward the gateway had accepted; `too_large`, `unavailable` and `no_custody_refused` are refusals at admission (never accepted). The two `no_custody` reasons are the give-ups for an agent that answered a gateway signal with a failure and so keeps no copy (every agent before a later agent release that keeps a copy); keep them off a page until your agents carry it. Any increase means a Guardian event did not reach the server and sending it again cannot work. See "Guardian forward hold" |
-| `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not, and held events found without a queue entry after a repair of the hold's counters (a session killed between adding an event and waking the upstream process). Created at 0 |
+| `yuzu_gw_guardian_forward_recovered_total` | counter | Held forwards indexed again after the upstream process restarted, in flight or not, and held events found without a queue entry after a repair of the hold's counters (a session killed between adding an event and waking the upstream process), so it rises after a repair with no restart. A recovered report may never have been counted accepted, and one whose wake-up was still on its way is counted although nothing was lost. Created at 0 |
 | `yuzu_gw_guardian_forward_dropped_total` | counter | Retired, superseded by `yuzu_gw_guardian_forward_returned_total` and `yuzu_gw_guardian_forward_lost_total`: kept and created at 0 (`reason` `circuit_open`, `at_capacity`) so a dashboard that reads it does not break, but no longer incremented |
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: wait for 0 before a planned restart |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the encoded size of each held frame, not resident memory) |
