@@ -23,6 +23,7 @@
 #include <expected>
 #include <format>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -475,13 +476,10 @@ namespace detail {
 
 /// A digest as lower-case hex.
 [[nodiscard]] inline std::string hex_of(const Sha256Digest& digest) {
-    static constexpr char kDigits[] = "0123456789abcdef";
     std::string out;
     out.reserve(2 * digest.size());
-    for (const auto byte : digest) {
-        out += kDigits[byte >> 4];
-        out += kDigits[byte & 0x0F];
-    }
+    for (const auto byte : digest)
+        std::format_to(std::back_inserter(out), "{:02x}", byte);
     return out;
 }
 
