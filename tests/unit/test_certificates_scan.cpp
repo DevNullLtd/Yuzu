@@ -2990,7 +2990,7 @@ TEST_CASE("scan throw: a listing that throws once is that directory's gap with n
     CHECK(log.text().find("a root check ended with an exception") != std::string::npos);
 }
 
-TEST_CASE("scan throw: a stop hook that throws is a try at the position the read started from, and the third ends the root",
+TEST_CASE("scan throw: a stop hook that throws spends no try, and every slice ends where the first began",
           "[certificates_scan][stall][throw]") {
     StallRig rig;
     rig.mem.add_file("/r/b/c.pem", "");
@@ -3000,19 +3000,17 @@ TEST_CASE("scan throw: a stop hook that throws is a try at the position the read
     const auto read = cd::file_reader(pem_only_root(true), leg);
     LogCapture log;
 
-    const cd::Chunk one = read("", 256, 1u << 24);
-    REQUIRE(one.ok); // never a failed slice with the cursor it was given
-    CHECK_FALSE(one.finished);
-    CHECK(tries_of(one) == 1);
-    CHECK(one.gaps.empty());
-    const cd::Chunk two = read(one.end_position, 256, 1u << 24);
-    REQUIRE(two.ok);
-    CHECK(tries_of(two) == 2);
-    const cd::Chunk three = read(two.end_position, 256, 1u << 24);
-    REQUIRE(three.ok);
-    CHECK(three.finished); // nothing was entered: the root's own listing ends the source
-    CHECK(has_gap(three, "no_progress"));
-    CHECK(three.items.empty());
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) {
+        const cd::Chunk threw = read(position, 256, 1u << 24);
+        REQUIRE(threw.ok); // never a failed slice with the cursor it was given
+        CHECK_FALSE(threw.finished);
+        CHECK(tries_of(threw) == 0);
+        CHECK(threw.gaps.empty());
+        CHECK(threw.items.empty());
+        position = threw.end_position;
+    }
+    CHECK(position.empty()); // nothing was entered: the driver's stall count ends a source that never moves
     const std::string logged = log.text();
     CHECK(logged.find("a walk ended with an exception outside a listing") != std::string::npos);
     CHECK(logged.find("secret-store") == std::string::npos);
