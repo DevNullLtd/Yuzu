@@ -339,7 +339,7 @@ TEST_CASE("LX-04 a leader that exits while threads run is leader_exited, seen at
     }
 }
 
-TEST_CASE("LX-05 an empty table is complete only for a process with no resident memory",
+TEST_CASE("LX-05 an empty table is complete unless memory was released during the read",
           "[open_descriptors][agent]") {
     SECTION("no resident memory (a kernel thread): complete and empty") {
         FakeProc fake;
@@ -348,8 +348,16 @@ TEST_CASE("LX-05 an empty table is complete only for a process with no resident 
         CHECK(p.outcome == ProcessOutcome::complete);
         CHECK(p.rows.empty());
     }
-    SECTION("resident memory and no descriptor reads as an exec by another thread") {
+    SECTION("a daemon that holds memory at both reads and no descriptor: complete and empty (#10228)") {
         FakeProc fake;
+        const auto p = run(fake);
+        CHECK(p.outcome == ProcessOutcome::complete);
+        CHECK(p.rows.empty());
+        CHECK(p.error == 0);
+    }
+    SECTION("memory released between the reads is a process leaving, not an empty table (#10228)") {
+        FakeProc fake;
+        fake.stats = {ok(stat_line('S', 1, 987654, 100)), ok(stat_line('S', 1, 987654, 0))};
         const auto p = run(fake);
         CHECK(p.outcome == ProcessOutcome::changed_during_read);
         CHECK(p.rows.empty());
@@ -406,6 +414,93 @@ TEST_CASE("LX-08 a kernel-named object must agree with its stat; a path-named on
     CHECK(p.vanished == 3);
     CHECK(numbers(p) == std::vector<std::uint64_t>{6, 7, 8});
     CHECK(row_of(p, 7).kind == DescriptorKind::directory);
+}
+
+namespace {
+
+/// Counts of source calls, and how many of the first calls of each kind answer EINTR.
+struct Interrupts {
+    int list{0}, link{0}, stat{0};
+    int list_calls{0}, link_calls{0}, stat_calls{0};
+};
+
+ProcessDescriptors run_interrupted(FakeProc& fake, Interrupts& n) {
+    LinuxFdSource s = fake.source();
+    s.list_fds = [&, inner = s.list_fds](std::size_t cap) {
+        return n.list_calls++ < n.list ? LinuxFdList{.err = EINTR} : inner(cap);
+    };
+    s.readlink = [&, inner = s.readlink](std::uint32_t fd) {
+        return n.link_calls++ < n.link ? LinuxFdLink{.err = EINTR} : inner(fd);
+    };
+    s.stat = [&, inner = s.stat](std::uint32_t fd) {
+        return n.stat_calls++ < n.stat ? stat_error(EINTR) : inner(fd);
+    };
+    DescriptorBudget budget;
+    return assemble_linux_descriptors(kPid, s, budget, {});
+}
+
+} // namespace
+
+TEST_CASE("an interrupted source call is asked again, up to three more times (#10226)",
+          "[open_descriptors][agent]") {
+    static_assert(detail::kInterruptedReadRetries == 3);
+    const auto make = [] {
+        FakeProc fake;
+        fake.file(3, "/a").file(4, "/b");
+        return fake;
+    };
+    FakeProc clean = make();
+    const auto expected = run(clean);
+    REQUIRE(expected.outcome == ProcessOutcome::complete);
+    REQUIRE(numbers(expected) == std::vector<std::uint64_t>{3, 4});
+
+    for (const int times : {1, 3}) { // one EINTR from each call, then three: the same rows as none
+        FakeProc fake = make();
+        Interrupts n{.list = times, .link = times, .stat = times};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::complete);
+        CHECK(p.error == 0);
+        CHECK(numbers(p) == numbers(expected));
+        CHECK(n.list_calls == times + 1);
+        CHECK(n.link_calls == times + 2); // the first descriptor, then the second
+        CHECK(n.stat_calls == times + 2);
+    }
+}
+
+TEST_CASE("a fourth EINTR is the ordinary errno path (#10226)", "[open_descriptors][agent]") {
+    const auto make = [] {
+        FakeProc fake;
+        fake.file(3, "/a").file(4, "/b");
+        return fake;
+    };
+    { // the descriptor's link: it is cut as an enumeration error, the next descriptor is read
+        FakeProc fake = make();
+        Interrupts n{.link = 4};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+        CHECK(p.error == EINTR);
+        CHECK(numbers(p) == std::vector<std::uint64_t>{4});
+        CHECK(n.link_calls == 5);
+    }
+    { // its stat
+        FakeProc fake = make();
+        Interrupts n{.stat = 4};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+        CHECK(p.error == EINTR);
+        CHECK(numbers(p) == std::vector<std::uint64_t>{4});
+        CHECK(n.stat_calls == 5);
+    }
+    { // the listing: nothing is read, and the process is not complete
+        FakeProc fake = make();
+        Interrupts n{.list = 4};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::unreadable);
+        CHECK(p.error == EINTR);
+        CHECK(p.rows.empty());
+        CHECK(n.list_calls == 4);
+        CHECK(n.link_calls == 0);
+    }
 }
 
 // ── LX-09: the socket join ──────────────────────────────────────────────────

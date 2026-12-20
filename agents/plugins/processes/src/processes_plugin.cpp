@@ -21,7 +21,7 @@
  */
 
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
-#include <yuzu/agent/plugin_loader.hpp>       // yuzu::agent::sha256_file
+#include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/agent/process_detail_read.hpp> // yuzu::agent::read_process_details
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
@@ -30,8 +30,9 @@
 #include "processes_filters.hpp"
 #include "processes_rows.hpp"
 
-#include <bounded_file_hash.hpp> // yuzu::shared::hash_fd_regular (Linux image hash)
-#include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers
+#include <bounded_file_hash.hpp> // yuzu::shared::ScopedFile (the image descriptor)
+#include <helper_budget.hpp>      // HelperBudget + the hash_unavailable markers + stable_hash_field
+#include <open_descriptors_hash.hpp> // yuzu::shared::hash_fd_stable (image hash: refuses what it cannot vouch for)
 #include <proc_stat.hpp>           // parse_stat_start_ticks / same_process: detect a recycled pid
 #include <bounded_wait.hpp>      // bounded_call_ex: a stalled filesystem cannot hold the command worker
 #ifndef _WIN32
@@ -62,6 +63,8 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include <fs_walk_win.hpp>          // content_stamp(HANDLE): the stamp of the open image, before and after the read
+#include <win_no_reparse_open.hpp> // handle-relative OBJ_DONT_REPARSE open of the judged image path
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 #endif
 
@@ -74,6 +77,7 @@
 #endif
 
 #ifdef __APPLE__
+#include <fs_walk_posix.hpp> // PosixFs::open_checked: the one POSIX open of a judged path
 #include <libproc.h> // proc_pidpath
 #include <yuzu/agent/process_enum.hpp> // yuzu::agent::enumerate_processes (sysctl KERN_PROC_ALL)
 #endif
@@ -268,9 +272,12 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 }
 #endif
 
-// SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (on Linux an image over
-// the cap reads `hash_unavailable:too_large` instead; Windows and macOS give ""). `cache` maps an
-// image identity to its hash (many PIDs share one executable).
+// SHA-256 of a process's on-disk image, "" when it cannot be hashed honestly (unreadable, not a
+// regular file, or refused by the path guard). An image over the cap reads `hash_unavailable:too_large`
+// on Linux, Windows and macOS, and Linux and macOS also give `changed` and `unverifiable_filesystem`
+// for an image they opened and would not vouch for; Windows gives `changed` for one whose stamp moved
+// during the read. `cache` maps an image identity to its hash (many PIDs
+// share one executable).
 //
 // The path came from QueryFullProcessImageNameW / readlink / proc_pidpath for a process ANY user
 // can start, so it is attacker-influenced:
@@ -280,7 +287,13 @@ std::string resolve_exe_path(unsigned long, yuzu::shared::ProcAccessTally&) {
 //             The cache is keyed by (dev, ino), not by path text.
 //   Windows/macOS - refuse a network / device / non-fixed-drive path (agents/shared/
 //             local_path_policy.hpp) before anything opens it: a UNC image path would make the
-//             LocalSystem agent authenticate to the share's host.
+//             LocalSystem agent authenticate to the share's host. On Windows the judged path is then
+//             opened handle-relative with no reparse point followed (win_no_reparse_open.hpp), its
+//             stamp taken from that handle, hashed with a byte cap and a deadline, and its stamp taken
+//             again: a moved stamp or a short count is `changed`. No trusted-volume rule applies on
+//             this leg. On macOS the judged path is then opened with PosixFs::open_checked (no link
+//             followed at any hop, the opened file's filesystem judged) and hashed by hash_fd_stable,
+//             the Linux leg's rule.
 constexpr std::size_t kMaxImageHashBytes = 512ull * 1024 * 1024; // 512 MiB cap
 using HashCache = std::unordered_map<std::string, std::string>;
 
@@ -328,18 +341,14 @@ ImageHash hash_linux_image(unsigned long pid, std::chrono::steady_clock::time_po
         out.hash = std::move(*hit);
         return out;
     }
-    auto r = yuzu::shared::hash_fd_regular(fd.fd(), kMaxImageHashBytes, deadline);
-    if (r.status == yuzu::shared::HashStatus::ok) {
-        out.hash = std::move(r.hex);
+    // The hash of the opened image: refused before its first read when the filesystem's stamp does not move
+    // with every write or the image is over the cap (never truncated), and given only when the stamp after
+    // the read is the stamp before it. Each refusal has its marker (stable_hash_field), never an empty hash
+    // (which means unreadable or not a regular file); only a digest is cached.
+    const auto r = yuzu::shared::hash_fd_stable(fd.fd(), kMaxImageHashBytes, deadline);
+    out.hash = yuzu::shared::stable_hash_field(r);
+    if (r.outcome == yuzu::shared::DescriptorHashOutcome::ok)
         cache->put(out.key, out.hash);
-    } else if (r.status == yuzu::shared::HashStatus::timeout) {
-        // The cooperative per-image deadline: the same marker a helper that did not finish reads,
-        // never an empty hash (which means unreadable or not a regular file).
-        out.hash = yuzu::shared::kHashUnavailableTimeout;
-    } else if (r.status == yuzu::shared::HashStatus::oversize) {
-        // Over the 512 MiB cap: refused, never truncated, and said so (not an empty hash). Not cached.
-        out.hash = yuzu::shared::kHashUnavailableTooLarge;
-    }
     return out;
 }
 
@@ -381,6 +390,54 @@ using ImageGuard = yuzu::shared::local_path::LocalPathGuard;
 using ActionCache = HashCache; // Windows/macOS: path text within one action (judged local paths)
 ActionCache make_action_cache() { return {}; }
 
+// The hash of an image whose path text is to be judged: "" when the guard refuses the path, the file
+// will not open, is not a disk file or fails to read. The caller runs it on a bounded helper, which
+// owns the handle.
+std::string hash_judged_image(const std::string& path, const ImageGuard& guard,
+                              std::chrono::steady_clock::time_point deadline) {
+    if (yuzu::shared::local_path::refused(guard.refusal(path)))
+        return {};
+#ifdef _WIN32
+    const auto opened = yuzu::win::open_file_no_reparse(yuzu::win::to_wide(path));
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return {};
+    const HANDLE file = opened.file.get(); // owned by `opened`; closed on every exit path
+    if (::GetFileType(file) != FILE_TYPE_DISK)
+        return {};
+    const auto before = yuzu::shared::fs_walk::content_stamp(file);
+    if (!before)
+        return {};
+    if (before->size > kMaxImageHashBytes)
+        return yuzu::shared::kHashUnavailableTooLarge;
+    std::uint64_t bytes = 0;
+    const auto hashed = yuzu::shared::hash_stream_bounded(
+        [&](unsigned char* buf, std::size_t len) -> long long {
+            DWORD got = 0;
+            if (!::ReadFile(file, buf, static_cast<DWORD>(len), &got, nullptr))
+                return -1;
+            bytes += got;
+            return static_cast<long long>(got);
+        },
+        kMaxImageHashBytes, deadline);
+    switch (hashed.status) {
+    case yuzu::shared::HashStatus::ok: break;
+    case yuzu::shared::HashStatus::oversize: return yuzu::shared::kHashUnavailableTooLarge; // grew past the cap
+    case yuzu::shared::HashStatus::timeout: return yuzu::shared::kHashUnavailableTimeout;
+    default: return {};
+    }
+    const auto after = yuzu::shared::fs_walk::content_stamp(file);
+    if (!after || !yuzu::shared::read_was_stable(*after == *before, bytes, before->size))
+        return yuzu::shared::kHashUnavailableChanged;
+    return hashed.hex;
+#else
+    const auto opened = yuzu::shared::fs_walk::PosixFs{}.open_checked(path);
+    if (!opened)
+        return {};
+    return yuzu::shared::stable_hash_field(
+        yuzu::shared::hash_fd_stable(opened->file.fd(), kMaxImageHashBytes, deadline));
+#endif
+}
+
 // Windows and macOS: the image path text is judged (UNC/device/non-fixed drive, or on/symlinked into
 // a listed network mount) before anything opens it, and judge + hash run on a bounded helper.
 std::string hash_process_image(unsigned long, const std::string& path, ActionCache& cache,
@@ -398,12 +455,10 @@ std::string hash_process_image(unsigned long, const std::string& path, ActionCac
     } else {
         const auto allowed =
             std::min<std::chrono::steady_clock::duration>(kPerImageBudget, action_deadline - now);
+        const auto deadline = now + allowed;
         auto result = yuzu::shared::bounded_call_ex(
-            std::chrono::duration_cast<std::chrono::milliseconds>(allowed), [path, guard]() -> std::string {
-                if (yuzu::shared::local_path::refused(guard.refusal(path)))
-                    return {};
-                return yuzu::agent::sha256_file(path, kMaxImageHashBytes);
-            });
+            std::chrono::duration_cast<std::chrono::milliseconds>(allowed),
+            [path, guard, deadline]() -> std::string { return hash_judged_image(path, guard, deadline); });
         budget.note(result.status);
         hash = yuzu::shared::hash_field_for(result.status, result.value ? std::move(*result.value) : std::string{});
     }
@@ -452,7 +507,7 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
 
 // ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
 // `query` call the same enumerate_processes() (and, for the hashed/tree variants,
-// resolve_exe_path + sha256_file): Linux (/proc), Windows (CreateToolhelp32Snapshot
+// resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
 // + QueryFullProcessImageNameW) and macOS (yuzu::agent::enumerate_processes, sysctl
 // KERN_PROC_ALL). `detail` reads through agent core's bounded
 // read_process_details and read_account_names. All are native in-process reads.
@@ -610,7 +665,7 @@ private:
     // on-disk image + its resolved path on each node (so the tree is the single
     // process view — no separate flat hashed list). ppid is 0 for a root / unresolved
     // parent; sha256/path are empty when the path can't be resolved or the image is
-    // gone (too large reads `hash_unavailable:too_large` on Linux, empty on Windows and macOS).
+    // gone (too large reads `hash_unavailable:too_large` on Linux, Windows and macOS).
     // Hashing mirrors do_list_hashed (per-action cache, bounded read).
     // The name, the path and the hash of one row are three separate reads of a pid that can be
     // recycled in between. A row is kept only when the process start time read before the name and
@@ -670,7 +725,7 @@ private:
     // bounded (kMaxImageHashBytes) so an oversized image can't turn a live query into a
     // multi-GB read. sha256/path are empty when the path can't be resolved (kernel
     // threads, access-denied) or the file is gone; an image over the cap reads
-    // `hash_unavailable:too_large` on Linux and is empty on Windows and macOS.
+    // `hash_unavailable:too_large` on Linux, Windows and macOS.
     int do_list_hashed(yuzu::CommandContext& ctx, yuzu::Params params) {
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
         if (!filters)
