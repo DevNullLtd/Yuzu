@@ -813,13 +813,15 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
           "[certificates_discover]") {
     cd::CursorState c;
     c.query = request_of({{"issuer", "x"}}).query_hash;
-    c.plan = {1, 2, 3, 4, 5, 6, 7, 8};
+    c.done_digest = {1, 2, 3, 4, 5, 6, 7, 8};
     c.sequence = 77;
     c.generation = 3;
     c.prior_gaps = 5;
     c.prior_not_attempted = 2;
     c.source_counted = true;
-    c.source_index = 9;
+    c.key = "win:A";
+    c.kind = "machine";
+    c.stalls = 2;
     c.position = std::string(300, 'p');
     c.pending_occ = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     c.pending_row = 123456;
@@ -830,13 +832,15 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     const auto back = cd::decode_cursor(token, test_key());
     REQUIRE(back.has_value());
     CHECK(back->query == c.query);
-    CHECK(back->plan == c.plan);
+    CHECK(back->done_digest == c.done_digest);
     CHECK(back->sequence == 77);
     CHECK(back->generation == 3);
     CHECK(back->prior_gaps == 5);
     CHECK(back->prior_not_attempted == 2);
     CHECK(back->source_counted);
-    CHECK(back->source_index == 9);
+    CHECK(back->key == "win:A");
+    CHECK(back->kind == "machine");
+    CHECK(back->stalls == 2);
     CHECK(back->position == c.position);
     CHECK(back->pending_occ == c.pending_occ);
     CHECK(back->pending_row == 123456);
@@ -1144,9 +1148,9 @@ TEST_CASE("discover slices: a cursor from another query, plan or key is refused 
     refused(request_of({{"subject", "cert"}, {"cursor", good}}), other_key);
     // another query
     refused(request_of({{"subject", "other"}, {"cursor", good}}), env);
-    // another plan
+    // another plan: a source before the one the cursor stands in
     FakeStore b;
-    std::vector<cd::Source> other_plan = {keyed("win:A", "machine", a), keyed("win:B", "user", b)};
+    std::vector<cd::Source> other_plan = {keyed("win:0", "user", b), keyed("win:A", "machine", a)};
     auto env_other_plan = env_for(req, &other_plan, 64u << 10, 8u << 10);
     refused(request_of({{"subject", "cert"}, {"cursor", good}}), env_other_plan);
     // a flipped byte, a truncation, garbage
@@ -1417,27 +1421,30 @@ TEST_CASE("discover slices: a resumed stage whose plan an unanswered read change
     std::vector<cd::Source> degraded = {settled[0], missed};
     const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
 
-    for (const std::map<std::string, std::string>& params :
-         {std::map<std::string, std::string>{}, std::map<std::string, std::string>{{"source_kinds", "machine"}}}) {
-        const auto first_req = request_of(params);
-        const Answer first = run(env(first_req, &settled), first_req);
-        REQUIRE_FALSE(first.cursor().empty());
-        auto next_params = params;
-        next_params["cursor"] = first.cursor();
-        const auto next_req = request_of(next_params);
-        // the read did not answer: the cursor that was sent comes back with busy and the read's cause, and no row is read
-        // (under `source_kinds`, which drops the status source itself, too)
-        const Answer refused = run(env(next_req, &degraded), next_req);
-        CHECK(refused.result.exit_code == 0);
-        REQUIRE(refused.rows.size() == 2);
-        CHECK(refused.cursor() == first.cursor());
-        CHECK(refused.trailer().starts_with("discover|busy|deadline_exceeded|seq=1|q="));
-        CHECK_FALSE(refused.result.slice_gap);
-        // asked again once it answers, the run goes on from where it was
-        const Answer after = run(env(next_req, &settled), next_req);
-        CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
-        CHECK(after.count("cert") > 0);
-    }
+    const auto settled_req = request_of();
+    const Answer settled_first = run(env(settled_req, &settled), settled_req);
+    REQUIRE_FALSE(settled_first.cursor().empty());
+    const auto settled_next = request_of({{"cursor", settled_first.cursor()}});
+    // the read did not answer: the cursor that was sent comes back with busy and the read's cause, and no row is read
+    const Answer refused = run(env(settled_next, &degraded), settled_next);
+    CHECK(refused.result.exit_code == 0);
+    REQUIRE(refused.rows.size() == 2);
+    CHECK(refused.cursor() == settled_first.cursor());
+    CHECK(refused.trailer().starts_with("discover|busy|deadline_exceeded|seq=1|q="));
+    CHECK_FALSE(refused.result.slice_gap);
+    // asked again once it answers, the run goes on from where it was
+    const Answer after = run(env(settled_next, &settled), settled_next);
+    CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
+    CHECK(after.count("cert") > 0);
+
+    // `source_kinds` drops the status source itself: the sources before the cursor's are the ones it saw, so the run goes on
+    const auto kind_req = request_of({{"source_kinds", "machine"}});
+    const Answer kind_first = run(env(kind_req, &settled), kind_req);
+    REQUIRE_FALSE(kind_first.cursor().empty());
+    const auto kind_next = request_of({{"source_kinds", "machine"}, {"cursor", kind_first.cursor()}});
+    const Answer kind_run = run(env(kind_next, &degraded), kind_next);
+    CHECK(kind_run.trailer().starts_with("discover|ok|"));
+    CHECK(kind_run.count("cert") > 0);
 
     // unanswered on both calls: the plan is the same, so the run goes on
     const auto req = request_of();
@@ -2287,7 +2294,7 @@ TEST_CASE("discover stages: a finished stage's plan may change, the current boun
     unbound.stages = {{[&] { return two_sources; }, false}};
     const Answer mid = run(unbound, req);
     REQUIRE_FALSE(mid.cursor().empty());
-    CHECK(cd::decode_cursor(mid.cursor(), test_key())->source_index == 1);
+    CHECK(cd::decode_cursor(mid.cursor(), test_key())->key == "note:2");
     two_sources.push_back(keyed("note:3", "machine", u3)); // the unbound list changed under the cursor
     const Answer again = run(unbound, request_of({{"cursor", mid.cursor()}}));
     CHECK(again.result.exit_code == 0);
@@ -2332,7 +2339,7 @@ TEST_CASE("discover stages: a later plan that throws, or a stop between stages, 
     REQUIRE(at.has_value());
     CHECK(at->stage == 1);
     CHECK_FALSE(at->plan_set);
-    CHECK(at->source_index == 0);
+    CHECK(at->key.empty());
     CHECK(at->position.empty());
 
     // the same cursor, the plan throws again: the trailer alone, the cursor that was sent is still the one to send
@@ -2375,7 +2382,7 @@ TEST_CASE("discover stages: a later plan that throws, or a stop between stages, 
     CHECK(five.cursor().empty());
 }
 
-TEST_CASE("discover cursor: a stage with no plan set carries no hash, index, position or pending row",
+TEST_CASE("discover cursor: a stage with no plan set carries no source, digest, position or pending row",
           "[certificates_discover][cursor]") {
     cd::CursorState c;
     c.query = request_of().query_hash;
@@ -2392,13 +2399,15 @@ TEST_CASE("discover cursor: a stage with no plan set carries no hash, index, pos
         edit(bad);
         CHECK_FALSE(cd::decode_cursor(cd::encode_cursor(bad, test_key()), test_key()).has_value());
     };
-    refused([](cd::CursorState& s) { s.plan = {1, 0, 0, 0, 0, 0, 0, 0}; });
-    refused([](cd::CursorState& s) { s.source_index = 1; });
+    refused([](cd::CursorState& s) { s.done_digest = {1, 0, 0, 0, 0, 0, 0, 0}; });
+    refused([](cd::CursorState& s) { s.key = "win:A"; });
+    refused([](cd::CursorState& s) { s.kind = "machine"; });
+    refused([](cd::CursorState& s) { s.stalls = 1; });
     refused([](cd::CursorState& s) { s.position = "p"; });
     refused([](cd::CursorState& s) { s.pending_occ[3] = 9; });
     refused([](cd::CursorState& s) { s.pending_row = 1; });
     c.plan_set = true; // the same fields are fine for a stage whose plan was set
-    c.source_index = 1;
+    c.key = "win:A";
     CHECK(cd::decode_cursor(cd::encode_cursor(c, test_key()), test_key()).has_value());
 }
 

@@ -1,11 +1,16 @@
 /**
  * test_certificates_cursor.cpp -- the sealed cursor of the certificates actions
- * (agents/plugins/certificates/src/certificates_cursor.hpp): the body codec apart from the seal, and the seal
- * around it. Pure: a state in, a body or a token out, no source and no plan.
+ * (agents/plugins/certificates/src/certificates_cursor.hpp): the version 4 body codec apart from the seal, the size
+ * function, and the seal around it. Pure: a state in, a body or a token out, no source and no plan.
  *
  * MUTATION NOTES (each case FAILS if the named rule is removed):
  *  - body: a field the encoder writes and the decoder reads in another place or width, or a body that carries
  *    a trailing byte and still decodes, fails the round-trip case.
+ *  - refusals: another version, a flag bit the codec does not know, a key, kind or position over its bound, a
+ *    stage with no plan built that carries a source, a digest or a stall count, each fails the refusal case; a
+ *    length read after the bytes it names are copied fails the length case (a body that declares more than it holds).
+ *  - size: a size function that is not the encoder's fails the size case, and with it the static_asserts of the
+ *    walk and protocols cursor bounds that are built on it.
  *  - seal: a token that opens under a body the codec does not read, or an encode that skips the shape's bounds,
  *    fails the seal case.
  */
@@ -15,6 +20,7 @@
 #include <certificates_cursor.hpp>
 
 #include <string>
+#include <utility>
 
 namespace cd = yuzu::certificates_discover;
 namespace st = yuzu::shared::sealed_token;
@@ -32,17 +38,28 @@ cd::CursorState populated() {
     cd::CursorState c;
     c.query = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     c.stage = 2;
-    c.plan = {9, 8, 7, 6, 5, 4, 3, 2};
     c.sequence = 0x0102030405060708ULL;
     c.generation = 3;
     c.prior_gaps = 5;
     c.prior_not_attempted = 2;
     c.source_counted = true;
     c.missed = true;
-    c.source_index = 9;
+    c.key = "win:CurrentUser";
+    c.kind = "user";
+    c.done_digest = {9, 8, 7, 6, 5, 4, 3, 2};
+    c.stalls = 2;
     c.position = "a position";
     c.pending_occ = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
     c.pending_row = 123456;
+    return c;
+}
+
+cd::CursorState parked() {
+    cd::CursorState c;
+    c.query = populated().query;
+    c.stage = 3;
+    c.plan_set = false;
+    c.sequence = 4;
     return c;
 }
 
@@ -50,36 +67,123 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
     CHECK(a.query == b.query);
     CHECK(a.stage == b.stage);
     CHECK(a.plan_set == b.plan_set);
-    CHECK(a.plan == b.plan);
     CHECK(a.sequence == b.sequence);
     CHECK(a.generation == b.generation);
     CHECK(a.prior_gaps == b.prior_gaps);
     CHECK(a.prior_not_attempted == b.prior_not_attempted);
     CHECK(a.source_counted == b.source_counted);
     CHECK(a.missed == b.missed);
-    CHECK(a.source_index == b.source_index);
+    CHECK(a.key == b.key);
+    CHECK(a.kind == b.kind);
+    CHECK(a.done_digest == b.done_digest);
+    CHECK(a.stalls == b.stalls);
     CHECK(a.position == b.position);
     CHECK(a.pending_occ == b.pending_occ);
     CHECK(a.pending_row == b.pending_row);
 }
 
+constexpr std::size_t kVersionAt = 0;
+constexpr std::size_t kFlagsAt = 2;
+constexpr std::size_t kKeyLenAt = 48; // the byte after the version, stage, flags, query, sequence, counts, digest and stalls
+
 } // namespace
 
-TEST_CASE("cursor codec: a body round-trips without the seal and refuses a trailing byte",
+TEST_CASE("cursor codec: a source cursor and a parked cursor round-trip through the body, and a trailing byte is refused",
           "[certificates_discover]") {
-    const cd::CursorState c = populated();
-    const std::string body = cd::encode_cursor_body(c);
-    REQUIRE_FALSE(body.empty());
-    const auto back = cd::decode_cursor_body(body);
-    REQUIRE(back.has_value());
-    check_same(*back, c);
-    CHECK_FALSE(cd::decode_cursor_body(body + '\0').has_value());
-    CHECK_FALSE(cd::decode_cursor_body(body.substr(0, body.size() - 1)).has_value());
+    for (const cd::CursorState& c : {populated(), parked()}) {
+        const std::string body = cd::encode_cursor_body(c);
+        REQUIRE_FALSE(body.empty());
+        CHECK(static_cast<unsigned char>(body[kVersionAt]) == 4);
+        const auto back = cd::decode_cursor_body(body);
+        REQUIRE(back.has_value());
+        check_same(*back, c);
+        CHECK_FALSE(cd::decode_cursor_body(body + '\0').has_value());
+        CHECK_FALSE(cd::decode_cursor_body(body.substr(0, body.size() - 1)).has_value());
+    }
     CHECK_FALSE(cd::decode_cursor_body({}).has_value());
 }
 
-TEST_CASE("cursor codec: the seal wraps exactly the body and a token opens under no other body",
+TEST_CASE("cursor codec: another version, an unknown flag bit and a string over its bound are refused",
           "[certificates_discover]") {
+    const std::string body = cd::encode_cursor_body(populated());
+    for (const unsigned char version : {0, 3, 5, 255}) {
+        std::string bad = body;
+        bad[kVersionAt] = static_cast<char>(version);
+        CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
+    }
+    for (const unsigned char bit : {8, 16, 128}) { // bits 0 to 2 are the plan, counted and missed flags
+        std::string bad = body;
+        bad[kFlagsAt] = static_cast<char>(bad[kFlagsAt] | bit);
+        CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
+    }
+    cd::CursorState c = populated();
+    c.key = std::string(cd::kMaxSourceKeyBytes, 'k');
+    c.kind = std::string(cd::kMaxSourceKindBytes, 'd');
+    CHECK(cd::decode_cursor_body(cd::encode_cursor_body(c)).has_value()); // the bounds themselves are held
+    c.key.push_back('k');
+    CHECK(cd::encode_cursor_body(c).empty());
+    c.key.pop_back();
+    c.kind.push_back('d');
+    CHECK(cd::encode_cursor_body(c).empty());
+    c.kind.pop_back();
+    c.position = std::string(cd::kMaxPositionBytes + 1, 'p');
+    CHECK(cd::encode_cursor_body(c).empty());
+    const cd::CursorShape wider{.max_position = cd::kMaxPositionBytes + 1};
+    REQUIRE_FALSE(cd::encode_cursor_body(c, wider).empty());
+    CHECK_FALSE(cd::decode_cursor_body(cd::encode_cursor_body(c, wider)).has_value()); // over the reader's shape
+    CHECK(cd::decode_cursor_body(cd::encode_cursor_body(c, wider), wider).has_value());
+}
+
+TEST_CASE("cursor codec: a length is checked against what the body holds before the bytes it names are taken",
+          "[certificates_discover]") {
+    cd::CursorState c = populated();
+    c.key = "abc";
+    c.kind.clear();
+    c.position.clear();
+    const std::string body = cd::encode_cursor_body(c);
+    REQUIRE(cd::decode_cursor_body(body).has_value());
+    for (const std::pair<unsigned char, unsigned char> declared : {std::pair<unsigned char, unsigned char>{0xFF, 0xFF}, {0x01, 0x00}, {0x00, 0xFF}}) {
+        std::string bad = body; // a key of 65,535, 256 or 255 bytes declared over a body that holds 3
+        bad[kKeyLenAt] = static_cast<char>(declared.first);
+        bad[kKeyLenAt + 1] = static_cast<char>(declared.second);
+        CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
+    }
+}
+
+TEST_CASE("cursor codec: a stage with no plan built carries no source, digest, stall count, position or pending row",
+          "[certificates_discover]") {
+    const auto refused = [](auto edit) {
+        cd::CursorState bad = parked();
+        edit(bad);
+        CHECK_FALSE(cd::decode_cursor_body(cd::encode_cursor_body(bad)).has_value());
+    };
+    refused([](cd::CursorState& c) { c.key = "win:A"; });
+    refused([](cd::CursorState& c) { c.kind = "machine"; });
+    refused([](cd::CursorState& c) { c.done_digest[7] = 1; });
+    refused([](cd::CursorState& c) { c.stalls = 1; });
+    refused([](cd::CursorState& c) { c.source_counted = true; });
+    refused([](cd::CursorState& c) { c.missed = true; });
+    refused([](cd::CursorState& c) { c.position = "p"; });
+    refused([](cd::CursorState& c) { c.pending_occ[3] = 9; });
+    refused([](cd::CursorState& c) { c.pending_row = 1; });
+}
+
+TEST_CASE("cursor codec: the size function is the encoder's, for the body and for the sealed token",
+          "[certificates_discover]") {
+    for (const std::size_t key : {std::size_t{0}, std::size_t{1}, std::size_t{245}, cd::kMaxSourceKeyBytes})
+        for (const std::size_t kind : {std::size_t{0}, std::size_t{4}, cd::kMaxSourceKindBytes})
+            for (const std::size_t position : {std::size_t{0}, std::size_t{1}, std::size_t{20}, std::size_t{4000}}) {
+                cd::CursorState c = populated();
+                c.key = std::string(key, 'k');
+                c.kind = std::string(kind, 'd');
+                c.position = std::string(position, 'p');
+                const std::string body = cd::encode_cursor_body(c);
+                CHECK(body.size() == cd::cursor_body_bytes(key, kind, position));
+                CHECK(cd::encode_cursor(c, fixed_key()).size() == cd::sealed_cursor_bytes(body.size()));
+            }
+}
+
+TEST_CASE("cursor codec: the seal wraps exactly the body and a token opens under no other body", "[certificates_discover]") {
     const cd::CursorState c = populated();
     const std::string token = cd::encode_cursor(c, fixed_key());
     REQUIRE_FALSE(token.empty());

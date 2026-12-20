@@ -2073,8 +2073,8 @@ TEST_CASE("carried layers: the plan's source ids do not depend on what a store h
         }
         CHECK(ids == want);
         if (first)
-            hash = cd::plan_hash(plan);
-        CHECK(cd::plan_hash(plan) == hash);
+            hash = cd::detail::done_digest(plan, plan.size());
+        CHECK(cd::detail::done_digest(plan, plan.size()) == hash);
         first = false;
     }
     // the control: the store of 1,024 layers is resolved whole, with no gap, and its first layer is read

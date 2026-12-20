@@ -686,7 +686,8 @@ TEST_CASE("walk plan: D10a holds for a unit root the plan schedules on its own (
     const auto hash_of = [&](const cw::WalkVolumes& vol) {
         auto stages = cw::walk_stages(ctx, no_sources(), no_sources(), [vol] { return vol; },
                                       [](const cw::WalkUnit&, const std::function<bool()>&) { return cd::FileLeg{}; });
-        return cd::plan_hash(stages[3].make_plan());
+        const auto plan = stages[3].make_plan();
+        return cd::detail::done_digest(plan, plan.size());
     };
     CHECK(hash_of(v) == hash_of(base));
     // on Linux a volume at /home/alice is an ordinary unit
@@ -1932,7 +1933,7 @@ TEST_CASE("walk stages: discover, then scan, then the notes, then the units, eac
             CHECK(columns(row)[2] == "disk");
 }
 
-TEST_CASE("walk stages: a changed note list never refuses the cursor, a changed unit list does, an unchanged one resumes",
+TEST_CASE("walk stages: a changed note list never refuses the cursor, a unit before the current one does, an unchanged one resumes",
           "[certificates_walk][stages]") {
     Rig rig;
     rig.add("/r/a.pem", leaf_pem());
@@ -1977,10 +1978,10 @@ TEST_CASE("walk stages: a changed note list never refuses the cursor, a changed 
                                             [&] { return park; }),
                                    resume);
     CHECK(other_notes.result.exit_code == 0);
-    // the unit list changed: refused before any read
+    // a unit now before the current one: refused before any read
     park = false;
     rig.reads_from_zero = 0;
-    const Answer other_units = run(walk_env(resume, make({unit, {"/s", "/s", {}}}, notes), [&] { return park; }), resume);
+    const Answer other_units = run(walk_env(resume, make({{"/a", "/a", {}}, unit}, notes), [&] { return park; }), resume);
     CHECK(other_units.trailer().starts_with("discover|invalid|bad_cursor|"));
     CHECK(rig.reads_from_zero == 0);
     // the control: unchanged resumes
@@ -2138,7 +2139,10 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
         c.sequence = UINT64_MAX;
         c.generation = UINT32_MAX;
         c.prior_gaps = UINT32_MAX;
-        c.source_index = UINT32_MAX;
+        c.key = std::string(cw::kMaxWalkUnitIdBytes, 'k');
+        c.kind = std::string(cw::kDiskKind);
+        c.done_digest.fill(0xFF);
+        c.stalls = UINT8_MAX;
         c.pending_occ.fill(0xFF);
         c.pending_row = UINT32_MAX;
         c.stage = 3;
@@ -2148,7 +2152,7 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
     const std::string token = cd::encode_cursor(c, test_key(), cw::kWalkCursor);
     REQUIRE_FALSE(token.empty());
     CHECK(token.size() <= cw::kWalkMaxCursorBytes);
-    CHECK(token.size() <= cw::sealed_bytes_of_deepest_position(cw::kWalkDiskDepth));
+    CHECK(token.size() <= cw::sealed_bytes_of_deepest_walk_cursor(cw::kWalkDiskDepth));
     const auto back = cd::decode_cursor(token, test_key(), cw::kWalkCursor);
     REQUIRE(back.has_value());
     CHECK(back->position == c.position);

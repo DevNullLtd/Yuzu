@@ -1752,12 +1752,12 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
     World w;
     w.plan = {scripted("t.a", Family::tls, "a", rows_script(2))};
     const auto req = parse_protocols_request([](std::string_view) { return std::string{}; });
-    std::vector<cd::Source> sources; // what the driver hashes: the ids of the selected sources
+    std::vector<cd::Source> sources; // what the driver locates the cursor in: the selected sources
     for (const SourceSpec* spec : select_sources(w.plan, req))
         sources.push_back(protocol_source(*spec, std::make_shared<SliceState>(Boundaries{}, false, false)));
     cd::CursorState good;
     good.query = req.query_hash;
-    good.plan = cd::plan_hash(sources);
+    cd::detail::stand_in(good, sources, 0);
     const cd::CursorShape shape{.label = kProtocolsCursorLabel};
     std::size_t boundary_builds = 0, busy_reads = 0; ///< of the last answer
     const auto answer = [&](const cd::CursorState& state) {
@@ -1769,15 +1769,9 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
         busy_reads = v.busy_reads;
         return a;
     };
-    // the control: source 0 of 1 under this plan is believed, so the boundaries ARE built for it
+    // the control: the one selected source under this plan is believed, so the boundaries ARE built for it
     CHECK(answer(good).exit_code == 0);
     CHECK(boundary_builds == 1);
-    // the last source's end (one past it) is the index the driver accepts and has nothing to read at
-    cd::CursorState end = good;
-    end.source_index = 1;
-    const auto done = answer(end);
-    CHECK(done.exit_code == 0);
-    CHECK(done.with("proto|").empty());
 
     struct Case {
         const char* what;
@@ -1786,11 +1780,11 @@ TEST_CASE("protocols cursor: a sealed state that does not fit the call is bad_cu
     };
     std::vector<Case> bad;
     cd::CursorState other_plan = good;
-    other_plan.plan[0] ^= 1;
-    bad.push_back({"another plan", other_plan, false});
-    cd::CursorState past = good;
-    past.source_index = 2;
-    bad.push_back({"a source past the selected ones", past, false});
+    other_plan.done_digest[0] ^= 1;
+    bad.push_back({"other sources before it", other_plan, false});
+    cd::CursorState absent = good;
+    absent.key = "t.z";
+    bad.push_back({"a source the plan does not hold", absent, false});
     cd::CursorState other_query = good;
     other_query.query[0] ^= 1;
     bad.push_back({"another query", other_query, true});

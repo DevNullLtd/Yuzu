@@ -348,6 +348,10 @@ inline constexpr std::size_t kMaxImplementationBytes = 64;
 inline constexpr std::string_view kProtocolsCursorLabel = "yuzu.certificates.protocols.cursor";
 /// The most a protocols cursor token may take, as the definition's `cursor` parameter bounds it (a token is far smaller).
 inline constexpr std::size_t kMaxProtocolsCursorBytes = 1024;
+static_assert(yuzu::certificates_discover::sealed_cursor_bytes(yuzu::certificates_discover::cursor_body_bytes(
+                  yuzu::certificates_discover::kMaxSourceKeyBytes, yuzu::certificates_discover::kMaxSourceKindBytes, 4 + 16)) <=
+                  kMaxProtocolsCursorBytes,
+              "a protocols cursor of the longest source key and kind and a position of a row and its digest seals within the bound");
 
 /// The driver's request (cursor, query hash and a closed `error` token: bad_family, unknown_implementation) with the two
 /// parameters protocols adds.
