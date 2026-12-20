@@ -14,12 +14,16 @@
  * pool, the production shape) and SKIPs green without YUZU_TEST_POSTGRES_DSN, so a run is
  * only evidence once the PG case count is non-zero. Interleavings are made deterministic by
  * holding a row lock from a raw connection and polling pg_stat_activity for the blocked
- * backends (never a sleep-and-hope). The wall-clock assertions are few and each separates a
- * bounded wait from a 10 s pool default: the lock-timeout case waits out the production
- * constant (2 s) once and asserts 1.5 s <= elapsed < 8 s; the zero-clamp section asserts
- * < 3 s; the would_strand_last_administrator lock-free case asserts < 2 s. The
+ * backends (never a sleep-and-hope). A case that parks a worker that way runs its store with
+ * `kParkedLockTimeout` (30 s, above the 10 s poll), never the production 2 s bound, so a slow
+ * runner cannot expire a parked worker before the poll sees it (#10713). The wall-clock
+ * assertions are few and each separates a bounded wait from a 10 s pool default: the
+ * lock-timeout case waits out the production constant (2 s) once and asserts
+ * 1.5 s <= elapsed < 8 s; the zero-clamp section asserts < 3 s; the
+ * would_strand_last_administrator lock-free case asserts < 2 s. The
  * mu_-not-held-across-the-owner-call case carries no timing bound (it checks that both
- * backends are still lock-blocked when has_users() returns).
+ * backends are still lock-blocked when has_users() returns, then ends them by terminating
+ * their backends).
  *
  * Tags: [pg][auth_db][lifecycle_guard]. `[auth_db]` keeps these in the catch-all PG shard
  * (the shard partition lists exclude by tag; a new tag lands there too, but [rbac_store] is
@@ -136,21 +140,21 @@ std::string role_column(PgPool& pool, const std::string& name) {
     return PQgetvalue(r.get(), 0, 0);
 }
 
-// pids of backends currently waiting on a Postgres lock, other than `own_pid`. Opens its OWN
-// connection: pg_stat_activity is snapshotted once per transaction, so probing through the lock
-// holder's open transaction would re-read a frozen, pre-block snapshot forever.
-std::vector<int> blocked_backend_pids(const std::string& dsn, int own_pid) {
-    pg::PgConn probe{PQconnectdb(dsn.c_str())};
-    std::vector<int> pids;
-    if (PQstatus(probe.get()) != CONNECTION_OK)
-        return pids;
-    pg::PgResult r = pg::exec_params(probe.get(),
+// pids of backends currently waiting on a Postgres lock, other than `own_pid`, read through
+// `probe`: the caller's OWN autocommit connection, never the lock holder's. pg_stat_activity is
+// snapshotted once per transaction, so probing through the holder's open transaction would re-read
+// a frozen, pre-block snapshot forever; an autocommit statement is its own transaction and sees a
+// fresh one each time, so one probe connection serves a whole wait. A failed query is an ERROR,
+// never an empty list: "the probe could not see" must not read as "nobody is blocked" (#10713).
+std::expected<std::vector<int>, std::string> blocked_backend_pids(PGconn* probe, int own_pid) {
+    pg::PgResult r = pg::exec_params(probe,
                                      "SELECT pid FROM pg_stat_activity WHERE datname = "
                                      "current_database() AND wait_event_type = 'Lock' AND pid <> $1 "
                                      "ORDER BY pid",
                                      std::vector<std::string>{std::to_string(own_pid)});
     if (!r.ok())
-        return pids;
+        return std::unexpected(std::string("query: ") + PQerrorMessage(probe));
+    std::vector<int> pids;
     for (int i = 0; i < PQntuples(r.get()); ++i)
         pids.push_back(std::atoi(PQgetvalue(r.get(), i, 0)));
     return pids;
@@ -158,18 +162,76 @@ std::vector<int> blocked_backend_pids(const std::string& dsn, int own_pid) {
 
 // Event-driven wait (poll, no fixed sleep-and-assume) until >= n backends are lock-blocked.
 // Bounded by the shared `kLockWaitDeadline`, then returns whatever it saw so the REQUIRE reports
-// the shortfall.
+// the shortfall. On a short return it also says WHICH shortfall (#10713), as an UNSCOPED_INFO that
+// the caller's REQUIRE prints: the PEAK count any one poll saw (1 of 2 = the waiters were parked
+// at different times, e.g. one's lock bound expired before the other arrived; 0 = none was ever
+// seen parked), how many polls completed (few = slow probes), and how many probes FAILED, with
+// the last error (a connect or query failure is retried on a fresh connection, never counted as
+// zero blocked).
 std::vector<int> wait_for_blocked_backends(const std::string& dsn, int own_pid, std::size_t n) {
     std::vector<int> pids;
+    std::size_t peak = 0;
+    int polls = 0;
+    int failed = 0;
+    std::string last_error;
+    pg::PgConn probe;
     const auto end = std::chrono::steady_clock::now() + yuzu::test::kLockWaitDeadline;
     while (std::chrono::steady_clock::now() < end) {
-        pids = blocked_backend_pids(dsn, own_pid);
-        if (pids.size() >= n)
-            return pids;
+        if (!probe.get() || PQstatus(probe.get()) != CONNECTION_OK) {
+            probe = pg::PgConn{PQconnectdb(dsn.c_str())};
+            if (PQstatus(probe.get()) != CONNECTION_OK) {
+                ++failed;
+                last_error = std::string("connect: ") + PQerrorMessage(probe.get());
+                probe = pg::PgConn{};
+                std::this_thread::sleep_for(yuzu::test::kLockWaitPoll);
+                continue;
+            }
+        }
+        auto seen = blocked_backend_pids(probe.get(), own_pid);
+        ++polls;
+        if (!seen) {
+            ++failed;
+            last_error = seen.error();
+            probe = pg::PgConn{}; // reconnect next poll
+        } else {
+            pids = std::move(*seen);
+            peak = std::max(peak, pids.size());
+            if (pids.size() >= n)
+                return pids;
+        }
         std::this_thread::sleep_for(yuzu::test::kLockWaitPoll);
     }
+    UNSCOPED_INFO("wait_for_blocked_backends: wanted " << n << ", peak seen " << peak << ", last "
+                  << pids.size() << ", " << polls << " poll(s) completed, " << failed
+                  << " probe failure(s)" << (last_error.empty() ? "" : "; last error: ")
+                  << last_error);
     return pids;
 }
+
+// The lifecycle lock bound for a case that PARKS a worker behind a held lock and then polls for
+// it (#10713). The guard bounds its own lock waits transaction-locally (`set_txn_timeouts`,
+// production default `kDefaultLifecycleLockTimeout` = 2 s), and a parked worker whose bound runs
+// out leaves the queue with a store failure. A poll that waits up to `kLockWaitDeadline` (10 s)
+// for N workers to be parked AT ONCE therefore needs each worker's bound to outlive the poll, or
+// a slow sanitizer runner whose second worker arrives more than 2 s after the first sees both
+// expire and then 0 for the rest of the wait (TSan nightly 50621023458: `0 >= 2`). A failing
+// parked case never waits this out: `Workers` rolls the held lock back before it joins.
+// The effective bound is min(lock_timeout, statement_timeout), and the pool's statement_timeout
+// is 30 s (`PgPool::Options`), so raising this past 30 s would NOT park a worker any longer.
+constexpr std::chrono::milliseconds kParkedLockTimeout = 3 * yuzu::test::kLockWaitDeadline;
+static_assert(kParkedLockTimeout > yuzu::test::kLockWaitDeadline,
+              "a parked worker must outlive the poll that looks for it");
+static_assert(kParkedLockTimeout > kDefaultLifecycleLockTimeout);
+static_assert(kParkedLockTimeout <= kMaxLifecycleLockTimeout,
+              "the RbacStore constructor clamps to kMaxLifecycleLockTimeout");
+
+// LIFECYCLE_FIXTURE with `kParkedLockTimeout`: for every case that parks a worker and polls for
+// it. A case that needs the production 2 s bound itself (or a wait that EXPIRES) uses the plain
+// fixture or its own explicit bound.
+#define LIFECYCLE_FIXTURE_PARKED(store_var, auth_var)                                             \
+    yuzu::test::AuthDbPg auth_var{0, false, &yuzu::test::auth_db_rbac_pg_template};               \
+    RbacStore store_var{auth_var.pool(), kParkedLockTimeout};                                     \
+    REQUIRE(store_var.is_open())
 
 using yuzu::test::HeldLocks;
 using yuzu::test::SessionWipeFault;
@@ -321,7 +383,7 @@ TEST_CASE("lifecycle guard: a ghost grant (no auth.users row) and an inactive ho
 TEST_CASE("lifecycle guard: two deactivations of the last two column admins serialize on the "
           "rbac_enabled lock, exactly one wins (deterministic)",
           "[pg][auth_db][lifecycle_guard]") {
-    LIFECYCLE_FIXTURE(store, auth_db);
+    LIFECYCLE_FIXTURE_PARKED(store, auth_db);
     build_world(auth_db, store, /*rbac_on=*/false, {{"race1", Role::admin}, {"race2", Role::admin}});
 
     HeldLocks hold(auth_db.pool());
@@ -344,6 +406,34 @@ TEST_CASE("lifecycle guard: two deactivations of the last two column admins seri
     CHECK(deactivated == 1);
     CHECK(refused == 1);
     CHECK(active_column_admins(auth_db.pool()).size() == 1);
+}
+
+TEST_CASE("lifecycle guard: a parked worker outlives the production lock bound under the parked "
+          "fixture, so a poll for it cannot race an expiry (#10713)",
+          "[pg][auth_db][lifecycle_guard]") {
+    // The fixture property every parked case above and below relies on. With the production
+    // 2 s bound a worker parked behind the held lock leaves the queue (a store failure) after
+    // 2 s; the lock-timeout case further down pins that half. Here the same wait, under
+    // `LIFECYCLE_FIXTURE_PARKED`, must still be parked well past 2 s, timed from the moment the
+    // poll first SAW it parked (so a slow start cannot eat the margin), and then complete
+    // normally once the lock is released.
+    LIFECYCLE_FIXTURE_PARKED(store, auth_db);
+    build_world(auth_db, store, /*rbac_on=*/false, {{"pk_a", Role::admin}, {"pk_b", Role::admin}});
+
+    HeldLocks hold(auth_db.pool());
+    hold.lock_rbac_enabled();
+    AccountDeactivationResult got;
+    Workers workers([&] { hold.rollback(); });
+    workers.add([&] { got = store.deactivate_account("pk_a", kNoSessionStore); });
+    const auto first = wait_for_blocked_backends(auth_db.dsn(), hold.pid(), 1);
+    REQUIRE(first.size() == 1);
+    std::this_thread::sleep_for(kDefaultLifecycleLockTimeout + std::chrono::seconds(1));
+    CHECK(wait_for_blocked_backends(auth_db.dsn(), hold.pid(), 1) == first);
+
+    hold.rollback();
+    workers.join_all();
+    CHECK(got.kind == DKind::kDeactivated);
+    CHECK_FALSE(account_active(auth_db.pool(), "pk_a"));
 }
 
 TEST_CASE("lifecycle guard: a burst of paired concurrent deactivations never empties the column "
@@ -388,7 +478,7 @@ TEST_CASE("lifecycle guard: a burst of paired concurrent deactivations never emp
 TEST_CASE("lifecycle guard: a grant that commits between the counted-set lock and the target's own "
           "grant lock still protects the target (target-grant recheck)",
           "[pg][auth_db][lifecycle_guard]") {
-    LIFECYCLE_FIXTURE(store, auth_db);
+    LIFECYCLE_FIXTURE_PARKED(store, auth_db);
     // ON; `old_holder` is the only COUNTED grant at the deactivation's snapshot; `target` has none.
     build_world(auth_db, store, /*rbac_on=*/true, {{"old_holder", Role::user, true}, {"target", Role::user}});
 
@@ -426,7 +516,7 @@ TEST_CASE("lifecycle guard: unassign_role vs deactivate_account of the last two 
     for (const bool unassign_queued_first : {true, false}) {
         INFO((unassign_queued_first ? "unassign queued first" : "deactivation queued first"));
         {
-            LIFECYCLE_FIXTURE(store, auth_db);
+            LIFECYCLE_FIXTURE_PARKED(store, auth_db);
             // The Administrator unassign clears durable elevations: it needs the session schema.
             yuzu::server::SessionStore sessions{auth_db.pool()};
             REQUIRE(sessions.is_open());
@@ -477,7 +567,11 @@ TEST_CASE("lifecycle guard: set_enforcement vs deactivation of the sole grant ho
     for (const bool toggle_queued_first : {true, false}) {
         INFO((toggle_queued_first ? "toggle queued first" : "deactivation queued first"));
         {
-            LIFECYCLE_FIXTURE(store, auth_db);
+            // Parked bound for the deactivation (#10713). The toggle takes no transaction-local
+            // lock bound, so it waits under the pool's 10 s lock_timeout, which this store cannot
+            // raise; it could only expire unseen if the second worker arrived ~10 s after it,
+            // which already exhausts the poll's own 10 s deadline.
+            LIFECYCLE_FIXTURE_PARKED(store, auth_db);
             // OFF. `root` is a column admin AND the only grant holder; `root2` is a second column
             // admin without a grant. Deactivating root alone is fine under OFF (root2 survives the
             // column floor; the grant floor is ON-only). Enabling needs root active. They exclude
@@ -625,7 +719,7 @@ TEST_CASE("lifecycle guard: the lifecycle lock timeout is clamped into [1 ms, 60
 
 TEST_CASE("lifecycle guard: a connection lost mid-transaction rolls back cleanly as a store failure",
           "[pg][auth_db][lifecycle_guard]") {
-    LIFECYCLE_FIXTURE(store, auth_db);
+    LIFECYCLE_FIXTURE_PARKED(store, auth_db);
     build_world(auth_db, store, /*rbac_on=*/false, {{"k1", Role::admin}, {"k2", Role::admin}});
 
     HeldLocks hold(auth_db.pool());
@@ -713,7 +807,7 @@ TEST_CASE("lifecycle guard: a demotion racing a deactivation of the last two col
     for (const bool demotion_queued_first : {true, false}) {
         INFO((demotion_queued_first ? "demotion queued first" : "deactivation queued first"));
         {
-            LIFECYCLE_FIXTURE(store, auth_db);
+            LIFECYCLE_FIXTURE_PARKED(store, auth_db);
             build_world(auth_db, store, /*rbac_on=*/false,
                         {{"m1", Role::admin}, {"m2", Role::admin}});
 
@@ -797,7 +891,8 @@ struct ManagerFx {
     AuthManager mgr;
 
     // `lock_timeout` is the lifecycle guard's lock bound: the production 2000 ms by default, a
-    // short value for a case that only needs a lock wait to EXPIRE (not the 2000 ms itself).
+    // short value for a case that only needs a lock wait to EXPIRE (not the 2000 ms itself), or
+    // `kParkedLockTimeout` for a case that parks a worker and polls for it (#10713).
     explicit ManagerFx(bool wire_rbac = true,
                        std::chrono::milliseconds lock_timeout = kDefaultLifecycleLockTimeout)
         : rbac(db.pool(), lock_timeout) {
@@ -945,10 +1040,13 @@ TEST_CASE("AuthManager lifecycle guard: RemovedSessionWipeFailed says the row IS
 TEST_CASE("AuthManager lifecycle guard: a store failure inside the guard is StoreFailure, and "
           "AuthManager::mu_ is NOT held across the owner call",
           "[pg][auth_db][lifecycle_guard]") {
-    // A shortened lock bound: this case needs the waits to EXPIRE, not the 2000 ms value (the
-    // lock-timeout case above pins that). 800 ms still leaves the probe ample time to see both
-    // workers blocked together.
-    ManagerFx f(/*wire_rbac=*/true, std::chrono::milliseconds(800));
+    // The parked bound (#10713): both workers must still be parked at the SECOND poll, after
+    // has_users(), so neither may time out while the polls run (an 800 ms bound used to make
+    // that a race on a slow runner). The store failure is then produced on purpose, by
+    // terminating both parked backends, not by waiting for a timer. The 2000 ms value itself is
+    // pinned by the lock-timeout case above, and the lock-timeout -> StoreFailure mapping at the
+    // AuthManager level by the eviction cases below.
+    ManagerFx f(/*wire_rbac=*/true, kParkedLockTimeout);
     seed(f.db, "mu_a", Role::admin);
     seed(f.db, "mu_b", Role::admin);
 
@@ -959,21 +1057,29 @@ TEST_CASE("AuthManager lifecycle guard: a store failure inside the guard is Stor
     Workers workers([&] { hold.rollback(); });
     workers.add([&] { removed = f.mgr.remove_user_checked("mu_a"); });
     workers.add([&] { updated = f.mgr.update_role_checked("mu_b", Role::user); });
-    REQUIRE(wait_for_blocked_backends(f.db.dsn(), hold.pid(), 2).size() >= 2);
+    const auto parked = wait_for_blocked_backends(f.db.dsn(), hold.pid(), 2);
+    REQUIRE(parked.size() >= 2);
 
     // Both workers are INSIDE the owner call right now. An AuthManager accessor that takes
     // mu_ must still answer at once; had remove_user_checked held mu_ across the call (the
     // deadlock shape with recheck_role_after_credential_check), this call would wait until the
-    // workers' lock_timeout (800 ms here) expired and they released it, and a login-path reader
-    // would be stalled behind an admin's lock wait. No wall-clock bound: the proof is that both
-    // backends are STILL lock-blocked when the call returns (a held mu_ could only have been
-    // released after the workers' waits ended).
+    // workers' waits ended (the 30 s parked bound here) and they released it, and a login-path
+    // reader would be stalled behind an admin's lock wait. No wall-clock bound: the proof is
+    // that the SAME two backends are still lock-blocked when the call returns (a held mu_ could
+    // only have been released after the workers' waits ended).
     (void)f.mgr.has_users(); // takes mu_ shared; a held unique mu_ would block it here
-    CHECK(wait_for_blocked_backends(f.db.dsn(), hold.pid(), 2).size() >= 2);
+    const auto still = wait_for_blocked_backends(f.db.dsn(), hold.pid(), 2);
+    CHECK(still == parked);
 
-    workers.join_all(); // both wait out the (shortened) transaction-local lock_timeout together
+    // End both waits as store failures: terminate the parked backends (the pids the first poll
+    // saw), THEN join, and only then release the held lock. Never roll back before the join:
+    // termination is asynchronous, and a waiter released first could take the lock and commit.
+    for (const int pid : parked)
+        hold.run("SELECT pg_terminate_backend(" + std::to_string(pid) + ")");
+    workers.join_all();
     CHECK(removed == RemoveUserOutcome::StoreFailure);
     CHECK(updated == UpdateRoleOutcome::StoreFailure);
+    hold.rollback();
     CHECK(account_active(f.db.pool(), "mu_a"));
     CHECK(role_column(f.db.pool(), "mu_b") == "admin");
 }
@@ -1986,12 +2092,10 @@ TEST_CASE("unassign Administrator: an elevation write in flight on the target's 
     // order is pinned by the source-text tripwire in tests/test_session_account_gate_wiring.py.
     // The row starts unelevated, so without the lock statement the clear's own UPDATE (which
     // skips a zero row) would not wait: the case goes red there, at the blocked-backend wait.
-    // Timing: this store keeps the default 2000 ms lifecycle lock timeout, so the unassign's
-    // row-lock wait can time out (and `res` then holds the failure) if more than 2000 ms passes
-    // between the unassign blocking (which the blocked-backend poll waits for) and the commit
-    // below; normally that is milliseconds, but a heavily stalled runner (a sanitizer build,
-    // for example) could flake it.
-    LIFECYCLE_FIXTURE(store, auth_db);
+    // Timing: the parked store's lock bound (`kParkedLockTimeout`, 30 s) outlives the
+    // blocked-backend poll, so a stalled runner (a sanitizer build) cannot time the unassign's
+    // row-lock wait out between the poll seeing it and the commit below (#10713).
+    LIFECYCLE_FIXTURE_PARKED(store, auth_db);
     yuzu::server::SessionStore sessions{auth_db.pool()};
     REQUIRE(sessions.is_open());
     build_world(auth_db, store, true, {{"s10_adm", Role::user, true}, {"s10_tgt", Role::user, true}});
