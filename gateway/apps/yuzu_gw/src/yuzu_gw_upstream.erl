@@ -4839,8 +4839,10 @@ entry_origin(Seq) ->
 %%%     applicable, nothing is persisted. A restart of this process keeps the table
 %%%     and the stamps; a restart of the node loses both together.
 %%%  4. Alarm on a refused pass: not applicable, because no pass is refused. What
-%%%     expires is counted per entry (forward_returned, reason ttl) and the age of the
-%%%     oldest held entry is a gauge, so a sweep that falls behind is visible.
+%%%     expires is counted per entry (forward_returned, reason ttl; forward_lost, reason
+%%%     no_custody, for an agent whose row says it keeps no copy: the give-up table in
+%%%     yuzu_gw_guardian remaps it) and the age of the oldest held entry is a gauge, so a
+%%%     sweep that falls behind is visible.
 %%%  5. Batching. A pass runs in time slices (GUARDIAN_SLICE_US of work, at most
 %%%     GUARDIAN_SLICE_MAX entries as a safety bound) and goes on in a self-sent
 %%%     continue message until no expired entry remains, so a burst of expired
