@@ -1869,3 +1869,172 @@ the_peer_bound_off_takes_no_counters_test() ->
 peer_full_is_returned_and_owed_test() ->
     ?assertMatch(#{counter := returned, owed := true, after_acceptance := false},
                  yuzu_gw_guardian:disposition(peer_full)).
+
+%%--------------------------------------------------------------------
+%% K4 (COD-02): the counters follow the rows, whatever dies
+%%--------------------------------------------------------------------
+
+%% The capacity counters (node count and bytes, per agent, per peer bucket) are changed in
+%% several steps, in the process that admits or deletes. A kill between two of them used to leave
+%% a count that no row accounted for, for the life of the node: 63 in 4 s of kill churn, an agent
+%% with no row refused as `agent_full'. Every change now runs under one lock row that names its
+%% owner; a lock whose owner is dead is found by the next process that touches the counters, which
+%% takes it and sets every counter from the rows (nobody else is changing one while it holds the
+%% lock). These tests kill a process at every step of an admit and of a delete, and then read the
+%% counters.
+-define(HOLD, yuzu_gw_guardian_hold).
+-define(DIE, {yuzu_gw_guardian_store, die_at}).
+-define(PAUSE, {yuzu_gw_guardian_store, pause_at}).
+
+fault_points() ->
+    [admit_agent, admit_peer, admit_count, admit_bytes, admit_row,
+     delete_taken, delete_bytes, delete_count, delete_peer].
+
+a_kill_at_every_step_leaves_the_counters_equal_to_the_rows_test_() ->
+    [{lists:flatten(io_lib:format("a kill at ~p", [P])),
+      fun() -> with_store([], fun() -> killed_at(P) end) end} || P <- fault_points()].
+
+killed_at(Point) ->
+    Origin = #{peer => <<"10.0.0.1">>},
+    {ok, S1} = yuzu_gw_guardian_store:admit(<<"a">>, frame(1), Origin, 0),
+    {ok, _S2} = yuzu_gw_guardian_store:admit(<<"b">>, frame(2), Origin, 0),
+    Op = case Point of
+             admit_agent -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
+             admit_peer  -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
+             admit_count -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
+             admit_bytes -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
+             admit_row   -> fun() -> yuzu_gw_guardian_store:admit(<<"a">>, frame(3), Origin, 0) end;
+             _           -> fun() -> yuzu_gw_guardian_store:delete(S1) end
+         end,
+    ?assertEqual(killed, die_at(Point, Op)),
+    assert_counters_match_rows(),
+    %% the store still works: an agent whose rows are all gone is admitted again, and a
+    %% delete of everything leaves every counter at zero
+    [ok = yuzu_gw_guardian_store:delete(maps:get(seq, E)) || E <- yuzu_gw_guardian_store:scan()],
+    assert_counters_match_rows(),
+    ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts()),
+    ?assertMatch({ok, _}, yuzu_gw_guardian_store:admit(<<"a">>, frame(4), Origin, 0)),
+    assert_counters_match_rows().
+
+%% Run Op in a process that dies at Point; its exit reason.
+die_at(Point, Op) ->
+    {_Pid, Ref} = spawn_monitor(fun() -> put(?DIE, Point), _ = Op() end),
+    receive {'DOWN', Ref, process, _, Reason} -> Reason after 5000 -> timeout end.
+
+%% Every counter equals what the rows say. The first read settles a lock a dead process left.
+assert_counters_match_rows() ->
+    #{count := Count, bytes := Bytes} = yuzu_gw_guardian_store:counts(),
+    Rows = yuzu_gw_guardian_store:scan(),
+    ?assertEqual({length(Rows), lists:sum([maps:get(bytes, R) || R <- Rows])}, {Count, Bytes}),
+    Tally = fun(KeyOf) ->
+                lists:foldl(fun(R, Acc) ->
+                                case KeyOf(R) of
+                                    none -> Acc;
+                                    K -> maps:update_with(K, fun({N, B}) -> {N + 1, B + maps:get(bytes, R)} end,
+                                                          {1, maps:get(bytes, R)}, Acc)
+                                end
+                            end, #{}, Rows)
+            end,
+    Raw = fun(Kind) ->
+              maps:from_list([{K, {N, B}} || {{Kd, K}, N, B} <- ets:tab2list(?HOLD), Kd =:= Kind])
+          end,
+    ?assertEqual(Tally(fun(#{agent := A}) -> A end), Raw(agent)),
+    ?assertEqual(Tally(fun(#{peer := P}) -> peer_key_of(P) end), Raw(peer)),
+    ok.
+
+peer_key_of(Peer) -> yuzu_gw_guardian_store:peer_key(Peer).
+
+%% A process that is still inside the section is never "repaired" and never overtaken: a reader
+%% sees its half-made reservation (the counters are only said to equal the rows when no one is
+%% changing them), a second admit waits, and when the first goes on both finish with the counters
+%% equal to the rows. A recount that took the counters from a scan while an admit was between its
+%% reservation and its row would leave them one short for good.
+a_live_process_in_the_section_is_waited_for_not_repaired_test() ->
+    with_store([], fun() ->
+        Origin = #{peer => <<"10.0.0.1">>},
+        Test = self(),
+        P = spawn(fun() ->
+                      put(?PAUSE, {admit_count, Test}),
+                      Test ! {done, self(), yuzu_gw_guardian_store:admit(<<"a">>, frame(1), Origin, 0)}
+                  end),
+        receive {paused, P, admit_count} -> ok after 5000 -> erlang:error(no_pause) end,
+        %% a reader, and a second writer, while P holds the reservation without its row
+        ?assertMatch(#{count := 1}, yuzu_gw_guardian_store:counts()),
+        ?assertEqual(1, yuzu_gw_guardian_store:agent_count(<<"a">>)),
+        Q = spawn(fun() ->
+                      Test ! {done, self(), yuzu_gw_guardian_store:admit(<<"a">>, frame(2), Origin, 0)}
+                  end),
+        receive {done, Q, _} -> erlang:error(second_admit_did_not_wait) after 150 -> ok end,
+        P ! resume,
+        receive {done, P, {ok, _}} -> ok after 5000 -> erlang:error(first_not_done) end,
+        receive {done, Q, {ok, _}} -> ok after 5000 -> erlang:error(second_not_done) end,
+        assert_counters_match_rows(),
+        ?assertEqual(#{count => 2, bytes => 2 * fb(frame(1))}, yuzu_gw_guardian_store:counts())
+    end).
+
+%% Normal operation keeps the bounds exact: 12 processes admit 10 frames each for one agent with
+%% a cap of 16: 16 are held, 104 are refused as agent_full, and the counters equal the rows. (The
+%% reservations used to be raised and checked after, so a concurrent admit that was itself about
+%% to be refused could make another refuse early.)
+concurrent_admission_holds_the_bound_exactly_test() ->
+    with_store([{guardian_hold_max_per_agent, 16}], fun() ->
+        Test = self(),
+        Ps = [spawn(fun() ->
+                        R = [yuzu_gw_guardian_store:admit(<<"a">>, frame(I * 100 + J),
+                                                          #{peer => <<"10.0.0.1">>}, 0)
+                             || J <- lists:seq(1, 10)],
+                        Test ! {done, self(), R}
+                    end) || I <- lists:seq(1, 12)],
+        Results = lists:append([receive {done, P, R} -> R after 10000 -> [] end || P <- Ps]),
+        ?assertEqual(16, length([ok || {ok, _} <- Results])),
+        ?assertEqual(104, length([ok || {error, agent_full} <- Results])),
+        ?assertEqual(16, yuzu_gw_guardian_store:agent_count(<<"a">>)),
+        assert_counters_match_rows()
+    end).
+
+%% Kill churn, as the review ran it: 16 processes admit and delete in a loop and are killed and
+%% replaced for a while. The deterministic tests above kill at every step; this one kills wherever
+%% the scheduler happens to be. Afterwards the counters equal the rows (the rows left by the
+%% killed processes are real entries) and, with those deleted, every agent is admitted.
+kill_churn_leaves_the_counters_equal_to_the_rows_test_() ->
+    {timeout, 60, fun() -> with_store([{guardian_hold_max, 1000}], fun churn/0) end}.
+
+churn() ->
+    Spawn = fun(I) ->
+                A = <<"churn-", (integer_to_binary(I))/binary>>,
+                Origin = #{peer => iolist_to_binary(["10.30.", integer_to_list(I), ".1"])},
+                spawn(fun() -> churn_loop(A, Origin) end)
+            end,
+    Ws = churn_kill(Spawn, [Spawn(I) || I <- lists:seq(1, 16)], erlang:monotonic_time(millisecond) + 2000),
+    ok = wait_all_dead(Ws),
+    assert_counters_match_rows(),
+    %% the rows the killed processes left are real entries (the node cap may be reached by them):
+    %% delete them, and every agent is admitted
+    [ok = yuzu_gw_guardian_store:delete(maps:get(seq, E)) || E <- yuzu_gw_guardian_store:scan()],
+    assert_counters_match_rows(),
+    ?assertEqual(#{count => 0, bytes => 0}, yuzu_gw_guardian_store:counts()),
+    [?assertMatch({ok, _}, yuzu_gw_guardian_store:admit(<<"churn-", (integer_to_binary(I))/binary>>,
+                                                       frame(I), #{peer => <<"10.31.0.1">>}, 0))
+     || I <- lists:seq(1, 16)],
+    assert_counters_match_rows().
+
+churn_loop(A, Origin) ->
+    case yuzu_gw_guardian_store:admit(A, frame(1), Origin, 0) of
+        {ok, Seq} -> ok = yuzu_gw_guardian_store:delete(Seq);
+        _         -> ok
+    end,
+    churn_loop(A, Origin).
+
+churn_kill(Spawn, Pids, Deadline) ->
+    timer:sleep(1),
+    [exit(P, kill) || P <- Pids],
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true  -> Pids;
+        false -> Pids ++ churn_kill(Spawn, [Spawn(I) || I <- lists:seq(1, length(Pids))], Deadline)
+    end.
+
+wait_all_dead(Pids) ->
+    case [P || P <- Pids, is_process_alive(P)] of
+        []   -> ok;
+        Live -> timer:sleep(5), wait_all_dead(Live)
+    end.

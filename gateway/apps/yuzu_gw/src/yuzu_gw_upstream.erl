@@ -4941,6 +4941,12 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
 %% up as crashed, because a frame that kills this process on every attempt must end.
 recover_guardian(#state{gq = Q0} = State) ->
     Now = erlang:monotonic_time(millisecond),
+    %% A kill of this process or of a session in the middle of a change of the hold's counters
+    %% leaves a lock that names a dead process: settle it now, so the counters equal the rows
+    %% before the first entry is indexed (K4; every later read does it too).
+    ok = try yuzu_gw_guardian_store:settle()
+         catch error:badarg -> ok
+         end,
     Entries = try yuzu_gw_guardian_store:scan_index()
               catch error:badarg -> []
               end,
