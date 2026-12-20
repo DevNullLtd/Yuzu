@@ -2738,7 +2738,9 @@ read "What can still be lost" below before you rely on it.
     marks the row sends it. It is sent again every 60 s while the agent has not answered `held`, with no
     limit on how often, and again when a session of the agent starts streaming with its row unanswered.
     It tells the agent to keep its copy for now, and is repeated because the gateway drops a command
-    under stream backpressure and so one send is not enough. Every send carries a new command id, and
+    under stream backpressure (`yuzu_gw_commands_dropped_backpressure_total`) and so one send is not enough.
+    The same drop bears on the order of the two signals: see "the replay is written after the row's own
+    hold" below, which is an order at the session's stream process, not a delivery to the agent. Every send carries a new command id, and
     the row names the current one: only the agent's answer `held` to that id ends the repeats. An
     answer to an older id, any other word, or a failure that does not say the agent keeps no copy is
     counted in `yuzu_gw_guardian_signal_replies_dropped_total` and changes nothing. An agent build that
@@ -2821,8 +2823,12 @@ read "What can still be lost" below before you rely on it.
     row that is no longer `owed` or that names another hold id, a hold this session has already written, a
     replay for a row that is no longer `asked` or that names another ask id, or a row that is gone or in a state
     that wants no signal. A hold that reaches the session after the replay has been asked is one of these
-    (reason `stale`), and the replay is written after the row's own hold, so the agent always
-    holds before it replays.
+    (reason `stale`), and the replay is written after the row's own hold. That order holds at the
+    session's stream process: the hold is handed to the stream before the replay is. It is not a promise
+    about the agent. The stream applies the backpressure check above to each command on its own, so it
+    can drop the hold (counted in `yuzu_gw_commands_dropped_backpressure_total`) and still write the
+    replay that follows it. The agent then runs that replay round without having seen the hold; a
+    hold is sent again only when the round ends or times out and the row is `owed` and unacknowledged again.
 - **Held, not dropped.** A forward waits while the Guardian lane has no free slot, while the
   breaker does not allow it, and while its own agent has a forward in flight. The gate allows a send
   when the breaker is closed or half open, and never while it is open. With several upstream

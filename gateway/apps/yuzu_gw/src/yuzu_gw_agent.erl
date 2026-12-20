@@ -818,7 +818,10 @@ streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession},
     %% hold while the row is `owed' and names this hold id and this session has not written it,
     %% a replay while the row is `asked' and names this ask id. Anything else is counted
     %% (signal_not_sent, reason `stale') and dropped; the replay writes the row's own hold first
-    %% (hold_before_replay/2), so the first hold still precedes the first replay.
+    %% (hold_before_replay/2), so the first hold still precedes the first replay in the
+    %% messages this process sends its stream relay. That is an order of sends, not of delivery: the relay's backpressure check is made
+    %% per command (yuzu_gw_agent_service:relay/4), so it can drop the hold and still send the
+    %% replay (COD-R03).
     case signal_wanted(AgentId, Signal, Id, Data) of
         {ok, Row} ->
             Data1 = hold_before_replay(Signal, Row, Data),
