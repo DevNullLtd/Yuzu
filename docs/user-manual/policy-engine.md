@@ -600,7 +600,7 @@ devices become `blocked` (see above). For every reason except `unwired` the text
 change the instruction the policy uses. For `unwired` (the server's capability registry is
 not available) the instruction is not at fault, and the text says to try again later.
 While four-eyes is enforcing, a check that changes a device is refused with `403`
-`check_blocked_four_eyes` instead, or answered with a retryable `503` `four_eyes_state_unknown`
+`check_blocked_four_eyes` (not the `409` above), or answered with a retryable `503` `four_eyes_state_unknown`
 when the four-eyes state cannot be read.
 
 ---
