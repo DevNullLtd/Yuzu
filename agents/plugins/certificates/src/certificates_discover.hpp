@@ -39,8 +39,9 @@
 //
 // RECOVERY. The agent keeps no cursor state: a cursor is valid only in the process that issued it (the key
 // is drawn at plugin init, never stored or logged). A token that fails its mac, names another query, or stands in a
-// source the plan does not hold once, with the sources before it as it saw them, answers `discover|invalid|bad_cursor`.
-// The same cursor replayed re-reads the same slice (duplicates possible, never a skip). A keyed source resumes strictly above the floor identity, so an item
+// source the plan holds twice, with the sources before it other than it saw them, answers `discover|invalid|bad_cursor`.
+// A source the plan no longer holds ends with its own coverage row, partial with `plan_changed`, and the stage goes on at
+// the first source above its key. The same cursor replayed re-reads the same slice (duplicates possible, never a skip). A keyed source resumes strictly above the floor identity, so an item
 // added below the floor between slices is missed and one above it is seen. A file whose stamp moved restarts
 // from its start with generation + 1 and the pending row cleared. The gap count is cumulative, so a search that
 // reported a gap never ends `complete`.
@@ -1862,20 +1863,26 @@ namespace detail {
     return out;
 }
 
-/// The one place a cursor is mapped to a plan index: the index of the source a resumed cursor stands in, or nullopt when
-/// its key is not in the plan once or the sources before it are not the ones the cursor was issued over.
-[[nodiscard]] inline std::optional<std::size_t> locate(const CursorState& cur, std::span<const Source> plan) {
-    std::optional<std::size_t> at;
-    for (std::size_t i = 0; i < plan.size(); ++i) {
-        if (cursor_key(plan[i].id) != cur.key)
-            continue;
-        if (at)
-            return std::nullopt;
-        at = i;
-    }
-    if (!at || done_digest(plan, *at) != cur.done_digest)
+/// Where a resumed cursor continues in a plan in key order.
+struct PlanPlace {
+    std::size_t index = 0; ///< the plan index the slice continues at
+    /// The source the cursor stands in is at `index`. When it is not, the plan no longer holds it and `index` is the first
+    /// source above its key: the slice reports the one that left and reads on from there.
+    bool present = false;
+};
+
+/// The one place a cursor is mapped to a plan index. `plan` is in key order (a bound stage's plan always is). nullopt when
+/// the cursor's key is in the plan more than once or the sources before it are not the ones the cursor was issued over.
+[[nodiscard]] inline std::optional<PlanPlace> locate(const CursorState& cur, std::span<const Source> plan) {
+    std::size_t index = 0;
+    while (index < plan.size() && cursor_key(plan[index].id) < cur.key)
+        ++index;
+    const bool present = index < plan.size() && cursor_key(plan[index].id) == cur.key;
+    if (present && index + 1 < plan.size() && cursor_key(plan[index + 1].id) == cur.key)
         return std::nullopt;
-    return at;
+    if (present && done_digest(plan, index) != cur.done_digest)
+        return std::nullopt;
+    return PlanPlace{index, present};
 }
 
 /// The one place a plan index is written into a cursor: `next` will stand in `plan[index]`.
@@ -1896,8 +1903,8 @@ using DecodeFn =
 using RowWriter = std::function<void(std::string_view)>;
 
 /// One plan of a slice's walk over a sequence of plans. A stage's plan is built only when a slice reaches it.
-/// A bound stage's cursor names the source it stands in, and a plan that does not hold it is refused; an unbound
-/// stage is read again from its first source whatever the cursor says.
+/// A bound stage's cursor names the source it stands in by its key, and a plan that no longer holds it is reported and
+/// read on from the next key; an unbound stage is read again from its first source whatever the cursor says.
 struct Stage {
     std::function<std::vector<Source>()> make_plan;
     bool bound = true;
@@ -2247,6 +2254,21 @@ inline void count_source(SliceRun& s, const SourceRun& run, std::size_t si) {
         s.next.source_counted = run.counted_before || gap;
 }
 
+/// A source the cursor stands in that the plan no longer holds ends with its own terminal coverage row, partial with
+/// `plan_changed`, counted as a gap unless an earlier slice counted it. The id and kind are the cursor's: they are echoed
+/// into this one row and never read as a source. The row's room is taken before the slice reads, like any source's.
+inline void note_vanished(SliceRun& s, const CursorState& cur) {
+    s.budget.add(sc::kCoverageRowBytes, 0);
+    SourceRun run;
+    run.id = cur.key;
+    run.kind = cur.kind;
+    run.unit = "objects";
+    run.counted_before = cur.source_counted;
+    run.tally.add(CoverageState::partial, "plan_changed");
+    count_source(s, run, 0);
+    s.runs.push_back(std::move(run));
+}
+
 /// A source id the slice meets twice is one coverage row: the second run folds into the first, and the trailer's counts
 /// follow the merged row, so the counts and the rows name the same sources.
 inline void fold_run(SliceRun& s, SourceRun& into, SourceRun&& from, std::size_t si) {
@@ -2391,21 +2413,24 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         s.plan_sources += plan.size();
         const bool resumed_stage = first_stage && stages[sg].bound && !req.cursor.empty() && cur.plan_set;
         std::size_t first = 0;
+        bool resumed_source = false; // the source at `first` is the one the cursor stands in
         if (resumed_stage) {
             const auto at = detail::locate(cur, plan);
-            if (!at) {
-                if (!plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
-                    write(sc::cursor_row(req.cursor));
-                    ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
-                    return ans.result;
-                }
-                return ans.invalid("bad_cursor");
+            if ((!at || !at->present) && !plan_unanswered.empty()) { // the read behind the difference did not answer: ask again
+                write(sc::cursor_row(req.cursor));
+                ans.trailer("busy", plan_unanswered, cur.sequence, ans.carried(cur)); // nothing was read
+                return ans.result;
             }
-            first = *at;
+            if (!at)
+                return ans.invalid("bad_cursor");
+            first = at->index;
+            resumed_source = at->present;
+            if (!at->present)
+                detail::note_vanished(s, cur);
         }
         s.next.stage = static_cast<std::uint8_t>(sg);
         s.next.plan_set = true;
-        if (!resumed_stage) {
+        if (!resumed_source) {
             s.next_index = 0;
             s.next.position.clear();
             s.next.pending_occ = {};
@@ -2413,7 +2438,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
             s.next.source_counted = false;
         }
 
-        detail::read_stage_sources(s, plan, first, resumed_stage, cur);
+        detail::read_stage_sources(s, plan, first, resumed_source, cur);
         if (s.ended) // the slice ended inside this plan: the cursor stands in the source it ended in
             detail::stand_in(s.next, plan, s.next_index);
     }

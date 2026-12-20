@@ -2030,7 +2030,7 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
                          "resource_exhausted", "abandoned_call_pending", "call_in_progress", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
-    CHECK(sc::kReasons.size() == 73);
+    CHECK(sc::kReasons.size() == 74);
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 
@@ -2216,6 +2216,104 @@ std::vector<std::string> coverage_ids(const Answer& a) {
 
 } // namespace
 
+TEST_CASE("discover slices: a source the cursor stands in leaving the plan ends with its own plan_changed row, the run reads on at the "
+          "next key, and a replay gives the same rows",
+          "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c = store_of("c", 400), d = store_of("d", 5), e = store_of("e", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c),
+                                       keyed("win:D", "machine", d), keyed("win:E", "machine", e)};
+    // a logoff took the source being read and the two before it
+    std::vector<cd::Source> logged_off = {keyed("win:D", "machine", d), keyed("win:E", "machine", e)};
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+    const auto req = request_of();
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key()).has_value());
+    CHECK(cd::decode_cursor(first.cursor(), test_key())->key == "win:C"); // inside C, with A and B done
+
+    const auto next = request_of({{"cursor", first.cursor()}});
+    d.page_calls = e.page_calls = 0;
+    const Answer after = run(env(next, &logged_off), next);
+    CHECK(after.result.exit_code == 0);
+    CHECK(coverage_ids(after) == std::vector<std::string>{"win:C", "win:D", "win:E"});
+    const auto cov = coverage_by_source(after);
+    CHECK(cov.at("win:C")[0] == "machine");
+    CHECK(cov.at("win:C")[1] == "partial");
+    CHECK(cov.at("win:C")[2] == "plan_changed");
+    CHECK(cov.at("win:C")[3] == "objects=0");
+    CHECK(cov.at("win:D")[1] == "complete");
+    CHECK(cov.at("win:E")[1] == "complete");
+    CHECK(after.count("cert") == 10); // D and E whole, none read twice
+    CHECK(after.cursor().empty());
+    CHECK(after.result.slice_gap);
+    CHECK(after.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0")); // the vanished source is counted once
+
+    // the same cursor over the same plan answers the same rows and counts
+    CHECK(run(env(next, &logged_off), next).rows == after.rows);
+
+    // nothing left above the vanished key: the row is the stage's last, and the run is not complete
+    std::vector<cd::Source> only_below = {keyed("win:A", "machine", a), keyed("win:B", "machine", b)};
+    const Answer ended = run(env(next, &only_below), next);
+    CHECK(coverage_ids(ended) == std::vector<std::string>{"win:C"});
+    CHECK(ended.cursor().empty());
+    CHECK(ended.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a source that left the plan is counted once, however many slices ended in it as a gap",
+          "[certificates_discover]") {
+    // the first slice ends inside C after C's first item named a gap: C is counted, and the cursor says so
+    std::vector<cd::Source> settled = {text_source("win:C", 400, 1000, 0)};
+    FakeStore d = store_of("d", 2);
+    std::vector<cd::Source> moved_on = {keyed("win:D", "machine", d)};
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+    const auto req = request_of();
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key())->source_counted);
+    CHECK(first.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+
+    const auto next = request_of({{"cursor", first.cursor()}});
+    const Answer after = run(env(next, &moved_on), next);
+    CHECK(coverage_by_source(after).at("win:C")[2] == "plan_changed");
+    CHECK(after.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0")); // not 2: C was already counted
+}
+
+TEST_CASE("discover slices: a source missing from a plan whose read did not answer is busy with the cursor given, not a plan change",
+          "[certificates_discover]") {
+    FakeStore c = store_of("c", 400), d = store_of("d", 5);
+    cd::Source missed;
+    missed.id = "scan:users";
+    missed.kind = "user";
+    missed.unanswered = "deadline_exceeded";
+    missed.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk ch;
+        ch.ok = false;
+        ch.failure = {cd::CoverageState::inaccessible, "deadline_exceeded"};
+        return ch;
+    };
+    std::vector<cd::Source> settled = {keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> unanswered = {keyed("win:D", "machine", d), missed}; // C is not in a plan the read did not answer
+    std::vector<cd::Source> answered = {keyed("win:D", "machine", d)};           // C is not in a plan every read answered
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+    const auto req = request_of();
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto next = request_of({{"cursor", first.cursor()}});
+
+    d.page_calls = 0;
+    const Answer busy = run(env(next, &unanswered), next);
+    CHECK(busy.cursor() == first.cursor());
+    CHECK(busy.trailer().starts_with("discover|busy|deadline_exceeded|"));
+    CHECK(busy.count("coverage") == 0);
+    CHECK_FALSE(busy.result.slice_gap);
+    CHECK(d.page_calls == 0); // nothing was read
+
+    const Answer changed = run(env(next, &answered), next);
+    CHECK(coverage_by_source(changed).at("win:C")[2] == "plan_changed");
+    CHECK(changed.trailer().starts_with("discover|ok|"));
+    CHECK(d.page_calls > 0);
+}
+
 TEST_CASE("discover stages: they run in order and a stage's plan is built only when a slice reaches it",
           "[certificates_discover][stages]") {
     const auto req = request_of();
@@ -2256,7 +2354,7 @@ TEST_CASE("discover stages: they run in order and a stage's plan is built only w
     CHECK(whole.cursor().empty());
 }
 
-TEST_CASE("discover stages: a finished stage's plan may change, the current bound stage's may not, an unbound stage restarts",
+TEST_CASE("discover stages: a finished stage's plan may change, a source that left the current bound stage is reported, an unbound stage restarts",
           "[certificates_discover][stages]") {
     const auto req = request_of();
     std::vector<cd::Source> unused;
@@ -2278,14 +2376,21 @@ TEST_CASE("discover stages: a finished stage's plan may change, the current boun
     CHECK(built[0] == 0);
     CHECK(resumed.trailer().starts_with("discover|ok|"));
 
-    // the current bound stage's plan changed: refused before any read (control: unchanged resumes, above)
+    // the source the current bound stage stands in left the plan: it ends with its own row and the stage reads on at the
+    // next key (control: unchanged resumes, above)
     auto changed_current = env;
     changed_current.stages[1].make_plan = [&] { return one_source("win:B-other", "user", b); };
     b.page_calls = 0;
-    const Answer refused = run(changed_current, cursor_req);
-    CHECK(refused.trailer().starts_with("discover|invalid|bad_cursor|"));
-    CHECK(refused.result.exit_code == 1);
-    CHECK(b.page_calls == 0);
+    const Answer reported = run(changed_current, cursor_req);
+    CHECK(reported.result.exit_code == 0);
+    CHECK(reported.result.slice_gap);
+    const auto left = coverage_by_source(reported);
+    REQUIRE(left.contains("win:B"));
+    CHECK(left.at("win:B")[0] == "user");
+    CHECK(left.at("win:B")[1] == "partial");
+    CHECK(left.at("win:B")[2] == "plan_changed");
+    CHECK(left.contains("win:B-other"));
+    CHECK(b.page_calls > 0);
 
     // an unbound stage resumed mid-list restarts at its first source and never answers bad_cursor
     FakeStore u1 = store_of("u1", 2), u2 = store_of("u2", 200), u3 = store_of("u3", 1);
