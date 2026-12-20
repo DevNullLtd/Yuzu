@@ -185,8 +185,8 @@ metadata:
   description: >
     Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file
     identity index on the device, and states how much of the device that index covers. It reads the
-    store and starts no walk and hashes nothing, so it answers at once and an answer with no match
-    means not found only when its coverage row reads complete. A digest is stored only for a file the
+    store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once. An
+    answer with no match means not found only when its coverage row reads complete. A digest is stored only for a file the
     device finished hashing, so a file not yet hashed, a file on a volume still being indexed and a
     file in an excluded directory are not found; the coverage row and the gap rows name each such
     scope. Every answer ends with one find row, the trailer, which counts the rows before it so a
