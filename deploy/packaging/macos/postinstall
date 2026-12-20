@@ -671,6 +671,18 @@ verify_incoming_loose_code() {
         echo "ERROR: incoming session helper LaunchAgent plist is missing or not a regular file; the active service was left unchanged" >&2; return 1; }
 }
 
+# The helper's LaunchAgent plist is delivered by both lanes and must start the lane's own helper: a plist
+# that names another path would load code this package did not verify. $1 is that path.
+require_helper_launch_agent() {
+    local expected="$1" named
+    [[ -f "$INCOMING_HELPER_PLIST" && ! -L "$INCOMING_HELPER_PLIST" ]] || {
+        echo "ERROR: incoming session helper LaunchAgent plist is missing or not a regular file; the active service was left unchanged" >&2; return 1; }
+    named="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$INCOMING_HELPER_PLIST")" || {
+        echo "ERROR: cannot read the incoming session helper LaunchAgent plist; the active service was left unchanged" >&2; return 1; }
+    [[ "$named" == "$expected" ]] || {
+        echo "ERROR: the incoming session helper LaunchAgent plist starts $named, not $expected; the active service was left unchanged" >&2; return 1; }
+}
+
 # Recovery writes into and deletes from the code directories before this run's
 # trust checks, so it applies them itself first: every directory it touches for
 # the snapshot's lane must be absent, or real, root-owned, not group/world
@@ -947,11 +959,15 @@ if [[ "$MODE" == "bundle" ]]; then
         echo "ERROR: incoming bundle executable is missing" >&2; exit 1; }
     [[ -z "$(find "$INCOMING_APP" -type l -print -quit)" ]] || {
         echo "ERROR: incoming bundle contains a symlink" >&2; exit 1; }
+    [[ -x "$INCOMING_APP/Contents/MacOS/yuzu-session-helper" ]] || {
+        echo "ERROR: incoming bundle session helper is missing" >&2; exit 1; }
     codesign --verify --deep --strict --verbose=2 "$INCOMING_APP"
+    require_helper_launch_agent "$APP/Contents/MacOS/yuzu-session-helper" || exit 1
 else
     [[ -x "$LOOSE_BIN/.yuzu-agent.incoming" ]] || {
         echo "ERROR: incoming loose agent executable is missing" >&2; exit 1; }
     verify_incoming_loose_code || exit 1
+    require_helper_launch_agent "$LOOSE_BIN/yuzu-session-helper" || exit 1
 fi
 
 recovery="$(recovery_path)" || {
@@ -991,8 +1007,9 @@ rm -rf "$APP"
 # An updater rollback file belongs to the code being replaced (ch-4, rd-5).
 rm -f "$LOOSE_BIN/yuzu-agent" "$LOOSE_BIN/libyuzu_agent_core.dylib" /usr/local/lib/libyuzu_agent_core.dylib \
       "$LOOSE_BIN/yuzu-agent.old" "$LOOSE_BIN/.yuzu-update-verified"
-# The session helper and its LaunchAgent plist belong to the loose lane alone.
-rm -f "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
+# The loose helper binary belongs to the loose lane alone; the LaunchAgent plist is replaced by either
+# lane's incoming one below.
+rm -f "$LOOSE_BIN/yuzu-session-helper"
 if [[ "$MODE" == "bundle" ]]; then
     mv "$INCOMING_APP" "$APP"
     rm -f "$INCOMING_BUNDLE_ARCHIVE"
@@ -1001,8 +1018,8 @@ else
     [[ ! -e "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" ]] || \
         mv "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" "$LOOSE_BIN/libyuzu_agent_core.dylib"
     mv "$LOOSE_BIN/.yuzu-session-helper.incoming" "$LOOSE_BIN/yuzu-session-helper"
-    mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"
 fi
+mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"
 mkdir -p "$PLUGIN_DIR"
 for incoming_plugin in "$INCOMING_PLUGIN_DIR"/*; do
     [[ -e "$incoming_plugin" ]] || continue
@@ -1033,11 +1050,15 @@ else
         chmod -N "$LOOSE_BIN/libyuzu_agent_core.dylib"
         chmod go-w "$LOOSE_BIN/libyuzu_agent_core.dylib"
     fi
-    chown root:wheel "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
-    chmod -N "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
-    chmod go-w "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
+    chown root:wheel "$LOOSE_BIN/yuzu-session-helper"
+    chmod -N "$LOOSE_BIN/yuzu-session-helper"
+    chmod go-w "$LOOSE_BIN/yuzu-session-helper"
     harden_managed_plugins "$MANIFEST"
 fi
+# The helper's LaunchAgent plist is root-owned on both lanes (the bundle's helper is covered by $APP above).
+chown root:wheel "$HELPER_PLIST"
+chmod -N "$HELPER_PLIST"
+chmod go-w "$HELPER_PLIST"
 sync
 
 # Start decision. Only a service that was running is health-gated, and a

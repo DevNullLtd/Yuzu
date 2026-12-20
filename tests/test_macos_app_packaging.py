@@ -4032,7 +4032,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
     def test_bundle_definition_without_no_auto_update_is_refused(self) -> None:
         post = (BUILD_PKG.parent / "postinstall").read_text()
         start = post.index('if [[ "$MODE" == "bundle" ]]; then\n    chown -R root:wheel "$APP"')
-        block = post[start:post.index("fi\nsync\n", start) + 3].replace("/usr/libexec/PlistBuddy", "plist_buddy")
+        block = post[start:post.index("\nsync\n", start) + 6].replace("/usr/libexec/PlistBuddy", "plist_buddy")
         for arguments, accepted in (("--plugin-dir x --no-auto-update", True), ("--plugin-dir x", False)):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory(prefix="yuzu_test_bundle_tail_") as temporary:
                 root = Path(temporary)
@@ -4044,6 +4044,122 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                 self.assertEqual("PAST" in result.stdout, accepted)
                 if not accepted:
                     self.assertIn("lacks --no-auto-update", result.stderr)
+
+    # ── The session helper's LaunchAgent, both lanes (#10072) ─────────────────
+    @macos_userland
+    def test_helper_launch_agent_must_start_the_lanes_own_helper(self) -> None:
+        # One function checks the incoming plist for both lanes: it must be a regular file and its first
+        # program argument must be the helper this package verified for that lane.
+        bundle = "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
+        loose = "/usr/local/bin/yuzu-session-helper"
+        cases = (("bundle plist, bundle lane", bundle, bundle, None),
+                 ("loose plist, loose lane", loose, loose, None),
+                 ("loose plist, bundle lane", loose, bundle, "starts /usr/local/bin/yuzu-session-helper"),
+                 ("bundle plist, loose lane", bundle, loose, "starts /Library/Application Support"),
+                 ("missing", None, bundle, "is missing or not a regular file"),
+                 ("symlinked", "symlink", bundle, "is missing or not a regular file"),
+                 ("unreadable", "garbage", bundle, "cannot read the incoming session helper LaunchAgent plist"))
+        for name, written, expected, refusal in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="yuzu_test_helper_plist_") as temporary:
+                root = Path(temporary)
+                (root / "LaunchAgents").mkdir()
+                incoming = root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist"
+                if written == "symlink":
+                    (root / "real.plist").write_bytes(plistlib.dumps({"ProgramArguments": [bundle]}))
+                    incoming.symlink_to(root / "real.plist")
+                elif written == "garbage":
+                    incoming.write_text("not a plist")
+                elif written is not None:
+                    incoming.write_bytes(plistlib.dumps({"ProgramArguments": [written]}))
+                # The harness rewrites /usr/local to the fixture, so the expectation is passed the same way.
+                result = self._installer_harness(root, "postinstall", ("require_helper_launch_agent",),
+                                                 f'require_helper_launch_agent "{expected}"\necho ACCEPTED\n',
+                                                 plist="real")
+                self.assertEqual(result.returncode == 0, refusal is None, result.stderr)
+                self.assertEqual("ACCEPTED" in result.stdout, refusal is None)
+                if refusal:
+                    self.assertIn(refusal, result.stderr)
+
+    @posix_shell
+    def test_postinstall_requires_the_helper_before_stopping_the_agent(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        stop = post.index("\nrequire_stopped\n")
+        for line in ('[[ -x "$INCOMING_APP/Contents/MacOS/yuzu-session-helper" ]]',
+                     'require_helper_launch_agent "$APP/Contents/MacOS/yuzu-session-helper" || exit 1',
+                     'require_helper_launch_agent "$LOOSE_BIN/yuzu-session-helper" || exit 1'):
+            self.assertIn(line, post)
+            self.assertLess(post.index(line), stop, line)
+
+    @posix_shell
+    def test_promotion_moves_the_helper_plist_on_both_lanes(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        start = post.index('rm -f "$LOOSE_BIN/yuzu-session-helper"\nif [[ "$MODE" == "bundle" ]]; then')
+        end = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start) + len('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n')
+        block = post[start:end]
+        for mode in ("bundle", "loose"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="yuzu_test_promote_helper_") as temporary:
+                root = Path(temporary)
+                for folder in ("ul/bin", "LaunchAgents", "app/.YuzuAgent.incoming.app", "ul/lib/yuzu"):
+                    (root / folder).mkdir(parents=True)
+                (root / "ul/bin/yuzu-session-helper").write_text("previous loose helper")
+                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("previous plist")
+                (root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").write_text("incoming plist")
+                (root / "ul/bin/.yuzu-agent.incoming").write_text("agent")
+                (root / "ul/bin/.yuzu-session-helper.incoming").write_text("incoming helper")
+                (root / "ul/lib/yuzu/.bundle-contents.incoming.zip").write_text("archive")
+                result = self._installer_harness(root, "postinstall", (), block + "echo PROMOTED\n",
+                                                 stubs=f"MODE={mode}\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plist = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                self.assertEqual(plist.read_text(), "incoming plist")
+                self.assertFalse((root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").exists())
+                helper = root / "ul/bin/yuzu-session-helper"
+                # The loose helper binary exists only after a loose promotion.
+                self.assertEqual(helper.read_text() if helper.exists() else None,
+                                 "incoming helper" if mode == "loose" else None)
+
+    @posix_shell
+    def test_helper_launch_agent_is_root_owned_on_both_lanes(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        start = post.index('if [[ "$MODE" == "bundle" ]]; then\n    chown -R root:wheel "$APP"')
+        block = post[start:post.index("\nsync\n", start) + 6].replace("/usr/libexec/PlistBuddy", "plist_buddy")
+        for mode in ("bundle", "loose"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="yuzu_test_helper_owner_") as temporary:
+                root = Path(temporary)
+                (root / "app/YuzuAgent.app").mkdir(parents=True)
+                stubs = ('chmod() { echo "chmod $*" >> "$CALLS"; }\nchown() { echo "chown $*" >> "$CALLS"; }\n'
+                         'harden_managed_plugins() { :; }\n'
+                         'plist_buddy() { printf "Array {\\n    --no-auto-update\\n}\\n"; }\n'
+                         f'CALLS="{root}/calls"; MODE={mode}\n')
+                result = self._installer_harness(root, "postinstall", (), block + "echo PAST\n", stubs=stubs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (root / "calls").read_text().splitlines()
+                plist = str(root / "LaunchAgents/com.yuzu.session-helper.plist")
+                self.assertEqual([call for call in calls if call.endswith(plist) or call.endswith(plist + " ")],
+                                 [f"chown root:wheel {plist}", f"chmod -N {plist}", f"chmod go-w {plist}"])
+
+    @posix_shell
+    def test_uninstall_removes_the_helper_plist_after_a_bundle_install(self) -> None:
+        # A bundle install leaves no loose helper: the plist and a stale incoming one are still removed.
+        uninstall = (BUILD_PKG.parent / "uninstall.sh").read_text()
+        start = uninstall.index('rm -f "$LOOSE_BIN/yuzu-agent"')
+        block = uninstall[start:uninstall.index('\n[[ "$RECEIPT_PRESENT"', start)]
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_uninstall_bundle_plist_") as temporary:
+            root = Path(temporary)
+            for folder in ("ul/bin", "ul/lib/yuzu", "LaunchAgents", "LaunchDaemons"):
+                (root / folder).mkdir(parents=True)
+            kept = root / "LaunchAgents/com.example.other.plist"
+            kept.write_text("another vendor's agent")
+            plists = [root / "LaunchAgents/com.yuzu.session-helper.plist",
+                      root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist"]
+            for path in plists:
+                path.write_text("x")
+            result = self._installer_harness(
+                root, "uninstall.sh", (), block.replace("/Library/LaunchDaemons", str(root / "LaunchDaemons"))
+                + "\necho DONE\n", stubs='HELPER_LABEL=com.yuzu.session-helper\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([path.exists() for path in plists], [False, False])
+            self.assertTrue(kept.exists())
 
     # ── Governance con8-1: the signature setting read as CLI11 2.6 reads it ────
     CLI11_ON = ("1", "9", "t", "y", "+", "true", "TRUE", "True", "on", "yes", "enable", "42", "+3",
