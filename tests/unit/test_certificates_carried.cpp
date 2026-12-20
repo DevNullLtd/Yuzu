@@ -453,11 +453,11 @@ Walked walk_root(Tree& tree, const std::string& root = "/r") {
 }
 
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 bool has_gap(const std::vector<cd::SourceStatus>& gaps, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 /// Every read after the first (the sniff) stays out of the image's code, and the reads together stay small.
@@ -953,8 +953,8 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK(r.stop() == cd::detail::RangeStop::budget);
         CHECK(refused.empty());
         const cd::SourceStatus gap = cd::detail::range_gap(r);
-        CHECK(gap.state == "partial");
-        CHECK(gap.reason == "walk_budget");
+        CHECK(gap.state == cd::CoverageState::partial);
+        CHECK(gap.reason.view() == "walk_budget");
     }
     SECTION("bytes: one read past what is left is refused whole, whatever came before") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
@@ -969,7 +969,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK(r.stop() == cd::detail::RangeStop::none);
         CHECK_FALSE(r.read_into(4096, 1, out));
         CHECK(r.stop() == cd::detail::RangeStop::budget);
-        CHECK(cd::detail::range_gap(r).reason == "walk_budget");
+        CHECK(cd::detail::range_gap(r).reason.view() == "walk_budget");
     }
     SECTION("once a read ended short every later read answers nothing") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
@@ -1235,13 +1235,13 @@ TEST_CASE("carried sniff: a PE and a Mach-O image are images and never a hit for
     CHECK_FALSE(scan::sniff_hit(java_class));
 }
 
-TEST_CASE("carried sniff: an image under the name of a certificate file is unsupported, and a text file named like an image says nothing",
+TEST_CASE("carried sniff: an image under the name of a certificate file is a format_unsupported gap, and a text file named like an image says nothing",
           "[certificates_carried][sniff]") {
     const Image pe = build_pe(kBlob, 1024);
     Bytes held = pe.bytes;
     const cd::ParsedFile parsed = scan::parse_scan_file("odd.pem", held);
     CHECK(parsed.objects.empty());
-    CHECK(has_gap(parsed.gaps, "unsupported", "format_unsupported"));
+    CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     Tree tree;
     tree.files["/r/notes.exe"] = "just text, no image";
     const Walked w = walk_scan(tree);
@@ -1299,13 +1299,13 @@ TEST_CASE("carried roles: the zero padding of a PE table entry is not read as a 
     }
     SECTION("a Mach-O blob is read as it is: one trailing zero byte is still the gap") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob, budget);
         CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     }
     SECTION("the same one byte after a PE blob is not") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        auto budget = yuzu::shared::cert::production_budget({}, {});
+        auto budget = yuzu::shared::cert::production_budget({});
         const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob, budget);
         CHECK(parsed.gaps.empty());
         CHECK(parsed.objects.size() == 4);
@@ -1595,11 +1595,17 @@ TEST_CASE("carried jwk: a key or an x5c entry that did not read is partial forma
     CHECK(has_gap(bad_x5c, "partial", "format_unsupported"));
     CHECK(bad_x5c.items.size() == 2); // the key and the certificate that read
 
-    Tree skipped; // the control: kty oct is the documented skip and reads complete
+    Tree skipped; // kty oct is no key this build reads: the entry is reported and the rest of the file is read
     skipped.files["/r/oct.jwks"] = jwks_of({oct, ed_jwk()});
-    const Walked clean = walk_scan(skipped);
-    CHECK(clean.gaps.empty());
-    CHECK(clean.items.size() == 1);
+    const Walked left_out = walk_scan(skipped);
+    CHECK(has_gap(left_out, "partial", "format_unsupported"));
+    CHECK(left_out.items.size() == 1);
+
+    Tree held; // the certificates an entry with no usable key holds are read
+    held.files["/r/oct_chain.jwks"] = jwks_of({"{" + member("kty", "oct") + ",\"x5c\":[" + q(kCertB64) + "]}", ed_jwk()});
+    const Walked with_chain = walk_scan(held);
+    CHECK(has_gap(with_chain, "partial", "format_unsupported"));
+    CHECK(with_chain.items.size() == 2); // the Ed25519 key and the certificate
 }
 
 TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", "[certificates_carried][jwk]") {
@@ -1607,7 +1613,7 @@ TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", 
     tree.files["/r/not.jwk"] = "this is not json";
     const Walked w = walk_scan(tree);
     CHECK(w.items.empty());
-    CHECK(has_gap(w, "unsupported", "format_unsupported"));
+    CHECK(has_gap(w, "partial", "format_unsupported"));
 }
 
 // ---- profiles ----
@@ -1733,7 +1739,7 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
         tree.files["/r/bin.mobileconfig"] = Bytes("bplist00", 8) + Bytes(64, '\0');
         const Walked w = walk_scan(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
     }
     SECTION("DER that is no SignedData") {
         tree.files["/r/bad.mobileprovision"] = Bytes("\x30\x03\x02\x01\x01", 5);
@@ -1755,7 +1761,7 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
         tree.files["/r/text.mobileconfig"] = "not a property list";
         const Walked w = walk_scan(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
     }
 }
 
@@ -1774,7 +1780,6 @@ TEST_CASE("carried profile: a property list over 1 MiB is partial format_unsuppo
     const Walked past = walk_scan(over);
     CHECK(past.items.empty());
     CHECK(has_gap(past, "partial", "format_unsupported"));
-    CHECK_FALSE(has_gap(past, "unsupported", "format_unsupported"));
 }
 
 TEST_CASE("carried profile: a payload that is no certificate is a gap, never a silent miss", "[certificates_carried][profile]") {
@@ -2191,6 +2196,28 @@ TEST_CASE("carried layers: a metadata read the stop cuts is delivered as stopped
     CHECK(whole.bytes == tree.files[file]);
 }
 
+TEST_CASE("carried layers: a metadata read the pace cut is delivered as stopped, never as a failed read",
+          "[certificates_carried][layers]") {
+    const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
+    const std::string body = "{\"Repositories\":{}}" + std::string(cd::kFileChunkBytes + cd::kFileChunkBytes / 2, ' ');
+    // the pace sleeps past the action's deadline: the stop is up when it returns, and the paced read answers `busy` at once
+    const auto run = [&](std::size_t pace_at) {
+        Tree tree;
+        as_root(tree);
+        tree.files[file] = body;
+        bool stop_now = false;
+        std::size_t paces = 0;
+        cd::FileLeg raw = tree.leg();
+        raw.stop = [&stop_now] { return stop_now; };
+        const cd::FileLeg leg = cd::paced(raw, [&] { stop_now = ++paces == pace_at; });
+        const layers::StoreFs fs = scan::layer_store_fs(leg, [&stop_now] { return stop_now; });
+        return fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state;
+    };
+    CHECK(run(1) == layers::ReadState::stopped); // the first chunk call of the first read
+    CHECK(run(3) == layers::ReadState::stopped); // the first chunk call of the second read, which compares the file
+    CHECK(run(0) == layers::ReadState::ok);      // the control: the pace never cuts
+}
+
 TEST_CASE("carried layers: a metadata file of several chunk calls is read twice and compared (ADR-3010 D10f)",
           "[certificates_carried][layers]") {
     const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
@@ -2455,7 +2482,7 @@ TEST_CASE("carried layers: a metadata file that changed between its two reads is
     const Walked changed = walk_store(tree);
     CHECK(first_chunks >= 2);
     CHECK(std::ranges::any_of(changed.gaps, [](const cd::SourceStatus& g) {
-        return g.state == "partial" && g.reason == "store_changed_during_read";
+        return g.state == cd::CoverageState::partial && g.reason.view() == "store_changed_during_read";
     }));
     // the file is not used: no tag reaches a layer, and the layers the rest of the metadata names are still read
     for (const cd::Item& item : changed.items)
@@ -2748,9 +2775,9 @@ TEST_CASE("carried layers: the container stores are one row of their own on macO
     CHECK(source.kind == "file");
     const cd::Chunk chunk = source.read("", 256, 1u << 20);
     CHECK_FALSE(chunk.ok);
-    CHECK(chunk.failure.state == "unsupported");
-    CHECK(chunk.failure.reason == "not_supported_here");
-    CHECK(cd::known_reason(chunk.failure.reason));
+    CHECK(chunk.failure.state == cd::CoverageState::unsupported);
+    CHECK(chunk.failure.reason.view() == "not_supported_here");
+    CHECK(cd::known_reason(chunk.failure.reason.view()));
     std::vector<cd::Source> plan;
     plan.push_back(source);
     CHECK(coverage_row_has(rows_of(std::move(plan)), "|scan:container_layers|file|unsupported|not_supported_here|"));

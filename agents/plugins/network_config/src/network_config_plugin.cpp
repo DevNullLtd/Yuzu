@@ -24,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits> // std::remove_pointer_t (Windows module owner)
 
 #include "network_config_parsers.hpp"
 #include "network_config_routes_legs.hpp" // `routes` per-OS legs (own TUs)
@@ -63,6 +64,7 @@
 #include <net/if.h>
 #include <net/if_dl.h>  // sockaddr_dl — getifaddrs' AF_LINK entries (adapters MAC)
 #include <net/if_media.h>
+#include <net/if_types.h> // IFT_* — the kind of an adapter
 #include <net/route.h>  // NET_RT_DUMP / RTF_GATEWAY — default-route sysctl (ip_addresses)
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -116,6 +118,16 @@
 namespace {
 
 #if defined(__APPLE__)
+static_assert(yuzu::network_config::kIftOther == IFT_OTHER);
+static_assert(yuzu::network_config::kIftEther == IFT_ETHER);
+static_assert(yuzu::network_config::kIftPpp == IFT_PPP);
+static_assert(yuzu::network_config::kIftLoop == IFT_LOOP);
+static_assert(yuzu::network_config::kIftGif == IFT_GIF);
+static_assert(yuzu::network_config::kIftStf == IFT_STF);
+static_assert(yuzu::network_config::kIftL2vlan == IFT_L2VLAN);
+static_assert(yuzu::network_config::kIftIeee8023adLag == IFT_IEEE8023ADLAG);
+static_assert(yuzu::network_config::kIftBridge == IFT_BRIDGE);
+
 // Real link speed via SIOCGIFMEDIA (a single ioctl on a throwaway datagram
 // socket — no framework). Only Ethernet media subtypes are decoded to a
 // numeric Mbps; Wi-Fi, virtual interfaces, or an ioctl failure/inactive link
@@ -377,7 +389,17 @@ struct WNetEnumCloser {
 };
 using WNetEnumHandle = std::unique_ptr<void, WNetEnumCloser>;
 
+// Owner of a module loaded with LoadLibraryExW (dnsapi.dll for dns_cache).
+struct FreeLibraryDeleter {
+    void operator()(HMODULE m) const noexcept { FreeLibrary(m); }
+};
+using ModuleHandle = std::unique_ptr<std::remove_pointer_t<HMODULE>, FreeLibraryDeleter>;
+
+static_assert(yuzu::network_config::kIfTypeEthernetCsmacd == IF_TYPE_ETHERNET_CSMACD);
+static_assert(yuzu::network_config::kIfTypePpp == IF_TYPE_PPP);
 static_assert(yuzu::network_config::kIfTypeSoftwareLoopback == IF_TYPE_SOFTWARE_LOOPBACK);
+static_assert(yuzu::network_config::kIfTypePropVirtual == IF_TYPE_PROP_VIRTUAL);
+static_assert(yuzu::network_config::kIfTypeIeee80211 == IF_TYPE_IEEE80211);
 static_assert(yuzu::network_config::kIfTypeTunnel == IF_TYPE_TUNNEL);
 static_assert(yuzu::network_config::kIfOperStatusUp == static_cast<std::uint32_t>(IfOperStatusUp));
 
@@ -387,6 +409,9 @@ int write_adapter_list_rows(yuzu::CommandContext& ctx,
                                 const yuzu::agent::win::AdapterList&)) {
     const auto list = yuzu::agent::win::read_adapters(yuzu::agent::win::kAdapterListDeadline);
     yuzu::agent::forward_bounded_failure(ctx, list.status, "network_config:adapter_list");
+    if (yuzu::network_config::emit_adapter_list_failure(ctx, list))
+        spdlog::warn("network_config: the OS refused the adapter list (win32 error {})",
+                     list.win_error);
     const auto out = build(list);
     for (const auto& row : out.rows)
         ctx.write_output(row);
@@ -770,8 +795,9 @@ int do_adapters(yuzu::CommandContext& ctx) {
         const std::string mac = rec.mac.empty() ? "-" : rec.mac;
         // OPERATIONAL state, not the IFF_UP administrative flag — see
         // link_status_string()'s contract in network_config_parsers.hpp.
-        ctx.write_output(std::format("adapter|{}|{}|{}|{}", rec.name, mac, speed,
-                                     yuzu::network_config::link_status_string(rec)));
+        ctx.write_output(yuzu::network_config::format_adapter_row(
+            rec.name, mac, speed, yuzu::network_config::link_status_string(rec),
+            yuzu::network_config::linux_adapter_kind(rec.arp_type, rec.info_kind)));
     }
     if (!links.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -806,6 +832,7 @@ int do_adapters(yuzu::CommandContext& ctx) {
     std::vector<std::string> order;
     std::map<std::string, std::string> mac_by_name;
     std::map<std::string, bool> up_by_name;
+    std::map<std::string, std::uint8_t> type_by_name; // interface type (ifi_type) per name
     for (auto* p = head; p != nullptr; p = p->ifa_next) {
         if (!p->ifa_name)
             continue;
@@ -831,6 +858,16 @@ int do_adapters(yuzu::CommandContext& ctx) {
             const auto sa_len = static_cast<std::size_t>(p->ifa_addr->sa_len);
             struct sockaddr_dl sdl {};
             std::memcpy(&sdl, raw, std::min(sizeof(sdl), sa_len));
+            // The interface's own type (IFT_BRIDGE for a bridge) is the first byte of the
+            // entry's if_data. sdl_type is the link-layer address type, which reads IFT_ETHER for
+            // a bridge, so it is the type only when the entry carries no if_data.
+            std::uint8_t if_type = sdl.sdl_type;
+            if (p->ifa_data != nullptr)
+                std::memcpy(&if_type,
+                            static_cast<const unsigned char*>(p->ifa_data) +
+                                offsetof(struct if_data, ifi_type),
+                            sizeof(if_type));
+            type_by_name[name] = if_type;
             const std::size_t needed = offsetof(struct sockaddr_dl, sdl_data) +
                                        static_cast<std::size_t>(sdl.sdl_nlen) +
                                        static_cast<std::size_t>(sdl.sdl_alen);
@@ -846,8 +883,14 @@ int do_adapters(yuzu::CommandContext& ctx) {
         auto mac_it = mac_by_name.find(name);
         const std::string mac =
             (mac_it != mac_by_name.end() && !mac_it->second.empty()) ? mac_it->second : "-";
-        ctx.write_output(std::format("adapter|{}|{}|{}|{}", name, mac, mac_link_speed_mbps(name),
-                                     up_by_name[name] ? "up" : "down"));
+        // An interface with no link-layer entry has no declared type: other.
+        const auto type_it = type_by_name.find(name);
+        const auto kind = type_it == type_by_name.end()
+                              ? yuzu::network_config::AdapterKind::other
+                              : yuzu::network_config::macos_adapter_kind(type_it->second, name);
+        ctx.write_output(yuzu::network_config::format_adapter_row(
+            name, mac, std::to_string(mac_link_speed_mbps(name)),
+            up_by_name[name] ? "up" : "down", kind));
     }
 #endif
     return rc;
@@ -902,8 +945,8 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
             continue;
         if (rec.address == "127.0.0.1" || rec.address == "::1")
             continue;
-        ctx.write_output(std::format("ip|{}|{}|{}|{}", name, rec.address,
-                                     static_cast<unsigned int>(rec.prefix_len), default_gw));
+        ctx.write_output(yuzu::network_config::format_ip_row(
+            name, rec.address, static_cast<unsigned int>(rec.prefix_len), default_gw));
     }
     if (!links.ok || !addrs.ok || !route.ok) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -975,7 +1018,8 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
                                      static_cast<std::size_t>(p->ifa_netmask->sa_len)));
                 prefix = yuzu::network_config::ipv4_prefix_length(ntohl(mask.sin_addr.s_addr));
             }
-            ctx.write_output(std::format("ip|{}|{}|{}|{}", name, text_buf, prefix, default_gw));
+            ctx.write_output(
+                yuzu::network_config::format_ip_row(name, text_buf, prefix, default_gw));
         } else if (p->ifa_addr->sa_family == AF_INET6) {
             struct sockaddr_in6 sin6 {};
             std::memcpy(&sin6, p->ifa_addr,
@@ -994,7 +1038,8 @@ int do_ip_addresses(yuzu::CommandContext& ctx) {
             const auto pct = addr.find('%');
             if (pct != std::string::npos)
                 addr = addr.substr(0, pct);
-            ctx.write_output(std::format("ip|{}|{}|{}|{}", name, addr, prefix, default_gw));
+            ctx.write_output(
+                yuzu::network_config::format_ip_row(name, addr, prefix, default_gw));
         }
     }
 #endif
@@ -1014,9 +1059,12 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
         std::string line;
         while (std::getline(resolv, line)) {
             if (line.starts_with("nameserver ")) {
-                auto server = line.substr(11);
+                const auto first = line.find_first_not_of(" \t", 11);
+                const auto last = line.find_last_not_of(" \t\r");
+                const auto server =
+                    first == std::string::npos ? std::string{} : line.substr(first, last - first + 1);
                 auto type = (server.find(':') != std::string::npos) ? "IPv6" : "IPv4";
-                ctx.write_output(std::format("dns|system|{}|{}", server, type));
+                ctx.write_output(yuzu::network_config::format_dns_row("system", server, type));
             }
         }
     } else {
@@ -1080,7 +1128,7 @@ int do_dns_servers(yuzu::CommandContext& ctx) {
         }
         for (const auto& server : yuzu::network_config::union_dns_servers(server_groups)) {
             auto type = (server.find(':') != std::string::npos) ? "IPv6" : "IPv4";
-            ctx.write_output(std::format("dns|system|{}|{}", server, type));
+            ctx.write_output(yuzu::network_config::format_dns_row("system", server, type));
         }
     } else {
         // The store could not be opened — zero rows here would otherwise be
@@ -1661,8 +1709,8 @@ private:
             std::string ip = ip_string(row.Address);
             if (ip.empty())
                 continue; // address failed to format — skip defensively
-            ctx.write_output(std::format(
-                "arp|{}|{}|{}|{}", iface_name(row.InterfaceLuid, row.InterfaceIndex), ip,
+            ctx.write_output(yuzu::network_config::format_arp_row(
+                iface_name(row.InterfaceLuid, row.InterfaceIndex), ip,
                 mac_string(row.PhysicalAddress, row.PhysicalAddressLength),
                 state_to_type(row.State)));
             ++emitted;
@@ -1702,7 +1750,8 @@ private:
         for (const auto& e : entries) {
             if (emitted >= kArpEntryCap)
                 break;
-            ctx.write_output(std::format("arp|{}|{}|{}|{}", e.iface, e.ip, e.mac, e.type));
+            ctx.write_output(
+                yuzu::network_config::format_arp_row(e.iface, e.ip, e.mac, e.type));
             ++emitted;
         }
         if (entries.size() > kArpEntryCap) {
@@ -1743,7 +1792,7 @@ private:
         std::vector<std::string> lines;
         lines.reserve(parsed.records.size());
         for (const auto& rec : parsed.records)
-            lines.push_back(std::format("arp|-|{}|{}|-", rec.ip, rec.mac));
+            lines.push_back(yuzu::network_config::format_arp_row("-", rec.ip, rec.mac, "-"));
         const auto deduped = yuzu::network_config::dedupe_preserve_order(lines);
         std::size_t emitted = 0;
         for (const auto& line : deduped) {
@@ -1772,25 +1821,27 @@ private:
         // Dynamically load DnsGetCacheDataTable from dnsapi.dll
         using DnsGetCacheDataTableFn = BOOL(WINAPI*)(yuzu::shared::DnsCacheNode**);
 
-        auto hDnsApi = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!hDnsApi) {
-            ctx.write_output("dns_cache|not_available|dnsapi.dll not found");
+        // The module owner is declared straight after the load, in the outer scope, so the table
+        // owner below is destroyed first and the module is still loaded when it frees the list.
+        ModuleHandle dnsapi(LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+        if (!dnsapi) {
+            yuzu::network_config::emit_windows_dns_cache_failure(
+                ctx, yuzu::network_config::WindowsDnsCacheFailure::dnsapi_missing);
             return 0;
         }
 
         auto pFunc = reinterpret_cast<DnsGetCacheDataTableFn>(
-            reinterpret_cast<void*>(GetProcAddress(hDnsApi, "DnsGetCacheDataTable")));
+            reinterpret_cast<void*>(GetProcAddress(dnsapi.get(), "DnsGetCacheDataTable")));
         if (!pFunc) {
-            FreeLibrary(hDnsApi);
-            ctx.write_output("dns_cache|not_available|DnsGetCacheDataTable not found");
+            yuzu::network_config::emit_windows_dns_cache_failure(
+                ctx, yuzu::network_config::WindowsDnsCacheFailure::export_missing);
             return 0;
         }
 
         {
             // The list is caller-owned (F64): the owner frees every node + name on scope exit,
-            // including when write_output/from_wide throws. It must be destroyed BEFORE
-            // FreeLibrary below, which it is (inner scope).
-            yuzu::shared::DnsCacheTableOwner table(hDnsApi);
+            // including when write_output/from_wide throws.
+            yuzu::shared::DnsCacheTableOwner table(dnsapi.get());
             if (pFunc(table.out())) {
                 int count = 0;
                 std::size_t nodes = 0;
@@ -1821,7 +1872,8 @@ private:
                             type = "SRV";
                             break;
                         }
-                        ctx.write_output(std::format("cache_entry|{}|{}|0|", name, type));
+                        ctx.write_output(
+                            yuzu::network_config::format_cache_entry_row(name, type));
                         ++count;
                     }
                 }
@@ -1829,10 +1881,10 @@ private:
                     ctx.write_output("dns_cache|empty");
                 }
             } else {
-                ctx.write_output("dns_cache|not_available|query failed");
+                yuzu::network_config::emit_windows_dns_cache_failure(
+                    ctx, yuzu::network_config::WindowsDnsCacheFailure::query_failed);
             }
         }
-        FreeLibrary(hDnsApi);
 
 #elif defined(__linux__)
         // Direct argv via the bounded runner (ADR-3002 rung 2) — no `/bin/sh
@@ -1850,7 +1902,7 @@ private:
                 int emitted = 0;
                 for (const auto& line :
                     yuzu::network_config::parse_resolvectl_cache_lines(res.output)) {
-                    ctx.write_output(std::format("cache_entry|{}", line));
+                    ctx.write_output(yuzu::network_config::format_cache_line_row(line));
                     ++emitted;
                 }
                 // Only claim the action if something was actually reported.
@@ -1882,7 +1934,7 @@ private:
                 auto lines = yuzu::network_config::parse_systemd_resolve_stats_lines(res.output);
                 if (!lines.empty()) {
                     for (const auto& line : lines)
-                        ctx.write_output(std::format("dns_stats|{}", line));
+                        ctx.write_output(yuzu::network_config::format_dns_stats_row(line));
                     return 0;
                 }
             }

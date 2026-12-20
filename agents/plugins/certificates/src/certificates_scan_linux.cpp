@@ -25,7 +25,7 @@ constexpr std::size_t kPasswdCap = 4u * 1024 * 1024;
 ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& /*facts*/) {
     // The local users: /etc/passwd through the bounded content read (a regular file, never a link), whole or not at all.
     const cd::SmallFileRead passwd = cd::read_small_file("/etc/passwd", kPasswdCap, cd::bounded_chunk_reader({}),
-                                                         [] { return std::chrono::steady_clock::now(); });
+                                                         [] { return std::chrono::steady_clock::now(); }, ctx.stop);
     ScanInputs in;
     in.os = fsr::Os::linux_os;
     in.network_mounts = yuzu::shared::fs_walk::read_strict_network_mounts(kMountTableCap);

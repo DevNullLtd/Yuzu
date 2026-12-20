@@ -974,7 +974,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `device.network_config.adapters` | adapters | Q | WLM | *(none)* | name:string, mac:string, speed_mbps:int64, status:string |
+| `device.network_config.adapters` | adapters | Q | WLM | *(none)* | name:string, mac:string, speed_mbps:int64, status:string, kind:string |
 | `device.network_config.ip_addresses` | ip_addresses | Q | WLM | *(none)* | adapter:string, address:string, prefix_length:int32, gateway:string |
 | `device.network_config.dns_servers` | dns_servers | Q | WLM | *(none)* | adapter:string, server:string, type:string |
 | `device.network_config.proxy` | proxy | Q | WLM | *(none)* | proxy_type:string, proxy_address:string, bypass:string |

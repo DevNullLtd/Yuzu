@@ -566,14 +566,11 @@ void RbacStore::seed_defaults() {
          "ON CONFLICT (key) DO NOTHING");
 
     // Securable types.
-    const std::array<std::string_view, 40> types = {
-        "Infrastructure",  "UserManagement",  "InstructionDefinition",
-        "InstructionSet",  "Execution",       "Schedule",
-        "Approval",        "Tag",             "AuditLog",
-        "Response",        "ManagementGroup", "ApiToken",
-        "Security",        "Policy",          "DeviceToken",
-        "SoftwareDeployment", "License",      "FileRetrieval",
-        "GuaranteedState", "Inventory",       "AccessReview",
+    const std::array<std::string_view, 41> types = {
+        "Infrastructure", "UserManagement", "InstructionDefinition", "InstructionSet", "Execution",
+        "Schedule", "Approval", "Tag", "AuditLog", "Response", "ManagementGroup", "ApiToken",
+        "Security", "Policy", "DeviceToken", "SoftwareDeployment", "License", "FileRetrieval",
+        "GuaranteedState", "Inventory", "AccessReview",
         // #2376 (task A) — engine-principal INVENTORY + grant-graph reads
         // (list/get engine principals, list their fleet-wide roles) cut away
         // from the over-broad Security:Read, which also gates unrelated
@@ -586,9 +583,9 @@ void RbacStore::seed_defaults() {
         "SoftwareLicensing", "EnginePrincipal",
         // PR1.5/1.6 (ADR-3005/ADR-3004 operator surface): the plugin
         // config/secret/kill-switch plane and the upload-grant lifecycle.
-        "PluginConfig",   // plugin kill-switch config (PluginConfig:Write)
-        "PluginSecret",   // plugin secret material — never Operator-readable
-        "UploadGrant",    // upload-grant mint/revoke lifecycle
+        "PluginConfig", // plugin kill-switch config (PluginConfig:Write)
+        "PluginSecret", // plugin secret material — never Operator-readable
+        "UploadGrant",  // upload-grant mint/revoke lifecycle
         // Wave 6 W1B: power_health's set_power_plan (the plugin's only
         // mutating action). Administrator-only via the CRUD loop below —
         // same PluginConfig/UploadGrant precedent, deliberately absent from
@@ -690,8 +687,13 @@ void RbacStore::seed_defaults() {
         // Administrator loop below grants every operation (Read, Write and Delete are consumed)
         // and NO other role is seeded; a custom role may be granted it. `Read` is in the topology
         // floor, so an RBAC-off install stays admin-only.
-        "OutboundConnection"
-    };
+        "OutboundConnection",
+        // Outbound requests (PR 1.8): submit (Execute) and read (Read) of the requests the sender
+        // delivers. Write is for the cancel and resolve routes of a later release; nothing
+        // consumes it yet. The Administrator loop below grants every operation and NO other role
+        // is seeded; a custom role may be granted it. `Read` is in the topology floor, so an
+        // RBAC-off install stays admin-only.
+        "OutboundRequest"};
     for (auto t : types)
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "
              "ON CONFLICT (name) DO NOTHING",

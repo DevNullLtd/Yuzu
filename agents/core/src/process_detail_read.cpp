@@ -9,8 +9,10 @@
 
 #include <yuzu/agent/process_detail_read.hpp>
 
+#include "bounded_run.hpp"
 #include "process_detail_read_seam.hpp"
-#include "win_bounded_run.hpp"
+
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 
 #include <cstddef>
 #include <cstdint>
@@ -49,9 +51,10 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one listing in flight.
-SingleFlightSlot& g_process_detail_slot = win::detail::new_slot();
+SingleFlightSlot& g_process_detail_slot = bounded_run::new_slot();
 
 namespace sh = yuzu::shared;
+using bounded_run::failed_errno;
 
 #if defined(_WIN32)
 
@@ -181,9 +184,6 @@ static_assert(sh::kMacCpuX86 == CPU_TYPE_X86);
 static_assert(sh::kMacCpuX86_64 == CPU_TYPE_X86_64);
 static_assert(sh::kMacCpuArm == CPU_TYPE_ARM);
 static_assert(sh::kMacCpuArm64 == CPU_TYPE_ARM64);
-
-/// errno of a libproc call that failed or answered short; EIO when it set none.
-int failed_errno() { return errno != 0 ? errno : EIO; }
 
 void copy_bsd_info(const proc_bsdinfo& info, sh::MacBsd& out) {
     out.ppid = info.pbi_ppid;
@@ -365,7 +365,7 @@ sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
 // returns. A reader that throws answers a completed read that is not a listing: fault exception.
 ProcessDetailRead run(std::chrono::milliseconds deadline,
                       std::function<sh::ProcessDetailList()> reader) {
-    return win::detail::run_bounded_read<ProcessDetailRead>(
+    return bounded_run::run_bounded_read<ProcessDetailRead>(
         g_process_detail_slot, deadline, "process_detail", [owned = std::move(reader)] {
             ProcessDetailRead out;
             try {

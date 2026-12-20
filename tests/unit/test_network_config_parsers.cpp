@@ -398,7 +398,10 @@ void append_rtattr(std::vector<unsigned char>& buf, unsigned short type, const v
 std::vector<unsigned char> build_link_message(std::uint32_t seq, int index, const char* name,
                                               const unsigned char* mac, bool up,
                                               int oper_state = IF_OPER_UP,
-                                              std::size_t mac_len = 6) {
+                                              std::size_t mac_len = 6,
+                                              const char* info_kind = nullptr,
+                                              unsigned short arp_type = 1, // ARPHRD_ETHER
+                                              bool lower_up = false) {
     std::vector<unsigned char> buf;
     struct nlmsghdr nlh {};
     nlh.nlmsg_type = RTM_NEWLINK;
@@ -408,9 +411,10 @@ std::vector<unsigned char> build_link_message(std::uint32_t seq, int index, cons
 
     struct ifinfomsg ifi {};
     ifi.ifi_family = AF_UNSPEC;
-    ifi.ifi_type = 1; // ARPHRD_ETHER
+    ifi.ifi_type = arp_type;
     ifi.ifi_index = index;
-    ifi.ifi_flags = up ? static_cast<unsigned int>(IFF_UP) : 0u;
+    ifi.ifi_flags = (up ? static_cast<unsigned int>(IFF_UP) : 0u) |
+                    (lower_up ? static_cast<unsigned int>(IFF_LOWER_UP) : 0u);
     append_bytes(buf, &ifi, sizeof(ifi));
 
     append_rtattr(buf, IFLA_IFNAME, name, std::strlen(name) + 1);
@@ -419,6 +423,11 @@ std::vector<unsigned char> build_link_message(std::uint32_t seq, int index, cons
     if (oper_state >= 0) {
         const auto st = static_cast<unsigned char>(oper_state);
         append_rtattr(buf, IFLA_OPERSTATE, &st, 1);
+    }
+    if (info_kind) {
+        std::vector<unsigned char> inner;
+        append_rtattr(inner, IFLA_INFO_KIND, info_kind, std::strlen(info_kind) + 1);
+        append_rtattr(buf, IFLA_LINKINFO, inner.data(), inner.size());
     }
 
     auto* hdr = reinterpret_cast<struct nlmsghdr*>(buf.data());
@@ -551,30 +560,100 @@ TEST_CASE("parse_rtnetlink_link_chunk records IFLA_OPERSTATE separately from IFF
     CHECK(std::string{link_status_string(parsed.records[0])} == "down");
 }
 
-TEST_CASE("link_status_string reports up only for IF_OPER_UP", "[network_config][rtnetlink]") {
+// One link message followed by NLMSG_DONE, decoded; the first record.
+namespace {
+RtLinkRecord decode_one_link(std::vector<unsigned char> msg) {
+    const auto done = build_done_message(1);
+    msg.insert(msg.end(), done.begin(), done.end());
+    const auto parsed = parse_rtnetlink_link_chunk(std::span{msg}, 1);
+    REQUIRE(parsed.records.size() == 1);
+    return parsed.records[0];
+}
+} // namespace
+
+TEST_CASE("parse_rtnetlink_link_chunk decodes ifi_type, IFF_LOWER_UP and IFLA_INFO_KIND",
+          "[network_config][rtnetlink]") {
+    const auto wg = decode_one_link(build_link_message(1, 5, "wg0", nullptr, /*up=*/true,
+                                                       IF_OPER_UNKNOWN, 6, "wireguard",
+                                                       /*arp_type=*/65534, /*lower_up=*/true));
+    CHECK(wg.info_kind == "wireguard");
+    CHECK(wg.arp_type == 65534);
+    CHECK(wg.lower_up);
+    const auto plain = decode_one_link(build_link_message(1, 2, "eth0", nullptr, true));
+    CHECK(plain.info_kind.empty());
+    CHECK(plain.arp_type == 1);
+    CHECK_FALSE(plain.lower_up);
+}
+
+TEST_CASE("parse_rtnetlink_link_chunk bounds the nested IFLA_INFO_KIND by its payload",
+          "[network_config][rtnetlink]") {
+    // a kind with no NUL ends at the payload, not past it
+    std::vector<unsigned char> msg = build_link_message(1, 5, "x0", nullptr, true);
+    {
+        std::vector<unsigned char> inner;
+        append_rtattr(inner, IFLA_INFO_KIND, "abc", 3);
+        append_rtattr(msg, IFLA_LINKINFO, inner.data(), inner.size());
+        reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len =
+            static_cast<std::uint32_t>(msg.size());
+    }
+    CHECK(decode_one_link(msg).info_kind == "abc");
+
+    // a zero-length nested attribute leaves the kind empty
+    msg = build_link_message(1, 5, "x0", nullptr, true);
+    append_rtattr(msg, IFLA_LINKINFO, nullptr, 0);
+    reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len = static_cast<std::uint32_t>(msg.size());
+    CHECK(decode_one_link(msg).info_kind.empty());
+
+    // an inner attribute that claims more than the outer payload holds leaves the kind empty
+    msg = build_link_message(1, 5, "x0", nullptr, true);
+    {
+        std::vector<unsigned char> inner;
+        append_rtattr(inner, IFLA_INFO_KIND, "vxlan", 6);
+        reinterpret_cast<struct rtattr*>(inner.data())->rta_len = 64;
+        append_rtattr(msg, IFLA_LINKINFO, inner.data(), inner.size());
+        reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len =
+            static_cast<std::uint32_t>(msg.size());
+    }
+    CHECK(decode_one_link(msg).info_kind.empty());
+
+    // an inner attribute shorter than a header leaves the kind empty
+    msg = build_link_message(1, 5, "x0", nullptr, true);
+    {
+        const unsigned char stub[4] = {2, 0, 0, 0}; // rta_len 2 < sizeof(rtattr)
+        append_rtattr(msg, IFLA_LINKINFO, stub, sizeof(stub));
+        reinterpret_cast<struct nlmsghdr*>(msg.data())->nlmsg_len =
+            static_cast<std::uint32_t>(msg.size());
+    }
+    CHECK(decode_one_link(msg).info_kind.empty());
+}
+
+TEST_CASE("link_status_string follows the operational state", "[network_config][rtnetlink]") {
     yuzu::network_config::RtLinkRecord rec;
-    rec.up = true; // admin-up throughout: only oper_state may move the answer
+    rec.up = true; // admin-up throughout: only oper_state and the carrier may move the answer
 
     rec.oper_state = IF_OPER_UP;
     CHECK(std::string{link_status_string(rec)} == "up");
 
-    // Every other operational state mapped to "down" in the old leg, including
-    // IF_OPER_UNKNOWN, which is what tun/tap/WireGuard devices report.
-    for (int st : {IF_OPER_UNKNOWN, IF_OPER_NOTPRESENT, IF_OPER_DOWN, IF_OPER_LOWERLAYERDOWN,
-                   IF_OPER_TESTING, IF_OPER_DORMANT}) {
+    for (int st : {IF_OPER_NOTPRESENT, IF_OPER_DOWN, IF_OPER_LOWERLAYERDOWN, IF_OPER_TESTING,
+                   IF_OPER_DORMANT}) {
         rec.oper_state = st;
+        rec.lower_up = true; // the carrier does not lift a known non-up state
         CHECK(std::string{link_status_string(rec)} == "down");
     }
 
-    // Attribute ABSENT (oper_state == -1) is a different case from an
-    // ATTACHED IF_OPER_UNKNOWN value (0), tested above. The kernel always
-    // attaches IFLA_OPERSTATE in practice, so this is defensive: the old
-    // leg's `status` variable kept its own initialiser, "unknown", when no
-    // `state` token appeared at all -- link_status_string matches that
-    // initialiser exactly, not the administrative flag and not a fabricated
-    // "down" (see the CLA-9 finding: an earlier version of this function and
-    // this test both asserted "down" here on an unverified claim about how
-    // iproute2 renders a missing attribute).
+    // IF_OPER_UNKNOWN (tun, tap, WireGuard): up with IFF_UP and IFF_LOWER_UP, down otherwise.
+    rec.oper_state = IF_OPER_UNKNOWN;
+    rec.up = true;
+    rec.lower_up = true;
+    CHECK(std::string{link_status_string(rec)} == "up");
+    rec.lower_up = false;
+    CHECK(std::string{link_status_string(rec)} == "down");
+    rec.up = false;
+    rec.lower_up = true;
+    CHECK(std::string{link_status_string(rec)} == "down");
+
+    // An absent attribute (oper_state == -1) is `unknown`, whatever the flags say.
+    rec.up = true;
     rec.oper_state = -1;
     CHECK(std::string{link_status_string(rec)} == "unknown");
 }
@@ -1251,9 +1330,13 @@ yuzu::agent::win::AdapterList windows_adapter_fixture() {
     loopback.gateways = {"127.0.0.1"};
     loopback.dns_servers = {{"127.0.0.1", 4, 0}};
 
-    Adapter tunnel = loopback;
+    Adapter tunnel; // a tunnel adapter: an eight-byte address (reads `-`), an IPv6 address and resolver
     tunnel.friendly_name = "Teredo Tunneling Pseudo-Interface";
     tunnel.if_type = 131;
+    tunnel.oper_status = 1;
+    tunnel.physical_address = {0, 0, 0, 0, 0, 0, 0, 0};
+    tunnel.unicast = {{"2001::1", 6, 64}};
+    tunnel.dns_servers = {{"2001::53", 6, 0}};
 
     Adapter ethernet;
     ethernet.friendly_name = "Ethernet";
@@ -1265,7 +1348,7 @@ yuzu::agent::win::AdapterList windows_adapter_fixture() {
     ethernet.gateways = {"", "192.0.2.1", "192.0.2.2"};
     ethernet.dns_servers = {{"192.0.2.53", 4, 0}, {"", 4, 0}, {"2001:db8::53", 6, 0}};
 
-    Adapter wifi; // down, unknown speed, an address longer than six bytes, no gateway
+    Adapter wifi; // down, unknown speed, an eight-byte address (reads `-`), no gateway
     wifi.friendly_name = "Wi-Fi";
     wifi.if_type = 71;
     wifi.oper_status = 2;
@@ -1293,14 +1376,16 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
     const auto adapters = windows_adapter_rows(list);
     CHECK(adapters.rc == 0);
     CHECK(adapters.rows == std::vector<std::string>{
-                               "adapter|Ethernet|00:00:5E:00:53:AB|1000|up",
-                               "adapter|Wi-Fi|0A:BB:CC:DD:EE:FF|18446744073709|down",
-                               "adapter|Short|-|0|up",
+                               "adapter|Teredo Tunneling Pseudo-Interface|-|0|up|tunnel",
+                               "adapter|Ethernet|00:00:5E:00:53:AB|1000|up|ethernet",
+                               "adapter|Wi-Fi|-|18446744073709|down|ethernet",
+                               "adapter|Short|-|0|up|ppp",
                            });
 
     const auto ips = windows_ip_rows(list);
     CHECK(ips.rc == 0);
     CHECK(ips.rows == std::vector<std::string>{
+                          "ip|Teredo Tunneling Pseudo-Interface|2001::1|64|-",
                           "ip|Ethernet|fe80::1|64|192.0.2.1",
                           "ip|Ethernet|192.0.2.10|24|192.0.2.1",
                           "ip|Wi-Fi|169.254.1.1|16|-",
@@ -1309,10 +1394,156 @@ TEST_CASE("windows adapter, ip and dns rows from one adapter list",
     const auto dns = windows_dns_rows(list);
     CHECK(dns.rc == 0);
     CHECK(dns.rows == std::vector<std::string>{
+                          "dns|Teredo Tunneling Pseudo-Interface|2001::53|IPv6",
                           "dns|Ethernet|192.0.2.53|IPv4",
                           "dns|Ethernet|2001:db8::53|IPv6",
                           "dns|Wi-Fi|fec0:0:0:ffff::1|IPv6",
                       });
+}
+
+TEST_CASE("linux_adapter_kind reads the driver kind first, the link type second",
+          "[network_config][linux]") {
+    constexpr unsigned short kNone = 65534; // ARPHRD_NONE
+    CHECK(linux_adapter_kind(kNone, "wireguard") == AdapterKind::vpn);
+    for (const char* k : {"xfrm", "ovpn", "vti", "vti6"})
+        CHECK(linux_adapter_kind(kNone, k) == AdapterKind::vpn);
+    CHECK(linux_adapter_kind(kNone, "tun") == AdapterKind::tunnel);
+    CHECK(linux_adapter_kind(1, "tun") == AdapterKind::virt); // a tap device
+    for (const char* k : {"gre", "gretap", "ip6gre", "ip6gretap", "ipip", "sit", "ip6tnl", "vxlan",
+                          "geneve", "erspan", "ip6erspan", "gtp", "l2tpeth", "bareudp"})
+        CHECK(linux_adapter_kind(1, k) == AdapterKind::tunnel);
+    CHECK(linux_adapter_kind(512, "ppp") == AdapterKind::ppp);
+    CHECK(linux_adapter_kind(1, "bridge") == AdapterKind::virt);
+    CHECK(linux_adapter_kind(1, "veth") == AdapterKind::virt);
+    // no driver kind: the link type decides
+    CHECK(linux_adapter_kind(1, "") == AdapterKind::ethernet);
+    CHECK(linux_adapter_kind(772, "") == AdapterKind::loopback);
+    CHECK(linux_adapter_kind(512, "") == AdapterKind::ppp);
+    for (const unsigned short t : {768, 769, 776, 778, 823})
+        CHECK(linux_adapter_kind(t, "") == AdapterKind::tunnel);
+    CHECK(linux_adapter_kind(kNone, "") == AdapterKind::other);
+}
+
+TEST_CASE("macos_adapter_kind maps the interface type, and the unit-name family for IFT_OTHER",
+          "[network_config][macos]") {
+    CHECK(macos_adapter_kind(0x18, "lo0") == AdapterKind::loopback);
+    CHECK(macos_adapter_kind(0x17, "ppp0") == AdapterKind::ppp);
+    CHECK(macos_adapter_kind(0x37, "gif0") == AdapterKind::tunnel);
+    CHECK(macos_adapter_kind(0x39, "stf0") == AdapterKind::tunnel);
+    CHECK(macos_adapter_kind(0xd1, "bridge0") == AdapterKind::virt);
+    CHECK(macos_adapter_kind(0x87, "vlan0") == AdapterKind::virt);
+    CHECK(macos_adapter_kind(0x88, "bond0") == AdapterKind::virt);
+    CHECK(macos_adapter_kind(0x6, "en0") == AdapterKind::ethernet);
+    // IFT_OTHER: the kernel's own driver family decides
+    CHECK(macos_adapter_kind(0x1, "utun4") == AdapterKind::tunnel);
+    CHECK(macos_adapter_kind(0x1, "ipsec0") == AdapterKind::vpn);
+    CHECK(macos_adapter_kind(0x1, "awdl0") == AdapterKind::other);
+    CHECK(macos_adapter_kind(0x1, "") == AdapterKind::other);
+    // a declared type is never overridden by the name
+    CHECK(macos_adapter_kind(0x6, "utun0") == AdapterKind::ethernet);
+    CHECK(macos_adapter_kind(0xff, "utun0") == AdapterKind::other);
+}
+
+TEST_CASE("windows_adapter_kind maps the declared ifType and never answers vpn",
+          "[network_config][windows]") {
+    CHECK(windows_adapter_kind(6) == AdapterKind::ethernet);
+    CHECK(windows_adapter_kind(71) == AdapterKind::ethernet);
+    CHECK(windows_adapter_kind(24) == AdapterKind::loopback);
+    CHECK(windows_adapter_kind(131) == AdapterKind::tunnel);
+    CHECK(windows_adapter_kind(23) == AdapterKind::ppp);
+    CHECK(windows_adapter_kind(53) == AdapterKind::virt);
+    CHECK(windows_adapter_kind(9999) == AdapterKind::other);
+    CHECK(adapter_kind_token(AdapterKind::virt) == "virtual");
+    for (std::uint32_t t = 0; t < 300; ++t)
+        CHECK(windows_adapter_kind(t) != AdapterKind::vpn);
+}
+
+TEST_CASE("format_windows_mac renders exactly six bytes, any other length is a dash",
+          "[network_config][windows]") {
+    CHECK(format_windows_mac({0x00, 0x00, 0x5e, 0x00, 0x53, 0xab}) == "00:00:5E:00:53:AB");
+    for (const std::size_t n : {0u, 5u, 8u, 20u})
+        CHECK(format_windows_mac(std::vector<std::uint8_t>(n, 0x11)) == "-");
+}
+
+namespace {
+
+// A result context that records the status calls a failure writer makes.
+struct RecordingCtx {
+    std::vector<std::string> rows;
+    int status_calls = 0;
+    YuzuResultStatus status = YUZU_RESULT_STATUS_UNDECLARED;
+    YuzuResultCompleteness completeness = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+    std::string provenance;
+    void write_output(std::string_view row) { rows.emplace_back(row); }
+    void set_result_status(YuzuResultStatus s, YuzuResultCompleteness c, std::string_view p = {}) {
+        ++status_calls;
+        status = s;
+        completeness = c;
+        provenance = std::string{p};
+    }
+};
+
+} // namespace
+
+TEST_CASE("emit_adapter_list_failure sets one UNAVAILABLE/PARTIAL status for a refused read only",
+          "[network_config][windows][bounded_os_call]") {
+    using yuzu::agent::BoundedStatus;
+    yuzu::agent::win::AdapterList list;
+    list.status = BoundedStatus::Completed;
+    list.win_error = 8;
+    RecordingCtx refused;
+    CHECK(emit_adapter_list_failure(refused, list));
+    CHECK(refused.status_calls == 1);
+    CHECK(refused.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(refused.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(refused.provenance == "network_config:adapter_list:win32_8");
+
+    list.win_error = 0;
+    RecordingCtx answered;
+    CHECK_FALSE(emit_adapter_list_failure(answered, list));
+    CHECK(answered.status_calls == 0);
+
+    // a read that did not complete is reported by forward_bounded_failure, not here
+    list.win_error = 8;
+    for (const auto st : {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned,
+                          BoundedStatus::Rejected}) {
+        list.status = st;
+        RecordingCtx not_completed;
+        CHECK_FALSE(emit_adapter_list_failure(not_completed, list));
+        CHECK(not_completed.status_calls == 0);
+    }
+}
+
+TEST_CASE("windows_dns_cache_failure gives each cause its sentinel row and provenance token",
+          "[network_config][windows]") {
+    using F = WindowsDnsCacheFailure;
+    CHECK(windows_dns_cache_failure(F::dnsapi_missing).row ==
+          "dns_cache|not_available|dnsapi.dll not found");
+    CHECK(windows_dns_cache_failure(F::dnsapi_missing).provenance ==
+          "network_config:dns_cache:dnsapi_missing");
+    CHECK(windows_dns_cache_failure(F::export_missing).row ==
+          "dns_cache|not_available|DnsGetCacheDataTable not found");
+    CHECK(windows_dns_cache_failure(F::export_missing).provenance ==
+          "network_config:dns_cache:export_missing");
+    CHECK(windows_dns_cache_failure(F::query_failed).row == "dns_cache|not_available|query failed");
+    CHECK(windows_dns_cache_failure(F::query_failed).provenance ==
+          "network_config:dns_cache:query_failed");
+}
+
+TEST_CASE("emit_windows_dns_cache_failure writes one sentinel row and one UNAVAILABLE/PARTIAL status",
+          "[network_config][windows]") {
+    using F = WindowsDnsCacheFailure;
+    for (const auto cause : {F::dnsapi_missing, F::export_missing, F::query_failed}) {
+        RecordingCtx ctx;
+        emit_windows_dns_cache_failure(ctx, cause);
+        const auto f = windows_dns_cache_failure(cause);
+        REQUIRE(ctx.rows.size() == 1);
+        CHECK(ctx.rows[0] == f.row);
+        CHECK(ctx.status_calls == 1);
+        CHECK(ctx.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(ctx.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(ctx.provenance == f.provenance);
+    }
 }
 
 TEST_CASE("windows row builders on an empty table and on a failed read",
@@ -1326,14 +1557,14 @@ TEST_CASE("windows row builders on an empty table and on a failed read",
         const auto adapters = windows_adapter_rows(list);
         CHECK(adapters.rc == 0);
         CHECK(adapters.rows ==
-              std::vector<std::string>{"adapter|No adapters found|-|0|unknown"});
+              std::vector<std::string>{"adapter|No adapters found|-|0|unknown|-"});
         CHECK(windows_ip_rows(list).rc == 0);
         CHECK(windows_ip_rows(list).rows.empty());
         CHECK(windows_dns_rows(list).rc == 0);
         CHECK(windows_dns_rows(list).rows.empty());
     }
 
-    const std::vector<std::string> error_row{"adapter|Error enumerating adapters|-|0|unknown"};
+    const std::vector<std::string> error_row{"adapter|Error enumerating adapters|-|0|unknown|-"};
 
     SECTION("OS error") {
         list.win_error = 87;
