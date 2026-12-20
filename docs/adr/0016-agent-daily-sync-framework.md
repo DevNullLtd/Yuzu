@@ -772,7 +772,9 @@ initiator name, target name and target portal address (an initiator name can con
 name). No column holds a CHAP user, a secret or any other credential attribute, and no leg reads
 or stores one. The `volume` and `partition` mount-point column can name an
 account or a personal label as the OS reports it, so the agent redacts such entries before sending
-(2026-11-01 entry, "Mount points (personal data)"). As of the 2026-11-04 entry at the end of this
+(2026-11-01 entry, "Mount points (personal data)"). On macOS the `volume`, `partition` and `topology`
+rows also carry the BSD names (`disk<N>`, `disk<N>s<M>`), the APFS container reference and the APFS
+container UUID: stable device identifiers, in the same tier. As of the 2026-11-04 entry at the end of this
 file (H.7), the sections are served on REST and MCP behind the audited `inventory.device.ci` read.
 
 ### 2026-11-01 — `device_ci` blob v2 (agent writer)
