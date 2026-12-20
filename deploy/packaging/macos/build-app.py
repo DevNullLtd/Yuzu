@@ -485,7 +485,38 @@ def build(args: argparse.Namespace) -> Path:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+def check_deployment_target(names: list[str]) -> int:
+    """`--check-deployment-target FILE...`: every named Mach-O carries the project's deployment target.
+
+    An Objective-C++ target is linked by the Objective-C++ linker, which the native file's link flags do
+    not reach: without `apple_objcpp_link_args` its minos becomes the SDK's version and the binary stops
+    loading on the project's macOS floor (docs/native-objcpp-conventions.md). No file named is an error,
+    never a pass.
+    """
+    if not names:
+        print("error: no binary named: name every Mach-O to check", file=sys.stderr)
+        return 2
+    failed = False
+    for name in names:
+        path = Path(name)
+        if not path.is_file():
+            print(f"FAIL: {name} is not a file", file=sys.stderr)
+            failed = True
+            continue
+        try:
+            require_macos_deployment_target([path])
+        except BundleError as error:
+            print(f"FAIL: {error}", file=sys.stderr)
+            failed = True
+            continue
+        print(f"ok: {path.name} targets macOS {', '.join(macho_deployment_targets(path))}")
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "--check-deployment-target":
+        return check_deployment_target(args_in[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True)
     parser.add_argument("--version", required=True)

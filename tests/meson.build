@@ -4081,20 +4081,21 @@ test('macOS Endpoint Security app packaging',
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
 # link needs apple_objcpp_link_args, which the loose-lane package builder does not check): agent-core,
-# the session helper and the interaction plugin. No binary named is an error, never a pass (the second
+# the session helper and the interaction plugin, checked by build-app.py's own
+# --check-deployment-target mode. No binary named is an error, never a pass (the second
 # case must fail).
 if host_machine.system() == 'darwin' and build_agent
   test('macOS deployment target of the session bridge binaries',
     _python3_test,
-    args: [files('test_macos_deployment_target.py'), yuzu_agent_core_lib, yuzu_session_helper_exe,
-           interaction_plugin_lib],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target', yuzu_agent_core_lib,
+           yuzu_session_helper_exe, interaction_plugin_lib],
     depends: [yuzu_agent_core_lib, yuzu_session_helper_exe, interaction_plugin_lib],
     suite: 'agent',
     timeout: 30,
   )
   test('macOS deployment target check refuses an empty list',
     _python3_test,
-    args: [files('test_macos_deployment_target.py')],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target'],
     should_fail: true,
     suite: 'agent',
     timeout: 30,

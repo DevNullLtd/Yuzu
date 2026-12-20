@@ -101,7 +101,7 @@ endif
 # gets none of this target's cpp_args, so the export define and the platform defines are passed again,
 # with the shared objcpp flags; and its link needs apple_objcpp_link_args, or the library's
 # LC_BUILD_VERSION minos becomes the SDK's and the agent stops loading on the project's macOS floor
-# (docs/native-objcpp-conventions.md; tests/test_macos_deployment_target.py guards it).
+# (docs/native-objcpp-conventions.md; build-app.py --check-deployment-target guards it).
 agent_core_mm_sources = []
 agent_core_objcpp_args = []
 agent_core_link_args = []
