@@ -320,6 +320,21 @@ guardian_hold_series_test_() ->
            telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => 0}, #{}),
            ?assertEqual(0, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, []))
        end},
+      %% G8E-4: the reasons are written out here, not read from the closed set, so a reason
+      %% dropped from the set (its event then counted as unknown) fails this test.
+      {"each owed-dropped reason exists at 0 after setup and its event moves its own series, not unknown",
+       fun() ->
+           C = fun(R) -> prometheus_counter:value(yuzu_gw_guardian_owed_dropped_total, [R]) end,
+           [begin
+                ?assertNotEqual(undefined, C(R)),
+                U0 = case C(<<"unknown">>) of undefined -> 0; V -> V end,
+                V0 = C(R),
+                telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1},
+                                  #{reason => binary_to_existing_atom(R, utf8)}),
+                ?assertEqual(V0 + 1, C(R)),
+                ?assertEqual(U0, case C(<<"unknown">>) of undefined -> 0; V2 -> V2 end)
+            end || R <- [<<"absent">>, <<"stale_session">>, <<"session_ended">>]]
+       end},
       {"the replay gate reason gauge exists at 0 for each of its six reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
        fun() ->
            Reasons = [<<"open">>, <<"stopping">>, <<"breaker">>, <<"no_recent_success">>,
