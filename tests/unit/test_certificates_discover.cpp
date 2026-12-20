@@ -2401,6 +2401,50 @@ TEST_CASE("discover slices: a source done before the cursor leaving the plan is 
     CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
 }
 
+TEST_CASE("discover slices: a source key the plan holds twice resumes in the twin the cursor stood in", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), c1 = store_of("c1", 3), c2 = store_of("c2", 400), d = store_of("d", 5);
+    std::vector<cd::Source> twice = {keyed("win:A", "machine", a), keyed("win:C", "machine", c1), keyed("win:C", "machine", c2),
+                                     keyed("win:D", "machine", d)};
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &twice, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto issued = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(issued);
+    REQUIRE(issued->key == "win:C");
+    REQUIRE_FALSE(issued->position.empty()); // the first slice ended inside the second C
+
+    const auto rest = finish_over(twice, first.cursor());
+    REQUIRE_FALSE(rest.empty());
+    CHECK(first.count("cert") + certs_of(rest) == 3 + 3 + 400 + 5); // every certificate once: the first C was not read again
+    CHECK(coverage_rows_of(rest, "plan") == 0);
+    CHECK(rest.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a cursor no twin's digest names restarts both twins, counted, and the run ends", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c1 = store_of("c1", 400), c2 = store_of("c2", 7), d = store_of("d", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c1),
+                                       keyed("win:D", "machine", d)};
+    std::vector<cd::Source> twice = {keyed("win:A", "machine", a), keyed("win:C", "machine", c1), keyed("win:C", "machine", c2),
+                                     keyed("win:D", "machine", d)}; // B left and a second C arrived
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto issued = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(issued);
+    REQUIRE(issued->key == "win:C");
+    REQUIRE_FALSE(issued->position.empty());
+
+    const auto rest = finish_over(twice, first.cursor());
+    REQUIRE(rest.size() > 2);
+    REQUIRE(rest.size() < 60); // a restart that repeated for ever would fill the loop's 200 slices
+    CHECK(certs_of(rest) == 400 + 7 + 5); // both C sources from their start, then D: what the first slice read is read again
+    CHECK(coverage_rows_of(rest, "plan") == 1);
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    const auto next = cd::decode_cursor(rest.front().cursor(), test_key());
+    REQUIRE(next);
+    CHECK(next->generation == issued->generation + 1); // the restart is counted
+}
+
 TEST_CASE("discover stages: they run in order and a stage's plan is built only when a slice reaches it",
           "[certificates_discover][stages]") {
     const auto req = request_of();
