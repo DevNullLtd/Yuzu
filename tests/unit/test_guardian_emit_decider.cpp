@@ -10,6 +10,7 @@
 using yuzu::agent::decide_emit;
 using yuzu::agent::EmitDeciderState;
 using yuzu::agent::EmitKind;
+using yuzu::agent::mark_told_compliant;
 
 namespace {
 using clock = std::chrono::steady_clock;
