@@ -474,12 +474,18 @@ TEST_CASE("linux estate: a /proc/swaps that is not recognised is unavailable, ne
     }
     CHECK(lx::swap_report_linux(absent()).token == "linux:swap:absent");
     CHECK(lx::swap_report_linux(absent()).outcome == est::Outcome::unavailable);
-    for (const auto& s : {denied(), failed()}) {
-        const auto r = lx::swap_report_linux(s);
-        CHECK(r.outcome == est::Outcome::unavailable);
-        CHECK(r.token == "linux:swap:read_failed");
-        CHECK(r.rows.empty());
-    }
+    const auto failed_read = lx::swap_report_linux(failed());
+    CHECK(failed_read.outcome == est::Outcome::unavailable);
+    CHECK(failed_read.token == "linux:swap:read_failed");
+    CHECK(failed_read.rows.empty());
+}
+
+TEST_CASE("linux estate: a refused /proc/swaps read is denied, never a failed read",
+          "[hardware_linux_estate]") {
+    const auto r = lx::swap_report_linux(denied());
+    CHECK(r.outcome == est::Outcome::denied);
+    CHECK(r.token == "linux:swap:denied");
+    CHECK(r.rows.empty());
 }
 
 // -- read_dmi_snapshot: the untrusted start-up copy (#6782) -----------------------------------

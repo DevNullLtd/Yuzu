@@ -75,6 +75,7 @@ inline constexpr std::string_view kTokSwapAbsent = "linux:swap:absent";
 inline constexpr std::string_view kTokSwapUnrecognised = "linux:swap:unrecognised";
 inline constexpr std::string_view kTokSwapMalformedRows = "linux:swap:malformed_rows";
 inline constexpr std::string_view kTokSwapReadFailed = "linux:swap:read_failed";
+inline constexpr std::string_view kTokSwapDenied = "linux:swap:denied";
 
 // -- the SMBIOS table ladder -----------------------------------------------------------------
 
@@ -443,6 +444,8 @@ struct SwapParse {
     using S = SysRead::Status;
     if (file.status == S::absent)
         return est::Report::failure(est::Outcome::unavailable, std::string{kTokSwapAbsent});
+    if (file.status == S::denied)
+        return est::Report::failure(est::Outcome::denied, std::string{kTokSwapDenied});
     if (file.status != S::ok)
         return est::Report::failure(est::Outcome::unavailable, std::string{kTokSwapReadFailed});
     const auto p = parse_proc_swaps(file.data);
