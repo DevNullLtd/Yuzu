@@ -104,6 +104,16 @@ MUTANTS = [
     ("24-get-query-error-not-counted", "outbound_request_store.cpp", [
         ("failure(res, \"read failed\"));\n        count_degrade(metrics_, kReasonQueryError);",
          "failure(res, \"read failed\"));")]),
+    ("25-enqueue-does-not-set-the-submit-flag", "outbound_request_store.cpp", [
+        ('"now() + make_interval(secs => $12::double precision), $13, true) "',
+         '"now() + make_interval(secs => $12::double precision), $13, false) "')]),
+    ("26-submit-clear-lowers-the-sender-flag", "outbound_request_store.cpp", [
+        ('"UPDATE outbound_request_store.request SET submit_audit_owed = false WHERE id = "',
+         '"UPDATE outbound_request_store.request SET audit_owed = false WHERE id = "')]),
+    ("27-service-never-clears-the-submit-flag", "outbound_enqueue_service.cpp", [
+        ("} else if (!outcome->existing) {", "} else if (false) {")]),
+    ("28-service-clears-the-flag-of-an-existing-request", "outbound_enqueue_service.cpp", [
+        ("} else if (!outcome->existing) {", "} else {")]),
 ]
 WIRING_MUTANTS = [
     ("21-request-store-not-reset-before-connection-store",

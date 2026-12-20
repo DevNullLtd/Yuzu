@@ -18,7 +18,9 @@ sends. There is no dashboard page. The rules of the queue are described for deve
   `OutboundRequest:Execute` like an administrator credential.
 - Over MCP, `submit_outbound_request` needs an approval ticket (supervised tier): a second
   administrator with MFA approves it. The approval covers the submit, not the send. Operator-tier
-  tokens cannot submit.
+  tokens cannot submit. A refusal known before the approval is used does not use it up; one the
+  submit makes afterwards (for example the queue filled meanwhile) does, and a retry with the same
+  caller key answers the stored request if one was made.
 
 ## Submit and read
 

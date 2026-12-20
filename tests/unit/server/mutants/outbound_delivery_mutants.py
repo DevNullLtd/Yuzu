@@ -130,7 +130,7 @@ MUTANTS = [
         ("if (spec.external_ref && (spec.to != RequestState::Delivered || spec.external_ref->empty() ||\n                              spec.external_ref->size() > kMaxExternalRefBytes))",
          "if (false)")]),
     ("27-owed-list-includes-sending-rows", "outbound_request_store.cpp", [
-        ("WHERE audit_owed AND state <> 'sending' AND ", "WHERE audit_owed AND ")]),
+        ('"state <> \'sending\' AND "', '""')]),
     ("28-owed-list-ignores-min-age", "outbound_request_store.cpp", [
         ('"updated_at <= now() - make_interval(secs => $2::double precision) ORDER BY updated_at, "',
          '"$2::double precision >= 0 ORDER BY updated_at, "')]),
@@ -138,14 +138,15 @@ MUTANTS = [
         ('ORDER BY updated_at, "\n        "id LIMIT $1::bigint"', 'ORDER BY updated_at DESC, "\n        "id LIMIT $1::bigint"')]),
     # --- the reconciler ---
     ("30-reconciler-clears-the-flag-before-the-audit-write", "outbound_audit_reconciler.cpp", [
-        ("        bool stored = false;\n        try {",
-         "        (void)deps_.backend.mark_audit_written(request.id, request.attempt_no);\n        bool stored = false;\n        try {")]),
+        ("            bool stored = false;\n            try {",
+         "            (void)(submit ? deps_.backend.mark_submit_audit_written(request.id)\n                          : deps_.backend.mark_audit_written(request.id, request.attempt_no));\n            bool stored = false;\n            try {")]),
     ("31-reconciler-clears-the-flag-when-the-audit-failed", "outbound_audit_reconciler.cpp", [
-        ("        if (!stored) {", "        if (false) {")]),
+        ("            if (!stored) {", "            if (false) {")]),
     ("32-reconciler-does-not-stop-at-a-failure", "outbound_audit_reconciler.cpp", [
-        ('the pass stops");\n            break;', 'the pass stops");\n            continue;')]),
+        ('the pass stops");\n                return false;', 'the pass stops");\n                return true;')]),
     ("33-reconciler-drops-the-reconciled-mark", "outbound_audit_reconciler.cpp", [
-        (' + " reconciled=true";', ';')]),
+        ('(r.external_ref ? " has_ref=true" : " has_ref=false") + " reconciled=true";',
+         '(r.external_ref ? " has_ref=true" : " has_ref=false");')]),
     ("34-reconciler-writes-a-request-with-an-empty-reason", "outbound_audit_reconciler.cpp", [
         ("if (!r.outcome_reason || r.outcome_reason->empty())", "if (!r.outcome_reason)")]),
     ("35-reconciler-ignores-the-leader-gate", "outbound_audit_reconciler.cpp", [
@@ -155,14 +156,16 @@ MUTANTS = [
         ('(r.external_ref ? " has_ref=true" : " has_ref=false")',
          '(r.external_ref ? " has_ref=true ref=" + *r.external_ref : std::string{" has_ref=false"})')]),
     ("42-release-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
-        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' AND r.outcome_reason IS NOT NULL THEN "\n            "r.outcome_reason ELSE $4 END, "',
+        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
          'outcome_reason = $4, "')]),
     ("43-reclaim-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
-        ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed AND r.outcome_reason IS NOT NULL "\n            "THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
+        ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
          '" THEN \'claim_lost_after_intent\' ELSE \'claim_lost_before_intent\' END, "\n            "next_attempt_at')]),
     ("44-expiry-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
         ('"outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN outcome_reason "\n        "ELSE \'expired_unsent\' END, updated_at = now() WHERE id IN ("',
          '"outcome_reason = \'expired_unsent\', updated_at = now() WHERE id IN ("')]),
+    ("45-reconciler-never-writes-the-submit-row", "outbound_audit_reconciler.cpp", [
+        ("if (request.submit_audit_owed && !write_one(", "if (false && !write_one(")]),
 ]
 # name, file, old, new, check (16 or 17 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

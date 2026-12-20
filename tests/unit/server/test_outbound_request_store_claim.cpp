@@ -533,34 +533,53 @@ TEST_CASE("request store[pg]: a give-back keeps the reason of an owed audit row,
     CHECK(f.column(owed_dead.id, "audit_owed") == "true");
 }
 
-TEST_CASE("request store[pg]: a flag raised at submit does not erase the reason of a give-back or a reclaim",
+TEST_CASE("request store[pg]: a request still owed its submit row is claimed and settled or held, "
+          "and the flag stays until its own clear",
           "[pg][outbound_request][outbound_claim]") {
     Fixture f;
-    f.enqueue("flagged_release");
-    f.enqueue("flagged_reclaim");
-    // The submit surface raised the repair flag on a request that has no outcome reason yet.
-    for (const char* key : {"flagged_release", "flagged_reclaim"})
-        REQUIRE(f.store
-                    ->mark_audit_owed(f.value("SELECT id::text FROM outbound_request_store.request "
-                                              "WHERE caller_key = '" +
-                                              std::string{key} + "'"))
-                    .value());
-    const auto released = f.claim();
-    const auto reclaimed = f.claim();
+    f.enqueue("flagged_settle");
+    f.enqueue("flagged_hold");
+    // The enqueue set the flag; the sender never reads or changes it.
+    const auto settled = f.claim();
+    const auto held = f.claim();
+    CHECK(f.column(settled.id, "submit_audit_owed") == "true");
+    REQUIRE(f.store->record_send_intent(settled.id, *settled.attempt_token, fence()).value());
+    REQUIRE(f.store
+                ->settle(settled.id, *settled.attempt_token, settle_to(S::Delivered, "delivered"),
+                         fence())
+                .value());
+    CHECK(f.column(settled.id, "audit_owed") == "true");
+    CHECK(f.store->mark_audit_written(settled.id, 1).value());
+    CHECK(f.column(settled.id, "audit_owed") == "false");
+    CHECK(f.column(settled.id, "submit_audit_owed") == "true");
+
+    // A hold: the request goes back to retry_wait with its own reason and no sender flag.
     ReleaseSpec paced;
     paced.to = S::RetryWait;
     paced.reason = "paced";
     paced.delay = std::chrono::seconds{1};
-    REQUIRE(f.store->release_unsent(released.id, *released.attempt_token, paced, fence()).value());
-    CHECK(f.column(released.id, "outcome_reason") == "paced");
-    CHECK(f.column(released.id, "audit_owed") == "true");
-    // A claim lost before intent: the reclaim writes its own reason when none is stored.
-    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
-          "WHERE id = '" +
-          reclaimed.id + "'");
-    REQUIRE(f.store->reclaim_expired(10, fence()).has_value());
-    CHECK(f.column(reclaimed.id, "state") == "retry_wait");
-    CHECK(f.column(reclaimed.id, "outcome_reason") == "claim_lost_before_intent");
+    REQUIRE(f.store->release_unsent(held.id, *held.attempt_token, paced, fence()).value());
+    CHECK(f.column(held.id, "state") == "retry_wait");
+    CHECK(f.column(held.id, "outcome_reason") == "paced");
+    CHECK(f.column(held.id, "audit_owed") == "false");
+    CHECK(f.column(held.id, "submit_audit_owed") == "true");
+
+    // Both are listed for the reconciler on the submit flag alone; the new clear lowers only its
+    // own column.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute'");
+    const auto page = f.store->list_audit_owed(100, std::chrono::seconds{10});
+    REQUIRE(page.has_value());
+    REQUIRE(page->rows.size() == 2);
+    for (const auto& r : page->rows) {
+        CHECK(r.submit_audit_owed);
+        CHECK_FALSE(r.audit_owed);
+    }
+    REQUIRE(f.store->mark_submit_audit_written(settled.id).value());
+    CHECK(f.column(settled.id, "submit_audit_owed") == "false");
+    CHECK(f.column(settled.id, "state") == "delivered");
+    const auto after = f.store->list_audit_owed(100, std::chrono::seconds{10});
+    REQUIRE(after.has_value());
+    CHECK(after->rows.size() == 1);
 }
 
 TEST_CASE("request store[pg]: the table refuses an impossible sending row",
@@ -787,6 +806,9 @@ struct E2e {
         r.body_bytes = 10;
         const auto out = f.store->enqueue(r);
         REQUIRE(out.has_value());
+        // The enqueue service clears the submit flag after it writes its own success row;
+        // these tests go straight to the store, so model that step here.
+        REQUIRE(f.store->mark_submit_audit_written(out->id).value());
         return out->id;
     }
 };
@@ -1139,7 +1161,9 @@ TEST_CASE("request store[pg]: list_audit_owed is oldest first, bounded, settled 
     CHECK(
         std::ranges::none_of(during->rows, [&](const RequestRecord& r) { return r.id == ids[2]; }));
     // A cleared flag is gone from the list.
+    // Both flags were set (the submit flag at enqueue), so both are cleared.
     REQUIRE(f.store->mark_audit_written(ids[3], 1).value());
+    REQUIRE(f.store->mark_submit_audit_written(ids[3]).value());
     const auto after = f.store->list_audit_owed(100, std::chrono::seconds{10});
     REQUIRE(after.has_value());
     CHECK(

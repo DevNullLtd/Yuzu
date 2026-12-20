@@ -14775,8 +14775,8 @@ service-scoped token are refused.
 
 Queue one request. **Permission:** `OutboundRequest:Execute`, MFA step-up on a browser session. An
 API token skips MFA and needs no approval: protect it like an administrator credential. A token of
-the supervised tier or lower is refused with `403` `approval_required`; the message names
-`submit_outbound_request` and the caller key. The body (at most 1 MiB, strict JSON, every value a
+the supervised tier is refused with `403` `approval_required`; the message names
+`submit_outbound_request` and the caller key. Operator and readonly tier tokens are refused by the tier policy. The body (at most 1 MiB, strict JSON, every value a
 string; an unknown or repeated key is refused):
 
 | Field | Required | Notes |
@@ -14790,7 +14790,8 @@ string; an unknown or repeated key is refused):
 
 `data` is `{request_id, state, existing}` and the `Location` header names the request. When the
 success audit row could not be stored, `data` also holds `audit_persisted: false` and the response
-carries `Sec-Audit-Failed: true`; the request is queued and the row is written later.
+carries `Sec-Audit-Failed: true`; the request is queued and the row is written later (for a new
+request only: the lost row of an `existing: true` re-post is not repaired).
 
 | Status | When |
 |---|---|
@@ -14802,8 +14803,8 @@ carries `Sec-Audit-Failed: true`; the request is queued and the row is written l
 | `413` | the body is over 1 MiB |
 | `411`, `415` | from the pre-routing body cap |
 | `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |
-| `503` | the audit store or request store is unavailable, or busy: `Retry-After: 5` and `retry_after_ms: 5000` |
-| `503` `outcome_unknown` | the commit was lost; the request may be queued; no retry hint: repeat only with the same caller key |
+| `503` | the audit store or request store is unavailable, or busy: `Retry-After: 5` and `retry_after_ms: 5000` (a `503` answered because a gate is not wired carries neither) |
+| `503` `outcome_unknown` | the commit was lost; the request may be queued; no retry hint: repeat only with the same caller key. The audit row of this call is `failure` although the request may exist; the same caller key answers it |
 
 The retry values are fixed, not computed. A queue held by stuck requests needs an operator, not a
 retry. Audited as `outbound.request.submit`.
@@ -14827,7 +14828,8 @@ reference: untrusted data, show it as text. The variables, the caller key, the a
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
 one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
-earlier attempts may be missing.
+earlier attempts may be missing. It does not cover a lost submit row, which the reconciler repairs
+separately.
 
 A single get also returns `accepted_actions` (`["cancel"]` for `pending` and `retry_wait`; `["delivered",
 "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
@@ -17559,7 +17561,7 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 51 named high-risk routes (listed below; 49 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 48 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 51 named high-risk routes (listed below; 49 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 49 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 

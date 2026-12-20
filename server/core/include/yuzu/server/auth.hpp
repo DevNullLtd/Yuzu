@@ -1442,7 +1442,8 @@ public:
     holds_active_administrator_grant(const std::string& username) const;
 
     /// Is the local account `username` ACTIVE (the same active-only predicate session admission
-    /// uses)? `nullopt` = could not be answered (no AuthDB, or the read failed): a hold, never a yes.
+    /// uses)? `nullopt` = could not be answered (no AuthDB, or the read failed): a hold, never a
+    /// yes.
     [[nodiscard]] std::optional<bool> account_is_active(const std::string& username) const;
 
     /// Bool wrapper over `remove_user_checked` (GUARDED: it delegates). It has no production

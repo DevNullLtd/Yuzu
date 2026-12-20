@@ -260,11 +260,13 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // protocol's Content-Range header), so this refuses no conforming client.
     // Bodyless GET/DELETE on this prefix are unaffected: the measurability
     // rule fires only for POST/PUT/PATCH (web_utils.hpp body_unmeasurable).
-    {kBodyCapAnyMethod, "/api/v1/uploads", 8u * 1024 * 1024, true, "upload_session", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/v1/uploads", 8u * 1024 * 1024, true, "upload_session",
+     kJsonValuesOff},
     // POST /api/v1/uploads/{id}/commit — the one JSON body under the upload subtree: `{"sha256":
     // "<hex>"}` (file_retrieval_routes.cpp parses it with nlohmann::json). The row above matches by
     // prefix and admits 8 MiB of CHUNK bytes for any method, so without this one the commit POST
-    // inherited 8 MiB with no value budget: a body of `[],[],...` built a tree 16 to 27 times its size
+    // inherited 8 MiB with no value budget: a body of `[],[],...` built a tree 16 to 27 times its
+    // size
     // (#2146 review). 4 KiB is generous for a 64-hex-digit field, which bounds the tree at about
     // 100 KB, so no value budget is needed (a cap at or below 1 MiB is not scanned). POST only: the
     // chunk PUT keeps the row above. The trailing slash keeps the exact `POST /api/v1/uploads`
@@ -283,7 +285,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // unauthenticated flood against this surface two orders of magnitude
     // under the 4 MiB catch-all. ANY method — PUT config/secret writes,
     // DELETE carries no body, GET/list are bodyless.
-    {kBodyCapAnyMethod, "/api/v1/plugin-config", 256u * 1024, false, "plugin_config", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/v1/plugin-config", 256u * 1024, false, "plugin_config",
+     kJsonValuesOff},
 
     // POST /api/settings/updates/upload — OTA agent binary upload
     // (settings_routes.cpp:5146 handler start, :5206 the unbounded file
@@ -292,7 +295,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // backstop rather than squeeze a legitimate multi-ten-MB installer
     // binary. This entry exists so the class is an explicit, reviewed
     // decision rather than an accidental fallthrough to the catch-all.
-    {"POST", "/api/settings/updates/upload", 100u * 1024 * 1024, false, "ota_upload", kJsonValuesOff},
+    {"POST", "/api/settings/updates/upload", 100u * 1024 * 1024, false, "ota_upload",
+     kJsonValuesOff},
 
     // POST /api/export/json-to-csv — generic JSON-array-to-CSV export
     // (server.cpp:10809; the entire raw body is handed to
@@ -335,7 +339,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // custody (gap-matrix #10; ca_routes.cpp kMaxIssueCodeSigningBody,
     // enforced before nlohmann::json::parse). Mirrors that bound exactly —
     // same two-authority-split precedent as ca_import_chain/ca_revoke below.
-    {"POST", "/api/v1/ca/issue-code-signing", 64u * 1024, false, "ca_issue_code_signing", kJsonValuesOff},
+    {"POST", "/api/v1/ca/issue-code-signing", 64u * 1024, false, "ca_issue_code_signing",
+     kJsonValuesOff},
 
     // POST /api/v1/ca/revoke — serial-scoped cert revocation, JSON body
     // (ca_routes.cpp:24 kMaxRevokeBody, enforced at ca_routes.cpp:394 before
@@ -363,8 +368,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // the base64 PEM text; real overhead is far smaller) plus the two form
     // field names/framing — still three orders of magnitude below
     // httplib's 100 MiB backstop.
-    {"POST", "/api/settings/ca/import-chain", 512u * 1024, false,
-     "ca_import_chain_dashboard", kJsonValuesOff},
+    {"POST", "/api/settings/ca/import-chain", 512u * 1024, false, "ca_import_chain_dashboard",
+     kJsonValuesOff},
 
     // POST /api/settings/plugin-signing/upload — plugin code-signing trust
     // bundle (settings_routes.cpp:3445 upload handler, :3461 the 256 KiB
@@ -372,8 +377,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // raw request body (boundary markers, part headers, the filename
     // field). Doubled for that framing overhead, same reasoning as the CA
     // dashboard twin above.
-    {"POST", "/api/settings/plugin-signing/upload", 512u * 1024, false,
-     "plugin_trust_bundle", kJsonValuesOff},
+    {"POST", "/api/settings/plugin-signing/upload", 512u * 1024, false, "plugin_trust_bundle",
+     kJsonValuesOff},
 
     // SCIM — scim_routes.cpp:65 kMaxBodyBytes, currently checked only AFTER
     // buffering (first call site :827). This moves the same bound BEFORE the
@@ -436,7 +441,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // "group:<name>", short, but nothing bounds it today) = 12288 + 4096 =
     // 16384 bytes exactly. Reasoned margin, not a byte-for-byte measurement
     // — same category as the CA/plugin-trust dashboard classes below.
-    {"POST", "/api/dashboard/echo-execute", 16u * 1024, false, "echo_dashboard_sql", kJsonValuesOff},
+    {"POST", "/api/dashboard/echo-execute", 16u * 1024, false, "echo_dashboard_sql",
+     kJsonValuesOff},
 
     // POST /api/v1/result-sets/from-echo-query — Echo result-set SQL, JSON
     // body (rest_api_v1.cpp:6802, `sql.size() > 100000` check on the JSON-
@@ -460,8 +466,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // decoded `sql` value is still <=100000 characters passes here and is
     // then decided by the handler's own check, as intended; a raw body over
     // 204800 bytes never reaches the handler at all.
-    {"POST", "/api/v1/result-sets/from-echo-query", 200u * 1024, false,
-     "echo_result_set_sql", kJsonValuesOff},
+    {"POST", "/api/v1/result-sets/from-echo-query", 200u * 1024, false, "echo_result_set_sql",
+     kJsonValuesOff},
 
     // POST /api/v1/guaranteed-state/rules — Guardian rule authoring
     // (rest_api_v1.cpp:7759 handler start; :7842 the legacy path that
@@ -470,8 +476,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // deliberate, generous EXPLICIT entry rather than a squeeze — see the
     // file header. Do NOT tighten this without a real contract to measure
     // against.
-    {"POST", "/api/v1/guaranteed-state/rules", 16u * 1024 * 1024, false,
-     "guardian_rule_authoring", 50'000},
+    {"POST", "/api/v1/guaranteed-state/rules", 16u * 1024 * 1024, false, "guardian_rule_authoring",
+     50'000},
 
     // PUT /api/v1/guaranteed-state/rules/{id} — the sibling regex UPDATE
     // route (rest_api_v1.cpp:7904). #2407-as-shipped scoped the entry above
@@ -484,17 +490,19 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // see the file header's MATCHING section for why path-only matching
     // could not otherwise tell this apart from the POST create route on the
     // identical literal prefix.
-    {"PUT", "/api/v1/guaranteed-state/rules/", 16u * 1024 * 1024, false,
-     "guardian_rule_authoring", 50'000},
+    {"PUT", "/api/v1/guaranteed-state/rules/", 16u * 1024 * 1024, false, "guardian_rule_authoring",
+     50'000},
 
     // POST /api/workflows — workflow authoring from a YAML bundle
     // (workflow_routes.cpp:1023). Same "no aggregate contract yet" shape as
     // guardian rule authoring above — deliberate, generous, explicit.
     {"POST", "/api/workflows", 16u * 1024 * 1024, false, "workflow_yaml", kJsonValuesOff},
     // POST /api/workflows/{id}/execute — the workflow EXECUTE subtree. The row above matches by
-    // prefix, so without this one every POST under `/api/workflows/` inherited the 16 MiB, unscanned
+    // prefix, so without this one every POST under `/api/workflows/` inherited the 16 MiB,
+    // unscanned
     // YAML-authoring class (a JSON body of `[],[],...` built a 258 to 429 MiB tree; #2146). The
-    // execute body is `agent_ids` (at most 10000), a scope and 32 parameters, the same worst case as
+    // execute body is `agent_ids` (at most 10000), a scope and 32 parameters, the same worst case
+    // as
     // `commands` (about 3.3 MiB), so the same 4 MiB cap and 30000-value budget. The trailing slash
     // keeps the exact `POST /api/workflows` create on the row above (the longer prefix wins).
     {"POST", "/api/workflows/", 4u * 1024 * 1024, false, "workflow_execute", 30'000},
@@ -521,7 +529,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // anything downstream. No genuine aggregate contract, therefore: same
     // "no contract yet" judgment-call category as guardian_rule_authoring/
     // workflow_yaml/product_pack_yaml above, and the same peer bound.
-    {"POST", "/api/instructions/import", 16u * 1024 * 1024, false, "instruction_import", kJsonValuesDefault},
+    {"POST", "/api/instructions/import", 16u * 1024 * 1024, false, "instruction_import",
+     kJsonValuesDefault},
 
     // POST /api/instructions/yaml (save), POST /api/instructions/validate-
     // yaml, POST /fragments/instructions/yaml-preview — three FORM-encoded
@@ -543,8 +552,10 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // all three routes — same size-defense reasoning, same check, distinct
     // literal paths (no common prefix to key one table entry on).
     {"POST", "/api/instructions/yaml", 3149824u, false, "instruction_yaml", kJsonValuesOff},
-    {"POST", "/api/instructions/validate-yaml", 3149824u, false, "instruction_yaml", kJsonValuesOff},
-    {"POST", "/fragments/instructions/yaml-preview", 3149824u, false, "instruction_yaml", kJsonValuesOff},
+    {"POST", "/api/instructions/validate-yaml", 3149824u, false, "instruction_yaml",
+     kJsonValuesOff},
+    {"POST", "/fragments/instructions/yaml-preview", 3149824u, false, "instruction_yaml",
+     kJsonValuesOff},
 
     // /api/v1/hardware — the Hardware CI list/record/sync REST v1 twin
     // (hardware_routes.cpp). ANY method: GET /api/v1/hardware,
@@ -583,7 +594,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // captures — see the file header's MATCHING section for the same
     // reasoning applied to every other any-method entry with a same-prefix
     // sibling. 4 KiB leaves generous headroom over the real shape.
-    {kBodyCapAnyMethod, "/api/v1/rbac/roles/", 4u * 1024, false, "rbac_role_assignment", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/v1/rbac/roles/", 4u * 1024, false, "rbac_role_assignment",
+     kJsonValuesOff},
 
     // /api/v1/rbac/enforcement — A1 enforcement enable/disable toggle
     // (rest_api_v1.cpp). Body is {"enabled": true}, under 64 bytes even
@@ -591,12 +603,14 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // means this path does NOT inherit the rbac_role_assignment row above
     // (different literal prefix) — without its own entry it would fall to
     // the 4 MiB catch-all, which a toggle this small does not need.
-    {kBodyCapAnyMethod, "/api/v1/rbac/enforcement", 1u * 1024, false, "rbac_enforcement", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/v1/rbac/enforcement", 1u * 1024, false, "rbac_enforcement",
+     kJsonValuesOff},
 
     // /api/v1/guaranteed-state/policy-generation: the Guardian policy-generation raise
     // (rest_api_v1.cpp): POST .../raise carries {"target_generation": <integer up to 16
     // digits>, "acknowledge_rule_set_replaced": true, "acknowledge_empty_rule_set": true}, under
-    // 192 bytes pretty-printed; 1 KiB is over 5x headroom. Its gates (administrator check, MFA step-up) run in the handler, after
+    // 192 bytes pretty-printed; 1 KiB is over 5x headroom. Its gates (administrator check, MFA
+    // step-up) run in the handler, after
     // httplib buffers the body, so without its own entry the path would fall to the 4 MiB
     // catch-all. Segment-boundary matching means it does NOT inherit the
     // guardian_rule_authoring rows above (a different literal prefix).
@@ -628,7 +642,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // permission gate runs in the handler, after httplib buffers the body (a cookie session's
     // same-site gate runs earlier, pre-routing), so an unmeasurable (chunked) body must be
     // refused here (the hardware row's reasoning).
-    {kBodyCapAnyMethod, "/api/v1/dex/score-policy", 320u * 1024, true, "dex_score_policy", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/v1/dex/score-policy", 320u * 1024, true, "dex_score_policy",
+     kJsonValuesOff},
     // /api/settings/dex-scoring: the DEX Scoring tab's three POSTs (settings_routes.cpp). The
     // body is the whole policy as a urlencoded form, and Save, Preview and Reset each submit all
     // of it. Worst case from the document's own limits: 200 override rows (kDexPolicyMaxOverrides)
@@ -640,7 +655,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // rebuilds the worst case and pins it under this cap. The REST row above stays 320 KiB: its
     // body is the 256 KiB JSON document. requires_measurable = true for the same reason as the
     // REST row: the permission gate runs in the handler, after httplib buffers the body.
-    {kBodyCapAnyMethod, "/api/settings/dex-scoring", 512u * 1024, true, "dex_score_policy_form", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/settings/dex-scoring", 512u * 1024, true, "dex_score_policy_form",
+     kJsonValuesOff},
     // /api/v1/crypto — the /crypto REST v1 subtree. The only body-bearing route is
     // PUT /api/v1/crypto/dashboard/layout {"widgets":[ids]}: at most 64 catalogue ids of at most
     // 64 bytes (crypto_widget_catalogue.hpp kMaxLayoutWidgets / kWidgetIdMaxBytes), about 4.4 KiB
@@ -670,8 +686,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // software_normalization_pack.hpp), so the cap mirrors that bound exactly (the ca_revoke
     // two-authority precedent). Longer literal prefix than the row above, so it wins there.
     // ANY method; no sibling verb carries a body on this path.
-    {kBodyCapAnyMethod, "/api/v1/inventory/software/normalization/pack", 1u * 1024 * 1024,
-     false, "software_alias_pack", kJsonValuesOff},
+    {kBodyCapAnyMethod, "/api/v1/inventory/software/normalization/pack", 1u * 1024 * 1024, false,
+     "software_alias_pack", kJsonValuesOff},
     // /api/v1/inventory/software/collection-settings — the per-group collection settings REST
     // v1 routes (software_collection_settings_routes.cpp). The only body-bearing route is PUT
     // .../{group_id}: one small JSON object (an interval, a window, a zone name, six boolean
@@ -692,42 +708,54 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // POST /api/v1/inventory/removals/epoch-bump -- the removals feed's operator epoch bump
     // (hardware_routes.cpp). The body is {"acknowledge_consumers_rebaseline": true}, under 64 bytes
     // even pretty-printed; 1 KiB mirrors device_removals_epoch_bump::kBodyMaxBytes exactly (a
-    // static_assert in the routes TU pins the pair). Its administrator gate and MFA step-up run in the
+    // static_assert in the routes TU pins the pair). Its administrator gate and MFA step-up run in
+    // the
     // handler, after httplib buffers the body, so without its own entry the path would fall to the
     // 4 MiB catch-all. A SPECIFIC prefix, not `/api/v1/inventory/removals`: the bodyless
-    // `GET /api/v1/inventory/removals` feed read stays on the catch-all, as every other GET read does.
+    // `GET /api/v1/inventory/removals` feed read stays on the catch-all, as every other GET read
+    // does.
     // requires_measurable = true: a chunked or length-less POST is refused at this pre-routing cap
     // rather than buffered ahead of the handler's own gates, like the sibling `hardware` and
     // `commands` rows. ANY method: matching is on the path.
     {kBodyCapAnyMethod, "/api/v1/inventory/removals/epoch-bump", 1u * 1024, true,
      "removals_epoch_bump", kJsonValuesOff},
-    // /api/v1/commands -- POST: the REST v1 twin of MCP execute_instruction (command_v1_routes.cpp).
+    // /api/v1/commands -- POST: the REST v1 twin of MCP execute_instruction
+    // (command_v1_routes.cpp).
     // The same 4 MiB as the `/mcp/` row because the same worst case rides it: a maximal request
     // (10000 agent ids, 32 parameters of 64 KiB, an 8 KiB scope) is `kExecInstrWorstCaseBody`,
-    // about 3.3 MiB, which test_command_v1_routes.cpp pins against THIS entry. `requires_measurable`
-    // is true like the MCP row: an unmeasurable (chunked) body would otherwise bypass the pre-routing
+    // about 3.3 MiB, which test_command_v1_routes.cpp pins against THIS entry.
+    // `requires_measurable`
+    // is true like the MCP row: an unmeasurable (chunked) body would otherwise bypass the
+    // pre-routing
     // cap on this route while the twin refuses it. ANY method: the segment-boundary match keeps a
     // future sibling under this prefix capped too (rule 4 in the routed-concern row).
     {kBodyCapAnyMethod, "/api/v1/commands", 4u * 1024 * 1024, true, "commands", 30'000},
     // /api/v1/file-search/jobs -- POST create, GET status, POST cancel and GET results
     // (file_search_job_routes.cpp).
-    // The create body names up to 10000 device ids (file_search_job_api.hpp pins the worst case under
-    // this 4 MiB with a static_assert) and an approval id. The value budget is the ids plus the other
+    // The create body names up to 10000 device ids (file_search_job_api.hpp pins the worst case
+    // under
+    // this 4 MiB with a static_assert) and an approval id. The value budget is the ids plus the
+    // other
     // keys, with room. requires_measurable = true: a chunked or length-less POST is refused at this
     // pre-routing cap rather than buffered ahead of the handler's own gates, as on the `commands`
     // row; the cancel POST carries no body but must still say so with Content-Length. ANY method:
-    // matching is on the path, and the segment-boundary match covers `/jobs/{id}`, `/jobs/{id}/cancel`
+    // matching is on the path, and the segment-boundary match covers `/jobs/{id}`,
+    // `/jobs/{id}/cancel`
     // and `/jobs/{id}/results`.
     {kBodyCapAnyMethod, "/api/v1/file-search/jobs", 4u * 1024 * 1024, true, "file_search_jobs",
      12'000},
     // /api/v1/result-sets -- POST create (and its sub-routes): `device_ids` admits up to 100000
-    // members (`kMaxMembersPerSet`), so the catch-all's 100000-value budget would refuse a legitimate
-    // maximal body; the same 200000 as the MCP twin `create_result_set`. The cap stays the catch-all's
+    // members (`kMaxMembersPerSet`), so the catch-all's 100000-value budget would refuse a
+    // legitimate
+    // maximal body; the same 200000 as the MCP twin `create_result_set`. The cap stays the
+    // catch-all's
     // 4 MiB. The longer `/api/v1/result-sets/from-echo-query` row below keeps its own entry.
-    {kBodyCapAnyMethod, "/api/v1/result-sets", 4u * 1024 * 1024, false, "result_sets", kJsonValuesMcp},
+    {kBodyCapAnyMethod, "/api/v1/result-sets", 4u * 1024 * 1024, false, "result_sets",
+     kJsonValuesMcp},
     // /api/v1/crypto/revocation-sources — registered CRL sources (ADR-0070 R1, revocation_source_
     // routes.cpp): POST / PUT carry {name, ca_certificates (<= 8 PEM, 16 KiB each), crl_urls (<= 8
-    // x 2,048 bytes)}, so 192 KiB (the largest valid body, JSON-escaped, is about 151 KiB) mirrors revocation_source::kBodyMaxBytes exactly (a
+    // x 2,048 bytes)}, so 192 KiB (the largest valid body, JSON-escaped, is about 151 KiB) mirrors
+    // revocation_source::kBodyMaxBytes exactly (a
     // static_assert in the routes TU pins the pair). The gates (administrator predicate,
     // securable) run in the handler after httplib buffered the body, so without its own entry the
     // path would take the 16 KiB `/api/v1/crypto` row and refuse a legitimate 8-certificate body.
@@ -745,7 +773,8 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // /api/v1/outbound/requests (outbound_request_routes.cpp): a submit body holds the variables of
     // one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text
     // per byte), so 1 MiB mirrors outbound::kSubmitBodyMaxBytes, derived there by a static_assert
-    // from the variable limits, and 1,000 values mirrors outbound::kSubmitBodyMaxJsonValues (a legal
+    // from the variable limits, and 1,000 values mirrors outbound::kSubmitBodyMaxJsonValues (a
+    // legal
     // body holds about 40). A static_assert in the routes TU pins both. The gates run in the
     // handler after httplib buffered the body, so the body must be measurable. ANY method: the
     // list and get GETs carry no body. The cancel and resolve POSTs under

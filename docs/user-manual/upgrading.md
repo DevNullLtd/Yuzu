@@ -71,8 +71,8 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   role only. The RBAC securable count rises by one. With RBAC enforcement off, the topology floor
   lets only administrators read requests.
 - **The request store migrates to schema version 2** at the first start: a nullable column for the
-  id of the API token that submitted a request, and an index for the list. The migration is
-  additive.
+  id of the API token that submitted a request, a `submit_audit_owed` column, and three indexes (the list order, the per-submitter queue count and
+  the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` and, for a local
   user, an active account. A request whose submitter is a federated principal (an id with a colon)
@@ -82,6 +82,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
 - **An API token that holds `OutboundRequest:Execute` can submit without MFA or an approval.**
   Protect it like an administrator credential. Revoking a token does not recall requests it already
   queued.
+- **Three new OpenAPI operations.** The document gains `postOutboundRequests`, `getOutboundRequests` and `getOutboundRequestsById`, all typed. No existing `operationId` changed, so a generated client only gains three methods.
 - No outbound pack ships in this release, so there is nothing to submit until one is installed.
 
 ## Behaviour change: operators can cancel and resolve outbound requests (REST and MCP)

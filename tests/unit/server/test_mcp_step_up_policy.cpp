@@ -285,15 +285,14 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // write twins, both exempt kOperationalData; #2146 batch B added the two
     // execution twins, both exempt: cancel_execution kCancelsRecord, record_execution_rerun
     // kCreatesRerunRecord; and execute_instruction_definition and execute_workflow, both exempt
-    // kExecutionDispatch; ADR-0070 R1 added the four revocation-source mutations, all pending; the removals epoch bump
-    // added bump_device_removals_epoch, pending;
-    // #2146 batch C added the seven instruction-definition / instruction-set authoring writes,
-    // all exempt kContentAuthoring; SAM-35 added set_software_collection_settings, exempt
-    // kCollectionSettings; SAM-29 added the five lifecycle-rule and curation writes, all exempt, each
-    // with its REST twin's reason; the file search job create and cancel are exempt,
-    // kExecutionDispatch and kCancelsRecord).
-    // PR 1.8 added submit_outbound_request, pending (its REST twin is kRequired).
-    // PR 1.9 added cancel_outbound_request and resolve_outbound_request, both pending (twins kRequired).
+    // kExecutionDispatch; ADR-0070 R1 added the four revocation-source mutations, all pending; the
+    // removals epoch bump added bump_device_removals_epoch, pending; #2146 batch C added the seven
+    // instruction-definition / instruction-set authoring writes, all exempt kContentAuthoring;
+    // SAM-35 added set_software_collection_settings, exempt kCollectionSettings; SAM-29 added the
+    // five lifecycle-rule and curation writes, all exempt, each with its REST twin's reason; the
+    // file search job create and cancel are exempt, kExecutionDispatch and kCancelsRecord). PR 1.8
+    // added submit_outbound_request, pending (its REST twin is kRequired). PR 1.9 added
+    // cancel_outbound_request and resolve_outbound_request, both pending (twins kRequired).
     CHECK(std::size(kMcpStepUpPolicy) == 94);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)

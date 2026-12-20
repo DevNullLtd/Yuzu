@@ -22,11 +22,17 @@
 /// bad variables, paused or unknown connection, definition not allowed, key conflict, queue full,
 /// audit store not ready), and a request already stored under the caller key and the same payload
 /// is answered as existing, with no ticket. The answer is advisory: the state can change before
-/// the submit, which decides again.
+/// the submit, which decides again. A refusal the gate makes spends no approval; one the submit
+/// itself makes after the ticket is consumed does (a queue that filled meanwhile, a caller key
+/// taken by a concurrent request, a connection paused meanwhile, an audit store that failed), and
+/// the caller then retries with the same caller_key, which answers the stored request if one was
+/// made.
 ///
 /// LIFETIME. The lifetime of an MCP submit is counted from the creation of the approval and is
-/// at most 24 hours; a larger value is refused, never reduced. When the approval is consumed the
-/// request is queued with the lifetime that remains (`remaining_ttl`).
+/// at most 24 hours; a larger value is refused, never reduced. The approval gate works out the
+/// lifetime that remains (`remaining_ttl`) before it consumes the ticket, refuses an approval older
+/// than the lifetime asked for without consuming it, and passes the remainder to the handler, which
+/// queues the request with it.
 
 #include <chrono>
 #include <cstddef>
@@ -90,8 +96,8 @@ parse_submit_arguments(const nlohmann::json& arguments);
 
 /// What is left of the lifetime when the approval is consumed. `ticket_age` is the time since the
 /// approval was created. nullopt when nothing is left (the approval outlived the lifetime).
-[[nodiscard]] std::optional<std::chrono::seconds> remaining_ttl(std::chrono::seconds requested,
-                                                                std::chrono::seconds ticket_age) noexcept;
+[[nodiscard]] std::optional<std::chrono::seconds>
+remaining_ttl(std::chrono::seconds requested, std::chrono::seconds ticket_age) noexcept;
 
 /// The service request for `args`. `principal` is the submitter and the audit principal; the
 /// correlation id, the token id and the approval id are shown in the audit rows only.
@@ -112,9 +118,9 @@ inline constexpr std::string_view kSubjectHeader = "outbound_submit v1";
 }
 
 /// The subject text for `args` with the payload digest the dry run returned. One value per line;
-/// control bytes in any shown name are folded to '_', a name over kSubjectNameClip bytes is cut
-/// and ends in "..."; no value of a variable and no caller key appears. Deterministic: the same
-/// arguments and digest give the same text, which is what the re-call is matched against.
+/// control and non-ASCII bytes in any shown name are folded to '_', a name over kSubjectNameClip
+/// bytes is cut and ends in "..."; no value of a variable and no caller key appears. Deterministic:
+/// the same arguments and digest give the same text, which is what the re-call is matched against.
 /// nullopt when the binding digest cannot be computed (the digest provider failed).
 [[nodiscard]] std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
                                                               const Sha256Digest& payload_digest);
@@ -158,9 +164,6 @@ struct OutboundRequestPorts {
     using DryRunFn = std::function<std::expected<DryRunResult, RequestError>(const SubmitRequest&)>;
     /// OutboundEnqueueService::submit.
     using SubmitFn = std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)>;
-    /// When the approval `approval_id` was created, in whole seconds since the epoch (the approval
-    /// store's clock); nullopt when it cannot be read.
-    using TicketCreatedFn = std::function<std::optional<std::int64_t>(std::string_view approval_id)>;
     /// OutboundRequestStore::list. The page it returns holds no variables.
     using ListFn = std::function<std::expected<ListPage, RequestError>(
         const ListFilter&, const std::optional<ListCursor>&, std::size_t limit)>;
@@ -171,7 +174,6 @@ struct OutboundRequestPorts {
 
     DryRunFn dry_run;
     SubmitFn submit;
-    TicketCreatedFn ticket_created_at;
     ListFn list;
     GetFn get;
     ConnectionSlugFn connection_slug;
@@ -230,8 +232,10 @@ approver_permission_for(std::string_view definition_id) noexcept {
 
 /// The remediation of the approval-required answer of this tool: it says who may approve.
 inline constexpr std::string_view kApproverRemediation =
-    "a second administrator must approve this approval_id (see status_url), with MFA; the approver needs "
+    "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
+    "needs "
     "OutboundRequest:Execute, and the person who made the call cannot approve it. The approval "
-    "approves the submit, not the send. A call without approval_id mints a new approval";
+    "approves the submit, not the send. A call without approval_id returns the pending approval "
+    "for the same arguments, or mints a new one";
 
 } // namespace yuzu::server::outbound

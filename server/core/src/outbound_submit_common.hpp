@@ -14,11 +14,11 @@
 /// root principal of a token is its owner), and the sender ends a queued request of one as denied.
 /// `is_federated_principal` is the one predicate; do not copy it.
 ///
-/// RETRY HINTS. Two fixed waits (outbound_request.hpp): a full queue drains at the sender's pace and the
-/// server has no better estimate than 30 seconds; a store, audit or lock fault is expected to pass
-/// within 5 seconds. They are not computed. `retry_after_seconds` returns them; the static_asserts below pin
-/// that. A refusal that waiting
-/// does not help carries none (a caller fault, a conflict, a paused connection, a lost commit).
+/// RETRY HINTS. Two fixed waits (outbound_request.hpp): a full queue drains at the sender's pace
+/// and the server has no better estimate than 30 seconds; a store, audit or lock fault is expected
+/// to pass within 5 seconds. They are not computed. `retry_after_seconds` returns them; the
+/// static_asserts below pin that. A refusal that waiting does not help carries none (a caller
+/// fault, a conflict, a paused connection, a lost commit).
 
 #include <cstdint>
 #include <string_view>
@@ -60,7 +60,8 @@ inline constexpr std::string_view kRefusedForbidden = "forbidden";
 inline constexpr std::string_view kRefusedBadRequest = "bad_request";
 inline constexpr std::string_view kRefusedUnavailable = "unavailable";
 /// The counter's name, written once so the service, the routes and the docs name the same one.
-inline constexpr std::string_view kSubmitRefusedMetric = "yuzu_server_outbound_submit_refused_total";
+inline constexpr std::string_view kSubmitRefusedMetric =
+    "yuzu_server_outbound_submit_refused_total";
 
 /// The reason token of a refused federated principal.
 inline constexpr std::string_view kFederatedReason = "federated_principal";
@@ -83,7 +84,9 @@ inline constexpr std::string_view kNeutralCredentialReason = "credential_problem
     return reason;
 }
 
-/// The advisory text of `audit_pending` (an `audit_owed` request), shown with it on a read.
+/// The wording of `audit_pending` (the sender's `audit_owed` flag). A read carries the flag only;
+/// this text is given in the REST OpenAPI description and the MCP output schema and tool
+/// description, and is not added to a view.
 inline constexpr std::string_view kAuditPendingNote =
     "the audit row for the latest finished attempt is not yet confirmed; rows for earlier "
     "attempts may be missing";
@@ -107,21 +110,14 @@ struct SubmitRefusal {
 /// caller to read the request or repeat the submit with the same caller key.
 [[nodiscard]] constexpr SubmitRefusal submit_refusal_of(RequestError error) noexcept {
     const auto fault = [error](int status, std::string_view remediation = {}) {
-        return SubmitRefusal{status,
-                             request_error_name(error),
-                             request_error_message(error),
-                             remediation,
-                             0,
-                             true};
+        return SubmitRefusal{
+            status, request_error_name(error), request_error_message(error), remediation, 0, true};
     };
     const auto transient = [error](int status, std::uint32_t seconds,
                                    std::string_view remediation) {
-        return SubmitRefusal{status,
-                             request_error_name(error),
-                             request_error_message(error),
-                             remediation,
-                             seconds,
-                             false};
+        return SubmitRefusal{
+            status, request_error_name(error), request_error_message(error), remediation, seconds,
+            false};
     };
     switch (error) {
     case RequestError::BadSubmitter:

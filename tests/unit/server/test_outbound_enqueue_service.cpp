@@ -32,8 +32,8 @@ public:
     mutable int connection_reads = 0;
     std::expected<std::optional<KeyHit>, RequestError> key_hit = std::optional<KeyHit>{};
     std::expected<bool, RequestError> room = true;
-    std::expected<bool, RequestError> owed_answer = true;
-    std::vector<std::string> owed_ids;
+    std::expected<bool, RequestError> cleared_answer = true;
+    std::vector<std::string> cleared_ids;
     mutable int key_lookups = 0;
     mutable int room_checks = 0;
 
@@ -56,9 +56,9 @@ public:
         ++room_checks;
         return room;
     }
-    std::expected<bool, RequestError> mark_audit_owed(std::string_view id) override {
-        owed_ids.emplace_back(id);
-        return owed_answer;
+    std::expected<bool, RequestError> mark_submit_audit_written(std::string_view id) override {
+        cleared_ids.emplace_back(id);
+        return cleared_answer;
     }
 };
 
@@ -488,31 +488,31 @@ TEST_CASE("submit: a failure row that throws does not hide the store's refusal",
     CHECK(error_of(rig.service.submit(rig.request())) == Err::OutcomeUnknown);
 }
 
-TEST_CASE("submit: a lost outcome row raises the repair flag of a new request only",
+TEST_CASE("submit: the repair flag is cleared only when the success row is stored, and only for a "
+          "new request",
           "[outbound_enqueue][outbound_submit]") {
+    // A lost success row leaves the flag the insert set: nothing is cleared.
     Rig rig;
     rig.fail_outcome_only = true;
     REQUIRE(rig.service.submit(rig.request()).has_value());
-    REQUIRE(rig.backend.owed_ids.size() == 1);
-    CHECK(rig.backend.owed_ids[0] == "11111111-2222-3333-4444-555555555555");
-    // A stored outcome row sets no flag.
+    CHECK(rig.backend.cleared_ids.empty());
+    // A stored success row clears the flag of the new request.
     Rig fine;
     REQUIRE(fine.service.submit(fine.request()).has_value());
-    CHECK(fine.backend.owed_ids.empty());
-    // An existing request is not flagged by a re-post.
+    REQUIRE(fine.backend.cleared_ids.size() == 1);
+    CHECK(fine.backend.cleared_ids[0] == "11111111-2222-3333-4444-555555555555");
+    // An existing request had no flag set by this call: a re-post clears nothing.
     Rig again;
-    again.fail_outcome_only = true;
     again.backend.result =
         EnqueueOutcome{"99999999-2222-3333-4444-555555555555", RequestState::Pending, true};
     REQUIRE(again.service.submit(again.request()).has_value());
-    CHECK(again.backend.owed_ids.empty());
-    // A flag that cannot be set does not turn the submit into a refusal.
+    CHECK(again.backend.cleared_ids.empty());
+    // A flag that cannot be cleared does not turn the submit into a refusal or hide the row.
     Rig broken;
-    broken.fail_outcome_only = true;
-    broken.backend.owed_answer = std::unexpected(Err::DbError);
+    broken.backend.cleared_answer = std::unexpected(Err::DbError);
     const auto out = broken.service.submit(broken.request());
     REQUIRE(out.has_value());
-    CHECK_FALSE(out->audit_persisted);
+    CHECK(out->audit_persisted);
 }
 
 TEST_CASE("submit: a lost commit is outcome_unknown, written as a failure row and counted",
@@ -559,7 +559,7 @@ TEST_CASE("dry run: makes every pre-write check, writes nothing and counts nothi
           std::string{R"({"title":"secret-title-value"})"}.size());
     CHECK(rig.rows.empty());
     CHECK(rig.backend.stored.empty());
-    CHECK(rig.backend.owed_ids.empty());
+    CHECK(rig.backend.cleared_ids.empty());
     CHECK(rig.backend.key_lookups == 1);
     CHECK(rig.backend.room_checks == 1);
     // The digest is the one a real submit stores.
@@ -577,9 +577,9 @@ TEST_CASE("dry run: a key used for the same payload is existing, for another pay
     Rig rig;
     const auto first = rig.service.dry_run(rig.request());
     REQUIRE(first.has_value());
-    rig.backend.key_hit = std::optional<KeyHit>{
-        KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Delivered,
-               to_hex(first->payload_digest)}};
+    rig.backend.key_hit =
+        std::optional<KeyHit>{KeyHit{"99999999-2222-3333-4444-555555555555",
+                                     RequestState::Delivered, to_hex(first->payload_digest)}};
     // An existing key is answered before the cap, so a full queue does not matter.
     rig.backend.room = std::unexpected(Err::QueueFull);
     const auto same = rig.service.dry_run(rig.request());
@@ -587,8 +587,8 @@ TEST_CASE("dry run: a key used for the same payload is existing, for another pay
     REQUIRE(same->existing.has_value());
     CHECK(same->existing->request_id == "99999999-2222-3333-4444-555555555555");
     CHECK(same->existing->state == RequestState::Delivered);
-    rig.backend.key_hit = std::optional<KeyHit>{
-        KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Pending, std::string(64, 'a')}};
+    rig.backend.key_hit = std::optional<KeyHit>{KeyHit{
+        "99999999-2222-3333-4444-555555555555", RequestState::Pending, std::string(64, 'a')}};
     CHECK(error_of(rig.service.dry_run(rig.request())) == Err::KeyConflict);
 }
 
@@ -636,7 +636,9 @@ TEST_CASE("dry run: a backend that cannot look a key up refuses (the base defaul
     };
     Bare backend;
     const auto catalogue = yuzu::test::request_catalogue();
-    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) { return true; }};
+    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) {
+                                       return true;
+                                   }};
     Rig sample;
     CHECK(error_of(service.dry_run(sample.request())) == Err::Unavailable);
 }

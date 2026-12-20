@@ -12,7 +12,11 @@
 // generic gate in mcp_server.cpp, which calls evaluate_submit_gate (outbound_submit_ticket.hpp)
 // before it mints or consumes a ticket; by the time the handler below runs, the ticket was
 // consumed. The handler repeats the tier, permission and principal checks, takes the lifetime
-// that remains of the ticket's, and queues the request through the enqueue service.
+// that remains of the ticket's (worked out by the gate before the consume and passed in the
+// context), and queues the request through the enqueue service. A refusal the gate makes spends no
+// approval. A refusal the submit itself makes after the consume (the queue filled, the caller key
+// was taken by a concurrent request, the connection was paused, the audit store failed) does: the
+// caller retries with the same caller_key, which answers the stored request if one was made.
 //
 // Operator actions (PR 1.9): cancel_outbound_request and resolve_outbound_request, twins of POST
 // /api/v1/outbound/requests/{id}/cancel and .../resolve (outbound_resolution_routes.cpp). Both are
@@ -222,8 +226,7 @@ void refuse_request(const ToolCallContext& ctx, outbound::RequestError error) {
 
 /// A federated principal cannot submit: terminal, whatever the caller does.
 void refuse_federated(const ToolCallContext& ctx) {
-    const bool audit_ok =
-        ctx.audit("denied", "reason=" + std::string{outbound::kFederatedReason});
+    const bool audit_ok = ctx.audit("denied", "reason=" + std::string{outbound::kFederatedReason});
     answer(ctx, ctx.a4_error(kPermissionDenied, outbound::kFederatedMessage,
                              outbound::kFederatedRemediation, -1, {},
                              audit_ok)); // retry-hint-exempt: the principal's kind never changes
@@ -234,26 +237,6 @@ void refuse_session(const ToolCallContext& ctx) {
     const bool audit_ok = ctx.audit("failure", "reason=session_unavailable");
     answer(ctx, ctx.a4_error(kInternalError, "the session could not be read", "retry the call",
                              /*retry_after_ms=*/kMcpStoreFaultRetryMs, {}, audit_ok));
-}
-
-/// The approval's creation time could not be read, so the lifetime that remains is unknown.
-void refuse_ticket_unreadable(const ToolCallContext& ctx) {
-    const bool audit_ok = ctx.audit("failure", "reason=ticket_unreadable");
-    answer(ctx, ctx.a4_error(kInternalError, "the approval could not be read",
-                             "retry the call with the same approval_id; if it keeps failing, "
-                             "call without approval_id for a new approval",
-                             /*retry_after_ms=*/kMcpStoreFaultRetryMs, {}, audit_ok));
-}
-
-/// The approval took longer than the lifetime asked for: nothing is left to queue with.
-void refuse_ticket_ttl_elapsed(const ToolCallContext& ctx) {
-    const bool audit_ok = ctx.audit("denied", "reason=ticket_ttl_elapsed");
-    answer(ctx,
-           ctx.a4_error(kInvalidParams,
-                        "the lifetime asked for ended before the approval was used",
-                        "call again without approval_id and with a larger ttl_seconds (at most "
-                        "86400); this approval is spent",
-                        -1, {}, audit_ok)); // retry-hint-exempt: the lifetime has already ended
 }
 
 void handle_submit_outbound_request(const ToolCallContext& ctx) {
@@ -285,34 +268,16 @@ void handle_submit_outbound_request(const ToolCallContext& ctx) {
         return;
     }
 
-    // The lifetime counts from the creation of the approval; what is left of it is used.
-    std::chrono::seconds ttl = outbound::requested_ttl(*args);
-    if (args->approval_id) {
-        if (!ports.ticket_created_at) {
-            answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
-                           "submit_outbound_request: the approval clock is unwired - "
-                           "misconfigured call site; failing closed");
-            return;
-        }
-        const auto created = ports.ticket_created_at(*args->approval_id);
-        if (!created) {
-            refuse_ticket_unreadable(ctx);
-            return;
-        }
-        const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
-        const auto left = outbound::remaining_ttl(ttl, std::chrono::seconds{now_s - *created});
-        if (!left) {
-            refuse_ticket_ttl_elapsed(ctx);
-            return;
-        }
-        ttl = *left;
-    }
+    // The lifetime counts from the creation of the approval. The approval gate worked out what is
+    // left of it before it consumed the ticket (an approval older than the lifetime is refused
+    // there) and passes it in the context; a call that reached no gate asked for the lifetime it
+    // gave.
+    const std::chrono::seconds ttl =
+        ctx.submit_remaining_ttl.value_or(outbound::requested_ttl(*args));
 
-    const auto request = outbound::make_submit_request(
-        *args, session->username, ctx.res.get_header_value("X-Correlation-Id"),
-        session->api_token_id, ttl);
+    const auto request = outbound::make_submit_request(*args, session->username,
+                                                       ctx.res.get_header_value("X-Correlation-Id"),
+                                                       session->api_token_id, ttl);
     const auto accepted = ports.submit(request);
     if (!accepted) {
         refuse_request(ctx, accepted.error());
@@ -450,11 +415,11 @@ void handle_get_outbound_request(const ToolCallContext& ctx) {
         return;
     }
     const std::string& id = it->get_ref<const std::string&>();
-    const bool shaped = !id.empty() && id.size() <= 64 &&
-                        std::all_of(id.begin(), id.end(), [](unsigned char c) {
-                            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                                   (c >= 'a' && c <= 'z') || c == '-';
-                        });
+    const bool shaped =
+        !id.empty() && id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   c == '-';
+        });
     if (!shaped) {
         refuse_arguments(ctx, "id must be a request id, and the only argument");
         return;
@@ -702,15 +667,20 @@ constexpr ToolRecord kToolRecords[] = {
      "first call returns approval_required with an approval_id; a second administrator with MFA "
      "approves it (the caller cannot, and the approver needs OutboundRequest:Execute); then call "
      "again with the SAME arguments plus approval_id. The approval covers the submit, not the "
-     "send, and a call without approval_id mints a new approval. Success means queued, not "
+     "send, and a call without approval_id returns the pending approval for the same arguments, or "
+     "mints a new one. Success means queued, not "
      "delivered: poll get_outbound_request with the returned request_id. A request waits at most "
-     "ttl_seconds counted from the approval's creation (at most 86400; larger is refused). Not "
+     "ttl_seconds counted from the approval's creation (at most 86400; larger is refused; an "
+     "approval older than ttl_seconds is refused before it is used). Not "
      "idempotent. Local administrator accounts only; operator and readonly tokens and "
      "service-scoped tokens are refused. Errors: a caller fault (unknown definition, bad "
      "variables, key_conflict, paused connection) is invalid params with no retry hint; "
      "queue_full carries retry_after_ms 30000, a store or audit fault 5000 (retry with the same "
      "caller_key); outcome_unknown carries none: repeat the call with the same caller_key and "
-     "arguments, which answers the stored request if there is one. Requires "
+     "arguments, which answers the stored request if there is one. A refusal after the approval "
+     "was used (the queue filled, the key was taken, the connection was paused or the audit "
+     "store failed in between) spends that approval: retry with the same caller_key, which "
+     "answers the stored request if one was made. Requires "
      "OutboundRequest:Execute.",
      kSubmitInputSchema, outbound::kMcpSubmitOutputSchema, "OutboundRequest", "Execute",
      ServiceScopeClass::denied, ToolEffect::Destructive, false, "Submit outbound request",

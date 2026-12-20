@@ -50,8 +50,9 @@ struct FakePorts {
 
     ob::OutboundRequestPorts ports() {
         ob::OutboundRequestPorts p;
-        p.dry_run = [this](const ob::SubmitRequest& r)
-            -> std::expected<ob::DryRunResult, ob::RequestError> {
+        p.dry_run =
+            [this](
+                const ob::SubmitRequest& r) -> std::expected<ob::DryRunResult, ob::RequestError> {
             ++calls;
             seen_principal = r.submitter;
             seen_caller_key = r.caller_key.value_or("");
@@ -284,8 +285,8 @@ TEST_CASE("submit ticket: control bytes in a shown name are folded and a long na
 TEST_CASE("submit gate: a federated principal is refused before anything else runs",
           "[outbound_submit_ticket]") {
     FakePorts fake;
-    for (const char* principal : {"oidc:https://idp.example/sub-1", "saml:alice", "ad:corp\\bob",
-                                  "engine:worker"}) {
+    for (const char* principal :
+         {"oidc:https://idp.example/sub-1", "saml:alice", "ad:corp\\bob", "engine:worker"}) {
         INFO(principal);
         const auto r = ob::evaluate_submit_gate(good_args(), principal, fake.ports());
         const auto& g = refusal_of(r);
@@ -364,10 +365,12 @@ TEST_CASE("submit gate: the service is asked for the principal, the key and the 
     CHECK(fake.seen_ttl == 120s);
 }
 
-TEST_CASE("submit gate: a stored request with the same key and payload is the answer, with no ticket",
-          "[outbound_submit_ticket]") {
+TEST_CASE(
+    "submit gate: a stored request with the same key and payload is the answer, with no ticket",
+    "[outbound_submit_ticket]") {
     FakePorts fake;
-    fake.existing = ob::KeyMatch{"0b0c4f60-aaaa-bbbb-cccc-000000000001", ob::RequestState::RetryWait};
+    fake.existing =
+        ob::KeyMatch{"0b0c4f60-aaaa-bbbb-cccc-000000000001", ob::RequestState::RetryWait};
     const auto r = ob::evaluate_submit_gate(good_args(), "alice", fake.ports());
     REQUIRE(std::holds_alternative<ob::GateExisting>(r));
     const auto& e = std::get<ob::GateExisting>(r);
@@ -381,8 +384,8 @@ TEST_CASE("submit gate: a call that may go on carries the subject of its payload
     fake.digest = digest_of(0x42);
     const auto r = ob::evaluate_submit_gate(good_args(), "alice", fake.ports());
     REQUIRE(std::holds_alternative<ob::GateProceed>(r));
-    const auto expected = ob::build_ticket_subject(*ob::parse_submit_arguments(good_args()),
-                                                   digest_of(0x42));
+    const auto expected =
+        ob::build_ticket_subject(*ob::parse_submit_arguments(good_args()), digest_of(0x42));
     REQUIRE(expected.has_value());
     CHECK(std::get<ob::GateProceed>(r).subject == *expected);
     // The mint and the recall compute one string: the recall's extra approval_id changes nothing.
@@ -393,8 +396,7 @@ TEST_CASE("submit gate: a call that may go on carries the subject of its payload
     CHECK(std::get<ob::GateProceed>(again).subject == *expected);
 }
 
-TEST_CASE("submit gate: an unwired or throwing service fails closed",
-          "[outbound_submit_ticket]") {
+TEST_CASE("submit gate: an unwired or throwing service fails closed", "[outbound_submit_ticket]") {
     const ob::OutboundRequestPorts unwired;
     const auto a = ob::evaluate_submit_gate(good_args(), "alice", unwired);
     const auto& g = refusal_of(a);

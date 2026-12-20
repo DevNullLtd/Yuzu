@@ -529,10 +529,11 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // crypto_revocation_sources(1: ADR-0070 R1 registered CRL sources, 192 KiB) +
     // software_curation(1: the curation subtree) + software_alias_pack(1: the pack CSV) +
     // software_collection_settings(1: the collection settings subtree) +
-    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals feed
-    // epoch bump, 1 KiB) + default(1).
+    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals
+    // feed epoch bump, 1 KiB) + default(1).
     // + result_sets(1: POST /api/v1/result-sets, the 200000-value budget of device_ids).
-    // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000 values).
+    // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000
+    // values).
     // + upload_commit(1: POST under /api/v1/uploads/, the commit's small JSON body, 4 KiB).
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
     // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).

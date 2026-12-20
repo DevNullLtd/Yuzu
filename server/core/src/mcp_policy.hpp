@@ -202,7 +202,8 @@ inline bool requires_approval(std::string_view mcp_tier,
         // REST submit and is pointed at the MCP tool. The operator and readonly tiers never reach
         // it: tier_allows() admits only Read there. OutboundRequest:Read is DELIBERATELY ABSENT
         // (a read needs no ticket).
-        if (securable_type == "OutboundRequest" && operation == "Execute") return true;
+        if (securable_type == "OutboundRequest" && operation == "Execute")
+            return true;
 
         // OutboundRequest:Write (cancel_outbound_request and resolve_outbound_request, and the
         // REST routes POST /api/v1/outbound/requests/{id}/cancel and .../resolve): an operator

@@ -722,6 +722,7 @@ TEST_CASE("request store: the 1.8 reads and writes refuse on a store that did no
     CHECK(error_of(store.find_by_key(*sha256_bytes("ns"), "key")) == Err::Unavailable);
     CHECK(error_of(store.has_room("alice", 1)) == Err::Unavailable);
     CHECK(error_of(store.mark_audit_owed(id)) == Err::Unavailable);
+    CHECK(error_of(store.mark_submit_audit_written(id)) == Err::Unavailable);
 }
 
 TEST_CASE("list cursor: the text form round trips and anything else is refused",
@@ -734,14 +735,12 @@ TEST_CASE("list cursor: the text form round trips and anything else is refused",
     CHECK(back->created_at_ms == c.created_at_ms);
     CHECK(back->id == c.id);
     CHECK(parse_list_cursor("0.0a1b2c3d-0000-4000-8000-00000000abcd").has_value());
-    for (const char* bad : {"", ".", "1766230000123", "1766230000123.", ".0a1b2c3d-0000-4000-8000-00000000abcd",
-                            "-5.0a1b2c3d-0000-4000-8000-00000000abcd",
-                            "+5.0a1b2c3d-0000-4000-8000-00000000abcd",
-                            "05.0a1b2c3d-0000-4000-8000-00000000abcd",
-                            "1x.0a1b2c3d-0000-4000-8000-00000000abcd",
-                            "5.0A1B2C3D-0000-4000-8000-00000000ABCD",
-                            "5.0a1b2c3d-0000-4000-8000-00000000abcd ",
-                            "5.not-a-uuid", "1234567890123456.0a1b2c3d-0000-4000-8000-00000000abcd"}) {
+    for (const char* bad :
+         {"", ".", "1766230000123", "1766230000123.", ".0a1b2c3d-0000-4000-8000-00000000abcd",
+          "-5.0a1b2c3d-0000-4000-8000-00000000abcd", "+5.0a1b2c3d-0000-4000-8000-00000000abcd",
+          "05.0a1b2c3d-0000-4000-8000-00000000abcd", "1x.0a1b2c3d-0000-4000-8000-00000000abcd",
+          "5.0A1B2C3D-0000-4000-8000-00000000ABCD", "5.0a1b2c3d-0000-4000-8000-00000000abcd ",
+          "5.not-a-uuid", "1234567890123456.0a1b2c3d-0000-4000-8000-00000000abcd"}) {
         INFO(bad);
         CHECK_FALSE(parse_list_cursor(bad).has_value());
     }
@@ -857,7 +856,8 @@ TEST_CASE("request store[pg]: list filters on state and connection and caps its 
     const auto b = f.store->enqueue(make("f-2"));
     REQUIRE((a && b));
     f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome_reason = 'x' "
-          "WHERE id = '" + a->id + "'");
+          "WHERE id = '" +
+          a->id + "'");
     f.sql("UPDATE outbound_request_store.request SET connection_id = 9 WHERE id = '" + b->id + "'");
     ListFilter dead;
     dead.state = S::Dead;
@@ -994,31 +994,47 @@ TEST_CASE("request store[pg]: a commit that fails after the insert is outcome_un
     CHECK(error_of(f.store->enqueue(make("kc", "alice", "different"))) == Err::KeyConflict);
 }
 
-TEST_CASE("request store[pg]: mark_audit_owed raises the flag of an unsent pending request once",
+TEST_CASE("request store[pg]: enqueue sets submit_audit_owed, mark_audit_owed raises it in any "
+          "state, and only mark_submit_audit_written clears it",
           "[pg][outbound_request][outbound_submit]") {
     Fixture f;
+    const auto col = [&](const std::string& id, const char* name) {
+        return f.value(std::string{"SELECT "} + name +
+                       "::text FROM outbound_request_store.request WHERE id = '" + id + "'");
+    };
+    // The insert itself sets the flag (one statement, so no gap after the commit); the sender's
+    // flag is a different column and is not set.
     const auto a = f.store->enqueue(make("owed-1"));
     REQUIRE(a.has_value());
-    CHECK(f.store->mark_audit_owed(a->id).value());
-    CHECK(f.value("SELECT audit_owed::text FROM outbound_request_store.request WHERE id = '" +
-                  a->id + "'") == "true");
-    CHECK(f.store->count_audit_owed().value() == 1);
+    CHECK(col(a->id, "submit_audit_owed") == "true");
+    CHECK(col(a->id, "audit_owed") == "false");
+    CHECK(f.store->count_audit_owed().value() == 0); // the gauge counts the sender's flag only
     // Already raised: nothing to do.
     CHECK_FALSE(f.store->mark_audit_owed(a->id).value());
     // Unknown id, not an id.
     CHECK_FALSE(f.store->mark_audit_owed("00000000-0000-0000-0000-000000000000").value());
     CHECK(error_of(f.store->mark_audit_owed("nope")) == Err::BadId);
-    // Not pending, or already attempted: the flag is not raised.
-    const auto b = f.store->enqueue(make("owed-2"));
-    REQUIRE(b.has_value());
-    f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome_reason = 'x' "
-          "WHERE id = '" + b->id + "'");
-    CHECK_FALSE(f.store->mark_audit_owed(b->id).value());
-    const auto c = f.store->enqueue(make("owed-3"));
-    REQUIRE(c.has_value());
-    f.sql("UPDATE outbound_request_store.request SET attempt_no = 1 WHERE id = '" + c->id + "'");
-    CHECK_FALSE(f.store->mark_audit_owed(c->id).value());
-    // The reconciler's own clear still works on it (attempt 0).
-    CHECK(f.store->mark_audit_written(a->id, 0).value());
-    CHECK(f.store->count_audit_owed().value() == 0);
+    // The new clear lowers that column once and touches no other.
+    f.sql("UPDATE outbound_request_store.request SET audit_owed = true WHERE id = '" + a->id + "'");
+    CHECK(f.store->mark_submit_audit_written(a->id).value());
+    CHECK(col(a->id, "submit_audit_owed") == "false");
+    CHECK(col(a->id, "audit_owed") == "true");
+    CHECK_FALSE(f.store->mark_submit_audit_written(a->id).value());
+    CHECK(error_of(f.store->mark_submit_audit_written("nope")) == Err::BadId);
+    // Raised again in any state, with no state or attempt guard: dead, or already attempted.
+    f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome_reason = 'x', "
+          "attempt_no = 1 WHERE id = '" +
+          a->id + "'");
+    CHECK(f.store->mark_audit_owed(a->id).value());
+    CHECK(col(a->id, "submit_audit_owed") == "true");
+    // The sender's attempt-guarded clear does not touch it, whatever the attempt number.
+    CHECK(f.store->mark_audit_written(a->id, 1).value());
+    CHECK(col(a->id, "audit_owed") == "false");
+    CHECK(col(a->id, "submit_audit_owed") == "true");
+    // A re-post of an existing request inserts nothing and so sets nothing.
+    CHECK(f.store->mark_submit_audit_written(a->id).value());
+    const auto again = f.store->enqueue(make("owed-1"));
+    REQUIRE(again.has_value());
+    CHECK(again->existing);
+    CHECK(col(a->id, "submit_audit_owed") == "false");
 }

@@ -44442,11 +44442,11 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"quarantine_device", nlohmann::json::parse(R"({"agent_id":"a"})")},
         {"revoke_certificate", nlohmann::json::parse(R"({"serial_hex":"AB12"})")},
         {"issue_code_signing_cert",
-         nlohmann::json::parse(R"({"csr_pem":"-----BEGIN CERTIFICATE REQUEST-----","label":"my-signer"})")},
+         nlohmann::json::parse(
+             R"({"csr_pem":"-----BEGIN CERTIFICATE REQUEST-----","label":"my-signer"})")},
         // B5 scope correction (#2146): Security:Write, approval-gated like
         // issue_code_signing_cert above.
-        {"import_ca_chain",
-         nlohmann::json::parse(R"({"intermediate_pem":"x","chain_pem":"y"})")},
+        {"import_ca_chain", nlohmann::json::parse(R"({"intermediate_pem":"x","chain_pem":"y"})")},
         {"create_engine_principal",
          nlohmann::json::parse(
              R"({"principal_id":"engine:v","display_name":"d","owner_username":"o","justification":"j","classification":"internal"})")},
@@ -44477,8 +44477,7 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"set_rbac_enforcement", nlohmann::json::parse(R"({"enabled":true})")},
         // Guardian policy-generation raise: Security:Write-driven gate like the rows above.
         {"raise_guardian_policy_generation",
-         nlohmann::json::parse(
-             R"({"target_generation":5,"acknowledge_rule_set_replaced":true})")},
+         nlohmann::json::parse(R"({"target_generation":5,"acknowledge_rule_set_replaced":true})")},
         // Device removals epoch bump: Security:Write-driven gate, like the raise above.
         {"bump_device_removals_epoch",
          nlohmann::json::parse(R"({"acknowledge_consumers_rebaseline":true})")},
@@ -44565,10 +44564,25 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"execute_workflow",
          nlohmann::json::parse(
              R"({"workflow_id":"wf-1","agent_ids":["agent-1"],"idempotency_key":"key-0123456789"})")},
-        // SAM-35: ManagementGroup:Write is supervised-tier gated, like every management-group write.
+        // SAM-35: ManagementGroup:Write is supervised-tier gated, like every management-group
+        // write.
         {"set_software_collection_settings",
          nlohmann::json::parse(
              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})")},
+        // PR 1.8: OutboundRequest:Execute is supervised-tier gated (requires_approval() in
+        // mcp_policy.hpp); the ticket flow is covered by test_mcp_tools_outbound.cpp ("outbound
+        // request tools: the supervised tier needs an approval ticket"). list_outbound_requests and
+        // get_outbound_request are Read and are not gated.
+        {"submit_outbound_request",
+         nlohmann::json::parse(
+             R"({"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"})")},
+        // PR 1.9: OutboundRequest:Write is supervised-tier gated too (requires_approval() in
+        // mcp_policy.hpp); the ticket flow is covered by test_mcp_tools_outbound.cpp.
+        {"cancel_outbound_request",
+         nlohmann::json::parse(R"({"id":"0b0c4f60-1111-4222-8333-000000000001"})")},
+        {"resolve_outbound_request",
+         nlohmann::json::parse(
+             R"({"id":"0b0c4f60-1111-4222-8333-000000000001","action":"abandon","expected_attempt_no":1})")},
     };
 
     // Tether: the gated set derived from security rows + requires_approval()
