@@ -367,6 +367,7 @@
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_store.hpp"
+#include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
 #include "outbound_sender.hpp" // PR 1.6: the sender (its header includes the transport header)
 #include "workflow_engine.hpp"
 #include "directory_sync.hpp"
@@ -9635,11 +9636,8 @@ public:
                             return *held ? outbound::AuthorityVerdict::Permitted
                                          : outbound::AuthorityVerdict::Denied;
                         });
-                outbound::SenderDeps sender_deps{
-                    *outbound_sender_backend_,
-                    *outbound_catalogue_,
-                    *outbound_transport_,
-                    *outbound_submitter_authority_,
+                // The sender and the reconciler write the same kind of row, so they share the sink.
+                const outbound::SubmitAuditSink sender_audit =
                     [this](const outbound::SubmitAuditRow& row) {
                         if (!audit_store_ || !audit_store_->is_open())
                             return false;
@@ -9652,7 +9650,13 @@ public:
                              .target_id = row.target_id,
                              .detail = row.detail + " correlation_id=" + row.correlation_id,
                              .result = row.result});
-                    },
+                    };
+                outbound::SenderDeps sender_deps{
+                    *outbound_sender_backend_,
+                    *outbound_catalogue_,
+                    *outbound_transport_,
+                    *outbound_submitter_authority_,
+                    sender_audit,
                     [this]() -> std::optional<outbound::LeaderFence> {
                         if (!leader_elector_)
                             return std::nullopt;
@@ -9672,6 +9676,21 @@ public:
                 outbound_sender_ =
                     std::make_unique<outbound::OutboundSender>(std::move(sender_deps));
                 outbound_sender_->seed_metrics();
+
+                // The audit_owed reconciler (PR 1.7): writes the outcome rows the sender could not.
+                // It never sends and never changes a request's state.
+                outbound_reconciler_backend_ =
+                    std::make_unique<outbound::StoreReconcilerBackend>(*outbound_request_store_);
+                outbound_reconciler_ =
+                    std::make_unique<outbound::OutboundAuditReconciler>(outbound::ReconcilerDeps{
+                        *outbound_reconciler_backend_, sender_audit,
+                        [this] { return stop_requested_.load(std::memory_order_acquire); },
+                        [this] {
+                            return leader_gate_permits<background_job_class(
+                                "outbound_request.audit_reconcile")>(leader_elector_.get());
+                        },
+                        &metrics_});
+                outbound_reconciler_->seed_metrics();
             }
         }
 
@@ -13220,9 +13239,13 @@ public:
         // that bound is not asserted on every path, and local work such as a CA bundle load can
         // add to it). Joined here, after the flag is set and before the sender, the stores and the
         // elector go.
+        if (outbound_reconcile_thread_.joinable())
+            outbound_reconcile_thread_.join();
         if (outbound_sender_thread_.joinable())
             outbound_sender_thread_.join();
         outbound_sender_.reset();
+        outbound_reconciler_.reset();
+        outbound_reconciler_backend_.reset();
         outbound_transport_.reset();
         outbound_submitter_authority_.reset();
         outbound_sender_backend_.reset();
@@ -22071,28 +22094,42 @@ private:
                 !stop_requested_.load(std::memory_order_acquire)) {
                 outbound_sender_thread_ = std::thread([this]() {
                     spdlog::info("Outbound sender thread started");
-                    while (!stop_requested_.load(std::memory_order_acquire)) {
-                        std::size_t attempted = 0;
-                        try {
-                            YUZU_ASSERT_BACKGROUND_JOB(
-                                "outbound_request.deliver"); // WS-10 FencedLeaderOnly
-                            if (leader_gate_permits<background_job_class(
-                                    "outbound_request.deliver")>(leader_elector_.get()))
-                                attempted = outbound_sender_->tick();
-                        } catch (const std::exception& e) {
-                            spdlog::error("outbound_sender: tick threw ({}) - continuing",
-                                          e.what());
-                        } catch (...) {
-                            spdlog::error(
-                                "outbound_sender: tick threw an unknown exception - continuing");
-                        }
-                        if (attempted > 0)
-                            continue;
-                        for (int i = 0; i < 10 && !stop_requested_.load(std::memory_order_acquire);
-                             ++i)
-                            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB(
+                            "outbound_request.deliver"); // WS-10 FencedLeaderOnly
+                        // run() starts the pool of workers, gates every pass on the leader
+                        // (deps.leader_ok is leader_gate_permits for this job) and joins every
+                        // worker before it returns.
+                        outbound_sender_->run();
+                    } catch (const std::exception& e) {
+                        spdlog::error("outbound_sender: run threw ({})", e.what());
+                    } catch (...) {
+                        spdlog::error("outbound_sender: run threw an unknown exception");
                     }
                     spdlog::info("Outbound sender thread stopped");
+                });
+            }
+        }
+
+        // The outbound audit reconciler (PR 1.7): FencedLeaderOnly, its own thread so a slow audit
+        // store cannot stall the send loop. Started under the same lock and rechecks as the
+        // sender thread, and joined beside it in stop().
+        {
+            std::lock_guard<std::mutex> life(lifecycle_mu_);
+            if (outbound_reconciler_ && !teardown_complete_ &&
+                !stop_requested_.load(std::memory_order_acquire)) {
+                outbound_reconcile_thread_ = std::thread([this]() {
+                    spdlog::info("Outbound audit reconciler thread started");
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB(
+                            "outbound_request.audit_reconcile"); // WS-10 FencedLeaderOnly
+                        outbound_reconciler_->run();
+                    } catch (const std::exception& e) {
+                        spdlog::error("outbound_reconciler: run threw ({})", e.what());
+                    } catch (...) {
+                        spdlog::error("outbound_reconciler: run threw an unknown exception");
+                    }
+                    spdlog::info("Outbound audit reconciler thread stopped");
                 });
             }
         }
@@ -29220,6 +29257,10 @@ private:
     std::unique_ptr<outbound::HttplibOutboundTransport> outbound_transport_;
     std::unique_ptr<outbound::OutboundSender> outbound_sender_;
     std::thread outbound_sender_thread_; // joined before the sender and the stores are reset
+    // The audit_owed reconciler (PR 1.7) borrows the request store and the audit store.
+    std::unique_ptr<outbound::StoreReconcilerBackend> outbound_reconciler_backend_;
+    std::unique_ptr<outbound::OutboundAuditReconciler> outbound_reconciler_;
+    std::thread outbound_reconcile_thread_; // joined beside the sender thread
     /// One audit row per connection and failure per 5 minutes for credential-open trouble; the
     /// counters beside the rows are never throttled.
     outbound::AuditThrottle outbound_credential_audit_throttle_{std::chrono::minutes{5}};

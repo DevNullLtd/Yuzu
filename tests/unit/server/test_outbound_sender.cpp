@@ -15,9 +15,12 @@
 #include <yuzu/metrics.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include <functional>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -40,8 +43,10 @@ const char* sender_pack_json() {
     "path_segments": ["api", "records"],
     "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
     "body_template": {"title": {"$var": "title"}},
+    "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                    "is_reference": true}],
     "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"},
-              {"status_lo": 400, "status_hi": 401, "outcome": "rejected"},
+              {"status_lo": 400, "status_hi": 400, "outcome": "rejected"},
               {"status_lo": 429, "status_hi": 429, "outcome": "throttled"}],
     "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
                   "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
@@ -228,12 +233,16 @@ struct Rig {
     std::string fail_action;
     std::optional<LeaderFence> fence = LeaderFence{"server_background_leader", 77};
     bool leader = true;
-    bool stop = false;
+    std::atomic<bool> stop{false};
+    std::function<void(const SubmitAuditRow&)> on_audit;
     std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
     std::vector<std::string> wiped_values; ///< the injected header value as the observer saw it
     std::unique_ptr<OutboundSender> sender;
 
-    Rig() {
+    /// `interval`: the pacer's minimum interval (zero keeps the old cases free of spacing);
+    /// `workers`: what run() starts. The jitter always answers the ceiling, so a delay is exact.
+    explicit Rig(std::chrono::milliseconds interval = 0ms, std::size_t workers = 1,
+                 bool process_jitter = false) {
         backend.log = &log;
         transport.log = &log;
         transport.result = definite(201);
@@ -254,13 +263,15 @@ struct Rig {
                         [this](const SubmitAuditRow& row) {
                             log.push_back("audit:" + row.action);
                             rows.push_back(row);
+                            if (on_audit)
+                                on_audit(row);
                             if (!fail_action.empty() && row.action == fail_action)
                                 return false;
                             return audit_ok;
                         },
                         [this] { return fence; },
                         [this] { return leader; },
-                        [this] { return stop; },
+                        [this] { return stop.load(); },
                         [this] { return clock; },
                         [this](const PreparedRequest& request) {
                             // secure_zero zeroes the bytes and then clears the string, so the
@@ -275,7 +286,12 @@ struct Rig {
                                                            : std::string{"not wiped"});
                             }
                         },
-                        &metrics};
+                        &metrics,
+                        process_jitter ? JitterFn{} : JitterFn{[](std::int64_t ceiling) {
+                            return ceiling;
+                        }},
+                        interval,
+                        workers};
         sender = std::make_unique<OutboundSender>(std::move(deps));
         sender->seed_metrics();
     }
@@ -602,57 +618,245 @@ TEST_CASE("sender: an exception after the intent is ambiguous, never not-sent",
     CHECK(rig.backend.releases.empty());
 }
 
+namespace {
+
+using C = ContractOutcome;
+using T = SendOutcome;
+const JitterFn kCeiling = [](std::int64_t ceiling) {
+    return ceiling;
+};
+
+ResultInput input(C outcome, T transport, int attempt = 1) {
+    ResultInput in;
+    in.outcome = outcome;
+    in.transport = transport;
+    in.attempt_no = attempt;
+    return in;
+}
+
+RetryAfter stated(std::chrono::seconds delay, bool beyond = false) {
+    return RetryAfter{delay, 100s, beyond};
+}
+
+} // namespace
+
 TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
-    using C = ContractOutcome;
-    using T = SendOutcome;
-    const auto check = [](C outcome, T transport, S state, std::string_view reason,
+    const auto check = [](const ResultInput& in, S state, std::string_view reason,
                           std::chrono::seconds delay) {
-        INFO(static_cast<int>(outcome) << "/" << static_cast<int>(transport));
-        const auto spec = map_result(outcome, transport);
-        CHECK(spec.to == state);
-        CHECK(spec.reason == reason);
-        CHECK(spec.delay == delay);
-        CHECK_FALSE(spec.result.empty());
-        CHECK(spec.result.size() <= 64);
+        INFO(static_cast<int>(in.outcome) << "/" << static_cast<int>(in.transport));
+        const auto mapped = map_result(in, kCeiling);
+        CHECK(mapped.spec.to == state);
+        CHECK(mapped.spec.reason == reason);
+        CHECK(mapped.spec.delay == delay);
+        CHECK_FALSE(mapped.spec.result.empty());
+        CHECK(mapped.spec.result.size() <= 64);
+        return mapped;
     };
-    check(C::Delivered, T::Definite, S::Delivered, "delivered", 0s);
-    check(C::Rejected, T::Definite, S::Dead, "rejected_by_vendor", 0s);
-    check(C::AuthFailed, T::Definite, S::Dead, "rejected_by_vendor", 0s);
-    check(C::Throttled, T::Definite, S::RetryWait, "no_effect", kRetryHold);
-    check(C::NoEffect, T::Definite, S::RetryWait, "no_effect", kRetryHold);
-    check(C::NoEffect, T::NotSent, S::RetryWait, "not_sent", kRetryHold);
-    check(C::ReadFailed, T::NotSent, S::RetryWait, "not_sent", kRetryHold);
-    check(C::ReadFailed, T::Ambiguous, S::RetryWait, "no_effect", kRetryHold);
-    check(C::Ambiguous, T::Ambiguous, S::NeedsResolution, "ambiguous_send", 0s);
-    check(C::Ambiguous, T::Definite, S::NeedsResolution, "ambiguous_send", 0s);
-    check(C::EffectAssumed, T::EffectAssumed, S::NeedsResolution, "effect_assumed", 0s);
-    check(C::kCount, T::Definite, S::NeedsResolution, "ambiguous_send", 0s);
-    // The attempt's result names what happened: a read whose send may have landed is not
-    // recorded as "no effect".
-    CHECK(map_result(C::ReadFailed, T::Ambiguous).result == "read_failed");
-    CHECK(map_result(C::ReadFailed, T::EffectAssumed).result == "read_failed");
-    CHECK(map_result(C::ReadFailed, T::NotSent).result == "not_sent");
-    CHECK(map_result(C::NoEffect, T::Definite).result == "no_effect");
+    check(input(C::Delivered, T::Definite), S::Delivered, "delivered", 0s);
+    check(input(C::Rejected, T::Definite), S::Dead, "rejected_by_vendor", 0s);
+    // The credential was refused: the request waits, it does not die (and the connection waits).
+    const auto auth =
+        check(input(C::AuthFailed, T::Definite), S::RetryWait, "auth_failed", kAuthHold);
+    CHECK(auth.pacer_hold == kAuthHold);
+    CHECK_FALSE(auth.throttled);
+    // Nothing reached the vendor, or the vendor says nothing happened: backoff.
+    check(input(C::NoEffect, T::NotSent, 1), S::RetryWait, "not_sent", kBackoffBase);
+    check(input(C::NoEffect, T::Definite, 1), S::RetryWait, "no_effect", kBackoffBase);
+    check(input(C::NoEffect, T::NotSent, 3), S::RetryWait, "not_sent", kBackoffBase * 4);
+    check(input(C::NoEffect, T::NotSent, 40), S::RetryWait, "not_sent", kBackoffCap);
+    check(input(C::ReadFailed, T::NotSent), S::RetryWait, "read_failed", kBackoffBase);
+    check(input(C::ReadFailed, T::Ambiguous), S::RetryWait, "read_failed", kBackoffBase);
+    // Every ambiguous answer waits for an operator; there is no automatic re-send and no probe.
+    check(input(C::Ambiguous, T::Ambiguous), S::NeedsResolution, "ambiguous_send", 0s);
+    check(input(C::Ambiguous, T::Definite), S::NeedsResolution, "ambiguous_send", 0s);
+    check(input(C::kCount, T::Definite), S::NeedsResolution, "ambiguous_send", 0s);
+    check(input(static_cast<C>(250), T::Definite), S::NeedsResolution, "ambiguous_send", 0s);
+    // A success whose reference could not be read is delivered, flagged.
+    check(input(C::EffectAssumed, T::EffectAssumed), S::Delivered, "delivered_reference_unknown",
+          0s);
+    check(input(C::EffectAssumed, T::Definite), S::Delivered, "delivered_reference_unknown", 0s);
+}
+
+TEST_CASE("sender: the attempt's result text names what happened", "[outbound_sender]") {
+    CHECK(map_result(input(C::ReadFailed, T::Ambiguous), kCeiling).spec.result == "read_failed");
+    CHECK(map_result(input(C::NoEffect, T::NotSent), kCeiling).spec.result == "not_sent");
+    CHECK(map_result(input(C::NoEffect, T::Definite), kCeiling).spec.result == "no_effect");
+    CHECK(map_result(input(C::AuthFailed, T::Definite), kCeiling).spec.result == "auth_failed");
+    CHECK(map_result(input(C::Throttled, T::Definite), kCeiling).spec.result == "throttled");
+    CHECK(map_result(input(C::EffectAssumed, T::EffectAssumed), kCeiling).spec.result ==
+          "delivered_reference_unknown");
+}
+
+TEST_CASE("sender: a throttle waits the larger of the backoff and Retry-After, and holds the "
+          "connection for it",
+          "[outbound_sender]") {
+    auto in = input(C::Throttled, T::Definite, 2);
+    // No header: the backoff of attempt 2, and the pacer waits the same.
+    auto mapped = map_result(in, kCeiling);
+    CHECK(mapped.spec.to == S::RetryWait);
+    CHECK(mapped.spec.reason == "throttled");
+    CHECK(mapped.spec.delay == kBackoffBase * 2);
+    CHECK(mapped.pacer_hold == kBackoffBase * 2);
+    CHECK(mapped.throttled);
+    // A header above the backoff is the floor.
+    in.retry_after = stated(300s);
+    mapped = map_result(in, kCeiling);
+    CHECK(mapped.spec.delay == 300s);
+    CHECK(mapped.pacer_hold == 300s);
+    // A header below the backoff does not lower it.
+    in.retry_after = stated(2s);
+    mapped = map_result(in, kCeiling);
+    CHECK(mapped.spec.delay == kBackoffBase * 2);
+    // A Retry-After on a no-effect answer is read as a throttle.
+    auto noeffect = input(C::NoEffect, T::Definite);
+    noeffect.retry_after = stated(120s);
+    mapped = map_result(noeffect, kCeiling);
+    CHECK(mapped.spec.reason == "throttled");
+    CHECK(mapped.spec.delay == 120s);
+    CHECK(mapped.throttled);
+    // A Retry-After on a delivered or refused answer changes nothing.
+    auto delivered = input(C::Delivered, T::Definite);
+    delivered.retry_after = stated(120s);
+    CHECK(map_result(delivered, kCeiling).spec.to == S::Delivered);
+    CHECK(map_result(delivered, kCeiling).pacer_hold == 0s);
+}
+
+TEST_CASE("sender: a wait beyond the request's life, or a throttle after its expiry, ends dead",
+          "[outbound_sender]") {
+    auto in = input(C::Throttled, T::Definite);
+    in.retry_after = stated(400000s, true);
+    auto mapped = map_result(in, kCeiling);
+    CHECK(mapped.spec.to == S::Dead);
+    CHECK(mapped.spec.reason == "throttle_beyond_horizon");
+    CHECK(mapped.spec.delay == 0s);
+    CHECK(mapped.throttled);
+    // The request itself ends; the connection still waits the vendor's stated time, capped at the
+    // 72 hour horizon, so the other queued requests respect it.
+    CHECK(mapped.pacer_hold == kRetryAfterHorizonCap);
+    in.retry_after = stated(7200s, true);
+    CHECK(map_result(in, kCeiling).pacer_hold == 7200s);
+    // At or past the request's own expiry the reader states delay 0, so the sender decides.
+    auto expired = input(C::Throttled, T::Definite);
+    expired.expired = true;
+    expired.retry_after = RetryAfter{0s, 0s, false};
+    mapped = map_result(expired, kCeiling);
+    CHECK(mapped.spec.to == S::Dead);
+    CHECK(mapped.spec.reason == "throttle_beyond_horizon");
+    expired.retry_after.reset(); // a throttle with no header, after expiry
+    CHECK(map_result(expired, kCeiling).spec.reason == "throttle_beyond_horizon");
+    // A no-effect answer after expiry with no throttle is not ended here (expire_due does that).
+    auto plain = input(C::NoEffect, T::NotSent);
+    plain.expired = true;
+    CHECK(map_result(plain, kCeiling).spec.to == S::RetryWait);
+}
+
+TEST_CASE("sender: the reference is stored on delivery and bounded", "[outbound_sender]") {
+    auto in = input(C::Delivered, T::Definite);
+    in.reference = "rec-1";
+    auto mapped = map_result(in, kCeiling);
+    REQUIRE(mapped.spec.external_ref.has_value());
+    CHECK(*mapped.spec.external_ref == "rec-1");
+    // Over the bound it is not stored; the delivery stands.
+    in.reference = std::string(kMaxExternalRefBytes + 1, 'x');
+    mapped = map_result(in, kCeiling);
+    CHECK(mapped.spec.to == S::Delivered);
+    CHECK_FALSE(mapped.spec.external_ref.has_value());
+    in.reference = std::string(kMaxExternalRefBytes, 'x');
+    CHECK(map_result(in, kCeiling).spec.external_ref.has_value());
+    // No other answer carries one.
+    auto nope = input(C::Rejected, T::Definite);
+    nope.reference = "rec-2";
+    CHECK_FALSE(map_result(nope, kCeiling).spec.external_ref.has_value());
+    auto assumed = input(C::EffectAssumed, T::Definite);
+    assumed.reference = "rec-3";
+    CHECK_FALSE(map_result(assumed, kCeiling).spec.external_ref.has_value());
 }
 
 TEST_CASE("sender: the table applies end to end for a definite answer", "[outbound_sender]") {
-    SECTION("201 with the id is delivered") {
+    SECTION("201 with the id is delivered, and the id is kept") {
         Rig rig;
         rig.tick();
         CHECK(rig.backend.settles.at(0).to == S::Delivered);
+        CHECK(rig.backend.settles.at(0).external_ref == std::optional<std::string>{"abc"});
     }
     SECTION("400 is dead") {
         Rig rig;
         rig.transport.result = definite(400, "{}");
         rig.tick();
         CHECK(rig.backend.settles.at(0).to == S::Dead);
+        CHECK(rig.backend.settles.at(0).reason == "rejected_by_vendor");
     }
-    SECTION("429 waits a fixed hold") {
+    SECTION("401 holds the request and the connection, and does not end it") {
+        Rig rig;
+        rig.backend.queue.push_back(rig.record());
+        rig.transport.result = definite(401, "{}");
+        CHECK(rig.tick() == 2);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::RetryWait);
+        CHECK(rig.backend.settles[0].reason == "auth_failed");
+        CHECK(rig.backend.settles[0].delay == kAuthHold);
+        // The second request of the same connection was given back unsent, for the same time.
+        CHECK(rig.transport.sends == 1);
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].reason == "paced");
+        CHECK(rig.backend.releases[0].delay == kAuthHold);
+        CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "auth_failed") == 1.0);
+    }
+    SECTION("429 with Retry-After waits at least that, and holds the connection") {
+        Rig rig;
+        rig.backend.queue.push_back(rig.record());
+        rig.transport.result = definite(429, "{}");
+        rig.transport.result.core.response_headers = {{"Retry-After", "120"}};
+        CHECK(rig.tick() == 2);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::RetryWait);
+        CHECK(rig.backend.settles[0].reason == "throttled");
+        CHECK(rig.backend.settles[0].delay == 120s);
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].reason == "paced");
+        CHECK(rig.backend.releases[0].delay == 120s);
+        CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 1.0);
+        CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "throttled") == 1.0);
+        CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 0.0);
+    }
+    SECTION("429 with no header waits the backoff") {
         Rig rig;
         rig.transport.result = definite(429, "{}");
         rig.tick();
-        CHECK(rig.backend.settles.at(0).to == S::RetryWait);
-        CHECK(rig.backend.settles.at(0).delay == kRetryHold);
+        CHECK(rig.backend.settles.at(0).reason == "throttled");
+        CHECK(rig.backend.settles.at(0).delay == kBackoffBase);
+    }
+    SECTION("429 with a wait beyond the request's life ends dead; the connection still waits") {
+        Rig rig;
+        rig.backend.queue.push_back(rig.record());
+        rig.transport.result = definite(429, "{}");
+        rig.transport.result.core.response_headers = {{"Retry-After", "400000"}};
+        rig.tick();
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::Dead);
+        CHECK(rig.backend.settles[0].reason == "throttle_beyond_horizon");
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].delay == kRetryAfterHorizonCap);
+        CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 1.0);
+        CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 1.0);
+    }
+    SECTION("429 after the request's own expiry ends dead") {
+        Rig rig;
+        rig.backend.queue.front().expires_at_ms = 1000; // long past
+        rig.transport.result = definite(429, "{}");
+        rig.transport.result.core.response_headers = {{"Retry-After", "30"}};
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::Dead);
+        CHECK(rig.backend.settles.at(0).reason == "throttle_beyond_horizon");
+    }
+    SECTION("429 with no header after the request's own expiry ends dead") {
+        // Nothing but the expiry says so here: there is no stated wait to be beyond the horizon.
+        Rig rig;
+        rig.backend.queue.front().expires_at_ms = 1000; // long past
+        rig.transport.result = definite(429, "{}");
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::Dead);
+        CHECK(rig.backend.settles.at(0).reason == "throttle_beyond_horizon");
     }
     SECTION("nothing was sent") {
         Rig rig;
@@ -662,24 +866,198 @@ TEST_CASE("sender: the table applies end to end for a definite answer", "[outbou
         rig.tick();
         CHECK(rig.backend.settles.at(0).to == S::RetryWait);
         CHECK(rig.backend.settles.at(0).reason == "not_sent");
+        CHECK(rig.backend.settles.at(0).delay == kBackoffBase);
+        CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "not_sent") == 1.0);
     }
-    SECTION("the response was lost after the request") {
+    SECTION("the backoff grows with the attempt number") {
+        Rig rig;
+        rig.backend.queue.front().attempt_no = 4;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::DestinationRefused;
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).delay == kBackoffBase * 8);
+    }
+    SECTION("the response was lost after the request (class A: handled as class D)") {
         Rig rig;
         rig.transport.result = {};
         rig.transport.result.core.outcome = SendOutcome::Ambiguous;
         rig.transport.result.core.reason = OutcomeReason::DeadlineExceeded;
         rig.tick();
         CHECK(rig.backend.settles.at(0).to == S::NeedsResolution);
+        CHECK(rig.backend.settles.at(0).reason == "ambiguous_send");
+        CHECK(rig.transport.sends == 1);
     }
-    SECTION("a 2xx answer that did not finish is an assumed effect") {
+    SECTION("a 503 is ambiguous and waits for an operator") {
+        Rig rig;
+        rig.transport.result = definite(503, "{}");
+        rig.tick();
+        CHECK(rig.backend.settles.at(0).to == S::NeedsResolution);
+        CHECK(rig.backend.settles.at(0).reason == "ambiguous_send");
+    }
+    SECTION("a 2xx answer that did not finish is delivered, flagged") {
         Rig rig;
         rig.transport.result = {};
         rig.transport.result.core.outcome = SendOutcome::EffectAssumed;
         rig.transport.result.core.reason = OutcomeReason::SuccessTruncated;
         rig.tick();
-        CHECK(rig.backend.settles.at(0).to == S::NeedsResolution);
-        CHECK(rig.backend.settles.at(0).reason == "effect_assumed");
+        CHECK(rig.backend.settles.at(0).to == S::Delivered);
+        CHECK(rig.backend.settles.at(0).reason == "delivered_reference_unknown");
+        CHECK_FALSE(rig.backend.settles.at(0).external_ref.has_value());
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].action == "outbound.request.outcome");
+        CHECK(rig.rows[1].result == "recorded"); // flagged, not a clean success
+        CHECK(rig.rows[1].detail.find("has_ref=false") != std::string::npos);
     }
+    SECTION("a 201 whose reference cannot be read is delivered, flagged") {
+        Rig rig;
+        rig.transport.result = definite(201, "{}");
+        rig.tick();
+        // The rule needs /id; without it the 201 is an assumed effect, and no reference exists.
+        CHECK(rig.backend.settles.at(0).to == S::Delivered);
+        CHECK(rig.backend.settles.at(0).reason == "delivered_reference_unknown");
+    }
+}
+
+TEST_CASE("sender: the reference never reaches an audit row, a log line or a metric label",
+          "[outbound_sender][security]") {
+    Rig rig;
+    rig.transport.result = definite(201, R"({"id":"REF-VALUE-XYZ"})");
+    rig.tick();
+    REQUIRE(rig.backend.settles.at(0).external_ref.has_value());
+    CHECK(*rig.backend.settles[0].external_ref == "REF-VALUE-XYZ");
+    REQUIRE(rig.rows.size() == 2);
+    for (const auto& row : rig.rows) {
+        const std::string all = row.principal + row.correlation_id + row.action + row.result +
+                                row.target_id + row.detail;
+        CHECK(all.find("REF-VALUE-XYZ") == std::string::npos);
+    }
+    CHECK(rig.rows[1].detail.find("has_ref=true") != std::string::npos);
+    CHECK(rig.rows[1].detail.find("reason=delivered") != std::string::npos);
+    CHECK(rig.metrics.serialize().find("REF-VALUE-XYZ") == std::string::npos);
+}
+
+TEST_CASE("sender: a stale settle changes no retry counter and holds nothing",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.backend.settle_result = false;
+    rig.transport.result = definite(429, "{}");
+    rig.transport.result.core.response_headers = {{"Retry-After", "30"}};
+    rig.tick();
+    CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "throttled") == 0.0);
+    CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 0.0);
+    CHECK(rig.backend.late.size() == 1);
+    CHECK(rig.backend.marked.empty());
+}
+
+TEST_CASE("sender: a connection inside its minimum interval gets the claim back unsent",
+          "[outbound_sender][outbound_pacer]") {
+    Rig rig{250ms};
+    rig.backend.queue.push_back(rig.record());
+    auto other = rig.record();
+    other.connection_id = 8; // another connection is not spaced by the first
+    rig.backend.queue.push_back(other);
+    CHECK(rig.tick() == 3);
+    CHECK(rig.transport.sends == 2);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "paced");
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].delay == 1s); // 250 ms rounded up to a whole second
+    CHECK_FALSE(rig.backend.releases[0].audit_owed);
+    // No intent and no audit row for the paced request; the counter says so.
+    CHECK(std::ranges::count(rig.log, "intent") == 2);
+    CHECK(std::ranges::count(rig.log, "audit:outbound.request.send_intent") == 2);
+    CHECK(rig.counter("yuzu_server_outbound_paced_total") == 1.0);
+    // Time passes: the connection is free again.
+    rig.clock += 300ms;
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 3);
+}
+
+TEST_CASE("sender: a paced claim whose release fails is left to expire, and is not sent",
+          "[outbound_sender][outbound_pacer]") {
+    Rig rig{250ms};
+    rig.backend.queue.push_back(rig.record());
+    rig.backend.release_result = std::unexpected(Err::DbError);
+    rig.tick();
+    CHECK(rig.transport.sends == 1);
+    CHECK(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.releases.size() == 1);
+}
+
+TEST_CASE("sender: with no injected random source the delay is jittered within its bounds",
+          "[outbound_sender]") {
+    // The production source: every delay is a whole number of seconds from 1 to the ceiling, and
+    // over many draws it is not always the ceiling.
+    std::set<std::int64_t> seen;
+    for (int i = 0; i < 60; ++i) {
+        Rig rig{0ms, 1, true};
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::DestinationRefused;
+        rig.tick();
+        const auto delay = rig.backend.settles.at(0).delay;
+        CHECK(delay >= 1s);
+        CHECK(delay <= kBackoffBase);
+        seen.insert(delay.count());
+    }
+    CHECK(seen.size() >= 2);
+}
+
+TEST_CASE("sender: the in-flight gauge returns to zero after an attempt", "[outbound_sender]") {
+    Rig rig;
+    rig.tick();
+    CHECK(rig.metrics.serialize().find("yuzu_server_outbound_in_flight 0") != std::string::npos);
+}
+
+TEST_CASE("sender: run() returns once the stop flag is set, with the work done",
+          "[outbound_sender]") {
+    Rig rig;
+    rig.on_audit = [&](const SubmitAuditRow& row) {
+        if (row.action == "outbound.request.outcome")
+            rig.stop = true;
+    };
+    rig.sender->run(); // one worker: this thread
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::Delivered);
+}
+
+TEST_CASE("sender: run() with no stop function ends at once", "[outbound_sender]") {
+    // An empty stop function can never be satisfied: it is read as "stop", not as "run forever".
+    Rig rig;
+    rig.backend.queue.clear();
+    // (the Rig always wires a stop function, so build the dependency set by hand)
+    SenderDeps deps{rig.backend,
+                    rig.catalogue,
+                    rig.transport,
+                    rig.authority,
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    nullptr,
+                    {},
+                    0ms,
+                    2};
+    OutboundSender sender{std::move(deps)};
+    sender.run();
+    SUCCEED();
+}
+
+TEST_CASE("sender: the metrics added in part 2 are seeded at zero", "[outbound_sender][metrics]") {
+    Rig rig;
+    const std::string text = rig.metrics.serialize();
+    for (const char* why : {"not_sent", "no_effect", "read_failed", "auth_failed", "throttled"})
+        CHECK(text.find(std::string{"yuzu_server_outbound_retries_total{reason=\""} + why +
+                        "\"} 0") != std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_throttled_total 0") != std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_throttle_beyond_horizon_total 0") != std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_in_flight 0") != std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_paced_total 0") != std::string::npos);
 }
 
 TEST_CASE("sender: a stale settle writes only late evidence and counts", "[outbound_sender]") {
