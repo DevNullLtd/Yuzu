@@ -201,7 +201,7 @@ using FindAnswer = Answer;
 
 /// `unverified|<sha256>|<path>|-|-|vol=<id>|gen=<generation>|at=<file row>.<path row>|<reason>|more=<0|1>`: a stored
 /// match the worker could not read again, with the closed reason, in the columns of a match row and without its size
-/// or hash time, which no longer describe a file nothing confirmed.
+/// or hash time, since nothing confirmed them.
 [[nodiscard]] inline std::string unverified_row(const DigestMatch& m, int64_t generation, std::string_view reason,
                                                 bool more, bool& unnamed) {
     const auto build = [&](std::string_view path) {

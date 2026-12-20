@@ -1178,7 +1178,7 @@ TEST_CASE("imprint find: a rehash confirms a file only while the answer still ho
     LookupAnswer worker;
     worker.end = TicketEnd::finished;
     worker.results = {{11, ""}, {12, ""}, {13, "unstable"}};
-    const auto answered = found({{match_of(7, 11, 21, "/a")}}); // file 12 now holds another digest
+    const auto answered = found({{match_of(7, 11, 21, "/a")}}); // file 12 holds another digest in the answered read
     const auto status = rehash_status_of(rows, false, worker, answered, request);
     CHECK(status.at(11) == "");
     CHECK(status.at(12) == "mismatch");

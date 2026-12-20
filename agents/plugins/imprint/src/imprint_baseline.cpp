@@ -472,7 +472,7 @@ std::optional<BatchOutcome> digest_files(const StepCtx& ctx, const std::vector<S
 }
 
 /// One batch of a lookup's rows, read again: each is re-armed (behind the settings fence) and hashed through the same
-/// body as the pass, and what came of each is reported to the ticket. A row that no longer holds the digest it was found
+/// body as the pass, and what came of each is reported to the ticket. A row that does not hold the digest it was found
 /// under, and is not waiting for a hash, is answered `mismatch` without a read. The digest position stays where it was.
 TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load, const LookupWork& work,
