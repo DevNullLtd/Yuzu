@@ -1617,7 +1617,8 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
     // and it can still be retried. The guard is the statement's own, so a claim another
     // remediation takes after any earlier read is never overwritten; the shape matches
     // claim_remediation's WHERE (the stale window from Postgres NOW(), the same retry cap).
-    // First count: rows written (inserted or updated); second: rows that really changed.
+    // First count: rows written (inserted or updated); second: rows that really changed; third:
+    // the ids the guard left alone, as a JSON array (the chunk's ids are already distinct).
     const std::string unclaimed_sql =
         "WITH old AS ("
         "  SELECT agent_id, status, check_result FROM policy_store.policy_status "
@@ -1644,7 +1645,10 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         "       (SELECT COUNT(*) FROM up LEFT JOIN old ON old.agent_id = up.agent_id "
         "        WHERE old.agent_id IS NULL "
         "           OR old.status IS DISTINCT FROM 'blocked' "
-        "           OR old.check_result IS DISTINCT FROM $3::text)";
+        "           OR old.check_result IS DISTINCT FROM $3::text), "
+        "       (SELECT COALESCE(json_agg(t.x), '[]'::json)::text "
+        "        FROM unnest($2::text[]) AS t(x) "
+        "        WHERE t.x NOT IN (SELECT agent_id FROM up))";
     const std::string fenced_sql =
         "WITH matched AS ("
         "  SELECT agent_id, status, check_result FROM policy_store.policy_status "
@@ -1719,6 +1723,27 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
             const auto written = to_i64(PQgetvalue(res.get(), 0, 0));
             total.changed += to_i64(PQgetvalue(res.get(), 0, 1));
             total.left_alone += static_cast<int64_t>(n) - written;
+            std::vector<std::string> alone;
+            const auto j = nlohmann::json::parse(PQgetvalue(res.get(), 0, 2), nullptr, false);
+            if (j.is_array()) {
+                for (const auto& v : j)
+                    if (v.is_string())
+                        alone.push_back(v.get<std::string>());
+            }
+            if (static_cast<int64_t>(alone.size()) != static_cast<int64_t>(n) - written) {
+                // Cannot tell which ids were left alone: report the whole chunk, so a caller keeps
+                // every lost-write note for it rather than clearing one whose row was not written.
+                spdlog::error("PolicyStore: mark_blocked could not read the left-alone ids for "
+                              "policy {}",
+                              policy_id);
+                alone = chunk;
+            }
+            if (progress)
+                progress->left_alone_ids.insert(progress->left_alone_ids.end(), alone.begin(),
+                                                alone.end());
+            total.left_alone_ids.insert(total.left_alone_ids.end(),
+                                        std::make_move_iterator(alone.begin()),
+                                        std::make_move_iterator(alone.end()));
             if (progress)
                 progress->written += written;
         } else {

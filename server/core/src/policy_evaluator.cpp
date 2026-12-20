@@ -942,9 +942,17 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
                 spdlog::info("policy_evaluator: policy={} phase={} reason={}: {} device(s) left "
                              "as they were (a remediation in flight or the retry cap reached)",
                              policy_id, phase, token, marked->left_alone);
-            // Every target now carries this refusal (a fenced-out one belongs to a sibling): an
-            // earlier lost write for these agents no longer stands. Other agents' entries stay.
-            clear_unwritten(policy_id, targets);
+            // Every written target now carries this refusal (a fenced-out one belongs to a
+            // sibling): an earlier lost write for these agents no longer stands. A target the
+            // unclaimed-only guard left alone was not written, so its entry stays, as do other
+            // agents' entries.
+            const std::set<std::string> alone(marked->left_alone_ids.begin(),
+                                              marked->left_alone_ids.end());
+            std::vector<std::string> written;
+            for (const auto& id : targets)
+                if (!alone.contains(id))
+                    written.push_back(id);
+            clear_unwritten(policy_id, written);
             changed = marked->changed;
             if (d_.metrics) {
                 // A target a sibling reclaimed is a real fence skip (the alert watches it); a
@@ -978,10 +986,13 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
                 const std::set<std::string> all(targets.begin(), targets.end());
                 unwritten.assign(all.begin(), all.end());
             }
-            const std::set<std::string> missed(unwritten.begin(), unwritten.end());
+            std::set<std::string> missed(unwritten.begin(), unwritten.end());
+            // A target an earlier chunk left alone was reached but not written: keep its entry.
+            const std::set<std::string> alone(progress.left_alone_ids.begin(),
+                                              progress.left_alone_ids.end());
             std::vector<std::string> reached;
             for (const auto& id : std::set<std::string>(targets.begin(), targets.end()))
-                if (!missed.contains(id))
+                if (!missed.contains(id) && !alone.contains(id))
                     reached.push_back(id);
             clear_unwritten(policy_id, reached);
             note_unwritten(policy_id, unwritten);

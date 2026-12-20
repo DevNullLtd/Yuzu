@@ -75134,15 +75134,19 @@ TEST_CASE("MCP get_deployment: four-eyes P2: a running deployment names its hold
 
     answer.reset();
     auto free = operator_surface_payload(ts.call(call));
+    REQUIRE(free["data"].contains("four_eyes_hold"));
     CHECK(free["data"]["four_eyes_hold"].is_null());
 
     auto tl = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":9})");
     REQUIRE(tl);
+    bool found = false;
     for (const auto& t : nlohmann::json::parse(tl->body)["result"]["tools"]) {
         if (t["name"] != "get_deployment")
             continue;
+        found = true;
         const auto& hold = t["outputSchema"]["properties"]["data"]["properties"]["four_eyes_hold"];
         CHECK(hold["properties"]["reason"]["enum"] ==
               nlohmann::json::array({"second_person_required", "four_eyes_state_unknown"}));
     }
+    REQUIRE(found);
 }

@@ -248,6 +248,9 @@ public:
         /// (status `fixing`, a live remediation claim, or the retry cap reached). Always zero
         /// in the other two modes.
         int64_t left_alone{0};
+        /// UNCLAIMED-ONLY mode: those targets' distinct ids, so a caller that tracks lost writes
+        /// per agent keeps theirs (their row was not written). Empty in the other two modes.
+        std::vector<std::string> left_alone_ids;
     };
 
     /// Records that policy evaluation REFUSED to dispatch `phase`'s pair for `agent_ids`:
@@ -298,6 +301,9 @@ public:
         /// On a failed call: the distinct targets it did not reach (the failed chunk and every
         /// chunk after it). Empty on success, and when the call failed before it counted.
         std::vector<std::string> unwritten_ids;
+        /// UNCLAIMED-ONLY mode, on success or failure: the targets of the chunks it did write
+        /// that the guard left alone (see `MarkBlockedResult::left_alone_ids`).
+        std::vector<std::string> left_alone_ids;
     };
     [[nodiscard]] std::expected<MarkBlockedResult, std::string>
     mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,

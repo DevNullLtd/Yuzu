@@ -4535,6 +4535,55 @@ TEST_CASE("policy remediate (four-eyes P2, B1): a refused fix never overwrites a
     CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
 }
 
+TEST_CASE("policy remediate (four-eyes P2, UP8-1): a refused fix that leaves a claimed row alone "
+          "keeps that agent's lost-write entry; a written row clears it",
+          "[pg][policy][evaluator][four_eyes][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    REQUIRE(h.is.delete_definition(f.check).has_value());
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+
+    // Both agents' error verdicts (instruction_missing) are lost.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentA", "non_compliant").has_value());
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentB", "non_compliant").has_value());
+
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+
+    // agentA is claimed by another remediation: the refusal does not write its row, so its lost
+    // verdict still stands and the gauge keeps it.
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+    auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+
+    // agentB is free: written blocked, so its entry clears and agentA's stays.
+    rr = ev.remediate(f.pid, {"agentB"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK(h.status_of(f.pid, "agentB") == "blocked");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 1);
+}
+
 TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no claim, sends nothing "
           "and writes blocked with fix_blocked_four_eyes; not enforcing it runs as before",
           "[pg][policy][evaluator][four_eyes]") {

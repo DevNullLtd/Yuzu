@@ -1113,7 +1113,8 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                         "four-eyes is enforcing on this server and the policy's fix instruction "
                         "changes a device, so policy remediation is refused until a later release "
                         "can record a second person's approval for it. Nothing was sent; the "
-                        "devices show blocked with reason fix_blocked_four_eyes.";
+                        "devices no other remediation owns, and below the retry cap, show "
+                        "blocked with reason fix_blocked_four_eyes.";
                 }
                 res.set_content(
                     detail::a4_error(res,

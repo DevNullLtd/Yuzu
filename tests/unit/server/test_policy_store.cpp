@@ -30,6 +30,7 @@
 #include "../test_log_capture.hpp"
 #include "test_policy_fragment_helper.hpp"
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -2267,6 +2268,12 @@ TEST_CASE("PolicyStore: mark_blocked's unclaimed-only mode leaves fixing and liv
     REQUIRE(r.has_value());
     CHECK(r->changed == 2);
     CHECK(r->left_alone == 2);
+    // UP8-1: the left-alone ids are named, so a per-agent lost-write tracker keeps theirs.
+    {
+        auto ids = r->left_alone_ids;
+        std::sort(ids.begin(), ids.end());
+        CHECK(ids == std::vector<std::string>{"agent-1", "agent-2"});
+    }
     CHECK(r->fenced_out == 0);
     CHECK(status_of(store, pid, "agent-1") == before_1);
     CHECK(status_of(store, pid, "agent-2") == "fixing");
