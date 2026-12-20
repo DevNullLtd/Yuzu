@@ -18,8 +18,10 @@
 #include "bounded_collectors.hpp"
 #include "sync_scheduler.hpp"
 
+#include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
 #include <yuzu/plugin.h> // YuzuPluginDescriptor (C ABI) — typedef, so include not fwd-decl
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <iterator>
@@ -277,6 +279,21 @@ YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
 /// The limit of one device_ci section action (chassis, baseboard, swap, machine_id, volumes,
 /// partitions, topology, fc_hba, iscsi). The 15 required actions have none.
 inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
+
+/// The required (abort-on-failure) actions whose answer, when it carries a bounded cause, skips the
+/// cycle as a section action does (ADR-3008 D4). `memory` only: Windows `disks` forwards the same
+/// causes and keeps its rows.
+inline constexpr std::array<std::string_view, 1> kRequiredSkipOnBoundedCause{"memory"};
+
+/// True when the required `action` answered with a provenance ending in a bounded cause, so the
+/// stored record stands. A run that completed and failed is not one: it is reported.
+[[nodiscard]] constexpr bool required_action_skips_cycle(std::string_view action,
+                                                         std::string_view provenance) noexcept {
+    for (const auto name : kRequiredSkipOnBoundedCause)
+        if (name == action)
+            return carries_bounded_cause(provenance);
+    return false;
+}
 
 /// Build the `device_ci` SyncSource. The first four arguments are loaded plugin descriptors; if
 /// ANY is null (not built/loaded — e.g. `build_agent=false`) the source's collect returns

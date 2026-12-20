@@ -41,6 +41,7 @@ using yuzu::agent::CollectorCallResult;
 using yuzu::agent::CollectorRunner;
 using yuzu::agent::CollectorWorkers;
 using yuzu::agent::drain_collector_workers;
+using yuzu::agent::required_action_skips_cycle;
 using yuzu::agent::SyncScheduler;
 using yuzu::agent::SyncSource;
 using yuzu::agent::CiRecord;
@@ -1081,6 +1082,56 @@ TEST_CASE("device_ci collect(): a required action failing still aborts before an
     for (const char* a : {"chassis", "baseboard", "swap", "machine_id", "volumes", "partitions",
                           "topology", "fc_hba", "iscsi"})
         CHECK(!dispatched(a));
+}
+
+TEST_CASE("required_action_skips_cycle: true only for memory with a bounded cause",
+          "[sync][device_ci][v2][collect]") {
+    for (const char* cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        CAPTURE(cause);
+        CHECK(required_action_skips_cycle("memory",
+                                          std::string{"macos:system_profiler_memory:"} + cause));
+        CHECK_FALSE(required_action_skips_cycle("disks", std::string{"windows:disks:"} + cause));
+    }
+    CHECK_FALSE(required_action_skips_cycle("memory", "macos:system_profiler_memory:exit_2"));
+    CHECK_FALSE(required_action_skips_cycle("memory", "macos:per_dimm_api:absent"));
+    CHECK_FALSE(required_action_skips_cycle("memory", ""));
+}
+
+TEST_CASE("device_ci collect(): a memory read that did not complete skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    // The sized row, and the unread-size row that carries the same cause.
+    for (const char* row : {"dimm|total|32768|unknown|0|-|-|-", "dimm|total|unknown|unknown|0|-|-|-"}) {
+        CAPTURE(row);
+        reset_ci_fakes();
+        g_ci[0].out["memory"] = row;
+        g_ci[0].typed["memory"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                                   "macos:system_profiler_memory:deadline_exceeded"};
+        CHECK_FALSE(collect_ci().has_value());
+        REQUIRE_FALSE(g_dispatched.empty());
+        CHECK(g_dispatched.back() == "memory"); // nothing after it was dispatched
+    }
+}
+
+TEST_CASE("device_ci collect(): a memory read that completed and failed is reported",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[0].out["memory"] = "dimm|total|32768|unknown|0|-|-|-";
+    g_ci[0].typed["memory"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                               "macos:system_profiler_memory:exit_2"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("dimm") ==
+          Rec{"constrained", "macos:system_profiler_memory:exit_2"});
+}
+
+TEST_CASE("device_ci collect(): disks with a bounded cause keeps its rows and is constrained",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[0].typed["disks"] = {YUZU_RESULT_STATUS_CONSTRAINED, "windows:disks:deadline_exceeded"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("disk") ==
+          Rec{"constrained", "windows:disks:deadline_exceeded"});
 }
 
 TEST_CASE("device_ci collect(): the existing actions' typed metadata reaches the writer",

@@ -659,6 +659,12 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                              action);
                 return std::nullopt;
             }
+            if (required_action_skips_cycle(action, a.provenance)) {
+                spdlog::warn("sync: device_ci action '{}' did not complete ({}) — skipping this "
+                             "cycle",
+                             action, a.provenance);
+                return std::nullopt;
+            }
             if (meta) { // the three actions with a section keep both copies
                 *meta = std::move(a);
                 return meta->captured;
