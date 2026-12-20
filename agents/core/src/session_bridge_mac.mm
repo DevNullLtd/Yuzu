@@ -157,31 +157,43 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
 // ── One connection, owned ────────────────────────────────────────────────────
 
 /// An XPC connection, cancelled by its destructor: the one place a connection of this file is cancelled. A
-/// connection must be cancelled before its last release.
+/// connection must be cancelled before its last release, and the library defines the release only of a
+/// connection that was activated: the destructor cancels, then activates one that never was (every
+/// connection of this file has its event handler set before its handle is dropped; activating an active
+/// connection has no effect, so a cancelled one is not touched twice).
 class ConnectionHandle {
 public:
     ConnectionHandle() = default;
     explicit ConnectionHandle(xpc_connection_t connection) : connection_{connection} {}
     ConnectionHandle(const ConnectionHandle&) = delete;
     ConnectionHandle& operator=(const ConnectionHandle&) = delete;
-    ConnectionHandle(ConnectionHandle&& other) noexcept : connection_{other.connection_} {
+    ConnectionHandle(ConnectionHandle&& other) noexcept
+        : connection_{other.connection_}, activated_{other.activated_} {
         other.connection_ = nullptr;
     }
     ConnectionHandle& operator=(ConnectionHandle&& other) noexcept {
         // Swap: what this held is cancelled when `other` goes.
-        xpc_connection_t held = connection_;
-        connection_ = other.connection_;
-        other.connection_ = held;
+        std::swap(connection_, other.connection_);
+        std::swap(activated_, other.activated_);
         return *this;
     }
     ~ConnectionHandle() {
-        if (connection_ != nullptr)
-            xpc_connection_cancel(connection_);
+        if (connection_ == nullptr)
+            return;
+        xpc_connection_cancel(connection_);
+        if (!activated_)
+            xpc_connection_activate(connection_);
+    }
+    /// Start delivering events. The only activation of a connection of this file.
+    void activate() {
+        activated_ = true;
+        xpc_connection_activate(connection_);
     }
     [[nodiscard]] xpc_connection_t get() const { return connection_; }
 
 private:
     xpc_connection_t connection_{nullptr};
+    bool activated_{false};
 };
 
 /// A connection with its state, its reply queue and the audit session id of its peer. Dropping a link that
@@ -195,8 +207,8 @@ struct XpcLink {
 };
 
 /// Wire one connection into a link and activate it: its event handler on its own serial queue, its
-/// reply queue made. A connection is never left inactive: the library crashes on the last release of
-/// one that was not activated, so the handle takes ownership and the activation happens in one function.
+/// reply queue made. The handle takes ownership first, so the connection is cancelled whatever happens
+/// next, and the activation happens in this one function.
 XpcLink make_link(xpc_connection_t connection, bool expect_knock, std::optional<std::uint32_t> asid) {
     auto handle = std::make_shared<ConnectionHandle>(connection);
     auto state = std::make_shared<ChannelState>(expect_knock);
@@ -205,7 +217,7 @@ XpcLink make_link(xpc_connection_t connection, bool expect_knock, std::optional<
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
         contained([&] { on_event(state, event); }, [&] { state->shut(); });
     });
-    xpc_connection_activate(connection);
+    handle->activate();
     return XpcLink{std::move(handle), std::move(state),
                    dispatch_queue_create("com.yuzu.session-bridge.replies", DISPATCH_QUEUE_SERIAL), asid};
 }
@@ -396,15 +408,13 @@ private:
         const bool accepted =
             xpc_connection_set_peer_code_signing_requirement(listener.get(), requirement.c_str()) == 0;
         if (!accepted) {
-            // Broken before it is active, so no peer reaches a start through a listener with no
-            // requirement; it is activated only because the library crashes on the release of a
-            // connection that never was, and the handle cancels it on the way out.
+            // Broken, and never activated: no peer reaches a start through a listener with no
+            // requirement. The handle cancels it on the way out.
             core_->broken.store(true);
             spdlog::error("session bridge: the peer code-signing requirement was refused");
-        }
-        xpc_connection_activate(listener.get());
-        if (!accepted)
             return false;
+        }
+        listener.activate();
         listener_ = std::move(listener);
         return true;
     }
