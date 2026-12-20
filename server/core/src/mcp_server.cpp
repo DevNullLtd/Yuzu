@@ -13262,7 +13262,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_agents: fleet_read_fn_ unwired — misconfigured "
                                   "call site; failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13358,7 +13358,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_echo_process_tree_devices: fleet_read_fn_/"
                                   "all_devices_fn_ unwired — misconfigured call site; "
                                   "failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13390,7 +13390,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_echo_capture_sources_devices: fleet_read_fn_/"
                                   "all_devices_fn_ unwired — misconfigured call site; "
                                   "failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13421,7 +13421,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("list_echo_retention_paused: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -13459,7 +13459,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("get_agent_details: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14171,7 +14171,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "query_responses") {
                 if (!fleet_read_fn_) {
                     spdlog::error("query_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14454,7 +14454,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("query_installed_software: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14579,7 +14579,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("query_software_components: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14649,7 +14649,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("{}: fleet_read_fn_ unwired — misconfigured call site; failing "
                                   "closed",
                                   tool_name);
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -14863,7 +14863,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                           "failing closed",
                                           tool_name);
                             res.set_content(
-                                error_response(id, kInternalError, "service unavailable"),
+                                a4_error(kInternalError, "service unavailable"),
                                 "application/json");
                             return;
                         }
@@ -15755,7 +15755,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "aggregate_responses") {
                 if (!fleet_read_fn_) {
                     spdlog::error("aggregate_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -15950,7 +15950,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
                                   "failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16011,7 +16011,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
                                   "failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16056,7 +16056,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
                                   "failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16392,7 +16392,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     spdlog::error("search_agents_by_tag: fleet_read_fn_ unwired - misconfigured "
                                   "call site; failing closed");
                     mcp_audit("failure");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -16692,7 +16692,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("get_policy_agent_statuses: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18002,7 +18002,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_status") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_status: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18257,7 +18257,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "get_execution_children") {
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_children: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18563,7 +18563,7 @@ McpServer::HandlerFn McpServer::build_handler(
             if (tool_name == "list_executions") {
                 if (!fleet_read_fn_) {
                     spdlog::error("list_executions: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -18985,7 +18985,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error(
                         "get_workflow_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -27458,7 +27458,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("list_dex_app_perf_devices: fleet_read_fn_ unwired — "
                                   "misconfigured call site; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -31198,7 +31198,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (!fleet_read_fn_) {
                         spdlog::error("summarize_working_set(execution): fleet_read_fn_ "
                                       "unwired; failing closed");
-                        res.set_content(error_response(id, kInternalError, "service unavailable"),
+                        res.set_content(a4_error(kInternalError, "service unavailable"),
                                         "application/json");
                         return;
                     }
@@ -33150,7 +33150,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!fleet_read_fn_) {
                     spdlog::error("get_execution_statistics_by_agent: fleet_read_fn_ unwired; "
                                   "failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -34638,7 +34638,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 if (!fleet_read_fn_) {
                     spdlog::error("cancel_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }
@@ -34731,7 +34731,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 if (!fleet_read_fn_) {
                     spdlog::error("record_execution_rerun: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                    res.set_content(a4_error(kInternalError, "service unavailable"),
                                     "application/json");
                     return;
                 }

@@ -23255,6 +23255,42 @@ TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
     CHECK(rig.ts.audit_log.empty());
 }
 
+TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 error with error.data",
+          "[mcp][gate][unwired][10560]") {
+    McpTestServer ts;
+    ts.fleet_read_fn_for_test = {}; // genuinely empty, the unwired state
+    ts.start("operator");
+    const std::vector<std::pair<std::string, nlohmann::json>> guarded{
+        {"list_agents", nlohmann::json::object()},
+        {"query_responses", nlohmann::json::object()},
+        {"query_installed_software", nlohmann::json::object()},
+        {"list_inventory_tables", nlohmann::json::object()},
+        {"list_executions", nlohmann::json::object()},
+        {"search_agents_by_tag", {{"key", "service"}}},
+        {"get_agent_details", {{"agent_id", "a1"}}},
+        {"get_agent_inventory", {{"agent_id", "a1"}}},
+        {"get_execution_status", {{"execution_id", "exec-1"}}},
+        {"get_execution_targets", {{"execution_id", "exec-1"}}},
+    };
+    for (const auto& [tool, arguments] : guarded) {
+        INFO(tool);
+        const nlohmann::json request{{"jsonrpc", "2.0"},
+                                     {"method", "tools/call"},
+                                     {"id", 4242},
+                                     {"params", {{"name", tool}, {"arguments", arguments}}}};
+        const auto res = ts.call(request.dump());
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body.at("id") == 4242);
+        CHECK(body.at("error").at("code") == kInternalError);
+        const auto& data = body.at("error").at("data");
+        CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+        // An unwired gate cannot succeed on a retry.
+        CHECK(data.at("retry_after_ms").is_null());
+    }
+}
+
 TEST_CASE("MCP get_execution_targets: the read tier and read-only mode serve it, and tools/list "
           "marks it a read",
           "[pg][mcp][integration][execution][targets]") {
