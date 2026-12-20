@@ -23045,13 +23045,37 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
         expect_degraded(true);
     }
     {
-        // Only a confined call reads the agent status table.
+        // Only the confined status read selects exit_code from the status table: the run read
+        // selects error_detail and completed_at from it, and the target read opens no status
+        // row. So this fault leaves an unconfined call whole and breaks a confined call at the
+        // status read alone, which the tracker's own degrade counter names.
         yuzu::test::SqlFault statuses(
             rig.bundle.pool(),
-            "ALTER TABLE execution_tracker.agent_exec_status RENAME TO status_hidden",
-            "ALTER TABLE execution_tracker.status_hidden RENAME TO agent_exec_status");
+            "ALTER TABLE execution_tracker.agent_exec_status RENAME COLUMN exit_code TO "
+            "exit_code_hidden",
+            "ALTER TABLE execution_tracker.agent_exec_status RENAME COLUMN exit_code_hidden TO "
+            "exit_code");
         statuses.arm();
+        rig.scope = yuzu::server::authz::VisibleSet{std::nullopt};
+        const auto whole = rig.page({{"execution_id", visible}});
+        REQUIRE(whole.at("targets").size() == 1);
+        CHECK(whole.at("targets")[0].at("agent_id") == "a1");
+
+        yuzu::MetricsRegistry metrics;
+        rig.tracker.set_metrics(&metrics);
         expect_degraded(true);
+        rig.tracker.set_metrics(nullptr);
+        const auto degraded = [&](const char* method) {
+            return metrics
+                .counter("yuzu_server_execution_tracker_read_degrade_total",
+                         {{"method", method}, {"reason", "query_error"}})
+                .value();
+        };
+        // expect_degraded calls the tool three times (a visible run, a hidden one, an unknown id),
+        // and each stops at the status read, after the run read and before the target read.
+        CHECK(degraded("get_agent_statuses") == 3.0);
+        CHECK(degraded("get_execution") == 0.0);
+        CHECK(degraded("get_targets") == 0.0);
     }
     CHECK(rig.ts.audit_log.empty());
 }
