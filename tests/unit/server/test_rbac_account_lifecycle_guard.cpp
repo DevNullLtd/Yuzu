@@ -230,6 +230,15 @@ static_assert(kParkedLockTimeout > yuzu::test::kLockWaitDeadline,
 static_assert(kParkedLockTimeout > kDefaultLifecycleLockTimeout);
 static_assert(kParkedLockTimeout <= kMaxLifecycleLockTimeout,
               "the RbacStore constructor clamps to kMaxLifecycleLockTimeout");
+// The parked wait is ALSO cut by the pool's statement_timeout (`PgPool::Options`' default, 30 s;
+// restated here because that default is not a constant expression). The worst case a worker must
+// stay parked is two polls back to back (wait for the first worker, then for both), so both
+// bounds must exceed 2 * kLockWaitDeadline: raising the shared poll deadline past 15 s trips this.
+constexpr std::chrono::milliseconds kPoolStatementTimeout{30000};
+static_assert(2 * yuzu::test::kLockWaitDeadline < kPoolStatementTimeout,
+              "a parked worker must outlive two polls under the pool's statement_timeout");
+static_assert(2 * yuzu::test::kLockWaitDeadline < kParkedLockTimeout,
+              "a parked worker must outlive two polls under its own lock bound");
 
 // LIFECYCLE_FIXTURE with `kParkedLockTimeout`: for every case that parks a worker and polls for
 // it. A case that needs the production 2 s bound itself (or a wait that EXPIRES) uses the plain
@@ -445,9 +454,9 @@ TEST_CASE("lifecycle guard: a parked worker outlives the production lock bound u
 TEST_CASE("lifecycle guard: a burst of paired concurrent deactivations never empties the column "
           "population",
           "[pg][auth_db][lifecycle_guard]") {
-    // Probabilistic companion to the deterministic case above: no lock is held, the two calls are
-    // released together by a start flag. Cheap (a few ms per round); the invariant is checked on
-    // the resulting survivor SET every round.
+    // Probabilistic companion to the deterministic "two deactivations ... serialize" case: no
+    // lock is held, the two calls are released together by a start flag. Cheap (a few ms per
+    // round); the invariant is checked on the resulting survivor SET every round.
     LIFECYCLE_FIXTURE(store, auth_db);
     seed(auth_db, "burn_p", Role::admin);
     seed(auth_db, "burn_q", Role::admin);
@@ -736,6 +745,7 @@ TEST_CASE("lifecycle guard: a connection lost mid-transaction rolls back cleanly
     const auto pids = wait_for_blocked_backends(auth_db.dsn(), hold.pid(), 1);
     REQUIRE(pids.size() >= 1);
     // 1/false is a division-by-zero ERROR, so hold.run's REQUIRE fails if the pid was gone.
+    CAPTURE(pids.front());
     hold.run("SELECT 1 / pg_terminate_backend(" + std::to_string(pids.front()) + ")::int");
     workers.join_all();
 
@@ -1081,10 +1091,12 @@ TEST_CASE("AuthManager lifecycle guard: a store failure inside the guard is Stor
     // End both waits as store failures: terminate the parked backends (the pids the first poll
     // saw), THEN join, and only then release the held lock. Never roll back before the join:
     // termination is asynchronous, and a waiter released first could take the lock and commit.
-    for (const int pid : parked)
+    for (const int pid : parked) {
         // 1/false is a division-by-zero ERROR, so hold.run's REQUIRE fails if the pid was gone
         // (otherwise the join would wait out the parked bound and pass on a lock timeout).
+        CAPTURE(pid);
         hold.run("SELECT 1 / pg_terminate_backend(" + std::to_string(pid) + ")::int");
+    }
     workers.join_all();
     CHECK(removed == RemoveUserOutcome::StoreFailure);
     CHECK(updated == UpdateRoleOutcome::StoreFailure);
