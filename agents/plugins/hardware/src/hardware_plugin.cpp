@@ -31,7 +31,6 @@
 #include "hardware_wmi_rows.hpp"        // shared WMI row accessors (Windows builds only)
 #include "hardware_drivers_inventory.hpp" // drivers_inventory: pure compose + Linux read shell
 
-#include <planned_leg.hpp> // shared planned-leg reporter (agents/shared)
 
 #include <algorithm>
 #include <cstdint>
@@ -1146,7 +1145,7 @@ private:
 #elif defined(__APPLE__)
             return run_macos(ctx, *k);
 #else
-            return yuzu::shared::report_planned(ctx, yuzu::hardware::estate::kind_name(*k));
+#error "the hardware plugin has a leg for Windows, Linux and macOS only"
 #endif
         }
 

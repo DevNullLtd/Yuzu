@@ -33,7 +33,7 @@ hardware_plugin_lib = shared_library(
   # are listed unconditionally (the shape firmware_posture/meson.build uses for its per-OS leg TUs).
   files('src/hardware_plugin.cpp', 'src/hardware_estate_win.cpp', 'src/hardware_estate_linux.cpp'),
   name_prefix: '',
-  include_directories: include_directories('../../shared'),  # wmi_bounded.hpp (#3404, _WIN32-gated), planned_leg.hpp, win_rsmb.hpp, hmac_sha256.hpp
+  include_directories: include_directories('../../shared'),  # wmi_bounded.hpp (#3404, _WIN32-gated), win_rsmb.hpp, hmac_sha256.hpp
   dependencies: hardware_deps,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
