@@ -963,8 +963,8 @@ request per occurrence and hold at the due time. Approving the ticket fires
 the run within one poller cycle; rejecting it skips that occurrence, and the
 next occurrence submits a fresh request. While four-eyes is enforcing, a schedule whose action
 changes a device does not fire at all, approved or not: see [Automations that stop while four-eyes
-is enforcing](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing). Approvals follow the standard
-four-eyes rule, so the schedule's creator cannot approve their own scheduled
+is enforcing](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
+Approvals follow the standard four-eyes rule, so the schedule's creator cannot approve their own scheduled
 runs under the same account name (the check compares account names, not
 people; see the known limitation under [Who can approve](#who-can-approve)). Poller health is observable via the `yuzu_schedule_fires_total`,
 `yuzu_schedule_fire_failures_total`, `yuzu_schedule_approvals_submitted_total`

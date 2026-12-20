@@ -59,8 +59,8 @@ stop before they send anything and report their own cause: see [Automations that
 four-eyes is enforcing](#automations-that-stop-while-four-eyes-is-enforcing). A refusal that still
 reaches the send (four-eyes was turned on, or the state became unreadable, while a run was going) is
 counted in `yuzu_server_dispatch_denied_total{reason}` and logged. A workflow that is already running
-when four-eyes turns on stops at its first refused step that stays refused, whatever that step's `onFailure` says, and the steps before it
-stay applied; the steps after it are not sent and are recorded `skipped` with the refusal's reason
+when four-eyes turns on stops at its first refused step that stays refused, whatever that step's
+`onFailure` says, and the steps before it stay applied; the steps after it are not sent and are recorded `skipped` with the refusal's reason
 token. A step refused `four_eyes_state_unknown` is retried first, as its retry count allows, and stops
 the run only if it is still refused: a refusal that a retry gets past does not stop the run. The
 dashboard route `POST /api/workflows/{id}/execute` answers a run stopped this way with the refusal, not

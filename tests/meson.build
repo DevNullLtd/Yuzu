@@ -7085,8 +7085,8 @@ test('policy dispatch wiring lexical selftest',
 
 # Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam (an
 # automation built without one loses its early, typed refusal and is refused only at send, and
-# every unit test builds its own seam). The
-# --selftest run removes each required statement in memory; both also run in docs-lint.yml.
+# every unit test builds its own seam). The --selftest run removes each required statement in
+# memory; both also run in docs-lint.yml.
 test('four-eyes automation wiring lexical',
   _python3_test,
   args: [files('test_four_eyes_automation_wiring_lexical.py')],
