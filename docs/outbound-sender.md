@@ -29,7 +29,7 @@ step 8 leaves no `attempt` row.
 |---|---|
 | 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
 | 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request of a connection that has nothing `sending` to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
-| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a throttle or a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced`, due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
+| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a throttle or a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
 | 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
 | 5 | **Open the credential** on that snapshot. A scheme `none` connection has none. |
@@ -189,10 +189,11 @@ row through the same path, so its row reads `outbound.request.outcome` with the 
 
 The flag is one boolean per request. If an attempt settles to `retry_wait` and its audit write
 fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a reconciler
-pass runs. A give-back to `retry_wait` keeps the stored reason while the flag is set, so the
-reconciler writes one row, from the stored columns, with the earlier attempt's reason; the attempt
-number on it is the later claim's, and the earlier attempt gets no row of its own. A later claim
-that ends `dead` or `needs_resolution` writes its own reason, and the row describes that outcome.
+pass runs. A give-back to `retry_wait` and a reclaim of an expired claim that sent nothing keep the
+stored reason while the flag is set, so the reconciler writes one row, from the stored columns, with
+the earlier attempt's reason; the attempt number on it is the later claim's, and the earlier attempt
+gets no row of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason,
+and the row describes that outcome.
 Delivered, dead and needs-resolution rows are never claimed again, so their rows are exact, and no
 send and no state change follows from the reconciler. The `attempt` rows keep every attempt's result.
 
@@ -205,7 +206,8 @@ A claim lasts two minutes. When it expires, the request is taken back:
   It waits for an operator, but no operator action to resolve it ships before PR 1.9 (see the known
   limits). The attempt's result stays empty, so a late result can still be stored.
 - **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
-  `claim_lost_before_intent`. Nothing was sent.
+  `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed). Nothing was
+  sent.
 
 A request never goes back to `pending`, and a claim is never extended. If a settle arrives after
 the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,
@@ -242,8 +244,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - **Spacing and holds are memory only.** After a restart or a handover a queued request can get one
   more throttle answer; see "Spacing".
 - **The reconciler can write a second row** (at least once), and a request holds one flag, not one
-  per attempt: the one row it writes describes the request's current state, not an earlier attempt
-  that ended in `retry_wait`; see "The audit reconciler".
+  per attempt: while the flag is set, a later claim that goes back to `retry_wait` keeps the
+  earlier attempt's reason, the one row carries the later claim's attempt number, and the earlier
+  attempt gets no row of its own; see "The audit reconciler".
 - **The attempt counter counts every claim.** A claim given back for spacing or held by a send-time
   check counts, so the counter can run ahead of the number of sends; see "Backoff and Retry-After".
 - **A long queue behind one held connection is claimed and given back repeatedly.** Each claim is

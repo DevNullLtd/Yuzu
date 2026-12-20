@@ -1074,8 +1074,8 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
             kHadIntent +
             " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN " +
             kHadIntent +
-            " THEN 'claim_lost_after_intent' ELSE 'claim_lost_before_intent' END, "
-            "next_attempt_at = CASE WHEN " +
+            " THEN 'claim_lost_after_intent' WHEN r.audit_owed THEN r.outcome_reason ELSE "
+            "'claim_lost_before_intent' END, next_attempt_at = CASE WHEN " +
             kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
             kHadIntent +
             ", attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "

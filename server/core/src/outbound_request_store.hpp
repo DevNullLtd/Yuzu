@@ -111,8 +111,9 @@ public:
     /// the caller records the result with record_late_result.
     [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
                                       const SettleSpec& spec, const LeaderFence& fence);
-    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. false as
-    /// for settle.
+    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. A
+    /// give-back to retry_wait keeps the stored reason while `audit_owed` is set; dead writes its
+    /// own. false as for settle.
     [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
                                               const ReleaseSpec& spec, const LeaderFence& fence);
     /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it

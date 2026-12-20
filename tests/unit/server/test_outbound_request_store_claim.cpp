@@ -418,6 +418,39 @@ TEST_CASE("request store[pg]: reclaim ends a lost claim by whether an attempt ro
     CHECK(f.claim().id == before.id);
 }
 
+TEST_CASE(
+    "request store[pg]: reclaim keeps the reason of an owed audit row only for an unsent claim",
+    "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    f.enqueue("owed");
+    f.enqueue("plain");
+    f.enqueue("owed_after");
+    const auto owed = f.claim();
+    const auto plain = f.claim();
+    const auto owed_after = f.claim();
+    REQUIRE(f.store->record_send_intent(owed_after.id, *owed_after.attempt_token, fence()).value());
+    for (const auto* id : {&owed.id, &owed_after.id})
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, outcome_reason = "
+              "'earlier_reason' WHERE id = '" +
+              *id + "'");
+    f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+          "second'");
+
+    const auto counts = f.store->reclaim_expired(10, fence());
+    REQUIRE(counts.has_value());
+    CHECK(counts->unsent == 2);
+    CHECK(counts->ambiguous == 1);
+    CHECK(f.column(owed.id, "state") == "retry_wait");
+    CHECK(f.column(owed.id, "outcome_reason") == "earlier_reason"); // kept: the flag is set
+    CHECK(f.column(owed.id, "audit_owed") == "true");
+    CHECK(f.column(plain.id, "state") == "retry_wait");
+    CHECK(f.column(plain.id, "outcome_reason") == "claim_lost_before_intent"); // replaced
+    CHECK(f.column(plain.id, "audit_owed") == "false");
+    CHECK(f.column(owed_after.id, "state") == "needs_resolution");
+    CHECK(f.column(owed_after.id, "outcome_reason") == "claim_lost_after_intent"); // its own
+    CHECK(f.column(owed_after.id, "audit_owed") == "true");
+}
+
 TEST_CASE("request store[pg]: release_unsent returns an unsent claim, or ends it dead",
           "[pg][outbound_request][outbound_claim]") {
     Fixture f;

@@ -67,12 +67,12 @@ may already have started to be sent again.
 
 Each is recorded in `docs/outbound-sender.md`, "Known limits".
 
-- **No consumer of `audit_owed` until the 1.7 reconciler.** The gauge never falls on its own; a lost
-  outcome audit row leaves its flag set until then.
+- **The `audit_owed` flag is one boolean per request.** The reconciler (Decision 13) clears it after
+  it writes the row; the limits of one flag per request are stated in Decision 13.
 - **Transient causes end a request `dead`.** A changed pack digest, a definition no longer shipped
   or allowed, a removed connection and an invalid connection row are denials. A rolling
   upgrade to a different pack digest therefore ends queued requests of that pack: upgrade all
-  replicas together or drain the queue first until 1.7/1.8.
+  replicas together or drain the queue first until the release that adds the submit surface.
 - **A check-to-send window.** A pause, role removal or edit that lands after the pre-send checks does
   not stop that one send; this follows from the transport having no cancel.
 - **A lost response to the intent insert ends `needs_resolution`.** The attempt row is committed and
@@ -120,8 +120,8 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     send. It is at least once: a stop between the row and the flag writes the row again, marked
     `reconciled=true`. Decision 5's one-flag-per-request limit stands: if an earlier attempt ended
     `retry_wait` and its audit write failed, the next claim can be held (`paced`,
-    `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait` keeps the
-    stored reason while the flag is set, so the reconciler writes one row from the stored columns
+    `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait` and a reclaim
+    of an expired claim that sent nothing keep the stored reason while the flag is set, so the reconciler writes one row from the stored columns
     with the earlier attempt's reason; the attempt number is the later claim's and the earlier
     attempt gets no row of its own. A later claim that ends `dead` or `needs_resolution` writes its
     own reason, and the row describes that outcome. Delivered, dead and needs-resolution rows are

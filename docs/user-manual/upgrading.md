@@ -95,7 +95,7 @@ nothing and the queue stays empty. What changes on upgrade:
 - **Network:** once requests can be sent, the leader makes outbound HTTPS connections to each
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
-- **Rolling upgrade:** until the releases that add the reconciler and the submit surface (see the outbound sender page), upgrade all replicas together or drain the queue first.
+- **Rolling upgrade:** until the release that adds the submit surface (see the outbound sender page), upgrade all replicas together or drain the queue first.
   A changed pack digest or definition ends queued requests `dead`.
 
 See [outbound sender](../outbound-sender.md).
