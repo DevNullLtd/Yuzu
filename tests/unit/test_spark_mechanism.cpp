@@ -35104,14 +35104,17 @@ TEST_CASE("Registry chain (real mechanism): a throw while logging a failed re-ar
 // Periodic harvest, Ancestor mode. The watch shelters on `B` (three chain nodes). A periodic
 // verification of a COMPLETE Ancestor chain carries none (#9604), so its decided harvest KEEPS:
 // one install visit, no arm, no REPLACE, no install counter. A PARTIAL chain (the level-2 node
-// refused, two nodes live) is repaired by its periodic verification, so each harvest INSTALLS:
-// one install visit, one REPLACE (a repoint then a retire), one more `denied` count. In both, no
+// refused, two nodes live) is a PERMANENT cause (#9604): its FIRST periodic verification repairs
+// it (the establishment's warn was never logged), so that harvest INSTALLS: one install visit, one
+// REPLACE (a repoint then a retire), one more `denied` count; the later ones KEEP it (one install
+// visit each, no arm, no counter) once the warn was logged. In both, no
 // resync is staged (the periodic harvest owes nothing: no synthetic fire, no resync count) and
 // nothing is counted as an event verification.
 // Positive control: with `chain = false` the same intervals install nothing.
 // Mutations pinned: M13 (an Ancestor periodic harvest stages a resync), the periodic harvest that
-// disposes its chain instead of installing it (partial), and periodic_wants_chain true for a
-// complete chain (complete: arms and replaces per interval).
+// disposes its chain instead of installing it (partial), periodic_wants_chain true for a complete
+// chain (complete: arms and replaces per interval), and periodic_wants_chain ignoring the warn flag
+// (partial: a replace per interval, not one).
 TEST_CASE("Registry chain (real mechanism): a decided periodic verification of an Ancestor-mode "
           "watch repairs only a partial chain and stages no resync (#7877 R3 A-6a, harvest, "
           "#9604)",
@@ -35167,18 +35170,22 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
         CHECK(c.chain_verify_unverifiable == 0);
     }
     if (partial) {
-        CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests);
+        // One repair for the whole partial episode (the first periodic verification), then KEEP.
+        CHECK(c.chain_installed_total >= c0.chain_installed_total + 1);
         CHECK(st->count(RegistryChainStage::install) >= harvests);
-        CHECK(st->count(RegistryChainStage::repoint) >= harvests);
-        CHECK(st->count(RegistryChainStage::retire) >= harvests);
+        CHECK(st->count(RegistryChainStage::repoint) >= 1);
+        CHECK(st->count(RegistryChainStage::retire) >= 1);
         CHECK(c.chain_nodes_live == 2);
         CHECK(c.chain_partial_now == 1);
         CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >=
-              chain_partial_of(c0, registry_chain::ChainCause::denied) + harvests);
+              chain_partial_of(c0, registry_chain::ChainCause::denied) + 1);
+        CHECK(c.warns_claimed_chain_partial == 1);
         if (quiet) {
-            CHECK(c.chain_installed_total == c0.chain_installed_total + harvests);
+            CHECK(c.chain_installed_total == c0.chain_installed_total + 1);
             CHECK(st->count(RegistryChainStage::install) == harvests);
-            CHECK(chain_partial_sum(c) == chain_partial_sum(c0) + harvests);
+            CHECK(st->count(RegistryChainStage::repoint) == 1);
+            CHECK(st->count(RegistryChainStage::retire) == 1);
+            CHECK(chain_partial_sum(c) == chain_partial_sum(c0) + 1);
         }
         CHECK(c.chain_kept_stale == 0);
     } else if (chain_on) {
@@ -35248,13 +35255,15 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
 
 // A strike's harvest (row 7) installs only a chain the verification actually attempted. Two held-
 // name reads are blind, so two verifications strike (the streak is two, short of the fault).
-// Section 1, an Ancestor-mode watch with a PARTIAL chain (its periodic job carries one): every
-// harvest, the two strikes included, installs, so the install count is the establishment plus
-// every verification.
+// Section 1, an Ancestor-mode watch with a PARTIAL chain of a permanent cause (#9604: only its
+// first periodic job carries a chain, the establishment's warn never having been logged): the
+// first strike installs the chain it attempted, the second strike and every later harvest keep, so
+// the install count is the establishment plus one and the install visits are every harvest but
+// the second strike.
 // Section 2, a Target watch with a complete chain (its periodic job carries none): the two strikes
 // make no install visit at all, the decided harvests keep.
 // Mutation pinned (beyond the plan's list): a strike that installs nothing -> section 1 comes up
-// two installs short.
+// one install short.
 TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempted and only that "
           "(#7877 R3 A-6a, strike harvest)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
@@ -35293,14 +35302,15 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         const bool quiet = chain_quiet_since_creation(c);
         if (!quiet)
             chain_exact_counts_skipped("strike harvest (Ancestor): a shared-node signal arrived");
-        CHECK(c.chain_installed_total >= c0.chain_installed_total + harvests); // the strikes installed too
-        CHECK(st->count(RegistryChainStage::install) >= harvests);
+        CHECK(c.chain_installed_total >=
+              c0.chain_installed_total + 1); // the first strike installed
+        CHECK(st->count(RegistryChainStage::install) >= harvests - 1);
         CHECK(c.chain_nodes_live == 2);
         CHECK(c.chain_kept_stale == 0);
         CHECK(c.chain_same_resync == 0);
         if (quiet) {
-            CHECK(c.chain_installed_total == c0.chain_installed_total + harvests);
-            CHECK(st->count(RegistryChainStage::install) == harvests);
+            CHECK(c.chain_installed_total == c0.chain_installed_total + 1);
+            CHECK(st->count(RegistryChainStage::install) == harvests - 1);
         }
         names.clear();
         h.engine.stop();
@@ -35346,28 +35356,29 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
     }
 }
 
-// A partial Target chain is repaired by its periodic verification (the partial rule: want_chain is
-// true for a partial cause). Establishment with the level-2 node refused leaves a three-node,
-// `denied` chain. Positive control: while the refusal persists, every periodic verification
-// re-installs a partial chain and the watch stays partial. With the refusal lifted, the next
-// periodic verification installs a complete chain: the partial gauge drops to zero, four nodes
-// live.
-// Mutation pinned: the periodic harvest that disposes its chain -> the chain is never repaired.
-TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a partial Target chain "
-          "(#7877 R3 A-6a, repair)",
+// A partial Target chain of a TRANSIENT cause is repaired by EVERY periodic verification (the
+// partial rule: want_chain is true for a transient partial cause whatever the warn flag says,
+// #9604). Establishment with the chain wait refused leaves a four-node, `no_wait` chain. Positive
+// control: while the refusal persists, every periodic verification re-installs a partial chain and
+// the watch stays partial. With the refusal lifted, the next periodic verification installs a
+// complete chain: the partial gauge drops to zero, four nodes live.
+// Mutations pinned: the periodic harvest that disposes its chain -> the chain is never repaired;
+// periodic_wants_chain applying the warn flag to a transient cause -> one repair, not every check.
+TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a transient partial "
+          "Target chain at every check (#7877 R3 A-6a, repair, #9604)",
           "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_a6_repair");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
-    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    st->inject_code(RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY);
     RegVerifyHarness h({rig.path}, chain_controls(60s, st));
     REQUIRE(quiesced(h));
     const auto c00 = h.counters();
     {
         const auto c = c00;
-        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
         CHECK(c.chain_partial_now == 1);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >= 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::no_wait) >= 1);
     }
     // The refusal persists: the periodic verification attempts a chain each time (the partial rule)
     // and installs another partial one.
@@ -35378,9 +35389,9 @@ TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a pa
     {
         const auto c = h.counters();
         CHECK(c.chain_partial_now == 1);
-        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
         CHECK(c.chain_installed_total >= 3); // the establishment and at least two periodic repairs
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == c.chain_installed_total);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::no_wait) == c.chain_installed_total);
         CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 0);
     }
     // The refusal lifted: the next periodic verification installs a complete chain.
@@ -35402,6 +35413,69 @@ TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a pa
         CHECK(c.chain_same_resync == 0);
     } else {
         chain_exact_counts_skipped("repair: a shared-node signal arrived, the no-resync checks");
+    }
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// A partial Target chain of a PERMANENT cause is repaired ONCE per partial episode (#9604): the
+// establishment's own ChainPartial warn is destroyed unread, so the first periodic verification
+// carries the chain (periodic_wants_chain with the warn unclaimed), re-installs the partial chain
+// and logs the line; every later periodic verification keeps it (the path itself causes `denied`,
+// so a retry could not help and would only cost K-1 opens and registrations on an audited
+// subtree). Establishment with the level-2 node refused leaves a three-node, `denied` chain.
+// A refusal lifted afterwards is therefore NOT picked up by a periodic verification: the chain
+// stays `denied` until an event verification or a fire re-arms it.
+// Mutation pinned: periodic_wants_chain ignoring the warn flag -> a chain install per interval.
+TEST_CASE("Registry chain (real mechanism): a permanent partial Target chain is repaired once per "
+          "episode, not at every check (#9604)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_9604_permanent");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c00 = h.counters();
+    CHECK(c00.chain_nodes_live == ChainRig::kNodes - 1);
+    CHECK(c00.chain_partial_now == 1);
+    CHECK(chain_partial_of(c00, registry_chain::ChainCause::denied) >= 1);
+    CHECK(c00.warns_claimed_chain_partial == 0); // the establishment's warn was never logged
+    // The refusal persists: the first periodic verification repairs (installs another partial
+    // chain) and logs the line; the later ones install nothing.
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.warns_claimed_chain_partial == 1);
+    CHECK(c.chain_partial_now == 1);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+    CHECK(c.chain_installed_total >= c00.chain_installed_total + 1); // the one repair
+    // A shared-node signal earns an event verification whose install is not a periodic one: the
+    // exact counts then do not hold (the quiet check is against the mechanism's creation).
+    if (chain_quiet_since_creation(c)) {
+        CHECK(c.chain_installed_total == c00.chain_installed_total + 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == c.chain_installed_total);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 0);
+    } else {
+        chain_exact_counts_skipped("permanent repair: a shared-node signal arrived");
+    }
+    // The refusal lifted: no periodic verification repairs it any more.
+    st->clear_injections();
+    const auto launched = h.counters().verify_launched;
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= launched + 3; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto after = h.counters();
+    if (chain_quiet_since_creation(after)) {
+        CHECK(after.chain_partial_now == 1);
+        CHECK(after.chain_installed_total == c.chain_installed_total);
+        CHECK(chain_partial_of(after, registry_chain::ChainCause::complete) == 0);
+    } else {
+        chain_exact_counts_skipped("permanent repair: a shared-node signal arrived after the lift");
     }
     CHECK(faulted_events(h) == 0);
     h.engine.stop();
@@ -37969,10 +38043,11 @@ TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch ho
         RegVerifyHarness h({rig.path}, chain_controls(60s, st_invalid));
         // g8g-safe-1: the establishment's own install runs inside watch() and stages its
         // ChainPartial warn into a discarded SweepWork that is never logged, so a 60 s interval
-        // alone can never reach the line. Settle, then shorten the interval: the periodic
-        // verification of a partial-chain watch re-arms the chain on the sweeper
-        // (periodic_wants_chain), the open at level 2 answers the injected ERROR_INVALID_NAME again
-        // (denied, Win32 error 123), and the sweeper's install stages and logs the line.
+        // alone can never reach the line. Settle, then shorten the interval: the first periodic
+        // verification of a partial-chain watch whose warn has not been claimed re-arms the chain
+        // on the sweeper (periodic_wants_chain, once per partial episode for a permanent cause),
+        // the open at level 2 answers the injected ERROR_INVALID_NAME again (denied, Win32 error
+        // 123), and the sweeper's install stages and logs the line.
         REQUIRE(quiesced(h));
         h.apply(chain_controls(200ms, st_invalid));
         REQUIRE(

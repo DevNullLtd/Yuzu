@@ -7217,8 +7217,8 @@ measured by the author, one run per case, with an audit rule for the Notify righ
 at depth 8, a 5 second interval, 60 checks): a check that succeeds and leaves the watch where it is wrote 0 Security-log records
 with Registry auditing alone (1 before #9604 for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
 nearest existing ancestor)) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
-duplicate-handle records (4690), and no 4663; 8.6 before #9604). A check of a watch whose chain is partial still wrote 6 (38.6
-with Handle Manipulation), and an event verification of the chain 7 (41.3), because both reinstall the chain. A check that finds a
+duplicate-handle records (4690), and no 4663; 8.6 before #9604). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
+with Handle Manipulation), and an event verification of the chain 7 (41.3), because both reinstall the chain (the first figure was taken when every check of a partial chain repaired it; a permanent partial chain now repairs once per partial episode and a transient one on every check, by construction from the code, not measured). A check that finds a
 moved shelter or an appeared target re-establishes the watch (which opens and registers and so writes events), and a check that
 faults the watch is followed by a retry that re-establishes it (both by construction from the code, not measured). Not
 measured: real fleet SACLs (which may audit other rights), many keys, checks that start together after a boot, and a release

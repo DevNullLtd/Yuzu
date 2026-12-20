@@ -182,8 +182,11 @@
  *     on, before (plain dev, the merge of PR #10632) then after this fix. Periodic check of a
  *     healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of an Ancestor-mode watch
  *     (target absent, holding the nearest existing ancestor): 7.00 / 38.60 then 0.00 / 7.60.
- *     Of a watch whose chain is partial (a denied ancestor): 7.00 / 39.60 then 6.00 / 38.60,
- *     because the repair path reinstalls the chain on every check. Event verification of the
+ *     Of a watch whose chain is partial (a denied ancestor), a periodic check that
+ *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60, because the repair path reinstalls the
+ *     chain (both figures were taken when every check of a partial chain repaired it; since then a
+ *     permanent partial chain attempts the repair once per partial episode and a transient one on
+ *     every check, by construction from the code, not measured). Event verification of the
  *     chain under sibling churn (all 60 resolved "same" and reinstalled the chain at depth 8):
  *     8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one record of arming the target;
  *     the other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456 records
@@ -195,7 +198,7 @@
  *     re-establishes it; both write events (by construction from the code, not measured). NOT
  *     measured: the fall-through rate of event verification, real fleet SACLs (other rights),
  *     many keys, checks that start together after a boot, the second confirming open below,
- *     and a release build. A check of a partial chain and every event verification still
+ *     and a release build. A repair attempt of a partial chain and every event verification still
  *     register on the chain nodes, and a verdict that moves the shelter opens a second time,
  *     in the re-arm it stages, which registers on the new shelter and arms the chain again.
  *     With the check ON, every establishment, re-arm and retry of a non-root Target watch (not
@@ -2095,9 +2098,10 @@ public:
         // commit recorded no name is announced at its first verification (resolve_verify_locked
         // stages the no-name warn again). A ChainPartial warn staged here (the establishment's own
         // install was partial) is destroyed unread the same way, but it is re-staged only when a
-        // LATER install is again partial: the periodic verification of a partial-chain watch
-        // re-arms the chain (periodic_wants_chain), so a persistent partial chain is logged at the
-        // first such verification, and one that has become complete by then is never logged.
+        // LATER install is again partial: the first periodic verification of a partial-chain watch
+        // whose warn has not been claimed re-arms the chain (periodic_wants_chain), so a persistent
+        // partial chain is logged at that verification, and one that has become complete by then is
+        // never logged. A permanent partial cause is repaired only that once per episode.
         // `discards` destroyed here, with mu_ released.
         if (error)
             return std::unexpected(std::move(*error));
@@ -2724,8 +2728,9 @@ private:
     /// the three ProbeJob construction sites). Every ARMING job (the establishment in watch(), the
     /// fire's re-arm, every Deferred retry) and every EVENT verification carries it while the
     /// chain is enabled; a PERIODIC verification (`verification` true) only when
-    /// registry_chain::periodic_wants_chain says so: a partial chain (the repair path), in either
-    /// mode. The EVENT term is `snap != 0`: a
+    /// registry_chain::periodic_wants_chain says so: a partial chain that a retry can help (a
+    /// transient cause, every interval) or whose warn has not been claimed yet (a permanent cause,
+    /// once per partial episode), in either mode. The EVENT term is `snap != 0`: a
     /// verification the sweeper staged to answer owed chain debt (chain_due_locked) carries the
     /// snapshot until its harvest or its void, so it re-arms the chain like any arming job and the
     /// periodic rule never applies to it. `create_chain_wait` is decided beside it at each site:
@@ -2736,7 +2741,7 @@ private:
             return false;
         if (!verification || w.chain.snap != 0)
             return true;
-        return registry_chain::periodic_wants_chain(w.chain_cause);
+        return registry_chain::periodic_wants_chain(w.chain_cause, w.chain_partial_warned);
     }
 
     /// Under mu_: the chain test hook's `install` stage, at the ENTRY of install_chain_locked. The
@@ -3112,7 +3117,7 @@ private:
             // resource error, no wait): without this the watch stays partial until its next
             // PERIODIC verification, which can be a whole interval away (the interval is the
             // operator's, up to 86400 s). The periodic verification already carries the chain for a
-            // partial-chain watch (periodic_wants_chain) and repairs it, so this only moves its
+            // transient partial chain (periodic_wants_chain) and repairs it, so this only moves its
             // next-due time to about one floor from now: last_verify_at is set so that `now -
             // last_verify_at >= interval` holds after one chain floor, and next_wake_locked already
             // reads last_verify_at, so the sweeper's existing wait computes the new wake (no new

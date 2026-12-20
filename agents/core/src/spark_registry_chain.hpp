@@ -315,13 +315,20 @@ static_assert(kChainCauseCount == 14);
 }
 
 /// Whether a PERIODIC verification (no event debt in its snapshot) must carry `want_chain`: only
-/// for a partial chain (the repair path), in either watch mode. A complete chain is right while the
-/// held key is unchanged, and re-arming it would cost K-1 opens and registrations on an audited
-/// subtree every interval. An Ancestor-mode verdict that MOVES the shelter installs nothing from
-/// the verification: it stages an ordinary re-arm, which builds the chain for the new shelter
-/// (#9604), so no chain is kept across a move.
-[[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed) noexcept {
-    return is_partial(installed);
+/// for a partial chain, in either watch mode, and only when repairing it can help or has not yet
+/// been reported. A TRANSIENT partial cause (`is_transient_partial`: the arm's time budget, a
+/// resource error, no wait) can clear on a retry, so it repairs on every periodic verification. A
+/// PERMANENT partial cause (the path itself causes it: denied, vanished, too deep, ...) cannot be
+/// repaired, so re-arming it every interval would only cost K-1 opens and registrations on an
+/// audited subtree each time; it repairs once per partial episode, while `warned` (the watch's
+/// ChainPartial warn has been claimed for logging, `RegWatch::chain_partial_warned`) is still
+/// false, because the establishment's own warn is destroyed unread and the repair's install is
+/// what stages the line that logs it. A complete chain is right while the held key is unchanged,
+/// and re-arming it would cost the same every interval. An Ancestor-mode verdict that MOVES the
+/// shelter installs nothing from the verification: it stages an ordinary re-arm, which builds the
+/// chain for the new shelter (#9604), so no chain is kept across a move.
+[[nodiscard]] constexpr bool periodic_wants_chain(ChainCause installed, bool warned) noexcept {
+    return is_partial(installed) && (is_transient_partial(installed) || !warned);
 }
 
 // -- Observability -----------------------------------------------------------------------------

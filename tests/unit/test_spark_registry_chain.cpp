@@ -616,19 +616,37 @@ TEST_CASE("Registry chain L8: install_cause by precedence, never the count first
 }
 
 TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r3chain]") {
-    // Either watch mode: a periodic verification arms a chain only to repair a partial one (#9604).
+    // Either watch mode: a periodic verification arms a chain only to repair a partial one, and
+    // only when a retry can help or the partial episode's warn has not been claimed yet (#9604).
     // Mutation M44: answering false for a partial cause leaves it partial for ever.
+    // Ignoring `warned` would repair a permanent partial chain at every check.
+    // The whole table: 14 causes by the warn flag.
     for (const auto c : all_causes()) {
         INFO("cause " << static_cast<int>(c));
-        CHECK(periodic_wants_chain(c) == is_partial(c));
+        for (const bool warned : {false, true}) {
+            INFO("warned " << warned);
+            const bool expected = is_partial(c) && (is_transient_partial(c) || !warned);
+            CHECK(periodic_wants_chain(c, warned) == expected);
+        }
+        // A transient cause repairs whether or not its warn was claimed; a permanent one only
+        // until it was; a chain that is not partial never does.
+        CHECK(periodic_wants_chain(c, false) == is_partial(c));
+        CHECK(periodic_wants_chain(c, true) == (is_partial(c) && is_transient_partial(c)));
     }
-    CHECK_FALSE(periodic_wants_chain(ChainCause::complete));
-    CHECK_FALSE(periodic_wants_chain(ChainCause::off));
-    CHECK_FALSE(periodic_wants_chain(ChainCause::root));
-    CHECK(periodic_wants_chain(ChainCause::denied));
-    CHECK(periodic_wants_chain(ChainCause::no_wait));
-    CHECK(periodic_wants_chain(ChainCause::install_failed));
-    CHECK(periodic_wants_chain(ChainCause::stale));
+    for (const bool warned : {false, true}) {
+        CHECK_FALSE(periodic_wants_chain(ChainCause::complete, warned));
+        CHECK_FALSE(periodic_wants_chain(ChainCause::off, warned));
+        CHECK_FALSE(periodic_wants_chain(ChainCause::root, warned));
+        CHECK(periodic_wants_chain(ChainCause::budget, warned));
+        CHECK(periodic_wants_chain(ChainCause::exhausted, warned));
+        CHECK(periodic_wants_chain(ChainCause::no_wait, warned));
+    }
+    CHECK(periodic_wants_chain(ChainCause::denied, false));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::denied, true));
+    CHECK(periodic_wants_chain(ChainCause::install_failed, false));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::install_failed, true));
+    CHECK(periodic_wants_chain(ChainCause::stale, false));
+    CHECK_FALSE(periodic_wants_chain(ChainCause::stale, true));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1575,7 +1593,7 @@ TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodi
     CHECK(w.verify_launched == 1);
     CHECK(w.chain_verify_launched == 1); // the earlier event cycle's only: not incremented again
 
-    CHECK_FALSE(periodic_wants_chain(w.chain_cause));
+    CHECK_FALSE(periodic_wants_chain(w.chain_cause, /*warned=*/false));
     row8_recommit(w, t(1100));
     CHECK(w.chain_nodes == 2); // nothing of the verification's result is installed
     CHECK(w.d == owed_debt);
