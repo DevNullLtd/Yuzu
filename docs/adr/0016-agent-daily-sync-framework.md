@@ -855,7 +855,7 @@ pipe and unescapes before the clamp, so a pipe in a label or a firmware string s
 moves no later column. The v1 cpu, dimm and adapter aggregations (`cpu_model`, `cpu_cores`, `cpu_threads`,
 `ram_bytes`, the MAC roll-up) split on an unescaped pipe too (#7040, #8152), and the Linux and macOS legs escape at the
 source as the Windows leg already did; a device whose fields hold no pipe, backslash or line break
-produces the same bytes as before. The disk and key|value positions of the 22 keep the raw
+produces identical bytes under either split. The disk and key|value positions of the 22 keep the raw
 split: their bytes are frozen.
 
 **Caps and the reserved reason slot.** Rows are projected to the wire columns, sorted
