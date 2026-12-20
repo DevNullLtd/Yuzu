@@ -209,6 +209,15 @@ else
             stage_loose_plugin "$plugin"
         done < <(find "$BIN_DIR/agents/plugins" -type f -name '*.dylib' -print0)
     fi
+    # An Objective-C++ target the native file's link flags do not reach carries the SDK's minos, and a
+    # binary that does not load on the project's floor must not ship: check every staged Mach-O.
+    MINOS_CHECK=("${STAGING}/usr/local/bin/.yuzu-agent.incoming"
+                 "${STAGING}/usr/local/bin/.libyuzu_agent_core.incoming.dylib"
+                 "${STAGING}/usr/local/bin/.yuzu-session-helper.incoming")
+    for staged_plugin in "${STAGING}/usr/local/lib/yuzu/.plugins.incoming"/*.dylib; do
+        [[ -f "$staged_plugin" ]] && MINOS_CHECK+=("$staged_plugin")
+    done
+    python3 "$SCRIPT_DIR/build-app.py" --check-deployment-target "${MINOS_CHECK[@]}"
     install -d "${STAGING}/Library/LaunchDaemons"
     install -m 644 "$SCRIPT_DIR/com.yuzu.agent.plist" "${STAGING}/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist"
 fi

@@ -24,6 +24,8 @@ HELPER = ROOT / "deploy/packaging/macos/build-app.py"
 PLIST_HELPER = ROOT / "deploy/packaging/macos/generate-launchd-plist.py"
 MERGE_PLIST_HELPER = ROOT / "deploy/packaging/macos/merge-launchd-plist.js"
 BUILD_PKG = ROOT / "deploy/packaging/macos/build-pkg.sh"
+# An otool stand-in: every Mach-O answers one LC_BUILD_VERSION load command with this minos.
+OTOOL_MINOS = ("#!/bin/sh\nprintf 'Load command 4\\n      cmd LC_BUILD_VERSION\\n    minos {minos}\\n      sdk 26.5\\n'\n")
 # Run the package builder under the shell a stock Mac actually has. /bin/bash is
 # GNU bash 3.2 on macOS; a newer bash first on PATH (Homebrew) hides 3.2-only
 # defects such as an empty "${array[@]}" tripping `set -u` (PR #4482 review).
@@ -203,6 +205,7 @@ shasum() { echo 'testdigest fixture'; }
                 for name, body in {
                     **shim,
                     "lipo": "#!/bin/sh\necho arm64\n",
+                    "otool": OTOOL_MINOS.format(minos="13.3"),
                     "pkgbuild": "#!/bin/sh\nset -eu\nroot=; last=\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --root) root=\"$2\"; shift 2 ;; *) last=\"$1\"; shift ;; esac; done\ncp \"$root/usr/local/lib/yuzu/.package-files.incoming\" \"$CAPTURED_MANIFEST\"\n: > \"$last\"\n",
                     "productbuild": "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n",
                 }.items():
@@ -261,6 +264,8 @@ shasum() { echo 'testdigest fixture'; }
         for name, body in {
             **shim,
             "lipo": "#!/bin/sh\necho arm64\n",
+            # The loose lane checks every staged Mach-O's deployment target through otool.
+            "otool": OTOOL_MINOS.format(minos="13.3"),
             "pkgbuild": pkgbuild,
             "productbuild": "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n",
             **(extra_tools or {}),
@@ -272,6 +277,17 @@ shasum() { echo 'testdigest fixture'; }
             env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "CAPTURED_HASHES": str(root / "hashes"),
                  "CAPTURED_SCRIPTS": str(root / "scripts"), "CAPTURED_PAYLOAD": str(root / "payload.txt")},
             text=True, capture_output=True)
+
+    @posix_shell
+    def test_loose_builder_refuses_a_binary_with_the_wrong_deployment_target(self) -> None:
+        # An Objective-C++ binary linked without apple_objcpp_link_args carries the SDK's minos.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_pkg_minos_") as temporary:
+            root = Path(temporary)
+            result = self._build_loose(root, "echo.dylib",
+                                       extra_tools={"otool": OTOOL_MINOS.format(minos="26.0")})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("targets macOS 26.0, expected 13.3", result.stderr)
+            self.assertFalse((root / "payload.txt").exists())
 
     @posix_shell
     def test_builder_accepts_release_candidate_versions(self) -> None:
