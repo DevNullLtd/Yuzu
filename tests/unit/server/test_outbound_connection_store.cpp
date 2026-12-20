@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,10 @@ using yuzu::test::as_bytes;
 using yuzu::test::spec_for;
 
 namespace {
+
+std::string str(std::span<const std::uint8_t> bytes) {
+    return std::string{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
 
 constexpr const char* kDegrade = "yuzu_server_outbound_connection_read_degrade_total";
 
@@ -166,6 +171,12 @@ struct Fixture {
         const auto c = store->get(id);
         REQUIRE(c.has_value());
         return *c;
+    }
+
+    /// The error of opening the credential of the row as it is now (kCount when it opened).
+    Err open_error(std::int64_t id) {
+        const auto opened = store->open_credential(get(id));
+        return opened ? Err::kCount : opened.error();
     }
 
     /// The stored blob of `id`, as bytes.
@@ -346,6 +357,37 @@ TEST_CASE("connection store[pg]: a broken or foreign schema leaves the store clo
         run_sql(db.dsn(), "CREATE SCHEMA outbound_connection_store;"
                           "CREATE TYPE outbound_connection_store.connection AS (x int)");
     }
+    OutboundConnectionStore store{pool, codec, catalogue()};
+    CHECK_FALSE(store.is_open());
+    CHECK(codec.registered_columns().empty());
+}
+
+TEST_CASE("connection store[pg]: a database stamped v1 that lost a table or column leaves the "
+          "store closed",
+          "[pg][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    {
+        yuzu::test::TempDir keys;
+        FileKeyProvider provider(keys.path);
+        SecretCodec codec(provider);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        OutboundConnectionStore first{pool, codec, catalogue()};
+        REQUIRE(first.is_open()); // migrated and stamped
+    }
+    SECTION("the allowed-list table") {
+        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_definition");
+    }
+    SECTION("the connection table") {
+        run_sql(db.dsn(), "DROP TABLE outbound_connection_store.connection_definition;"
+                          "DROP TABLE outbound_connection_store.connection");
+    }
+    SECTION("a column the runtime reads") {
+        run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection DROP COLUMN paused");
+    }
+    yuzu::test::TempDir keys;
+    FileKeyProvider provider(keys.path);
+    SecretCodec codec(provider);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     OutboundConnectionStore store{pool, codec, catalogue()};
     CHECK_FALSE(store.is_open());
     CHECK(codec.registered_columns().empty());
@@ -718,11 +760,12 @@ TEST_CASE("connection store[pg]: a credential write during a KEK operation is re
     KekOp rotation{f};
     REQUIRE(rotation.attempt() == kTaken);
 
-    // The pool's lock_timeout is 10 s: a write that waited for the lock would take that long.
+    // The pool's lock_timeout is 10 s: a write that waited for the lock would take that long. The
+    // 9 s bound proves the refusal does not wait on it, and leaves a loaded runner 9 s of slack.
     const auto started = std::chrono::steady_clock::now();
     CHECK(error_of(f.store->create(late, cred)) == Err::StoreUnavailable);
     CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
-    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(9));
     CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
     CHECK(f.get(id).revision == 1);
     CHECK(f.sealed(id)[6] == "old");
@@ -811,6 +854,193 @@ TEST_CASE("connection store[pg]: a credential write bounds how long it may sit i
                         CredentialInput{as_bytes(""), as_bytes("tok")})
                 .has_value());
     CHECK(f.value("SELECT value FROM public.seen") == "5s");
+    // A connection whose own setting is looser, or off, gets the 15 s bound.
+    for (const char* loose : {"60s", "0"}) {
+        INFO(loose);
+        PgPool lax{{.conninfo =
+                        f.dsn() + " options='-c idle_in_transaction_session_timeout=" + loose + "'",
+                    .size = 2}};
+        FileKeyProvider lax_provider(f.keys.path);
+        SecretCodec lax_codec(lax_provider);
+        OutboundConnectionStore third{lax, lax_codec, catalogue()};
+        REQUIRE(third.is_open());
+        PgConn lax_conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(lax_codec.init(lax_conn.get()).has_value());
+        f.sql("DELETE FROM public.seen");
+        REQUIRE(third
+                    .create(spec_for(AuthScheme::BearerStatic, std::string{"lax_"} + loose),
+                            CredentialInput{as_bytes(""), as_bytes("tok")})
+                    .has_value());
+        CHECK(f.value("SELECT value FROM public.seen") == "15s");
+    }
+}
+
+TEST_CASE("connection store[pg]: a credential write bounds how long it waits for another write "
+          "while it holds the KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    // The pool's lock_timeout is 10 s and the write's own bound 2 s: a write bounded only by the
+    // pool's would be answered after 10 s. The 9 s check proves the wait is bounded and ends well
+    // before the pool's setting, and well inside the 15 s idle bound; it does not time the 2 s.
+    const auto bounded = [&](const std::string& blocking_sql, auto write) {
+        PgConn other{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(other.get()) == CONNECTION_OK);
+        REQUIRE(PgResult{PQexec(other.get(), "BEGIN")}.ok());
+        REQUIRE(PgResult{PQexec(other.get(), blocking_sql.c_str())}.ok());
+        std::optional<Err> answer;
+        std::chrono::steady_clock::duration took{};
+        Joiner writer;
+        writer.thread = std::thread([&] {
+            const auto started = std::chrono::steady_clock::now();
+            answer = write();
+            took = std::chrono::steady_clock::now() - started;
+        });
+        wait_for_lock_waiters(f, 1);
+        KekOp operation{f};
+        CHECK(operation.attempt() == kBusy); // the waiting write holds the KEK lock
+        writer.join();
+        CHECK(answer == Err::StoreUnavailable);
+        CHECK(took < std::chrono::seconds(9));
+        CHECK(operation.attempt() == kTaken); // and lets go of it when it gives up
+        REQUIRE(PgResult{PQexec(other.get(), "ROLLBACK")}.ok());
+    };
+    SECTION("the create lock") {
+        bounded("SELECT pg_advisory_xact_lock(hashtextextended('outbound_connection_store:create', "
+                "0))",
+                [&] {
+                    return error_of(
+                        f.store->create(spec_for(AuthScheme::BearerStatic, "late"), cred));
+                });
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    }
+    SECTION("the row of the connection") {
+        bounded("SELECT 1 FROM outbound_connection_store.connection WHERE id = " +
+                    std::to_string(id) + " FOR UPDATE",
+                [&] { return error_of(f.store->update(id, 1, spec, cred)); });
+        CHECK(f.get(id).revision == 1);
+        CHECK(f.sealed(id)[6] == "old");
+    }
+}
+
+TEST_CASE("connection store[pg]: a lock wait that expires on any statement of a write is "
+          "StoreUnavailable and rolls the write back",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    // Another session holds what one later statement of the write needs. The write holds the KEK
+    // operation lock from its first statement, so its wait is the 2 s bound set for it, not the
+    // pool's 10 s; the 9 s check proves the wait ended well before the pool's setting.
+    const auto expires = [&](auto write) {
+        Joiner writer;
+        std::optional<Err> answer;
+        std::chrono::steady_clock::duration took{};
+        writer.thread = std::thread([&] {
+            const auto started = std::chrono::steady_clock::now();
+            answer = write();
+            took = std::chrono::steady_clock::now() - started;
+        });
+        wait_for_lock_waiters(f, 1);
+        KekOp operation{f};
+        CHECK(operation.attempt() == kBusy);
+        writer.join();
+        CHECK(answer == Err::StoreUnavailable);
+        CHECK(took < std::chrono::seconds(9));
+        CHECK(operation.attempt() == kTaken);
+    };
+    const auto late = [&] {
+        return error_of(f.store->create(spec_for(AuthScheme::BearerStatic, "late"), cred));
+    };
+    SECTION("the insert of the row waits for a session that inserts the same slug") {
+        PgConn other{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(other.get()) == CONNECTION_OK);
+        REQUIRE(PgResult{PQexec(other.get(), "BEGIN")}.ok());
+        REQUIRE(PgResult{PQexec(other.get(),
+                                "INSERT INTO outbound_connection_store.connection (slug, host, "
+                                "port, auth_scheme) VALUES ('late', 'h.example.com', 443, 'none')")}
+                    .ok());
+        expires(late);
+        REQUIRE(PgResult{PQexec(other.get(), "ROLLBACK")}.ok());
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    }
+    SECTION("the insert of the allowed list waits for a lock on the list table") {
+        ListLock lock{f};
+        expires(late);
+        lock.commit();
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+    }
+    SECTION("the delete of the old allowed list waits for a lock on the list table") {
+        ListLock lock{f};
+        expires([&] { return error_of(f.store->update(id, 1, spec, cred)); });
+        lock.commit();
+        CHECK(f.get(id).revision == 1);
+        CHECK(f.sealed(id)[6] == "old");
+    }
+}
+
+TEST_CASE("connection store[pg]: a stricter lock_timeout of the connection wins over the 2 s bound",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the lock_timeout of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen_lock (value text);"
+          "CREATE FUNCTION public.note_lock() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen_lock VALUES (current_setting('lock_timeout')); RETURN NEW; "
+          "END $$;"
+          "CREATE TRIGGER note_lock BEFORE INSERT ON outbound_connection_store.connection "
+          "FOR EACH ROW EXECUTE FUNCTION public.note_lock()");
+    const CredentialInput cred{as_bytes(""), as_bytes("tok")};
+    // 500 ms is stricter than 2 s and is kept; 60 s is looser and is replaced by 2 s.
+    for (const int setting : {500, 60000}) {
+        INFO(setting);
+        PgPool pool{{.conninfo = f.dsn(), .size = 2, .lock_timeout_ms = setting}};
+        FileKeyProvider provider(f.keys.path);
+        SecretCodec codec(provider);
+        OutboundConnectionStore store{pool, codec, catalogue()};
+        REQUIRE(store.is_open());
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(codec.init(conn.get()).has_value());
+        f.sql("DELETE FROM public.seen_lock");
+        REQUIRE(
+            store.create(spec_for(AuthScheme::BearerStatic, "lt_" + std::to_string(setting)), cred)
+                .has_value());
+        CHECK(f.value("SELECT value FROM public.seen_lock") == (setting == 500 ? "500ms" : "2s"));
+    }
+}
+
+TEST_CASE("connection store[pg]: a credential write caps how long one statement may run while it "
+          "holds the KEK operation lock",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Record the statement_timeout of the transaction that writes a row.
+    f.sql("CREATE TABLE public.seen_statement (value text);"
+          "CREATE FUNCTION public.note_statement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+          "INSERT INTO public.seen_statement VALUES (current_setting('statement_timeout')); "
+          "RETURN NEW; END $$;"
+          "CREATE TRIGGER note_statement BEFORE INSERT ON outbound_connection_store.connection "
+          "FOR EACH ROW EXECUTE FUNCTION public.note_statement()");
+    const CredentialInput cred{as_bytes(""), as_bytes("tok")};
+    // The pool's own 30 s is looser and is replaced by 5 s; 2 s is stricter and is kept; a pool
+    // with no limit (0) gets the 5 s cap.
+    const std::vector<std::pair<int, const char*>> cases{{30000, "5s"}, {2000, "2s"}, {0, "5s"}};
+    for (const auto& [setting, expected] : cases) {
+        INFO(setting);
+        PgPool pool{{.conninfo = f.dsn(), .size = 2, .statement_timeout_ms = setting}};
+        FileKeyProvider provider(f.keys.path);
+        SecretCodec codec(provider);
+        OutboundConnectionStore store{pool, codec, catalogue()};
+        REQUIRE(store.is_open());
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(codec.init(conn.get()).has_value());
+        f.sql("DELETE FROM public.seen_statement");
+        REQUIRE(
+            store.create(spec_for(AuthScheme::BearerStatic, "st_" + std::to_string(setting)), cred)
+                .has_value());
+        CHECK(f.value("SELECT value FROM public.seen_statement") == expected);
+    }
 }
 
 // ── failure posture ────────────────────────────────────────────────────────
@@ -914,4 +1144,225 @@ TEST_CASE("connection store[pg]: T-LEAK no credential byte in a row, a log line 
         CHECK(audit.find(needle) == std::string::npos);
     }
     f.codec->set_audit_hook({});
+}
+
+// --- the send-time credential open (PR 1.6; restored from the 1.3 re-cut and rebuilt) ----------
+
+TEST_CASE("connection store[pg]: an opened credential holds the exact bytes",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const std::string user = "caf\xC3\xA9 user";
+    const std::string secret = std::string("p\0:\xFF w", 6);
+    const auto basic = f.create(spec_for(AuthScheme::Basic, "basic_one"), user, secret);
+    auto opened = f.store->open_credential(f.get(basic));
+    REQUIRE(opened.has_value());
+    CHECK(str(opened->user()) == user);
+    CHECK(str(opened->secret()) == secret);
+
+    const OpenedCredential moved = std::move(*opened);
+    CHECK(str(moved.secret()) == secret);
+    CHECK(opened->user().empty()); // NOLINT(bugprone-use-after-move): the moved-from views
+    CHECK(opened->secret().empty());
+
+    const auto bearer = f.create(spec_for(AuthScheme::BearerStatic, "bearer_one"), "", "tok+/=");
+    const auto second = f.store->open_credential(f.get(bearer));
+    REQUIRE(second.has_value());
+    CHECK(second->user().empty());
+    CHECK(str(second->secret()) == "tok+/=");
+
+    // Scheme none has no credential: refused silently, and the codec is not asked.
+    CHECK(f.open_error(f.create(spec_for(AuthScheme::None, "none_one"))) == Err::CredentialMissing);
+}
+
+TEST_CASE("connection store[pg]: a snapshot that no longer matches the row is Changed",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec);
+    const auto before = f.get(id);
+    REQUIRE(f.store->set_paused(id, true).has_value());
+    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
+    REQUIRE(f.store->set_paused(id, false).has_value());
+    CHECK(f.store->open_credential(before).has_value());
+    spec.allowed = {{"example_api", "get_record"}};
+    REQUIRE(f.update(id, spec, std::nullopt).has_value());
+    CHECK(error_of(f.store->open_credential(before)) == Err::Changed); // the revision moved
+    auto forged = f.get(id);
+    forged.spec.host = "other.example.com";
+    CHECK(error_of(f.store->open_credential(forged)) == Err::Changed);
+    REQUIRE(f.store->remove(id).has_value());
+    CHECK(error_of(f.store->open_credential(before)) == Err::NotFound);
+}
+
+TEST_CASE("connection store[pg]: a credential does not follow an edited row",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::ApiKeyHeader), "", "bound-key");
+    const std::string where = " WHERE id = " + std::to_string(id);
+    const std::string table = "UPDATE outbound_connection_store.connection SET ";
+    REQUIRE(f.store->open_credential(f.get(id)).has_value());
+
+    SECTION("host") {
+        f.sql(table + "host = 'other.example.com'" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("port") {
+        f.sql(table + "port = 444" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("path prefix") {
+        f.sql(table + "path_prefix = '/a'" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("scheme") {
+        f.sql(table + "auth_scheme = 'bearer_static', api_key_header = ''" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("key header") {
+        f.sql(table + "api_key_header = 'X-Other'" + where);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+    SECTION("a tampered blob does not decrypt") {
+        f.sql(table +
+              "credential = set_byte(credential, length(credential) - 1, "
+              "get_byte(credential, length(credential) - 1) # 1)" +
+              where);
+        CHECK(f.open_error(id) == Err::CredentialUnavailable);
+    }
+    SECTION("a truncated blob does not decrypt") {
+        f.sql(table + "credential = substring(credential from 1 for 20)" + where);
+        CHECK(f.open_error(id) == Err::CredentialUnavailable);
+    }
+    SECTION("a blob moved from another row with the same destination does not decrypt") {
+        const auto other = f.create(spec_for(AuthScheme::ApiKeyHeader, "other"), "", "other-key");
+        f.sql(table +
+              "credential = (SELECT credential FROM outbound_connection_store.connection WHERE "
+              "id = " +
+              std::to_string(other) + ")" + where);
+        CHECK(f.open_error(id) == Err::CredentialUnavailable);
+    }
+    SECTION("the CHECKs refuse a missing blob and a downgrade to no authentication") {
+        CHECK(sql_refused(f.dsn(), table + "credential = NULL" + where));
+        CHECK(sql_refused(f.dsn(), table + "auth_scheme = 'none', api_key_header = ''" + where));
+        CHECK(f.store->open_credential(f.get(id)).has_value());
+    }
+    SECTION("a missing blob with the CHECKs gone is CredentialMissing") {
+        f.sql("DO $$ DECLARE c text; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE "
+              "conrelid = 'outbound_connection_store.connection'::regclass AND contype = 'c' LOOP "
+              "EXECUTE 'ALTER TABLE outbound_connection_store.connection DROP CONSTRAINT ' || "
+              "quote_ident(c); END LOOP; END $$");
+        f.sql(table + "credential = NULL" + where);
+        CHECK(f.open_error(id) == Err::CredentialMissing);
+    }
+}
+
+TEST_CASE("connection store[pg]: a missing secret on a scheme that needs one reaches the codec's "
+          "audit hook and counter, scheme none does not",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    std::vector<std::string> verbs;
+    f.codec->set_audit_hook(
+        [&](std::string_view verb, const std::string&) { verbs.emplace_back(verb); });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "tok");
+    f.sql("DO $$ DECLARE c text; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE "
+          "conrelid = 'outbound_connection_store.connection'::regclass AND contype = 'c' LOOP "
+          "EXECUTE 'ALTER TABLE outbound_connection_store.connection DROP CONSTRAINT ' || "
+          "quote_ident(c); END LOOP; END $$");
+    f.sql("UPDATE outbound_connection_store.connection SET credential = NULL WHERE id = " +
+          std::to_string(id));
+    const auto failures_before = f.codec->decrypt_failure_counts().size();
+    verbs.clear();
+    CHECK(f.open_error(id) == Err::CredentialMissing);
+    CHECK(verbs == std::vector<std::string>{"secret.decrypt_failure"});
+    CHECK(f.codec->decrypt_failure_counts().size() >= failures_before);
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_unavailable_total").value() == 1.0);
+
+    verbs.clear();
+    const auto none = f.create(spec_for(AuthScheme::None, "none_one"));
+    CHECK(f.open_error(none) == Err::CredentialMissing);
+    CHECK(verbs.empty());
+}
+
+TEST_CASE("connection store[pg]: a credential sealed for another destination is reported once, "
+          "with the connection id, and counted",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    std::vector<std::int64_t> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id) { reported.push_back(id); });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "bound-token");
+    const std::string where = " WHERE id = " + std::to_string(id);
+    const std::string table = "UPDATE outbound_connection_store.connection SET ";
+
+    // Not reported: success, a stale snapshot, a blob that does not decrypt.
+    const auto before = f.get(id);
+    REQUIRE(f.store->open_credential(before).has_value());
+    REQUIRE(f.store->set_paused(id, true).has_value());
+    CHECK(error_of(f.store->open_credential(before)) == Err::Changed);
+    const auto other = f.create(spec_for(AuthScheme::BearerStatic, "other"), "", "t");
+    f.sql(table +
+          "credential = set_byte(credential, length(credential) - 1, "
+          "get_byte(credential, length(credential) - 1) # 1) WHERE id = " +
+          std::to_string(other));
+    CHECK(f.open_error(other) == Err::CredentialUnavailable);
+    CHECK(reported.empty());
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
+          0.0);
+
+    f.sql(table + "host = 'other.example.com'" + where);
+    CHECK(f.open_error(id) == Err::CredentialMismatch);
+    CHECK(reported == std::vector<std::int64_t>{id});
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
+          1.0);
+
+    // A sink that throws does not change the answer.
+    f.store->set_binding_mismatch_sink([](std::int64_t) { throw std::runtime_error("sink"); });
+    CHECK(f.open_error(id) == Err::CredentialMismatch);
+}
+
+TEST_CASE("connection store[pg]: a sealed plaintext of the wrong shape is a mismatch",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "tok");
+    const auto field = [](std::string_view s) {
+        std::string out{'\0', '\0', '\0', static_cast<char>(s.size())};
+        return out + std::string{s};
+    };
+    const std::string body = field("records.example.com") + field("443") + field("/a/b") +
+                             field("bearer_static") + field("") + field("") + field("tok");
+    const auto seal = [&](const std::string& plain) {
+        const auto blob =
+            f.codec->encrypt(SecretCodec::SecretId{"outbound_connection_store", "connection",
+                                                   "credential", SecretCodec::encode_bigint_pk(id)},
+                             as_bytes(plain));
+        REQUIRE(blob.has_value());
+        f.sql("UPDATE outbound_connection_store.connection SET credential = decode('" +
+              hex(std::string_view{reinterpret_cast<const char*>(blob->data()), blob->size()}) +
+              "', 'hex')");
+    };
+    seal('\x01' + body);
+    const auto opened = f.store->open_credential(f.get(id));
+    REQUIRE(opened.has_value());
+    CHECK(str(opened->secret()) == "tok");
+
+    for (const std::string& bad : std::vector<std::string>{
+             std::string{}, std::string{"\x01"}, '\x02' + body, '\x01' + body + "x",
+             '\x01' + body.substr(0, body.size() - 1), '\x01' + body.substr(0, 2),
+             '\x01' + std::string{"\xFF\xFF\xFF\xFF"} + body}) {
+        INFO("plaintext of " << bad.size() << " bytes");
+        seal(bad);
+        CHECK(f.open_error(id) == Err::CredentialMismatch);
+    }
+}
+
+TEST_CASE("connection store[pg]: a connection with 256 allowed definitions opens its credential",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    auto spec = spec_for(AuthScheme::BearerStatic);
+    spec.allowed = yuzu::test::bulk_refs(256);
+    const auto id = f.create(spec);
+    // The statement-level split (the blob is not joined onto the definition rows) is checked by
+    // the mutation suite's source scan, not here: this asserts only the result.
+    const auto snapshot = f.get(id);
+    REQUIRE(snapshot.spec.allowed.size() == 256);
+    CHECK(f.store->open_credential(snapshot).has_value());
 }

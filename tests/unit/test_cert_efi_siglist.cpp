@@ -23,6 +23,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_efi_siglist.hpp>
+#include "cert_budget_shims.hpp"
 
 #include <array>
 #include <cstddef>
@@ -263,9 +264,9 @@ TEST_CASE("efi siglist: a list that fails gives no entry, and the lists before i
 }
 
 TEST_CASE("efi siglist: the cap, one list: 4,096 certificates are read and the 4,097th stops the walk", "[cert][efi]") {
-    REQUIRE(efi::kMaxSigListCerts == 4096);
+    REQUIRE(yuzu::shared::cert::kMaxCertsPerSource == 4096);
     std::vector<Bytes> entries;
-    for (std::size_t i = 0; i < efi::kMaxSigListCerts; ++i)
+    for (std::size_t i = 0; i < yuzu::shared::cert::kMaxCertsPerSource; ++i)
         entries.push_back(entry(cert(static_cast<unsigned char>(i))));
     const auto at_cap = parse(list(kX509, entries));
     CHECK(at_cap.ok);
@@ -281,9 +282,46 @@ TEST_CASE("efi siglist: the cap, one list: 4,096 certificates are read and the 4
     CHECK(of(over.x509.back()) == cert(static_cast<unsigned char>(4095)));
 }
 
+TEST_CASE("efi siglist: the budget ends the walk: the cap names objects, a stop names stop, a list is a step", "[cert][efi]") {
+    namespace sc = yuzu::shared::cert;
+    SECTION("the cap is the budget's: the 4,097th certificate is refused as objects") {
+        std::vector<Bytes> entries;
+        for (std::size_t i = 0; i <= sc::kMaxCertsPerSource; ++i)
+            entries.push_back(entry(cert(static_cast<unsigned char>(i))));
+        const Bytes data = list(kX509, entries);
+        auto budget = sc::production_budget({});
+        const auto r = sc::efi::parse_signature_lists(data, budget);
+        CHECK(r.ok);
+        CHECK(r.capped);
+        CHECK(r.x509.size() == sc::kMaxCertsPerSource);
+        CHECK(budget.stopped() == sc::BudgetStop::objects);
+    }
+    SECTION("a step limit stops between lists and keeps the lists already read") {
+        const Bytes data = cat({list(kX509, {entry(cert(1))}), list(kX509, {entry(cert(2))}), list(kX509, {entry(cert(3))})});
+        sc::Budget budget(sc::BudgetLimits{.steps = 2, .objects = 100, .bytes = 1U << 20}, {}, std::nullopt, {});
+        const auto r = sc::efi::parse_signature_lists(data, budget);
+        CHECK(r.ok);
+        CHECK(r.capped);
+        REQUIRE(r.x509.size() == 2);
+        CHECK(of(r.x509[1]) == cert(2));
+        CHECK(budget.stopped() == sc::BudgetStop::steps);
+    }
+    SECTION("a stop raised by the action ends the walk with nothing read") {
+        const Bytes data = list(kX509, {entry(cert(1)), entry(cert(2))});
+        sc::Budget budget(sc::BudgetLimits{.steps = 100, .objects = 100, .bytes = 1U << 20}, {}, std::nullopt,
+                          [] { return true; });
+        const auto r = sc::efi::parse_signature_lists(data, budget);
+        CHECK(r.ok);
+        CHECK(r.capped);
+        CHECK(r.x509.empty());
+        CHECK(budget.stopped() == sc::BudgetStop::stop);
+        CHECK(sc::budget_reason(budget.stopped()) == "deadline_exceeded");
+    }
+}
+
 TEST_CASE("efi siglist: the cap, across lists: the total is bounded, not each list", "[cert][efi]") {
     std::vector<Bytes> many;
-    for (std::size_t i = 0; i < efi::kMaxSigListCerts; ++i)
+    for (std::size_t i = 0; i < yuzu::shared::cert::kMaxCertsPerSource; ++i)
         many.push_back(entry(cert(1)));
     const auto r = parse(cat({list(kX509, many), list(kX509, {entry(cert(2))})}));
     CHECK(r.ok);

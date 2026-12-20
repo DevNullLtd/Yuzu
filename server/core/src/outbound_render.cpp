@@ -530,4 +530,37 @@ std::expected<std::string, RenderFault> canonical_variable_bytes(const RequestDe
     return out;
 }
 
+std::optional<VariableValues> decode_canonical_variables(std::string_view bytes) {
+    VariableValues out;
+    std::size_t pos = 0;
+    const auto field = [&]() -> std::optional<std::string_view> {
+        if (bytes.size() - pos < 4)
+            return std::nullopt;
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < 4; ++i)
+            n = (n << 8) | static_cast<unsigned char>(bytes[pos + i]);
+        pos += 4;
+        if (bytes.size() - pos < n)
+            return std::nullopt;
+        const auto view = bytes.substr(pos, n);
+        pos += n;
+        return view;
+    };
+    std::string previous;
+    bool first = true;
+    while (pos < bytes.size()) {
+        const auto name = field();
+        const auto type = name ? field() : std::nullopt;
+        const auto text = type ? field() : std::nullopt;
+        if (!text)
+            return std::nullopt;
+        if (!first && !(previous < *name))
+            return std::nullopt;
+        previous = std::string{*name};
+        first = false;
+        out.emplace(std::string{*name}, std::string{*text});
+    }
+    return out;
+}
+
 } // namespace yuzu::server::outbound

@@ -66,7 +66,7 @@ on:
     # KEEP IN SYNC with cflite-pr.yml's paths (and .clusterfuzzlite/build.sh).
     paths:
       - 'agents/shared/file_search_*'
-      - 'agents/plugins/file_search/src/file_search_*'
+      - 'agents/plugins/files/src/file_search_*'
       - 'agents/plugins/components/src/component_walk*'
       - 'agents/shared/fs_walk*'
       - 'agents/shared/base64*'
@@ -87,6 +87,7 @@ on:
       - 'agents/shared/cert_efi_siglist*'
       - 'agents/plugins/certificates/src/certificates_keystore_*'
       - 'agents/shared/cert_jwk*'
+      - 'agents/shared/cert_budget*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/mount_table_read*'
       - 'agents/shared/posix_secure_read*'

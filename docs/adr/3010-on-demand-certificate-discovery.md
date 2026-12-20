@@ -44,7 +44,7 @@ for.
 
 The action is `ReadOnly`, `Security:Read`, risk `Low`, with no approval gate, and ships on with no
 kill-switch seed (an operator can still turn it off through the plugin-config kill switch, as for
-`file_search`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
+`files`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
 sealed `cursor` that the agent issues and checks. The server never retains the `cursor` request
 parameter (it erases it from the execution record and from approval arguments). The `cursor` row an
 answer carries is the sealed token, stored like every other row of the plugin, in the restricted tier.
@@ -161,7 +161,7 @@ member, the other fields of a profile and a payload password reach no row (D9, D
 
 | OS | Read | Not attempted, and its coverage reason |
 |---|---|---|
-| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only | A profile whose hive is not loaded is one row, `win:profile:<sid>`: `not_attempted: profile_hive_not_loaded`, for its hive-backed stores and its file-backed `My` store alike. No hive is ever mounted and no file of a profile is read. A profile HKEY_USERS calls loaded that the Users location did not carry (a logon between the two reads) is one row, `partial: store_changed_during_read`, and nothing of it is read. A profile list that cannot be read says why (a cut list, an unreadable list): never a silent skip. |
+| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only | A profile whose hive is not loaded is one row, `win:profile:<sid>`: `not_attempted: profile_hive_not_loaded`, for its hive-backed stores and its file-backed `My` store alike. No hive is ever mounted and no file of a profile is read. A profile HKEY_USERS calls loaded that the Users location did not carry (a logon between the two reads) is one row, `partial: user_stores_absent`, and nothing of it is read. A profile list that cannot be read says why (a cut list, an unreadable list): never a silent skip. |
 | Linux | The trust roots of `docs/crypto-slice2-certificate-design.md` and the p11-kit source directories, depth 2, links never followed, network mounts refused | A root that is a link: `not_attempted: root_is_link`. An absent root: complete, reason `absent`. |
 | macOS | The keychains on the system and common domain search lists, and every `*.keychain`, `*.keychain-db` under `/Library/Keychains`; the console user's login keychain through the existing helper hop; trust settings of the system and admin domains | Other users' login keychains and the user trust domain: `not_attempted: needs_user_session`. |
 
@@ -206,7 +206,7 @@ What a call answered, and the coverage row it gives the variable, token for toke
 | a variable filesystem this process cannot read as one (`efivars` is not an `efivarfs`, or `/sys/firmware` is not sysfs or cannot be examined) | `inaccessible` | `not_readable` |
 | any other failure (an open, a read, a descriptor that is not a regular file, a variable shorter than its attribute prefix) | `inaccessible` | `read_failed` |
 | more than 1 MiB of data in the variable | `partial` | `walk_budget` (no row of that variable) |
-| more than 4,096 certificates in the variable | `partial` | `walk_budget` (the first 4,096 are kept) |
+| more than 4,096 certificates in the variable | `partial` | `resource_exhausted` (the first 4,096 are kept) |
 | a signature list that does not frame to its end, or a list of a type this build does not read | `partial` | `format_unsupported` (the certificates framed are kept) |
 | a read this OS does not have | `unsupported` | `not_supported_here` |
 
@@ -215,10 +215,9 @@ A variable that was not read is never reported as absent: `absent` is only what 
 absent; a source in which no variable was read or is absent gives no answer, and its coverage row carries the state and
 reason of its first variable; otherwise each variable not read is a gap that makes the source `partial`, and the
 certificates of the variables that were read are still delivered. A hash in a signature list is counted and gives no
-row, so a `dbx` of hashes alone is `complete` with no rows. An answer that reads the `firmware` kind is
-`coverage=partial` on every OS, because the TPM source is unsupported on every OS and the trailer of `discover` counts
-every source that is not complete (D11); `coverage=complete` is reachable only for a request whose `source_kinds` leaves
-`firmware` out.
+row, so a `dbx` of hashes alone is `complete` with no rows. A source this OS does not have is `unsupported` and is not
+a gap (the row contract below), so an answer that reads the `firmware` kind says `coverage=complete` on every OS when no
+other source of the call ended with a gap.
 
 A firmware certificate is an `x509` object whose place is the variable. Its `store_id` and `store_or_path` are
 `efi:<variable>` (`efi:PK`, `efi:KEK`, `efi:db`, `efi:dbx`, `efi:MokListRT` or `efi:MokListXRT`) and its discriminator is
@@ -235,8 +234,45 @@ not sysfs (a container runtime that masks it with its own filesystem) or that ca
 
 The first build of this decision also read the `My` store of an unloaded profile from its directory on
 disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
-disk: the content reader's behaviour on user directories is not yet measured (#9317) and the reads that
-list the profiles are not bounded (#9401). The leg is deferred to #9440 and returns only after both.
+disk: the content reader's behaviour on user directories is not yet measured (#9317). The leg is deferred to #9440 and
+returns only after that is measured.
+
+**The row contract (all four actions).** `discover`, `scan`, `walk` and `protocols` write one kind of coverage row, one
+kind of gap row and one trailer, from one model (`agents/shared/cert_coverage.hpp`) through one driver
+(`run_slice`).
+
+- **State.** A source ends in one of six states: `complete`, `partial`, `inaccessible`, `unsupported` (a source this OS
+  does not have), `not_attempted` (a source the action chose not to read) and `continuing` (the slice ended inside the
+  source and nothing in it is unread). `partial`, `inaccessible` and `not_attempted` are gaps; `complete`,
+  `unsupported` and `continuing` are not. One function (`is_gap`) decides this from the state alone, with no exception
+  by reason, and every action uses it.
+- **Reasons.** The reason of a source is a token of one closed table; a token that is not in the table is never written.
+  The coverage row `coverage|<source id>|<source kind>|<state>|<reasons>|<unit>=<n>` carries `-` or the distinct reasons
+  the source met in the slice, in the order met, comma-joined, each followed by `*<count>` when it met that reason more
+  than once, at most eight, every reason past them standing for itself as the reserved token `more_reasons`. The unit is
+  `objects` for `discover`, `scan` and `walk` and `rows` for `protocols`. The state of the row is that of the first gap
+  the source met, else of the first other state that is not `complete`, else `complete`. A source id a slice meets twice
+  is one row with the reasons of both.
+- **Gap row.** `gap|<source id>|<reason>|<at>` names one place a source could not read: the path of the unread file,
+  directory or link, at most 1,024 bytes long (a link is named, never its target). A status that names no place has no
+  gap row; a source writes at most 32 in a slice; a row the slice has no room for is left out, and the coverage row's
+  reasons and counts are the authority for what went unnamed. A gap row is never logged.
+- **Trailer.** `<discover or protocols>|<status>|<reason>|seq=<n>|q=<8 hex>|as_of=<RFC 3339 or ->|coverage=<complete or
+  partial>|gaps=<n>|not_attempted=<n>`. `gaps` counts the sources of the whole call that ended `partial` or
+  `inaccessible`, `not_attempted` those left unattempted, each source once however many slices it spans.
+  `coverage=complete` is written only by the slice that finishes the plan with both counts zero, so a slice that leaves
+  a cursor says `partial`, and a paged and an unpaged run of one plan end with the same counts.
+- **Slice status.** A slice is counted `ok` by the governor when no coverage row it wrote is a gap and every read
+  answered, and `gapped` otherwise; a read that did not answer ends the slice at its source (`continuing`, no gap) and is
+  logged as `unanswered|<cause>`.
+- **An object this build recognises and cannot decode.** A `cert` row whose decode column is `unsupported` is
+  delivered with its exact bytes and no decoded field, and is no gap: nothing in its source is unread. The contract is
+  stated for the kinds this build recognises (the `kind` column of D9); a certificate of a kind it does not recognise
+  (WTLS and V2X certificates are two) is no object, has no row and no bytes, and the source that read it reports the gap
+  (`partial` with `unreadable_file` or `format_unsupported`). Three reads give no object and no gap: a name the scan does
+  not take as a candidate (never opened), a PEM block whose label is not a certificate label (counted, never decoded),
+  and a file of a trust directory with no PEM marker whose bytes do not frame as one DER object that opens as a
+  certificate.
 
 ### D6. Windows certificate properties
 
@@ -277,11 +313,16 @@ operating system.
   and the `id` and the `bytes` rows then describe the spliced read.
 - The bounds limit what is reported, not the transient memory of a read. A reader holds the object it is
   hashing before the bound is judged: a Linux file is read in 1 MiB chunks into a window of at most 16 MiB
-  and its PEM body is stripped and decoded from that window; a macOS query returns its whole result from
-  Security.framework before the 20,000-item cap truncates it, and each certificate is hashed in place in
-  the buffer Security.framework made. An over-bound object is hashed, identified and dropped, never
-  walked as X.509 or delivered. The macOS key-attribute query and the label read (`cfstring_utf8`) also build
-  their whole result before a bound is judged. Where a count or byte cap can be enforced before a copy it is (the Windows page
+  and a PEM body within the object bound is stripped and decoded from that window, while a body whose text can
+  decode to more is sized from its base64 text without allocating and read through one fixed window, each window
+  decoded, hashed and dropped, so it is never held; a macOS keychain query asks Security.framework for the
+  20,000-item page bound plus one result, so no array of a whole keychain is built and a longer list is seen to be
+  cut, and each certificate is hashed in place in the buffer Security.framework made. An over-bound object is
+  hashed, identified and dropped, never walked as X.509 or delivered. The key-attribute query asks for the page
+  bound plus one result as the certificate queries do, and the string read (`cfstring_text`) asks CoreFoundation for a
+  string's UTF-8 length with no buffer and judges it against the field bound ahead of building one: a label over the bound
+  is reported with its length, no value and `prop_over_bound`, and a policy string or OID over it marks its trust
+  constraint cut. Where a count or byte cap can be enforced before a copy it is (the Windows page
   copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
   p11-kit value over 64 KiB is measured before it is copied); where it cannot, the peak is a small multiple
   of the read window.
@@ -293,20 +334,51 @@ operating system.
   note `prop_over_bound`, and makes coverage `partial`.
 - A firmware variable is read whole, at most 1 MiB of data after its four attribute octets (`kMaxEfiVariableBytes`): a
   larger one is `too_large`, gives no row and makes its source `partial` with `walk_budget`, and is never a truncated
-  read. The signature lists of one variable give at most 4,096 certificates (`kMaxSigListCerts`, the same number as
-  the cap of one container); past it the walk stops, the first 4,096 are kept and the source is `partial` with
-  `walk_budget`.
+  read. The signature lists of one variable give at most 4,096 certificates (`kMaxCertsPerSource`, the one cap of a
+  container); past it the walk stops, the first 4,096 are kept and the source is `partial` with
+  `resource_exhausted`. The variable's budget also carries the action's stop: a stop ends the walk with the lists already
+  read kept and the source `partial` with `deadline_exceeded`.
+- One read budget per container (`agents/shared/cert_budget.hpp`). A container handed to a parser (a file with every
+  PEM block, nested structure and key derivation in it, an image with all its signature regions, a firmware variable,
+  the login keychain export, a protocols file, the decode of one delivered row) spends one `Budget`, built only by
+  `production_budget()` at those named sites: the lexical gate refuses any other construction in the shared
+  certificate headers and the plugin source and any other call of the factory, and a nested reader (the SignedData
+  reader and its signer walk, the trust-list and timestamp-token decoders, and the signature-list, PEM, PKCS#7,
+  PKCS#12, JKS and JCEKS, BKS, cert9, keybox, OpenPGP stream, SSH text, JWK, p11-kit and profile readers) takes the
+  caller's `Budget&` and never builds one, so a limit holds across the whole container and not per reader. The row
+  decode's budget carries the action's stop: a stop that cuts the SignedData read of a trust list or a timestamp
+  token leaves that object with no row and the next slice decodes it; the decode of every other kind is one bounded
+  object of at most 4 MiB, charges no nested read and runs to its end, its rows are written, and the driver asks the
+  stop before the next object. Any other refusal is the source's `partial` with the budget's reason, never a
+  malformed object. The budget carries at most 4,096 delivered objects (`kMaxCertsPerSource`, the one per-source
+  cap), 16,777,216 nested reads (`kMaxDecodeSteps`, one per octet of the largest 16 MiB window), 16 MiB of delivered
+  octets (`kMaxDecodedBytes`), the key-derivation limits of D10, and the action's stop and deadline, asked at every
+  nested read, so a long decode ends between two reads (a decoder of one bounded object charges none). Its first
+  refusal is final and its cause is one table: the stop or the deadline is `deadline_exceeded`, one derivation over
+  its limit is `kdf_over_bound`, and every other limit (a count, the octets, the nested reads, the derivation total
+  or the safe count, an allocation failure) is `resource_exhausted`. What the container delivered before the refusal
+  is reported, and a read that ends at a budget never says the container held nothing more: a secret check the budget
+  cut gives no object (D10a). A parser the action's stop cut is read again by the next slice while tries remain
+  (D10f); a cap refusal is delivered at once with `resource_exhausted`. A PKCS#12 file (every safe of it, a bag being
+  one nested read and a certificate one delivered object) and the regions of one signed image together spend the same
+  budget and report the same cap as `resource_exhausted` (D10b); no reader keeps a count of its own.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.
-- Every new blocking read of a store or a keychain, the read of a file's content and the read of a firmware variable is an exported
-  agent-core function on `detail::bounded_single_flight` with its own slot and deadline (ADR-3008 D1, D2);
-  the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
-  thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
-  profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins)
-  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS); `protocols` also lists
-  directories of configuration files on the action thread, under its own 30 second slice clock; `scan` puts more of its work there: its directory listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10 (one key derivation cannot be interrupted). A shared
-  bounded profile and HKEY_USERS reader in agent-core is a follow-up (#9401), not part of this decision.
+- Every blocking read of a store or a keychain, the read of a file's content, the read of a firmware variable and the
+  read of the Windows profile list is an exported agent-core function on `detail::bounded_single_flight` with its own
+  slot and deadline (ADR-3008 D1, D2); the D6 table of that ADR lists them. The ProfileList and the `HKEY_USERS` names are
+  one read, `read_profile_list`: its listing is checked, and a listing that could not be finished or compared is a failed
+  read with no names, never a short list. Three kinds of read are not on the driver and run on the action thread under
+  the action's cooperative 60 second deadline: the mount table (`read_mount_table`), the four known-folder lookups
+  of the Windows scan (ProgramData, Program Files, Program Files (x86) and the Windows directory) and the walker's
+  directory listings (the trust roots, and `/Library/Keychains` on macOS). A network mount is refused before a listing
+  opens it, no path an operator named reaches the other two, and a call that blocks is not interrupted: the action's
+  deadline is overshot by that call. ADR-3008 D7 records each one. `protocols` also lists directories of configuration
+  files on the action thread, under its own 30 second slice clock; `scan` puts more of its work there: its directory
+  listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the
+  in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10
+  (one key derivation cannot be interrupted).
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
   period is not delivered (D9).
@@ -382,13 +454,15 @@ user attribute with every signature that follows it up to the next user id, subk
 The text of an SSH line (a comment, an option value, a host field, a salt, a hash) never reaches a `bytes`, `field` or
 `prop` row.
 
-A decoder is total. It refuses a trailing byte, a key type or algorithm it does not know (the signature algorithm of an
-SSH certificate and the hash algorithm of an OpenPGP signature included), an OpenPGP key or signature version other than
-4, an OpenPGP MPI whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and
-any length that runs past its container. A line or
-packet it refuses is never an object: it is counted, and its source is `partial` with `unreadable_file` (malformed) or
-`format_unsupported` (a type, version or algorithm this build does not read). A `webauthn-sk` certificate signature is
-refused (#6263).
+A decoder is total. It refuses a trailing byte, an SSH key type or signature algorithm it does not know, an OpenPGP MPI
+whose bit count is not the count its leading octet gives, a partial or indeterminate packet length, and any length that
+runs past its container. A line or packet it refuses is never an object: it is counted, and its source is `partial`
+with `unreadable_file` (malformed) or `format_unsupported` (an SSH key type this build does not read, a lead of an
+OpenPGP stream that is not a public key, a packet of another kind, an X.509 blob of a keybox). An OpenPGP certificate of
+a key or signature version other than 4, or of a public-key or signature hash algorithm the decoder does not know, is
+not refused: its stream framed whole with no secret packet, so it is a public certificate this build recognises, and
+it is delivered as a `cert` row with decode `unsupported`, its exact bytes and no decoded field, with no gap (D5, the
+row contract). A `webauthn-sk` certificate signature is refused (#6263).
 
 OpenPGP expiry, usage and revocation are what the signatures claim, chosen by fixed rules so that packet order never
 decides by accident: a signature's creation time, key expiration and key flags are read from its hashed area only; its
@@ -446,10 +520,11 @@ refusal is decided on the member name by one scan that runs before any value is 
 never lexed, copied or measured, and a file with one private key and two public ones yields none of the three; its source is
 `partial` with `format_unsupported`. A member name that one object repeats refuses the file as well (`unsupported` with
 `format_unsupported`, no object). An entry of kty `oct` that holds `k` refuses the file (the name is private, above); an `oct`
-entry without it and an entry of an unknown kty yield no key and leave the rest of the file read. An entry that is not an
-object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an `x5c` that is not an array or
-holds an entry that is malformed or over its bound are left out, and the file is `partial` with `format_unsupported`: the keys
-and certificates that did read are still objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
+entry without it and an entry of an unknown kty yield no key and leave the rest of the file read. An entry that yields
+no key (those two, an entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed
+member) is left out and the file is `partial` with `format_unsupported`; the certificates of its `x5c` are public and are
+read all the same, as is an `x5c` that is not an array or holds an entry that is malformed or over its bound (that entry
+is left out the same way). The keys and certificates that did read are objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
 members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
 `kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
 (`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
@@ -469,8 +544,10 @@ under either attribute and a nested signature, so the certificates of a nested t
 `signer`, `timestamp_signer`, `timestamp_chain` and `chain`. The signer of a countersignature is `timestamp_signer`; the rest
 of the certificates of the set that carries it stay `chain`, because roles come from the signer match and no chain is built.
 The walk descends at most 3 nested levels, reads at most 64 signer infos, countersignatures or nested values of one level
-and reports at most 4,096 certificates in all. A walk cut by depth or count is `partial` with `walk_budget`, a malformed part
-is `partial` with `format_unsupported`, and in both cases the certificates found are still objects. **A signature is read and
+and reports at most 4,096 certificates in all, every nested level together, each nested read being one step of the read budget. A
+walk cut by depth or by the signer count is `partial` with `walk_budget`, a walk the budget ended (the certificate cap, the
+steps, the action's stop or an allocation failure) is `partial` with the budget's reason, a malformed part is `partial` with
+`format_unsupported`, and in every case the certificates found are still objects. **A signature is read and
 never verified:** no row says that a binary or a catalogue is validly signed, that a signer is trusted or that a timestamp is
 genuine.
 
@@ -481,7 +558,7 @@ the same plugin and under the same tier: every `scan` row is `StoredRowTier::For
 list of fixed roots, each one walk of one tree to a fixed depth, source kind `file` (a second `source_kinds`
 vocabulary: `discover` refuses `file` and `scan` refuses discover's seven, both with `bad_source_kinds`, so neither
 silently reads nothing). A cursor of one action is refused by the other because the plan it names differs; on
-Linux a changed list of local users is a changed plan (`bad_cursor`).
+Linux a changed list of local users is a changed plan (`bad_cursor`), except a change a read that did not answer made (D10c).
 
 **Gate.** `scan` is `ReadOnly` at `Security:Read` with risk `Medium` and `ExecuteGate::AdminOrApproval`,
 `StoredRowTier::ForensicsRead`, no continuation parameter (an approval covers one dispatch, a resumed slice is
@@ -490,7 +567,7 @@ the gate answers. It is on by default; the plugin-config kill switch turns it of
 
 **Locations (D10a).** Linux: `/etc` 4 levels, `/etc/pki/ca-trust/extracted/java` 1, `/opt` 4, `/srv` 4,
 `/usr/local/etc` 3, `/usr/lib/jvm` 4, `/usr/java` 4, and for each local user (uid 0 and from 1000, at most 64,
-read from `/etc/passwd` by a size-capped no-follow read that has no deadline of its own, ADR-3008 D7) the NSS, Firefox, snap Firefox and Thunderbird profile
+read from `/etc/passwd` through the bounded content read: size-capped, whole or not at all, under one deadline and the action's stop (a cut read is one that did not answer, `deadline_exceeded`); a read that did not answer is `inaccessible` with the cause it gave, any other failure `read_failed`) the NSS, Firefox, snap Firefox and Thunderbird profile
 directories and the user's `~/.ssh` and `~/.gnupg` (one level each, read by file name only: `authorized_keys`,
 `authorized_keys2`, `known_hosts` and `*.pub` in `~/.ssh`, `pubring.gpg`, `trustedkeys.gpg`, `pubring.kbx` and
 `trustedkeys.kbx` in `~/.gnupg`; every other name, a private key file included, is skipped and not opened by name; names compare in ASCII lower case). A file of
@@ -572,8 +649,9 @@ parsed (D10f), and goes to the SignedData reader (D9). An unsigned image and an 
 **What a locator leaves out is reported.** A PE certificate-table entry of another type than PKCS#7 SignedData is stepped over
 and the file is `partial` with `format_unsupported`; the first 16 PKCS#7 entries are read and a table with more is `partial`
 with `walk_budget`; a universal Mach-O image with more than 16 architectures, or a code signature that indexes more than 64
-blobs, is `partial` with `walk_budget`. The certificates of one image over all its regions are bounded at 4,096: past that the
-file is `partial` with `walk_budget` and no further region is read. A PE entry holds 1 to 7 zero bytes after its ContentInfo
+blobs, is `partial` with `walk_budget`. The certificates of one image over all its regions are bounded at 4,096 by the one
+read budget of the image (D7): past that the file is `partial` with `resource_exhausted` and no further region is read, whether
+the 4,097th certificate stands in the first signature or in a later one. A PE entry holds 1 to 7 zero bytes after its ContentInfo
 when the table pads it to its alignment, and is read as the ContentInfo alone; any other trailing byte, and every trailing
 byte of a Mach-O blob, is `partial` with `format_unsupported`.
 A tier 1 certificate or keystore name whose bytes are an image is `unsupported` with `format_unsupported`. A JWK file is read whole and a profile is
@@ -588,7 +666,8 @@ only when everything it says was read:** a second top-level array of payloads, a
 array, and a `DeveloperCertificates` entry that is not data each make the file `partial` with `format_unsupported`, and the
 certificates read before it are kept. A property list is read up to 1 MiB (after a signed profile is unwrapped), 4,096
 payloads and 8 levels of nested payload dictionaries, and a data element decodes to at most 4 MiB; a bound reached is
-`partial` with `format_unsupported`. The byte bound is what bounds the parse's memory, because the size of libxml2's tree
+`partial` with `format_unsupported`, except the 4,096 payloads and the action's stop, which are the file's read budget
+and give `resource_exhausted` and `deadline_exceeded`. The byte bound is what bounds the parse's memory, because the size of libxml2's tree
 follows the count of nodes, attributes and text runs and no count taken before the parse bounds it (the plugin's own parse of
 a 1 MiB document of five shapes peaked at 40 to 61 MB resident on a local Mac host, one run each). Each certificate of a
 profile carries `profile.kind` and `profile.payload`.
@@ -705,8 +784,9 @@ read through `with_json` (`repositories.json`, `layers.json`, `images.json` and 
 container metadata) and the parser's transient copy of each token of an image configuration (library-owned
 allocations); the parsed tree of a profile (libxml2 holds every value of the document, a payload password included, and
 the base64 text of an accepted data element until the document guard frees them, and the profile reader has unit cases
-and no fuzz target); the protocols parsers' string copies (#9493); the header bytes of a signed PE or Mach-O image (the
-plain copy `RangeReader::read` hands the header locators: public file structure); the vectors an OS certificate-store
+and no fuzz target); the protocols parsers' string copies (#9493); the plain copy of public file structure (`detail::public_text`,
+the one such copy the key-material gate allows besides the SSH key blob: the header bytes of a signed PE or Mach-O image read
+through `RangeReader::read`, and the `/etc/passwd` account list); the vectors an OS certificate-store
 call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the bytes of an
 accepted OpenPGP certificate (`PgpCertBytes::bytes`, the splitter's working string and the fingerprint buffer: a stream
 with a secret packet delivers no certificate), of an accepted keybox certificate (`KeyboxCert::bytes`), the public blob
@@ -718,11 +798,21 @@ certificate row (a plain row copy). A tier 2 file is read whole only on a certif
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing
 bytes in memory: the claim is that none is parsed or returned, not that none is read and not that every copy is wiped.
 
+**A plan read that did not answer is not a changed plan.** The reads that build a list of sources (the account list,
+the ProfileList, the certificate store names, the keychain search list) are bounded; one that did not answer
+(`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`) can change the list. A resumed stage whose
+plan such a read changed is answered `busy` with that cause and the cursor it was given, reading nothing, never
+`bad_cursor`. The residual: a cursor made while such a read was unanswered is refused with `bad_cursor` once the
+read answers. A caller whose `busy` persists starts the run again with no cursor.
+
 **OpenPGP and keybox files.** A packet stream (a binary file, or each decoded public key block) is framed from its first
 byte to its last before any certificate is emitted, and an OpenPGP object is delivered only from a file the read covered
 to its end: a file over the read window, or a read cut by the deadline, gives `walk_budget` or `deadline_exceeded` and no
 OpenPGP object. A tag 5 or 7 packet in any framed stream of a file means no OpenPGP object from that file
-(`partial` with `format_unsupported`), so a stop at a cap cannot hide one. An armor block with any other label is never
+(`partial` with `format_unsupported`), so a stop at a cap cannot hide one: a read budget that ends before every stream is
+framed (the action's stop, or the step or object limit of the file's one budget, D7) cut that check, so the file gives no
+OpenPGP object and is `partial` with the budget's reason, never `unreadable_file`. The same holds for a keybox whose
+framing the budget cut. An armor block with any other label is never
 decoded, and what it holds is not examined. A keybox is framed blob by blob from its first octet to its last before any
 object is emitted, by eight bounds that each refuse the whole file (a length below 6; a length past the buffer; the
 header first, whole, versioned and alone; an OpenPGP or X.509 blob under 16 octets; a keyblock outside its blob; a blob
@@ -733,18 +823,18 @@ validity, timestamps or checksum. The de-armored bytes of a public key block and
 
 **Key-derivation work is bounded in total (D10d).** The driver checks its deadline between two reads and then
 runs the parser synchronously, so a planted file holding many encrypted safes, each within a per-call limit,
-could hold a command worker far past the action's deadline. One seam, `KdfBudget`, stands in front of every
+could hold a command worker far past the action's deadline. One seam, the read budget (`yuzu::shared::cert::Budget`, `cert_budget.hpp`), stands in front of every
 derivation (a PKCS#12 MAC check, each safe decrypt, the BKS integrity key): one derivation at most 1,000,000
 iterations, a file's derivations together 3,000,000 iteration units, 16 encrypted safes a file, and the action's
 stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
 whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
-file's derivations with `kdf_over_bound` or `deadline_exceeded`; what was already read is reported.
+file's derivations with `kdf_over_bound` (one derivation over the per-call limit), `resource_exhausted` (the total or the safe count passed) or `deadline_exceeded`; what was already read is reported.
 The delivered secret is a fourth candidate on a machine root and its derivations come out of the same per-file budget as
 the other three: with a reference named and a secret that does not match, a default-password PKCS#12 with one
-encrypted safe and 600,001 to 750,000 iterations ends `kdf_over_bound`, where a scan that names no reference opens it
+encrypted safe and 600,001 to 750,000 iterations ends `resource_exhausted`, where a scan that names no reference opens it
 up to 750,000. The total budget is the same. One derivation cannot be interrupted: the action's deadline can be
-overshot by one, and the per-call limit was not measured on a slow host. The lexical gate allows the derivation entry
-points only inside the wrappers that ask the budget first.
+overshot by one. The time one derivation at the per-derivation limit takes was not measured per OS on Linux, macOS or
+Windows. The lexical gate allows the derivation entry points only inside the wrappers that ask the budget first.
 
 **The PKCS#12 cipher set (D10e).** The reader decrypts in a private OpenSSL context, never the global one, with the
 default provider only and loads no provider. A safe that needs the legacy provider (RC2, RC4, RC5, DES, as a PBES1 scheme or as the encryption scheme of a PBES2 safe, whatever its key function) is
@@ -827,23 +917,23 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   block order, so a chain file names its leaf. A certificate file can hold a private key block: it is read into a
   buffer zeroed on every exit (its whole capacity, and each block a growing read gave up) and no block
   labelled as a key is decoded.
-- **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
-  source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
-  gaps; a read that was tried and could not find out is (`binding_unresolved`). This differs from `discover`'s
-  trailer on purpose: with permanent unsupported sources, and certbot-style bindings that are links on every such
-  host, a rule that counted them would make `complete` unreachable. The exemption is for BINDINGS only: a link met
+- **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap, by the one rule of
+  D5 (`is_gap`). An unsupported source, a host with no system crypto-policies, and a binding unresolved by a host fact
+  or a fixed rule are not gaps; a read that was tried and could not find out is (`binding_unresolved`). Certbot-style
+  bindings are links on every such host, so a rule that counted them would make `complete` unreachable. The exemption is
+  for BINDINGS only: a link met
   while reading a SOURCE (a link entry in a listing, a link as a configuration file or on its path) ends that source
   with a gap (`inaccessible`, or `partial` for a link entry in a listing) on purpose, so a Debian or Ubuntu host with
   nginx or Apache installed (`sites-enabled`), a Red Hat host (the crypto-policies back-ends), a host with a packaged
   JDK and a stock Mac (`/etc/ssh/crypto.conf`; measured on one macOS 27 host) answer `coverage=partial` on every call
-  until a safe link-target read exists (#9495). One line (`is_gap`) reverses the binding rule. Stock Ubuntu's own
+  until a safe link-target read exists (#9495). Stock Ubuntu's own
   `openssl.cnf` is a further host that stays partial, for a reason that is not a link: it names two include
   directories a stock host lacks (`/var/lib/crypto-config/profiles/current/openssl.conf.d` and
   `/etc/ssl/openssl.conf.d`), and an include of an absent path ends `linux.openssl` `partial` with `named_file_absent`
   (measured on one Ubuntu 26.04 host). An OpenSSL include of a directory is read as a single file, so the drop-in
   files inside a directory that does exist are not read; both stand until #9591 is fixed, which reads an include
   directory as a listing and treats an absent target as not installed.
-- **Paging.** One source at a time under a `cp1` cursor sealed under the key `discover` draws; a resumed source
+- **Paging.** One source at a time under the driver's cursor, sealed under the key `discover` draws; a resumed source
   validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
   without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).
 - **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
@@ -865,7 +955,9 @@ plan, the notes (a mount the walk refuses, the user directories it leaves, a dis
 unit per local mount, or per fixed drive on Windows. A stage's plan is built only when a slice reaches it. The cursor names the
 stage and carries the plan hash of that stage only: a changed list in a stage already finished, or in the notes (which are
 read again from their first source, never refused), does not refuse the cursor, and a changed list in the current bound stage
-answers `bad_cursor`. A slice that ends between two stages, or whose next stage's plan throws, leaves a cursor at that stage
+answers `bad_cursor`, except a change made by a plan read that did not answer, which is answered `busy` with that read's
+cause and the cursor it was given and reads nothing (D10c); a ProfileList read that did not answer leaves no unit, and
+the disk stage says so in a `walk:disks` row that carries the cause. A slice that ends between two stages, or whose next stage's plan throws, leaves a cursor at that stage
 marked *plan not set*: it carries no hash, index or position, and the next slice builds that plan and starts the stage from its
 first source. A plan that throws again answers `internal_error` with `plan_failed`, and the cursor that was sent stays the one to
 send. The cursor is sealed under its own label (`yuzu.certificates.walk.cursor`), so a `discover` or `scan` cursor never opens as
@@ -875,7 +967,7 @@ and the walk's depth, 45 levels, is the deepest position of 765-byte names that 
 `discover`'s seven kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
 
 **Gate.** `walk` is `ReadOnly` at `Security:Read`, risk `High`, `ExecuteGate::AdminOrApproval`, and declares
-`continuation_param = "cursor"`, the second row to do so after `file_search.search`: over raw MCP one approval covers the slices
+`continuation_param = "cursor"`, the second row to do so after `files.search`: over raw MCP one approval covers the slices
 of one walk on one device for 24 hours from its first use (`approval_continuation.hpp`). The server never retains `cursor`, so no
 approval record holds a token. A cursor is one device's: a call that continues a walk carries that device's cursor and names the
 same targets (every other target answers `bad_cursor`), and a call narrowed to one device of a larger target set is another approval
@@ -891,7 +983,9 @@ one filesystem, a mount beneath a network mount and the macOS data volume each a
 volume) with the reason `network_mount`, `fstype_not_allowed`, `private_namespace`, `duplicate_mount`, `behind_network_mount` or
 `firmlinks_only`; a walk from `/` therefore reads `partial` wherever a mount is refused. On Windows a fixed drive is a unit
 `X:/`, a drive that is not fixed a note, and a reparse point the walk skips is `partial` with `reparse_point_not_read`. A volume
-reached by two drive letters is walked twice. A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
+reached by two drive letters is one unit: it is walked from its first letter, each later letter is a note with
+`duplicate_mount`, and a fixed letter that no listed volume names is a note with `volume_unidentified` and is not walked
+(a substituted letter is one such: the system's volume listing does not report it). A disk unit opens the files `scan`'s candidate rule admits (D10b) and no others, except in a directory named `.ssh` or
 `.gnupg`, compared without regard to case, or a directory inside one, the unit's root included when it is or lies in such a
 directory, where it opens only the names D4 admits there, by file name and never by the candidate rule
 or the sniff, and parses a file only when the stamp of the read that delivered its bytes says root or the owner of the file's
@@ -910,7 +1004,7 @@ unit that holds a store and can read it reaches them again as it reaches any fil
 reported by each);
 only the store source's rows carry the `image.*` properties and only its read reports a link in a layer.
 
-**D10a holds for the walk, with one Windows exception: a profile on a volume that has two drive letters is read under the letter its path does not name (Residuals, #9681).** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
+**D10a holds for the walk.** Windows and macOS user profile directories are not read by `certificates` and are named in one note, `not_attempted` with
 `user_dir_unmeasured` (#9317, #9311); Linux homes are read. On macOS the rule is a path rule: `/Users/<name>` (not
 `/Users/Shared`), `/private/var/root`, and the same paths below a volume mounted at `/Volumes/<name>`; a macOS home kept anywhere
 else is read. The rule is applied to every entry of a
@@ -918,11 +1012,35 @@ listing (a pruned entry is retyped, never erased, so a page that ends in them st
 unit root and to every refused mount: a volume mounted at or beneath a user directory is neither a unit nor a note. On Windows the
 profile list is read whole before any record is dropped; a list that could not be read in full, is cut, or names a profile
 directory that is, or is reached through, a link or a mount point (its label does not name where it is, so another drive would
-walk it) walks no drive and says so in the note `walk:profiles`.
+walk it) walks no drive and says so in the note `walk:profiles`. A profile directory is excluded under the first letter
+of its volume whichever letter its path names, and a profile on a fixed letter no listed volume names, or a volume
+listing that did not answer, reads the profile list as failed: no drive is walked and `walk:profiles` carries the reason.
 
-**Busy before any plan.** One walk runs at a time per device (a try-lock held by a guard). A second call, or a device the load check
-reads busy, answers `busy` with the cursor it was given, builds no plan and reads nothing. The file search's slice governor paces
-every listing and read at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds.
+**Busy before any plan, for every action.** `discover`, `scan`, `walk` and `protocols` are admitted by one rule
+(`certificates_governor::admit`), ahead of any plan, boundary or read. The action's own slot comes first: agent-core's
+`action_slot.hpp` keeps one slot per action for the process, held for the whole call by a guard whose destructor
+releases it, and the four slots are independent, so a held `scan` does not refuse a `discover`. A call that finds its
+slot held is answered `busy` with the reason `action_in_progress`, is never queued, and reads no load. The device-load
+check comes second, only for a call the slot admitted: a device it reads busy answers `busy` with the reason
+`device_busy`, as it does for a device whose load reading did not finish (an unknown load is not a clear one). The check is baselined, because a processor or disk rate needs two readings: a call that gets past the
+slot waits about one second (the precheck window) before it reads anything. Either answer carries the cursor the call
+was given, builds no plan and reads nothing. The file search's slice governor paces every listing and read of a walk
+at a half duty cycle and ends the slice when the device stays busy; a slice ends after 60 seconds, and `discover`,
+`scan` and `protocols` run to their own slice deadline without repeating the load check.
+
+**One log line and eight counters per governed call.** A call writes a `start` line and one answer line,
+`certificates: <action> <status>[|<reason>]`, through the governor's one log function: the action is one of the four
+names and the token is the trailer's status and reason, both closed vocabularies, so no path, cursor, row, certificate
+name or exception text can reach a line, and a token that is not plain lower-case words is written as `unlisted`. A plain
+`ok` and a `start` are debug lines, `busy` and `invalid` are information, `internal_error` and a keystore secret the
+server did not deliver are warnings. A call the device load refused, ended early or slowed writes one more line with
+the signals and the values of the last reading judged busy. The plugin keeps eight totals since it was loaded and
+publishes each when it changes as `heartbeat.<key>` in its own storage, which the agent reports as the status tag
+`yuzu.plugin.certificates.<key>` (docs/observability-conventions.md): `ok`, `gapped` (an `ok` answer for a slice whose own rows named a gap),
+`busy_slot`, `busy_device`, `invalid`, `secret_refused`, `failed` and `load_yields` (a walk slice the load ended early).
+A key is absent until its event happens, and a value is a number. A slot a call never gives up keeps its action refused
+until the agent restarts: the log shows the action whose `start` line has no answer line, and the counters show that no
+answer of that action is being counted.
 
 **Deadline sizing (#9610).** A page is served from one full pass over its directory (kept for the pages after it, D8), and that pass is what the deadline sizes. The walker's list deadline (20 seconds) plus a file's
 read deadline (30) fit the 60 second action budget (`static_assert`): a floor, not a proof, because a sniffed file read in more than
@@ -932,13 +1050,13 @@ seeded directory of 1,000,000 entries listed with a warm cache took 0.85 s at mo
 a local Windows host; the README's Privileges table has each figure and its scope). The largest real directory found by a read-only scan of one volume of each host (the Windows system volume, the macOS data volume and the Linux lane's root filesystem), listed warm: 37,379 entries under the Windows directory on a local Windows host took 2.83 to 2.87 s in three runs (14.3 percent of the deadline; 2.81 to 2.97 s on a confirming pass), 21,604 entries under a user home on a local Mac host 0.012 to 0.018 s, and 3,372 entries on a local Linux lane 0.002 s or less (the README's Privileges table and deadline-sizing bullet give each figure's scope). A cold cache is not yet measured. The Windows 11 proofs ran on an ARM64 virtual machine with the x64 agent under emulation: the junction at `ProfileList`, the synthetic sync root (skipped whole, no fetch callback) and the antivirus cost (0.159 of one core on the first walk, 0.012 on the repeat) are in the README.
 
 **Residuals.** Directory listings run on the agent's command thread under a cooperative deadline (ADR-3008 D7, #9401), and so does
-the read of the mount table, which has no deadline of its own: `/proc/self/mountinfo` through the shared reader (`read_mount_table`), streamed and never held
+the read of the mount table, which has no deadline of its own and is one of the three reads ADR-3008 D7 records as not bounded by a worker: `/proc/self/mountinfo` through the shared reader (`read_mount_table`), streamed and never held
 whole (up to 256 MiB, a line up to 1 MiB) on Linux, the kernel's cached table (`getmntinfo_r_np`, `MNT_NOWAIT`) on macOS. A mount table over
 16,384 distinct mount points, a row that does not parse, or one the reader cannot take in full is no plan: it reads `inaccessible` with
 `read_failed` and no disk is walked, the bound the file search and the component inventory hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
-per letter (and again inside each root-state open), the ProfileList registry enumeration (up to 512 subkeys) and one root-state open per profile record. The Windows plan prunes a profile directory only under the drive letter its path names and does not de-duplicate volumes, so a profile at `D:\Profiles\x` is excluded under D and read under E when E names the same volume; this is the profile half of the volume walked twice (D10), and #9681 tracks the root fix, which prunes and de-duplicates by directory or volume identity. A read
-the bounded content reader does not answer (it is busy with another call) is `partial` with `unreadable_file`, never a clean miss, and the next file is read; a file reached by two stages is
+per letter (and again inside each root-state open) and one root-state open per profile record; the ProfileList is the bounded agent-core read of `read_profile_list`. The volume of each drive letter comes from one bounded agent-core listing of volume names (`read_volume_names`, ADR-3008), which opens no volume. A read
+the bounded content reader does not answer ends the slice at its source (the rows read before it are written, the source's coverage row is `continuing` and names no gap), and the next slice asks the same read again; a second miss makes the source `inaccessible` with the cause it gave (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`), never a clean miss, and the cursor moves one source on, while a read that answers leaves the source `complete`; the slice is counted `gapped` and logs `unanswered|<cause>`; a container-layer store's metadata read that does not answer is reported differently, the store is `partial` with `read_failed`; a file that cannot be read or parsed is `partial` with `unreadable_file` and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus cost, with Defender real-time protection on, was measured on two Windows hosts: a local Windows host, 0.07 of one core over a walk
 of 452 seconds (the host excludes the Yuzu and build paths from Defender, so the figure covers only paths outside them); and a Windows 11 ARM64
 virtual machine with the x64 agent under emulation and no exclusions, 0.159 of one core over the first walk after boot (the whole small `C:`

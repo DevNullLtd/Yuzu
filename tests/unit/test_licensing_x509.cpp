@@ -5,7 +5,7 @@
  *
  * Every case runs over an in-memory PEM string: no filesystem, no subprocess,
  * so it is portable and deterministic on every OS leg (the test exe links
- * OpenSSL on all of them, like test_certificates_x509.cpp).
+ * OpenSSL on all of them, like test_cert_x509.cpp).
  *
  * Provenance of the embedded certificates: generated 2026-10-26 with the host
  * OpenSSL 3.6.4 at /opt/homebrew/opt/openssl@3/bin/openssl (NOT the system

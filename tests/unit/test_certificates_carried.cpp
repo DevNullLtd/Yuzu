@@ -35,6 +35,7 @@
 
 #include "certificates_discover.hpp"
 #include "certificates_scan.hpp"
+#include "cert_budget_shims.hpp"
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_walk.hpp"
 
@@ -276,6 +277,7 @@ struct Tree {
     std::function<std::optional<cd::rd::ReadStatus>(std::uint64_t offset, std::size_t before)> fail;
     /// Added to the leg's clock: a test moves time on by setting it, so no case sleeps or reads a real deadline.
     std::chrono::steady_clock::duration skew{};
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     /// What a read's stamp and a listing report as the owner and (for a read) the link count; none: not reported. `owner_at` and
     /// `nlink_at` give one path its own value. Nothing but the delivering read or listing carries them: `opens` counts the
     /// other way a leg could be asked about a path, which no reader of a store may use.
@@ -386,8 +388,7 @@ struct Tree {
             reads.push_back({offset, c.bytes.size()});
             return c;
         };
-        l.now = [this] { return std::chrono::steady_clock::now() + skew; };
-        l.fs.now = l.now;
+        l.fs.now = [this] { return start + skew; };
         return l;
     }
 };
@@ -396,7 +397,7 @@ struct Tree {
 /// The parser of a signature blob in the ranged cases: one object, the blob's own bytes, so that only the reads are under
 /// test. The cases that read a real signature use scan::signature_parser, through scan::scan_source.
 cd::SignatureParser blob_parser() {
-    return [](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    return [](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         cd::ParsedFile out;
         cd::FileObject o;
         cd::assign_der(o, blob);
@@ -412,7 +413,7 @@ cd::FileRoot carried_root(const std::string& root, const cd::FileLeg&) {
     r.kind = "file";
     r.root = root;
     r.store_id = root;
-    r.parse = [](const std::string&, std::string_view) { return cd::ParsedFile{}; };
+    r.parse = [](const std::string&, std::string_view, yuzu::shared::cert::Budget&) { return cd::ParsedFile{}; };
     r.parse_signature = blob_parser();
     r.admit = [](const std::string&) { return cd::Admit::sniff; };
     r.sniff_hit = [](std::string_view) { return false; };
@@ -451,35 +452,12 @@ Walked walk_root(Tree& tree, const std::string& root = "/r") {
     return walk_all(cd::file_reader(carried_root(root, leg), leg));
 }
 
-/// The walk of a root whose signature blobs are read by `parser` instead of the one-object stand-in.
-Walked walk_root_parsed(Tree& tree, cd::SignatureParser parser) {
-    const cd::FileLeg leg = tree.leg();
-    cd::FileRoot root = carried_root("/r", leg);
-    root.parse_signature = std::move(parser);
-    return walk_all(cd::file_reader(root, leg));
-}
-
-/// A stand-in signature parser that yields `n` objects from every blob, each its own (a SignedData holding many certificates).
-cd::SignatureParser many_objects_parser(std::size_t n) {
-    return [n](const std::string&, cd::BinaryFormat, std::string_view blob) {
-        cd::ParsedFile out;
-        for (std::size_t i = 0; i < n; ++i) {
-            cd::FileObject o;
-            const std::string text = std::string(blob) + "#" + std::to_string(i);
-            cd::assign_der(o, text);
-            o.offset = i;
-            out.objects.push_back(std::move(o));
-        }
-        return out;
-    };
-}
-
 bool has_gap(const Walked& w, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(w.gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 bool has_gap(const std::vector<cd::SourceStatus>& gaps, std::string_view state, std::string_view reason) {
-    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return g.state == state && g.reason == reason; });
+    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return sc::token(g.state) == state && g.reason.view() == reason; });
 }
 
 /// Every read after the first (the sniff) stays out of the image's code, and the reads together stay small.
@@ -902,31 +880,50 @@ TEST_CASE("carried ranged: a certificate table of 17 PKCS#7 entries yields the f
     CHECK(tree.reads_at(img.blob_offs[16]) == 0);
 }
 
-TEST_CASE("carried ranged: the objects of every signature region together are at most kMaxCertsPerContainer",
+/// A SignedData of `n` distinct synthetic certificates (serials `first` to `first + n - 1`) and no signer: what a real
+/// parser of the image's regions reads, and charges to the image's budget one certificate at a time.
+Bytes certs_blob(std::size_t n, std::size_t first = 0) {
+    cmsfx::SdSpec sd;
+    sd.econtent_type = "1.3.6.1.4.1.311.2.1.4"; // SPC indirect data
+    sd.econtent = cmsfx::bytes("indirect-data-content");
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t serial = first + i;
+        cmsfx::CertSpec c;
+        c.issuer = "Region CA";
+        c.subject = "Region leaf";
+        c.serial = {0x01, static_cast<unsigned char>(serial >> 16), static_cast<unsigned char>(serial >> 8),
+                    static_cast<unsigned char>(serial)};
+        sd.certs.push_back(cmsfx::certificate(c));
+    }
+    return text_of(cmsfx::signed_data(sd));
+}
+
+TEST_CASE("carried ranged: the certificates of every signature region together are the one cap of the image's budget",
           "[certificates_carried][ranged][cert_bounds]") {
-    constexpr std::size_t kCap = cd::kMaxCertsPerContainer;
-    const auto blob = [](std::size_t i) { return kBlob + std::to_string(i); };
+    constexpr std::size_t kCap = sc::kMaxCertsPerSource;
     Tree tree;
-    SECTION("two regions that fill the bound exactly are complete") {
-        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+    SECTION("two regions that fill the cap exactly are complete") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2, kCap / 2)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
+        CHECK_FALSE(has_gap(w, "partial", "resource_exhausted"));
         CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
     }
-    SECTION("a region that would pass the bound keeps what fits and is partial walk_budget") {
-        const Image img = build_pe_blobs({blob(0), blob(1)}, 1024);
+    SECTION("a region that would pass the cap keeps what fits and is partial resource_exhausted") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2 + 1, kCap / 2)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2 + 1));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
-        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(has_gap(w, "partial", "resource_exhausted"));
+        CHECK_FALSE(has_gap(w, "partial", "walk_budget"));
     }
-    SECTION("a region after the bound is reached is never read") {
-        const Image img = build_pe_blobs({blob(0), blob(1), blob(2)}, 1024);
+    SECTION("a region after the cap is reached is never read") {
+        const Image img = build_pe_blobs({certs_blob(kCap / 2), certs_blob(kCap / 2 + 1, kCap / 2), certs_blob(1, kCap + 1)}, 1024);
         tree.files["/r/app.exe"] = img.bytes;
-        const Walked w = walk_root_parsed(tree, many_objects_parser(kCap / 2));
+        const Walked w = walk_scan(tree);
         CHECK(w.items.size() == kCap);
-        CHECK(has_gap(w, "partial", "walk_budget"));
+        CHECK(has_gap(w, "partial", "resource_exhausted"));
         CHECK(tree.reads_at(img.blob_offs[1]) == 2);
         CHECK(tree.reads_at(img.blob_offs[2]) == 0);
     }
@@ -941,7 +938,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         c.bytes = yuzu::shared::SecretBytes(n, 'x');
         return c;
     };
-    leg.now = [] { return std::chrono::steady_clock::time_point{}; };
+    leg.fs.now = [] { return std::chrono::steady_clock::time_point{}; };
     const std::string path = "/r/app.exe";
     const cd::rd::FileStamp stamp{};
     const auto deadline = std::chrono::steady_clock::time_point::max();
@@ -956,8 +953,8 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK(r.stop() == cd::detail::RangeStop::budget);
         CHECK(refused.empty());
         const cd::SourceStatus gap = cd::detail::range_gap(r);
-        CHECK(gap.state == "partial");
-        CHECK(gap.reason == "walk_budget");
+        CHECK(gap.state == cd::CoverageState::partial);
+        CHECK(gap.reason.view() == "walk_budget");
     }
     SECTION("bytes: one read past what is left is refused whole, whatever came before") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
@@ -972,7 +969,7 @@ TEST_CASE("carried ranged: one image's reads share a running budget of 16 MiB an
         CHECK(r.stop() == cd::detail::RangeStop::none);
         CHECK_FALSE(r.read_into(4096, 1, out));
         CHECK(r.stop() == cd::detail::RangeStop::budget);
-        CHECK(cd::detail::range_gap(r).reason == "walk_budget");
+        CHECK(cd::detail::range_gap(r).reason.view() == "walk_budget");
     }
     SECTION("once a read ended short every later read answers nothing") {
         cd::detail::RangeReader r(leg, path, stamp, deadline);
@@ -1030,7 +1027,7 @@ TEST_CASE("carried ranged: every exit of a ranged read wipes the blocks it held"
             blocks.push_back(c.bytes.data());
             return c;
         };
-        leg.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
+        leg.fs.now = [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds(1); };
         e.shape(leg);
         const std::string path = "/r/app.exe";
         {
@@ -1069,7 +1066,7 @@ TEST_CASE("carried ranged: a second region that cannot be read, and a parser tha
     // the blocks the parser sees: the region's own block (a view of it is what the parser gets) and the block of the object it makes
     std::vector<const void*> blocks;
     bool throws = false;
-    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob) {
+    const cd::SignatureParser parser = [&blocks, &throws](const std::string&, cd::BinaryFormat, std::string_view blob, yuzu::shared::cert::Budget&) {
         blocks.push_back(blob.data());
         cd::ParsedFile out;
         cd::FileObject o;
@@ -1238,13 +1235,13 @@ TEST_CASE("carried sniff: a PE and a Mach-O image are images and never a hit for
     CHECK_FALSE(scan::sniff_hit(java_class));
 }
 
-TEST_CASE("carried sniff: an image under the name of a certificate file is unsupported, and a text file named like an image says nothing",
+TEST_CASE("carried sniff: an image under the name of a certificate file is a format_unsupported gap, and a text file named like an image says nothing",
           "[certificates_carried][sniff]") {
     const Image pe = build_pe(kBlob, 1024);
     Bytes held = pe.bytes;
     const cd::ParsedFile parsed = scan::parse_scan_file("odd.pem", held);
     CHECK(parsed.objects.empty());
-    CHECK(has_gap(parsed.gaps, "unsupported", "format_unsupported"));
+    CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     Tree tree;
     tree.files["/r/notes.exe"] = "just text, no image";
     const Walked w = walk_scan(tree);
@@ -1302,12 +1299,14 @@ TEST_CASE("carried roles: the zero padding of a PE table entry is not read as a 
     }
     SECTION("a Mach-O blob is read as it is: one trailing zero byte is still the gap") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob);
+        auto budget = yuzu::shared::cert::production_budget({});
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::macho, blob, budget);
         CHECK(has_gap(parsed.gaps, "partial", "format_unsupported"));
     }
     SECTION("the same one byte after a PE blob is not") {
         std::string blob = pki.blob + Bytes(1, '\0');
-        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob);
+        auto budget = yuzu::shared::cert::production_budget({});
+        const cd::ParsedFile parsed = scan::signature_parser()("", cd::BinaryFormat::pe, blob, budget);
         CHECK(parsed.gaps.empty());
         CHECK(parsed.objects.size() == 4);
     }
@@ -1596,11 +1595,17 @@ TEST_CASE("carried jwk: a key or an x5c entry that did not read is partial forma
     CHECK(has_gap(bad_x5c, "partial", "format_unsupported"));
     CHECK(bad_x5c.items.size() == 2); // the key and the certificate that read
 
-    Tree skipped; // the control: kty oct is the documented skip and reads complete
+    Tree skipped; // kty oct is no key this build reads: the entry is reported and the rest of the file is read
     skipped.files["/r/oct.jwks"] = jwks_of({oct, ed_jwk()});
-    const Walked clean = walk_scan(skipped);
-    CHECK(clean.gaps.empty());
-    CHECK(clean.items.size() == 1);
+    const Walked left_out = walk_scan(skipped);
+    CHECK(has_gap(left_out, "partial", "format_unsupported"));
+    CHECK(left_out.items.size() == 1);
+
+    Tree held; // the certificates an entry with no usable key holds are read
+    held.files["/r/oct_chain.jwks"] = jwks_of({"{" + member("kty", "oct") + ",\"x5c\":[" + q(kCertB64) + "]}", ed_jwk()});
+    const Walked with_chain = walk_scan(held);
+    CHECK(has_gap(with_chain, "partial", "format_unsupported"));
+    CHECK(with_chain.items.size() == 2); // the Ed25519 key and the certificate
 }
 
 TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", "[certificates_carried][jwk]") {
@@ -1608,7 +1613,7 @@ TEST_CASE("carried jwk: a file under a JWK name that is no JWK is unsupported", 
     tree.files["/r/not.jwk"] = "this is not json";
     const Walked w = walk_scan(tree);
     CHECK(w.items.empty());
-    CHECK(has_gap(w, "unsupported", "format_unsupported"));
+    CHECK(has_gap(w, "partial", "format_unsupported"));
 }
 
 // ---- profiles ----
@@ -1734,7 +1739,7 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
         tree.files["/r/bin.mobileconfig"] = Bytes("bplist00", 8) + Bytes(64, '\0');
         const Walked w = walk_scan(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
     }
     SECTION("DER that is no SignedData") {
         tree.files["/r/bad.mobileprovision"] = Bytes("\x30\x03\x02\x01\x01", 5);
@@ -1756,7 +1761,7 @@ TEST_CASE("carried profile: a binary property list is unsupported, and a SignedD
         tree.files["/r/text.mobileconfig"] = "not a property list";
         const Walked w = walk_scan(tree);
         CHECK(w.items.empty());
-        CHECK(has_gap(w, "unsupported", "format_unsupported"));
+        CHECK(has_gap(w, "partial", "format_unsupported"));
     }
 }
 
@@ -1775,7 +1780,6 @@ TEST_CASE("carried profile: a property list over 1 MiB is partial format_unsuppo
     const Walked past = walk_scan(over);
     CHECK(past.items.empty());
     CHECK(has_gap(past, "partial", "format_unsupported"));
-    CHECK_FALSE(has_gap(past, "unsupported", "format_unsupported"));
 }
 
 TEST_CASE("carried profile: a payload that is no certificate is a gap, never a silent miss", "[certificates_carried][profile]") {
@@ -2192,6 +2196,28 @@ TEST_CASE("carried layers: a metadata read the stop cuts is delivered as stopped
     CHECK(whole.bytes == tree.files[file]);
 }
 
+TEST_CASE("carried layers: a metadata read the pace cut is delivered as stopped, never as a failed read",
+          "[certificates_carried][layers]") {
+    const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
+    const std::string body = "{\"Repositories\":{}}" + std::string(cd::kFileChunkBytes + cd::kFileChunkBytes / 2, ' ');
+    // the pace sleeps past the action's deadline: the stop is up when it returns, and the paced read answers `busy` at once
+    const auto run = [&](std::size_t pace_at) {
+        Tree tree;
+        as_root(tree);
+        tree.files[file] = body;
+        bool stop_now = false;
+        std::size_t paces = 0;
+        cd::FileLeg raw = tree.leg();
+        raw.stop = [&stop_now] { return stop_now; };
+        const cd::FileLeg leg = cd::paced(raw, [&] { stop_now = ++paces == pace_at; });
+        const layers::StoreFs fs = scan::layer_store_fs(leg, [&stop_now] { return stop_now; });
+        return fs.read_small(file, layers::kMaxReadBytes, layers::kMaxStoreMetaBytes).state;
+    };
+    CHECK(run(1) == layers::ReadState::stopped); // the first chunk call of the first read
+    CHECK(run(3) == layers::ReadState::stopped); // the first chunk call of the second read, which compares the file
+    CHECK(run(0) == layers::ReadState::ok);      // the control: the pace never cuts
+}
+
 TEST_CASE("carried layers: a metadata file of several chunk calls is read twice and compared (ADR-3010 D10f)",
           "[certificates_carried][layers]") {
     const std::string file = "/var/lib/docker/image/overlay2/repositories.json";
@@ -2456,7 +2482,7 @@ TEST_CASE("carried layers: a metadata file that changed between its two reads is
     const Walked changed = walk_store(tree);
     CHECK(first_chunks >= 2);
     CHECK(std::ranges::any_of(changed.gaps, [](const cd::SourceStatus& g) {
-        return g.state == "partial" && g.reason == "store_changed_during_read";
+        return g.state == cd::CoverageState::partial && g.reason.view() == "store_changed_during_read";
     }));
     // the file is not used: no tag reaches a layer, and the layers the rest of the metadata names are still read
     for (const cd::Item& item : changed.items)
@@ -2749,9 +2775,9 @@ TEST_CASE("carried layers: the container stores are one row of their own on macO
     CHECK(source.kind == "file");
     const cd::Chunk chunk = source.read("", 256, 1u << 20);
     CHECK_FALSE(chunk.ok);
-    CHECK(chunk.failure.state == "unsupported");
-    CHECK(chunk.failure.reason == "not_supported_here");
-    CHECK(cd::known_reason(chunk.failure.reason));
+    CHECK(chunk.failure.state == cd::CoverageState::unsupported);
+    CHECK(chunk.failure.reason.view() == "not_supported_here");
+    CHECK(cd::known_reason(chunk.failure.reason.view()));
     std::vector<cd::Source> plan;
     plan.push_back(source);
     CHECK(coverage_row_has(rows_of(std::move(plan)), "|scan:container_layers|file|unsupported|not_supported_here|"));

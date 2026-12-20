@@ -5,8 +5,9 @@ server authenticates, and which request definitions (from the shipped packs,
 [`outbound-pack-format.md`](outbound-pack-format.md)) may use it. The server stores connections in
 Postgres (schema `outbound_connection_store`, [ADR-0077](adr/0077-outbound-connection-store.md)).
 
-Nothing sends a request yet, and there is no REST, MCP or dashboard surface to create or read a
-connection yet. The store, its rules and its place in the server start are what exists today.
+Nothing sends a request yet; queued requests are described in
+[`outbound-requests.md`](outbound-requests.md). Connections are administered over REST, and read over MCP
+([user manual](user-manual/outbound-connections.md)); there is no dashboard page.
 
 ## Fields
 
@@ -27,8 +28,11 @@ definition is refused. The store holds at most 1000 connections.
 Each connection has a revision. An update states the revision it read and is refused as `changed`
 when another update has committed since. Pausing does not move it.
 
-The allowed list and the pause flag are stored data. Nothing in this release checks either when a
-request is sent, because nothing sends a request.
+The allowed list and the pause flag are stored data. The sender checks both on the claimed request,
+on one snapshot of the row: a paused connection holds its requests and its credential is not opened,
+and a definition the connection does not allow ends the request ([outbound
+sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing submits a request yet, so nothing
+is sent.
 
 ## Destination rules
 
@@ -41,9 +45,11 @@ The destination must be a public address:
   non-global addresses are refused, including the IPv4-mapped, NAT64 and 6to4 forms of them.
 - A numeric spelling that the operating system would read as an address (`2852039166`, `127.1`,
   `0xa9fea9fe`) is refused.
-- A DNS name is not looked up when the connection is written, and nothing vets one yet. The tier of
-  a connection (`DestinationPolicy::public_only`) is the one a sender must vet every resolved
-  address under, refusing a name with any non-public answer.
+- The store does not look a DNS name up. The REST surface does when it creates a connection or
+  changes its host, and refuses a name with any non-public answer or none
+  ([user manual](user-manual/outbound-connections.md#the-host-check)). That check is advisory: the
+  tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
+  resolved address under, at send time.
 
 There is no way to approve a private network. There is no proxy support.
 
@@ -69,7 +75,9 @@ and secret to 3066 bytes together.
 
 The sealed value also carries the destination it was stored for: host, port, path prefix,
 authentication and key header, so that a sender can refuse a row that was changed directly in the
-database. This release opens no credential and makes no such check. So that the sealed destination
+database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
+destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
+(the connection id only) and counted, and the request ends `dead`. So that the sealed destination
 is the row's own, **a change to any of those five needs the credential again** (a change to `none`
 drops the credential). A change to the allowed list alone keeps the stored one.
 
@@ -77,8 +85,11 @@ A credential is written under the same database lock a KEK rotation or re-wrap h
 starts while one is running is refused at once with `store_unavailable`; nothing is stored, and it
 can be retried when the operation is over. A rotation or re-wrap asked for while a credential is
 being written is answered busy (`409`), and the KEK status shows the lock as held for that moment.
-A writer whose transaction goes idle is cut off after 15 seconds, which releases the lock. This
-covers the server process that runs the rotation; another server process keeps its own view of the
+A credential write that waits for another write (the lock that makes creates take turns, or the
+row it changes) gives up after 2 seconds with `store_unavailable`, so a waiting write cannot keep a
+rotation or re-wrap answered busy. A writer whose transaction goes idle is cut off after 15
+seconds, or after the connection's own idle-in-transaction setting when that is shorter; either
+releases the lock. This covers the server process that runs the rotation; another server process keeps its own view of the
 key versions.
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
@@ -88,8 +99,8 @@ from starting.
 
 ## Start-up and observability
 
-The server refuses to start if it cannot open the schema, register the credential column or
-initialise the secret codec. `/healthz` and `/readyz` report the store as
+The server refuses to start if it cannot open the schema, read both of its tables with every column
+it uses, register the credential column or initialise the secret codec. `/health` and `/readyz` report the store as
 `outbound_connection_store`. A failed read is counted in
 `yuzu_server_outbound_connection_read_degrade_total{reason}`. The store's secret codec is wired to
 the same audit event and counter as the other secret stores

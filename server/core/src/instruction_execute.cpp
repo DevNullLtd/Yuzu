@@ -21,7 +21,9 @@ namespace yuzu::server::instruction_execute {
 
 namespace {
 
-constexpr int kRetryAfterMs = 5000;
+// The shared retry hint (`dispatch_zero_reach.hpp`): a retryable denial and every other retryable
+// answer here carry the same 5 s.
+constexpr int kRetryAfterMs = static_cast<int>(kRetryableDenialRetryAfterMs);
 
 /// A kMisconfigured, kClassifierUnavailable or kApprovalUnavailable refusal is a SERVER defect (a
 /// required port was never wired at boot): it does not clear by itself, so it carries NO retry
@@ -140,6 +142,11 @@ Refusal dispatch_denied_refusal(const Ports& ports, const InstructionDefinition&
     std::string reason(detail::to_string(denial.reason));
     bump(ports, "yuzu_server_dispatch_denied_total", {{"reason", reason}});
     Refusal r = make_refusal(RefusalKind::kDispatchDenied, std::move(reason), {});
+    // The hint follows the refusal's class, as the send-time answer does: a failed read
+    // (`secret_unavailable`, `four_eyes_state_unknown`) is retryable and carries it; a refusal
+    // no retry can lift carries none.
+    if (zero_reach_denial(denial.reason).retryable)
+        r.retry_after_ms = kRetryAfterMs;
     r.denial = denial;
     r.plugin = def.plugin;
     r.action = def.action;
@@ -935,7 +942,7 @@ Outcome dispatch_stage(Ctx& c, Plan plan) {
         // mistake or a failed read (ADR-3011) takes the shared message and remediation.
         if (o.denied) {
             z.denial = o.denied;
-            if (zero_reach_denial(o.denied->reason).cls != DispatchDenialClass::kPermissionDenied) {
+            if (!is_grant_verdict(o.denied->reason)) {
                 const auto text = describe_dispatch_denial(o.denied->reason, def.plugin, def.action,
                                                            *o.denied, DenialSurface::kRest);
                 z.message = text.message;

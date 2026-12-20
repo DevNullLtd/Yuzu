@@ -28,7 +28,9 @@
 #include <CLI/CLI.hpp>
 
 #include "oidc_egress_policy.hpp"
+#include "response_rows_floor.hpp" // --response-max-rows-per-agent below one certificate slice (#9407)
 #include "secret_file.hpp"        // --postgres-dsn-file / --oidc-client-secret-file (#5272)
+#include "server_four_eyes_options.hpp"
 #include "server_gateway_peer_options.hpp"
 #include "server_guardian_reconcile_options.hpp"
 #include "server_ota_options.hpp"
@@ -542,6 +544,11 @@ int main(int argc, char* argv[]) {
     // combination may boot) is made in ServerImpl::run() after certificate bootstrap.
     register_gateway_peer_options(app, cfg);
 
+    // Four-eyes (two-person integrity) P1, ADR-1009: the preview flag and the acknowledge-disable
+    // option. Registered from server_four_eyes_options.hpp so names, env spellings and defaults
+    // are pinned by test_four_eyes_state.cpp. The boot decision is FourEyesState::boot.
+    register_four_eyes_options(app, cfg);
+
     // WP01: proof of identity when an already-enrolled agent id re-registers
     // (agent_reregistration_gate.hpp). Default `audit` for one release: decide and count, admit as
     // before; `enforce` refuses an unproven re-registration; `off` is the pre-WP01 behaviour. An
@@ -575,7 +582,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
                    "stepped-up (default: 300). A value <= 0 disables the stale-proof "
-                   "requirement on the 41 ordinary step-up routes only: a stale or absent proof "
+                   "requirement on the 46 ordinary step-up routes only: a stale or absent proof "
                    "is neither refused nor recorded, SAML sessions pass, and the auth store is "
                    "not read; engine denials and unwired-store refusals still apply and are "
                    "recorded. Two route classes are NOT switched off by <= 0: approval "
@@ -1259,6 +1266,11 @@ int main(int argc, char* argv[]) {
                      supplied - accepted, supplied);
     }
 
+    if (const std::string rows_floor_warning =
+            yuzu::server::response_rows_floor_warning(cfg.response_max_rows_per_agent);
+        !rows_floor_warning.empty())
+        spdlog::warn("{}", rows_floor_warning);
+
     // ── MFA enforcement mode advisory ──
     // Surface the active enforcement mode once at startup so an auditor
     // reading the boot log can confirm the deployment's posture (SOC 2
@@ -1355,9 +1367,9 @@ int main(int argc, char* argv[]) {
     // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 41 ordinary "
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 46 ordinary "
             "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
-            "routes keep their own 300 s window). On those 41 a stale or absent proof is neither "
+            "routes keep their own 300 s window). On those 46 a stale or absent proof is neither "
             "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
             "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
             "store is not read. Engine-principal denials and unwired-auth-store refusals still "
