@@ -562,4 +562,101 @@ TEST_CASE("macos plist: a document of the wrong shape", "[disk_actions][macos_pl
     REQUIRE_FALSE(containers.has_value());
     CHECK(containers.error() == "shape_unrecognised");
 }
+namespace {
+
+/// A one-disk list whose single partition holds `member`, and a one-disk list whose disk holds
+/// `disk_member` in place of its Partitions array.
+std::string list_with_partition(std::string_view member) {
+    return "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict>"
+           "<key>DeviceIdentifier</key><string>disk0</string><key>Partitions</key><array><dict>" +
+           std::string{member} + "</dict></array></dict></array></dict></plist>";
+}
+
+std::string list_with_disk_member(std::string_view disk_member) {
+    return "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict>"
+           "<key>DeviceIdentifier</key><string>disk0</string>" +
+           std::string{disk_member} + "</dict></array></dict></plist>";
+}
+
+} // namespace
+
+TEST_CASE("macos plist: each wrong-typed member of a partition rejects the document",
+          "[disk_actions][macos_plist]") {
+    struct Case {
+        const char* name;
+        std::string bytes;
+    };
+    const Case cases[] = {
+        {"DeviceIdentifier not a string", list_with_partition("<key>DeviceIdentifier</key><integer>1</integer>")},
+        {"Content not a string", list_with_partition("<key>Content</key><array/>")},
+        {"MountPoint not a string", list_with_partition("<key>MountPoint</key><true/>")},
+        {"Size is a string", list_with_partition("<key>Size</key><string>1</string>")},
+        {"Size is negative", list_with_partition("<key>Size</key><integer>-1</integer>")},
+        {"Size is not integral", list_with_partition("<key>Size</key><real>1.5</real>")},
+        {"Partitions not an array", list_with_disk_member("<key>Partitions</key><string>x</string>")},
+        {"a Partitions entry not a dict", list_with_disk_member("<key>Partitions</key><array><string>x</string></array>")},
+        {"disk DeviceIdentifier not a string", "<plist version=\"1.0\"><dict><key>AllDisksAndPartitions</key><array><dict><key>DeviceIdentifier</key><integer>1</integer></dict></array></dict></plist>"},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.name);
+        const auto disks = macos::parse_physical_disks(c.bytes);
+        REQUIRE_FALSE(disks.has_value());
+        CHECK(disks.error() == "shape_unrecognised");
+    }
+}
+
+TEST_CASE("macos plist: a disk with no Partitions key is a disk with no partitions",
+          "[disk_actions][macos_plist]") {
+    const auto disks = macos::parse_physical_disks(list_with_disk_member(""));
+    REQUIRE(disks.has_value());
+    REQUIRE(disks->size() == 1);
+    CHECK((*disks)[0].id == "disk0");
+    CHECK((*disks)[0].partitions.empty());
+}
+
+TEST_CASE("macos plist: a size at the top of the signed range is read, one past it is refused",
+          "[disk_actions][macos_plist]") {
+    const auto at_limit = macos::parse_physical_disks(
+        list_with_partition("<key>Size</key><integer>9223372036854775807</integer>"));
+    REQUIRE(at_limit.has_value());
+    CHECK((*at_limit)[0].partitions[0].size == 9223372036854775807ULL);
+    const auto past = macos::parse_physical_disks(
+        list_with_partition("<key>Size</key><integer>9223372036854775808</integer>"));
+    REQUIRE_FALSE(past.has_value());
+    CHECK(past.error() == "shape_unrecognised");
+}
+
+TEST_CASE("macos plist: the fixture bytes through the runner mapping give the exact rows",
+          "[disk_actions][macos_plist]") {
+    yuzu::agent::SubprocessResult run;
+    run.termination_reason = yuzu::agent::TerminationReason::exited;
+    run.tool_ran = true;
+    run.exit_code = 0;
+    run.output = kListPlist;
+    const auto disks = macos::diskutil_run_result(run, "macos:diskutil_list:",
+                                                  macos::parse_physical_disks);
+    REQUIRE(disks.has_value());
+    const auto r = build_partitions_report(*disks, "");
+    CHECK(r.status_row == kStatusPartitionsOk);
+    REQUIRE(r.data_rows.size() == 2);
+    CHECK(r.data_rows[0] == "partition|disk0|disk0s1|524288000|Apple_APFS_ISC|-|diskutil");
+    CHECK(r.data_rows[1] == "partition|disk0|disk0s2|-|EFI|/Volumes/EFI|diskutil");
+}
+
+TEST_CASE("macos plist: a deadline run never reaches the parser and gives the bounded token",
+          "[disk_actions][macos_plist]") {
+    yuzu::agent::SubprocessResult run;
+    run.termination_reason = yuzu::agent::TerminationReason::deadline;
+    run.output = kListPlist;
+    int parsed = 0;
+    const auto disks = macos::diskutil_run_result(
+        run, "macos:diskutil_list:",
+        [&](std::string_view bytes) {
+            ++parsed;
+            return macos::parse_physical_disks(bytes);
+        });
+    REQUIRE_FALSE(disks.has_value());
+    CHECK(disks.error() == "macos:diskutil_list:deadline_exceeded");
+    CHECK(parsed == 0);
+}
 #endif // __APPLE__
