@@ -213,10 +213,12 @@ def build_and_run(build, args, work, name, target, patches, cache):
                 f.result()
             except CompileFailed as e:
                 text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", e.stderr)
-                header = Path(target).name if target else ""
-                if (e.rel in TESTS and header.endswith(".hpp") and header in text
-                        and re.search(r"static assertion failed|static_assert", text)):
-                    raise Killed(f"compile: static_assert in {header}") from e
+                # the failing static_assert may sit in a header that cross-checks the patched
+                # one (a mutated step-up table trips the MCP twin table's assert), so take the
+                # header named on the `static assertion failed` line itself
+                hit = re.search(r"([\w.-]+\.hpp):\d+:\d+: error: static assertion failed", text)
+                if target and e.rel in TESTS and hit:
+                    raise Killed(f"compile: static_assert in {hit.group(1)}") from e
                 raise
     if target is None:
         cache.update(dict(zip(SOURCES + TESTS, objects)))
