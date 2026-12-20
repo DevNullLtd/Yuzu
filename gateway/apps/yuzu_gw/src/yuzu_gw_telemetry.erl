@@ -1213,8 +1213,8 @@ metric_specs() ->
                    "node holds no live session for the agent), which it does not: the row is kept "
                    "and deleted only after 120 seconds without a session, and stale (the signal "
                    "reached a streaming session after its row had moved on: the row no longer "
-                   "names that hold or ask), which is dropped because the row's current signal "
-                   "is sent in its place"}]},
+                   "names that hold or ask), which is dropped: a later tick sends the row's "
+                   "current signal, if the row still exists"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_replies_dropped_total},
             {labels, []},
