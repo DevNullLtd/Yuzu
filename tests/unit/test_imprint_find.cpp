@@ -835,6 +835,25 @@ TEST_CASE("imprint status: a switch that is off reads partial with off=1 and the
     CHECK(state.whole_device);
 }
 
+TEST_CASE("imprint answer state: a store with no volume reads as the whole device in a find and a status answer",
+          "[imprint][find][state]") {
+    AnswerSnapshot none; // a fresh store: no volume, so nothing is covered
+    none.matches = {{}};
+    CHECK(remainder_rows(none, shown_volumes(none.volumes)).whole_device);
+    const auto found_none = answer_find(request_of({1}), none, kNothingExcluded);
+    CHECK(found_none.rows[found_none.rows.size() - 2] == "coverage|partial|no_volume=1");
+    const auto find_state = answer_state(found_none.rows);
+    CHECK(find_state.known);
+    CHECK(find_state.whole_device);
+    CHECK_FALSE(find_state.absent_is_certain());
+    const auto status = answer_status(none, facts_of(), kFold);
+    const auto status_state = answer_state(status.rows);
+    CHECK(status_state.known);
+    CHECK(status_state.whole_device);
+    // a volume that is shown, and the switch on, leave the remainder to the gap rows
+    CHECK_FALSE(answer_state(whole_answer()).whole_device);
+}
+
 TEST_CASE("imprint status: an excluded directory no walk has reached is named, one that has is not",
           "[imprint][find][status]") {
     auto snap = snapshot_of({{in_state("/a", VolumeState::current), {}}});

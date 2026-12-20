@@ -216,7 +216,7 @@ struct TrailerCount {
 struct Remainder {
     std::vector<std::string> rows;
     int64_t dropped{0};       ///< stored rows folded into a volume-wide row, in no row of their own
-    bool whole_device{false}; ///< a volume was not shown, so no scope names what that volume leaves out
+    bool whole_device{false}; ///< no volume is shown (none is stored, or one was dropped): no scope names what is left out
 };
 
 /// The reason a stored coverage row has. A kind this build does not know reads `failed`, which is in the
@@ -243,7 +243,7 @@ struct Remainder {
 /// line, folds to one volume-wide `folded` row, counted in `dropped`.
 [[nodiscard]] inline Remainder remainder_rows(const AnswerSnapshot& snap, const ShownVolumes& shown) {
     Remainder out;
-    out.whole_device = shown.dropped > 0;
+    out.whole_device = shown.dropped > 0 || shown.shown.empty();
     const std::size_t share = shown.shown.empty() ? 0 : std::max<std::size_t>(1, kMaxGapRows / shown.shown.size());
     const bool pending = snap.facts.counted[static_cast<std::size_t>(Reason::pending)] > 0;
     for (const auto i : shown.shown) {
@@ -373,10 +373,10 @@ struct AnswerState {
 
 namespace detail {
 
-[[nodiscard]] inline std::vector<std::string_view> split_fields(std::string_view line) {
+[[nodiscard]] inline std::vector<std::string_view> split_fields(std::string_view line, char separator = '|') {
     std::vector<std::string_view> out;
     for (std::size_t from = 0;;) {
-        const auto cut = line.find('|', from);
+        const auto cut = line.find(separator, from);
         out.push_back(line.substr(from, cut == std::string_view::npos ? cut : cut - from));
         if (cut == std::string_view::npos)
             return out;
@@ -433,7 +433,10 @@ namespace detail {
             if (f.size() != 3 || (f[1] != "complete" && f[1] != "partial"))
                 return out;
             out.complete = f[1] == "complete";
-            out.whole_device = out.whole_device || f[2] == "off=1" || f[2].find(",off=1") != std::string_view::npos;
+            // `off=1`: the index is inert. `no_volume=1`: no volume is indexed, so nothing has verified coverage.
+            const auto reasons = detail::split_fields(f[2], ',');
+            const auto names = [&reasons](std::string_view token) { return std::ranges::find(reasons, token) != reasons.end(); };
+            out.whole_device = out.whole_device || names("off=1") || names("no_volume=1");
         } else if (f[0] == "volumes_dropped") {
             out.whole_device = out.whole_device || f.size() != 2 || detail::whole_number(f[1]).value_or(1) > 0;
         }
