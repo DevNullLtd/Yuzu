@@ -342,8 +342,9 @@ static_assert(kChainCauseCount == 14);
 /// `install_failed` are not of this kind and repair every time, see the body) is not expected to
 /// clear on a retry, so re-arming it every interval would only cost K-1 opens and registrations on
 /// an audited subtree each time; it repairs once, while `warned` (the watch's ChainPartial warn has
-/// been claimed for logging, `RegWatch::chain_partial_warned`) is still false, because the
-/// establishment's own warn is destroyed unread and the repair's install is what stages the line
+/// been claimed for logging, `RegWatch::chain_partial_warned`) is still false, because the warn of
+/// the establishment inside watch() itself is destroyed unread (a later, sweeper-side establishment
+/// claims its own) and the repair's install is what stages the line
 /// that logs it. The cost of that choice: once warned, a permanent partial chain is NOT
 /// re-attempted by a periodic verification, so a cause that later clears (an ACL loosened, an
 /// ancestor reappearing) is picked up only by what else re-arms the chain: an event verification

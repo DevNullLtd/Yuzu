@@ -35509,7 +35509,14 @@ TEST_CASE("Registry chain (real mechanism): a complete chain ends a partial epis
     REQUIRE(quiesced(h));
     const auto c00 = h.counters();
     CHECK(c00.chain_partial_now == 1);
-    CHECK(c00.warns_claimed_chain_partial == 0); // the establishment's warn was never logged
+    // The establishment's warn was never logged. A shared-node signal during the set-up earns an
+    // event verification whose install claims a warn of its own, so the exact count needs the
+    // quiet check (against the mechanism's creation).
+    if (chain_quiet_since_creation(c00)) {
+        CHECK(c00.warns_claimed_chain_partial == 0);
+    } else {
+        chain_exact_counts_skipped("episode end set-up: a shared-node signal arrived");
+    }
     // Episode one: the first periodic verification repairs once and the warn is claimed.
     h.apply(ctl(20ms));
     REQUIRE(eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
@@ -35571,17 +35578,28 @@ TEST_CASE(
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
     st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
-    RegVerifyHarness h({rig.path}, chain_controls(60s, st)); // the default hold-off
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.warn_holdoff = std::chrono::hours{1}; // stated here, not the production default constant
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(60s));
     REQUIRE(quiesced(h));
     CHECK(h.counters().chain_partial_now == 1);
     // Episode one: the claim is the first of its kind on this watch, so it is not held off.
-    h.apply(chain_controls(20ms, st));
+    h.apply(ctl(20ms));
     REQUIRE(eventually([&] { return h.counters().warns_claimed_chain_partial >= 1; }, kDeafBound));
-    h.apply(chain_controls(60s, st));
+    h.apply(ctl(60s));
     REQUIRE(quiesced(h));
     const auto c1 = h.counters();
     CHECK(c1.warns_claimed_chain_partial == 1);
-    CHECK(c1.warns_suppressed_holdoff == 0);
+    // A shared-node signal during the set-up can earn a second, held-off line: the exact count
+    // needs the quiet check.
+    if (chain_quiet_since_creation(c1)) {
+        CHECK(c1.warns_suppressed_holdoff == 0);
+    } else {
+        chain_exact_counts_skipped("hold-off episode one: a shared-node signal arrived");
+    }
     // A complete chain ends the episode.
     st->clear_injections();
     REQUIRE(rig.write_target(1));
@@ -35596,12 +35614,13 @@ TEST_CASE(
     CHECK(c2.warns_claimed_chain_partial == 1); // no second line inside the hold-off
     CHECK(c2.chain_partial_now == 1);
     // With the flag clear every periodic verification wants the chain: at least three more repairs
-    // over at least three checks, each staging and having its claim refused.
+    // over at least four checks (one more than the repairs asserted, as a margin), each staging
+    // and having its claim refused.
     const auto before = h.counters();
-    h.apply(chain_controls(20ms, st));
-    REQUIRE(eventually([&] { return h.counters().verify_launched >= before.verify_launched + 3; },
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= before.verify_launched + 4; },
                        kDeafBound));
-    h.apply(chain_controls(60s, st));
+    h.apply(ctl(60s));
     REQUIRE(quiesced(h));
     const auto c3 = h.counters();
     CHECK(c3.warns_claimed_chain_partial == 1);

@@ -179,21 +179,24 @@
  *     so 60 checks per cell; a record is a Security-log record 4656, 4658, 4663 or 4690
  *     that names the probe's own process as ProcessId, SourceProcessId or TargetProcessId):
  *     records per verification, with Registry auditing alone / with Handle Manipulation also
- *     on, before (plain dev, the merge of PR #10632) then after this fix. Periodic check of a
- *     healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of an Ancestor-mode watch
+ *     on, before (the code before #9604, the merge of PR #10632) then after this fix. Periodic
+ *     check of a healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of an Ancestor-mode
+ *     watch
  *     (target absent, holding the nearest existing ancestor): 7.00 / 38.60 then 0.00 / 7.60.
  *     Of a watch whose chain is partial (a denied ancestor), a periodic check that
- *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60 (on plain dev before #9604 every check
+ *     repairs the chain: 7.00 / 39.60 then 6.00 / 38.60 (on the code before #9604 every check
  *     of a partial chain repaired it), because the repair path reinstalls the chain. A periodic
  *     check now repairs a partial chain at every check for a transient cause (budget, exhausted,
  *     no_wait) and for a stale or install_failed chain, and for a permanent cause only while the
  *     watch's warn is unclaimed (periodic_wants_chain), so once, at the first check. Measured on
- *     the same box (one run, 46 s observed): 6 records at that check and 0 at every later check
- *     with Registry auditing alone, 38.6 and then 7.6 with Handle Manipulation also on, the later
- *     figures equal to a healthy watch's; the every-check cases are by construction from the
- *     code, not measured. CONSEQUENCE: after that one repair a periodic check does not retry a
+ *     the same box (one run, 46 s observed): 6 records at that check (repair count inferred) and
+ *     0 at every later check with Registry auditing alone, 38.6 and then 7.6 with Handle
+ *     Manipulation also on, the later figures equal to a healthy watch's; the every-check cases
+ *     are by construction from the code, not measured. CONSEQUENCE: after that one repair a
+ *     periodic check does not retry a
  *     permanent partial chain: loosening the ancestor's ACL is noticed only by an event
- *     verification, a fire, a retry, a shelter move or an agent restart (see
+ *     verification, a fire of the watched key, the retry after a fault, a move of the shelter,
+ *     a fresh watch (the rule pushed again) or an agent restart (see
  *     docs/user-manual/guaranteed-state.md, which also states the hold-off corner). Event
  *     verification of the
  *     chain under sibling churn (all 60 resolved "same" and reinstalled the chain at depth 8):
@@ -272,8 +275,9 @@
  *     partial or empty chain settles a decided harvest, and a periodic verification repairs it
  *     only when registry_chain::periodic_wants_chain says so (every check for a transient, stale
  *     or install_failed cause; for a permanent cause only while its warn is unclaimed, so once:
- *     a later one is re-armed by an event verification, a fire, a retry or a shelter move, not
- *     by a periodic check). In that harvest (finish_verify_locked) only an EVENT verification's
+ *     a later one is re-armed by an event verification, a fire, a retry, a shelter move, a fresh
+ *     watch or an agent restart, not by a periodic check). In that harvest (finish_verify_locked)
+ *     only an EVENT verification's
  *     decided answer on a Target watch pushes a resync, and only the resync that same harvest
  *     set. NO rate bound is enforced on commits or confirming opens
  *     (see the note at the budget-broken resume in sweep_locked); the per-watch, per-kind warn

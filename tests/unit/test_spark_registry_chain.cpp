@@ -2162,11 +2162,14 @@ TEST_CASE("Registry chain L1: every row from every reachable state keeps the inv
 //
 // These cases pin the MODEL (install_replacement and periodic_check above restate the flag's
 // writes in spark_registry.cpp) together with the production predicate periodic_wants_chain,
-// which they call. They do NOT run the real wiring: that the flag is set at a claimed warn,
-// cleared only by a complete or root replacement, and read at the periodic check is covered by the
-// Windows mechanism cases "a permanent partial Target chain is repaired once per episode" and
-// "a complete chain ends a partial episode and the next episode warns again" in
-// test_spark_mechanism.cpp. A mutation of the production site is caught there, not here.
+// which they call. They do NOT run the real wiring. The Windows mechanism cases in
+// test_spark_mechanism.cpp cover that the flag is set at a claimed warn and read at the periodic
+// check, and that a complete install clears it ("a permanent partial Target chain is repaired once
+// per episode" and "a complete chain ends a partial episode and the next episode warns again"),
+// and that a claim refused by the hold-off leaves it clear ("a second partial episode inside the
+// warn hold-off keeps repairing at every check"). That a ROOT install clears it is covered by the
+// model only (no Windows case). A mutation of the production site is caught in those cases for the
+// parts they cover, not here.
 
 TEST_CASE("Registry chain L10: a complete install ends a partial episode (#9604)",
           "[spark][mechanism][7877][r3chain]") {
@@ -2248,12 +2251,13 @@ TEST_CASE("Registry chain L10: a refused warn claim leaves every periodic check 
         CHECK_FALSE(periodic_check(w, ChainCause::denied, WarnClaim::Claimed));
 }
 
-TEST_CASE(
-    "Registry chain L10 (characterisation): the warn flag is a latch across a fault and retry "
-    "(#9604)",
-    "[spark][mechanism][7877][r3chain]") {
-    // CHARACTERISATION of today's behaviour, not a statement of what is right: the flag is cleared
-    // ONLY by a complete or root install, so a retry that re-arms into a DIFFERENT partial cause
+TEST_CASE("Registry chain L10 (characterisation): the warn flag is a latch across a re-arm into "
+          "another cause (#9604)",
+          "[spark][mechanism][7877][r3chain]") {
+    // CHARACTERISATION of today's behaviour, not a statement of what is right. The model has no
+    // fault step: each install_partial below is an install-to-install transition, as a fire or a
+    // retry's re-arm produces, and no fault is modelled. The flag is cleared
+    // ONLY by a complete or root install, so a re-arm into a DIFFERENT partial cause
     // inherits `warned == true`, stages no new warn, and is repaired or not by the new cause's
     // class alone. If a follow-up lands that retries a permanent cause (for instance on a slow
     // cadence), or resets the flag when the cause changes, these expectations flip on purpose.

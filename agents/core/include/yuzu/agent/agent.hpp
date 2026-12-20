@@ -155,7 +155,7 @@ struct Config {
     // it is wrote 0 Security-log records with Registry auditing alone (1 before #9604 for a
     // healthy watch, 7 for an Ancestor-mode watch) and 7.6 with Handle Manipulation also on (per
     // check about 1 open (4656), 3.8 closes (4658) and 2.8 duplicate-handle records (4690), and no
-    // 4663; 8.6 on plain dev before #9604). A check of a watch whose chain is partial that repaired
+    // 4663; 8.6 on the code before #9604). A check of a watch whose chain is partial that repaired
     // it wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain
     // 7 (41.3), because both reinstall the chain. A moved shelter or an appeared target
     // re-establishes the watch, and a check that faults the watch is followed by a retry that
@@ -176,13 +176,15 @@ struct Config {
     // retry, event verification and fire of the watched key, and at the periodic check of a
     // partial-chain watch when a retry can help: every check for a transient, stale or
     // install-failed chain, and for a permanent cause (an ancestor refused, absent or unreadable,
-    // a path too deep) only while the watch's warning is unclaimed, so once. Measured on one box in
-    // one run of 46 s: 6 records at that check and 0 at every later one with Registry auditing
+    // a registration error that is not a resource error, a path too deep) only while the watch's
+    // warning is unclaimed, so once. Measured on one box in one run of 46 s: 6 records at that
+    // check (repair count inferred) and 0 at every later one with Registry auditing
     // alone, 38.6 then 7.6 with Handle Manipulation also on, the later figures equal to a healthy
     // watch's; the every-check cases are by construction from the code, not measured. After that
     // one repair a periodic check does not retry a permanent partial chain: loosening the
-    // ancestor's ACL is noticed only by an event verification, a fire, a retry, a shelter move or
-    // an agent restart. The chain adds up to one event verification per watch per 5 s whatever
+    // ancestor's ACL is noticed only by an event verification, a fire of the watched key, the retry
+    // after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an agent
+    // restart. The chain adds up to one event verification per watch per 5 s whatever
     // the interval. A rename away and back CAN be noticed through those ancestors; a partial chain
     // and a spent wait are not covered (docs/user-manual/guaranteed-state.md). The Security-log
     // cost of those opens on audited keys is measured for an event verification of the chain, a
