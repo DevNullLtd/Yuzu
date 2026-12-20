@@ -32,8 +32,11 @@
  *   attr_unread                       a device attribute is unread (or dev/size does not parse):
  *                                     CONSTRAINED; a device without a usable dev and size has no row.
  *   unresolved_member                 a parent or slave name names no device in the snapshot (the
- *                                     layout changed between the listing and the reads): the row
- *                                     keeps the members that resolved, '-' when none; CONSTRAINED.
+ *                                     layout changed between the listing and the reads), the layer
+ *                                     graph holds a cycle, or a path runs past kMaxLayerDepth
+ *                                     devices: the row keeps the members that resolved, '-' when
+ *                                     none; CONSTRAINED. A device reached twice by different
+ *                                     paths (a shared descendant) is not a cycle.
  *   unresolved_device (volumes,       a mounted /dev source matches no block device: no row, and a
  *     partitions)                     partition's mount join is incomplete; CONSTRAINED.
  *   zfs_unlisted (volumes)            a zfs mount is present and is not listed; CONSTRAINED.
@@ -120,6 +123,9 @@ struct Listing {
 inline constexpr std::size_t kMaxSlaves = 256;
 /// Most devices read from /sys/class/block; one past it keeps these and sets enumeration_incomplete.
 inline constexpr std::size_t kMaxBlockDevices = 4096;
+/// Most devices on one path of the layer graph, the starting device included; a deeper path is
+/// unresolved.
+inline constexpr std::size_t kMaxLayerDepth = 32;
 
 struct Snapshot {
     yuzu::shared::MountTable mounts;
@@ -278,27 +284,79 @@ struct Mounted {
     return out;
 }
 
-/// The whole disks under `d`: the parent of a partition, the slaves of a dm or md device, walked
-/// transitively; a plain disk is its own. `unresolved` is set when a parent or slave names no
-/// device in the snapshot.
-inline void whole_disks(const BlockDev& d, const Index& ix, std::set<std::string>& out,
-                        std::set<std::string>& seen, bool& unresolved) {
-    if (!seen.insert(d.name).second)
+/// Layer graph walk, the ONE walker behind the whole-disk resolution and the LVM member walk.
+/// `children(d)` gives the names to follow from `d`, or nullopt when `d` ends this walk (a leaf,
+/// added to `out`). State: the ACTIVE path (a device met again while on it is a cycle), the
+/// COMPLETED set (a device met again after it finished is a shared descendant: its leaves are
+/// already in `out`, so it returns without a flag) and the depth, counted in devices from `d`
+/// (kMaxLayerDepth). A cycle, a name that is not in the snapshot and a path deeper than the cap
+/// set `unresolved`, even when another branch resolved a leaf.
+struct WalkState {
+    std::set<std::string> active;
+    std::set<std::string> done;
+    bool unresolved = false;
+};
+
+template <class Children>
+void walk_layers(const BlockDev& d, const Index& ix, Children& children,
+                 std::set<std::string>& out, WalkState& st, std::size_t depth = 1) {
+    if (st.active.contains(d.name) || depth > kMaxLayerDepth) {
+        st.unresolved = true;
         return;
-    const auto follow = [&](std::string_view name) {
-        if (const BlockDev* next = ix.find(name))
-            whole_disks(*next, ix, out, seen, unresolved);
-        else
-            unresolved = true;
-    };
-    if (is_partition(d)) {
-        follow(trim(d.parent.text));
-    } else if (!d.slaves.empty()) {
-        for (const std::string& s : d.slaves)
-            follow(s);
+    }
+    if (st.done.contains(d.name))
+        return;
+    st.active.insert(d.name);
+    if (const std::optional<std::vector<std::string>> next = children(d)) {
+        for (const std::string& name : *next) {
+            if (const BlockDev* n = ix.find(name))
+                walk_layers(*n, ix, children, out, st, depth + 1);
+            else
+                st.unresolved = true;
+        }
     } else {
         out.insert(d.name);
     }
+    st.active.erase(d.name);
+    st.done.insert(d.name);
+}
+
+/// The whole disks under `d`: the parent of a partition, the slaves of a dm or md device, walked
+/// transitively; a plain disk is its own. True when the walk is not whole: a cycle, a parent or
+/// slave that names no device in the snapshot, or too many layers.
+[[nodiscard]] inline bool whole_disks(const BlockDev& d, const Index& ix,
+                                      std::set<std::string>& out) {
+    WalkState st;
+    auto children = [](const BlockDev& x) -> std::optional<std::vector<std::string>> {
+        if (is_partition(x))
+            return std::vector<std::string>{std::string{trim(x.parent.text)}};
+        if (!x.slaves.empty())
+            return x.slaves;
+        return std::nullopt;
+    };
+    walk_layers(d, ix, children, out, st);
+    return st.unresolved;
+}
+
+[[nodiscard]] inline bool is_lvm_layer(const BlockDev& d) noexcept {
+    return d.dm_uuid.read == Read::ok && trim(d.dm_uuid.text).starts_with("LVM-");
+}
+
+/// The members of a logical volume: the devices its slaves lead to, descending through every
+/// `LVM-` device-mapper layer (the hidden pool, data, metadata, cache and snapshot devices) and
+/// stopping at the first device that is not one. `lv` itself is never a member. True when the walk
+/// is not whole, as for whole_disks.
+[[nodiscard]] inline bool lvm_members(const BlockDev& lv, const Index& ix,
+                                      std::set<std::string>& out) {
+    WalkState st;
+    auto children = [](const BlockDev& x) -> std::optional<std::vector<std::string>> {
+        if (is_lvm_layer(x) && !x.slaves.empty())
+            return x.slaves;
+        return std::nullopt;
+    };
+    walk_layers(lv, ix, children, out, st);
+    out.erase(lv.name);
+    return st.unresolved;
 }
 
 [[nodiscard]] inline Attr to_attr(const RawRead& r) {
@@ -447,8 +505,7 @@ inline void conclude(partitions::Report& rep, const yuzu::shared::ConstraintAccu
             for (const auto* e : entries)
                 mount_points.insert(e->mount_point);
             std::set<std::string> disks;
-            std::set<std::string> seen;
-            impl::whole_disks(*dev, ix, disks, seen, unresolved);
+            unresolved = impl::whole_disks(*dev, ix, disks) || unresolved;
             rep.data_rows.push_back(format_volume_row(name, impl::join(mount_points),
                                                       impl::join(disks), entries.front()->fstype,
                                                       bytes, "sysfs"));
@@ -571,7 +628,8 @@ split_lvm_name(std::string_view dm_name) {
                 const auto names = d.dm_name.read == Read::ok ? impl::split_lvm_name(name)
                                                               : std::nullopt;
                 const std::string vg = names ? names->first : "-";
-                const auto members = impl::resolved_slaves(d, ix, unresolved);
+                std::set<std::string> members;
+                unresolved = impl::lvm_members(d, ix, members) || unresolved;
                 rep.data_rows.push_back(impl::row(
                     "topology", {"lvm_lv", names ? names->second : std::string{name}, lv_uuid,
                                  impl::join(members), "vg=" + vg}));

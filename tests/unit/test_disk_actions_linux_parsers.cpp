@@ -791,3 +791,157 @@ TEST_CASE("linux assemble_snapshot: an unread mount table leaves topology unaffe
         CHECK(ll::build_partitions(s).reason == "linux:partitions:mountinfo_unread");
     }
 }
+
+namespace {
+
+const std::string kVgUuid(32, 'V');
+
+/// A listed LVM uuid (`LVM-<vg><lv>`, 68 characters) and a hidden layer of that volume (a longer
+/// uuid with a layer suffix, which topology does not list).
+std::string lvm_uuid(char lv) { return "LVM-" + kVgUuid + std::string(32, lv); }
+std::string lvm_layer(char lv, const char* suffix) { return lvm_uuid(lv) + "-" + suffix; }
+
+ll::Snapshot sda_with_two_partitions() {
+    ll::Snapshot s;
+    s.devs = {disk("sda", "8:0", "20971520"), part("sda1", "8:1", "2048", "1", "sda"),
+              part("sda2", "8:2", "4096", "2", "sda")};
+    return s;
+}
+
+/// `n` devices on one path: n - 1 device-mapper devices stacked over one whole disk. The top is
+/// `dm-0`.
+ll::Snapshot volume_chain(std::size_t n) {
+    ll::Snapshot s;
+    s.devs.push_back(disk("sda", "8:0", "20971520"));
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        const std::string below = i + 2 < n ? "dm-" + std::to_string(i + 1) : "sda";
+        s.devs.push_back(dm(("dm-" + std::to_string(i)).c_str(), "253:0", "2048", "x", "x", {below}));
+    }
+    s.mounts = yuzu::shared::mount_entries("30 1 253:0 / /lv rw - ext4 /dev/mapper/x rw\n");
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("linux topology: a thin volume lists the pool's physical volumes", "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.devs.push_back(dm("dm-0", "253:0", "4096", "vg0-pool-tpool", lvm_layer('P', "tpool"),
+                        {"dm-1", "dm-2"}));
+    s.devs.push_back(dm("dm-1", "253:1", "4096", "vg0-pool_tdata", lvm_layer('P', "tdata"), {"sda1"}));
+    s.devs.push_back(dm("dm-2", "253:2", "4096", "vg0-pool_tmeta", lvm_layer('P', "tmeta"), {"sda2"}));
+    s.devs.push_back(dm("dm-3", "253:3", "4096", "vg0-thin", lvm_uuid('T'), {"dm-0"}));
+    const auto rep = ll::build_topology(s);
+    REQUIRE(rep.data_rows.size() == 2);
+    CHECK(rep.data_rows[0] == "topology|lvm_lv|thin|" + std::string(32, 'T') + "|sda1,sda2|vg=vg0");
+    CHECK(rep.data_rows[1] == "topology|lvm_vg|vg0|" + kVgUuid + "|sda1,sda2|-");
+    CHECK(rep.level == dp::Level::Constrained);
+    CHECK(rep.reason == "linux:topology:uncaptured_layout");
+}
+
+TEST_CASE("linux topology: a snapshot's hidden layers lead to the same physical volume",
+          "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.devs.push_back(dm("dm-0", "253:0", "4096", "vg0-root-real", lvm_layer('R', "real"), {"sda1"}));
+    s.devs.push_back(dm("dm-1", "253:1", "4096", "vg0-root", lvm_uuid('R'), {"dm-0"}));
+    const auto rep = ll::build_topology(s);
+    REQUIRE(rep.data_rows.size() == 2);
+    CHECK(rep.data_rows[0] == "topology|lvm_lv|root|" + std::string(32, 'R') + "|sda1|vg=vg0");
+}
+
+TEST_CASE("linux topology: a slaves cycle ends the walk with unresolved_member",
+          "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.devs.push_back(dm("dm-0", "253:0", "512", "vg0-a", lvm_uuid('A'), {"dm-1"}));
+    s.devs.push_back(dm("dm-1", "253:1", "512", "vg0-b", lvm_uuid('B'), {"dm-0"}));
+    const auto rep = ll::build_topology(s);
+    REQUIRE(rep.data_rows.size() == 3);
+    CHECK(rep.data_rows[0] == "topology|lvm_lv|a|" + std::string(32, 'A') + "|-|vg=vg0");
+    CHECK(rep.data_rows[1] == "topology|lvm_lv|b|" + std::string(32, 'B') + "|-|vg=vg0");
+    CHECK(rep.level == dp::Level::Constrained);
+    CHECK(rep.reason == "linux:topology:unresolved_member,linux:topology:uncaptured_layout");
+}
+
+TEST_CASE("linux volumes: a cycle beside a valid disk keeps the disk and constrains",
+          "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.devs.push_back(dm("dm-0", "253:0", "2048", "x", "x", {"dm-1", "sda"}));
+    s.devs.push_back(dm("dm-1", "253:1", "2048", "y", "y", {"dm-0"}));
+    s.mounts = yuzu::shared::mount_entries("30 1 253:0 / /lv rw - ext4 /dev/mapper/x rw\n");
+    const auto rep = ll::build_volumes(s);
+    REQUIRE(rep.data_rows.size() == 1);
+    CHECK(rep.data_rows[0] == "volume|dm-0|/lv|sda|ext4|1048576|sysfs");
+    CHECK(rep.level == dp::Level::Constrained);
+    CHECK(rep.reason == "linux:volumes:unresolved_member");
+}
+
+TEST_CASE("linux volumes: a shared descendant is walked once and is not a cycle",
+          "[disk_actions_linux]") {
+    auto s = sda_with_two_partitions();
+    s.devs.push_back(dm("dm-0", "253:0", "2048", "a", "a", {"sda"}));
+    s.devs.push_back(dm("dm-1", "253:1", "2048", "b", "b", {"sda"}));
+    s.devs.push_back(dm("dm-2", "253:2", "2048", "c", "c", {"dm-0", "dm-1"}));
+    s.mounts = yuzu::shared::mount_entries("30 1 253:2 / /lv rw - ext4 /dev/mapper/c rw\n");
+    const auto rep = ll::build_volumes(s);
+    REQUIRE(rep.data_rows.size() == 1);
+    CHECK(rep.data_rows[0] == "volume|dm-2|/lv|sda|ext4|1048576|sysfs");
+    CHECK(rep.level == dp::Level::Ok);
+    CHECK(rep.reason.empty());
+}
+
+TEST_CASE("linux topology: the member walk tells a cycle from a shared descendant",
+          "[disk_actions_linux]") {
+    SECTION("a cycle beside a physical volume keeps the volume and constrains") {
+        auto s = sda_with_two_partitions();
+        s.devs.push_back(dm("dm-0", "253:0", "512", "vg0-a", lvm_uuid('A'), {"dm-1", "sda1"}));
+        s.devs.push_back(dm("dm-1", "253:1", "512", "vg0-a-hid", lvm_layer('A', "hid"), {"dm-0"}));
+        const auto rep = ll::build_topology(s);
+        REQUIRE_FALSE(rep.data_rows.empty());
+        CHECK(rep.data_rows[0] == "topology|lvm_lv|a|" + std::string(32, 'A') + "|sda1|vg=vg0");
+        CHECK(has_token(rep, "linux:topology:unresolved_member"));
+    }
+    SECTION("a diamond lists the physical volume once and raises no token") {
+        auto s = sda_with_two_partitions();
+        s.devs.push_back(dm("dm-0", "253:0", "512", "vg0-x", lvm_layer('D', "x"), {"sda1"}));
+        s.devs.push_back(dm("dm-1", "253:1", "512", "vg0-y", lvm_layer('D', "y"), {"sda1"}));
+        s.devs.push_back(dm("dm-2", "253:2", "512", "vg0-d", lvm_uuid('D'), {"dm-0", "dm-1"}));
+        const auto rep = ll::build_topology(s);
+        REQUIRE_FALSE(rep.data_rows.empty());
+        CHECK(rep.data_rows[0] == "topology|lvm_lv|d|" + std::string(32, 'D') + "|sda1|vg=vg0");
+        CHECK(rep.reason == "linux:topology:uncaptured_layout");
+    }
+}
+
+TEST_CASE("linux volumes: a chain of 31, 32 and 33 devices", "[disk_actions_linux]") {
+    for (const std::size_t n : {ll::kMaxLayerDepth - 1, ll::kMaxLayerDepth, ll::kMaxLayerDepth + 1}) {
+        CAPTURE(n);
+        const auto rep = ll::build_volumes(volume_chain(n));
+        REQUIRE(rep.data_rows.size() == 1);
+        if (n <= ll::kMaxLayerDepth) {
+            CHECK(rep.data_rows[0] == "volume|dm-0|/lv|sda|ext4|1048576|sysfs");
+            CHECK(rep.level == dp::Level::Ok);
+        } else {
+            CHECK(rep.data_rows[0] == "volume|dm-0|/lv|-|ext4|1048576|sysfs");
+            CHECK(rep.reason == "linux:volumes:unresolved_member");
+        }
+    }
+}
+
+TEST_CASE("linux topology: a chain of 31, 32 and 33 devices", "[disk_actions_linux]") {
+    for (const std::size_t n : {ll::kMaxLayerDepth - 1, ll::kMaxLayerDepth, ll::kMaxLayerDepth + 1}) {
+        CAPTURE(n);
+        auto s = sda_with_two_partitions();
+        // The top logical volume, n - 2 hidden layers, and the partition sda1: n devices.
+        for (std::size_t i = 0; i + 2 < n; ++i) {
+            const std::string below = i + 3 < n ? "dm-" + std::to_string(i + 2) : "sda1";
+            s.devs.push_back(dm(("dm-" + std::to_string(i + 1)).c_str(), "253:1", "2048",
+                                ("l" + std::to_string(i)).c_str(),
+                                lvm_layer('C', ("l" + std::to_string(i)).c_str()), {below}));
+        }
+        s.devs.push_back(dm("dm-0", "253:0", "2048", "vg0-top", lvm_uuid('C'), {n > 2 ? "dm-1" : "sda1"}));
+        const auto rep = ll::build_topology(s);
+        REQUIRE(rep.data_rows.size() == 2);
+        CHECK(has_token(rep, "linux:topology:unresolved_member") == (n > ll::kMaxLayerDepth));
+        CHECK(rep.data_rows[0] == "topology|lvm_lv|top|" + std::string(32, 'C') + "|" +
+                                      (n > ll::kMaxLayerDepth ? "-" : "sda1") + "|vg=vg0");
+    }
+}

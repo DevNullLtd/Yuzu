@@ -144,9 +144,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "/sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves",
          "LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; "
-         "constrained because no LVM, md or multipath layout has been captured on real hardware. "
-         "Other device-mapper targets are not listed, and a physical volume with no active "
-         "logical volume is not listed (sysfs has no volume-group object)"},
+         "the members of a logical volume are the physical volumes under its hidden device-mapper "
+         "layers, and a cycle in the layer graph or a path of more than 32 devices constrains the "
+         "answer (linux:topology:unresolved_member). Constrained because no LVM, md or multipath "
+         "layout has been captured on real hardware. Other device-mapper targets are not listed, "
+         "and a physical volume with no active logical volume is not listed (sysfs has no "
+         "volume-group object)"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2,
          "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "
