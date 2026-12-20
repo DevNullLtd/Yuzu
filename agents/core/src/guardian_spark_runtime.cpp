@@ -4718,6 +4718,9 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                     // A drift that follows a compliant verdict is reported even inside the
                     // debounce window. The server's last word is "compliant", and a drift
                     // the observer does not write would otherwise wait for a later sweep.
+                    // Since #10543 the fix-write sites clear the anchor themselves, so the
+                    // decider already reports these natively; this stays as the defence for a
+                    // generation with emit_compliant_edge false.
                     const bool folded_edge = !sig.would_report &&
                                              out.verdict == ComplianceVerdict::Drifted &&
                                              rg->eval.emit.last_compliant == true;
@@ -4883,8 +4886,10 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             rg->eval = std::move(scratch); // COMMIT
             rg->unhealthy_resend = false;  // this pass has had its say
             // This drift was read before a write that succeeded: the target is compliant now.
+            // Also clears the debounce anchor this pass's own emit just set (#10543): on the
+            // dispatcher path mark_fixed runs BEFORE this pass, so this is the site that counts.
             if (mine && mine->fixed && out.verdict == ComplianceVerdict::Drifted)
-                rg->eval.emit.last_compliant = true;
+                mark_told_compliant(rg->eval.emit);
             // #5718: any committed pass satisfies the request: a Known compliant read (the
             // guard.compliant entry), a Known drifted read (drift.detected) or an Unknown edge
             // (guard.unhealthy, itself a census verdict). Both bits clear together. A REPEAT
@@ -6115,7 +6120,8 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
         if (current && it->second->eval.in_unknown)
             it->second->unhealthy_resend = true;
         // A successful write restored the value: the result already says so, so the
-        // compliant read that follows is not a second edge (as the legacy guards do).
+        // compliant read that follows is not a second edge (as the legacy guards do), and
+        // the next drift is reported whatever the window says (#10543).
         if (!current) {
             // The server now holds the old rule's result as this rule id's last word. Make the
             // live rule say its own verdict again, compliant or drifted, on its next pass.
@@ -6125,7 +6131,7 @@ bool GuardianSparkRuntime::report_fix(const std::string& rule_id, std::uint64_t 
                 it->second->unhealthy_resend = true; // and an unreadable one says so again
             }
         } else if (record.remediation_attempted && record.remediation_success)
-            it->second->eval.emit.last_compliant = true;
+            mark_told_compliant(it->second->eval.emit); // #10543; a FAILED write still folds
         // A drift record can arrive after a newer pass committed compliant. Note that the
         // last word sent is now drifted, so the next compliant pass says compliant again.
         else if (it->second->eval.emit.last_compliant == true)
@@ -6196,7 +6202,7 @@ void GuardianSparkRuntime::mark_fixed(const std::string& rule_id, std::uint64_t 
     std::lock_guard<std::mutex> lk{registry_mu_};
     const auto it = rules_.find(rule_id);
     if (it != rules_.end() && it->second->active && it->second->generation == generation)
-        it->second->eval.emit.last_compliant = true;
+        mark_told_compliant(it->second->eval.emit); // #10543: the next drift is reported
 }
 
 void GuardianSparkRuntime::forget_sent_verdict(const std::string& rule_id,

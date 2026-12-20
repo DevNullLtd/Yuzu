@@ -17485,11 +17485,14 @@ struct DriftAfterCompliantRig {
     SparkSpec spec = reg_spec("HKLM", "Software\\Yuzu9907");
     std::string key = spark_key(spec);
     DriftAfterCompliantRig() { rt = make_rt_with_clock(reader, backend, clock); }
+    std::uint64_t gen = 0; // the armed generation, for mark_fixed / report_fix
     void arm(bool enforce) {
         auto a = registry_rule("r1", "v", "good");
         a.debounce_ms = 72000;
         a.enforce = enforce;
-        REQUIRE(rt->attach_rule("r1", spec, a, true));
+        const auto armed = rt->attach_rule("r1", spec, a, true);
+        REQUIRE(armed.has_value());
+        gen = *armed;
         (void)drain_all(*rt); // arm-time entries are not what these tests assert on
     }
     /// Set the registry value, advance the clock, run one event pass, drain, return the entries.
@@ -17557,4 +17560,109 @@ TEST_CASE("drifts folded before a compliant edge are carried into the next repor
     REQUIRE(d2.size() == 1);
     CHECK_FALSE(d2[0].drift.compliant);
     CHECK(d2[0].drift.collapsed_count == 1);
+}
+
+// ── #10543: a successful fix write is the server hearing "compliant" too, so the next drift is
+// reported inside the window WITHOUT a fix observer or a built signal (the observer's own
+// folded_edge rescue is absent in these rigs). Every step drains (see the note above).
+
+namespace {
+GuardDrift successful_fix_record() {
+    GuardDrift rec;
+    rec.rule_id = "r1";
+    rec.remediation_attempted = true;
+    rec.remediation_success = true;
+    return rec;
+}
+} // namespace
+
+TEST_CASE("drift after mark_fixed inside the window is reported (no fix observer)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    rig.rt->mark_fixed("r1", rig.gen);
+    const auto d2 = rig.pass("bad", 10000); // 10 s after the first drift: inside 72 s
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("drift after a successful report_fix inside the window is reported (no fix observer)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    REQUIRE(rig.rt->report_fix("r1", rig.gen, successful_fix_record(), 1));
+    const auto fixed = drain_all(*rig.rt);
+    REQUIRE(fixed.size() == 1);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].seq > fixed[0].seq); // UP-14: the drift is ordered after the fix result
+}
+
+TEST_CASE("drift after a dispatcher-path write inside the window is reported (mark_fixed runs first)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    // The dispatcher path: mark_fixed, THEN the pre-read pass, whose own emit re-sets the anchor.
+    rig.rt->mark_fixed("r1", rig.gen);
+    FixPreRead pre;
+    pre.written["r1"] = {rig.gen, read_known(RegistrySnapshot{.present = true, .value = "bad"}),
+                         std::nullopt, 0, true};
+    rig.clock.advance(10000);
+    rig.rt->evaluate_key(rig.key, EvalReason::Event, std::nullopt, &pre);
+    (void)drain_all(*rig.rt);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("folded drifts are carried into the drift reported after a fix write",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    CHECK(rig.pass("bad", 10000).empty()); // folded: suppressed = 1
+    rig.rt->mark_fixed("r1", rig.gen);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK(d2[0].drift.collapsed_count == 1);
+}
+
+TEST_CASE("a failed write or a stale generation does not open the window (#3388 guard)",
+          "[spark][runtime][10543]") {
+    {
+        DriftAfterCompliantRig rig;
+        rig.arm(/*enforce=*/true);
+        REQUIRE(rig.pass("bad", 1000).size() == 1);
+        GuardDrift failed = successful_fix_record();
+        failed.remediation_success = false;
+        REQUIRE(rig.rt->report_fix("r1", rig.gen, failed, 1));
+        (void)drain_all(*rig.rt);
+        CHECK(rig.pass("bad", 10000).empty()); // persistent drift under a failing fix: folded
+    }
+    {
+        DriftAfterCompliantRig rig;
+        rig.arm(/*enforce=*/true);
+        REQUIRE(rig.pass("bad", 1000).size() == 1);
+        rig.rt->mark_fixed("r1", rig.gen + 1); // not this generation
+        CHECK(rig.pass("bad", 10000).empty());
+    }
+}
+
+TEST_CASE("drift after a fix write is reported when the signal build fails (observer present)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.rt->set_fix_observer([](const std::vector<FixSignal>&) {});
+    rig.arm(/*enforce=*/true);
+    // The observer owns a signalled drift's report; here it reports nothing, so only the
+    // unsignalled path (a failed build) can put the drift in the outbox.
+    (void)rig.pass("bad", 1000);
+    rig.rt->mark_fixed("r1", rig.gen);
+    rig.rt->fail_next_fix_signal_for_test();
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
 }

@@ -25,8 +25,9 @@
  * NoChange dedup. It is not needed at the consumer - the Service mechanism already
  * emits one event per terminal edge, and File/Registry re-read on each change with
  * the debounce window folding rapid repeats - so a plain compliant-bool suffices.
- * The window folds repeated drifts only: a drift after a REPORTED compliant edge is
- * never folded (the edge clears the window anchor). That is a deliberate divergence from
+ * The window folds repeated drifts only: a drift after the server was told "compliant"
+ * (a reported compliant edge, or a successful fix write: see mark_told_compliant) is
+ * never folded (that clears the window anchor). That is a deliberate divergence from
  * the legacy guards and systemd_decide_emit, none of which clear their window on a
  * compliant edge.
  */
@@ -59,6 +60,19 @@ struct EmitDeciderState {
     std::uint64_t suppressed{0};
 };
 
+/// The server has been (or is about to be) told "compliant" for this rule: the next drift
+/// is news, so a window opened by an earlier drift must not fold it (Ruling 108, #9907
+/// item 1, #10543). Clears the anchor only; `suppressed` stays so the next reported drift
+/// still carries the count folded before. The ONE home for that pair: the compliant edge
+/// below and the three successful-fix-write sites in GuardianSparkRuntime (`mark_fixed`,
+/// the `report_fix` success branch, the commit's `mine->fixed` branch) all call it, so
+/// they cannot drift apart. A FAILED write does not call it (persistent drift under a
+/// failing fix is the flood the window exists for).
+inline void mark_told_compliant(EmitDeciderState& state) {
+    state.last_compliant = true;
+    state.last_emit.reset();
+}
+
 /// Decide what to emit for one observation of `compliant`, mutating `state`.
 ///
 /// - `emit_compliant_edge` true: a transition into compliant yields CompliantEdge
@@ -74,23 +88,21 @@ struct EmitDeciderState {
 /// drift resurfaces (with its collapsed_count) instead of being lost. `suppressed` counts
 /// folded drifts and zeroes on a Drift emit. Where Spark differs from systemd_decide_emit
 /// (Ruling 108): returning CompliantEdge clears `last_emit` (never `suppressed`), so the
-/// first drift after a reported compliant edge always emits.
+/// first drift after a reported compliant edge always emits; a successful fix write does
+/// the same through mark_told_compliant.
 [[nodiscard]] inline EmitResult decide_emit(bool compliant, EmitDeciderState& state,
                                             std::uint64_t debounce_ms,
                                             std::chrono::steady_clock::time_point now,
                                             bool emit_compliant_edge = true) {
     if (compliant) {
         const bool edge = (state.last_compliant != true);
-        state.last_compliant = true;
         if (edge && emit_compliant_edge) {
-            // The server is now being told "compliant" (Ruling 108, #9907 item 1): the next
-            // drift is news, so a window opened by an earlier drift must not fold it. Clear the
-            // anchor only; `suppressed` stays so the next reported drift still carries the
-            // count folded before this edge. Tied to the RETURNED edge: with
-            // emit_compliant_edge=false nothing was reported, so nothing resets.
-            state.last_emit.reset();
+            // Tied to the RETURNED edge: with emit_compliant_edge=false nothing was
+            // reported, so nothing resets the anchor.
+            mark_told_compliant(state);
             return {EmitKind::CompliantEdge, 0};
         }
+        state.last_compliant = true;
         return {EmitKind::Silent, 0};
     }
     state.last_compliant = false;
