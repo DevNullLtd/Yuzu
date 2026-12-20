@@ -332,6 +332,110 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     return SliceOutcome::no_space;
 }
 
+namespace {
+
+/// The volumes a digest pass has opened so far: each is opened once, however many of its files are hashed.
+struct DigestVolume {
+    const ImprintUnit* unit{nullptr};
+    std::uint64_t dev{0};
+    std::optional<UnitFs> fs;
+};
+using DigestVolumes = std::map<int64_t, DigestVolume>;
+
+/// One pending file: judged, hashed when it still matches, and its result and the digest position stored in one fenced
+/// transaction. Answers the batch's outcome when it ends here, and nothing when the next file is to be taken.
+std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
+                                       const ExclusionPolicy& policy, const fsr::GovernorLimits& paced_limits,
+                                       DigestVolumes& volumes, const PendingFile& file) {
+    auto at = volumes.find(file.volume_id);
+    if (at == volumes.end()) {
+        DigestVolume found;
+        // A volume this step did not confirm (its root could not be read) is not hashed: the stored
+        // identity was not compared with the volume ctx.now at that path.
+        const auto unit = std::ranges::find(synced, file.volume_id, &SyncedUnit::volume_id);
+        if (unit != synced.end()) {
+            found.unit = unit->unit;
+            found.dev = unit->dev;
+            found.fs = ctx.boundary.open_unit(*unit->unit);
+        }
+        at = volumes.emplace(file.volume_id, std::move(found)).first;
+    }
+    const DigestPosition next{file.size, file.file_row};
+    const std::string& path = file.path; // in the walk's own spelling: the volume's mount and the names under it
+
+    HashAnswer answer;
+    Verdict verdict{Verdict::Kind::pending, "volume_not_walked", {}};
+    if (at->second.unit && policy.reason_for(path)) {
+        verdict.reason = "excluded";
+    } else if (at->second.unit) {
+        std::optional<Verdict> early;
+        {
+            const ScopeGuard hold = ctx.boundary.fs_scope();
+            if (!hold) { // logged here for the same reason as the walk's: agent core's refusal is silent
+                spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
+                note_stop(ctx, BaselineNote::fs_scope_unavailable);
+                return BatchOutcome::yielded;
+            }
+            // The file is stamped first: what the stored row says must still hold before a byte is read.
+            const std::size_t cut = path.rfind('/');
+            fsw::DirEntry leaf;
+            leaf.name = cut == std::string::npos ? path : path.substr(cut + 1);
+            std::string dir = cut == std::string::npos ? std::string{} : path.substr(0, cut);
+            if (dir.empty() || dir.back() == ':')
+                dir += '/'; // a file at a volume's root
+            early = judge_before_hash(file, at->second.fs->stamp(dir, leaf), at->second.dev);
+            if (!early)
+                answer = at->second.fs->hash(
+                    path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits));
+        }
+        verdict = early ? *early : classify(file, answer, at->second.dev);
+    }
+    if (verdict.kind == Verdict::Kind::interrupted)
+        return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
+    if (verdict.kind == Verdict::Kind::busy)
+        return BatchOutcome::yielded; // another read holds the volume's hash slot: the batch ends, no row is written
+
+    // One fenced transaction: the result and the position. `true` is a stale ctx.fence.
+    const auto stored = [&]() -> std::expected<bool, std::string> {
+        const auto stale_of = [](const auto& r) -> std::expected<bool, std::string> {
+            if (!r)
+                return std::unexpected(r.error());
+            return *r == FencedWrite::stale;
+        };
+        switch (verdict.kind) {
+        case Verdict::Kind::hashed: {
+            const auto r = ctx.db.record_digest(ctx.fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
+                                            continuity_of(answer.before), next, ctx.now);
+            if (!r)
+                return std::unexpected(r.error());
+            return *r == DigestRecord::stale;
+        }
+        case Verdict::Kind::refresh:
+            return stale_of(ctx.db.refresh_file(ctx.fence, file_info_of(file.volume_id, verdict.stamp), next));
+        case Verdict::Kind::pending:
+            return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::pending, verdict.reason, next));
+        case Verdict::Kind::skipped:
+            return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::skipped, verdict.reason, next));
+        case Verdict::Kind::unreadable:
+            return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::unreadable, verdict.reason, next));
+        case Verdict::Kind::interrupted:
+        case Verdict::Kind::busy:
+            break;
+        }
+        return false;
+    }();
+    if (!stored) {
+        spdlog::warn("Imprint: a digest result could not be stored: {}", stored.error());
+        return BatchOutcome::store_error;
+    }
+    if (*stored)
+        return BatchOutcome::stale;
+
+    return std::nullopt;
+}
+
+} // namespace
+
 BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
                           const fsr::GovernorLimits& limits, fsr::LoadTracker* load) {
     if (ctx.stop())
@@ -394,12 +498,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
     fsr::SliceGovernor governor(paced_limits, {ctx.boundary.now, ctx.boundary.nap}, load);
     const auto begun = ctx.boundary.now();
 
-    struct Volume {
-        const ImprintUnit* unit{nullptr};
-        std::uint64_t dev{0};
-        std::optional<UnitFs> fs;
-    };
-    std::map<int64_t, Volume> volumes;
+    DigestVolumes volumes;
     for (const PendingFile& file : *pending) {
         governor.pace();
         if (ctx.stop())
@@ -409,89 +508,8 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
         if (ctx.boundary.now() - begun >= kDigestBatchWindow)
             return BatchOutcome::more;
 
-        auto at = volumes.find(file.volume_id);
-        if (at == volumes.end()) {
-            Volume found;
-            // A volume this step did not confirm (its root could not be read) is not hashed: the stored
-            // identity was not compared with the volume ctx.now at that path.
-            const auto unit = std::ranges::find(synced, file.volume_id, &SyncedUnit::volume_id);
-            if (unit != synced.end()) {
-                found.unit = unit->unit;
-                found.dev = unit->dev;
-                found.fs = ctx.boundary.open_unit(*unit->unit);
-            }
-            at = volumes.emplace(file.volume_id, std::move(found)).first;
-        }
-        const DigestPosition next{file.size, file.file_row};
-        const std::string& path = file.path; // in the walk's own spelling: the volume's mount and the names under it
-
-        HashAnswer answer;
-        Verdict verdict{Verdict::Kind::pending, "volume_not_walked", {}};
-        if (at->second.unit && policy.reason_for(path)) {
-            verdict.reason = "excluded";
-        } else if (at->second.unit) {
-            std::optional<Verdict> early;
-            {
-                const ScopeGuard hold = ctx.boundary.fs_scope();
-                if (!hold) { // logged here for the same reason as the walk's: agent core's refusal is silent
-                    spdlog::warn("Imprint: a hash was not started: the filesystem scope could not be set");
-                    note_stop(ctx, BaselineNote::fs_scope_unavailable);
-                    return BatchOutcome::yielded;
-                }
-                // The file is stamped first: what the stored row says must still hold before a byte is read.
-                const std::size_t cut = path.rfind('/');
-                fsw::DirEntry leaf;
-                leaf.name = cut == std::string::npos ? path : path.substr(cut + 1);
-                std::string dir = cut == std::string::npos ? std::string{} : path.substr(0, cut);
-                if (dir.empty() || dir.back() == ':')
-                    dir += '/'; // a file at a volume's root
-                early = judge_before_hash(file, at->second.fs->stamp(dir, leaf), at->second.dev);
-                if (!early)
-                    answer = at->second.fs->hash(
-                        path, paced_hash_deadline(static_cast<uint64_t>(file.size), paced_limits));
-            }
-            verdict = early ? *early : classify(file, answer, at->second.dev);
-        }
-        if (verdict.kind == Verdict::Kind::interrupted)
-            return BatchOutcome::more; // nothing was hashed to the end: store nothing, keep the position
-        if (verdict.kind == Verdict::Kind::busy)
-            return BatchOutcome::yielded; // another read holds the volume's hash slot: the batch ends, no row is written
-
-        // One fenced transaction: the result and the position. `true` is a stale ctx.fence.
-        const auto stored = [&]() -> std::expected<bool, std::string> {
-            const auto stale_of = [](const auto& r) -> std::expected<bool, std::string> {
-                if (!r)
-                    return std::unexpected(r.error());
-                return *r == FencedWrite::stale;
-            };
-            switch (verdict.kind) {
-            case Verdict::Kind::hashed: {
-                const auto r = ctx.db.record_digest(ctx.fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
-                                                continuity_of(answer.before), next, ctx.now);
-                if (!r)
-                    return std::unexpected(r.error());
-                return *r == DigestRecord::stale;
-            }
-            case Verdict::Kind::refresh:
-                return stale_of(ctx.db.refresh_file(ctx.fence, file_info_of(file.volume_id, verdict.stamp), next));
-            case Verdict::Kind::pending:
-                return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::pending, verdict.reason, next));
-            case Verdict::Kind::skipped:
-                return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::skipped, verdict.reason, next));
-            case Verdict::Kind::unreadable:
-                return stale_of(ctx.db.set_hash_state(ctx.fence, file.file_row, DigestState::unreadable, verdict.reason, next));
-            case Verdict::Kind::interrupted:
-            case Verdict::Kind::busy:
-                break;
-            }
-            return false;
-        }();
-        if (!stored) {
-            spdlog::warn("Imprint: a digest result could not be stored: {}", stored.error());
-            return BatchOutcome::store_error;
-        }
-        if (*stored)
-            return BatchOutcome::stale;
+        if (const auto ended = digest_one(ctx, synced, policy, paced_limits, volumes, file))
+            return *ended;
     }
     // Fewer files than the batch holds: the pass has run off the end of the pending files.
     if (static_cast<int64_t>(pending->size()) < kDigestBatchFiles)
