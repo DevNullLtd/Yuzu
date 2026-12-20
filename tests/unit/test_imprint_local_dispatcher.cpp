@@ -173,6 +173,12 @@ struct Running {
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(plugin->descriptor(), "configure", params);
     }
+    /// `find` for the digests named: the text outlives the call.
+    Result find(const std::string& digests) {
+        const std::vector<YuzuParam> params{{"digests", digests.c_str()}};
+        yuzu::agent::LocalDispatcher dispatcher;
+        return dispatcher.run(plugin->descriptor(), "find", params);
+    }
     /// The same call with values built at run time: the strings outlive the call.
     Result run_text(const std::vector<std::pair<std::string, std::string>>& named) {
         std::vector<YuzuParam> params;
@@ -240,6 +246,34 @@ void seed_switched_off_store(const fs::path& store) {
     off.enabled = false;
     off.budget_bytes = 0; // a ceiling of no pages: when the switch is on, every name is over it
     REQUIRE((*db)->update_settings(off).has_value());
+}
+
+/// The digest of 32 bytes of `b`, as a request spells it.
+std::string repeated_digest(const char* b) {
+    std::string out;
+    for (int i = 0; i < 32; ++i)
+        out += b;
+    return out;
+}
+
+/// One hashed file named `name` in `mount`, with the digest of `digest_byte`, written before the plugin loads. The
+/// host's roots stay excluded so the baseline walks nothing; a mount that is not an absolute path is the one no
+/// excluded root covers, so its names are not excluded.
+void seed_hashed_file(const fs::path& store, const char* mount, const char* name, const char* digest_byte) {
+    auto db = ImprintDb::open(store);
+    REQUIRE(db.has_value());
+    const auto volume = *(*db)->upsert_volume("vol-find", mount, "ext4", false, 1);
+    const auto root = *(*db)->ensure_dir(volume, std::nullopt, "", 0, 0);
+    FileInfo f;
+    f.volume_id = volume;
+    f.incarnation_known = true;
+    f.size = 48213;
+    const auto file = *(*db)->put_file(f);
+    REQUIRE((*db)->add_path(file, root, name).has_value());
+    exec_raw(store, std::format("UPDATE files SET hash_state = 'hashed', sha256 = x'{}', hashed_at = 1763251200 "
+                                "WHERE file_row = {}",
+                                repeated_digest(digest_byte), file)
+                        .c_str());
 }
 
 int throwing_leg() { throw std::runtime_error("injected"); }
@@ -615,16 +649,19 @@ TEST_CASE("imprint plugin: an unknown action is refused with its name escaped", 
     CHECK(rows[0] == "unknown action: " + yuzu::util::safe_output_field("no|such\naction"));
 }
 
-TEST_CASE("imprint plugin: the descriptor declares configure supported on every OS", "[imprint][actions]") {
+TEST_CASE("imprint plugin: the descriptors declare configure and find supported on every OS", "[imprint][actions]") {
     auto plugin = load_plugin();
     REQUIRE(plugin.has_value());
     const YuzuPluginDescriptor* d = plugin->descriptor();
-    REQUIRE(d->action_descriptor_count == 1);
-    const auto& a = d->action_descriptors[0];
-    CHECK(std::string{a.action} == "configure");
-    CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
-    CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
-    CHECK(a.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
+    REQUIRE(d->action_descriptor_count == 2);
+    std::size_t at = 0;
+    for (const char* action : {"configure", "find"}) {
+        const auto& a = d->action_descriptors[at++];
+        CHECK(std::string{a.action} == action);
+        CHECK(a.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
+        CHECK(a.macos_leg.support == YUZU_SUPPORT_SUPPORTED);
+        CHECK(a.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
+    }
 }
 
 TEST_CASE("imprint plugin: switching on through configure wakes the worker, which evicts to the budget",
@@ -849,4 +886,102 @@ TEST_CASE("imprint worker: a wake ends a nap", "[imprint][worker]") {
     worker.wake();
     REQUIRE(ended_at.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
     CHECK(ended_at.get());
+}
+
+TEST_CASE("imprint plugin: find answers a stored match with the trailer last and counted", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 2);
+    const std::string head = "match|" + repeated_digest("07") + "|vol/find/report.pdf|48213|1763251200|vol=";
+    CHECK(rows.front().rfind(head, 0) == 0);
+    CHECK(rows.front().ends_with("|indexed|more=0"));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|unverified=0|cut=0|unnamed=0|", 0) == 0);
+    CHECK(rows.back().ends_with("|rows=" + std::to_string(rows.size() - 1)));
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("find|", 0) == 0; }) == 1);
+}
+
+TEST_CASE("imprint plugin: find reports no match for a digest the index does not hold, with its coverage",
+          "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    const auto result = r.find(repeated_digest("0a"));
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 2);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(std::ranges::count_if(rows, [](const std::string& row) { return row.rfind("coverage|", 0) == 0; }) == 1);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find refuses a request it cannot read with the trailer alone", "[imprint][actions][find]") {
+    Running r;
+    r.start();
+    for (const auto& [digests, token] : std::vector<std::pair<std::string, const char*>>{
+             {"", "no_digests"},
+             {std::string(63, 'a'), "bad_digests"},
+             {std::string(63, 'a') + "g", "bad_digests"},
+             {std::string(65 * 64, 'a'), "too_many_digests"}}) {
+        INFO(token);
+        const auto result = r.find(digests);
+        CHECK(result.rc == 1);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(result.result_provenance == std::string{"imprint:"} + token);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == std::string{"find|invalid|"} + token +
+                             "|digests=0|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows=0");
+    }
+}
+
+TEST_CASE("imprint plugin: find while the switch is off reports no match and reads partial", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    REQUIRE(r.run({{"enabled", "false"}}).rc == 0);
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 0);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto rows = captured_rows(result.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("off=1") != std::string::npos; }));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find does not report a match under an excluded directory", "[imprint][actions][find]") {
+    Running r; // the host's roots are excluded, and the seeded mount is below one
+    r.seed_roots = false;
+    seed_hashed_file(r.store(), host_roots().front().c_str(), "hidden.bin", "07");
+    exclude_host_roots(r.store());
+    r.start();
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    CHECK(std::ranges::none_of(rows, [](const std::string& row) { return row.rfind("match|", 0) == 0; }));
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.rfind("coverage|partial|", 0) == 0 && row.find("excluded=1") != std::string::npos; }));
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=0|", 0) == 0);
+}
+
+TEST_CASE("imprint plugin: find with no store answers a failed trailer", "[imprint][actions][find]") {
+    Running r;
+    r.seed_roots = false;
+    REQUIRE(fs::create_directory(r.store()));
+    r.start();
+    const auto result = r.find(repeated_digest("07"));
+    CHECK(result.rc == 1);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_provenance == "imprint:store_unavailable");
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].rfind("find|failed|store_unavailable|", 0) == 0);
 }

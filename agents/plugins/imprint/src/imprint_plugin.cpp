@@ -30,6 +30,7 @@
 #include "imprint_baseline.hpp"
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
+#include "imprint_find.hpp"
 #include "imprint_fs.hpp"
 #include "imprint_maintenance.hpp"
 
@@ -73,6 +74,21 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens "
          "and hashes regular files under a held handle, never a cloud placeholder"},
+    },
+    {
+        /* .action      = */ "find",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the stored index of the device's local volumes: the files whose stored digest equals each "
+         "digest asked for, with coverage"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the stored index of the device's local volumes: the files whose stored digest equals each "
+         "digest asked for, with coverage"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
+         "answers from the stored index of the device's fixed NTFS volumes: the files whose stored digest equals "
+         "each digest asked for, with coverage"},
     },
 };
 
@@ -178,7 +194,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"configure", nullptr};
+        static const char* acts[] = {"configure", "find", nullptr};
         return acts;
     }
 
@@ -234,6 +250,8 @@ public:
         return imprint::execute_contained(ctx, kLegExceptionToken, [&]() -> int {
             if (action == "configure")
                 return do_configure(ctx, params);
+            if (action == "find")
+                return do_find(ctx, params);
             ctx.write_output(std::string{"unknown action: "} +
                              yuzu::util::safe_output_field(
                                  yuzu::util::sanitize_utf8(std::string{action})));
@@ -362,6 +380,47 @@ private:
         report(ctx, *db, *settings, steps->shutdown_flag());
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
         return 0;
+    }
+
+    /// Writes an answer's rows and states its status. A failed answer is the trailer alone.
+    static int finish_find(yuzu::CommandContext& ctx, const imprint::FindAnswer& answer, std::string_view reason) {
+        for (const auto& row : answer.rows)
+            ctx.write_output(row);
+        if (answer.failed) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  std::format("imprint:{}", reason));
+            return 1;
+        }
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK,
+                              answer.complete ? YUZU_RESULT_COMPLETENESS_FULL : YUZU_RESULT_COMPLETENESS_PARTIAL, "");
+        return 0;
+    }
+
+    /// `find`: the stored answer to the digests asked for. It reads the store in one call and never starts a walk.
+    int do_find(yuzu::CommandContext& ctx, yuzu::Params params) {
+        const auto request = imprint::parse_find_request(params.get("digests"));
+        if (!request) {
+            const auto answer = imprint::find_invalid(request.error());
+            return finish_find(ctx, answer, imprint::to_string(request.error()));
+        }
+        std::shared_ptr<imprint::ImprintDb> db;
+        {
+            std::lock_guard lock(mu_);
+            db = db_;
+        }
+        if (!db)
+            return finish_find(ctx, imprint::find_failed("store_unavailable"), "store_unavailable");
+        const auto store_dirs = store_dirs_of(*db);
+        if (!store_dirs)
+            return finish_find(ctx, imprint::find_failed("store_dir_unnamed"), "store_dir_unnamed");
+        const auto snapshot =
+            db->answer_snapshot(request->digests, imprint::AnswerRead{.quota = imprint::find_quota(*request)});
+        std::optional<imprint::ExclusionPolicy> policy;
+        if (snapshot)
+            policy.emplace(snapshot->settings.excluded_dirs, *store_dirs, imprint::fold_for(imprint::kHostOs));
+        const auto answer = imprint::answer_find(
+            *request, snapshot, [&policy](const std::string& path) { return policy && policy->reason_for(path); });
+        return finish_find(ctx, answer, "store_unavailable");
     }
 
     /// The cancel flags are agent core's to make: a hash worker can outlive this plugin.

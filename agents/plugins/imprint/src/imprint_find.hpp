@@ -118,6 +118,22 @@ struct FindAnswer {
     return a;
 }
 
+/// How many match rows one digest may show: the answer's match rows shared equally.
+[[nodiscard]] inline std::size_t find_quota(const FindRequest& request) {
+    return kMaxMatchRows / std::max<std::size_t>(request.digests.size(), 1);
+}
+
+/// The answer to a request that could not be read: the trailer alone, naming the fault.
+[[nodiscard]] inline FindAnswer find_invalid(FindFault fault) {
+    FindAnswer a;
+    a.failed = true;
+    a.rows.push_back(trailer_row("find", "invalid", to_string(fault),
+                                 {{"digests", 0}, {"matches", 0}, {"unverified", 0}, {"cut", 0}, {"unnamed", 0},
+                                  {"volumes", 0}, {"gaps", 0}},
+                                 0));
+    return a;
+}
+
 /// The answer to `request` from `snapshot`, which was read in one store call.
 ///
 /// Each digest takes an equal share of kMaxMatchRows, so a digest with a stored match always shows one. A digest
@@ -140,7 +156,7 @@ struct FindAnswer {
         std::map<int64_t, int64_t> generation;
         for (const auto& v : snap.volumes)
             generation[v.volume_id] = v.coverage_generation;
-        const std::size_t quota = kMaxMatchRows / std::max<std::size_t>(request.digests.size(), 1);
+        const std::size_t quota = find_quota(request);
         for (const auto& window : snap.matches) {
             std::vector<const DigestMatch*> shown;
             for (const DigestMatch& m : window) {

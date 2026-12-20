@@ -1,6 +1,6 @@
 ## Imprint Definitions
-## Reads or sets Imprint's local switch, byte budget and excluded directories (ADR-3019).
-## Plugin: imprint | Actions: configure
+## Reads or sets Imprint's local switch, byte budget and excluded directories, and finds files by SHA-256 (ADR-3019).
+## Plugin: imprint | Actions: configure, find
 ##
 ## Imprint keeps a retained file identity index on each device. It is on by default and has its
 ## own switch; this action reads or sets that switch, the byte budget and the excluded
@@ -12,6 +12,12 @@
 ## Send it to one device, a device group or the whole fleet like any other instruction. The server
 ## kill switch PUT /api/v1/plugin-config/imprint/kill-switch?action=configure stops the server
 ## sending it; it does not turn the index off on a device.
+##
+## find answers from what the index holds: the files whose stored SHA-256 equals each digest asked
+## for, with the coverage the answer rests on. It reads the store and starts no walk, so an
+## answer is exactly as complete as the index, and says how complete that is. Dispatched under the
+## FileRetrieval securable with AdminOrApproval, and its stored rows are read at Forensics:Read
+## like every Imprint row.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -150,6 +156,140 @@ spec:
         platforms: [windows, linux, darwin]
 
   readablePayload: "Configure Imprint"
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [endpoint-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [imprint]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.imprint.find
+  displayName: Find Files By SHA256 In The Imprint Index
+  version: 1.0.0
+  description: >
+    Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file
+    identity index on the device, and states how much of the device that index covers. It reads the
+    store and starts no walk and hashes nothing, so it answers at once and an answer with no match
+    means not found only when its coverage row reads complete. A digest is stored only for a file the
+    device finished hashing, so a file not yet hashed, a file on a volume still being indexed and a
+    file in an excluded directory are not found; the coverage row and the gap rows name each such
+    scope. Every answer ends with one find row, the trailer, which counts the rows before it so a
+    reader can tell a whole answer from a cut one. A match row carries the file's path, size, the
+    time it was hashed, its volume and the position that finds it. At most 200 match rows are shown,
+    shared equally among the digests; a digest with more stored names marks its last shown row more=1
+    and the answer reads partial. While Imprint is switched off on the device nothing is read from the
+    index: the answer has no match row and its coverage row reads partial with off=1. On by default
+    (an operator can switch it off with the plugin kill switch); a non-administrator needs an
+    approval. Stored results are read at Forensics:Read.
+  tags: [filesystem, security, ioc, compliance, hash, file-identity]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: imprint
+    action: find
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [digests]
+    properties:
+      digests:
+        type: string
+        displayName: SHA256 Digests
+        description: >
+          One to 64 SHA-256 digests, each 64 hex digits in either case, written one after another
+          with no separator. A length that is not a multiple of 64, a character that is not a hex
+          digit or more than 64 digests is refused with a find row reading invalid, before the
+          store is read. A digest given twice is read once. The server never keeps this value in the
+          execution record or in an approval.
+        validation:
+          minLength: 64
+          maxLength: 4096
+
+  result:
+    # match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<n>|at=<file row>.<path row>|indexed|more=<0|1>
+    # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>
+    # gap|<scope>|<reason>|entries=<n|unknown>
+    # coverage|<complete|partial>|<reason>=<n>,...
+    # find|<ok|invalid|failed>|<reason>|digests=|matches=|unverified=|cut=|unnamed=|volumes=|gaps=|rows=
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [match, volume, gap, volumes_dropped, gaps_dropped, coverage, find]
+        description: 'Row shape discriminator (field 0). The find row is the last row of every answer and there is exactly one.'
+        example: match
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'match: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. coverage: complete or partial. find: ok, invalid or failed.'
+        example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'match: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; empty when the path does not fit a row, in which case at= finds it. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". find: the reason, a closed token, or "-".'
+        example: /srv/data/report-2026.pdf
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'match: the size in bytes as stored. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.'
+        example: '48213'
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'match: the time the file was hashed, in seconds since the epoch. volume: gen=<n>, the volume coverage generation. find: matches=<n>.'
+        example: '1763251200'
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'match: vol=<id>, the volume the file is on. volume: reconciled=<time>. find: unverified=<n>.'
+        example: vol=1
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'match: gen=<n>, the generation of that volume when the answer was read. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1.'
+        example: gen=3
+        platforms: [windows, linux, darwin]
+      - name: field_7
+        type: string
+        description: 'match: at=<file row>.<path row>, the position of this name in the index. find: unnamed=<n>, the match rows whose path is empty.'
+        example: at=412.1
+        platforms: [windows, linux, darwin]
+      - name: field_8
+        type: string
+        description: 'match: indexed, the digest is the one the index stored. find: volumes=<n>, the volume rows.'
+        example: indexed
+        platforms: [windows, linux, darwin]
+      - name: field_9
+        type: string
+        description: 'match: more=1 on the last shown row of a digest that has further stored names, else more=0. find: gaps=<n>, the gap rows.'
+        example: more=0
+        platforms: [windows, linux, darwin]
+      - name: field_10
+        type: string
+        description: 'find: rows=<n>, the number of rows before this one.'
+        example: rows=7
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Find files with SHA256 digests {{digests}} in the Imprint index"
+
+  gather:
+    ttlSeconds: 600
 
   approval:
     mode: role-gated

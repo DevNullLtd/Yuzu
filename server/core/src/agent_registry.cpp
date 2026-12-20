@@ -1474,6 +1474,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
         // imprint
         {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
+        {"imprint.find", "Find the files this device's retained index holds under each SHA-256 digest asked for, with the coverage the answer rests on (read from the stored index; starts no walk)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "

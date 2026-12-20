@@ -123,7 +123,7 @@ REQUIRED: list[tuple[str, str, str, str]] = [
     ("cert-all-rows", CERT_FRAGMENT,
      "static_assert(all_rows_forensics_read(kPluginActionCatalogueCertificates),",
      "the tier is per plugin: one row without the flag would split the plugin across two tiers"),
-    ("imprint-rows", IMPRINT_FRAGMENT, "std::array<CommandCapability, 1> kPluginActionCatalogueImprint",
+    ("imprint-rows", IMPRINT_FRAGMENT, "std::array<CommandCapability, 2> kPluginActionCatalogueImprint",
      "the imprint plugin's rows are all in this fragment: a new row is a deliberate change here"),
     ("imprint-all-flagged", IMPRINT_FRAGMENT,
      "static_assert(std::ranges::all_of(kPluginActionCatalogueImprint, [](const CommandCapability& row) { "

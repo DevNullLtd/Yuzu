@@ -23,11 +23,15 @@ BUDGET = REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_budget.
 
 ALL_OSES = ["windows", "linux", "darwin"]
 DEFINITION_ID = "crossplatform.imprint.configure"
+FIND_ID = "crossplatform.imprint.find"
 PARAMETERS = ["enabled", "tags_enabled", "budget_bytes", "free_disk_floor_bytes", "excluded_dirs"]
 LIST_PATTERN = r"^\s*\[[\s\S]*\]\s*$"
 BOOL_PATTERN = "^(true|false)$"
 BYTES_PATTERN = "^[0-9]+$"
 COLUMNS = ["row_kind", "name", "value"]
+FIND_COLUMNS = ["row_kind"] + [f"field_{n}" for n in range(1, 11)]
+FIND_ROW_KINDS = ["match", "volume", "gap", "volumes_dropped", "gaps_dropped", "coverage", "find"]
+MAX_DIGESTS = 64
 
 
 def _definitions() -> dict:
@@ -41,7 +45,7 @@ def _spec() -> dict:
 
 class ImprintDefinition(unittest.TestCase):
     def test_one_definition_naming_the_plugin_and_action(self):
-        self.assertEqual(sorted(_definitions()), [DEFINITION_ID])
+        self.assertEqual(sorted(_definitions()), [DEFINITION_ID, FIND_ID])
         spec = _spec()
         self.assertEqual(spec["execution"]["plugin"], "imprint")
         self.assertEqual(spec["execution"]["action"], "configure")
@@ -87,6 +91,35 @@ class ImprintDefinition(unittest.TestCase):
                 self.assertIn(str(value), text[name]["description"])
                 self.assertRegex(budget, rf"{constant}\s*=\s*{value // gib}\s*\*\s*kGiB|{constant}\s*=\s*{value}")
         self.assertIn(str(64 << 20), _definitions()[DEFINITION_ID]["metadata"]["description"])
+
+    def test_find_names_the_plugin_action_and_the_catalogue_gate(self):
+        spec = _definitions()[FIND_ID]["spec"]
+        self.assertEqual(spec["execution"]["plugin"], "imprint")
+        self.assertEqual(spec["execution"]["action"], "find")
+        self.assertEqual(spec["platforms"], ALL_OSES)
+        self.assertEqual(spec["type"], "question")
+        self.assertEqual(spec["approval"]["mode"], "role-gated")
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["imprint"])
+
+    def test_find_digests_parameter_is_bounded_by_the_plugins_cap(self):
+        spec = _definitions()[FIND_ID]["spec"]
+        self.assertEqual(spec["parameters"]["required"], ["digests"])
+        props = spec["parameters"]["properties"]
+        self.assertEqual(list(props), ["digests"])
+        header = (REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_find.hpp").read_text(encoding="utf-8")
+        self.assertRegex(header, rf"kMaxDigests\s*=\s*{MAX_DIGESTS}\b")
+        validation = props["digests"]["validation"]
+        self.assertEqual(validation["minLength"], 64)
+        self.assertEqual(validation["maxLength"], MAX_DIGESTS * 64)
+
+    def test_find_result_columns_cover_every_row_the_plugin_writes(self):
+        columns = _definitions()[FIND_ID]["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], FIND_COLUMNS)
+        self.assertEqual(columns[0]["values"], FIND_ROW_KINDS)
+        self.assertTrue(columns[0]["discriminator"])
+        for column in columns:
+            with self.subTest(column=column["name"]):
+                self.assertEqual(column["platforms"], ALL_OSES)
 
     def test_no_text_names_an_earlier_build(self):
         raw = DEFINITION.read_text(encoding="utf-8").lower()

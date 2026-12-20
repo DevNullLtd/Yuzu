@@ -30,7 +30,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueImprint{{
+inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueImprint{{
     {
         .plugin = "imprint",
         .action = "configure",
@@ -39,6 +39,18 @@ inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueImprint{
         .securable = "Infrastructure",
         .operation = authz::Operation::Write,
         .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .stored_rows = StoredRowTier::ForensicsRead,
+    },
+    {
+        .plugin = "imprint",
+        .action = "find",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "FileRetrieval",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::High,
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
         .stored_rows = StoredRowTier::ForensicsRead,

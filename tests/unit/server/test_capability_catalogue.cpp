@@ -1501,8 +1501,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // The seven certificates rows, the seven interaction rows and the imprint rows (the tier is per plugin).
-    CHECK(flagged_rows == 15);
+    // The seven certificates rows, the seven interaction rows and the two imprint rows (the tier is per plugin).
+    CHECK(flagged_rows == 16);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
@@ -1593,14 +1593,14 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
     }
 }
 
-/// Exact-row pin for `imprint.configure`: it writes the plugin's own store, so it is
+/// Exact-row pins for the imprint rows. `configure` writes the plugin's own store, so it is
 /// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
 /// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
 /// and any gate, so only this pin catches the gate being dropped.
 TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_imprint();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 2);
     const auto& r = rows[0];
     CHECK(r.plugin == "imprint");
     CHECK(r.action == "configure");
@@ -1612,4 +1612,25 @@ TEST_CASE("capability catalogue: imprint.configure pins its exact classification
     CHECK_FALSE(r.system_reserved);
     CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
     CHECK(r.stored_rows == StoredRowTier::ForensicsRead); // the tier is per plugin: every imprint row carries it
+}
+
+/// Exact-row pin for `imprint.find`: it reads the stored index of the device, so it is ReadOnly/None on
+/// `FileRetrieval:Read` at High risk behind `AdminOrApproval`, like the files walker's reads, and it declares no
+/// continuation: each request, `after=` ones included, is approved on its own.
+TEST_CASE("capability catalogue: imprint.find pins its exact classification, gate and tier",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 2);
+    const auto& r = rows[1];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "find");
+    CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(r.mutability == Mutability::None);
+    CHECK(r.securable == "FileRetrieval");
+    CHECK(r.operation == authz::Operation::Read);
+    CHECK(r.risk_tier == authz::RiskTier::High);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+    CHECK(r.continuation_param.empty());
 }
