@@ -44,12 +44,13 @@
 %%%   back every earlier reservation, and `delete/1' gives the share back by the key of the entry's
 %%%   own stored peer. Divisor 1 turns it off and takes no peer counter at all.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
-%%%   found it. The bounds are reserved with counters before the row is written, and
-%%%   every admission and delete runs under ONE lock (see "The counters" below), one at a
-%%%   time, so the stored totals never exceed a bound and a refusal is never early (an
-%%%   admission that is itself about to be refused holds no reservation another can see).
-%%%   A process killed in the middle of one is repaired by the next process that touches a
-%%%   counter, which sets every counter from the rows: the counters never stay wrong.
+%%%   found it. The bounds are reserved with atomic counters before the row is
+%%%   written, so the stored totals never exceed a bound; under concurrent
+%%%   admission a refusal may come marginally early (a concurrent admission that
+%%%   is itself about to be refused briefly holds a reservation). Nothing here takes a
+%%%   lock: admissions and deletes run concurrently. A process killed in the middle of one
+%%%   is found and repaired by `settle/0' (see "The counters" below): the counters never
+%%%   stay wrong.
 %%% - Bytes are the external size of the WHOLE stored frame (`frame_bytes/1'),
 %%%   never the size of one field. The frame is the agent's CommandResponse
 %%%   verbatim, the forward RPC carries all of it, and an agent controls every
@@ -138,12 +139,24 @@
 %%% The atomics hold the node-wide entry count, the byte total and the sequence.
 %%%
 %%% The counters (K4). The node's count and bytes, and every `{agent, _}' and `{peer, _}' row, are
-%%% changed only under the lock row `{lock, Pid}' (the comment above `settle/0'). A lock whose owner
-%%% is dead is a kill in the middle of a change: the next process that admits, deletes or reads a
-%%% counter takes the lock over and sets the node, agent and peer counters from the rows before it
-%%% goes on, so no counter outlives its entry. `counts/0', `agent_count/1', `agent_bytes/1' and
-%%% `peer_count/1' read through `settle/0'. A recount scans every entry once (about 0.2 s at 250,000
-%%% entries over 25,000 agents, measured) and only happens after a kill inside the section, never in normal operation.
+%%% changed in several steps by the process that admits or deletes. Each admit and delete writes a
+%%% reservation row `{{resv, Pid}}' before its first step and removes it after its last: the row
+%%% says "this process may have a counter half changed" and costs two ETS operations, no lock and
+%%% no waiting. The reservation rows and the gate row live in a second public named table,
+%%% `yuzu_gw_guardian_resv' (a `set', created beside the hold table by the same owner): in the
+%%% hold table's own tree their churn (one insert and one delete per operation, every process
+%%% on the same key range) cost a third of the throughput at 5,000 concurrent admitters. A reservation whose process is dead is a kill inside that span. `settle/0' (the
+%%% upstream process calls it at start and on its tick) finds such a row, puts a gate row
+%%% `{gate, Pid}' up (an admit or a delete that finds the gate takes its reservation back and
+%%% waits until it is gone), waits for the live reservations to end, sets the node, agent and peer
+%%% counters from the rows (every row is a held entry, and nothing else is changing a counter)
+%%% and removes the dead reservations. The repair is exact because nothing runs beside it, and
+%%% idempotent: a repairer that is killed leaves the same dead reservations for the next one.
+%%% Recording the steps instead cannot be exact: a kill between a step and its record leaves a
+%%% step nobody can classify, and ETS has no write that spans two objects. A recount scans every
+%%% entry once (about 0.2 s at 250,000 entries over 25,000 agents) and only happens after a kill
+%%% inside the span. A pid is reused only after about 2^28 processes have been spawned on the
+%%% node, so a dead reservation is found long before its pid names another process.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_store).
@@ -159,9 +172,12 @@
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
 
 -define(TABLE, yuzu_gw_guardian_hold).
-%% The key of the one row that says a process is changing the counters (see "The counters" in
-%% the module doc).
--define(LOCK, lock).
+%% The reservation and gate rows live in a table of their own (see "The counters").
+-define(RESV, yuzu_gw_guardian_resv).
+%% The key of the one row that says a repair has the counters (see "The counters" in the module
+%% doc), and how long a repair waits for live reservations before it leaves for the next tick.
+-define(GATE, gate).
+-define(DRAIN_MS, 100).
 
 -define(DEFAULT_MAX, 250000).
 -define(DEFAULT_MAX_BYTES, 268435456).          %% 256 MiB
@@ -305,6 +321,18 @@ ensure_table(MemoryFun, Options) when is_function(MemoryFun, 0), is_map(Options)
             Divisor = yuzu_gw_env:env_int(guardian_hold_peer_divisor, ?DEFAULT_PEER_DIVISOR,
                                           1, ?MAX_PEER_DIVISOR),
             true = ets:insert(?TABLE, {peer_cfg, Divisor}),
+            ensure_resv_table();
+        _ ->
+            ensure_resv_table()
+    end.
+
+%% The table of reservation and gate rows (see "The counters"): created with the hold table by
+%% the same owner, and here too when only the hold table is there, so no operation finds it missing.
+ensure_resv_table() ->
+    case ets:whereis(?RESV) of
+        undefined ->
+            ?RESV = ets:new(?RESV, [named_table, public, set, {read_concurrency, true},
+                                    {write_concurrency, true}]),
             ok;
         _ ->
             ok
@@ -382,7 +410,8 @@ default_max_bytes_logged(MemoryFun, MinBytes) ->
 delete_table() ->
     case ets:whereis(?TABLE) of
         undefined -> ok;
-        _ -> true = ets:delete(?TABLE), _ = persistent_term:erase(?FRAME_KEY), ok
+        _ -> _ = catch ets:delete(?RESV), true = ets:delete(?TABLE),
+             _ = persistent_term:erase(?FRAME_KEY), ok
     end.
 
 %%--------------------------------------------------------------------
@@ -407,10 +436,11 @@ admit(AgentId, Frame, Origin, NowMs) when is_map(Origin), is_integer(NowMs) ->
         [{meta, A, Max, MaxBytes, PerAgent, _Ttl}] ->
             case too_large(Frame) of
                 true  -> {error, too_large};
-                false -> locked(A, fun() ->
-                                       do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame,
-                                                Origin, NowMs)
-                                   end)
+                false -> section(admit_reserved,
+                                 fun() ->
+                                     do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame,
+                                              Origin, NowMs)
+                                 end)
             end;
         [] ->
             {error, unavailable}
@@ -428,6 +458,7 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
     fault(admit_agent),
     case AgentN > PerAgent orelse AgentB > agent_bytes_limit(MaxBytes) of
         true ->
+            fault(admit_refused),
             agent_release(AgentId, Bytes),
             {error, agent_full};
         false ->
@@ -435,6 +466,7 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
             %% frame is over and gives back every reservation made before it.
             case peer_reserve(Max, MaxBytes, maps:get(peer, Origin, undefined), Bytes) of
                 refused ->
+                    fault(admit_refused),
                     agent_release(AgentId, Bytes),
                     {error, peer_full};
                 {ok, PeerKey} ->
@@ -446,6 +478,7 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
 do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs) ->
     case atomics:add_get(A, ?I_COUNT, 1) > Max of
         true ->
+            fault(admit_refused),
             atomics:sub(A, ?I_COUNT, 1),
             peer_unreserve(PeerKey, Bytes),
             agent_release(AgentId, Bytes),
@@ -454,6 +487,7 @@ do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs) -
             fault(admit_count),
             case atomics:add_get(A, ?I_BYTES, Bytes) > MaxBytes of
                 true ->
+                    fault(admit_refused),
                     atomics:sub(A, ?I_BYTES, Bytes),
                     atomics:sub(A, ?I_COUNT, 1),
                     peer_unreserve(PeerKey, Bytes),
@@ -497,10 +531,10 @@ release(Seq, Attempts) when is_integer(Attempts), Attempts >= 0 ->
 delete(Seq) ->
     case meta_atomics() of
         undefined -> ok;
-        A         -> locked(A, fun() -> delete_locked(A, Seq) end)
+        A         -> section(delete_reserved, fun() -> do_delete(A, Seq) end)
     end.
 
-delete_locked(A, Seq) ->
+do_delete(A, Seq) ->
     case ets:take(?TABLE, Seq) of
         [{Seq, AgentId, _Frame, Bytes, _, _, _, _, Peer}] ->
             fault(delete_taken),
@@ -514,6 +548,7 @@ delete_locked(A, Seq) ->
             peer_unreserve(peer_taken(Peer), Bytes),
             fault(delete_peer),
             agent_release(AgentId, Bytes),
+            fault(delete_agent),
             ok;
         [] ->
             ok
@@ -1116,7 +1151,6 @@ oldest_idle() ->
 %% @doc The node-wide entry count and frame byte total.
 -spec counts() -> #{count := non_neg_integer(), bytes := non_neg_integer()}.
 counts() ->
-    ok = settle(),
     case ets:lookup(?TABLE, meta) of
         [{meta, A, _, _, _, _}] ->
             #{count => atomics:get(A, ?I_COUNT), bytes => atomics:get(A, ?I_BYTES)};
@@ -1127,7 +1161,6 @@ counts() ->
 %% @doc The number of entries held for AgentId.
 -spec agent_count(term()) -> non_neg_integer().
 agent_count(AgentId) ->
-    ok = settle(),
     case ets:lookup(?TABLE, {agent, AgentId}) of
         [{_, N, _}] -> N;
         [] -> 0
@@ -1136,7 +1169,6 @@ agent_count(AgentId) ->
 %% @doc The frame bytes held for AgentId.
 -spec agent_bytes(term()) -> non_neg_integer().
 agent_bytes(AgentId) ->
-    ok = settle(),
     case ets:lookup(?TABLE, {agent, AgentId}) of
         [{_, _, B}] -> B;
         [] -> 0
@@ -1286,7 +1318,6 @@ peer_bytes(Key) ->
 peer_counter(none, _Pos) ->
     0;
 peer_counter(Key, Pos) ->
-    ok = settle(),
     try ets:lookup_element(?TABLE, {peer, Key}, Pos)
     catch error:badarg -> 0
     end.
@@ -1347,84 +1378,140 @@ peer_unreserve(Key, Bytes) ->
 %% The counters (the node's entry count and byte total, the agent's and the peer's rows) are
 %% changed in several steps, in the process that admits or deletes, so a kill between two steps
 %% would leave a count for an entry that has no row, or a row with no count, for the life of the
-%% node. Every change of them therefore runs under ONE lock, a row `{lock, Pid}' taken with
-%% `insert_new' and removed when the section ends, however it ends but a kill. A process that finds
-%% the lock held by a process that is DEAD (a kill is the only way the lock outlives its section)
-%% takes it over with a compare-and-swap of exactly that row and, before it does its own work,
-%% sets every counter from the rows. Nobody else is changing a counter while it holds the lock and
-%% the rows are the truth (a row is written inside the section, after the counters it needs), so
-%% that recount is exact: it cannot wipe the reservation of a live admit (a live admit holds the
-%% lock, and is waited for) and it cannot be off by an admit or a delete that lands inside the
-%% scan (none can). A reader (`settle/0') does the same for a lock whose holder is dead and
-%% otherwise reads what is there: a reading taken while a live process is inside its section
-%% can include its half-made reservation, as before. The lock is held for a few ETS operations
-%% (microseconds); a waiter yields and then sleeps 1 ms.
-%% @doc Make the counters exact if a process died in the middle of changing them: a no-op
-%% unless the lock names a dead process. Called by every counter read and by a restarted upstream
-%% process.
--spec settle() -> ok.
+%% node. Taking a lock around the steps would make every admit and every delete wait for every
+%% other (the upstream process's deletes stopped at 6,000 admits a second), so none is taken:
+%% each admit and delete writes a reservation row `{{resv, Pid}}' first and removes it last (in an
+%% `after', so only a death, which runs nothing, leaves it), and looks that no repair has put up
+%% the gate. A repair is `settle/0'.
+%% @doc Make the counters exact if a process died in the middle of changing them. `clean': no
+%% reservation names a dead process, nothing was touched. `repaired': one did; the counters were
+%% set from the rows and the dead reservations removed. `deferred': one did, but a live
+%% reservation did not end within 100 ms (or another repair is running); nothing was changed and
+%% the next call tries again. Called by a restarted upstream process and on its tick; a no-op
+%% without a table.
+-spec settle() -> clean | repaired | deferred.
 settle() ->
-    try ets:lookup(?TABLE, ?LOCK) of
-        [{?LOCK, Holder}] ->
-            case is_process_alive(Holder) of
-                true  -> ok;
-                false -> case meta_atomics() of
-                             undefined -> ok;
-                             A         -> locked(A, fun() -> ok end)
-                         end
-            end;
-        [] ->
-            ok
+    try dead_reservations() of
+        []   -> clean;
+        Dead -> repair(Dead)
     catch
-        error:badarg -> ok
+        error:badarg -> clean
     end.
 
-%% Run Fun with the lock; first the recount, if the lock was a dead process's.
-locked(A, Fun) ->
-    case lock(0) of
-        ok     -> ok;
-        repair -> repair_counters(A)
-    end,
-    try Fun()
-    after unlock()
+%% The pids of the reservations whose process is dead.
+dead_reservations() ->
+    [P || [P] <- ets:match(?RESV, {{resv, '$1'}}), not is_process_alive(P)].
+
+repair(_Seen) ->
+    case meta_atomics() of
+        undefined ->
+            clean;
+        A ->
+            case take_gate() of
+                false -> deferred;
+                true  -> try repair_gated(A) after drop_gate() end
+            end
     end.
 
-lock(Spins) ->
+%% With the gate up: wait for every live reservation to end (an operation that starts now sees
+%% the gate and takes its reservation back), then nothing is changing a counter and the rows are
+%% the truth. The dead reservations are removed only after the recount, and only the ones seen
+%% dead: a pid that is dead stays dead.
+repair_gated(A) ->
+    case drain(erlang:monotonic_time(millisecond) + ?DRAIN_MS) of
+        {ok, Dead} ->
+            repair_counters(A),
+            lists:foreach(fun(P) -> ets:delete(?RESV, {resv, P}) end, Dead),
+            repaired;
+        timeout ->
+            deferred
+    end.
+
+drain(Deadline) ->
+    {Live, Dead} = lists:partition(fun is_process_alive/1,
+                                   [P || [P] <- ets:match(?RESV, {{resv, '$1'}})]),
+    case Live of
+        [] ->
+            {ok, Dead};
+        _ ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true  -> timeout;
+                false -> receive after 1 -> ok end, drain(Deadline)
+            end
+    end.
+
+%% Put the gate up. `false' when a live process holds it (another repair); the gate of a dead
+%% process is taken over (a compare-and-swap of exactly that row, so one of two takers wins).
+take_gate() ->
     Me = self(),
-    case ets:insert_new(?TABLE, {?LOCK, Me}) of
+    case ets:insert_new(?RESV, {?GATE, Me}) of
         true ->
-            ok;
+            true;
         false ->
-            case ets:lookup(?TABLE, ?LOCK) of
-                [{?LOCK, Me}] ->
-                    %% ours already: a section that ended without its unlock (never expected)
-                    repair;
-                [{?LOCK, Holder} = Row] ->
+            case ets:lookup(?RESV, ?GATE) of
+                [{?GATE, Holder} = Row] ->
                     case is_process_alive(Holder) of
-                        true ->
-                            wait(Spins),
-                            lock(Spins + 1);
-                        false ->
-                            %% two takers of one dead lock: the swap lets exactly one win
-                            case ets:select_replace(?TABLE, [{Row, [], [{const, {?LOCK, Me}}]}]) of
-                                1 -> repair;
-                                0 -> lock(Spins)
-                            end
+                        true  -> false;
+                        false -> ets:select_replace(?RESV, [{Row, [], [{const, {?GATE, Me}}]}]) =:= 1
                     end;
                 [] ->
-                    lock(Spins)
+                    take_gate()
+            end
+    end.
+
+drop_gate() ->
+    _ = ets:delete_object(?RESV, {?GATE, self()}),
+    ok.
+
+%% Run Fun between a reservation and its removal. The reservation comes first, then the look at
+%% the gate, and a repair puts the gate up first and then looks at the reservations: whichever
+%% is first, one of them sees the other, so a repair never recounts under a live operation. An
+%% operation that finds the gate up takes its reservation back (a repair never waits for one that
+%% is only waiting), waits for the gate to go and starts again. Point is the test seam after the
+%% reservation. No table: the reservation raises badarg and the caller's own table reads would.
+section(Point, Fun) ->
+    Key = {resv, self()},
+    true = ets:insert(?RESV, {Key}),
+    case ets:member(?RESV, ?GATE) of
+        false ->
+            try
+                fault(Point),
+                Fun()
+            after
+                release(Key)
+            end;
+        true ->
+            release(Key),
+            wait_for_gate(0),
+            section(Point, Fun)
+    end.
+
+release(Key) ->
+    try ets:delete(?RESV, Key)
+    catch error:badarg -> true
+    end.
+
+%% Wait until the gate is gone; the gate of a dead repairer is removed by whoever finds it.
+wait_for_gate(Spins) ->
+    case ets:lookup(?RESV, ?GATE) of
+        [] ->
+            ok;
+        [{?GATE, Holder} = Row] ->
+            case is_process_alive(Holder) of
+                true ->
+                    wait(Spins),
+                    wait_for_gate(Spins + 1);
+                false ->
+                    _ = ets:delete_object(?RESV, Row),
+                    ok
             end
     end.
 
 wait(Spins) when Spins < 100 -> erlang:yield();
 wait(_Spins)                 -> receive after 1 -> ok end.
 
-unlock() ->
-    _ = ets:delete_object(?TABLE, {?LOCK, self()}),
-    ok.
-
 %% Set the node's count and bytes and every agent's and peer's counter from the rows. Called
-%% with the lock held.
+%% with the gate up and no live reservation.
 repair_counters(A) ->
     {Count, Bytes, Agents, Peers} = tally_rows(),
     atomics:put(A, ?I_COUNT, Count),

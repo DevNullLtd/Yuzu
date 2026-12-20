@@ -2483,6 +2483,7 @@ handle_info({timeout, TRef, guardian_due}, #state{gtimer = {_, TRef}} = State) -
 %% safety net (a drain also follows every result and every breaker move).
 handle_info(guardian_tick, State) ->
     Before = notify_counts(State),
+    ok = guardian_settle_counters(),
     State0 = guardian_sweep_start(State),
     State1 = guardian_owed_sweep(State0),
     State2 = guardian_signal_tick(State1),
@@ -4934,6 +4935,28 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
             end
     end.
 
+%% Repair the hold's counters if a process was killed in the middle of changing them (K4,
+%% yuzu_gw_guardian_store:settle/0). It reads the reservation rows (a few at a time) and does
+%% nothing else unless one names a dead process; a repair waits for live admits and deletes
+%% for at most 100 ms and is only ever the tick's or a restart's. A fault in it costs this
+%% repair, never this process.
+guardian_settle_counters() ->
+    try yuzu_gw_guardian_store:settle() of
+        deferred ->
+            yuzu_gw_safe_call:warn_limited(guardian_counter_repair_deferred,
+                                           "The Guardian hold's counters could not be repaired yet: "
+                                           "a live admit or delete outlasted the wait", []),
+            ok;
+        _ ->
+            ok
+    catch
+        Class:Reason ->
+            yuzu_gw_safe_call:warn_limited(guardian_counter_repair_failed,
+                                           "The Guardian hold's counter repair failed: ~p:~p",
+                                           [Class, Reason]),
+            ok
+    end.
+
 %% init/1: index what a restarted instance finds in the table, in admission order
 %% (so each agent's order is kept). An entry that was in flight may have been sent
 %% by a worker nobody hears from any more: its attempts are raised by one and it is
@@ -4942,11 +4965,9 @@ guardian_sweep(Now, Deadline, Left, #state{gq = Q, gfails = Fails, gfirst = Firs
 recover_guardian(#state{gq = Q0} = State) ->
     Now = erlang:monotonic_time(millisecond),
     %% A kill of this process or of a session in the middle of a change of the hold's counters
-    %% leaves a lock that names a dead process: settle it now, so the counters equal the rows
-    %% before the first entry is indexed (K4; every later read does it too).
-    ok = try yuzu_gw_guardian_store:settle()
-         catch error:badarg -> ok
-         end,
+    %% leaves a reservation that names a dead process: repair it now, so the counters equal the
+    %% rows before the first entry is indexed (K4; the tick repairs one that is left later).
+    ok = guardian_settle_counters(),
     Entries = try yuzu_gw_guardian_store:scan_index()
               catch error:badarg -> []
               end,
