@@ -989,7 +989,7 @@ def selftest() -> int:
     root_meson = load_root_meson()
     expect(root_adhoc_guard_problems(root_meson) == [], "the real root meson.build must refuse the development peer identity")
     expect(root_adhoc_guard_problems(root_meson.replace("get_option('buildtype') in ['debug', 'debugoptimized']", "true", 1)) != [],
-           "adhoc-release-refused: a guard that no longer tests the buildtype was NOT detected")
+           "adhoc-release-refused: a guard that does not test the buildtype was NOT detected")
     expect(root_adhoc_guard_problems(root_meson.replace("== 'adhoc'", "== 'other'", 1)) != [],
            "adhoc-release-refused: a guard on another value was NOT detected")
     expect(root_adhoc_guard_problems(root_meson.replace("error('-Dmacos_session_peer_identity=adhoc", "message('-Dmacos_session_peer_identity=adhoc", 1)) != [],
