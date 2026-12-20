@@ -25189,6 +25189,56 @@ TEST_CASE("MCP Integration: execute_instruction populates execution_id and threa
     CHECK_FALSE(stored.contains("cursor"));
 }
 
+// A lookup's digests are an indicator list: the agent receives them unchanged, and no stored copy of the request
+// (the execution record) holds one. The `after` position rides beside them and is kept.
+TEST_CASE("MCP Integration: execute_instruction keeps the digests of an imprint lookup out of the execution record",
+          "[pg][mcp][integration][execute]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+
+    McpTestServer ts;
+    ts.execution_tracker_for_test = &tracker;
+    auto dispatch = [&](const std::string& plugin, const std::string& action,
+                        const std::vector<std::string>& agent_ids, const std::string& scope_expr,
+                        const std::unordered_map<std::string, std::string>& params,
+                        const std::string& execution_id, const yuzu::server::DispatchCaller&)
+        -> yuzu::server::ConfinedDispatchOutcome {
+        ts.last_dispatch_plugin = plugin;
+        ts.last_dispatch_action = action;
+        ts.last_dispatch_agent_ids = agent_ids;
+        ts.last_dispatch_scope = scope_expr;
+        ts.last_dispatch_params = params;
+        ts.last_dispatch_execution_id = execution_id;
+        return {.sent = 1, .command_id = "cmd-digests"};
+    };
+    ts.start_with_dispatch(dispatch, "operator");
+
+    const std::string digests(64, 'a');
+    // The request names a pair the fixture's classifier accepts: the redactor is keyed on the parameter name for
+    // every plugin, so any pair serves.
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":232,"params":{"name":"execute_instruction","arguments":{"plugin":"os_info","action":"version","params":{"digests":")" +
+        digests + R"(","after":"412.3"}}}})");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    auto text = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    REQUIRE(text.contains("execution_id"));
+    const auto exec = tracker.get_execution(text["execution_id"].get<std::string>());
+    REQUIRE(exec.has_value());
+
+    REQUIRE(ts.last_dispatch_params.count("digests") == 1);
+    CHECK(ts.last_dispatch_params.at("digests") == digests);
+    CHECK(exec->parameter_values.find(digests) == std::string::npos);
+    auto stored = nlohmann::json::parse(exec->parameter_values);
+    REQUIRE(stored.is_object());
+    CHECK_FALSE(stored.contains("digests"));
+    CHECK(stored.value("after", "") == "412.3");
+    for (const auto& entry : ts.audit_log)
+        CHECK(entry.find(digests) == std::string::npos);
+}
+
 // ── 24. Null dispatch_fn ──────────────────────────────────────────────────
 
 TEST_CASE("MCP Integration: execute_instruction null dispatch_fn", "[mcp][integration][execute]") {
