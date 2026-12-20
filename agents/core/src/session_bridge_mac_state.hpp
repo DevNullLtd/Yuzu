@@ -158,16 +158,21 @@ private:
     std::optional<AckResult> outcome_;
 };
 
-/// The helpers the daemon expects to dial in, one per user id. A start takes a slot before it asks
-/// launchd for the helper, the accept handler delivers the peer to the slot of its user id, and the
-/// start waits on the slot. A peer nobody expects is refused (deliver answers false) and the caller
-/// drops it. The slot, on every path out, takes its entry away, and an undelivered-and-unwanted peer
+/// The helpers the daemon expects to dial in, one per user id, each in the audit session the start
+/// targeted. A start takes a slot before it asks launchd for the helper, the accept handler delivers the
+/// peer to the slot of its user id and audit session id, and the start waits on the slot. A peer nobody
+/// expects, or one of the right user in another session, is refused (deliver answers false, and a slot
+/// that was waiting keeps waiting) and the caller drops it. The slot, on every path out, takes its entry away, and an undelivered-and-unwanted peer
 /// is destroyed with it.
 template <typename Peer> class PeerWaiters {
+    struct Entry {
+        std::uint32_t asid{0};   ///< the audit session id the peer must come from
+        std::optional<Peer> peer; ///< arrived
+    };
     struct Shared {
         std::mutex mu;
         std::condition_variable cv;
-        std::map<std::uint32_t, std::optional<Peer>> expected; ///< present: expected; value: arrived
+        std::map<std::uint32_t, Entry> expected; ///< present: expected
     };
 
 public:
@@ -184,8 +189,8 @@ public:
             {
                 const std::lock_guard lock{shared_->mu};
                 if (const auto it = shared_->expected.find(uid_); it != shared_->expected.end()) {
-                    if (it->second)
-                        unwanted.emplace(std::move(*it->second));
+                    if (it->second.peer)
+                        unwanted.emplace(std::move(*it->second.peer));
                     shared_->expected.erase(it);
                 }
             }
@@ -194,10 +199,10 @@ public:
         /// The peer delivered for this user id, or nullopt at `until`.
         [[nodiscard]] std::optional<Peer> wait(std::chrono::steady_clock::time_point until) {
             std::unique_lock lock{shared_->mu};
-            const auto arrived = [&] { return shared_->expected.at(uid_).has_value(); };
+            const auto arrived = [&] { return shared_->expected.at(uid_).peer.has_value(); };
             if (!mac_detail::wait_until_or_forever(shared_->cv, lock, until, arrived))
                 return std::nullopt;
-            auto& entry = shared_->expected.at(uid_);
+            auto& entry = shared_->expected.at(uid_).peer;
             std::optional<Peer> taken{std::move(entry)};
             entry.reset();
             return taken;
@@ -211,24 +216,24 @@ public:
         std::uint32_t uid_;
     };
 
-    /// Expect a peer of `uid`. nullopt when one is already expected: two starts for one user would
-    /// each take the other's helper.
-    [[nodiscard]] std::optional<Slot> expect(std::uint32_t uid) {
+    /// Expect a peer of `uid` in audit session `asid`. nullopt when one is already expected: two starts
+    /// for one user would each take the other's helper.
+    [[nodiscard]] std::optional<Slot> expect(std::uint32_t uid, std::uint32_t asid) {
         const std::lock_guard lock{shared_->mu};
-        if (!shared_->expected.try_emplace(uid).second)
+        if (!shared_->expected.try_emplace(uid, Entry{asid, std::nullopt}).second)
             return std::nullopt;
         return Slot{shared_, uid};
     }
 
-    /// Hand `peer` to the slot of `uid`. False (and `peer` untouched) when nobody expects one, or the
-    /// one expected has it already.
-    [[nodiscard]] bool deliver(std::uint32_t uid, Peer& peer) {
+    /// Hand `peer` to the slot of `uid`. False (and `peer` untouched) when nobody expects one, the
+    /// one expected has it already, or it expects another audit session than `asid`.
+    [[nodiscard]] bool deliver(std::uint32_t uid, std::uint32_t asid, Peer& peer) {
         {
             const std::lock_guard lock{shared_->mu};
             const auto it = shared_->expected.find(uid);
-            if (it == shared_->expected.end() || it->second.has_value())
+            if (it == shared_->expected.end() || it->second.peer.has_value() || it->second.asid != asid)
                 return false;
-            it->second.emplace(std::move(peer));
+            it->second.peer.emplace(std::move(peer));
         }
         shared_->cv.notify_all();
         return true;

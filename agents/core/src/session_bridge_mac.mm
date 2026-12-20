@@ -319,7 +319,7 @@ void accept_peer(const std::shared_ptr<ListenerCore>& core, xpc_connection_t pee
     const auto uid = static_cast<std::uint32_t>(xpc_connection_get_euid(peer));
     const auto asid = static_cast<std::uint32_t>(xpc_connection_get_asid(peer));
     XpcLink link = make_link(peer, /*expect_knock=*/true, asid);
-    if (core->broken.load() || !core->waiters.deliver(uid, link))
+    if (core->broken.load() || !core->waiters.deliver(uid, asid, link))
         spdlog::warn("session bridge: a helper that no start expects dialled in (uid {})", uid);
 }
 
@@ -349,7 +349,7 @@ public:
         if (!ensure_listener(*requirement))
             return start_error(kMacServiceUnavailable);
         // The slot first, so a helper that dials in at once finds it.
-        auto slot = core_->waiters.expect(*uid);
+        auto slot = core_->waiters.expect(*uid, target.session_id);
         if (!slot)
             return start_error(kMacStartInProgress);
         const auto kick_bound = (std::min)(kSessionKickDeadline, time_left(until));
