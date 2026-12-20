@@ -21638,7 +21638,7 @@ private:
         metrics_.describe(yuzu::server::kFourEyesAutomationRefusedMetric,
                           "Background automation work refused by four-eyes before anything was "
                           "sent, by automation (schedule, schedule_delivery, policy_remediation, "
-                          "deployment) and reason (second_person_required, "
+                          "policy_check, deployment) and reason (second_person_required, "
                           "four_eyes_state_unknown).",
                           "counter");
         for (const auto automation : yuzu::server::kFourEyesAutomations)

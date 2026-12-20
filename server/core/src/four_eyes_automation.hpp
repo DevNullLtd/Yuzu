@@ -3,7 +3,8 @@
 /// @file four_eyes_automation.hpp
 /// Four-eyes P2 (two-person integrity MVP, ADR-1009, owner ruling D2 A): the refusal a server
 /// automation reports BEFORE it takes a claim or sends anything. The automations are a schedule
-/// fire and its outbox delivery, policy remediation and `/auto` Deploy (bundles and workflows
+/// fire and its outbox delivery, policy remediation, a policy check or post-fix check whose
+/// action changes a device, and `/auto` Deploy (bundles and workflows
 /// use the dispatch dry run, `authorize_dispatch`, which already passes the mode).
 ///
 /// It adds no rule of its own. The answer is the chokepoint's own
@@ -59,15 +60,16 @@ using FourEyesRefusalFn = std::function<std::optional<detail::DispatchDenialReas
     const std::string& plugin, const std::string& action)>;
 
 /// The counter every background automation adds one to when it stops on a four-eyes refusal, by
-/// `automation` (`schedule`, `schedule_delivery`, `policy_remediation`, `deployment`) and
+/// `automation` (`schedule`, `schedule_delivery`, `policy_remediation`, `policy_check`,
+/// `deployment`) and
 /// `reason` (the refusal's token). A manual remediation is counted too, although it also answers
 /// its caller. A bundle or workflow run is answered to its caller directly and is not counted here.
 inline constexpr const char* kFourEyesAutomationRefusedMetric =
     "yuzu_four_eyes_automation_refused_total";
 
 /// The background automations that report a four-eyes refusal, in the order the metric is seeded.
-inline constexpr std::string_view kFourEyesAutomations[] = {"schedule", "schedule_delivery",
-                                                            "policy_remediation", "deployment"};
+inline constexpr std::string_view kFourEyesAutomations[] = {
+    "schedule", "schedule_delivery", "policy_remediation", "policy_check", "deployment"};
 
 inline void count_four_eyes_automation_refusal(yuzu::MetricsRegistry* metrics,
                                                std::string_view automation,

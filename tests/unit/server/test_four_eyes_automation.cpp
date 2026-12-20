@@ -69,11 +69,12 @@ TEST_CASE("count_four_eyes_automation_refusal: labels by automation and reason t
               .counter(yuzu::server::kFourEyesAutomationRefusedMetric,
                        {{"automation", "deployment"}, {"reason", "four_eyes_state_unknown"}})
               .value() == 1.0);
-    // The seeded automation set is the four the metric documents.
-    CHECK(std::size(yuzu::server::kFourEyesAutomations) == 4);
+    // The seeded automation set is the five the metric documents.
+    CHECK(std::size(yuzu::server::kFourEyesAutomations) == 5);
     CHECK(yuzu::server::kFourEyesAutomations[0] == "schedule");
     CHECK(yuzu::server::kFourEyesAutomations[1] == "schedule_delivery");
     CHECK(yuzu::server::kFourEyesAutomations[2] == "policy_remediation");
-    CHECK(yuzu::server::kFourEyesAutomations[3] == "deployment");
+    CHECK(yuzu::server::kFourEyesAutomations[3] == "policy_check");
+    CHECK(yuzu::server::kFourEyesAutomations[4] == "deployment");
     CHECK(yuzu::server::kFourEyesScheduleRefused == "four_eyes_schedule_refused");
 }

@@ -2803,6 +2803,57 @@ TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): enforcing answers 40
     CHECK(audit->detail == "reason=fix_blocked_four_eyes");
 }
 
+// ── Four-eyes P2 (CA-M1): /evaluate on a check that changes a device ─────────────────────────────
+TEST_CASE("POST /api/policies/:id/evaluate (four-eyes P2, CA-M1): a check that changes a device "
+          "answers 403 check_blocked_four_eyes while enforcing, 503 four_eyes_state_unknown while "
+          "the state is unreadable, and sends nothing",
+          "[pg][policy][admin][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.tagcheck", "tags", "set");
+    const auto fid = r.fragment("tag check fragment", check);
+    const auto pid = r.policy("tag check policy", fid, r.group_id);
+
+    r.four_eyes_mode = yuzu::server::FourEyesMode::Enforcing;
+    auto res = r.sink.Post("/api/policies/" + pid + "/evaluate", "", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(r.dispatch_calls == 0);
+    auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "check_blocked_four_eyes");
+    CHECK(err.at("retry_after_ms").is_null());
+    CHECK(status_row(r, pid, "agentA") == "blocked");
+    const AuditCall* audit = nullptr;
+    for (const auto& c : r.audit_calls)
+        if (c.action == "policy.evaluate")
+            audit = &c;
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail == "reason=check_blocked_four_eyes");
+
+    r.four_eyes_mode = yuzu::server::FourEyesMode::StateUnknown;
+    res = r.sink.Post("/api/policies/" + pid + "/evaluate", "", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(r.dispatch_calls == 0);
+    err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "four_eyes_state_unknown");
+    CHECK_FALSE(err.at("retry_after_ms").is_null());
+    audit = nullptr;
+    for (const auto& c : r.audit_calls)
+        if (c.action == "policy.evaluate")
+            audit = &c;
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "error");
+    CHECK(audit->detail == "reason=four_eyes_state_unknown");
+
+    r.four_eyes_mode = yuzu::server::FourEyesMode::NotEnforcing;
+    res = r.sink.Post("/api/policies/" + pid + "/evaluate", "", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(r.dispatch_calls == 1);
+}
+
 TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): an unreadable four-eyes state is a "
           "retryable 503 and writes nothing; not enforcing is 202 as before",
           "[pg][policy][admin][four_eyes]") {

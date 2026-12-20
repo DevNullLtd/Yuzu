@@ -219,6 +219,9 @@ public:
         /// reads an empty id as "nothing to dispatch" is reading the same answer a policy with no
         /// check gives; this flag is how it tells them apart.
         bool instruction_missing{false};
+        /// Four-eyes P2 (CA-M1): the check changes a device and the four-eyes state could not be
+        /// read. Nothing was sent or written; `execution_id` is empty.
+        bool four_eyes_held{false};
     };
 
     [[nodiscard]] std::expected<KickoffOutcome, std::string>
@@ -440,6 +443,10 @@ private:
         /// WP06 F4 (F1): the operator may not run this instruction. `execution_id` is empty and
         /// nothing was sent or written; only an operator remediation can set it.
         std::optional<CallerRefusal> caller_refusal;
+        /// Four-eyes P2 (CA-M1): a check or post-fix check whose action changes a device met a
+        /// four-eyes state that could not be read. Not a verdict: `execution_id` is empty, nothing
+        /// was sent, and the caller writes no status, so the next check asks again.
+        bool four_eyes_held{false};
     };
 
     /// What `record_denial_status` leaves for `emit_denial_audit`: the audit row of a refusal,
