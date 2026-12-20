@@ -158,7 +158,9 @@ metadata:
     reports the underlying physical disk rather than the container. On Linux
     a volume is a mounted block device, named by its kernel block name, and the
     physical drives are the whole disks under it (a partition's disk; the disks
-    under an LVM logical volume or md array); network mounts, pseudo
+    under an LVM logical volume or md array); at most 32 mount points are
+    listed per row (a device mounted in more places is constrained,
+    mount_points_capped); network mounts, pseudo
     filesystems, loop-backed image mounts and zfs datasets are not listed, and
     a source or attribute that cannot be read answers a constrained or
     unavailable result rather than a short list.
@@ -254,9 +256,13 @@ metadata:
     Win32_LogicalDiskToPartition; the 16 MiB Microsoft Reserved partition is not
     listed by that class, and a folder mount point shows no mount point). Read on
     Linux from /proc/self/mountinfo and /sys/class/block: one row per block device
-    that carries a partition number, whose type is the mounted filesystem (or "-"
-    when unmounted; no partition table is read) and whose mount points are those
-    of the device, with no privilege and nothing under a mount point opened; the
+    that carries a partition number, and one row per device-mapper partition map
+    (uuid part<N>-, such as a multipath mpatha1) under its one underlying device;
+    a map with none or several underlying devices shows disk "-" and is
+    constrained (unresolved_member). The type is the mounted filesystem (or "-"
+    when unmounted; no partition table is read) and the mount points are those
+    of the device, at most 32 per row (more is constrained, mount_points_capped),
+    with no privilege and nothing under a mount point opened; the
     partitions of a loop device are not listed. Read on macOS through diskutil
     list: the partitions of internal physical disks only; a failed read is
     constrained with macos:diskutil_list:<cause>. It is dispatched by the daily
@@ -360,14 +366,20 @@ metadata:
     groups and logical volumes, md arrays, multipath maps and APFS containers.
     Read on Linux from /sys/class/block (device-mapper uuid and name, md level and
     uuid, slaves) with no privilege: an LVM- uuid gives logical volume and volume
-    group rows, an mpath- uuid a multipath row, an md device an md row. The leg is
+    group rows (the members of a logical volume are the physical volumes under
+    its hidden device-mapper layers; a volume group is told apart by its uuid,
+    never by its name), an mpath- uuid a multipath row, an md device an md row. A
+    cycle in the layer graph, or a path of more than 32 devices, constrains the
+    answer (linux:topology:unresolved_member). The leg is
     constrained (linux:topology:uncaptured_layout) whenever it lists a layer or meets
     an LVM layer it cannot list (the internal layers of a thin pool, snapshot or
     cache), because no LVM, md or multipath layout has been captured on real
     hardware; those layers, other device-mapper targets, and a physical volume
     with no active logical volume, are not listed. Read on macOS: one row per APFS
     container on internal physical disks, naming its physical store partitions
-    (containers on external disks and disk images are omitted). It is constrained
+    (containers on external disks and disk images are omitted). The macOS
+    partitions and topology reads are declared constrained: only an Apple
+    Silicon host is measured. A read is constrained
     with macos:topology:apfs_store_uncovered when a listed APFS partition is the
     store of no reported container or a container that is not reported has a whole
     listed disk as a store, with macos:topology:no_partitions when the disk list
