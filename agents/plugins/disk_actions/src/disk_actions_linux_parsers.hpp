@@ -335,41 +335,73 @@ struct Mounted {
     return out;
 }
 
-/// Layer graph walk, the ONE walker behind the whole-disk resolution and the LVM member walk.
-/// `children(d)` gives the names to follow from `d`, or nullopt when `d` ends this walk (a leaf,
-/// added to `out`). State: the ACTIVE path (a device met again while on it is a cycle), the
-/// COMPLETED set (a device met again after it finished is a shared descendant: its leaves are
-/// already in `out`, so it returns without a flag) and the depth, counted in devices from `d`
-/// (kMaxLayerDepth). A cycle, a name that is not in the snapshot and a path deeper than the cap
-/// set `unresolved`, even when another branch resolved a leaf.
+/// What a finished walk of one device found below it.
+struct Reach {
+    std::size_t height = 0; ///< devices on the longest path below, the device included
+    bool cut = false;       ///< the depth cap stopped a path in this subtree
+};
+
 struct WalkState {
+    struct Walked {
+        std::size_t depth; ///< the depth the device was last walked at
+        Reach reach;
+    };
     std::set<std::string> active;
-    std::set<std::string> done;
+    std::map<std::string, Walked> done;
     bool unresolved = false;
 };
 
+/// Layer graph walk, the ONE walker behind the whole-disk resolution and the LVM member walk.
+/// `children(d)` gives the names to follow from `d`, or nullopt when `d` ends this walk (a leaf,
+/// added to `out`). A cycle, a name that is not in the snapshot and a path deeper than the cap
+/// (kMaxLayerDepth, in devices from `d`, which is depth 1) set `unresolved`, even when another
+/// branch resolved a leaf, and the answer does not depend on the order `children` lists names in.
+/// State: the ACTIVE path (a device met again while on it is a cycle) and, for each COMPLETED
+/// device, the depth it was walked at and the Reach of its subtree. A completed device met again is
+/// a shared descendant: its leaves are already in `out`, so it is not walked again. Two cases
+/// differ. A subtree that was walked whole is checked against the depth it is met at, because a
+/// path to its deepest device that runs past the cap constrains however the device was first
+/// reached. A subtree that the cap cut is walked again only at a strictly smaller depth, where it
+/// may reach further, so a device is walked at most kMaxLayerDepth times.
 template <class Children>
-void walk_layers(const BlockDev& d, const Index& ix, Children& children,
-                 std::set<std::string>& out, WalkState& st, std::size_t depth = 1) {
-    if (st.active.contains(d.name) || depth > kMaxLayerDepth) {
+Reach walk_layers(const BlockDev& d, const Index& ix, Children& children,
+                  std::set<std::string>& out, WalkState& st, std::size_t depth = 1) {
+    if (st.active.contains(d.name)) {
         st.unresolved = true;
-        return;
+        return {};
     }
-    if (st.done.contains(d.name))
-        return;
+    if (depth > kMaxLayerDepth) {
+        st.unresolved = true;
+        return {0, true};
+    }
+    if (const auto it = st.done.find(d.name); it != st.done.end()) {
+        const WalkState::Walked& seen = it->second;
+        if (!seen.reach.cut) {
+            const bool too_deep = depth + seen.reach.height - 1 > kMaxLayerDepth;
+            st.unresolved = st.unresolved || too_deep;
+            return {seen.reach.height, too_deep};
+        }
+        if (depth >= seen.depth)
+            return seen.reach; // cut at this depth or a shallower one: `unresolved` is already set
+    }
     st.active.insert(d.name);
+    Reach reach{1, false};
     if (const std::optional<std::vector<std::string>> next = children(d)) {
         for (const std::string& name : *next) {
-            if (const BlockDev* n = ix.find(name))
-                walk_layers(*n, ix, children, out, st, depth + 1);
-            else
+            if (const BlockDev* n = ix.find(name)) {
+                const Reach below = walk_layers(*n, ix, children, out, st, depth + 1);
+                reach.height = std::max(reach.height, below.height + 1);
+                reach.cut = reach.cut || below.cut;
+            } else {
                 st.unresolved = true;
+            }
         }
     } else {
         out.insert(d.name);
     }
     st.active.erase(d.name);
-    st.done.insert(d.name);
+    st.done.insert_or_assign(d.name, WalkState::Walked{depth, reach});
+    return reach;
 }
 
 /// The whole disks under `d`: the parent of a partition, the slaves of a dm or md device, walked
@@ -385,7 +417,7 @@ void walk_layers(const BlockDev& d, const Index& ix, Children& children,
             return x.slaves;
         return std::nullopt;
     };
-    walk_layers(d, ix, children, out, st);
+    (void)walk_layers(d, ix, children, out, st);
     return st.unresolved || out.empty(); // a walk that reaches no disk never reads as a clean answer
 }
 
@@ -405,7 +437,7 @@ void walk_layers(const BlockDev& d, const Index& ix, Children& children,
             return x.slaves;
         return std::nullopt;
     };
-    walk_layers(lv, ix, children, out, st);
+    (void)walk_layers(lv, ix, children, out, st);
     out.erase(lv.name);
     return st.unresolved;
 }

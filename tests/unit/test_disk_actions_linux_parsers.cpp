@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -827,6 +829,27 @@ ll::Snapshot volume_chain(std::size_t n) {
     return s;
 }
 
+/// `r` over `x` over `y` over the whole disk `sda`, and over a chain of kMaxLayerDepth - 2 devices
+/// that ends in `x`: by the chain `x` is at depth kMaxLayerDepth and `y` one past it, by `r` directly
+/// `x` is at depth 2. `deep_first` lists the chain before `x` among `r`'s slaves. Every device
+/// carries `uuid`.
+ll::Snapshot deep_and_short_paths(bool deep_first, const std::string& uuid) {
+    ll::Snapshot s;
+    s.devs.push_back(disk("sda", "8:0", "20971520"));
+    s.devs.push_back(dm("y", "253:1", "2048", "y", uuid, {"sda"}));
+    s.devs.push_back(dm("x", "253:2", "2048", "x", uuid, {"y"}));
+    const std::size_t chain = ll::kMaxLayerDepth - 2;
+    for (std::size_t i = 1; i <= chain; ++i) {
+        const std::string name = "c" + std::to_string(i);
+        const std::string below = i < chain ? "c" + std::to_string(i + 1) : "x";
+        s.devs.push_back(dm(name.c_str(), "253:3", "2048", name.c_str(), uuid, {below}));
+    }
+    s.devs.push_back(dm("r", "253:0", "2048", "r", uuid,
+                        deep_first ? std::vector<std::string>{"c1", "x"}
+                                   : std::vector<std::string>{"x", "c1"}));
+    return s;
+}
+
 } // namespace
 
 TEST_CASE("linux topology: a thin volume lists the pool's physical volumes", "[disk_actions_linux]") {
@@ -950,6 +973,67 @@ TEST_CASE("linux topology: a chain of 31, 32 and 33 devices", "[disk_actions_lin
         CHECK(rep.data_rows[0] == "topology|lvm_lv|top|" + std::string(32, 'C') + "|" +
                                       (n > ll::kMaxLayerDepth ? "-" : "sda1") + "|vg=vg0");
     }
+}
+
+TEST_CASE("linux walker: a device met by a deep path and a short one gives one answer in either order",
+          "[disk_actions_linux]") {
+    // Reached by the short path the disk is found and the answer is whole; the deep path runs past the
+    // cap whichever is listed first, so the answer keeps the disk and constrains in both orders.
+    for (const bool deep_first : {true, false}) {
+        CAPTURE(deep_first);
+        {
+            const auto s = deep_and_short_paths(deep_first, "dm");
+            const ll::impl::Index ix{s.devs};
+            std::set<std::string> disks;
+            CHECK(ll::impl::whole_disks(*ix.find("r"), ix, disks));
+            CHECK(disks == std::set<std::string>{"sda"});
+        }
+        {
+            const auto s = deep_and_short_paths(deep_first, lvm_uuid('Z'));
+            const ll::impl::Index ix{s.devs};
+            std::set<std::string> members;
+            CHECK(ll::impl::lvm_members(*ix.find("r"), ix, members));
+            CHECK(members == std::set<std::string>{"sda"});
+        }
+    }
+}
+
+TEST_CASE("linux walker: a two-wide ladder deeper than the cap is walked once per device",
+          "[disk_actions_linux]") {
+    // `top` over the two devices of layer 0, each device over both devices of the next layer, for
+    // kMaxLayerDepth + 2 layers, the last over `sda`. Every path to a device has the same length, so
+    // no device is walked twice; a walk that forgot a device would make 2^kMaxLayerDepth calls.
+    const std::size_t layers = ll::kMaxLayerDepth + 2;
+    const auto name = [](std::size_t layer, int side) {
+        return "l" + std::to_string(layer) + "s" + std::to_string(side);
+    };
+    ll::Snapshot s;
+    s.devs.push_back(disk("sda", "8:0", "20971520"));
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        const std::vector<std::string> below =
+            layer + 1 < layers ? std::vector<std::string>{name(layer + 1, 0), name(layer + 1, 1)}
+                               : std::vector<std::string>{"sda"};
+        for (const int side : {0, 1})
+            s.devs.push_back(dm(name(layer, side).c_str(), "253:1", "2048", "l", "l", below));
+    }
+    s.devs.push_back(dm("top", "253:0", "2048", "top", "top", {name(0, 0), name(0, 1)}));
+    const ll::impl::Index ix{s.devs};
+
+    // Devices within the cap: `top`, and two per layer for the kMaxLayerDepth - 1 layers at depth 2
+    // to kMaxLayerDepth. Past the bound `children` ends the walk, so a failing run still returns.
+    const std::size_t within_cap = 1 + 2 * (ll::kMaxLayerDepth - 1);
+    std::size_t calls = 0;
+    auto children = [&](const ll::BlockDev& d) -> std::optional<std::vector<std::string>> {
+        if (++calls > within_cap || d.slaves.empty())
+            return std::nullopt;
+        return d.slaves;
+    };
+    ll::impl::WalkState st;
+    std::set<std::string> out;
+    (void)ll::impl::walk_layers(*ix.find("top"), ix, children, out, st);
+    CHECK(calls == within_cap);
+    CHECK(st.unresolved);
+    CHECK(out.empty());
 }
 
 TEST_CASE("linux topology: volume groups are keyed by uuid, whatever order they arrive in",
