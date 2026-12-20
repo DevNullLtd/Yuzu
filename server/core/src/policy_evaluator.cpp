@@ -894,7 +894,8 @@ PolicyEvaluator::DenialAudit
 PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_view phase,
                                       const std::vector<std::string>& targets,
                                       const DispatchInstructionResult& r, DispatchOrigin origin,
-                                      std::optional<int64_t> expected_gen) {
+                                      std::optional<int64_t> expected_gen,
+                                      std::optional<int64_t> unclaimed_stale_seconds) {
     DenialAudit audit;
     if (!r.denial)
         return audit;
@@ -934,8 +935,13 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
     if (d_.policy_store && !targets.empty()) {
         PolicyStore::MarkBlockedProgress progress;
         auto marked = d_.policy_store->mark_blocked(policy_id, targets, phase, r.denied_plugin,
-                                                    r.denied_action, token, expected_gen, &progress);
+                                                    r.denied_action, token, expected_gen, &progress,
+                                                    unclaimed_stale_seconds);
         if (marked) {
+            if (marked->left_alone > 0)
+                spdlog::info("policy_evaluator: policy={} phase={} reason={}: {} device(s) left "
+                             "as they were (a remediation in flight or the retry cap reached)",
+                             policy_id, phase, token, marked->left_alone);
             // Every target now carries this refusal (a fenced-out one belongs to a sibling): an
             // earlier lost write for these agents no longer stands. Other agents' entries stay.
             clear_unwritten(policy_id, targets);
@@ -1044,8 +1050,10 @@ void PolicyEvaluator::emit_denial_audit(const DenialAudit& a) {
 void PolicyEvaluator::record_denial(const std::string& policy_id, std::string_view phase,
                                     const std::vector<std::string>& targets,
                                     const DispatchInstructionResult& r, DispatchOrigin origin,
-                                    std::optional<int64_t> expected_gen) {
-    emit_denial_audit(record_denial_status(policy_id, phase, targets, r, origin, expected_gen));
+                                    std::optional<int64_t> expected_gen,
+                                    std::optional<int64_t> unclaimed_stale_seconds) {
+    emit_denial_audit(record_denial_status(policy_id, phase, targets, r, origin, expected_gen,
+                                           unclaimed_stale_seconds));
 }
 
 std::expected<PolicyEvaluator::KickoffOutcome, std::string>
@@ -1417,24 +1425,13 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     }
     count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
 
-    // No claim is taken, so the `blocked` write is unfenced. A row that is `fixing` belongs to a
-    // remediation already in flight (sent before four-eyes was enforcing): it is left to that
-    // remediation's own verify, never overwritten. An unreadable status list writes nothing and
-    // still refuses: nothing was sent either way.
-    std::vector<std::string> writable;
-    if (auto statuses = d_.policy_store->get_policy_agent_statuses(policy_id); statuses) {
-        std::unordered_set<std::string> in_flight;
-        for (const auto& s : *statuses)
-            if (s.status == "fixing")
-                in_flight.insert(s.agent_id);
-        for (const auto& t : targets)
-            if (!in_flight.count(t))
-                writable.push_back(t);
-    } else {
-        spdlog::warn("policy_evaluator: four-eyes refused the fix for policy {}; the device "
-                     "statuses could not be read, so no blocked row was written",
-                     policy_id);
-    }
+    // No claim is taken, so the `blocked` write is mark_blocked's UNCLAIMED-ONLY mode: its own
+    // statement leaves alone a row whose status is `fixing`, whose remediation claim is live
+    // (claim_remediation sets only the claim columns, never the status, so a row another
+    // remediation has just claimed is not yet `fixing`), or whose retry cap is reached (four-eyes
+    // allowing the fix would not make it run again). Such a row keeps the answer of the
+    // remediation that owns it. The guard is in the write, so a claim taken after this point is
+    // never overwritten either.
     DispatchInstructionResult r;
     r.denial = PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
     r.denied_plugin = def.plugin;
@@ -1444,8 +1441,8 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     // that the G01 gate's own fix refusal (below, in remediate_impl) stays the one literal site
     // tests/test_policy_dispatch_wiring_lexical.py pins; this site is pinned by the [four_eyes]
     // cases in test_policy_evaluator.cpp.
-    record_denial(policy_id, kFourEyesFixPhase, writable, r, DispatchOrigin::Operator,
-                  std::nullopt);
+    record_denial(policy_id, kFourEyesFixPhase, targets, r, DispatchOrigin::Operator,
+                  std::nullopt, d_.fixing_stale_seconds);
     out.denial = r.denial;
     out.error = "policy dispatch refused";
     return out;

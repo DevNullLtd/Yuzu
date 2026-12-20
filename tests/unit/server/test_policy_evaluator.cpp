@@ -4468,7 +4468,72 @@ std::string claim_gen_of(const std::string& dsn, const std::string& pid, const s
     REQUIRE(PQntuples(r.get()) == 1);
     return PQgetvalue(r.get(), 0, 0);
 }
+
+// One statement against the table, for the B1 cases below (no store method sets these columns).
+void exec_policy_sql(const std::string& dsn, const std::string& sql,
+                     const std::vector<std::string>& params) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(conn.get(), sql.c_str(), params);
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+}
 } // namespace
+
+TEST_CASE("policy remediate (four-eyes P2, B1): a refused fix never overwrites a row a live "
+          "remediation claim owns, nor one at the retry cap; a free row is written blocked",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+
+    // A live claim another remediation holds: claim_remediation sets only the claim columns, so
+    // the row still reads non_compliant, and the refusal must leave it so.
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+    REQUIRE(h.status_of(f.pid, "agentA") == "non_compliant");
+    auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "fix_blocked_four_eyes");
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK(claim_gen_of(db.dsn(), f.pid, "agentA") == std::to_string(claim->generation));
+
+    // The claim freed but the retry cap reached: four-eyes allowing it would not run the fix
+    // again, so the row is not told it will.
+    exec_policy_sql(db.dsn(),
+                    "UPDATE policy_store.policy_status SET remediation_claim_at = 0, "
+                    "fix_attempt_count = 3 WHERE policy_id = $1 AND agent_id = 'agentA'",
+                    {f.pid});
+    rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
+    // Below the cap and unclaimed: written blocked, as before.
+    exec_policy_sql(db.dsn(),
+                    "UPDATE policy_store.policy_status SET fix_attempt_count = 2 "
+                    "WHERE policy_id = $1 AND agent_id = 'agentA'",
+                    {f.pid});
+    rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+}
 
 TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no claim, sends nothing "
           "and writes blocked with fix_blocked_four_eyes; not enforcing it runs as before",

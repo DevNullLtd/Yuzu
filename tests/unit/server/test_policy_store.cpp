@@ -2241,6 +2241,51 @@ TEST_CASE("PolicyStore: mark_blocked writes on change and reports the changed ro
     CHECK(wider->changed == 1);
 }
 
+TEST_CASE("PolicyStore: mark_blocked's unclaimed-only mode leaves fixing and live-claimed rows "
+          "alone and writes the rest (four-eyes P2, B1)",
+          "[policy_store][pg][blocked][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
+    REQUIRE(frag.has_value());
+    auto pol = store.create_policy(make_policy_yaml(frag.value()));
+    REQUIRE(pol.has_value());
+    const auto& pid = pol.value();
+
+    // agent-1: a live claim (status untouched by the claim); agent-2: fixing; agent-3: no row;
+    // agent-4: an ordinary non_compliant row.
+    auto claim = store.claim_remediation(pid, {"agent-1"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+    REQUIRE(store.update_agent_status(pid, "agent-2", "fixing"));
+    REQUIRE(store.update_agent_status(pid, "agent-4", "non_compliant"));
+    const std::string before_1 = status_of(store, pid, "agent-1");
+
+    auto r = store.mark_blocked(pid, {"agent-1", "agent-2", "agent-3", "agent-4"}, "fix", "tags",
+                                "set", "fix_blocked_four_eyes", std::nullopt, nullptr, 1800);
+    REQUIRE(r.has_value());
+    CHECK(r->changed == 2);
+    CHECK(r->left_alone == 2);
+    CHECK(r->fenced_out == 0);
+    CHECK(status_of(store, pid, "agent-1") == before_1);
+    CHECK(status_of(store, pid, "agent-2") == "fixing");
+    CHECK(status_of(store, pid, "agent-3") == "blocked");
+    CHECK(status_of(store, pid, "agent-4") == "blocked");
+
+    // A claim older than the window is not live: a zero-second window treats it as stale.
+    auto stale = store.mark_blocked(pid, {"agent-1"}, "fix", "tags", "set",
+                                    "fix_blocked_four_eyes", std::nullopt, nullptr, 0);
+    REQUIRE(stale.has_value());
+    CHECK(stale->left_alone == 0);
+    CHECK(status_of(store, pid, "agent-1") == "blocked");
+
+    // The two guards cannot be combined.
+    auto both = store.mark_blocked(pid, {"agent-4"}, "fix", "tags", "set",
+                                   "fix_blocked_four_eyes", claim->generation, nullptr, 1800);
+    CHECK_FALSE(both.has_value());
+}
+
 TEST_CASE("PolicyStore: mark_blocked takes a row over from another status without touching the fix "
           "bookkeeping",
           "[policy_store][pg][blocked]") {

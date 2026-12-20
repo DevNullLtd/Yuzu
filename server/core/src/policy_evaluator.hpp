@@ -463,16 +463,21 @@ private:
                                                    const std::vector<std::string>& targets,
                                                    const DispatchInstructionResult& r,
                                                    DispatchOrigin origin,
-                                                   std::optional<int64_t> expected_gen);
+                                                   std::optional<int64_t> expected_gen,
+                                                   std::optional<int64_t> unclaimed_stale_seconds =
+                                                       std::nullopt);
 
     /// Write the audit row `record_denial_status` returned, if one is due. Warns once, naming
     /// the policy, phase and reason, when the store does not write it.
     void emit_denial_audit(const DenialAudit& a);
 
     /// `record_denial_status` then `emit_denial_audit`, for a refusal that holds no claim.
+    /// `unclaimed_stale_seconds` selects `mark_blocked`'s unclaimed-only mode (a row a live
+    /// remediation owns, or one at the retry cap, is left alone).
     void record_denial(const std::string& policy_id, std::string_view phase,
                        const std::vector<std::string>& targets, const DispatchInstructionResult& r,
-                       DispatchOrigin origin, std::optional<int64_t> expected_gen);
+                       DispatchOrigin origin, std::optional<int64_t> expected_gen,
+                       std::optional<int64_t> unclaimed_stale_seconds = std::nullopt);
 
     // Resolve scope/groups -> unique agent ids. Must be called WITHOUT mu_
     // held (it does store/registry I/O that must not run under the evaluator

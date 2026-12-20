@@ -244,6 +244,10 @@ public:
     struct MarkBlockedResult {
         int64_t changed{0};
         int64_t fenced_out{0};
+        /// UNCLAIMED-ONLY mode: the requested targets whose existing row the guard left alone
+        /// (status `fixing`, a live remediation claim, or the retry cap reached). Always zero
+        /// in the other two modes.
+        int64_t left_alone{0};
     };
 
     /// Records that policy evaluation REFUSED to dispatch `phase`'s pair for `agent_ids`:
@@ -271,6 +275,14 @@ public:
     /// `update_agent_status`, so a sibling's reclaim is never overwritten. Unfenced (a check
     /// refusal) it is the UPSERT, since the first refusal for an agent may be its first row.
     ///
+    /// UNCLAIMED-ONLY when `unclaimed_stale_seconds` is set (a refusal recorded WITHOUT a claim,
+    /// such as a four-eyes refusal of a fix): the UPSERT, but an existing row is overwritten only
+    /// when its status is not `fixing`, its remediation claim is free or older than
+    /// `unclaimed_stale_seconds`, and its `fix_attempt_count` is below the retry cap. The guard
+    /// is in the statement's own `ON CONFLICT ... WHERE`, so a claim taken by another remediation
+    /// between any earlier read and this write is never overwritten. A row it leaves alone is
+    /// counted in `left_alone`. It cannot be combined with `expected_gen`.
+    ///
     /// Ids are written in chunks of at most 500 and the counts summed. A later chunk failing
     /// returns an error; earlier chunks stay written, and a retry is idempotent. Invalidates
     /// the fleet compliance cache when a row changed (a refresh alone does not).
@@ -291,7 +303,8 @@ public:
     mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
                  std::string_view phase, std::string_view plugin, std::string_view action,
                  std::string_view reason, std::optional<int64_t> expected_gen = std::nullopt,
-                 MarkBlockedProgress* progress = nullptr);
+                 MarkBlockedProgress* progress = nullptr,
+                 std::optional<int64_t> unclaimed_stale_seconds = std::nullopt);
 
     /// What `set_agents_error_status` did, in distinct agent ids.
     struct ErrorVerdictResult {

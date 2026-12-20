@@ -1527,7 +1527,8 @@ std::expected<PolicyStore::MarkBlockedResult, std::string>
 PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
                           std::string_view phase, std::string_view plugin, std::string_view action,
                           std::string_view reason, std::optional<int64_t> expected_gen,
-                          MarkBlockedProgress* progress) {
+                          MarkBlockedProgress* progress,
+                          std::optional<int64_t> unclaimed_stale_seconds) {
     if (progress)
         *progress = MarkBlockedProgress{};
     if (!open_)
@@ -1541,6 +1542,10 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
     // A fenced write needs a real claim generation: 0 would match every unclaimed row.
     if (expected_gen && *expected_gen == 0)
         return std::unexpected("expected_gen must be a real claim generation");
+    if (expected_gen && unclaimed_stale_seconds)
+        return std::unexpected("expected_gen and unclaimed_stale_seconds are exclusive");
+    if (unclaimed_stale_seconds && *unclaimed_stale_seconds < 0)
+        return std::unexpected("unclaimed_stale_seconds must not be negative");
     if (agent_ids.empty())
         return MarkBlockedResult{};
 
@@ -1607,6 +1612,39 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         "WHERE old.agent_id IS NULL "
         "   OR old.status IS DISTINCT FROM 'blocked' "
         "   OR old.check_result IS DISTINCT FROM $3::text";
+    // Unclaimed-only (a refusal recorded with no claim held, such as four-eyes refusing a fix):
+    // the same UPSERT, but the ON CONFLICT branch updates a row only when no remediation owns it
+    // and it can still be retried. The guard is the statement's own, so a claim another
+    // remediation takes after any earlier read is never overwritten; the shape matches
+    // claim_remediation's WHERE (the stale window from Postgres NOW(), the same retry cap).
+    // First count: rows written (inserted or updated); second: rows that really changed.
+    const std::string unclaimed_sql =
+        "WITH old AS ("
+        "  SELECT agent_id, status, check_result FROM policy_store.policy_status "
+        "  WHERE policy_id = $1 AND agent_id = ANY($2::text[])), "
+        "up AS ("
+        "  INSERT INTO policy_store.policy_status "
+        "  (policy_id, agent_id, status, last_check_at, last_fix_at, check_result, "
+        "   fix_attempt_count) "
+        "  SELECT DISTINCT $1::text, x, 'blocked', EXTRACT(EPOCH FROM NOW())::bigint, 0::bigint, "
+        "                  $3::text, 0 "
+        "  FROM unnest($2::text[]) AS x "
+        "  ON CONFLICT (policy_id, agent_id) DO UPDATE SET "
+        "    status = 'blocked', "
+        "    last_check_at = EXCLUDED.last_check_at, "
+        "    check_result = EXCLUDED.check_result "
+        "  WHERE policy_status.status <> 'fixing' "
+        "    AND (policy_status.remediation_claim_at = 0 "
+        "         OR policy_status.remediation_claim_at <= EXTRACT(EPOCH FROM NOW())::bigint "
+        "                                                  - $4::bigint) "
+        "    AND policy_status.fix_attempt_count < " +
+        std::to_string(kMaxFixAttempts) +
+        "  RETURNING agent_id) "
+        "SELECT (SELECT COUNT(*) FROM up), "
+        "       (SELECT COUNT(*) FROM up LEFT JOIN old ON old.agent_id = up.agent_id "
+        "        WHERE old.agent_id IS NULL "
+        "           OR old.status IS DISTINCT FROM 'blocked' "
+        "           OR old.check_result IS DISTINCT FROM $3::text)";
     const std::string fenced_sql =
         "WITH matched AS ("
         "  SELECT agent_id, status, check_result FROM policy_store.policy_status "
@@ -1634,6 +1672,8 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         std::vector<std::string> params{policy_id, pg::to_text_array(as_views(chunk)), check_result};
         if (expected_gen)
             params.push_back(std::to_string(*expected_gen));
+        else if (unclaimed_stale_seconds)
+            params.push_back(std::to_string(*unclaimed_stale_seconds));
 
         // One pool lease per chunk, released before the next: a refused /evaluate on a large
         // scope repeats every chunk on each call, and holding one connection across all of them
@@ -1655,9 +1695,9 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
                                    "database unavailable, try again");
         }
 
-        pg::PgResult res =
-            pg::exec_params(lease.get(), expected_gen ? fenced_sql.c_str() : unfenced_sql.c_str(),
-                            params);
+        const std::string& sql =
+            expected_gen ? fenced_sql : (unclaimed_stale_seconds ? unclaimed_sql : unfenced_sql);
+        pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("PolicyStore: mark_blocked failed for policy {}: {}", policy_id,
                           PQerrorMessage(lease.get()));
@@ -1675,6 +1715,12 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
             total.fenced_out += static_cast<int64_t>(n) - matched;
             if (progress)
                 progress->written += matched;
+        } else if (unclaimed_stale_seconds) {
+            const auto written = to_i64(PQgetvalue(res.get(), 0, 0));
+            total.changed += to_i64(PQgetvalue(res.get(), 0, 1));
+            total.left_alone += static_cast<int64_t>(n) - written;
+            if (progress)
+                progress->written += written;
         } else {
             total.changed += to_i64(PQgetvalue(res.get(), 0, 0));
             if (progress)
